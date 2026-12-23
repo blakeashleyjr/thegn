@@ -156,7 +156,8 @@ pub fn spawning_is_stale(changed_at_ms: i64, now_ms: i64, stale_ms: i64) -> bool
 ///
 /// Order matters: a terminal row is never reaped, a live or unknown worker is
 /// never touched, and only a positively exited worker reaches artifact
-/// classification. `artifact_exists` without `artifact_tracked` counts as *no
+/// classification. [`ReapVerdict::CloseDone`] additionally requires that the
+/// HEAD/artifact snapshot stayed stable. `artifact_exists` without `artifact_tracked` counts as *no
 /// handoff* only when the artifact-specific Git probes gave a definitive
 /// negative and the HEAD/artifact snapshot stayed stable. An uncommitted file
 /// is exactly the state a worker leaves behind when it dies mid-stage, and it
@@ -202,6 +203,15 @@ pub fn classify(row: &AgentDispatch, facts: &ReapFacts) -> ReapVerdict {
         (true, true, crate::pipeline_report::Verdict::Pass) if facts.worktree_unknown => {
             ReapVerdict::Unknown {
                 why: "worker is gone but its worktree status could not be observed (git status failed); retry the reap, or reconcile this row by hand",
+            }
+        }
+        // A positive result is only as good as the snapshot it came from: if
+        // HEAD, the artifact bytes or the status moved while facts were
+        // gathered, `artifact_tracked` and the gate check may describe
+        // different commits, so never recommend an unattended close.
+        (true, true, crate::pipeline_report::Verdict::Pass) if facts.artifact_snapshot_moved => {
+            ReapVerdict::Unknown {
+                why: "worker is gone but its worktree snapshot changed while it was observed; retry the reap, or reconcile this row by hand",
             }
         }
         (true, true, crate::pipeline_report::Verdict::Pass) if !facts.artifact_ok => {
@@ -492,6 +502,23 @@ mod tests {
         };
         assert!(why.contains("retry the reap"), "{why}");
         assert!(why.contains("reconcile"), "{why}");
+    }
+
+    #[test]
+    fn a_moved_snapshot_never_recommends_close_done() {
+        // Regression: only negative artifact results consulted
+        // `artifact_snapshot_moved`, so a complete-looking handoff observed
+        // across a HEAD move still classified as CloseDone.
+        let facts = ReapFacts {
+            artifact_snapshot_moved: true,
+            ..GONE_COMMITTED_REPORTED
+        };
+        let verdict = classify(&row(1, S::Running), &facts);
+        assert!(
+            matches!(&verdict, ReapVerdict::Unknown { why } if why.contains("retry the reap")),
+            "{verdict:?}"
+        );
+        assert!(!verdict.is_actionable());
     }
 
     #[test]

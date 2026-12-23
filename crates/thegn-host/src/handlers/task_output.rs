@@ -14,9 +14,32 @@
 const MAX_TASK_FILENAME_BYTES: usize = 200;
 const TASK_FILENAME_PREFIX_BYTES: usize = MAX_TASK_FILENAME_BYTES - 17;
 
+/// Whether `s` ends in the reserved `-<16 hex digits>` syntax produced for
+/// lossy/truncated names. Matched case-insensitively because on a
+/// case-insensitive filesystem an uppercase literal suffix would collide with
+/// the lowercase generated one.
+fn has_generated_suffix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 17 || bytes[bytes.len() - 17] != b'-' {
+        return false;
+    }
+    bytes[bytes.len() - 16..]
+        .iter()
+        .all(|b| b.is_ascii_hexdigit())
+}
+
 /// Sanitize a repo-controlled task name into a single safe filename segment:
 /// keep only `[A-Za-z0-9._-]`, collapse everything else to `_`, cap the length,
 /// and never let the result be empty or a `.`/`..` traversal.
+///
+/// An already-safe, short name is kept verbatim unless it ends in the reserved
+/// `-<16 hex digits>` suffix syntax (matched case-insensitively). Any lossy,
+/// truncated, or reserved-syntax name gets a 64-bit hash of the original name
+/// appended, so `test:unit` and `test/unit` do not overwrite each other's dump
+/// and a literal name cannot alias a generated one. Because the hash is finite
+/// (and the sanitized prefix is truncated), two different names can still
+/// collide, albeit rarely. The empty string, `.`, `..`, and the literal
+/// `task` all map to `task`.
 pub(crate) fn safe_task_filename(name: &str) -> String {
     let sanitized: String = name
         .chars()
@@ -28,13 +51,18 @@ pub(crate) fn safe_task_filename(name: &str) -> String {
             }
         })
         .collect();
-    let mut out = if sanitized.len() > MAX_TASK_FILENAME_BYTES {
+    let needs_hash = sanitized != name
+        || sanitized.len() > MAX_TASK_FILENAME_BYTES
+        || has_generated_suffix(&sanitized);
+    let mut out = if needs_hash {
         use std::hash::{Hash, Hasher};
 
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         name.hash(&mut hasher);
         let suffix = format!("-{:016x}", hasher.finish());
-        format!("{}{}", &sanitized[..TASK_FILENAME_PREFIX_BYTES], suffix)
+        // `sanitized` is pure ASCII, so any byte offset is a char boundary.
+        let keep = sanitized.len().min(TASK_FILENAME_PREFIX_BYTES);
+        format!("{}{}", &sanitized[..keep], suffix)
     } else {
         sanitized
     };
@@ -106,6 +134,65 @@ mod tests {
         assert_eq!(safe_task_filename(""), "task");
         assert_eq!(safe_task_filename("."), "task");
         assert_eq!(safe_task_filename(".."), "task");
+    }
+
+    /// Short names that differ only in characters the sanitizer replaces must
+    /// still get distinct dump files: before the fix `test:unit`, `test/unit`
+    /// and `test unit` all became `test_unit`, so dumping one task's output
+    /// overwrote the other's (and a quick second `o` opened the wrong output).
+    #[test]
+    fn safe_task_filename_keeps_lossy_short_names_distinct() {
+        let names = ["test:unit", "test/unit", "test unit", "test_unit"];
+        let files: std::collections::HashSet<String> =
+            names.iter().map(|n| safe_task_filename(n)).collect();
+        assert_eq!(files.len(), names.len(), "collision among {files:?}");
+        for file in &files {
+            assert!(
+                file.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')),
+                "only safe chars remain: {file}"
+            );
+            assert!(file.len() <= MAX_TASK_FILENAME_BYTES);
+        }
+        // Stable for one name, so re-dumping a task reuses its file.
+        assert_eq!(
+            safe_task_filename("test:unit"),
+            safe_task_filename("test:unit")
+        );
+        // A lossy name that is also long keeps the cap.
+        assert!(
+            safe_task_filename(&format!("{}:", "x".repeat(400))).len() <= MAX_TASK_FILENAME_BYTES
+        );
+    }
+
+    /// A literal task name that happens to match the generated `-<16 hex>`
+    /// syntax must be hashed too, or it would share a dump file with the
+    /// generated name (in any letter case, for case-insensitive filesystems).
+    #[test]
+    fn safe_task_filename_reserves_generated_hash_suffix() {
+        let generated = safe_task_filename("test:unit");
+        assert!(has_generated_suffix(&generated));
+
+        let alias = safe_task_filename(&generated);
+        assert_ne!(generated, alias);
+        assert!(alias.len() <= MAX_TASK_FILENAME_BYTES);
+        assert!(has_generated_suffix(&alias));
+
+        // Case variants of the suffix would collide on a case-insensitive fs.
+        let upper = generated.to_ascii_uppercase();
+        assert_ne!(generated, safe_task_filename(&upper));
+
+        // A literal matching the syntax is not kept verbatim and keeps the
+        // safe-character and length guarantees.
+        let literal = format!("test_unit-{}", "a".repeat(16));
+        let file = safe_task_filename(&literal);
+        assert_ne!(literal, file);
+        assert!(file.len() <= MAX_TASK_FILENAME_BYTES);
+        assert!(
+            file.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')),
+            "only safe chars remain: {file}"
+        );
     }
 
     /// A very long (repo-controlled) task name must still produce a writable

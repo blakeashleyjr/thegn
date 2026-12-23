@@ -48,17 +48,26 @@ fn lead_target(verb: Verb, body: &Value) -> String {
 }
 
 /// The user-level view topic whose data a Lead-surface verb returns, if any.
-/// `notifications.list` is the inbox itself and `overview.get` folds the same
-/// rows into its attention list, so a pairing needs the `notifications` topic
-/// for either, exactly as `views.get notifications` does.
+/// For an ordinary pairing, `notifications.list` is the inbox itself and
+/// `overview.get` folds the same rows into its attention list, so the pairing
+/// needs the `notifications` topic for either, exactly as
+/// `views.get notifications` does. A paired device's filtered `overview.get`
+/// is exempt (see `inbox_refused`); its `notifications.list` is not.
 const INBOX_TOPIC: &str = "notifications";
 
 /// Whether `ctx` may not call `verb` because it would read the notification
 /// inbox without the pairing's `--allow-topic notifications` grant. The local
 /// OWNER and the Lead (confined by design, never topic-scoped) are exempt; an
 /// in-process dispatch admitted for a remote sender is neither.
+///
+/// A paired device's `overview.get` is exempt too: its reply is rebuilt from
+/// the policy's own worktrees alone and carries no inbox row, so there is
+/// nothing for the topic to guard. Without this the default phone policy
+/// names a capability that every phone is refused.
 fn inbox_refused(verb: Verb, ctx: &super::auth::AuthCtx) -> bool {
+    let device_filtered = verb == Verb::OverviewGet && ctx.device.is_some();
     matches!(verb, Verb::NotificationsList | Verb::OverviewGet)
+        && !device_filtered
         && !ctx.is_local_owner()
         && !ctx.lead_confined
         && !ctx.allows_user_topic(INBOX_TOPIC)
@@ -102,7 +111,9 @@ async fn lead_post(
     if !body.is_object() {
         return bad_request("request body must be a JSON object");
     }
-    if verb == Verb::OverviewGet && let Some(device) = &ctx.device {
+    if verb == Verb::OverviewGet
+        && let Some(device) = &ctx.device
+    {
         let mut request_body = body;
         if let Some(object) = request_body.as_object_mut() {
             drop(object.remove("workspace"));
@@ -119,6 +130,31 @@ async fn lead_post(
                 limit,
             ))
             .into_response(),
+            Err(error) => error.into_response(),
+        };
+    }
+    if verb == Verb::ApprovalsList
+        && let Some(device) = &ctx.device
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct DeviceListRequest {
+            #[serde(default)] limit: Option<usize>,
+            #[serde(default)] issue_id: Option<String>,
+        }
+        let request: DeviceListRequest = match serde_json::from_value(body) {
+            Ok(request) => request,
+            Err(error) => return bad_request(&error.to_string()),
+        };
+        let limit = request.limit.unwrap_or(50).clamp(1, thegn_core::approval_request::MAX_LIST_LIMIT);
+        let mut full = serde_json::json!({"worktrees": device.policy.worktrees});
+        if let (Some(issue_id), Some(object)) = (request.issue_id, full.as_object_mut()) {
+            object.insert("issue_id".into(), Value::String(issue_id));
+        }
+        full["limit"] = serde_json::json!(thegn_core::approval_request::MAX_LIST_LIMIT);
+        return match state.api.approvals_list(full).await {
+            Ok(reply) => axum::Json(filter_approvals_for_device(&device.policy, reply, limit))
+                .into_response(),
             Err(error) => error.into_response(),
         };
     }
@@ -166,6 +202,110 @@ lead_handlers!(
     (automations_halt, AutomationsHalt, automations_halt),
 );
 
+/// `approvals.answer` is restricted to paired devices and binds attribution
+/// from the verified token, never from caller supplied JSON.
+pub(super) async fn approvals_answer(
+    State(state): State<ControlState>,
+    headers: RequestAuth,
+    body: axum::Json<Value>,
+) -> Response {
+    let target = body.0.get("notification_id").and_then(Value::as_i64)
+        .map_or_else(|| "notification:unknown".into(), |id| format!("notification:{id}"));
+    let ctx = match authed_target(&state, &headers, Verb::ApprovalsAnswer, &target).await {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
+    if RouteToHostTokenBinding::parse_label(&ctx.label).is_some() {
+        return ControlError::FailedPrecondition("confined token".into()).into_response();
+    }
+    let Some(device) = &ctx.device else {
+        return ControlError::FailedPrecondition(
+            "approvals.answer is for paired devices; use approvals.resolve or the push inbox".into(),
+        ).into_response();
+    };
+    let answer: thegn_core::approval_request::ApprovalAnswer = match serde_json::from_value(body.0.clone()) {
+        Ok(answer) => answer,
+        Err(error) => return ControlError::InvalidArgument(error.to_string()).into_response(),
+    };
+    let pending = match state
+        .api
+        .approvals_list(
+            serde_json::json!({ "limit": thegn_core::approval_request::MAX_LIST_LIMIT, "worktrees": device.policy.worktrees }),
+        )
+        .await
+    {
+        Ok(reply) => reply["pending"].as_array().cloned().unwrap_or_default(),
+        Err(error) => return error.into_response(),
+    };
+    let Some(row) = pending
+        .iter()
+        .find(|row| row["notification_id"].as_i64() == Some(answer.notification_id))
+    else {
+        return ControlError::NotFound(format!(
+            "no pending approval with id {}",
+            answer.notification_id
+        ))
+        .into_response();
+    };
+    if row["description"].as_str().is_none_or(str::is_empty) {
+        return ControlError::FailedPrecondition("approval request is unverified".into()).into_response();
+    }
+    let worktree = row["worktree"].as_str();
+    let facts = thegn_core::device_policy::TargetFacts {
+        verb: Verb::ApprovalsAnswer,
+        worktree,
+        is_agent_pane: false,
+        wait_uses_regex: false,
+    };
+    if let Err(refusal) = thegn_core::device_policy::check_target(&device.policy, &facts) {
+        super::http::audit_device_refusal(
+            &ctx.pairing_id,
+            &ctx.label,
+            Verb::ApprovalsAnswer,
+            &target,
+        );
+        return super::http::error_json(
+            axum::http::StatusCode::FORBIDDEN,
+            super::ControlErrorCode::NoScope,
+            &refusal.to_string(),
+        );
+    }
+    super::http::audit_lead_allowed(&ctx.pairing_id, &ctx.label, Verb::ApprovalsAnswer, &target);
+    match state
+        .api
+        .approvals_answer(body.0, format!("device:{}", ctx.pairing_id), device.policy.worktrees.clone())
+        .await
+    {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// Keep approval history private to devices and filter pending requests by
+/// registered worktree before applying the device's requested limit.
+fn filter_approvals_for_device(
+    policy: &thegn_core::device_policy::DevicePolicy,
+    mut reply: Value,
+    limit: usize,
+) -> Value {
+    reply["approvals"] = serde_json::json!([]);
+    let pending = reply["pending"].as_array().cloned().unwrap_or_default();
+    reply["pending"] = Value::Array(
+        pending
+            .into_iter()
+            .filter(|row| {
+                row["worktree"]
+                    .as_str()
+                    .is_some_and(|worktree| {
+                        thegn_core::device_policy::allows_worktree(policy, worktree)
+                    })
+            })
+            .take(limit)
+            .collect(),
+    );
+    reply
+}
+
 /// `mcp_proxy.profile_env` (THE-2222). Read scope; a Lead-confined caller
 /// passes the transport as [`thegn_core::lead_confine::RequestShape::DaemonGated`]
 /// and the daemon decides from [`ProfileEnvCaller`], which is built here from
@@ -210,7 +350,7 @@ fn profile_env_caller(ctx: &super::auth::AuthCtx) -> ProfileEnvCaller {
 
 #[cfg(test)]
 mod tests {
-    use super::{inbox_refused, lead_target, profile_env_caller};
+    use super::{filter_approvals_for_device, inbox_refused, lead_target, profile_env_caller};
     use crate::control::auth::AuthCtx;
     use thegn_core::control::{ScopeSet, Verb};
 
@@ -253,6 +393,19 @@ mod tests {
             Verb::ProducersStatus,
             &pairing("phone", false, &[])
         ));
+    }
+
+    /// A device's overview is rebuilt without any inbox row, so the topic
+    /// gate does not apply to it; the inbox itself stays gated.
+    #[test]
+    fn a_device_overview_needs_no_notifications_topic_but_its_inbox_does() {
+        let mut device = pairing("phone", false, &[]);
+        device.device = Some(crate::control::auth::DeviceCtx {
+            policy: thegn_core::device_policy::DevicePolicy::phone_default(["/work"]),
+            bound_peer: Some("device-peer".into()),
+        });
+        assert!(!inbox_refused(Verb::OverviewGet, &device));
+        assert!(inbox_refused(Verb::NotificationsList, &device));
     }
 
     fn verb_capability(verb: Verb) -> &'static str {
@@ -317,5 +470,22 @@ mod tests {
         assert_eq!(lead_target(Verb::OverviewGet, &json!({ "name": "r" })), "");
         assert_eq!(lead_target(Verb::NotificationsList, &json!([])), "");
         assert_eq!(lead_target(Verb::MergeDrain, &json!({ "worktree": 3 })), "");
+    }
+
+    #[test]
+    fn filter_approvals_for_device_filters_trailing_slashes_before_limit() {
+        let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work/"]);
+        let reply = json!({
+            "approvals": [{"issue_id":"history"}],
+            "pending": [
+                {"notification_id":1,"worktree":"/other"},
+                {"notification_id":2,"worktree":"/work"},
+                {"notification_id":3,"worktree":"/work/"}
+            ]
+        });
+        let filtered = filter_approvals_for_device(&policy, reply, 1);
+        assert_eq!(filtered["approvals"], json!([]));
+        assert_eq!(filtered["pending"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["pending"][0]["notification_id"], 2);
     }
 }

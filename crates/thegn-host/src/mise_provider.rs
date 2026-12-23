@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use termwiz::terminal::TerminalWaker;
@@ -40,6 +40,9 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_OUTPUT: usize = 1024 * 1024;
 const TARGET_DETECT_TIMEOUT: Duration = Duration::from_secs(60);
 const MISSING_TOOLS_DIAGNOSTICS_VERSION: u8 = 1;
+/// How long a failed missing-tool diagnostics query suppresses retries for the
+/// same config identity.
+const MISSING_TOOLS_RETRY_DELAY: Duration = Duration::from_secs(300);
 const REMOTE_SHIMS_SCRIPT: &str = r#"
 case "${MISE_DATA_DIR:-}" in
   /*) data="$MISE_DATA_DIR" ;;
@@ -160,6 +163,20 @@ fn remote_cache_path(worktree: &str, loc: &GitLoc) -> PathBuf {
     cache_dir().join(format!("remote-{}.json", remote_cache_key(worktree, loc)))
 }
 
+/// Earliest instant a failed missing-tool query may be retried, per identity.
+fn diag_retry_after() -> &'static Mutex<BTreeMap<String, Instant>> {
+    static RETRY: OnceLock<Mutex<BTreeMap<String, Instant>>> = OnceLock::new();
+    RETRY.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn diag_backoff_active(hash: &str, now: Instant) -> bool {
+    diag_retry_after()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(hash).copied())
+        .is_some_and(|until| now < until)
+}
+
 fn in_flight() -> &'static Mutex<BTreeSet<String>> {
     static KEYS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
     KEYS.get_or_init(|| Mutex::new(BTreeSet::new()))
@@ -203,21 +220,47 @@ fn selected_mise_env() -> Result<Vec<String>, String> {
     .map_err(|_| "MISE_ENV contains an unsupported profile selector".to_string())
 }
 
-fn config_set(worktree: &Path) -> (DetectedToolchainFiles, Option<ConfigSetIdentity>) {
+/// One local detection pass: the worktree's requirements, whether the
+/// ambient `MISE_ENV` selector is valid, and the config-set identity (which
+/// reads and hashes every declaration file).
+struct LocalConfigSet {
+    requirements: EnvRequirements,
+    mise_env_valid: bool,
+    identity: Option<ConfigSetIdentity>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOCAL_CONFIG_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CACHE_RECORD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SHIMS_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn local_config_set(worktree: &Path) -> LocalConfigSet {
+    #[cfg(test)]
+    LOCAL_CONFIG_SCANS.with(|scans| scans.set(scans.get() + 1));
     let raw_mise_env = std::env::var("MISE_ENV").ok();
     let mise_env =
         thegn_core::toolchain_activation::parse_mise_env_selection(raw_mise_env.as_deref()).ok();
-    let detected = thegn_core::envplan::detect_with_mise_env(worktree, raw_mise_env.as_deref())
-        .toolchain_files;
+    let requirements = thegn_core::envplan::detect_with_mise_env(worktree, raw_mise_env.as_deref());
     let identity = mise_env.as_ref().and_then(|mise_env| {
         config_set_identity_with_mise_env(
             &worktree.to_string_lossy(),
             worktree,
-            &detected,
+            &requirements.toolchain_files,
             mise_env,
         )
     });
-    (detected, identity)
+    LocalConfigSet {
+        requirements,
+        mise_env_valid: mise_env.is_some(),
+        identity,
+    }
+}
+
+fn config_set(worktree: &Path) -> (DetectedToolchainFiles, Option<ConfigSetIdentity>) {
+    let scan = local_config_set(worktree);
+    (scan.requirements.toolchain_files, scan.identity)
 }
 
 fn policy(cfg: &Config, approved: bool) -> ActivationPolicy {
@@ -244,7 +287,23 @@ pub(crate) fn pending_request(
         return None;
     }
     let (_, identity) = config_set(worktree);
-    let request = mise_env_request(&identity?);
+    pending_for_identity(cfg, identity.as_ref(), approved)
+}
+
+/// [`pending_request`] for an identity the caller already scanned, so one
+/// launch or hydration reads and hashes the declaration files once.
+fn pending_for_identity(
+    cfg: &Config,
+    identity: Option<&ConfigSetIdentity>,
+    approved: &[String],
+) -> Option<GatedRequest> {
+    if !matches!(
+        cfg.toolchain.mise.inject,
+        MiseInject::Auto | MiseInject::Env
+    ) {
+        return None;
+    }
+    let request = mise_env_request(identity?);
     (!repo_trust::is_approved(&request, approved)).then_some(request)
 }
 
@@ -347,6 +406,8 @@ fn resolve_remote_cache_sync(
 }
 
 fn shims_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    SHIMS_LOOKUPS.with(|n| n.set(n.get() + 1));
     let shims = shims_candidate(&|key| std::env::var_os(key))?;
     shims.is_dir().then_some(shims)
 }
@@ -549,6 +610,8 @@ fn cached_layer(layer: Option<CachedLayer>) -> Option<ActivationLayer> {
 }
 
 fn read_cache_record(identity: &ConfigSetIdentity) -> Option<CachedActivation> {
+    #[cfg(test)]
+    CACHE_RECORD_READS.with(|n| n.set(n.get() + 1));
     let path = cache_path(identity);
     if !crate::platform::is_owner_only(&path) {
         return None;
@@ -845,8 +908,8 @@ pub(crate) fn install(cfg: &Config, worktree: &Path, repo_root: &Path) -> Result
         .ok_or_else(|| "toolchain install failed".into())
 }
 
-fn read_cache(identity: &ConfigSetIdentity) -> Option<ActivationLayer> {
-    let cached = read_cache_record(identity)?;
+/// The launch layer of a successful record; a degraded record has none.
+fn ready_layer(cached: CachedActivation) -> Option<ActivationLayer> {
     cached
         .reason
         .is_none()
@@ -1105,6 +1168,9 @@ fn prewarm(worktree: &Path, identity: &ConfigSetIdentity) {
 }
 
 fn refresh_missing_tools_off_loop(worktree: &Path, identity: &ConfigSetIdentity) {
+    if diag_backoff_active(&identity.hash, Instant::now()) {
+        return;
+    }
     let Ok(mut keys) = in_flight().lock() else {
         return;
     };
@@ -1117,27 +1183,8 @@ fn refresh_missing_tools_off_loop(worktree: &Path, identity: &ConfigSetIdentity)
     let thread_key = key.clone();
     if thegn_core::thread_name::try_spawn_named("thegn-mise-diag", move || {
         crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
-        let refreshed = read_cache_record(&identity).filter(|cached| {
-            cached.reason.is_none() && missing_tools_diagnostics_stale(cached)
-        });
-        if let Some(cached) = refreshed
-            && let Ok(raw) = run_info(
-                &worktree,
-                &["ls", "--missing", "--json"],
-                Duration::from_secs(5),
-            )
-        {
-            let layer = ActivationLayer::ready(ORIGIN, cached.path_entries, cached.env);
-            if let Err(reason) = write_cache(
-                &identity,
-                Some(layer),
-                parse_missing_tools(&raw),
-                cached.reason,
-            ) {
-                tracing::debug!(target: "thegn::toolchain", %reason, "toolchain diagnostics cache refresh failed");
-            } else {
-                pulse_refresh();
-            }
+        if refresh_missing_tools_now(&worktree, &identity) {
+            pulse_refresh();
         }
         if let Ok(mut keys) = in_flight().lock() {
             keys.remove(&thread_key);
@@ -1146,6 +1193,62 @@ fn refresh_missing_tools_off_loop(worktree: &Path, identity: &ConfigSetIdentity)
     .is_err()
     {
         keys.remove(&key);
+    }
+}
+
+/// Re-query the missing-tool names of a successful record whose diagnostics
+/// predate the current format. A failed query leaves the record (and the
+/// names it already knows) untouched and suppresses retries for this identity
+/// for `MISSING_TOOLS_RETRY_DELAY`, so hydration ticks and launches do not
+/// respawn it; a successful query stamps the current version.
+fn refresh_missing_tools_now(worktree: &Path, identity: &ConfigSetIdentity) -> bool {
+    refresh_missing_tools_with(identity, Instant::now(), || {
+        run_info(
+            worktree,
+            &["ls", "--missing", "--json"],
+            Duration::from_secs(5),
+        )
+    })
+}
+
+fn refresh_missing_tools_with(
+    identity: &ConfigSetIdentity,
+    now: Instant,
+    query: impl FnOnce() -> Result<String, String>,
+) -> bool {
+    if diag_backoff_active(&identity.hash, now) {
+        return false;
+    }
+    let Some(cached) = read_cache_record(identity)
+        .filter(|cached| cached.reason.is_none() && missing_tools_diagnostics_stale(cached))
+    else {
+        return false;
+    };
+    let raw = match query() {
+        Ok(raw) => raw,
+        Err(reason) => {
+            if let Ok(mut map) = diag_retry_after().lock() {
+                map.insert(identity.hash.clone(), now + MISSING_TOOLS_RETRY_DELAY);
+            }
+            tracing::debug!(target: "thegn::toolchain", %reason, "toolchain diagnostics query failed; will retry later");
+            return false;
+        }
+    };
+    if let Ok(mut map) = diag_retry_after().lock() {
+        map.remove(&identity.hash);
+    }
+    let layer = ActivationLayer::ready(ORIGIN, cached.path_entries, cached.env);
+    match write_cache(
+        identity,
+        Some(layer),
+        parse_missing_tools(&raw),
+        cached.reason,
+    ) {
+        Ok(()) => true,
+        Err(reason) => {
+            tracing::debug!(target: "thegn::toolchain", %reason, "toolchain diagnostics cache refresh failed");
+            false
+        }
     }
 }
 
@@ -1359,23 +1462,19 @@ pub(crate) fn activation_for_launch(
     // registry placeholder on this host). Never inspect that host path to
     // derive a mise trust decision; the remote target must provide its own
     // detection/identity through the provider boundary.
-    let raw_mise_env = std::env::var("MISE_ENV").ok();
-    let mise_env =
-        thegn_core::toolchain_activation::parse_mise_env_selection(raw_mise_env.as_deref());
-    let approved = mise_env.is_ok()
-        && pending_request(cfg, Path::new(worktree), repo_root, &approved).is_none();
-    let requirements =
-        thegn_core::envplan::detect_with_mise_env(Path::new(worktree), raw_mise_env.as_deref());
-    let detected = requirements.toolchain_files.clone();
-    let identity = mise_env.as_ref().ok().and_then(|mise_env| {
-        config_set_identity_with_mise_env(worktree, Path::new(worktree), &detected, mise_env)
-    });
+    // One scan serves the trust check and the cache key, so the declaration
+    // files are read and hashed once per launch.
+    let scan = local_config_set(Path::new(worktree));
+    let approved = scan.mise_env_valid
+        && pending_for_identity(cfg, scan.identity.as_ref(), &approved).is_none();
+    let detected = scan.requirements.toolchain_files;
+    let identity = scan.identity;
     let desired = policy(cfg, approved);
-    let stale_diagnostics = identity
+    let record = identity.as_ref().and_then(read_cache_record);
+    let stale_diagnostics = record
         .as_ref()
-        .and_then(read_cache_record)
-        .is_some_and(|record| record.reason.is_none() && missing_tools_diagnostics_stale(&record));
-    let cached = identity.as_ref().and_then(read_cache);
+        .is_some_and(|record| record.reason.is_none() && missing_tools_diagnostics_stale(record));
+    let cached = record.and_then(ready_layer);
     if desired == ActivationPolicy::Environment
         && approved
         && let Some(identity) = &identity
@@ -1475,24 +1574,20 @@ pub(crate) fn status(
             missing_tools: cached.missing_tools,
         };
     }
-    let raw_mise_env = std::env::var("MISE_ENV").ok();
-    let mise_env =
-        thegn_core::toolchain_activation::parse_mise_env_selection(raw_mise_env.as_deref());
-    let requirements = thegn_core::envplan::detect_with_mise_env(worktree, raw_mise_env.as_deref());
-    let identity = mise_env.ok().and_then(|mise_env| {
-        config_set_identity_with_mise_env(
-            &worktree.to_string_lossy(),
-            worktree,
-            &requirements.toolchain_files,
-            &mise_env,
-        )
-    });
+    // Hydration calls this every refresh: scan (read + hash) the declaration
+    // files once for both the trust check and the cache key.
+    let LocalConfigSet {
+        requirements,
+        mise_env_valid,
+        identity,
+    } = local_config_set(worktree);
     let approved = db
         .map(|db| approvals_for(Some(db), repo_root))
         .unwrap_or_default();
-    let pending = selected_mise_env().is_err()
-        || pending_request(cfg, worktree, repo_root, &approved).is_some();
+    let pending =
+        !mise_env_valid || pending_for_identity(cfg, identity.as_ref(), &approved).is_some();
     let mode = cfg.toolchain.mise.inject.as_str().to_string();
+    let shims = shims_dir();
     let cached = identity.as_ref().and_then(read_cache_record);
     if !pending
         && let Some(identity) = &identity
@@ -1510,7 +1605,7 @@ pub(crate) fn status(
         "missing-binary"
     } else if pending {
         "pending-trust"
-    } else if shims_dir().is_none() {
+    } else if shims.is_none() {
         "missing-shims"
     } else if cached.as_ref().is_some_and(|cache| cache.reason.is_some()) {
         "degraded"
@@ -1530,7 +1625,7 @@ pub(crate) fn status(
         inject: mode,
         state: state.into(),
         files: requirements.toolchain_files.all_files(),
-        shims: shims_dir().map(|p| p.display().to_string()),
+        shims: shims.map(|p| p.display().to_string()),
         reason: cached
             .as_ref()
             .and_then(|cache| cache.reason.clone())
@@ -1850,6 +1945,120 @@ mod tests {
             64,
         );
         assert!(missing.unwrap_err().contains("start"));
+    }
+
+    /// Regression: a failed `mise ls --missing` query must keep the cached
+    /// names and stay retryable, but not respawn on every hydration tick.
+    #[test]
+    fn failed_missing_tools_refresh_keeps_cache_and_retries_after_the_delay() {
+        let _state = crate::testenv::IsolatedState::new();
+        let identity = ConfigSetIdentity {
+            hash: "stale-diagnostics".into(),
+            files: vec!["mise.toml".into()],
+        };
+        let layer = ActivationLayer::ready(ORIGIN, vec!["/shim".into()], vec![]);
+        write_cache(&identity, Some(layer), vec!["node".into()], None).unwrap();
+        let path = cache_path(&identity);
+        let mut record =
+            serde_json::from_str::<CachedActivation>(&std::fs::read_to_string(&path).unwrap())
+                .unwrap();
+        record.missing_tools_version = 0;
+        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert!(missing_tools_diagnostics_stale(
+            &read_cache_record(&identity).unwrap()
+        ));
+
+        let now = Instant::now();
+        let queries = std::cell::Cell::new(0);
+        let fail = || {
+            queries.set(queries.get() + 1);
+            Err::<String, String>("timed out".into())
+        };
+        assert!(!refresh_missing_tools_with(&identity, now, fail));
+        let kept = read_cache_record(&identity).unwrap();
+        assert!(missing_tools_diagnostics_stale(&kept));
+        assert_eq!(kept.missing_tools, vec!["node"]);
+        assert!(kept.reason.is_none());
+
+        assert!(!refresh_missing_tools_with(&identity, now, fail));
+        assert_eq!(queries.get(), 1, "an immediate retry is suppressed");
+
+        let later = now + MISSING_TOOLS_RETRY_DELAY + Duration::from_secs(1);
+        assert!(refresh_missing_tools_with(&identity, later, || {
+            queries.set(queries.get() + 1);
+            Ok(r#"[{"name":"python","installed":false}]"#.to_string())
+        }));
+        assert_eq!(queries.get(), 2);
+        let refreshed = read_cache_record(&identity).unwrap();
+        assert!(!missing_tools_diagnostics_stale(&refreshed));
+        assert_eq!(refreshed.missing_tools, vec!["python"]);
+        assert_eq!(refreshed.path_entries, vec!["/shim"]);
+    }
+
+    /// Regression: hydration's status and the launch plan each read and
+    /// hashed the declaration files twice (once for the trust check, once
+    /// for the cache key).
+    #[test]
+    fn status_and_launch_scan_the_config_set_once() {
+        let _state = crate::testenv::IsolatedState::with_env_unset(&[], &["MISE_ENV"]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mise.toml"), "[tools]\nnode='20'\n").unwrap();
+        let cfg = Config::default();
+        let scans = || LOCAL_CONFIG_SCANS.with(std::cell::Cell::get);
+
+        let before = scans();
+        let status = status(&cfg, dir.path(), dir.path(), None);
+        assert_eq!(scans() - before, 1);
+        assert_eq!(status.trust, "pending");
+        assert_eq!(status.files, vec!["mise.toml"]);
+
+        let worktree = dir.path().to_string_lossy().into_owned();
+        let before = scans();
+        activation_for_launch(
+            &cfg,
+            &worktree,
+            dir.path(),
+            &GitLoc::Local(dir.path().to_path_buf()),
+            &ResolvedEnv::default(),
+            None,
+            None,
+        );
+        assert_eq!(scans() - before, 1);
+    }
+
+    /// Regression: with a cache record present, status and launch each read
+    /// the record and look up the shims directory exactly once.
+    #[test]
+    fn status_and_launch_read_the_record_and_shims_once() {
+        let _state = crate::testenv::IsolatedState::with_env_unset(&[], &["MISE_ENV"]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mise.toml"), "[tools]\nnode='20'\n").unwrap();
+        let (_, identity) = config_set(dir.path());
+        let identity = identity.unwrap();
+        let layer = ActivationLayer::ready(ORIGIN, vec!["/shim".into()], vec![]);
+        write_cache(&identity, Some(layer), Vec::new(), None).unwrap();
+        let cfg = Config::default();
+        let reads = || CACHE_RECORD_READS.with(std::cell::Cell::get);
+        let shims = || SHIMS_LOOKUPS.with(std::cell::Cell::get);
+
+        let (r0, s0) = (reads(), shims());
+        status(&cfg, dir.path(), dir.path(), None);
+        assert_eq!(reads() - r0, 1);
+        assert_eq!(shims() - s0, 1);
+
+        let worktree = dir.path().to_string_lossy().into_owned();
+        let (r0, s0) = (reads(), shims());
+        activation_for_launch(
+            &cfg,
+            &worktree,
+            dir.path(),
+            &GitLoc::Local(dir.path().to_path_buf()),
+            &ResolvedEnv::default(),
+            None,
+            None,
+        );
+        assert_eq!(reads() - r0, 1);
+        assert_eq!(shims() - s0, 1);
     }
 
     #[test]

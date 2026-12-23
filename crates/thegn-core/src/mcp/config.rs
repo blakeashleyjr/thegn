@@ -303,8 +303,13 @@ pub fn validate_server_names(servers: &BTreeMap<String, McpServerConfig>) -> Vec
         .collect()
 }
 
-/// The full launch argv (`command` then `args`).
+/// The full launch argv (`command` then `args`). Empty when `command` is
+/// empty: `args` are only ever appended to a command, never promoted to the
+/// program, so an args-only declaration has no launch command.
 pub fn launch_argv(cfg: &McpServerConfig) -> Vec<String> {
+    if cfg.command.is_empty() {
+        return Vec::new();
+    }
     let mut argv = cfg.command.clone();
     argv.extend(cfg.args.iter().cloned());
     argv
@@ -438,6 +443,20 @@ mod tests {
         assert_eq!(obj["git"]["env"]["TOKEN"], "x");
     }
 
+    /// Regression: a server declared with `args` but no `command` emitted its
+    /// first argument as the program (`"command": "--repo"`), although such a
+    /// server has no launch command and must be skipped.
+    #[test]
+    fn args_without_command_are_never_promoted_to_the_program() {
+        let args_only = McpServerConfig {
+            args: vec!["--repo".into(), ".".into()],
+            ..Default::default()
+        };
+        assert!(launch_argv(&args_only).is_empty());
+        let servers = BTreeMap::from([("git".to_string(), args_only)]);
+        assert_eq!(settings_block(&servers), serde_json::json!({}));
+    }
+
     #[test]
     fn empty_servers_empty_block() {
         let block = settings_block(&BTreeMap::new());
@@ -480,6 +499,7 @@ mod tests {
         });
         let servers: BTreeMap<String, McpServerConfig> = [
             ("-worker", source.clone()),
+            ("_worker", source.clone()),
             ("worker/ops", source),
             ("ops/docs", None),
         ]
@@ -496,9 +516,13 @@ mod tests {
         })
         .collect();
         let errs = validate_server_names(&servers);
-        assert_eq!(errs.len(), 2, "{errs:?}");
+        assert_eq!(errs.len(), 3, "{errs:?}");
         assert!(
             errs.iter().any(|error| error.contains("-worker")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter().any(|error| error.contains("_worker")),
             "{errs:?}"
         );
         assert!(

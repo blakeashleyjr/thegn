@@ -16,6 +16,7 @@
 //! `event:`/`data:` framing is not. The reconnect/`since=` resume semantics are
 //! identical.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -72,19 +73,37 @@ fn parse_raw(line: &str) -> Option<RawLine> {
 
 /// Decode one complete line at `offset` without moving the unconsumed bytes.
 /// The length check happens before decoding so a huge frame cannot bypass the
-/// limit by including its newline in the same network chunk.
-fn complete_line(buf: &[u8], offset: usize) -> Result<Option<(usize, String)>, ()> {
-    let Some(relative_end) = buf[offset..].iter().position(|&byte| byte == b'\n') else {
+/// limit by including its newline in the same network chunk. Valid UTF-8 is
+/// borrowed from `buf` instead of copied into a fresh string.
+#[cfg(test)]
+fn complete_line(buf: &[u8], offset: usize) -> Result<Option<(usize, Cow<'_, str>)>, ()> {
+    let mut scan_from = offset;
+    complete_line_from(buf, offset, &mut scan_from)
+}
+
+/// Like `complete_line`, but starts the newline search at `scan_from` and
+/// advances it past the result. Keeping the cursor across chunks means a
+/// partial line split over many reads is scanned once, not from byte zero on
+/// every chunk.
+fn complete_line_from<'a>(
+    buf: &'a [u8],
+    offset: usize,
+    scan_from: &mut usize,
+) -> Result<Option<(usize, Cow<'a, str>)>, ()> {
+    let from = offset.max(*scan_from);
+    let Some(relative_end) = buf
+        .get(from..)
+        .and_then(|rest| rest.iter().position(|&byte| byte == b'\n'))
+    else {
+        *scan_from = buf.len();
         return Ok(None);
     };
-    let end = offset + relative_end + 1;
+    let end = from + relative_end + 1;
+    *scan_from = end;
     if end - offset > MAX_LINE_BYTES {
         return Err(());
     }
-    Ok(Some((
-        end,
-        String::from_utf8_lossy(&buf[offset..end]).into_owned(),
-    )))
+    Ok(Some((end, String::from_utf8_lossy(&buf[offset..end]))))
 }
 
 /// Apply one stream line to the resume point and return a delivered message
@@ -199,6 +218,7 @@ impl NtfySubscriber {
     ) -> ConsumeEnd {
         let mut stream = resp.bytes_stream();
         let mut buf: Vec<u8> = Vec::new();
+        let mut scan_from = 0;
         loop {
             let chunk = tokio::select! {
                 _ = shutdown.notified() => return ConsumeEnd::Shutdown,
@@ -215,17 +235,18 @@ impl NtfySubscriber {
             // channel backpressure applies without allocating a batch of lines.
             let mut consumed = 0;
             loop {
-                let framed = match complete_line(&buf, consumed) {
-                    Ok(Some(framed)) => framed,
+                let message = match complete_line_from(&buf, consumed, &mut scan_from) {
+                    Ok(Some((end, line))) => {
+                        consumed = end;
+                        apply_line(&line, since)
+                    }
                     Ok(None) => break,
                     Err(()) => {
                         tracing::warn!(target: "thegn::push", "inbox stream line exceeded 1 MiB; resetting connection");
                         return ConsumeEnd::Ended;
                     }
                 };
-                let (end, line) = framed;
-                consumed = end;
-                if let Some(message) = apply_line(&line, since)
+                if let Some(message) = message
                     && tx.send(message).await.is_err()
                 {
                     // The inbox loop is gone — nothing left to feed.
@@ -241,6 +262,7 @@ impl NtfySubscriber {
                 let remaining = buf.len() - consumed;
                 buf.copy_within(consumed.., 0);
                 buf.truncate(remaining);
+                scan_from = scan_from.saturating_sub(consumed);
             }
         }
     }
@@ -291,6 +313,44 @@ mod tests {
     }
 
     #[test]
+    fn valid_utf8_line_is_borrowed_from_the_buffer() {
+        let buf = b"{\"event\":\"open\"}\n";
+        let (end, line) = complete_line(buf, 0).unwrap().unwrap();
+        assert_eq!(end, buf.len());
+        assert!(matches!(line, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn partial_line_scan_cursor_skips_already_scanned_prefix() {
+        let mut buf = b"partial".to_vec();
+        let mut scan_from = 0;
+        assert!(
+            complete_line_from(&buf, 0, &mut scan_from)
+                .unwrap()
+                .is_none(),
+            "no newline yet"
+        );
+        assert_eq!(scan_from, buf.len());
+        buf.extend_from_slice(b" line\n");
+        let (end, line) = complete_line_from(&buf, 0, &mut scan_from)
+            .unwrap()
+            .expect("extended partial line completes");
+        assert_eq!(end, buf.len());
+        assert_eq!(line, "partial line\n");
+        assert_eq!(scan_from, buf.len());
+
+        // Starting at the cursor skips the earlier newline before `scan_from`;
+        // rescanning from offset zero would return "old\n" instead.
+        let tail = b"old\ntail\n";
+        let mut scan_from = 4;
+        let (end, line) = complete_line_from(tail, 0, &mut scan_from)
+            .unwrap()
+            .expect("newline after the cursor");
+        assert_eq!(end, tail.len());
+        assert_eq!(line, "old\ntail\n");
+    }
+
+    #[test]
     fn frames_multiple_lines_and_keeps_partial_tail_without_front_draining() {
         let mut buf = b"{\"event\":\"open\"}\n{\"event\":\"message\"}\npartial".to_vec();
         let (first_end, first) = complete_line(&buf, 0).unwrap().unwrap();
@@ -336,6 +396,72 @@ mod tests {
             s.stream_url(Some(123)),
             "https://ntfy.sh/cmd/json?since=123"
         );
+    }
+
+    #[tokio::test]
+    async fn consume_rebases_scan_cursor_after_compacting_a_partial_line() {
+        use axum::body::Body;
+        use axum::http::Response;
+        use axum::routing::get;
+        use futures_util::StreamExt;
+        use std::convert::Infallible;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().route(
+                    "/t/json",
+                    get(|| async {
+                        let first = futures_util::stream::once(async {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            Ok::<_, Infallible>(axum::body::Bytes::from(
+                                [
+                                    &b"{\"event\":\"message\",\"time\":1,\"message\":\"a\"}\n"[..],
+                                    &b"{\"event\":\"message\",\"time\":2,\"message\":\"b"[..],
+                                ]
+                                .concat(),
+                            ))
+                        });
+                        let second = futures_util::stream::once(async {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            Ok::<_, Infallible>(axum::body::Bytes::from_static(b"\"}\n"))
+                        });
+                        Response::builder()
+                            .status(axum::http::StatusCode::OK)
+                            .body(Body::from_stream(first.chain(second)))
+                            .unwrap()
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        let subscriber = NtfySubscriber::new(&format!("http://{address}"), "t", None);
+        let (tx, mut rx) = mpsc::channel(4);
+        let shutdown = Arc::new(Notify::new());
+        let task = tokio::spawn({
+            let shutdown = Arc::clone(&shutdown);
+            async move { subscriber.run(tx, shutdown).await }
+        });
+
+        let first = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("subscriber should deliver the complete first line")
+            .expect("channel stays open until shutdown");
+        let second = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("subscriber should deliver the line completed after compaction")
+            .expect("channel stays open until shutdown");
+        assert_eq!(first, "a");
+        assert_eq!(second, "b");
+        shutdown.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("subscriber shuts down")
+            .unwrap();
+        server.abort();
     }
 
     #[tokio::test]

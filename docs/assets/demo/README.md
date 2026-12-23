@@ -2,16 +2,20 @@
 
 This is the launch-ready `storm` theme set for README, landing-page, and social
 reuse. Every still is 1280×720; `social-preview.png` is 1280×640 for GitHub's
-social-preview upload. The fixture content is synthetic (`atlas`,
-`feature/review-pane`, and `docs-refresh`) and contains no user paths, names,
-emails, hostnames, tokens, or live repository data.
+social-preview upload. The PNG fixture content is synthetic (`atlas`,
+`feature/review-pane`, and `docs-refresh`).
 
-Each file below received a visual review for personal data and a PNG metadata
-review; no personal data or ancillary PNG metadata was found. The checker binds
-that review to the exact exported bytes by verifying each SHA-256 digest,
-including the GitHub social card. Replacing a file, even with one of the same
-dimensions, invalidates its recorded review until the manifest is reviewed and
-updated. The current stills are generated from
+Each still below received a visual review for personal data and a PNG metadata
+review; no personal data or ancillary PNG metadata was found. The hero GIF and
+MP4 came from the supplied launch kit, whose capture plan specifies synthetic
+sessions and public upstream repository history. Both files match the kit
+byte-for-byte. They received a visual review across extracted frames and a
+container metadata review; no personal data or private repository content was
+found. The clip contains the visible pane title `ionice -`; its publication
+approval is pending owner confirmation. The checker binds each recorded review
+to the exact exported bytes by verifying its SHA-256 digest. Replacing a file,
+even with one of the same dimensions, invalidates its recorded review until the
+manifest is reviewed and updated. The current stills are generated from
 [`scripts/generate-demo-media.py`](../../../scripts/generate-demo-media.py),
 then checked by [`scripts/check-demo-media.py`](../../../scripts/check-demo-media.py).
 
@@ -28,6 +32,8 @@ then checked by [`scripts/check-demo-media.py`](../../../scripts/check-demo-medi
 | `09-drawer.png`      | Site          | Files drawer and pinned tools     | `ede69ff781c2e20a879daa84046f6a45ba2ef83f8779f3626a89a9fe2181bc55` | Visual + PNG: clear    |
 | `10-media.png`       | Site          | Native chrome and media           | `b521be4fa5c15da2e14d2d9f1580205cb70042accff8626e23a770349e3ae48e` | Visual + PNG: clear    |
 | `social-preview.png` | GitHub        | 1280×640 social preview           | `708f255bc16b07c64547a19ea7124af09477480a3800e8c6752f08a4eab01c69` | Visual + PNG: clear    |
+| `hero.gif`           | README lead   | Worktree navigation, panes, review | `60a6293e34e8a138522662c5f6005cf2c1f161ca6d7404d747d05c30be203800` | Visual + GIF metadata: title approval pending |
+| `hero.mp4`           | README link   | Worktree navigation, panes, review | `14aff94907b627fb4275da98feea91e12d0e175826fbba725f358e1ff4a9d4b9` | Visual + MP4 metadata: title approval pending |
 
 Regenerate after changing the shot list with:
 

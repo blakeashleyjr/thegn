@@ -476,8 +476,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ready = dir.path().join("descendant-ready");
         let marker = dir.path().join("descendant-finished");
+        // `kill -KILL -<pgid>` without `--`: dash (Debian/Ubuntu `/bin/sh`)
+        // rejects `kill -- -<pgid>`, which left the stand-in's child running.
         let script = format!(
-            "setsid sh -c 'touch \"{}\"; sleep 0.5; touch \"{}\"' & child=$!; trap 'kill -KILL -- -$child 2>/dev/null; wait $child 2>/dev/null; exit' TERM; wait $child",
+            "setsid sh -c 'touch \"{}\"; sleep 0.5; touch \"{}\"' & child=$!; trap 'kill -KILL -$child 2>/dev/null; wait $child 2>/dev/null; exit' TERM; wait $child",
             ready.to_string_lossy(),
             marker.to_string_lossy()
         );

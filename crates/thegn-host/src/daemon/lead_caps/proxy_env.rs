@@ -59,16 +59,37 @@ fn serve(
     profile: &str,
 ) -> Result<(&'static str, ProfileEnvReply), ControlError> {
     preauthorize(caller)?;
-    let fresh = current()
-        .map_err(|error| ControlError::Unavailable(format!("configuration refused: {error}")))?;
+    let fresh = current().map_err(|error| {
+        if caller.admin {
+            // Operators see the located admission diagnostic.
+            ControlError::Unavailable(format!("configuration refused: {error}"))
+        } else {
+            // A confined Lead gets no host paths or unrelated config details.
+            ControlError::Unavailable("configuration refused".into())
+        }
+    })?;
     let cfg = match fresh {
         Some(fresh) => with_fresh_profile_sections(boot, fresh),
         None => boot.clone(),
     };
     let kind = authorize(&cfg, caller, profile)?;
     let reply = crate::mcp_proxy::resolve_profile_env(&cfg, profile)
-        .map_err(|error| ControlError::NotFound(error.to_string()))?;
+        .map_err(|error| not_found_for(kind, profile, &error))?;
     Ok((kind, reply))
+}
+
+/// The refusal for a profile that does not resolve. An admin sees the full
+/// error, which lists every declared profile; the confined Lead learns only
+/// that its own profile is undeclared, never the names of the others.
+fn not_found_for(kind: &str, profile: &str, error: &anyhow::Error) -> ControlError {
+    if kind == "admin" {
+        ControlError::NotFound(error.to_string())
+    } else {
+        ControlError::NotFound(format!(
+            "unknown MCP proxy profile {:?}: declare it in [mcp_proxy.profiles]",
+            audit_profile_name(profile)
+        ))
+    }
 }
 
 /// Refuse callers that cannot ever read a profile before reloading config.
@@ -315,6 +336,42 @@ mod tests {
     }
 
     #[test]
+    fn profile_env_reload_failure_withholds_operator_diagnostics_from_the_lead() {
+        let boot = cfg_serving("lead", "old");
+        let detail = "configuration admission failed: config file: /home/test/thegn.toml: \
+            unknown grant kind at mcp_servers.git.grants[0].kind";
+        let unavailable = |caller: &ProfileEnvCaller| match serve(
+            &boot,
+            || Err(detail.into()),
+            caller,
+            "lead",
+        ) {
+            Err(ControlError::Unavailable(message)) => message,
+            other => panic!("expected Unavailable, got {other:?}"),
+        };
+
+        let lead = unavailable(&caller(Some("lead"), false));
+        assert!(
+            !lead.contains("mcp_servers.git"),
+            "the confined Lead must not learn unrelated config names: {lead}"
+        );
+        assert!(
+            !lead.contains("/home/test/thegn.toml"),
+            "the confined Lead must not learn the host config path: {lead}"
+        );
+
+        let admin = unavailable(&caller(None, true));
+        assert!(
+            admin.contains("mcp_servers.git"),
+            "an admin keeps the operator diagnostic: {admin}"
+        );
+        assert!(
+            admin.contains("/home/test/thegn.toml"),
+            "an admin keeps the source path: {admin}"
+        );
+    }
+
+    #[test]
     fn profile_env_without_a_config_source_uses_the_boot_snapshot() {
         // Unit-test processes have no admitted store and no legacy source.
         let boot = cfg_serving("lead", "old");
@@ -322,6 +379,35 @@ mod tests {
             serve(&boot, || Ok(None), &caller(Some("lead"), false), "lead").expect("served");
         assert_eq!(kind, "lead");
         assert!(reply.servers.contains_key("old"));
+    }
+
+    #[test]
+    fn lead_refusal_for_an_undeclared_profile_does_not_list_other_profiles() {
+        // `[lead] mcp_profile = "lead"` is not declared; another profile is.
+        let mut cfg = cfg_serving("ops", "todoist");
+        if let Some(lead) = cfg.lead.as_mut() {
+            lead.mcp_profile = "lead".into();
+        }
+        let message = |result: Result<_, ControlError>| match result {
+            Err(ControlError::NotFound(message)) => message,
+            other => panic!("expected NotFound, got {other:?}"),
+        };
+
+        let lead = message(serve(
+            &cfg,
+            || Ok(None),
+            &caller(Some("lead"), false),
+            "lead",
+        ));
+        assert!(lead.contains("\"lead\""), "names its own profile: {lead}");
+        assert!(
+            !lead.contains("ops"),
+            "the confined Lead must not learn other profile names: {lead}"
+        );
+
+        // The operator keeps the full diagnostic.
+        let admin = message(serve(&cfg, || Ok(None), &caller(None, true), "lead"));
+        assert!(admin.contains("ops"), "admin sees known profiles: {admin}");
     }
 
     #[test]

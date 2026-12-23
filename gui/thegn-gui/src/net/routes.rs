@@ -24,6 +24,8 @@ pub const NOTIFY_READ_ALL: &str = "/v1/notify/read-all";
 pub const ACTIONS_INVOKE: &str = "/v1/actions/invoke";
 /// `POST /v1/bindings`.
 pub const BINDINGS_SET: &str = "/v1/bindings";
+/// `POST /v1/connections/act`.
+pub const CONNECTIONS_ACT: &str = "/v1/connections/act";
 /// `GET /v1/git/diff` (the query is built by [`git_diff`]).
 pub const GIT_DIFF: &str = "/v1/git/diff";
 /// `POST /v1/git/stage-lines`.

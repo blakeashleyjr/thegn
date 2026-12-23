@@ -42,6 +42,27 @@ shared by both workspaces SHALL be asserted equal by a test.
 - **WHEN** the two workspaces resolve a shared dependency to different versions
 - **THEN** the version-agreement test fails
 
+### Requirement: The GUI aggregate gate covers its supported build targets
+
+The GUI workspace SHALL have an aggregate `gui-ci` gate, separate from the root
+`just ci` gate. On Linux, `gui-ci` SHALL run GUI clippy, tests, golden checks,
+and offscreen GPU tests on lavapipe. GPU tests MUST require an adapter and
+compare GPU output with the CPU renderer. The gate SHALL type-check the wasm
+target without running the wasm size budget, check GUI dependency policy, and
+compile the GUI workspace for `x86_64-pc-windows-msvc`.
+
+#### Scenario: Lavapipe is unavailable
+
+- **WHEN** the GUI GPU tests run without a usable Vulkan adapter
+- **THEN** the required-adapter contract makes the gate fail instead of skip
+
+#### Scenario: The GUI gate runs on Linux
+
+- **WHEN** `just gui-ci` runs on the Linux VM
+- **THEN** it executes the GUI test, golden, GPU, wasm type-check, dependency,
+  and Windows MSVC compile gates
+- **AND** it does not include the wasm size budget
+
 ### Requirement: Un-routed actions are pinned and shrink-only
 
 Every action in the action registry SHALL declare a route — handled locally by

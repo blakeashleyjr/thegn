@@ -150,6 +150,7 @@ pub struct DaemonConfig {
     /// mentions, PR queue) so rules and autopilot fire with no UI open
     /// (THE-2208). Off by default; even when on, a producer is armed only
     /// when a rule, autopilot or the PR queue needs it. Read at daemon start.
+    /// `thegn serve` drives an enabled PR queue even with this off.
     pub headless_producers: bool,
     /// Seconds without user input before an injected send may enter an unfinished draft.
     #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
@@ -389,6 +390,12 @@ pub(crate) fn validate_relay_url(raw: &str) -> Result<(), &'static str> {
     if raw.is_empty() || raw.trim() != raw {
         return Err("must not be empty or padded");
     }
+    // The URL parser silently drops tabs and line breaks anywhere in its
+    // input, so `https://relay.ex\tample` would otherwise validate as a host
+    // the user never wrote.
+    if raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err("is not a valid URL");
+    }
     if !raw.contains("://") {
         return Err("is not a valid URL");
     }
@@ -447,6 +454,13 @@ pub struct ServeConfig {
     /// A non-loopback direct bind is rejected unless the dedicated unsafe opt-in
     /// is set; secure remote topologies keep this backend on loopback.
     pub bind: String,
+    /// Optional bind for an isolated, unauthenticated health probe listener.
+    /// Empty (the default) disables it. When set, the listener serves only
+    /// `GET /health` (liveness) and `GET /ready` (readiness of the state
+    /// database, daemon admission, and configured Iroh relay) and never shares
+    /// the control API, browser bundle, or pairing routes. Bind it only on a
+    /// private network such as a Fly 6PN address.
+    pub health_bind: String,
     /// Public confidentiality topology. `direct` is plaintext and normally
     /// loopback-only. `tls-terminated` and `tunnel` require Thegn's backend to
     /// remain loopback so an arbitrary network peer cannot impersonate the
@@ -485,8 +499,10 @@ pub struct ServeConfig {
     /// `required_scope` table; there is no cookie/session or second auth path.
     pub cors_origins: Vec<String>,
     /// Optional directory containing the static browser client bundle served
-    /// by `thegn serve`. Empty disables public asset serving. Invalid paths
-    /// refuse startup rather than silently leaving the browser client broken.
+    /// by `thegn serve`. Empty serves nothing, unless the server image supplies
+    /// its packaged bundle as a fallback; `off` disables serving even then.
+    /// Invalid paths refuse startup rather than silently leaving the browser
+    /// client broken.
     pub browser_bundle_dir: String,
     /// Sliding idle window in days for paired-device (phone) tokens.
     pub device_token_idle_days: u32,
@@ -502,6 +518,7 @@ impl Default for ServeConfig {
     fn default() -> Self {
         Self {
             bind: "127.0.0.1:5380".into(),
+            health_bind: String::new(),
             topology: ServeTopology::Direct,
             advertise_host: String::new(),
             advertise_port: 0,
@@ -536,6 +553,20 @@ impl ServeConfig {
             ));
         }
         errors
+    }
+
+    /// Parse `[serve] health_bind` as a numeric IP:port. Empty disables the
+    /// health probe listener.
+    pub fn health_bind_addr(&self) -> Result<Option<SocketAddr>, String> {
+        let raw = self.health_bind.trim();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        raw.parse::<SocketAddr>().map(Some).map_err(|_| {
+            format!(
+                "serve.health_bind must be a numeric IP:port so the probe listener is unambiguous (found {raw:?})"
+            )
+        })
     }
 
     /// Resolve the common confidentiality policy. `unsafe_cli` is the
@@ -618,11 +649,14 @@ fn is_loopback_advertise_host(host: &str) -> bool {
         .strip_prefix('[')
         .and_then(|value| value.strip_suffix(']'))
         .unwrap_or(host);
+    // A fully-qualified name may end in the root dot (`localhost.`), which the
+    // host validator accepts; it names the same loopback host.
+    let name = literal.strip_suffix('.').unwrap_or(literal);
     literal
         .parse::<IpAddr>()
         .is_ok_and(|address| address.is_loopback())
-        || literal.eq_ignore_ascii_case("localhost")
-        || literal.to_ascii_lowercase().ends_with(".localhost")
+        || name.eq_ignore_ascii_case("localhost")
+        || name.to_ascii_lowercase().ends_with(".localhost")
 }
 
 fn validate_advertise_host(host: &str) -> Result<(), String> {
@@ -974,6 +1008,43 @@ mod tests {
     }
 
     #[test]
+    fn health_bind_is_disabled_by_default_and_parses_a_numeric_probe_address() {
+        let serve = ServeConfig::default();
+        assert!(serve.health_bind.is_empty());
+        assert_eq!(serve.health_bind_addr().unwrap(), None);
+
+        for (raw, expected) in [
+            ("127.0.0.1:8080", "127.0.0.1:8080"),
+            ("[::]:8080", "[::]:8080"),
+            ("0.0.0.0:0", "0.0.0.0:0"),
+            ("  [::1]:9123  ", "[::1]:9123"),
+        ] {
+            let serve = ServeConfig {
+                health_bind: raw.into(),
+                ..ServeConfig::default()
+            };
+            assert_eq!(
+                serve.health_bind_addr().unwrap(),
+                Some(expected.parse().unwrap()),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn health_bind_rejects_a_hostname_or_missing_port() {
+        for raw in ["localhost:8080", "127.0.0.1", "0.0.0.0:http", "::1:8080"] {
+            let serve = ServeConfig {
+                health_bind: raw.into(),
+                ..ServeConfig::default()
+            };
+            let error = serve.health_bind_addr().unwrap_err();
+            assert!(error.contains("serve.health_bind"), "{raw:?}: {error}");
+            assert!(error.contains("numeric IP:port"), "{raw:?}: {error}");
+        }
+    }
+
+    #[test]
     fn bind_override_alone_cannot_widen_plaintext_exposure() {
         let mut serve = ServeConfig::default();
         assert!(
@@ -1014,6 +1085,23 @@ mod tests {
             serve.resolve_transport(None, false).unwrap().exposure,
             ServeExposure::TlsTerminated
         );
+    }
+
+    #[test]
+    fn safe_direct_accepts_root_dot_localhost_names() {
+        let mut serve = ServeConfig::default();
+        for local in ["localhost.", "LocalHost.", "thegn.localhost."] {
+            serve.advertise_host = local.into();
+            let policy = serve
+                .resolve_transport(None, false)
+                .unwrap_or_else(|error| panic!("{local}: {error}"));
+            assert_eq!(policy.exposure, ServeExposure::SafeLoopback, "{local}");
+        }
+        // The root dot does not turn a remote name into a loopback one.
+        for remote in ["public.example.test.", "localhost.example.test."] {
+            serve.advertise_host = remote.into();
+            assert!(serve.resolve_transport(None, false).is_err(), "{remote}");
+        }
     }
 
     #[test]
@@ -1184,6 +1272,27 @@ mod tests {
             assert!(
                 diagnostics.errors[0].starts_with("serve.iroh.relay_urls[0] "),
                 "{raw:?}: {diagnostics:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn serve_iroh_custom_rejects_embedded_whitespace_and_control_characters() {
+        // `url::Url::parse` strips tabs and line breaks from anywhere in the
+        // input, so these would otherwise validate as `relay.example`.
+        for raw in [
+            "https://relay.ex\tample",
+            "https://relay.ex\nample",
+            "https://relay.ex\rample",
+            "ht\ttps://relay.example",
+            "https://relay.example\u{0}",
+            "https://relay .example",
+        ] {
+            let diagnostics = iroh(ServeRelayMode::Custom, &[raw]);
+            assert_eq!(
+                diagnostics.errors,
+                ["serve.iroh.relay_urls[0] is not a valid URL"],
+                "{raw:?}"
             );
         }
     }

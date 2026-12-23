@@ -190,6 +190,31 @@ impl Requirement {
         Self::ALL.into_iter().find(|r| r.as_str() == s)
     }
 
+    /// Parse a configured gate (`requires` / `land_requires`) for execution.
+    ///
+    /// Every entry recognised ⇒ exactly those requirements. Any entry
+    /// unrecognised ⇒ an error naming it: validation names the typo too, but a
+    /// tolerant load never ran validation, and the planner must refuse the
+    /// transition rather than drop the typo (which would turn
+    /// `land_requires = ["aproval"]` into no gate) or invent a requirement
+    /// (which would authorize a fact that was never established).
+    pub fn parse_gate(raw: &[String]) -> Result<Vec<Requirement>, String> {
+        let mut parsed = Vec::with_capacity(raw.len());
+        for r in raw {
+            match Self::parse(r) {
+                Some(req) => parsed.push(req),
+                None => {
+                    return Err(format!(
+                        "{:?} is not a known requirement — known values: {}",
+                        r.trim(),
+                        Self::known_values()
+                    ));
+                }
+            }
+        }
+        Ok(parsed)
+    }
+
     /// The known values, comma-separated, for an error message.
     pub fn known_values() -> String {
         Self::ALL
@@ -232,15 +257,13 @@ impl PipelineStage {
         resolve_failover_triggers(&role.triggers, self.failover_triggers.as_deref())
     }
 
-    /// This stage's parsed requirements, dropping anything unrecognised.
-    /// Callers that must *report* a bad value run [`Requirement::parse`] over
-    /// the raw strings instead: validation names the typo, execution ignores it
-    /// — having already refused to run a config that carries one.
-    pub fn parsed_requires(&self) -> Vec<Requirement> {
-        self.requires
-            .iter()
-            .filter_map(|r| Requirement::parse(r))
-            .collect()
+    /// This stage's parsed requirements, or the unknown entry that prevents
+    /// reading the gate (see [`Requirement::parse_gate`]). Execution refuses
+    /// the transition on an error: a config can be loaded without a validate
+    /// pass, and an unreadable gate must neither become no gate nor claim a
+    /// fact that was never established.
+    pub fn parsed_requires(&self) -> Result<Vec<Requirement>, String> {
+        Requirement::parse_gate(&self.requires)
     }
 
     /// `timeout_secs` as the positive millisecond argument of `thegn dispatch
@@ -385,14 +408,13 @@ pub struct Supervisor {
 }
 
 impl Supervisor {
-    /// The parsed `land_requires`, dropping anything unrecognised — validation
-    /// names the typo, execution ignores it, having already refused to run a
-    /// config that carries one.
-    pub fn parsed_land_requires(&self) -> Vec<Requirement> {
-        self.land_requires
-            .iter()
-            .filter_map(|r| Requirement::parse(r))
-            .collect()
+    /// The parsed `land_requires`, or the unknown entry that prevents reading
+    /// the gate (see [`Requirement::parse_gate`]). Execution refuses the
+    /// transition on an error: validation names the typo, but a tolerant load
+    /// never ran validation, and a misspelt landing gate must neither become
+    /// no gate at all nor claim a fact that was never established.
+    pub fn parsed_land_requires(&self) -> Result<Vec<Requirement>, String> {
+        Requirement::parse_gate(&self.land_requires)
     }
 }
 
@@ -816,7 +838,14 @@ fn validate_supervisor(cfg: &Config) -> Vec<String> {
             ));
         }
         for (i, st) in stages.iter().enumerate() {
-            if st.parsed_requires().contains(&Requirement::ValidationGreen) {
+            // Strictly-parsed on purpose: a typo is named once, below, and
+            // must not also be reported as an unmeetable `validation:green`.
+            if st
+                .requires
+                .iter()
+                .filter_map(|r| Requirement::parse(r))
+                .any(|r| r == Requirement::ValidationGreen)
+            {
                 out.push(format!(
                     "{}.requires: {green:?} can never be satisfied while \
                      pipeline.supervisor.validate_on_exit = false — nothing would ever record \
@@ -890,9 +919,17 @@ fn validate_supervisor(cfg: &Config) -> Vec<String> {
         // stage nothing advances into can never satisfy one. Reported per
         // stage, naming the remedy, because the usual cause is a requirement
         // written on the entry stage by analogy with the others.
+        //
+        // An unnamed stage is skipped: nothing can point at it, and comparing
+        // its missing name with a terminal stage's missing `next` would make
+        // every terminal stage (itself included) look like its parent. The
+        // missing name is already an error of its own.
+        let Some(name) = s.stage_name() else {
+            continue;
+        };
         let parents: Vec<&PipelineStage> = stages
             .iter()
-            .filter(|p| p.next_name() == s.stage_name())
+            .filter(|p| p.next_name() == Some(name))
             .collect();
         if parents.is_empty() {
             out.push(format!(
@@ -1029,6 +1066,58 @@ pub fn pipeline_warnings(cfg: &Config) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- fail-closed gates ---------------------------------------------------
+
+    #[test]
+    fn an_unknown_requirement_is_refused_not_silently_widened() {
+        // A tolerant load never ran `config validate`, so the typo reaches
+        // execution. It used to be dropped, leaving the gate EMPTY: a lane
+        // would land with no approval at all. Widening it to every known
+        // requirement is not enough either — the requested fact was never
+        // established — so the gate stays unreadable as an error.
+        let sup = Supervisor {
+            land_requires: vec!["aproval".to_string()],
+            ..Supervisor::default()
+        };
+        let err = sup
+            .parsed_land_requires()
+            .expect_err("unknown land requirement must be rejected");
+        assert!(err.contains("aproval"), "{err}");
+        assert!(err.contains("approval"), "{err}");
+
+        let stage = PipelineStage {
+            requires: vec!["parent_report".to_string(), "approvall".to_string()],
+            ..PipelineStage::default()
+        };
+        let err = stage
+            .parsed_requires()
+            .expect_err("unknown stage requirement must be rejected");
+        assert!(err.contains("approvall"), "{err}");
+    }
+
+    #[test]
+    fn a_well_formed_gate_parses_to_exactly_what_it_names() {
+        let sup = Supervisor::default();
+        assert_eq!(
+            sup.parsed_land_requires().expect("default gate parses"),
+            vec![Requirement::Approval]
+        );
+        let stage = PipelineStage {
+            requires: vec![" validation:green ".to_string()],
+            ..PipelineStage::default()
+        };
+        assert_eq!(
+            stage.parsed_requires().expect("gate parses"),
+            vec![Requirement::ValidationGreen]
+        );
+        // An explicitly empty gate stays empty: that is a choice, not a typo.
+        assert!(
+            Requirement::parse_gate(&[])
+                .expect("empty gate parses")
+                .is_empty()
+        );
+    }
 
     fn named(name: &str) -> NamedCommand {
         NamedCommand {
@@ -1681,7 +1770,10 @@ permissions = ["Read", "Edit", "Bash(git:*)"]
         // does not by itself authorize landing unreviewed code.
         let sup = Supervisor::default();
         assert!(!sup.enabled);
-        assert_eq!(sup.parsed_land_requires(), vec![Requirement::Approval]);
+        assert_eq!(
+            sup.parsed_land_requires().expect("default gate parses"),
+            vec![Requirement::Approval]
+        );
         // And a default config validates.
         assert!(validate_pipeline(&Config::default()).is_empty());
     }
@@ -1768,6 +1860,28 @@ permissions = ["Read", "Edit", "Bash(git:*)"]
         assert!(
             errs.iter().any(|e| e.contains("has no parent")),
             "an unsatisfiable requirement was accepted: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn an_unnamed_stage_is_not_given_the_terminal_stages_as_parents() {
+        // An unnamed stage has no name for a `next` to point at. Its missing
+        // name used to compare equal to a terminal stage's missing `next`, so
+        // every terminal stage — the unnamed one included — was reported as
+        // its parent, and the operator was told to add `validate` to stages
+        // that do not lead here.
+        let code = stage("code", None);
+        let mut unnamed = stage("", None);
+        unnamed.requires = vec!["validation:green".into()];
+        let errs = validate_pipeline(&cfg_with_task(vec![code, unnamed]));
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("pipeline.stages[1].name: required")),
+            "the missing name is the error to report: {errs:?}"
+        );
+        assert!(
+            !errs.iter().any(|e| e.contains("requires the parent stage")),
+            "no stage is this one's parent: {errs:?}"
         );
     }
 
@@ -1921,9 +2035,13 @@ permissions = ["Read", "Edit", "Bash(git:*)"]
     }
 
     #[test]
-    fn parsed_requires_drops_what_validation_already_reported() {
+    fn parsed_requires_never_drops_an_unrecognised_entry() {
+        // Deliberately changed: this used to assert `[Approval]`, i.e. the
+        // unknown entry was dropped, then `ALL`, which would authorize a fact
+        // that was never established. An unknown entry is an error now.
         let mut s = stage("code", None);
         s.requires = vec!["approval".into(), "nonsense".into()];
-        assert_eq!(s.parsed_requires(), vec![Requirement::Approval]);
+        let err = s.parsed_requires().expect_err("unknown entry must be rejected");
+        assert!(err.contains("nonsense"), "{err}");
     }
 }

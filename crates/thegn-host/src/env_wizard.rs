@@ -431,6 +431,16 @@ impl EnvWizard {
         if name.is_empty() {
             return Outcome::Pending; // name is required; keep the form open
         }
+        // Only fields the current kind shows are submitted: text typed under
+        // another kind (a Vercel team id before cycling to fly) stays behind.
+        let visible = self.fields();
+        let shown = |field: Field, value: &str| {
+            if visible.contains(&field) {
+                Self::opt(value)
+            } else {
+                None
+            }
+        };
         let sandbox = if self.kind() == "local" {
             self.sandbox_rows
                 .get(self.sandbox_sel)
@@ -442,11 +452,11 @@ impl EnvWizard {
         Outcome::Submit(Box::new(CreateArgs {
             name,
             provider: self.kind().to_string(),
-            region: Self::opt(&self.region),
-            size: Self::opt(&self.size),
-            team_id: Self::opt(&self.team_id),
-            project_id: Self::opt(&self.project_id),
-            template: Self::opt(&self.template),
+            region: shown(Field::Region, &self.region),
+            size: shown(Field::Size, &self.size),
+            team_id: shown(Field::TeamId, &self.team_id),
+            project_id: shown(Field::ProjectId, &self.project_id),
+            template: shown(Field::Template, &self.template),
             egress: (self.kind() == "vercel")
                 .then(|| VERCEL_EGRESS_CHOICES[self.egress_sel].0.to_string()),
             max_instances: None,
@@ -459,7 +469,7 @@ impl EnvWizard {
             jump_host: None,
             transport: None,
             sandbox,
-            token: Self::opt(&self.token),
+            token: shown(Field::Token, &self.token),
             token_env: None,
             token_file: None,
         }))
@@ -821,8 +831,14 @@ mod tests {
             let mut model = crate::chrome::FrameModel::default();
             let mut statusbar_dirty = false;
             crate::run::apply_pr_action_status(&mut model, &mut statusbar_dirty, status);
-            assert_eq!(model.status, "env create failed: controlled config write failure");
-            assert!(statusbar_dirty, "an idle event loop must repaint the statusbar");
+            assert_eq!(
+                model.status,
+                "env create failed: controlled config write failure"
+            );
+            assert!(
+                statusbar_dirty,
+                "an idle event loop must repaint the statusbar"
+            );
         });
     }
 
@@ -897,6 +913,45 @@ mod tests {
             Outcome::Submit(args) => {
                 assert_eq!(args.provider, "local");
                 assert_eq!(args.ssh_host, None);
+            }
+            _ => panic!("expected submit"),
+        }
+    }
+
+    #[test]
+    fn switching_from_vercel_drops_hidden_team_and_project_from_submit_payload() {
+        // Regression: team/project typed under vercel were written into the
+        // `[env.<name>.provider]` of whatever cloud kind was finally picked.
+        let mut w = wiz();
+        w.kind_sel = w.kinds.iter().position(|k| *k == "vercel").unwrap();
+        w.focus = Field::Name;
+        typ(&mut w, "builder");
+        w.focus = Field::TeamId;
+        typ(&mut w, "team_abc");
+        w.focus = Field::ProjectId;
+        typ(&mut w, "prj_abc");
+        w.focus = Field::Region;
+        typ(&mut w, "iad1");
+        w.kind_sel = w.kinds.iter().position(|k| *k == "fly").unwrap();
+        match w.submit() {
+            Outcome::Submit(a) => {
+                assert_eq!(a.provider, "fly");
+                assert_eq!(a.team_id, None);
+                assert_eq!(a.project_id, None);
+                // Fields fly shows too are kept.
+                assert_eq!(a.region.as_deref(), Some("iad1"));
+            }
+            _ => panic!("expected submit"),
+        }
+        // Cloud-only text never rides along on a local env either.
+        w.focus = Field::Token;
+        typ(&mut w, "SECRET");
+        w.kind_sel = w.kinds.iter().position(|k| *k == "local").unwrap();
+        match w.submit() {
+            Outcome::Submit(a) => {
+                assert_eq!(a.provider, "local");
+                assert_eq!(a.token, None);
+                assert_eq!(a.region, None);
             }
             _ => panic!("expected submit"),
         }

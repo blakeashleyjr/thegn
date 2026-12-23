@@ -27,6 +27,14 @@ and SHALL NOT make the completion result successful by itself.
 - **THEN** `dispatch verify` returns an unsuccessful completion verdict and
   identifies the trusted gate refusal
 
+#### Scenario: Known-invalid evidence is refused without observing cleanliness
+
+- **WHEN** the newest trusted gate attestation failed, has no execution log, or
+  is bound to another commit or tree, and the worktree index is unreadable
+- **THEN** `dispatch verify` reports the trusted gate refusal for that failed or
+  stale evidence without observing cleanliness, while an unreadable index still
+  fails closed when the attestation matches HEAD
+
 ### Requirement: Pipeline gate overrides are auditable
 
 When a user explicitly overrides pipeline gate admission with `merge add
@@ -106,6 +114,26 @@ filesystem.
   host (so it cannot be resolved by a local `git worktree list`)
 - **THEN** that row is still attributed to its repo by its recorded `repo_path`
   and included in the repo's queue, instead of being silently dropped
+
+### Requirement: Effective repository queue enablement is enforced before queue work
+
+The effective `[merge_queue]` policy for a repository SHALL be the global
+`[merge_queue]` table with a matching `[workspace.<slug>] merge_queue` overlay
+applied on top. When the effective policy has `enabled = false`, queue
+assignment, draining, integration, and queue-aware landing for that repository
+SHALL be refused before any queue row is enqueued, gate runs, provider sandbox
+is pulled, target ref advances, or worktree is folded — even when the global
+`[merge_queue] enabled = true`. Manual `thegn land` SHALL remain available and
+independent of queue enablement.
+
+#### Scenario: A globally enabled queue is disabled for one repository
+
+- **WHEN** `[merge_queue] enabled = true` globally and a repository's
+  `[workspace.<slug>]` sets `merge_queue.enabled = false`
+- **THEN** `thegn merge add`, `thegn merge land`, `thegn merge drain`,
+  `thegn integrate`, and the in-app queue actions refuse before enqueueing,
+  gating, pulling a provider sandbox, or advancing the target ref, while manual
+  `thegn land` still lands the branch
 
 ### Requirement: Queue read failures hold integration during preparation
 
@@ -674,7 +702,12 @@ the ungrouped repo root, but MUST only clear membership of a folder the
 lifecycle itself manages — a folder the user filed the worktree into by hand
 is never touched. Folder bookkeeping MUST be best-effort (a DB failure never
 fails a merge), MUST never file or remove the home/main checkout, and MUST
-honor the per-repo `[workspace.<slug>.merge_queue]` overlay. With
+honor the per-repo `[workspace.<slug>.merge_queue]` overlay. Diagnostics for
+failed bookkeeping (terminal warnings, the `thegn land` degraded line) MUST
+neutralize control characters and bound the rendered error, because the error
+can embed an untrusted repo or worktree path; cleanup audit events MUST record
+worktree paths escaped (debug-quoted) so the identity is kept but terminal
+instructions are not. With
 `organize_folders = false` the whole lifecycle SHALL be inert.
 
 #### Scenario: Enqueue files into the queued folder
@@ -690,6 +723,13 @@ honor the per-repo `[workspace.<slug>.merge_queue]` overlay. With
 - **THEN** the worktree is re-filed from the queued folder into
   `merged_folder`, and under `expire` it remains a sweep candidate once
   `merged_ttl_secs` elapses
+
+#### Scenario: A zero grace period keeps merged worktrees like move
+
+- **WHEN** `on_landed = "expire"` and `merged_ttl_secs = 0`, and a sweep runs
+  on the clock, with `thegn merge sweep --force`, or from the panel's clear
+- **THEN** no merged worktree is removed, the same as `on_landed = "move"`;
+  the panel's clear removes only the landed rows
 
 #### Scenario: Dequeue leaves user folders alone
 
@@ -1161,6 +1201,15 @@ editing the user's replacement refs or configuration.
 - **THEN** the gate-owned add writes absolute `.git` and admin `gitdir`
   registrations so strict checkout admission can verify the association.
 
+#### Scenario: Gate-owned Git preparation suppresses repository hooks
+
+- **WHEN** Git has an operator-configured absolute `core.hooksPath` or the
+  candidate commit contains hooks under a relative `core.hooksPath`, and gate
+  preparation adds a fresh checkout or checks out a reused one
+- **THEN** gate-owned Git operations suppress those hooks on the host, including
+  preparation for a sealed gate, while configured filters and setup/gate
+  commands retain their operator-authorized behavior.
+
 #### Scenario: Failed native preparation remains discoverable
 
 - **WHEN** native gate preparation fails after Git has registered its worktree
@@ -1482,7 +1531,12 @@ non-interactive start with no recorded answer MUST leave the hooks untouched.
 A guard hook of ours already installed MAY keep being refreshed.
 When a foreign hook occupies the installation slot and `.thegn-orig` already
 preserves a different foreign hook, startup MUST preserve both files and skip
-installation. `thegn doctor` MUST report this collision and explain that the
+installation. The installer MUST NOT write through, create, or change the
+permissions of a symlink target: it MUST atomically replace a symlinked slot or
+`.thegn-orig` with a regular executable staged inside the hooks directory,
+setting permissions before replacement, and MUST preserve a foreign hook
+displaced from a symlink slot byte-for-byte as a regular executable backup.
+`thegn doctor` MUST report this collision and explain that the
 owner can combine both hooks' behavior into one executable before restarting.
 
 #### Scenario: First interactive start in a repo
@@ -1503,3 +1557,13 @@ owner can combine both hooks' behavior into one executable before restarting.
 - **THEN** startup leaves both hooks untouched and skips guard installation
 - **AND** `thegn doctor` reports the collision and explains how to preserve
   both hooks' behavior before restarting
+
+#### Scenario: A symlinked hook slot or backup is handled safely
+
+- **WHEN** `pre-merge-commit` links to a user script or to `.thegn-orig`, or
+  `.thegn-orig` is a symlink (including a dangling one)
+- **THEN** startup preserves any displaced foreign hook as a regular executable
+  backup and atomically replaces the link without creating, overwriting, or
+  changing permissions on its target
+- **AND** a `.thegn-orig` link to a different foreign hook still leaves both
+  hooks untouched and skips installation

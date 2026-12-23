@@ -948,6 +948,23 @@ impl ControlHandle {
         }
     }
 
+    /// Apply one confirmed account or agent-access action (`connections.act`).
+    pub(crate) async fn connections_act(
+        &self,
+        req: thegn_svc::control::ConnectionActionReq,
+    ) -> HandleResult<BindingsReply> {
+        match &*self.transport {
+            Transport::Socket(client) => socket_call(client, "connections.act", &req).await,
+            Transport::InProcess(host) => {
+                host.authorize_verb(Verb::ConnectionsAct, &req.worktree)?;
+                host.api()
+                    .connections_act(req)
+                    .await
+                    .map_err(HandleError::from_control)
+            }
+        }
+    }
+
     /// The registered workspaces, in display order (`workspaces.list`).
     pub(crate) async fn workspaces(&self) -> HandleResult<Vec<WorkspaceInfo>> {
         match &*self.transport {
@@ -1064,6 +1081,74 @@ impl ControlHandle {
                 host.authorize_verb(Verb::PoolTargetAdjust, &req.worktree)?;
                 host.api()
                     .pool_target_adjust(req)
+                    .await
+                    .map_err(HandleError::from_control)
+            }
+        }
+    }
+
+    /// Start a share the service supervises (`shares.start`).
+    pub(crate) async fn shares_start(
+        &self,
+        req: thegn_svc::control::ShareStartReq,
+    ) -> HandleResult<thegn_svc::control::ShareStartReply> {
+        match &*self.transport {
+            Transport::Socket(client) => socket_call(client, "shares.start", &req).await,
+            Transport::InProcess(host) => {
+                host.authorize_verb(Verb::SharesStart, &req.worktree)?;
+                host.api()
+                    .shares_start(req)
+                    .await
+                    .map_err(HandleError::from_control)
+            }
+        }
+    }
+
+    /// Stop the service's shares on a worktree (`shares.stop`).
+    pub(crate) async fn shares_stop(
+        &self,
+        req: thegn_svc::control::ShareStopReq,
+    ) -> HandleResult<thegn_svc::control::ShareStopReply> {
+        match &*self.transport {
+            Transport::Socket(client) => socket_call(client, "shares.stop", &req).await,
+            Transport::InProcess(host) => {
+                host.authorize_verb(Verb::SharesStop, &req.worktree)?;
+                host.api()
+                    .shares_stop(req)
+                    .await
+                    .map_err(HandleError::from_control)
+            }
+        }
+    }
+
+    /// Forward a sandbox port from the service (`forwards.add`).
+    pub(crate) async fn forwards_add(
+        &self,
+        req: thegn_svc::control::ForwardAddReq,
+    ) -> HandleResult<thegn_svc::control::ForwardAddReply> {
+        match &*self.transport {
+            Transport::Socket(client) => socket_call(client, "forwards.add", &req).await,
+            Transport::InProcess(host) => {
+                host.authorize_verb(Verb::ForwardsAdd, &req.worktree)?;
+                host.api()
+                    .forwards_add(req)
+                    .await
+                    .map_err(HandleError::from_control)
+            }
+        }
+    }
+
+    /// Remove one of the service's forwards (`forwards.remove`).
+    pub(crate) async fn forwards_remove(
+        &self,
+        req: thegn_svc::control::ForwardRemoveReq,
+    ) -> HandleResult<thegn_svc::control::ForwardRemoveReply> {
+        match &*self.transport {
+            Transport::Socket(client) => socket_call(client, "forwards.remove", &req).await,
+            Transport::InProcess(host) => {
+                host.authorize_verb(Verb::ForwardsRemove, &req.worktree)?;
+                host.api()
+                    .forwards_remove(req)
                     .await
                     .map_err(HandleError::from_control)
             }

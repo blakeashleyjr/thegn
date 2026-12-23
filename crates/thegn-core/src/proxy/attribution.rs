@@ -16,6 +16,34 @@ const SIGNED_PREFIX: &str = "mpk2_";
 pub const IDENTITY_PROTOCOL_VERSION: u32 = 1;
 const ATTR_DOMAIN: &[u8] = b"thegn-attribution-v2:";
 const IDENTITY_DOMAIN: &[u8] = b"tgproxy-identity-v1:";
+const USAGE_PUSH_PREFIX: &str = "mpu1_";
+const USAGE_PUSH_DOMAIN: &[u8] = b"thegn-usage-push-v1:";
+
+/// The host-only credential for the proxy's usage-snapshot push.
+///
+/// It is derived from the host secret under its own HMAC domain, so only a
+/// holder of the secret can produce it: an agent's signed attribution key
+/// neither is this token nor reveals it.
+pub fn usage_push_token(secret: &[u8]) -> String {
+    let mut mac =
+        <HmacSha256 as hmac::KeyInit>::new_from_slice(secret).expect("HMAC accepts any key length");
+    mac.update(USAGE_PUSH_DOMAIN);
+    format!(
+        "{USAGE_PUSH_PREFIX}{}",
+        hex_encode(&mac.finalize().into_bytes())
+    )
+}
+
+/// Verifies a usage-push token in constant time.
+pub fn verify_usage_push_token(secret: &[u8], token: &str) -> bool {
+    let Some(bytes) = token.strip_prefix(USAGE_PUSH_PREFIX).and_then(hex_decode) else {
+        return false;
+    };
+    let mut mac =
+        <HmacSha256 as hmac::KeyInit>::new_from_slice(secret).expect("HMAC accepts any key length");
+    mac.update(USAGE_PUSH_DOMAIN);
+    mac.verify_slice(&bytes).is_ok()
+}
 
 /// HMAC proof for the local daemon identity challenge.
 pub fn identity_proof(secret: &[u8], challenge: &str) -> String {
@@ -235,6 +263,44 @@ mod tests {
         assert_eq!(parsed[31], 0xef);
         assert_eq!(parse_secret_hex(&"a".repeat(63)), None);
         assert_eq!(parse_secret_hex(&"g".repeat(64)), None);
+    }
+
+    #[test]
+    fn usage_push_token_is_distinct_from_attribution_keys() {
+        let secret = b"host secret";
+        let token = usage_push_token(secret);
+        assert!(verify_usage_push_token(secret, &token));
+        assert!(!verify_usage_push_token(b"wrong", &token));
+        assert!(!verify_usage_push_token(secret, "mpu1_"));
+        assert!(!verify_usage_push_token(secret, "mpu1_zz"));
+        assert!(!verify_usage_push_token(
+            secret,
+            token.trim_start_matches("mpu1_")
+        ));
+
+        // A valid agent key is not a push token, and the push token is not an
+        // inference key: neither role can stand in for the other.
+        let agent_key = encode_signed(
+            &AttributionScope {
+                scope: "worktree:/repo".into(),
+                ..Default::default()
+            },
+            secret,
+            500,
+        );
+        assert!(verify(&agent_key, secret, 1).is_ok());
+        assert!(!verify_usage_push_token(secret, &agent_key));
+        let signature = agent_key.rsplit_once('.').unwrap().1;
+        assert!(!verify_usage_push_token(
+            secret,
+            &format!("mpu1_{signature}")
+        ));
+        assert_eq!(verify(&token, secret, 1), Err(AttrError::Malformed));
+        // Nor is it the identity proof the listener answers to any caller.
+        assert!(!verify_usage_push_token(
+            secret,
+            &format!("mpu1_{}", identity_proof(secret, ""))
+        ));
     }
 
     #[test]

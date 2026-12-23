@@ -2,7 +2,7 @@
 # Shared entry point for remote Android build and verification steps.
 set -euo pipefail
 
-KNOWN_STEPS="doctor rust-check"
+KNOWN_STEPS="doctor rust-check rust-test"
 # Later issues add spike-apk, ffi-check, apk-debug and apk-release.
 
 usage() {
@@ -73,5 +73,15 @@ rust-check)
   fi
   [ -f "$1" ] || { echo "step.sh: manifest not found: $1" >&2; exit 1; }
   exec cargo ndk -t arm64-v8a check --manifest-path "$1"
+  ;;
+rust-test)
+  # Host target: arm64 Android binaries cannot run on the build machine.
+  [ $# -eq 1 ] || usage
+  if ! validate_path "$1"; then
+    echo "step.sh: rust-test manifest path must be a relative path without '.' or '..' segments" >&2
+    exit 2
+  fi
+  [ -f "$1" ] || { echo "step.sh: manifest not found: $1" >&2; exit 1; }
+  exec cargo test --manifest-path "$1"
   ;;
 esac

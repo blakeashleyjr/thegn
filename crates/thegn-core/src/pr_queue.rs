@@ -467,10 +467,15 @@ pub fn decide(blocker: &Blocker, facts: &PrQueueFacts, cfg: &PrQueueConfig) -> Q
             };
 
             if facts.agent_attempts >= cfg.agent_max_attempts {
-                return QueueAction::NeedsHuman(format!(
-                    "agent could not unblock this PR in {} attempt(s)",
-                    cfg.agent_max_attempts
-                ));
+                // A zero budget never ran an agent; do not claim that one failed.
+                return QueueAction::NeedsHuman(if cfg.agent_max_attempts == 0 {
+                    "[pr_queue] agent_max_attempts is 0, so no agent may run for this PR".into()
+                } else {
+                    format!(
+                        "agent could not unblock this PR in {} attempt(s)",
+                        cfg.agent_max_attempts
+                    )
+                });
             }
 
             QueueAction::DispatchAgent(kind)
@@ -1320,6 +1325,23 @@ mod tests {
             decide(&Blocker::Ci(vec!["t".into()]), &f, &cfg()),
             QueueAction::DispatchAgent(_)
         ));
+    }
+
+    #[test]
+    fn a_zero_attempt_budget_does_not_claim_an_agent_failed() {
+        let mut c = cfg();
+        c.agent_max_attempts = 0;
+        let f = PrQueueFacts {
+            agent_attempts: 0,
+            ..facts()
+        };
+        match decide(&Blocker::Ci(vec!["t".into()]), &f, &c) {
+            QueueAction::NeedsHuman(msg) => {
+                assert!(!msg.contains("could not unblock"), "{msg}");
+                assert!(msg.contains("agent_max_attempts is 0"), "{msg}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     // --- attempt budget / foreign pushes ------------------------------------

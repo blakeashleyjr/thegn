@@ -38,7 +38,8 @@ pub(crate) struct GitReads {
 /// Snapshots are only ever stored for watched paths (one active worktree, a few
 /// across rapid switching); the bound just keeps a pathological session honest.
 const CAP: usize = 8;
-/// Maximum retained per-worktree Git rows in one snapshot.
+/// Maximum per-worktree Git rows a snapshot may hold; larger reads are not
+/// cached at all.
 const MAX_DIFF_ROWS: usize = 2_000;
 const MAX_STATUS_ROWS: usize = 2_000;
 
@@ -61,9 +62,16 @@ impl CacheState {
         result
     }
 
-    fn put(&mut self, path: &Path, key: PanelKey, mut reads: GitReads) {
-        reads.diff_entries.truncate(MAX_DIFF_ROWS);
-        reads.status.truncate(MAX_STATUS_ROWS);
+    fn put(&mut self, path: &Path, key: PanelKey, reads: GitReads) {
+        // A reused snapshot must be identical to the reads it stands in for:
+        // an oversized answer is not stored (truncating it would make every
+        // cache hit drop rows a fresh read shows). Any older snapshot for the
+        // path is dropped too, so it cannot outlive the newer reads.
+        if reads.diff_entries.len() > MAX_DIFF_ROWS || reads.status.len() > MAX_STATUS_ROWS {
+            self.entries.remove(path);
+            self.lru.retain(|entry| entry != path);
+            return;
+        }
         if self.entries.len() >= CAP
             && !self.entries.contains_key(path)
             && let Some(oldest) = self.lru.pop_front()
@@ -206,6 +214,35 @@ mod tests {
             cache.get(&oldest, key).is_none(),
             "least-recently used entry survived"
         );
+    }
+
+    #[test]
+    fn an_oversized_snapshot_is_never_served_truncated() {
+        let mut cache = CacheState::default();
+        let path = Path::new("/tmp/tg-panel-git-cache/oversized");
+        let old_key = (WatchPrint::for_test(1, 1), 0);
+        let key = (WatchPrint::for_test(2, 1), 0);
+        cache.put(path, old_key, reads(1));
+        let big = GitReads {
+            status: (0..MAX_STATUS_ROWS + 1)
+                .map(|index| FileStatus {
+                    path: format!("src/f{index}.rs"),
+                    staged: ' ',
+                    unstaged: 'M',
+                })
+                .collect(),
+            ..Default::default()
+        };
+        cache.put(path, key, big);
+        assert!(
+            cache.get(path, key).is_none(),
+            "a hit would drop rows the fresh read showed"
+        );
+        assert!(
+            cache.get(path, old_key).is_none(),
+            "stale snapshot survived"
+        );
+        assert!(cache.lru.is_empty());
     }
 
     #[test]

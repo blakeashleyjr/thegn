@@ -288,10 +288,18 @@ fn split_classified_unknown_keys(
     if policy == UnknownKeys::Reject {
         return (messages, Vec::new());
     }
+    // A set, not `unknown_keys.contains`: a document may carry thousands of
+    // unknown keys, and a linear probe per message is quadratic in them.
+    let unknown_keys: std::collections::HashSet<&str> =
+        unknown_keys.iter().map(String::as_str).collect();
+    #[cfg(test)]
+    semantic_observation::record("split_unknown_key_index");
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
     for message in messages {
-        if !unknown_keys.contains(&message) {
+        #[cfg(test)]
+        semantic_observation::record("split_unknown_key_probe");
+        if !unknown_keys.contains(message.as_str()) {
             errors.push(message);
             continue;
         }
@@ -341,13 +349,9 @@ pub fn validate_diagnostics_with_policy(
     // diagnostic path, so neither should turn a located parser error into a
     // source-free category.
     if let Err(error) = toml::from_str::<toml::Value>(body) {
-        let location = error.span().map(|span| source_location(body, span.start));
         return vec![ValidationDiagnostic {
             severity: ValidationSeverity::Error,
-            message: match location {
-                Some(location) => format!("TOML syntax error at {location}: invalid TOML syntax"),
-                None => "TOML syntax error: invalid TOML syntax".to_string(),
-            },
+            message: syntax_diagnostic(body, &error),
         }];
     }
     let normalized = match crate::config_compat::normalize(body) {
@@ -359,15 +363,21 @@ pub fn validate_diagnostics_with_policy(
             }];
         }
     };
+    let locator = SourceLocator::new(body);
     let mut diagnostics: Vec<_> = normalized
         .diagnostics
         .iter()
         .map(|message| ValidationDiagnostic {
             severity: ValidationSeverity::Warning,
-            message: locate_compat_diagnostic(body, message.clone()),
+            message: locator.locate_compat_diagnostic(message.clone()),
         })
         .collect();
-    let (schema_errors, unknown_keys) = validate_normalized(&normalized.body);
+    let NormalizedValidation {
+        errors: schema_errors,
+        unknown_keys,
+        config,
+        raw,
+    } = validate_normalized(&normalized.body);
     let (errors, ignorable) = split_classified_unknown_keys(schema_errors, &unknown_keys, policy);
     diagnostics.extend(ignorable.into_iter().map(|message| ValidationDiagnostic {
         severity: ValidationSeverity::Warning,
@@ -375,12 +385,13 @@ pub fn validate_diagnostics_with_policy(
     }));
     diagnostics.extend(errors.into_iter().map(|message| ValidationDiagnostic {
         severity: ValidationSeverity::Error,
-        message: locate_diagnostic(body, message),
+        message: locator.locate_diagnostic(message),
     }));
-    if let Ok(mut cfg) = toml::from_str::<Config>(&normalized.body) {
-        if let Ok(raw) = toml::from_str::<serde_json::Value>(&normalized.body) {
-            crate::config_env_tables::mark_model_credentials_explicit(&mut cfg, &raw);
-        }
+    // The typed config and the raw tree were already built by
+    // `validate_normalized`; deserializing the document again here would
+    // repeat the most expensive step of the pass.
+    if let Some(mut cfg) = config {
+        crate::config_env_tables::mark_model_credentials_explicit(&mut cfg, &raw);
         diagnostics.extend(float_range_warnings(&cfg).into_iter().map(|message| {
             ValidationDiagnostic {
                 severity: ValidationSeverity::Warning,
@@ -521,7 +532,7 @@ pub fn validate_diagnostics_with_policy(
         for message in invalid_deny_ref_patterns(&cfg) {
             diagnostics.push(ValidationDiagnostic {
                 severity: ValidationSeverity::Error,
-                message: locate_diagnostic(body, message),
+                message: locator.locate_diagnostic(message),
             });
         }
         diagnostics.extend(network_audit_warnings(&cfg).into_iter().map(|message| {
@@ -530,6 +541,15 @@ pub fn validate_diagnostics_with_policy(
                 message,
             }
         }));
+        diagnostics.extend(
+            cfg.placement
+                .autoscale_warnings()
+                .into_iter()
+                .map(|message| ValidationDiagnostic {
+                    severity: ValidationSeverity::Warning,
+                    message,
+                }),
+        );
         diagnostics.extend(
             cfg.placement
                 .fleet_budget_warnings()
@@ -576,6 +596,18 @@ fn invalid_deny_ref_patterns(cfg: &Config) -> Vec<String> {
     invalid
 }
 
+/// Render a TOML decoder error as a located, value-free syntax diagnostic.
+/// The decoder's own `Display` echoes the offending source line, so an
+/// unterminated string would disclose the value that follows the quote; keep
+/// only the error span and a fixed description instead. Admission
+/// normalization and `config validate` share this message.
+pub(crate) fn syntax_diagnostic(body: &str, error: &toml::de::Error) -> String {
+    match error.span().map(|span| source_location(body, span.start)) {
+        Some(location) => format!("TOML syntax error at {location}: invalid TOML syntax"),
+        None => "TOML syntax error: invalid TOML syntax".to_string(),
+    }
+}
+
 fn source_location(body: &str, offset: usize) -> String {
     let prefix = &body[..offset.min(body.len())];
     let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
@@ -586,77 +618,143 @@ fn source_location(body: &str, offset: usize) -> String {
     format!("line {line}, column {column}")
 }
 
-/// Attach a schema diagnostic to the value span in the original TOML syntax
-/// tree. This preserves locations through compatibility normalization and
-/// distinguishes repeated array elements.
-fn locate_diagnostic(body: &str, message: String) -> String {
-    let diagnostic = message
-        .strip_prefix("config would be rejected on load: ")
-        .map_or(message.as_str(), |detail| {
-            detail.split_once("; ").map_or(detail, |(_, raw)| raw)
+/// Source lookups shared by every located diagnostic of one validation pass.
+///
+/// A refused document can carry one diagnostic per key (thousands, within the
+/// source budget). Parsing the syntax tree or counting newlines from the top
+/// of the file once per diagnostic is quadratic in the document, so both are
+/// built at most once, on first use: a clean document pays for neither.
+struct SourceLocator<'a> {
+    body: &'a str,
+    document: std::cell::OnceCell<Option<toml_edit::Document<&'a str>>>,
+    line_starts: std::cell::OnceCell<Vec<usize>>,
+}
+
+impl<'a> SourceLocator<'a> {
+    fn new(body: &'a str) -> Self {
+        SourceLocator {
+            body,
+            document: std::cell::OnceCell::new(),
+            line_starts: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn document(&self) -> Option<&toml_edit::Document<&'a str>> {
+        self.document
+            .get_or_init(|| {
+                #[cfg(test)]
+                semantic_observation::record("locate_parse");
+                toml_edit::Document::<&str>::parse(self.body).ok()
+            })
+            .as_ref()
+    }
+
+    /// Same rendering as `source_location`, from a line index built once.
+    fn location(&self, offset: usize) -> String {
+        let offset = offset.min(self.body.len());
+        let line_starts = self.line_starts.get_or_init(|| {
+            #[cfg(test)]
+            semantic_observation::record("locate_line_index");
+            std::iter::once(0)
+                .chain(
+                    self.body
+                        .bytes()
+                        .enumerate()
+                        .filter(|(_, byte)| *byte == b'\n')
+                        .map(|(index, _)| index + 1),
+                )
+                .collect()
         });
-    let Some((path, _)) = split_diagnostic_path(diagnostic) else {
-        return message;
-    };
-    let Ok(document) = toml_edit::Document::<&str>::parse(body) else {
-        return message;
-    };
-    let mut candidates = vec![path.to_string()];
-    for (canonical, legacy) in [
-        ("projects_dir", "workspaces_dir"),
-        ("ui.confirm_delete_project", "ui.confirm_delete_workspace"),
-        ("ui.sidebar_project_sort", "ui.sidebar_workspace_sort"),
-    ] {
-        if path == canonical {
-            candidates.push(legacy.to_string());
+        // `line_starts[0] == 0 <= offset`, so `line` is at least 1.
+        let line = line_starts.partition_point(|start| *start <= offset);
+        let column = self.body[line_starts[line - 1]..offset].chars().count() + 1;
+        format!("line {line}, column {column}")
+    }
+
+    /// Attach a schema diagnostic to the value span in the original TOML
+    /// syntax tree. This preserves locations through compatibility
+    /// normalization and distinguishes repeated array elements.
+    fn locate_diagnostic(&self, message: String) -> String {
+        let diagnostic = message
+            .strip_prefix("config would be rejected on load: ")
+            .map_or(message.as_str(), |detail| {
+                detail.split_once("; ").map_or(detail, |(_, raw)| raw)
+            });
+        let Some((path, _)) = split_diagnostic_path(diagnostic) else {
+            return message;
+        };
+        let Some(document) = self.document() else {
+            return message;
+        };
+        let mut candidates = vec![path.to_string()];
+        for (canonical, legacy) in [
+            ("projects_dir", "workspaces_dir"),
+            ("ui.confirm_delete_project", "ui.confirm_delete_workspace"),
+            ("ui.sidebar_project_sort", "ui.sidebar_workspace_sort"),
+        ] {
+            if path == canonical {
+                candidates.push(legacy.to_string());
+            }
+            if path == legacy {
+                candidates.push(canonical.to_string());
+            }
         }
-        if path == legacy {
-            candidates.push(canonical.to_string());
+        if let Some(rest) = path.strip_prefix("project.") {
+            candidates.push(format!("workspace.{rest}"));
+        } else if let Some(rest) = path.strip_prefix("workspace.") {
+            candidates.push(format!("project.{rest}"));
+        }
+        let offset = candidates
+            .iter()
+            .filter_map(|candidate| {
+                let parts = diagnostic_path_parts(candidate)?;
+                table_span_at_path(document.as_table(), &parts).map(|span| span.start)
+            })
+            .next();
+        match offset {
+            Some(offset) => format!("{message} ({})", self.location(offset)),
+            None => message,
         }
     }
-    if let Some(rest) = path.strip_prefix("project.") {
-        candidates.push(format!("workspace.{rest}"));
-    } else if let Some(rest) = path.strip_prefix("workspace.") {
-        candidates.push(format!("project.{rest}"));
-    }
-    let offset = candidates
-        .iter()
-        .filter_map(|candidate| {
-            let parts = diagnostic_path_parts(candidate)?;
-            table_span_at_path(document.as_table(), &parts).map(|span| span.start)
-        })
-        .next();
-    match offset {
-        Some(offset) => format!("{message} ({})", source_location(body, offset)),
-        None => message,
+
+    /// Attach a compatibility warning to the original legacy key's value span.
+    fn locate_compat_diagnostic(&self, message: String) -> String {
+        let Some((_, remainder)) = message.split_once("deprecated config key `") else {
+            return message;
+        };
+        let Some((path, _)) = remainder.split_once('`') else {
+            return message;
+        };
+        let Some(document) = self.document() else {
+            return message;
+        };
+        let Some(parts) = diagnostic_path_parts(path) else {
+            return message;
+        };
+        let Some(offset) = table_span_at_path(document.as_table(), &parts).map(|span| span.start)
+        else {
+            return message;
+        };
+        format!("{message} ({})", self.location(offset))
     }
 }
 
-/// Attach a compatibility warning to the original legacy key's value span.
-fn locate_compat_diagnostic(body: &str, message: String) -> String {
-    let Some((_, remainder)) = message.split_once("deprecated config key `") else {
-        return message;
-    };
-    let Some((path, _)) = remainder.split_once('`') else {
-        return message;
-    };
-    let Ok(document) = toml_edit::Document::<&str>::parse(body) else {
-        return message;
-    };
-    let Some(parts) = diagnostic_path_parts(path) else {
-        return message;
-    };
-    let Some(offset) = table_span_at_path(document.as_table(), &parts).map(|span| span.start)
-    else {
-        return message;
-    };
-    format!("{message} ({})", source_location(body, offset))
-}
-
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum DiagnosticPathPart<'a> {
     Key(std::borrow::Cow<'a, str>),
     Index(usize),
+}
+
+/// Compare two rendered diagnostic or override paths, ignoring the TOML basic
+/// string quoting `join_key` adds around keys with path separators.
+pub(crate) fn same_diagnostic_path(left: &str, right: &str) -> bool {
+    let Some(left) = diagnostic_path_parts(left.trim()) else {
+        return false;
+    };
+    let Some(right) = diagnostic_path_parts(right.trim()) else {
+        return false;
+    };
+    left == right
 }
 
 /// Split a diagnostic into its rendered path and the rest at the first `": "`
@@ -926,22 +1024,51 @@ pub(crate) fn has_invalid_deny_ref_patterns(body: &str) -> bool {
         .is_some_and(|cfg| !invalid_deny_ref_patterns(&cfg).is_empty())
 }
 
-fn validate_normalized(body: &str) -> (Vec<String>, Vec<String>) {
+/// What one walk of the normalized document produced. The typed config and
+/// the raw tree are handed back so the caller's typed warnings reuse them
+/// instead of deserializing the same document a second time.
+struct NormalizedValidation {
+    errors: Vec<String>,
+    unknown_keys: Vec<String>,
+    /// `None` when the document does not deserialize into `Config`.
+    config: Option<Config>,
+    /// The document as JSON (non-finite display floats replaced); key
+    /// presence matches the TOML source.
+    raw: serde_json::Value,
+}
+
+/// The single typed deserialization of a validation pass.
+fn parse_typed_config(body: &str) -> Option<Config> {
+    #[cfg(test)]
+    semantic_observation::record("config_parse");
+    toml::from_str::<Config>(body).ok()
+}
+
+fn validate_normalized(body: &str) -> NormalizedValidation {
     let mut errs = Vec::new();
     let raw: toml::Value = match toml::from_str(body) {
         Ok(v) => v,
-        Err(e) => return (vec![format!("TOML syntax error: {e}")], Vec::new()),
+        Err(e) => {
+            // A body that is not TOML cannot deserialize into `Config` either.
+            return NormalizedValidation {
+                errors: vec![format!("TOML syntax error: {e}")],
+                unknown_keys: Vec::new(),
+                config: None,
+                raw: serde_json::Value::Null,
+            };
+        }
     };
     // The wholesale check load_layered enforces: if the body fails to
     // deserialize into `Config`, the entire file is discarded for defaults.
     // This catches shape/type errors; the schema walk below catches the
     // warn-and-default enum values `Deserialize` never rejects.
-    let load_error = match toml::from_str::<Config>(body) {
-        Err(_) => true,
+    let config = parse_typed_config(body);
+    let load_error = match &config {
+        None => true,
         // Templates are strings as far as the schema is concerned, so their
         // placeholders can only be checked once the file has deserialized.
-        Ok(cfg) => {
-            errs.extend(typed_semantic_errors(&cfg, SemanticMode::AllDiagnostics));
+        Some(cfg) => {
+            errs.extend(typed_semantic_errors(cfg, SemanticMode::AllDiagnostics));
             false
         }
     };
@@ -971,9 +1098,17 @@ fn validate_normalized(body: &str) -> (Vec<String>, Vec<String>) {
     errs.extend(render_schema_diagnostics(schema_diagnostics));
     if load_error {
         let schema_errors = &errs[before_schema..];
+        let unknown_key_set: std::collections::HashSet<&str> =
+            unknown_keys.iter().map(String::as_str).collect();
+        #[cfg(test)]
+        semantic_observation::record("load_unknown_key_index");
         let unknown_key_errors: Vec<String> = schema_errors
             .iter()
-            .filter(|message| unknown_keys.contains(message))
+            .filter(|message| {
+                #[cfg(test)]
+                semantic_observation::record("load_unknown_key_probe");
+                unknown_key_set.contains(message.as_str())
+            })
             .cloned()
             .collect();
         let type_errors: Vec<String> = schema_errors
@@ -999,7 +1134,12 @@ fn validate_normalized(body: &str) -> (Vec<String>, Vec<String>) {
         }
         errs.extend(relay_url_load_errors);
     }
-    (errs, unknown_keys)
+    NormalizedValidation {
+        errors: errs,
+        unknown_keys,
+        config,
+        raw: val,
+    }
 }
 
 /// Retain diagnostics for every relay URL when a non-string array element
@@ -1057,6 +1197,14 @@ pub(crate) enum SemanticMode {
 }
 
 pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<String> {
+    typed_semantic_errors_with_paths(cfg, mode, &crate::config::PathExpansionContext::captured())
+}
+
+pub(crate) fn typed_semantic_errors_with_paths(
+    cfg: &Config,
+    mode: SemanticMode,
+    paths: &crate::config::PathExpansionContext,
+) -> Vec<String> {
     #[cfg(test)]
     semantic_observation::record("semantic_start");
     let mut errs = Vec::new();
@@ -1083,6 +1231,44 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
         }
         let key = format!("host.{name}.ssh.host");
         if let Err(error) = validate_ssh_host_setting(&key, &host.ssh.host) {
+            errs.push(error);
+            stop!();
+        }
+    }
+    // The other tables that name an SSH destination reach the same ssh argv
+    // as `[host.<n>.ssh]`. They keep their wider grammar (IPv6 literals), but
+    // must never be parsed by ssh as an option.
+    let mut destinations = vec![(
+        "sandbox.remote.host".to_string(),
+        cfg.sandbox.remote.host.as_str(),
+    )];
+    for (name, profile) in &cfg.profiles {
+        if let Some(host) = profile
+            .sandbox
+            .remote
+            .as_ref()
+            .and_then(|r| r.host.as_deref())
+        {
+            destinations.push((
+                format!("{}.sandbox.remote.host", join_key("profiles", name)),
+                host,
+            ));
+        }
+    }
+    for (name, env) in &cfg.env {
+        destinations.push((
+            format!("{}.ssh.host", join_key("env", name)),
+            env.ssh.host.as_str(),
+        ));
+        if let Some(host) = env.sandbox.remote.as_ref().and_then(|r| r.host.as_deref()) {
+            destinations.push((
+                format!("{}.sandbox.remote.host", join_key("env", name)),
+                host,
+            ));
+        }
+    }
+    for (key, host) in destinations {
+        if let Err(error) = validate_ssh_destination_setting(&key, host) {
             errs.push(error);
             stop!();
         }
@@ -1207,6 +1393,9 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
             ));
             stop!();
         }
+        if env.placement == crate::config::PlacementMode::K8s {
+            batch!(env.k8s.validate(&format!("env.{name}.k8s")));
+        }
         if let Some(builder) = &env.builder {
             if env.placement != crate::config::PlacementMode::Ssh {
                 errs.push(format!(
@@ -1258,7 +1447,10 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     // THE-515: trusted `[workspace.<key>]` keys must be unambiguous slugs —
     // a non-normalized or colliding key is refused by the runtime selector,
     // so admission must refuse it visibly before any repo-scoped effect.
-    batch!(crate::workspace_overlay::validate(&cfg.workspace));
+    batch!(crate::workspace_overlay::validate_with_paths(
+        &cfg.workspace,
+        paths,
+    ));
     // IANA zone names can't be a `config_enum!` (~600 of them, and the
     // list rots with each tzdb release), so `[calendar]` is checked
     // against the bundled database here instead — with a did-you-mean.
@@ -1342,6 +1534,11 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
                 .notifications
                 .validate_sound(&format!("profiles.{profile}.notifications.sound")),
         );
+        batch!(
+            profile_cfg
+                .notifications
+                .validate_rules(&format!("profiles.{profile}.notifications.rules")),
+        );
     }
     // `[model_proxy]` — SecretRef-only keys, routes referencing declared
     // providers, aliases naming real routes. Only when enabled.
@@ -1351,6 +1548,9 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     // `[placement.fleet_budget]` is a free-form provider map: refuse a
     // negative or non-finite limit (warnings ride `validate_diagnostics`).
     batch!(cfg.placement.fleet_budget_errors());
+    // The global spend cap and price table must be finite and non-negative;
+    // invalid values silently uncap spend or meter a paid host at $0.
+    batch!(cfg.placement.spend_errors());
     errs
 }
 
@@ -1359,6 +1559,26 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
 pub fn validate_path_setting(key: &str, value: &str) -> Result<(), String> {
     if value.chars().any(char::is_control) {
         Err(format!("{key} must not contain control characters"))
+    } else {
+        Ok(())
+    }
+}
+
+/// The minimum every configured SSH destination must satisfy before it is
+/// appended to an ssh argv: no leading `-` after trimming (ssh would read it
+/// as an option, e.g. `-oProxyCommand=…`), no inner whitespace after trimming
+/// and no control characters. Surrounding whitespace is tolerated: some
+/// consumers trim it, while the global `[sandbox.remote] host` reaches ssh
+/// verbatim. An empty value means "unset".
+fn validate_ssh_destination_setting(key: &str, value: &str) -> Result<(), String> {
+    let trimmed = value.trim();
+    if value.chars().any(char::is_control)
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        Err(format!(
+            "{key}: must be an SSH destination without control characters and, after trimming, without a leading '-' or inner whitespace"
+        ))
     } else {
         Ok(())
     }
@@ -1965,6 +2185,9 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
 /// its warnings come from `serve_iroh_warnings`.
 fn check_serve(cfg: &Config, errs: &mut Vec<String>) {
     errs.extend(cfg.serve.device_token_errors());
+    if let Err(error) = cfg.serve.health_bind_addr() {
+        errs.push(error);
+    }
     if let Err(error) = cfg.serve.resolve_transport(None, false) {
         errs.push(format!("serve transport: {error}"));
     }
@@ -2411,7 +2634,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
 /// contains a path separator (`.`, `[`, `]`, `:`), a quote or a backslash, or
 /// is empty, is rendered as a TOML basic string (`env."a.b".host`) so the path
 /// stays unambiguous and `diagnostic_path_parts` can split it back.
-fn join_key(path: &str, key: &str) -> String {
+pub(crate) fn join_key(path: &str, key: &str) -> String {
     let needs_quotes = key.is_empty() || key.contains(['.', '[', ']', ':', '"', '\\']);
     let key = if needs_quotes {
         let mut quoted = String::with_capacity(key.len() + 2);
@@ -2437,6 +2660,183 @@ fn join_key(path: &str, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn count_events(events: &[&'static str], name: &str) -> usize {
+        events.iter().filter(|event| **event == name).count()
+    }
+
+    /// Perf regression: a document with several located diagnostics used to
+    /// re-parse the whole source with `toml_edit` once per diagnostic and to
+    /// deserialize the normalized document into `Config` twice. One pass now
+    /// parses the syntax tree once, indexes lines once and builds the typed
+    /// config once, with every location unchanged.
+    #[test]
+    fn one_validation_pass_parses_the_source_once_for_all_located_diagnostics() {
+        let body = "workspaces_dir = \"/srv/projects\"\n\
+                    [sandbox]\n\
+                    backend = \"smol\"\n\
+                    bogus_one = 1\n\
+                    [sandbox.git]\n\
+                    deny_refs = [\"refs/heads/**/x\\\\\"]\n\
+                    [ui]\n\
+                    bogus_two = 2\n";
+        let (diagnostics, events) = semantic_observation::capture(|| validate_diagnostics(body));
+        let messages: Vec<&str> = diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        for (needle, line) in [
+            (
+                "deprecated config key `workspaces_dir`",
+                "(line 1, column 18)",
+            ),
+            ("sandbox.backend: ", "(line 3, column 11)"),
+            ("sandbox.bogus_one: unknown key", "(line 4, column 13)"),
+            ("sandbox.git.deny_refs[0]: ", "(line 6, column 14)"),
+            ("ui.bogus_two: unknown key", "(line 8, column 13)"),
+        ] {
+            assert!(
+                messages
+                    .iter()
+                    .any(|message| message.contains(needle) && message.ends_with(line)),
+                "{needle} at {line}: {messages:#?}"
+            );
+        }
+        assert_eq!(count_events(&events, "locate_parse"), 1, "{events:?}");
+        assert_eq!(count_events(&events, "locate_line_index"), 1, "{events:?}");
+        assert_eq!(count_events(&events, "config_parse"), 1, "{events:?}");
+    }
+
+    /// The located-diagnostic work is lazy: a clean document never builds the
+    /// syntax tree or the line index, and a document that fails to load still
+    /// attempts the typed deserialization only once.
+    #[test]
+    fn clean_and_unloadable_documents_do_no_repeated_source_work() {
+        let (diagnostics, events) =
+            semantic_observation::capture(|| validate_diagnostics("branch_prefix = \"safe/\"\n"));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(count_events(&events, "locate_parse"), 0, "{events:?}");
+        assert_eq!(count_events(&events, "locate_line_index"), 0, "{events:?}");
+        assert_eq!(count_events(&events, "config_parse"), 1, "{events:?}");
+
+        let (diagnostics, events) =
+            semantic_observation::capture(|| validate_diagnostics("branch_prefix = 7\n"));
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.severity == ValidationSeverity::Error),
+            "{diagnostics:?}"
+        );
+        assert_eq!(count_events(&events, "config_parse"), 1, "{events:?}");
+        assert_eq!(count_events(&events, "locate_parse"), 1, "{events:?}");
+    }
+
+    /// The indexed location is the same rendering `source_location` computes
+    /// by scanning the prefix, at every offset including past the end.
+    #[test]
+    fn indexed_source_locations_match_the_prefix_scan() {
+        for body in ["", "a = 1", "a = 1\n", "\n\na = \"é→\"\r\n[t]\nb = 2\n\n"] {
+            let locator = SourceLocator::new(body);
+            for offset in (0..=body.len() + 2)
+                .filter(|offset| *offset >= body.len() || body.is_char_boundary(*offset))
+            {
+                assert_eq!(
+                    locator.location(offset),
+                    source_location(body, offset),
+                    "{body:?} at {offset}"
+                );
+            }
+        }
+    }
+
+    /// Unknown-key classification is by set membership: a wide document keeps
+    /// every message, in order, split exactly as the per-message probe did
+    /// (security-relevant tables refuse, the rest are ignorable warnings, and
+    /// a non-unknown-key error is never relaxed). One index is built and each
+    /// message probes it once instead of scanning all keys.
+    #[test]
+    fn wide_unknown_key_documents_classify_every_key_once() {
+        const KEYS: usize = 3_000;
+        let mut messages = Vec::new();
+        let mut unknown_keys = Vec::new();
+        for index in 0..KEYS {
+            let table = if index % 2 == 0 { "sandbox" } else { "ui" };
+            let message = format!("{table}.extra_{index}: unknown key");
+            unknown_keys.push(message.clone());
+            messages.push(message);
+        }
+        messages.push("ui.theme: expected string, got integer".to_string());
+        let ((errors, warnings), events) = semantic_observation::capture(|| {
+            split_classified_unknown_keys(
+                messages.clone(),
+                &unknown_keys,
+                UnknownKeys::RejectSecurityRelevant,
+            )
+        });
+        assert_eq!(count_events(&events, "split_unknown_key_index"), 1, "{events:?}");
+        assert_eq!(
+            count_events(&events, "split_unknown_key_probe"),
+            messages.len(),
+            "{events:?}"
+        );
+        assert_eq!(errors.len(), KEYS / 2 + 1);
+        assert_eq!(warnings.len(), KEYS / 2);
+        assert_eq!(errors[0], "sandbox.extra_0: unknown key");
+        assert_eq!(
+            errors.last().map(String::as_str),
+            Some("ui.theme: expected string, got integer")
+        );
+        assert_eq!(
+            warnings[0],
+            "ui.extra_1: unknown key (ignored by this build)"
+        );
+        let (errors, warnings) =
+            split_classified_unknown_keys(messages.clone(), &unknown_keys, UnknownKeys::Reject);
+        assert_eq!(errors, messages);
+        assert!(warnings.is_empty());
+    }
+
+    /// Perf regression: a wide unloadable document passes through the
+    /// load-error unknown-key filter in `validate_normalized` and then the
+    /// classification split, and each path builds one set and probes it once
+    /// per diagnostic instead of scanning the unknown keys per message.
+    #[test]
+    fn wide_unknown_key_load_error_filter_does_bounded_membership_work() {
+        const KEYS: usize = 3_000;
+        let mut body = String::from("branch_prefix = 7\n[ui]\n");
+        for index in 0..KEYS / 2 {
+            body.push_str(&format!("extra_ui_{index} = {index}\n"));
+        }
+        body.push_str("[sandbox]\n");
+        for index in 0..KEYS / 2 {
+            body.push_str(&format!("extra_sandbox_{index} = {index}\n"));
+        }
+        let (diagnostics, events) = semantic_observation::capture(|| {
+            validate_diagnostics_with_policy(&body, UnknownKeys::RejectSecurityRelevant)
+        });
+        let errors = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == ValidationSeverity::Error)
+            .count();
+        let warnings = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == ValidationSeverity::Warning)
+            .count();
+        assert_eq!(errors, KEYS / 2 + 1, "{diagnostics:#?}");
+        assert_eq!(warnings, KEYS / 2, "{diagnostics:#?}");
+        assert_eq!(count_events(&events, "load_unknown_key_index"), 1, "{events:?}");
+        assert_eq!(
+            count_events(&events, "load_unknown_key_probe"),
+            KEYS + 1,
+            "{events:?}"
+        );
+        assert_eq!(count_events(&events, "split_unknown_key_index"), 1, "{events:?}");
+        assert_eq!(
+            count_events(&events, "split_unknown_key_probe"),
+            KEYS + 1,
+            "{events:?}"
+        );
+    }
 
     #[test]
     fn jira_api_version_is_strict_on_both_config_surfaces_and_defaults_to_v3() {
@@ -2602,6 +3002,79 @@ mod tests {
             validate_ssh_host_setting("host.sample.ssh.host", "-oProxyCommand=id@example.invalid")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn validate_rejects_option_shaped_ssh_destinations_outside_host_tables() {
+        let cases = [
+            (
+                "sandbox.remote.host",
+                "[sandbox.remote]\nhost = \"-oProxyCommand=id\"\n",
+            ),
+            (
+                "env.build.ssh.host",
+                "[env.build]\nplacement = \"ssh\"\n[env.build.ssh]\nhost = \" -oProxyCommand=id\"\n",
+            ),
+            (
+                "env.build.sandbox.remote.host",
+                "[env.build.sandbox.remote]\nhost = \"-oProxyCommand=id\"\n",
+            ),
+            (
+                "profiles.work.sandbox.remote.host",
+                "[profiles.work.sandbox.remote]\nhost = \"box -oProxyCommand=id\"\n",
+            ),
+            (
+                "sandbox.remote.host",
+                "[sandbox.remote]\nhost = \"box\\u001b[2J\"\n",
+            ),
+        ];
+        for (key, body) in cases {
+            let errors = validate_str(body);
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains(key) && error.contains("SSH destination")),
+                "{key}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ssh_destination_errors_keep_key_and_location_for_quoted_map_names() {
+        assert_eq!(
+            validate_str("[sandbox.remote]\nhost = \"-oProxyCommand=id\"\n"),
+            vec![
+                "sandbox.remote.host: must be an SSH destination without control characters and, after trimming, without a leading '-' or inner whitespace (line 2, column 8)"
+                    .to_string()
+            ]
+        );
+        let errors = validate_str("[env.\"a.b\".ssh]\nhost = \"-oProxyCommand=id\"\n");
+        assert!(
+            errors.iter().any(|error| {
+                error.starts_with("env.\"a.b\".ssh.host: must be an SSH destination")
+                    && error.contains("(line 2, column 8)")
+            }),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn validate_keeps_ordinary_ssh_destinations_outside_host_tables() {
+        for host in [
+            "build-host-1",
+            "deploy@build-host-1",
+            "user@2001:db8::1",
+            " build-host-1 ",
+        ] {
+            let body = format!(
+                "[sandbox.remote]\nhost = \"{host}\"\n[env.build]\nplacement = \"ssh\"\n[env.build.ssh]\nhost = \"{host}\"\n"
+            );
+            let errors = validate_str(&body);
+            assert!(
+                !errors.iter().any(|error| error.contains("SSH destination")),
+                "{host}: {errors:?}"
+            );
+        }
     }
 
     fn audit_cfg(backend: crate::config::SandboxBackend, chain: &[&str]) -> Config {
@@ -3211,6 +3684,25 @@ pre_create = [
         let errs =
             validate_schema_value::<StrictStringDocument>(&serde_json::json!({ "value": false }));
         assert_eq!(errs, ["value: expected string, got boolean"]);
+    }
+
+    #[test]
+    fn k8s_pod_names_are_strict_checked() {
+        for pod in ["tg", "dev-blake", "pod/tg", "pods/tg"] {
+            let body =
+                format!("[env.k]\nplacement = \"k8s\"\n[env.k.k8s]\npod = \"{pod}\"\n");
+            let errors = validate_str(&body);
+            assert!(errors.is_empty(), "{pod}: {errors:?}");
+        }
+        for pod in ["pod/--all", "pods/--all", "--all", "Bad_Name", "a/b"] {
+            let body =
+                format!("[env.k]\nplacement = \"k8s\"\n[env.k.k8s]\npod = \"{pod}\"\n");
+            let errors = validate_str(&body);
+            assert!(
+                errors.iter().any(|e| e.contains("env.k.k8s.pod")),
+                "{pod}: {errors:?}"
+            );
+        }
     }
 
     #[test]
@@ -4096,6 +4588,33 @@ template = "image:registry.example/dev:1"
     }
 
     #[test]
+    fn profile_rule_priority_typos_fail_strict_validation() {
+        let errors = validate_str(
+            r#"[[profiles.work.notifications.rules]]
+min_priority = "allert"
+drop = true
+[[profiles.work.notifications.rules]]
+set_priority = "urgent"
+"#,
+        );
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors.iter().any(|error| {
+                error.contains("profiles.work.notifications.rules[0].min_priority")
+                    && error.contains("\"allert\"")
+            }),
+            "{errors:?}"
+        );
+        assert!(
+            errors.iter().any(|error| {
+                error.contains("profiles.work.notifications.rules[1].set_priority")
+                    && error.contains("\"urgent\"")
+            }),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
     fn float_key_ranges_warn_but_never_error_on_out_of_range_and_non_finite_values() {
         assert!(float_range_warnings(&Config::default()).is_empty());
         for (path, min, max) in FLOAT_KEY_RANGES {
@@ -4632,6 +5151,23 @@ sidebar_workspace_sort = "attention"
         ));
         let errs = validate_str(body);
         assert!(errs.is_empty(), "{errs:#?}");
+    }
+
+    #[test]
+    fn serve_health_bind_requires_a_numeric_ip_and_port() {
+        for bad in ["localhost:8080", "127.0.0.1", "0.0.0.0:http"] {
+            let errors = validate_str(&format!("[serve]\nhealth_bind = {bad:?}\n"));
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains("serve.health_bind")),
+                "{bad:?}: {errors:#?}"
+            );
+        }
+        for good in ["", "127.0.0.1:8080", "[::]:8080", "0.0.0.0:0"] {
+            let errors = validate_str(&format!("[serve]\nhealth_bind = {good:?}\n"));
+            assert!(errors.is_empty(), "{good:?}: {errors:#?}");
+        }
     }
 
     #[test]

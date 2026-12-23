@@ -32,6 +32,7 @@ pub const SOURCES: &[&str] = &[
     include_str!("../../../../docs/help/media.md"),
     include_str!("../../../../docs/help/voice.md"),
     include_str!("../../../../docs/help/daemon-and-sessions.md"),
+    include_str!("../../../../docs/help/device-pairing-security.md"),
     include_str!("../../../../docs/help/privacy.md"),
     include_str!("../../../../docs/help/mobile-access.md"),
     include_str!("../../../../docs/help/native-client.md"),

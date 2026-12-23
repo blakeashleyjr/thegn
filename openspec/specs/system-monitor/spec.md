@@ -93,6 +93,12 @@ list SHALL remain capped. Clicking a visible workspace, worktree, or pane row
 SHALL perform its existing worktree focus action using the row's position in
 the scrolled table.
 
+#### Scenario: Folded worktrees without per-pane totals
+
+- **WHEN** the popup has no per-pane totals and folds worktrees that have no
+  reading
+- **THEN** the summary row SHALL call them unsampled, not idle
+
 #### Scenario: Portable process-tree totals include hidden descendants
 
 - **WHEN** a pane-owned process has descendants outside the displayed process
@@ -855,7 +861,9 @@ source; disk maps Warming and Denied readings to its state marks.
 The power monitor SHALL reset ETA smoothing when effective battery power
 changes between charging and discharging. It SHALL omit the ETA when the current
 frame has no battery power reading. A no-history charge footer SHALL only use a
-body row that is not occupied by battery draw or adapter details.
+body row that is not occupied by battery draw or adapter details. Battery
+history graphs SHALL shrink, or be omitted, rather than paint over battery,
+draw or adapter rows.
 
 #### Scenario: Battery power reverses direction
 
@@ -875,6 +883,14 @@ body row that is not occupied by battery draw or adapter details.
   row
 - **THEN** the footer is omitted and the battery or adapter detail remains
   visible
+
+#### Scenario: Battery panel lists many supplies
+
+- **WHEN** battery, draw and adapter rows fill the top of a battery panel tall
+  enough for history graphs
+- **THEN** the graphs use only the rows below that text, or are omitted when
+  too few rows remain
+- **AND** every battery and adapter row remains visible
 
 ### Requirement: The deep monitor sampler exists only while the monitor is open
 
@@ -1052,7 +1068,13 @@ a filter or confirmation, then leaves detail, then zoom, then closes the
 monitor. Containers shell uses `e`, and Containers `t` and `r` require y/n
 confirmation. The footer keeps `f`/`F` available whenever multiple panels are
 placed, even if a stored zoom target no longer resolves in the current layout.
-The scheme MUST NOT add `ActionSpec` identifiers.
+On list tabs, navigation keys move the row cursor when rows exist; with no rows,
+they scroll the viewport. `Home`, `End`, and `G` follow the same split, with
+`Home` scrolling to the top and `End`/`G` to the bottom when there is no row
+cursor. Modifier chords take precedence over filter and confirmation input:
+`Ctrl-C` closes the monitor, `Ctrl-G` and Alt/Super chords pass through, and
+other Ctrl chords do not act as typed letters or confirm actions. The scheme
+MUST NOT add `ActionSpec` identifiers.
 
 #### Scenario: Shared detail and panel keys work across tabs
 
@@ -1080,3 +1102,19 @@ The scheme MUST NOT add `ActionSpec` identifiers.
 - **THEN** the shell action uses `e`
 - **AND** stop (`t`) and restart (`r`) require a y/n confirmation without adding
   `ActionSpec` identifiers
+
+#### Scenario: Modifier chords take precedence in sub-modes
+
+- **WHEN** a filter or confirmation is active and the user presses `Ctrl-C`,
+  `Ctrl-G`, an Alt/Super chord, or another Ctrl chord
+- **THEN** `Ctrl-C` closes the monitor
+- **AND** `Ctrl-G` and Alt/Super chords pass through
+- **AND** other Ctrl chords do not enter filter text or confirm an action
+
+#### Scenario: Navigation handles empty list tabs
+
+- **WHEN** a list tab has rows and the user presses a navigation key
+- **THEN** navigation moves the row cursor and the viewport follows it
+- **WHEN** a list tab has no rows and the user presses `Home`, `End`, or `G`
+- **THEN** `Home` scrolls the viewport to the top
+- **AND** `End` and `G` scroll the viewport to the bottom

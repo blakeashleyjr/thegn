@@ -23,6 +23,14 @@ flow or replace useful cached state with fabricated zeros and empty lists.
   count, use per-entry eviction under rotation, and are evicted synchronously
   when a worktree closes. Registry pruning remains the fallback for external
   removals.
+- The row bound applies only to retained last-known copies: a successful read
+  larger than the limit is returned complete, and its conflict count is
+  computed from the complete read.
+- Reusable panel snapshots must be complete or are treated as a miss; a
+  bounded fallback is never served as current.
+- After a failed status read the panel keeps the full last-known conflict
+  count apart from the bounded rows, shows status as unavailable, and never
+  fabricates conflict progress.
 
 ## Impact
 

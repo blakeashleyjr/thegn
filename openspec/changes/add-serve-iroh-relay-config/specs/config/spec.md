@@ -7,11 +7,11 @@
 The `[serve.iroh]` table SHALL accept `relay = "off" | "custom" | "n0"`,
 defaulting to `off`, and `relay_urls`, a list of URLs defaulting to empty.
 With `relay = "custom"`, `relay_urls` MUST hold at least one entry, and every
-entry MUST be an `https` URL with a host, no path beyond `/`, no query, no
-fragment and no credentials; `config validate` SHALL report each bad entry by
-its index. With `relay = "n0"`, a non-empty `relay_urls` MUST be an error.
-With `relay = "off"`, a non-empty `relay_urls` SHALL be ignored with a
-warning. Repository overlays MUST NOT be able to set `[serve.iroh]`.
+entry MUST be an `https` URL with a host, no whitespace or control characters,
+no path beyond `/`, no query, no fragment and no credentials; `config validate`
+SHALL report each bad entry by its index. With `relay = "n0"`, a non-empty
+`relay_urls` MUST be an error. With `relay = "off"`, a non-empty `relay_urls`
+SHALL be ignored with a warning. Repository overlays MUST NOT be able to set `[serve.iroh]`.
 
 #### Scenario: Default is no relay
 
@@ -27,6 +27,12 @@ warning. Repository overlays MUST NOT be able to set `[serve.iroh]`.
 
 - **WHEN** `relay = "custom"` and the second entry has a path
 - **THEN** the error names `serve.iroh.relay_urls[1]`
+
+#### Scenario: Whitespace and control characters are rejected
+
+- **WHEN** `relay = "custom"` and a `relay_urls` entry contains whitespace or a
+  control character, such as a tab inside the host
+- **THEN** `config validate` reports that entry as not a valid URL
 
 #### Scenario: n0 with explicit URLs is rejected
 

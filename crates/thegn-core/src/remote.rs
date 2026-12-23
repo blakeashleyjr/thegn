@@ -31,6 +31,10 @@ const REMOTE_CLEANUP_DEADLINE: Duration = Duration::from_secs(10);
 const GIT_PATH_READ_LIMIT: usize = 8 * 1024 * 1024;
 /// Bound conditional git-path rewrites to the same wait used by svc mutations.
 const GIT_PATH_LOCK_WAIT: Duration = Duration::from_secs(120);
+/// Grace period for a refusing git-path writer to exit after closing stdin.
+const GIT_PATH_WRITER_EOF_GRACE: Duration = Duration::from_secs(1);
+/// Poll interval while waiting out that grace period.
+const GIT_PATH_WRITER_POLL: Duration = Duration::from_millis(10);
 static GIT_PATH_WRITE_NONCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,24 +334,79 @@ pub fn remote_home(ssh: &SshTarget) -> Option<String> {
 
 /// Resolve the remote `$HOME` over ssh, preserving command diagnostics on failure.
 pub fn remote_home_diagnostic(ssh: &SshTarget) -> Result<String, String> {
+    remote_home_probe(ssh, std::ffi::OsStr::new("ssh"), GITLOC_READ_DEADLINE)
+}
+
+/// Run the `$HOME` probe over the given ssh executable. Tests drive this seam
+/// with a fake ssh program and a short deadline so the production argv, cap
+/// and timeout are what regress.
+fn remote_home_probe(
+    ssh: &SshTarget,
+    program: &std::ffi::OsStr,
+    deadline: Duration,
+) -> Result<String, String> {
     let mut argv = ssh.ssh_base(true);
+    // `--` ends option parsing: a recorded host spelled `-oProxyCommand=…`
+    // must stay a destination, never become a local ssh option.
+    argv.push("--".into());
     argv.push(ssh.host.clone());
     argv.push(ssh_remote_command("printf %s \"$HOME\""));
-    let out = Command::new(&argv[0])
-        .args(&argv[1..])
-        .output()
-        .map_err(|error| format!("could not start ssh: {error}"))?;
-    if !out.status.success() {
-        return Err(remote_home_failure(
-            out.status.code(),
-            &String::from_utf8_lossy(&out.stderr),
-        ));
+    let mut command = Command::new(program);
+    command.args(&argv[1..]);
+    remote_home_from_command(command, deadline)
+}
+
+/// Most bytes accepted for a remote `$HOME` answer: far above any real path,
+/// small enough that a hostile remote cannot stream into host memory.
+const REMOTE_HOME_STDOUT_CAP: usize = 16 * 1024;
+
+/// Run the `$HOME` probe bounded in time and output: the remote side can
+/// accept the session and then never exit, or print without end.
+fn remote_home_from_command(mut command: Command, deadline: Duration) -> Result<String, String> {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let policy = crate::git_run::GitPolicy {
+        deadline,
+        stdout_cap: REMOTE_HOME_STDOUT_CAP,
+        stderr_tail: 4096,
+        empty_ok: true,
+    };
+    match crate::git_run::run_command(&mut command, &policy, &cancel) {
+        crate::git_run::GitOutcome::Ok(bytes) => remote_home_from_stdout(&bytes),
+        crate::git_run::GitOutcome::EmptyOk | crate::git_run::GitOutcome::EmptyRefused => {
+            Err("ssh returned an empty $HOME".to_string())
+        }
+        crate::git_run::GitOutcome::Exit { code, stderr_tail } => {
+            Err(remote_home_failure(code, &stderr_tail))
+        }
+        crate::git_run::GitOutcome::Spawn(error) => Err(format!("could not start ssh: {error}")),
+        crate::git_run::GitOutcome::Timeout => Err(format!(
+            "ssh did not report $HOME within {}s",
+            deadline.as_secs_f32()
+        )),
+        crate::git_run::GitOutcome::OutputLimit(_) => Err(format!(
+            "ssh returned more than {REMOTE_HOME_STDOUT_CAP} bytes for $HOME"
+        )),
+        other => Err(format!("ssh $HOME probe failed: {other}")),
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+}
+
+/// Accept the remote's `$HOME` answer only when it is an absolute path with no
+/// control bytes: the remote host is untrusted, and its answer becomes stored
+/// remote paths and user-visible text. The only tolerated deviation is at most
+/// one final newline; bytes are never lossily decoded or trimmed.
+fn remote_home_from_stdout(stdout: &[u8]) -> Result<String, String> {
+    let s = std::str::from_utf8(stdout)
+        .map_err(|_| "ssh returned a $HOME that is not valid UTF-8".to_string())?;
+    let s = s.strip_suffix('\n').unwrap_or(s);
     if s.is_empty() {
         Err("ssh returned an empty $HOME".to_string())
+    } else if !s.starts_with('/') || s.chars().any(char::is_control) {
+        Err(
+            "ssh returned an unusable $HOME (not an absolute path, or it holds control characters)"
+                .to_string(),
+        )
     } else {
-        Ok(s)
+        Ok(s.to_string())
     }
 }
 
@@ -393,6 +452,12 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 fn remote_home_failure(status: Option<i32>, stderr: &str) -> String {
+    // The remote writes this stderr: drop control bytes (terminal escapes)
+    // before it reaches an error the UI shows, keeping line structure.
+    let stderr: String = stderr
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect();
     let stderr = stderr.trim();
     let tail = if stderr.len() > 4096 {
         let mut start = stderr.len() - 4096;
@@ -935,6 +1000,9 @@ impl GitLoc {
 
     fn ssh_command(&self, ssh: &SshTarget, remote_cmd: String) -> Command {
         let mut argv = ssh.ssh_base(true);
+        // `--` ends option parsing: a recorded host spelled
+        // `-oProxyCommand=…` must stay a destination, not a local ssh option.
+        argv.push("--".into());
         argv.push(ssh.host.clone());
         argv.push(ssh_remote_command(&remote_cmd));
         let mut c = Command::new(&argv[0]);
@@ -1090,6 +1158,30 @@ impl GitLoc {
         self.read_git_path_checked_limited(rel, GIT_PATH_READ_LIMIT)
     }
 
+    /// Probe whether a gitdir path exists without opening it. Absence is
+    /// `false`; any probe failure is returned. Unlike `read_git_path_checked`,
+    /// a FIFO, device or directory at the path cannot block the probe.
+    pub fn git_path_present_checked(&self, rel: &str) -> std::io::Result<bool> {
+        let p = self.resolve_git_path(rel)?;
+        match self {
+            GitLoc::Local(_) => match std::fs::symlink_metadata(&p) {
+                Ok(_) => Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
+            },
+            GitLoc::Remote { ssh, .. } => {
+                let script = tagged_git_path_presence_ssh_command(&p.to_string_lossy());
+                read_tagged_bounded(self.ssh_command(ssh, script), rel, 0)
+                    .map(|payload| payload.is_some())
+            }
+            GitLoc::Provider { control_prefix, .. } => {
+                let script = tagged_git_path_presence_script(&p.to_string_lossy());
+                read_tagged_bounded(self.provider_command(control_prefix, script), rel, 0)
+                    .map(|payload| payload.is_some())
+            }
+        }
+    }
+
     fn read_git_path_checked_limited(
         &self,
         rel: &str,
@@ -1168,21 +1260,7 @@ impl GitLoc {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         let mut child = cmd.spawn()?;
-        let write_result = match child.stdin.take() {
-            Some(mut sink) => std::io::Write::write_all(&mut sink, bytes),
-            None => Err(std::io::Error::other("git path writer has no stdin pipe")),
-        };
-        if let Err(error) = write_result {
-            reap_child(&mut child);
-            return Err(error);
-        }
-        let st = match child.wait() {
-            Ok(status) => status,
-            Err(error) => {
-                reap_child(&mut child);
-                return Err(error);
-            }
-        };
+        let st = feed_stdin_and_wait(&mut child, &[bytes])?;
         if st.success() {
             Ok(())
         } else {
@@ -1213,21 +1291,7 @@ impl GitLoc {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         let mut child = cmd.spawn()?;
-        let write_result = match child.stdin.take() {
-            Some(mut sink) => std::io::Write::write_all(&mut sink, bytes),
-            None => Err(std::io::Error::other("git path writer has no stdin pipe")),
-        };
-        if let Err(error) = write_result {
-            reap_child(&mut child);
-            return Err(error);
-        }
-        let status = match child.wait() {
-            Ok(status) => status,
-            Err(error) => {
-                reap_child(&mut child);
-                return Err(error);
-            }
-        };
+        let status = feed_stdin_and_wait(&mut child, &[bytes])?;
         if status.success() {
             Ok(())
         } else if status.code() == Some(73) {
@@ -1329,27 +1393,7 @@ impl GitLoc {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         let mut child = cmd.spawn()?;
-        let write_result = match child.stdin.take() {
-            Some(mut sink) => {
-                let mut result = std::io::Write::write_all(&mut sink, expected);
-                if result.is_ok() {
-                    result = std::io::Write::write_all(&mut sink, bytes);
-                }
-                result
-            }
-            None => Err(std::io::Error::other("git path writer has no stdin pipe")),
-        };
-        if let Err(error) = write_result {
-            reap_child(&mut child);
-            return Err(error);
-        }
-        let status = match child.wait() {
-            Ok(status) => status,
-            Err(error) => {
-                reap_child(&mut child);
-                return Err(error);
-            }
-        };
+        let status = feed_stdin_and_wait(&mut child, &[expected, bytes])?;
         if status.success() {
             Ok(())
         } else if status.code() == Some(42) {
@@ -1457,9 +1501,31 @@ impl GitLoc {
         self.git_text_cancellable(args, &cancel)
     }
 
+    /// Read UTF-8 output with the named 60-second read deadline, preserving it
+    /// verbatim (leading and trailing whitespace included); empty success is
+    /// `Ok("")`, while command and decoding failures remain typed.
+    pub fn git_text_untrimmed(
+        &self,
+        args: &[&str],
+    ) -> Result<String, crate::git_run::GitTextError> {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        self.git_text_raw_cancellable(args, &cancel)
+    }
+
     /// [`Self::git_text`] that also observes `cancel`: a set flag stops the
     /// command and reports [`crate::git_run::GitOutcome::Cancelled`].
     pub fn git_text_cancellable(
+        &self,
+        args: &[&str],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<String, crate::git_run::GitTextError> {
+        self.git_text_raw_cancellable(args, cancel)
+            .map(|text| text.trim().to_string())
+    }
+
+    /// The shared guarded read behind [`Self::git_text`] and
+    /// [`Self::git_text_untrimmed`], returning stdout exactly as Git wrote it.
+    fn git_text_raw_cancellable(
         &self,
         args: &[&str],
         cancel: &std::sync::atomic::AtomicBool,
@@ -1486,7 +1552,7 @@ impl GitLoc {
                         .iter()
                         .skip(command_index + 1)
                         .take_while(|arg| **arg != "--")
-                        .any(|arg| *arg == "--cached");
+                        .any(|arg| matches!(*arg, "--cached" | "--staged"));
                 let policy = if command == "status" {
                     Some("--ignore-submodules=dirty")
                 } else if cached_diff {
@@ -1510,7 +1576,6 @@ impl GitLoc {
             cancel,
         )
         .into_text()
-        .map(|text| text.trim().to_string())
     }
 
     /// Run a git command that prints exactly one path and return it without
@@ -1748,6 +1813,16 @@ fn tagged_git_path_read_ssh_command(path: &str) -> String {
     format!("sh -c {}", util::sh_quote(&script))
 }
 
+fn tagged_git_path_presence_script(path: &str) -> String {
+    let quoted = util::sh_quote(path);
+    format!("if [ -e {quoted} ] || [ -L {quoted} ]; then printf P; else printf A; fi")
+}
+
+fn tagged_git_path_presence_ssh_command(path: &str) -> String {
+    let script = tagged_git_path_presence_script(path);
+    format!("sh -c {}", util::sh_quote(&script))
+}
+
 fn atomic_git_path_write_script(path: &str) -> String {
     let quoted = util::sh_quote(path);
     format!(
@@ -1859,6 +1934,71 @@ fn read_tagged_bounded(
     )
 }
 
+/// Write `chunks` to a git-path writer's stdin, close it, and wait for the
+/// writer to exit.
+///
+/// The writer scripts refuse before reading stdin (an existing entry, a held
+/// or missing lock, a symlink target): they exit with a status code the
+/// caller maps to a precise error. A payload larger than the pipe buffer then
+/// fails the write with `BrokenPipe`, so the exit status, not the pipe error,
+/// is the answer; a writer that closed stdin yet exited successfully cannot
+/// have stored the payload, so the pipe error stands. The wait for that exit
+/// is bounded: a writer that stalls after closing stdin is killed and reaped
+/// rather than holding the caller forever.
+fn feed_stdin_and_wait(
+    child: &mut std::process::Child,
+    chunks: &[&[u8]],
+) -> std::io::Result<std::process::ExitStatus> {
+    let write_result = match child.stdin.take() {
+        Some(mut sink) => chunks
+            .iter()
+            .try_for_each(|chunk| std::io::Write::write_all(&mut sink, chunk)),
+        None => Err(std::io::Error::other("git path writer has no stdin pipe")),
+    };
+    match write_result {
+        Ok(()) => match child.wait() {
+            Ok(status) => Ok(status),
+            Err(error) => {
+                reap_child(child);
+                Err(error)
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+            wait_for_writer_after_broken_pipe(child, error)
+        }
+        Err(error) => {
+            reap_child(child);
+            Err(error)
+        }
+    }
+}
+
+/// Wait out a short grace period for a writer whose stdin closed to report its
+/// refusal status, then kill and reap it if it is still alive. The broken-pipe
+/// error is returned when the writer never exits, or exits successfully after
+/// closing stdin without storing the payload.
+fn wait_for_writer_after_broken_pipe(
+    child: &mut std::process::Child,
+    pipe_error: std::io::Error,
+) -> std::io::Result<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + GIT_PATH_WRITER_EOF_GRACE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Err(pipe_error),
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                reap_child(child);
+                return Err(pipe_error);
+            }
+            Ok(None) => std::thread::sleep(GIT_PATH_WRITER_POLL),
+            Err(error) => {
+                reap_child(child);
+                return Err(error);
+            }
+        }
+    }
+}
+
 fn reap_child(child: &mut std::process::Child) {
     if let Err(error) = child.kill() {
         tracing::debug!(target: "thegn::remote", %error, "could not kill git path reader");
@@ -1924,6 +2064,141 @@ mod tests {
             error.contains("proxyjump failed: connection refused"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn remote_home_failure_strips_remote_control_bytes() {
+        let error = remote_home_failure(Some(1), "bad\u{1b}]0;owned\u{7} host\nnext line");
+        assert!(!error.contains('\u{1b}'), "{error:?}");
+        assert!(!error.contains('\u{7}'), "{error:?}");
+        assert!(error.contains("next line"), "{error:?}");
+    }
+
+    #[test]
+    fn remote_home_refuses_relative_or_control_byte_answers() {
+        assert_eq!(
+            remote_home_from_stdout(b"/home/dev\n"),
+            Ok("/home/dev".into())
+        );
+        assert_eq!(
+            remote_home_from_stdout(b"/home/dev"),
+            Ok("/home/dev".into())
+        );
+        assert!(remote_home_from_stdout(b"  \n").is_err());
+        for hostile in [
+            &b"relative/home"[..],
+            &b"."[..],
+            &b" /home/dev"[..],
+            &b"/home/dev\t"[..],
+            &b"/home/\xff"[..],
+            &b"/home/dev\r\n"[..],
+            &b"/home/dev\n\n"[..],
+            &b"/home/\x1b[2Jdev"[..],
+            &b"/home/dev\nWarning: injected"[..],
+        ] {
+            assert!(
+                remote_home_from_stdout(hostile).is_err(),
+                "{:?} must be refused",
+                String::from_utf8_lossy(hostile)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn fake_ssh(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake ssh");
+        let mut permissions = std::fs::metadata(&path)
+            .expect("read fake ssh metadata")
+            .permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&path, permissions).expect("make fake ssh executable");
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_home_probe_is_bounded_in_output_and_time() {
+        let temp = tempfile::tempdir().expect("create fake ssh fixture");
+        let target = SshTarget::plain("user@example-host".into(), 22, false);
+
+        let endless = fake_ssh(
+            temp.path(),
+            "ssh-endless",
+            "while :; do printf /home/dev; done",
+        );
+        let error = remote_home_probe(&target, endless.as_os_str(), Duration::from_secs(20))
+            .expect_err("an endless $HOME answer must be cut off");
+        assert!(error.contains("more than"), "{error}");
+
+        let hung = fake_ssh(temp.path(), "ssh-hung", "sleep 30");
+        let started = std::time::Instant::now();
+        let error = remote_home_probe(&target, hung.as_os_str(), Duration::from_millis(200))
+            .expect_err("a remote that never answers must time out");
+        assert!(error.contains("did not report"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+
+        let ok = fake_ssh(temp.path(), "ssh-ok", "printf /home/dev");
+        assert_eq!(
+            remote_home_probe(&target, ok.as_os_str(), Duration::from_secs(20)),
+            Ok("/home/dev".to_string())
+        );
+
+        let failed = fake_ssh(temp.path(), "ssh-failed", "echo denied >&2; exit 255");
+        let error = remote_home_probe(&target, failed.as_os_str(), Duration::from_secs(20))
+            .unwrap_err();
+        assert!(
+            error.contains("status 255") && error.contains("denied"),
+            "{error}"
+        );
+
+        let log = temp.path().join("argv");
+        let argv_body = format!(
+            "for arg in \"$@\"; do printf '%s\\n' \"$arg\"; done > {}\nprintf /home/dev",
+            util::sh_quote(&log.to_string_lossy())
+        );
+        let recording = fake_ssh(temp.path(), "ssh-recording", &argv_body);
+        let hostile = SshTarget::plain("-oProxyCommand=touch /tmp/thegn-pwned".into(), 22, false);
+        assert_eq!(
+            remote_home_probe(&hostile, recording.as_os_str(), Duration::from_secs(20)),
+            Ok("/home/dev".to_string())
+        );
+        let recorded = std::fs::read_to_string(&log).expect("read recorded ssh argv");
+        let args: Vec<&str> = recorded.lines().collect();
+        let hostile = "-oProxyCommand=touch /tmp/thegn-pwned";
+        let host_at = args
+            .iter()
+            .position(|arg| *arg == hostile)
+            .expect("host in recorded argv");
+        assert!(host_at > 0 && args[host_at - 1] == "--", "{args:?}");
+    }
+
+    #[test]
+    fn control_plane_ssh_ends_options_before_a_hostile_recorded_host() {
+        let hostile = "-oProxyCommand=touch /tmp/thegn-pwned";
+        let location = GitLoc::remote_db_string(hostile, 22, false, "/r/wt");
+        let loc = GitLoc::from_db("/r/wt", Some(&location));
+        for cmd in [
+            loc.git_command(&["status"]),
+            loc.gh_command(&["pr", "view"]),
+            loc.sh_command("true"),
+        ] {
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let host_at = args.iter().position(|a| a == hostile).unwrap();
+            assert!(
+                host_at > 0 && args[host_at - 1] == "--",
+                "host must follow `--`: {args:?}"
+            );
+        }
     }
 
     #[test]
@@ -2329,6 +2604,32 @@ mod tests {
     }
 
     #[test]
+    fn provider_conditional_write_reports_the_held_lock_for_a_payload_over_the_pipe_buffer() {
+        if !flock_available() {
+            return;
+        }
+        let (dir, loc) = provider_repo();
+        let gitdir = dir.path().join(".git");
+        let target = gitdir.join("cas-target-large");
+        let expected = vec![b'o'; 512 * 1024];
+        std::fs::write(&target, &expected).unwrap();
+        let replacement = vec![b'n'; 512 * 1024];
+        let held = util::try_lock_git_mutations(dir.path()).unwrap();
+        let error = loc
+            .write_git_path_if_unchanged_within(
+                "cas-target-large",
+                &expected,
+                &replacement,
+                Duration::from_secs(1),
+            )
+            .expect_err("provider CAS must refuse under the held mutation lock");
+        assert!(error.to_string().contains("git-mutation lock"), "{error}");
+        assert_eq!(std::fs::read(&target).unwrap(), expected);
+        assert_no_cas_write_temps(&gitdir);
+        drop(held);
+    }
+
+    #[test]
     fn local_conditional_write_waits_for_git_mutation_lock() {
         let (dir, _) = provider_repo();
         let gitdir = dir.path().join(".git");
@@ -2550,6 +2851,51 @@ mod tests {
                 .is_err()
         );
         assert_eq!(std::fs::read(target).unwrap(), b"planted");
+    }
+
+    #[test]
+    fn exclusive_git_path_write_reports_an_existing_entry_for_a_payload_over_the_pipe_buffer() {
+        // The writer refuses before reading stdin; a payload larger than the
+        // pipe buffer then fails with EPIPE, which must not mask the refusal
+        // status the API maps to AlreadyExists.
+        let (dir, loc) = provider_repo();
+        let target = dir.path().join(".git/existing-exclusive-large");
+        std::fs::write(&target, b"planted").unwrap();
+        let payload = vec![b'x'; 1024 * 1024];
+
+        let error = loc
+            .write_git_path_new("existing-exclusive-large", &payload)
+            .expect_err("an existing entry must be refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists, "{error}");
+        assert_eq!(std::fs::read(target).unwrap(), b"planted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_pipe_wait_is_bounded_and_reaps_a_lingering_writer() {
+        use std::process::Stdio;
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "exec 0<&-; exec sleep 30"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().unwrap();
+        let payload = vec![b'x'; 1024 * 1024];
+
+        let started = std::time::Instant::now();
+        let error = feed_stdin_and_wait(&mut child, &[payload.as_slice()])
+            .expect_err("a writer that lingers after closing stdin must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "broken-pipe wait exceeded its bounded grace: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "the lingering writer must be killed and reaped"
+        );
     }
 
     #[test]
@@ -3427,6 +3773,35 @@ mod tests {
             missing.git_text(&["remote"]),
             Err(crate::git_run::GitTextError::Failed(_))
         ));
+    }
+
+    #[test]
+    fn git_text_staged_diff_keeps_submodule_changes_like_cached() {
+        // `--staged` is git's synonym for `--cached`; both must skip the
+        // `--ignore-submodules=all` guard, or a staged gitlink change vanishes.
+        let dir = tempfile::tempdir().unwrap();
+        init_gitloc_fixture(dir.path());
+        assert!(
+            util::git_cmd(dir.path())
+                .args([
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    "160000,1111111111111111111111111111111111111111,sub",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let loc = GitLoc::Local(dir.path().to_path_buf());
+        assert_eq!(
+            loc.git_text(&["diff", "--cached", "--name-only"]).unwrap(),
+            "sub"
+        );
+        assert_eq!(
+            loc.git_text(&["diff", "--staged", "--name-only"]).unwrap(),
+            "sub"
+        );
     }
 
     #[test]

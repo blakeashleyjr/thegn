@@ -123,8 +123,9 @@ pub struct IrohTunnel {
 
 impl Drop for IrohTunnel {
     fn drop(&mut self) {
-        let _ = self.child.kill(); // best-effort: child may already have exited
-        let _ = self.child.wait(); // best-effort: reap-or-not is terminal here
+        // The tunnel was spawned as its own process group; kill the whole
+        // group so a dumbpipe helper cannot outlive the runner.
+        kill_exec_tree(&mut self.child, true);
     }
 }
 
@@ -176,10 +177,17 @@ fn lower_iroh_with(
          tail: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>| {
             let ticket = ticket.clone();
             thegn_core::thread_name::spawn_named("thegn-pipe-scan", move || {
-                let reader = std::io::BufReader::new(r);
-                for line in reader.lines().map_while(Result::ok) {
-                    if let Some(idx) = line.find("127.0.0.1:") {
-                        let rest = &line[idx + "127.0.0.1:".len()..];
+                let mut reader = std::io::BufReader::new(r);
+                let mut line = Vec::new();
+                loop {
+                    line.clear();
+                    match reader.read_until(b'\n', &mut line) {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {}
+                    }
+                    let text = String::from_utf8_lossy(&line);
+                    if let Some(idx) = text.find("127.0.0.1:") {
+                        let rest = &text[idx + "127.0.0.1:".len()..];
                         let digits: String =
                             rest.chars().take_while(|c| c.is_ascii_digit()).collect();
                         if let Ok(p) = digits.parse::<u16>()
@@ -188,10 +196,20 @@ fn lower_iroh_with(
                             if tx.send(p).is_err() {
                                 tracing::debug!(target: "thegn::host", "iroh: port found after the waiter gave up");
                             }
+                            // Keep draining after reporting the port: dropping
+                            // the read end would make the live tunnel's next
+                            // write fail (EPIPE/SIGPIPE).
+                            if let Err(error) = std::io::copy(&mut reader, &mut std::io::sink()) {
+                                tracing::debug!(
+                                    target: "thegn::host",
+                                    %error,
+                                    "iroh: post-port drain failed"
+                                );
+                            }
                             return;
                         }
                     }
-                    let clean = line
+                    let clean = text
                         .chars()
                         .filter(|ch| !ch.is_control())
                         .collect::<String>();
@@ -389,17 +407,26 @@ fi
 # Job queue (the builder runner's FIFO under ~/.thegn/jobs): one file
 # per queued or running job; a job whose run dir holds a `running` marker has a
 # slot. Both keys are always emitted, so a builder with no queue reports zeros.
+# Collect the jobs holding a run slot in ONE pass over every project's running
+# markers instead of re-expanding runs/*/<job>/running per queue entry (that was
+# O(queued x projects) path checks on every headroom poll). Job names are single
+# path segments, so '/' safely delimits the membership set.
 jobs="${HOME:-/}/.thegn/jobs"
 queued=0
 running=0
+running_jobs="/"
+for marker in "$jobs"/runs/*/*/running; do
+  [ -e "$marker" ] || continue
+  run_dir=${marker%/running}
+  running_jobs="$running_jobs${run_dir##*/}/"
+done
 for entry in "$jobs"/queue/*; do
   [ -e "$entry" ] || continue
   job=${entry##*/}
-  is_running=0
-  for marker in "$jobs"/runs/*/"$job"/running; do
-    [ -e "$marker" ] && is_running=1
-  done
-  if [ "$is_running" = 1 ]; then running=$((running + 1)); else queued=$((queued + 1)); fi
+  case "$running_jobs" in
+    *"/$job/"*) running=$((running + 1)) ;;
+    *) queued=$((queued + 1)) ;;
+  esac
 done
 echo "RUNNING=$running"
 echo "QUEUED=$queued"
@@ -1484,54 +1511,92 @@ impl OciRunner {
     }
 
     /// Fetch the raw manifest (index) for `reference` and the sha256 of those
-    /// bytes, trying local skopeo → local podman → remote skopeo → remote
-    /// podman. The digest-of-document IS the (list) digest.
+    /// bytes. The digest-of-document IS the (list) digest. The attempt order
+    /// lives in `manifest_attempts`, which never repeats a registry lookup
+    /// against a local host that already ran it.
     fn fetch_manifest(&self, reference: &ImageRef) -> Result<(String, Digest), String> {
         let target = reference.pinned().unwrap_or_else(|| reference.name_tag());
         let name_tag = reference.name_tag();
-        // Local container storage FIRST — the fully-local path (a `just
-        // image-build`-loaded image resolves with NO registry). skopeo must be
-        // told the rootless podman store explicitly ([driver@graphroot+runroot]);
-        // the bare `containers-storage:` transport hits the ROOT store. docker's
-        // daemon transport is unambiguous. Both miss for a genuinely-remote ref
-        // and fall through to the registry.
-        let mut attempts: Vec<(bool, String)> = Vec::new();
-        if let Some(cs) = local_containers_storage_prefix() {
-            attempts.push((true, format!("skopeo inspect --raw {cs}{name_tag}")));
-        }
-        attempts.push((
-            true,
-            format!("skopeo inspect --raw docker-daemon:{name_tag}"),
-        ));
-        attempts.push((true, format!("skopeo inspect --raw docker://{target}")));
-        attempts.push((true, format!("podman manifest inspect docker://{target}")));
+        let containers_storage = local_containers_storage_prefix();
+        let attempts = manifest_attempts(
+            &name_tag,
+            &target,
+            containers_storage.as_deref(),
+            self.is_local(),
+        );
+        fetch_manifest_with(&attempts, |local, cmd, timeout| {
+            if local {
+                Self::exec_local(cmd, timeout)
+            } else {
+                self.exec(cmd, timeout)
+            }
+        })
+        .map_err(|last_err| format!("manifest inspect {target}: {last_err}"))
+    }
+}
+
+/// The ordered `(run_locally, command)` attempts for the manifest lookup: local
+/// container storage → local registry lookups → host-side registry fallback.
+///
+/// On a local placement `OciRunner::exec` IS `Self::exec_local` (both run
+/// `sh -lc` locally), so the host-side fallback would repeat the two registry
+/// commands verbatim with another 60-second deadline each. It is kept only for
+/// remote placements (ssh/iroh), where the host has its own registry tools and
+/// reachability.
+fn manifest_attempts(
+    name_tag: &str,
+    target: &str,
+    containers_storage: Option<&str>,
+    local_placement: bool,
+) -> Vec<(bool, String)> {
+    // Local container storage FIRST — the fully-local path (a `just
+    // image-build`-loaded image resolves with NO registry). skopeo must be
+    // told the rootless podman store explicitly ([driver@graphroot+runroot]);
+    // the bare `containers-storage:` transport hits the ROOT store. docker's
+    // daemon transport is unambiguous. Both miss for a genuinely-remote ref
+    // and fall through to the registry.
+    let mut attempts: Vec<(bool, String)> = Vec::new();
+    if let Some(cs) = containers_storage {
+        attempts.push((true, format!("skopeo inspect --raw {cs}{name_tag}")));
+    }
+    attempts.push((
+        true,
+        format!("skopeo inspect --raw docker-daemon:{name_tag}"),
+    ));
+    attempts.push((true, format!("skopeo inspect --raw docker://{target}")));
+    attempts.push((true, format!("podman manifest inspect docker://{target}")));
+    if !local_placement {
         attempts.push((false, format!("skopeo inspect --raw docker://{target}")));
         attempts.push((false, format!("podman manifest inspect docker://{target}")));
-        let mut last_err = String::from("no manifest tool (skopeo/podman) available");
-        for (local, cmd) in &attempts {
-            let run = if *local {
-                Self::exec_local(cmd, Duration::from_secs(60))
-            } else {
-                self.exec(cmd, Duration::from_secs(60))
-            };
-            match run {
-                Ok(o) if o.ok && !o.stdout.trim().is_empty() => {
-                    let json = o.stdout;
-                    // The digest is of the manifest DOCUMENT (transport-
-                    // independent), and the JSON is already on the local side —
-                    // so hash it locally regardless of where the inspect ran.
-                    // A remote hash (sha256_remote) added a deadline-less ssh
-                    // exec that could wedge the whole provisioning thread with
-                    // no error and no retry when the link stalled post-inspect.
-                    let digest = sha256_local(&json)?;
-                    return Ok((json, digest));
-                }
-                Ok(o) => last_err = o.msg("inspect"),
-                Err(f) => last_err = f.msg("inspect"),
-            }
-        }
-        Err(format!("manifest inspect {target}: {last_err}"))
     }
+    attempts
+}
+
+/// Run `manifest_attempts` in order through the `(local, cmd, timeout)` seam
+/// and return the first successful `(json, digest)`, or the last failure.
+fn fetch_manifest_with(
+    attempts: &[(bool, String)],
+    mut run: impl FnMut(bool, &str, Duration) -> Result<ExecOut, ExecFail>,
+) -> Result<(String, Digest), String> {
+    let mut last_err = String::from("no manifest tool (skopeo/podman) available");
+    for (local, cmd) in attempts {
+        match run(*local, cmd, Duration::from_secs(60)) {
+            Ok(o) if o.ok && !o.stdout.trim().is_empty() => {
+                let json = o.stdout;
+                // The digest is of the manifest DOCUMENT (transport-
+                // independent), and the JSON is already on the local side —
+                // so hash it locally regardless of where the inspect ran.
+                // A remote hash (sha256_remote) added a deadline-less ssh
+                // exec that could wedge the whole provisioning thread with
+                // no error and no retry when the link stalled post-inspect.
+                let digest = sha256_local(&json)?;
+                return Ok((json, digest));
+            }
+            Ok(o) => last_err = o.msg("inspect"),
+            Err(f) => last_err = f.msg("inspect"),
+        }
+    }
+    Err(last_err)
 }
 
 fn image_present_with(
@@ -2227,6 +2292,29 @@ mod tests {
         panic!("fake dumbpipe never became runnable");
     }
 
+    /// `lower_fake`'s success half: retry the fake-script spawn race until the
+    /// fake dumbpipe yields its tunnel placement.
+    fn lower_fake_ok(
+        bin: &str,
+        wait: Duration,
+    ) -> (IrohTunnel, thegn_core::placement::SshPlacement) {
+        let reach = IrohReach {
+            ticket: "not-a-ticket".into(),
+            ssh_port: 22,
+            user: "dev".into(),
+        };
+        for _ in 0..50 {
+            match lower_iroh_with(bin, &reach, wait) {
+                Ok(pair) => return pair,
+                Err(e) if e.contains("not runnable") => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("fake dumbpipe failed: {e}"),
+            }
+        }
+        panic!("fake dumbpipe never became runnable");
+    }
+
     #[test]
     fn lower_iroh_reports_an_immediate_dumbpipe_exit_with_its_stderr() {
         // Regression (HUNT-svc-22): an immediate exit (bad ticket) closed both
@@ -2264,6 +2352,62 @@ mod tests {
         let error = lower_fake(&bin, Duration::from_secs(1));
 
         assert!(error.contains("within 1s"), "{error}");
+    }
+
+    #[test]
+    fn lower_iroh_keeps_draining_after_reporting_the_port() {
+        // Regression: the scanner returned as soon as it sent the port,
+        // dropping the read end so dumbpipe's next write on that stream hit
+        // EPIPE/SIGPIPE and could kill the live tunnel.
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("post-port-write");
+        let body = format!(
+            "printf 'Listening on 127.0.0.1:41001\\n'\n\
+             sleep 0.2\n\
+             printf 'still running\\n' || exit 7\n\
+             : > {}\n\
+             exec sleep 30",
+            thegn_core::util::sh_quote(&marker.to_string_lossy())
+        );
+        let bin = fake_dumbpipe(dir.path(), &body);
+        let (tunnel, placement) = lower_fake_ok(&bin, Duration::from_secs(5));
+        assert_eq!(placement.port, 41001);
+
+        let started = Instant::now();
+        while !marker.exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "dumbpipe's post-port write failed; the scanner closed the stream"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(tunnel);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn iroh_tunnel_drop_kills_dumbpipe_process_group() {
+        // Regression: IrohTunnel::drop killed only the direct dumbpipe child,
+        // leaving any helper it spawned in the new process group alive.
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("helper.pid");
+        let body = format!(
+            "printf 'Listening on 127.0.0.1:41002\\n'\n\
+             sleep 30 &\n\
+             echo $! > {}\n\
+             wait",
+            thegn_core::util::sh_quote(&pid_file.to_string_lossy())
+        );
+        let bin = fake_dumbpipe(dir.path(), &body);
+        let (tunnel, _) = lower_fake_ok(&bin, Duration::from_secs(5));
+        let helper = wait_pid_file(&pid_file);
+
+        drop(tunnel);
+
+        assert!(
+            !outlives_kill(helper),
+            "a dumbpipe helper survived the tunnel drop"
+        );
     }
 
     #[test]
@@ -2817,7 +2961,8 @@ exit 9
             return;
         }
         let started = Instant::now();
-        while thegn_proc::group_has_live_members(pgid) {
+        let mut liveness = thegn_proc::GroupLiveness::default();
+        while liveness.group_has_live_members(pgid) {
             assert!(
                 started.elapsed() < Duration::from_secs(5),
                 "process group {pgid} survived the pipe abort"
@@ -3082,5 +3227,135 @@ exit 9
             !dload.contains("podman"),
             "no podman-isms on docker: {dload}"
         );
+    }
+
+    #[test]
+    fn manifest_attempts_skip_duplicate_local_fallback_but_keep_remote_order() {
+        // Regression: on a local placement `self.exec` is the same `sh -lc` as
+        // `Self::exec_local`, so after the local skopeo/podman registry lookups
+        // failed, fetch_manifest ran the identical two commands a second time
+        // with another 60-second deadline each. Remote placements keep the
+        // host-side fallback because the host has its own registry tools.
+        let cs = Some("containers-storage:[vfs@/g+/r]");
+        let attempted = |local_placement: bool| {
+            let attempts =
+                manifest_attempts("localhost/img:1", "ghcr.io/acme/img:1", cs, local_placement);
+            let seen = std::cell::RefCell::new(Vec::new());
+            let result = fetch_manifest_with(&attempts, |local, cmd, timeout| {
+                assert_eq!(timeout, Duration::from_secs(60));
+                seen.borrow_mut().push((local, cmd.to_string()));
+                Ok(ExecOut {
+                    ok: false,
+                    code: Some(1),
+                    stdout: String::new(),
+                    stderr: "no such image".into(),
+                })
+            });
+            assert!(result.is_err(), "every attempt fails");
+            seen.into_inner()
+        };
+
+        let local = attempted(true);
+        assert_eq!(
+            local,
+            vec![
+                (
+                    true,
+                    "skopeo inspect --raw containers-storage:[vfs@/g+/r]localhost/img:1".into()
+                ),
+                (
+                    true,
+                    "skopeo inspect --raw docker-daemon:localhost/img:1".into()
+                ),
+                (
+                    true,
+                    "skopeo inspect --raw docker://ghcr.io/acme/img:1".into()
+                ),
+                (
+                    true,
+                    "podman manifest inspect docker://ghcr.io/acme/img:1".into()
+                ),
+            ],
+            "a local placement must not repeat the registry lookups against itself"
+        );
+
+        let remote = attempted(false);
+        assert_eq!(remote.len(), local.len() + 2);
+        assert_eq!(&remote[..local.len()], &local[..]);
+        assert_eq!(
+            remote[local.len()..].to_vec(),
+            vec![
+                (
+                    false,
+                    "skopeo inspect --raw docker://ghcr.io/acme/img:1".to_string()
+                ),
+                (
+                    false,
+                    "podman manifest inspect docker://ghcr.io/acme/img:1".to_string()
+                ),
+            ],
+            "a remote placement falls back to the host after the local attempts"
+        );
+    }
+
+    #[test]
+    fn headroom_script_scans_runs_once_and_counts_each_queue_entry_once() {
+        // Regression: the job-queue section expanded
+        // `runs/*/<job>/running` once per queue entry — O(queued x projects)
+        // directory checks on every headroom/builder poll. It now collects the
+        // running jobs from one pass over `runs/*/*/running` and matches each
+        // queue entry against that set, still contributing exactly one count
+        // per queue entry (a job with markers in two projects counts once).
+        assert!(
+            !HEADROOM_SCRIPT.contains("\"$jobs\"/runs/*/\"$job\"/running"),
+            "the queue scan must not re-expand the runs glob per queue entry"
+        );
+        assert!(
+            HEADROOM_SCRIPT.contains("\"$jobs\"/runs/*/*/running"),
+            "the running markers are collected in one pass"
+        );
+
+        let home = tempfile::tempdir().expect("isolated builder home");
+        let jobs_dir = home.path().join(".thegn/jobs");
+        let queue = jobs_dir.join("queue");
+        std::fs::create_dir_all(&queue).expect("create queue");
+        // Several project dirs, each with job dirs: the old per-entry glob
+        // visited every project for every queue entry.
+        for project in ["proj-a", "proj-b", "proj-c", "proj-d"] {
+            for job in ["running", "dup-running", "orphan", "queued-1", "queued-2"] {
+                std::fs::create_dir_all(jobs_dir.join("runs").join(project).join(job))
+                    .expect("create run dir");
+            }
+        }
+        // One running job, one job with markers in two projects (counted once),
+        // and one orphan running marker with no queue entry (not counted).
+        for (project, job) in [
+            ("proj-a", "running"),
+            ("proj-b", "dup-running"),
+            ("proj-c", "dup-running"),
+            ("proj-d", "orphan"),
+        ] {
+            std::fs::write(
+                jobs_dir.join("runs").join(project).join(job).join("running"),
+                b"",
+            )
+            .expect("write running marker");
+        }
+        for entry in ["running", "dup-running", "queued-1", "queued-2", "queued-3"] {
+            std::fs::write(queue.join(entry), b"").expect("write queue entry");
+        }
+        let home = home.path().to_string_lossy();
+        let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+        let script = format!("export HOME={}\n{HEADROOM_SCRIPT}", quote(&home));
+        let out = exec_argv(
+            &["sh".to_string(), "-c".to_string(), script],
+            Duration::from_secs(15),
+        )
+        .expect("headroom script runs");
+        assert!(out.ok, "script exit: {:?} / {}", out.code, out.stderr);
+        let sample = thegn_core::host_probe::parse_builder_sample(&out.stdout)
+            .expect("headroom, RUNNING and QUEUED must be emitted");
+        assert_eq!(sample.jobs.running, 2);
+        assert_eq!(sample.jobs.queued, 3);
     }
 }

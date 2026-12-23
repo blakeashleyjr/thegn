@@ -752,6 +752,14 @@ impl DetailOverlay {
         Some(above + header + self.sel)
     }
 
+    /// Whether the Sections cursor row lies inside the painted window. A wheel
+    /// or trailing-section scroll can park the stack past the table; row
+    /// actions must not fire on a row nobody can see.
+    fn sections_sel_visible(&self) -> bool {
+        self.sections_sel_offset()
+            .is_none_or(|off| off >= self.scroll && off < self.scroll + self.rows.max(1))
+    }
+
     /// Replace a Sections popup's content, keeping the cursor on the row with
     /// the same [`RowActs::id`] (or clamping it when that row is gone), then
     /// keep the scroll inside range and the cursor row in view. The caller
@@ -832,6 +840,9 @@ impl DetailOverlay {
     /// The action bound to `key` on the selected row (if any).
     fn action_for(&self, key: char) -> Option<DetailAction> {
         if let Some(c) = self.sections_cursor() {
+            if !self.sections_sel_visible() {
+                return None;
+            }
             return c.rows.get(self.sel).and_then(|r| {
                 r.keys
                     .iter()
@@ -871,7 +882,15 @@ impl DetailOverlay {
         if self.screen_cap.is_some() {
             self.screen_cap = Some((screen.cols.saturating_sub(6), screen.rows.saturating_sub(3)));
         }
-        self.handle_key_with_viewport(key, mods, self.inner_rect(screen).map(|r| r.rows))
+        // An absent layer (screen too small) paints nothing: a calendar then
+        // has a zero-row viewport, never an unbounded one.
+        let viewport = self.inner_rect(screen).map(|r| r.rows);
+        let viewport = if matches!(self.content, DetailContent::Calendar(_)) {
+            Some(viewport.unwrap_or(0))
+        } else {
+            viewport
+        };
+        self.handle_key_with_viewport(key, mods, viewport)
     }
 
     fn handle_key_with_viewport(
@@ -1042,6 +1061,9 @@ impl DetailOverlay {
     /// The Enter action for the selected row (if any).
     fn selected_enter(&self) -> Option<DetailAction> {
         if let Some(c) = self.sections_cursor() {
+            if !self.sections_sel_visible() {
+                return None;
+            }
             return c.rows.get(self.sel).and_then(|r| r.enter.clone());
         }
         let DetailContent::List(l) = &self.content else {
@@ -1412,6 +1434,10 @@ impl DetailOverlay {
             _ => DetailOutcome::Pending,
         };
         self.note_screen(screen);
+        // A click can page the calendar or pick a day with a different agenda,
+        // exactly like a key or wheel notch; `note_screen` only refits when the
+        // screen height changed, so refit for the new content here too.
+        self.refit_calendar();
         out
     }
 
@@ -1445,9 +1471,34 @@ impl DetailOverlay {
             self.log_untail();
             self.sel = self.scroll;
         } else if self.actionable() {
-            self.sel = self.scroll;
+            self.wheel_follow_sel();
         }
         DetailOutcome::Pending
+    }
+
+    /// Re-point an actionable popup's cursor at the first row of the window a
+    /// wheel scroll just moved to.
+    ///
+    /// A Sections `scroll` is a *stacked* row offset, not a cursor-table row
+    /// index, so it is translated through the table's own offset and mirrored
+    /// into the painted `TableSection::sel` — otherwise Enter and the row
+    /// keys would act on a different row than the one highlighted. A list
+    /// cursor never parks on a dim group header.
+    fn wheel_follow_sel(&mut self) {
+        if let Some(row0) = self.sections_sel_offset().map(|off| off - self.sel) {
+            self.sel = self.scroll.saturating_sub(row0);
+            self.sync_sections_sel();
+            return;
+        }
+        let idx = self.selectable_indices();
+        if let Some(i) = idx
+            .iter()
+            .copied()
+            .find(|&i| i >= self.scroll)
+            .or_else(|| idx.last().copied())
+        {
+            self.sel = i;
+        }
     }
 }
 
@@ -3296,9 +3347,7 @@ fn notification_row(n: &thegn_core::notification::Notification) -> DetailRow {
     // their opaque source reference.  Evidence-ready rows expose the same
     // human-authorized action as the CI drill; all other notifications remain
     // generic and cannot accidentally dispatch a handoff.
-    if n.message.contains("CI log evidence is ready")
-        && let Some(candidate) = crate::ci_refresh::ci_autofix::candidate_from_notification(n)
-    {
+    if let Some(candidate) = crate::ci_refresh::ci_autofix::fix_action_candidate(n) {
         row = row.action('f', DetailAction::CiAutofix { candidate });
     }
     // One clear/dismiss convention across every surface: `x` dismisses this row,

@@ -235,3 +235,45 @@ fn lru_cap_evicts_the_oldest_entry() {
         Routed::Done(_)
     ));
 }
+
+#[test]
+fn capacity_refuses_a_new_slot_when_every_admitted_slot_is_busy() {
+    if !thegn_core::util::have("sh") {
+        return;
+    }
+    let dir = fixture_dir();
+    let input = dir.path().join("server");
+    fs::write(&input, server_bytes(2)).unwrap();
+    let input_arg = input.to_string_lossy().into_owned();
+    let registry =
+        FilterRegistry::with_limits(Duration::from_secs(120), 1, Duration::from_secs(60));
+    let spawn = || command("cat \"$1\"; exec cat >/dev/null", &[&input_arg]);
+    let admitted = key(&dir, "a");
+    assert!(matches!(
+        clean(&registry, admitted.clone(), spawn),
+        Routed::Done(_)
+    ));
+
+    // Mimic another request still holding this admitted slot in progress.
+    let busy = Arc::clone(registry.entries.lock().unwrap().get(&admitted).unwrap());
+    assert!(matches!(
+        clean(&registry, key(&dir, "b"), spawn),
+        Routed::Unavailable
+    ));
+    assert_eq!(registry.live(), 1);
+    assert!(
+        !registry
+            .entries
+            .lock()
+            .unwrap()
+            .contains_key(&key(&dir, "b")),
+        "a refused admission must not leave an entry behind"
+    );
+
+    drop(busy);
+    assert!(matches!(
+        clean(&registry, key(&dir, "b"), spawn),
+        Routed::Done(_)
+    ));
+    assert_eq!(registry.live(), 1);
+}

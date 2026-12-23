@@ -14,6 +14,7 @@
 use thegn_core::control_wire::{
     ApplyLayoutRequest, FeedFilter, FocusChanged, LayoutApplyReply, LayoutDelta, SessionModel,
 };
+use thegn_core::approval_request::{ApprovalAnswer, Decision};
 use thegn_core::worker_api::{
     WorkerApproveRequest, WorkerIdRequest, WorkerListRequest, WorkerSendRequest,
     WorkerSpawnRequest, WorkerTranscriptRequest,
@@ -45,6 +46,8 @@ fn wire_schema() -> serde_json::Value {
         )*};
     }
     add!(
+        ApprovalAnswer,
+        Decision,
         ActionRouteKind,
         ActionRegistryEntry,
         ActionsListReply,
@@ -148,6 +151,7 @@ fn wire_schema() -> serde_json::Value {
         AccountChoice,
         NamedBindings,
         BindingSetReq,
+        ConnectionActionReq,
         WorkspaceInfo,
         WorkspaceAddReq,
         WorkspaceRemoveReq,
@@ -184,6 +188,17 @@ fn wire_schema() -> serde_json::Value {
         PipelineView,
         ShareViewItem,
         SharesView,
+        PluginCountersView,
+        PluginSegmentView,
+        PluginsView,
+        ShareStartReq,
+        ShareStartReply,
+        ShareStopReq,
+        ShareStopReply,
+        ForwardAddReq,
+        ForwardAddReply,
+        ForwardRemoveReq,
+        ForwardRemoveReply,
     );
     // HTTP-only request DTOs. These exist solely as axum extractor types in
     // `control::http`, so they never reached the published contract even

@@ -16,7 +16,10 @@ Keepalive is held only through the connector's explicit `hold` lease.
 Install delivery is compressed and content-addressed. The install decision
 defaults to `ask`, and the documented default target includes
 `aarch64-unknown-linux-musl`. Delivery and state paths are isolated from the
-interactive user's ordinary state. Git bundle sync is branch-scoped to
+interactive user's ordinary state. This is owner decision E11 (THE-2163,
+option 1): `ask` rather than `auto`, an isolated state directory rather than a
+shared one, and an exact match rather than a version range. `auto` may be added
+later as a config value. Git bundle sync is branch-scoped to
 `refs/heads/<worktree-branch>` and is unavailable when the connector is not
 binary-safe.
 

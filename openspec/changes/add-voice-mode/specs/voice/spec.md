@@ -54,8 +54,10 @@ SHALL fall back to `$HOME/.local/share`. Capture SHALL wait until acquisition
 completes. A local path SHALL be supported; relative local paths SHALL be saved
 as absolute paths for the worker, and a `~/...` path SHALL be expanded against
 the home directory when resolved. Setup SHALL reject an English-only catalogue
-model when the selected language is not `en` or `english`. CLI SHALL expose
-setup, status and model list/pull/rm.
+model when the selected language is not `en` or `english`. Model removal SHALL
+validate the model name before touching the store, so an unknown name leaves
+installed models and stale temporary files untouched. CLI SHALL expose setup,
+status and model list/pull/rm.
 
 #### Scenario: Corrupt or cancelled download
 
@@ -76,6 +78,8 @@ setup, status and model list/pull/rm.
 - **WHEN** a user runs voice status or doctor
 - **THEN** report whether configuration is complete, naming the first missing step
   in order: enabled, native build, model or provider
+- **AND** for HTTP, check provider configuration and credential transport,
+  including that any configured credential is a valid non-empty reference
 - **AND** never open the microphone, so readiness does not prove device access
 
 ### Requirement: HTTP provider and command compatibility
@@ -84,16 +88,36 @@ HTTP SHALL support configured endpoint/model/language and broker credential
 references, multipart WAV input and JSON text output. It SHALL bound deadlines,
 cancellation and response sizes, surface failures, and never silently fall back.
 When HTTP setup omits `--model`, it SHALL preserve an already configured model
-instead of replacing it with the embedded Whisper recommendation. Whenever setup
+instead of replacing it with the embedded Whisper recommendation. Setup SHALL validate the effective credential reference,
+including one inherited from configuration, before saving it. Whenever setup
 receives `--endpoint`, it SHALL validate the URL before saving it, regardless of
 the selected provider kind.
+HTTP setup SHALL reject an empty or whitespace-only model and an inherited
+credential reference whose parsed operand is empty, before writing
+configuration, while preserving non-empty broker credential references.
+Explicit `--credential` input SHALL still require an `env:`, `file:`, or
+`keyring:` prefix. Command, Hex, and embedded setup with `--model-path` SHALL
+keep accepting their configured model value. HTTP readiness SHALL report an
+invalid endpoint, a rejected credential transport, an empty model, or an
+inherited credential reference that parses as unconfigured.
 Setup SHALL disclose repeated audio billing for live requests and offer final-only.
 Existing argv WAV-in/text-out command adapters SHALL remain final-only and accept
 external or native capture.
 The Hex preset SHALL invoke `hex transcribe <temporary WAV>` through the bounded
 command adapter, remove the temporary recording after transcription, and report
-when the `hex` executable is unavailable with installation guidance. Whisper
-SHALL remain the default provider.
+when the `hex` executable is unavailable with installation guidance. A
+temporary recording path that is not valid UTF-8 SHALL be refused with an
+error, without running `hex`, and the temporary recording SHALL be removed.
+Whisper SHALL remain the default provider.
+
+#### Scenario: HTTP setup and readiness validation
+
+- **WHEN** HTTP setup receives an empty or whitespace-only model, or inherits a
+  credential reference with an empty operand
+- **THEN** refuse before writing configuration while preserving valid inherited
+  broker references, and report the same gaps in HTTP readiness
+- **AND** command, Hex, and embedded setup with `--model-path` keep accepting
+  their configured model value
 
 #### Scenario: HTTP live and final-only
 

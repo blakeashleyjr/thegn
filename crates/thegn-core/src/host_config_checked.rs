@@ -88,6 +88,18 @@ pub fn compose_host_definitions_checked(
     config: &Config,
     hosts: &HostDefinitionsSnapshot,
 ) -> Result<HostComposedConfig, HostCompositionError> {
+    compose_host_definitions_checked_with_paths(
+        config,
+        hosts,
+        &crate::config::PathExpansionContext::captured(),
+    )
+}
+
+pub(crate) fn compose_host_definitions_checked_with_paths(
+    config: &Config,
+    hosts: &HostDefinitionsSnapshot,
+    paths: &crate::config::PathExpansionContext,
+) -> Result<HostComposedConfig, HostCompositionError> {
     // Admit before merge as well as afterward: no knowingly oversized input is
     // expanded. Neither pass clones effective automation configurations.
     admit(config)?;
@@ -99,9 +111,13 @@ pub fn compose_host_definitions_checked(
     if !config_validate::validate_config_schema_value(&value).is_empty() {
         return Err(HostCompositionError::InvalidFinalConfig);
     }
-    if let Some(error) = config_validate::typed_semantic_errors(&config, SemanticMode::StopOnError)
-        .into_iter()
-        .next()
+    if let Some(error) = config_validate::typed_semantic_errors_with_paths(
+        &config,
+        SemanticMode::StopOnError,
+        paths,
+    )
+    .into_iter()
+    .next()
     {
         // This diagnostic contains only a bounded config key and a fixed
         // message. Do not expose the configured cap value in a refusal.

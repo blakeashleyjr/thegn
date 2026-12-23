@@ -46,6 +46,20 @@ the config writer, confirm before restarting the daemon, run the agent and MCP l
 - **THEN** both files are copied into the private home
 - **AND** an existing `.claude.json` in the private home is preserved
 
+#### Scenario: MCP login ignores the operator's working directory
+
+- **WHEN** `thegn lead login --mcp <server>` runs from a directory holding a project `.npmrc`,
+  `node_modules/.bin` or `pyproject.toml`
+- **THEN** the server's configured argv runs from the login's fresh temporary directory, never the
+  operator's working directory
+
+#### Scenario: Lead hides portable standard-profile credentials and account-home secret files
+
+- **WHEN** the Lead launches and `~/.aws`, `~/.kube`, `~/.docker/config.json` or another
+  entry in the portable credential list that every `standard` pane hides exists
+- **THEN** each is masked inside the Lead sandbox
+- **AND** a `file:~/...` secret reference is masked at the account home as well as at `$HOME`
+
 #### Scenario: MCP config publication fails during prepare
 
 - **WHEN** Lead MCP prepare mints a pairing and cannot publish its config file

@@ -218,12 +218,27 @@ pub fn identity_mounts(covered_dests: &[String]) -> Vec<Mount> {
 
 /// Testable core of [`identity_mounts`]: explicit home dir.
 pub fn identity_mounts_at(home: &Path, covered: &[String]) -> Vec<Mount> {
+    identity_mounts_at_with(home, covered, &canonicalize_path)
+}
+
+fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path)
+}
+
+fn identity_mounts_at_with(
+    home: &Path,
+    covered: &[String],
+    canonicalize: &Canonicalize<'_>,
+) -> Vec<Mount> {
     let original = std::fs::read_to_string(home.join(".ssh/config")).ok();
     let flattened = flattened_config(home);
     let config = flattened.as_deref().or(original.as_deref());
+    // Resolve each covered prefix lazily and at most once, only when a
+    // symlink hop consults it.
+    let mut covered = CoveredRoots::new(covered, canonicalize);
     let mut out: Vec<Mount> = Vec::new();
     for cand in identity_candidates(home, config) {
-        if let Some((dest, host)) = out_of_tree_target(&cand, covered)
+        if let Some((dest, host)) = out_of_tree_target_in(&cand, &mut covered)
             && !out.iter().any(|m| m.dest == dest)
         {
             out.push(Mount {
@@ -308,8 +323,7 @@ fn config_certificate_paths(flattened: &str, home: &Path) -> Vec<PathBuf> {
         if t.starts_with('#') {
             continue;
         }
-        let mut parts = t.splitn(2, [' ', '\t', '=']);
-        let (Some(key), Some(value)) = (parts.next(), parts.next()) else {
+        let Some((key, value)) = split_keyword(t) else {
             continue;
         };
         if !key.eq_ignore_ascii_case("certificatefile") {
@@ -352,8 +366,11 @@ fn ssh_relative_file(path: &Path, ssh_dir: &Path) -> Option<PathBuf> {
 /// `(dest = that as-referenced path, host = canonicalized final target)`.
 /// Returns `None` for non-symlinks, dangling or cyclic chains, chains that
 /// resolve entirely inside covered prefixes, or final targets that are not
-/// regular files.
-fn out_of_tree_target(link: &Path, covered: &[String]) -> Option<(String, String)> {
+/// regular files. `covered` resolves its prefixes lazily and memoizes them.
+fn out_of_tree_target_in(
+    link: &Path,
+    covered: &mut CoveredRoots<'_, '_>,
+) -> Option<(String, String)> {
     let mut cur = link.to_path_buf();
     for _ in 0..16 {
         // Not a symlink: a regular covered file (or a dangling path) — either
@@ -371,7 +388,7 @@ fn out_of_tree_target(link: &Path, covered: &[String]) -> Option<(String, String
         let resolved = std::fs::canonicalize(referenced.parent()?)
             .ok()?
             .join(referenced.file_name()?);
-        if is_covered_resolved(&referenced, &resolved, covered) {
+        if covered.is_covered_resolved(&referenced, &resolved) {
             cur = referenced;
             continue;
         }
@@ -401,13 +418,51 @@ fn split_keyword(line: &str) -> Option<(&str, &str)> {
     Some((key, rest))
 }
 
-fn is_covered_resolved(referenced: &Path, resolved: &Path, covered: &[String]) -> bool {
-    covered.iter().any(|path| {
-        let covered_path = Path::new(path);
-        std::fs::canonicalize(covered_path)
-            .map(|canonical| resolved.starts_with(canonical))
-            .unwrap_or_else(|_| referenced.starts_with(covered_path))
-    })
+/// Test shorthand: `out_of_tree_target_in` over unresolved prefixes.
+#[cfg(all(test, unix))]
+fn out_of_tree_target(link: &Path, covered: &[String]) -> Option<(String, String)> {
+    let mut roots = CoveredRoots::new(covered, &canonicalize_path);
+    out_of_tree_target_in(link, &mut roots)
+}
+
+type Canonicalize<'c> = dyn Fn(&Path) -> std::io::Result<PathBuf> + 'c;
+
+/// Covered prefixes for one identity scan, each canonicalized lazily on first
+/// consultation and memoized (including a failed canonicalization).
+struct CoveredRoots<'a, 'c> {
+    paths: &'a [String],
+    resolved: Vec<Option<Option<PathBuf>>>,
+    canonicalize: &'c Canonicalize<'c>,
+}
+
+impl<'a, 'c> CoveredRoots<'a, 'c> {
+    fn new(paths: &'a [String], canonicalize: &'c Canonicalize<'c>) -> Self {
+        Self {
+            paths,
+            resolved: vec![None; paths.len()],
+            canonicalize,
+        }
+    }
+
+    /// True when `resolved` lies under a covered prefix or, for a prefix that
+    /// cannot be canonicalized, `referenced` matches it by spelling. Prefixes
+    /// are checked in order and stop at the first match.
+    fn is_covered_resolved(&mut self, referenced: &Path, resolved: &Path) -> bool {
+        for i in 0..self.paths.len() {
+            if self.resolved[i].is_none() {
+                let canonical = (self.canonicalize)(Path::new(&self.paths[i])).ok();
+                self.resolved[i] = Some(canonical);
+            }
+            let matched = match &self.resolved[i] {
+                Some(Some(canonical)) => resolved.starts_with(canonical),
+                _ => referenced.starts_with(Path::new(&self.paths[i])),
+            };
+            if matched {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// True when `path` is a connectable unix socket. Used to drop a dead
@@ -562,17 +617,35 @@ fn parse_include_args(args: &str) -> Option<Vec<String>> {
     Some(tokens)
 }
 
-/// Minimal shell-style glob matcher supporting `*` and `?` (no char classes).
+/// Minimal shell-style glob matcher supporting `*` and `?` (no char classes),
+/// byte-wise. Greedy with a single backtrack point, so it runs in
+/// O(pattern × name) time however many `*` the pattern holds.
 fn wildcard_match(pat: &str, name: &str) -> bool {
-    fn helper(p: &[u8], n: &[u8]) -> bool {
-        match p.first() {
-            None => n.is_empty(),
-            Some(b'*') => helper(&p[1..], n) || (!n.is_empty() && helper(p, &n[1..])),
-            Some(b'?') => !n.is_empty() && helper(&p[1..], &n[1..]),
-            Some(&c) => n.first() == Some(&c) && helper(&p[1..], &n[1..]),
+    let (p, n) = (pat.as_bytes(), name.as_bytes());
+    let (mut pi, mut ni) = (0, 0);
+    // The most recent `*` and the name position it is currently matched up to.
+    let mut star: Option<(usize, usize)> = None;
+    while ni < n.len() {
+        match p.get(pi) {
+            Some(b'*') => {
+                star = Some((pi, ni));
+                pi += 1;
+            }
+            Some(&c) if c == b'?' || c == n[ni] => {
+                pi += 1;
+                ni += 1;
+            }
+            _ => match star {
+                Some((sp, sn)) => {
+                    star = Some((sp, sn + 1));
+                    pi = sp + 1;
+                    ni = sn + 1;
+                }
+                None => return false,
+            },
         }
     }
-    helper(pat.as_bytes(), name.as_bytes())
+    p[pi..].iter().all(|&c| c == b'*')
 }
 
 #[cfg(all(test, unix))]
@@ -639,6 +712,47 @@ mod tests {
         assert!(wildcard_match("*", "anything"));
         assert!(!wildcard_match("*.conf", "a.txt"));
         assert!(!wildcard_match("h?st", "ht"));
+    }
+
+    #[test]
+    fn wildcard_match_backtracks_correctly() {
+        for (pat, name, want) in [
+            ("", "", true),
+            ("", "a", false),
+            ("*", "", true),
+            ("**", "ab", true),
+            ("a*", "a", true),
+            ("*a", "ba", true),
+            ("*a", "ab", false),
+            ("a*b*c", "aXbYbZc", true),
+            ("a*b*c", "aXbYbZ", false),
+            ("*.conf", "a.conf.conf", true),
+            ("*.conf", "a.conf.bak", false),
+            ("?*?", "ab", true),
+            ("?*?", "a", false),
+            ("*ab", "aab", true),
+            ("x*?y", "xy", false),
+            ("x*?y", "xzy", true),
+        ] {
+            assert_eq!(wildcard_match(pat, name), want, "{pat:?} vs {name:?}");
+        }
+    }
+
+    /// A many-star `Include` glob against a long file name finishes at once.
+    /// The old recursive matcher tried every split of the name between the
+    /// stars, about C(64, 11) attempts here, and never returned.
+    #[test]
+    fn wildcard_match_is_not_exponential_in_stars() {
+        let name = "a".repeat(64);
+        let pat = format!("{}b", "*a".repeat(11));
+        let started = std::time::Instant::now();
+        assert!(!wildcard_match(&pat, &name));
+        assert!(wildcard_match(&format!("{}*", "*a".repeat(11)), &name));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
@@ -815,6 +929,48 @@ mod tests {
                 home.join(".ssh/eq_tight"),
                 PathBuf::from("/abs/cert"),
             ]
+        );
+    }
+
+    #[test]
+    fn config_certificate_paths_accepts_spaced_equals_separator() {
+        let home = PathBuf::from("/home/build-host-1");
+        let cfg = "CertificateFile = ~/.ssh/certs/spaced\n\
+                   CertificateFile\t=\t%d/.ssh/certs/tabbed\n\
+                   CertificateFile=~/.ssh/certs/tight\n\
+                   CertificateFile ~/.ssh/certs/plain\n";
+        assert_eq!(
+            config_certificate_paths(cfg, &home),
+            vec![
+                home.join(".ssh/certs/spaced"),
+                home.join(".ssh/certs/tabbed"),
+                home.join(".ssh/certs/tight"),
+                home.join(".ssh/certs/plain"),
+            ]
+        );
+    }
+
+    #[test]
+    fn prepare_ssh_dir_stages_a_certificate_named_with_spaced_equals() {
+        let root = scratch("prepare-ssh-dir-cert-equals");
+        let home = root.join("home");
+        let ssh = home.join(".ssh");
+        fs::create_dir_all(ssh.join("certs")).unwrap();
+        fs::write(
+            ssh.join("config"),
+            "Host build-host\n  CertificateFile = ~/.ssh/certs/build-cert\n",
+        )
+        .unwrap();
+        fs::write(
+            ssh.join("certs/build-cert"),
+            "ssh-ed25519-cert-v01@openssh.com certificate\n",
+        )
+        .unwrap();
+
+        let staged = prepare_ssh_dir_at(&home, &root.join("state")).unwrap();
+        assert_eq!(
+            fs::read_to_string(staged.join("certs/build-cert")).unwrap(),
+            "ssh-ed25519-cert-v01@openssh.com certificate\n"
         );
     }
 
@@ -1064,6 +1220,73 @@ mod tests {
         // symlink resolves; host is the fully-resolved real file.
         assert_eq!(dest, s(&root.join("run/agenix/key")));
         assert_eq!(host, s(&fs::canonicalize(agenix_d.join("key")).unwrap()));
+    }
+
+    /// `identity_mounts_at` resolves each consulted covered prefix at most
+    /// once per scan: repeated across identities and hops, zero times for
+    /// regular keys, and never past the first matching prefix.
+    #[test]
+    fn identity_mounts_resolves_covered_roots_lazily_and_once() {
+        use std::cell::Cell;
+
+        let root = scratch("covered-lazy");
+        let home = root.join("home");
+        let ssh = home.join(".ssh");
+        let secrets = home.join("secrets");
+        fs::create_dir_all(&ssh).unwrap();
+        fs::create_dir_all(&secrets).unwrap();
+        fs::write(secrets.join("key2"), "SECRET").unwrap();
+        symlink("key2", secrets.join("key")).unwrap();
+
+        let calls = Cell::new(0usize);
+        let canonicalize = |path: &Path| {
+            calls.set(calls.get() + 1);
+            std::fs::canonicalize(path)
+        };
+
+        // A regular on-disk key is not a symlink: read_link returns before
+        // any covered prefix is consulted.
+        fs::write(ssh.join("id_rsa"), "PLAIN").unwrap();
+        let covered = vec![s(&home)];
+        assert!(identity_mounts_at_with(&home, &covered, &canonicalize).is_empty());
+        assert_eq!(calls.get(), 0);
+
+        // Two identities, each with two covered symlink hops, share the one
+        // canonicalized root.
+        calls.set(0);
+        fs::remove_file(ssh.join("id_rsa")).unwrap();
+        symlink(Path::new("../secrets/key"), ssh.join("id_rsa")).unwrap();
+        symlink(Path::new("../secrets/key"), ssh.join("id_ed25519")).unwrap();
+        assert!(identity_mounts_at_with(&home, &covered, &canonicalize).is_empty());
+        assert_eq!(calls.get(), 1);
+
+        // The first matching prefix short-circuits: the second, never needed
+        // prefix is not canonicalized.
+        calls.set(0);
+        let short_circuit = vec![s(&home), s(&root.join("unused"))];
+        assert!(identity_mounts_at_with(&home, &short_circuit, &canonicalize).is_empty());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn covered_roots_fall_back_to_spelling_and_memoize_failures() {
+        use std::cell::Cell;
+
+        let root = scratch("covered-fallback");
+        let missing = root.join("missing");
+        let referenced = missing.join("x");
+        let resolved = root.join("other/x");
+        let calls = Cell::new(0usize);
+        let canonicalize = |_path: &Path| -> std::io::Result<PathBuf> {
+            calls.set(calls.get() + 1);
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        };
+        let covered = vec![s(&missing)];
+        let mut roots = CoveredRoots::new(&covered, &canonicalize);
+        assert!(roots.is_covered_resolved(&referenced, &resolved));
+        // A failed canonicalization is memoized too: no retry on the next hop.
+        assert!(roots.is_covered_resolved(&referenced, &resolved));
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]

@@ -18,6 +18,7 @@
 pub mod client;
 pub mod events;
 pub mod files;
+pub mod worker;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;

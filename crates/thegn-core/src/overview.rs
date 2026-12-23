@@ -593,6 +593,7 @@ mod tests {
                 requested_at: 0,
                 notification_id: 1,
                 message: long,
+                description: String::new(),
             }],
             ..Default::default()
         };

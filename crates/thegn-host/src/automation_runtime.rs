@@ -1,7 +1,7 @@
 //! Bounded off-loop automation evaluator and executor.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -14,9 +14,26 @@ static SENDER: OnceLock<Mutex<Option<mpsc::Sender<AutomationEvent>>>> = OnceLock
 static PENDING: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
 static RUNTIME_GENERATION: AtomicU64 = AtomicU64::new(0);
 static RUNTIME_ADMISSION: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+/// Configured per-rule audit retention, kept current by `install` so the
+/// overflow and reload-superseded audit writers prune to the same bound as
+/// admitted runs even outside the runtime's event loop.
+static AUDIT_RETENTION: OnceLock<AtomicUsize> = OnceLock::new();
 /// Serialises the budget check with admission across concurrently processed
 /// events (see `process_event`).
 static BUDGET_ADMISSION: Mutex<()> = Mutex::new(());
+
+fn audit_retention_slot() -> &'static AtomicUsize {
+    AUDIT_RETENTION.get_or_init(|| {
+        AtomicUsize::new(
+            thegn_core::config_automations::AutomationsConfig::default()
+                .audit_retention_per_rule,
+        )
+    })
+}
+
+fn audit_retention() -> usize {
+    audit_retention_slot().load(Ordering::Relaxed)
+}
 
 /// Serialize budget checks and durable spawn claims across event admission and
 /// approved-proposal starts.
@@ -95,6 +112,7 @@ fn take_session_origin(session: &str) -> Option<thegn_core::automation::Automati
 pub fn install(cfg: &Config) {
     crate::automation_events::install_route_config(cfg);
     let effective = cfg.effective_automations();
+    audit_retention_slot().store(effective.audit_retention_per_rule, Ordering::Relaxed);
     let slot = SENDER.get_or_init(|| Mutex::new(None));
     // Config-only gate (THE-2181): a configured Lead may author rules later,
     // so it arms the runtime even with no config rules. No DB read here.
@@ -226,23 +244,11 @@ fn audit_dropped(
     event: AutomationEvent,
     reason: &'static str,
 ) -> Option<std::thread::JoinHandle<anyhow::Result<()>>> {
+    let retention = audit_retention();
     thegn_core::thread_name::try_spawn_named("thegn-auto-drop", move || -> anyhow::Result<()> {
         let result = (|| -> anyhow::Result<()> {
             let db = thegn_core::db::Db::open()?;
-            let now = thegn_core::util::now();
-            let id = db.start_automation_run(&NewAutomationRun {
-                rule_id: "__queue__".into(),
-                event_id: event.id,
-                event_key: event.key.0,
-                trigger_kind: event.kind.as_str().into(),
-                event_summary: bounded(event.message.as_deref().unwrap_or_default()),
-                action_cap: String::new(),
-                action_summary: String::new(),
-                started_at: now,
-                autonomy: None,
-            })?;
-            db.finish_automation_run(id, "dropped", Some(reason), None, now)?;
-            Ok(())
+            audit_dropped_row(&db, event, reason, retention)
         })();
         if let Err(error) = &result {
             tracing::warn!(
@@ -257,6 +263,43 @@ fn audit_dropped(
         result
     })
     .ok()
+}
+
+fn audit_dropped_row(
+    db: &thegn_core::db::Db,
+    event: AutomationEvent,
+    reason: &'static str,
+    retention: usize,
+) -> anyhow::Result<()> {
+    let now = thegn_core::util::now();
+    let id = db.start_automation_run(&NewAutomationRun {
+        rule_id: "__queue__".into(),
+        event_id: event.id,
+        event_key: event.key.0,
+        trigger_kind: event.kind.as_str().into(),
+        event_summary: bounded(event.message.as_deref().unwrap_or_default()),
+        action_cap: String::new(),
+        action_summary: String::new(),
+        started_at: now,
+        autonomy: None,
+    })?;
+    db.finish_automation_run(id, "dropped", Some(reason), None, now)?;
+    prune_audit_rows(db, retention);
+    Ok(())
+}
+
+/// Retention prune for audit writers that run outside event admission, so
+/// `__queue__` and `__reload__` bursts stay bounded even when no event
+/// matches a rule. Best-effort: the audit row is the record, retention will
+/// run again on the next write.
+fn prune_audit_rows(db: &thegn_core::db::Db, retention: usize) {
+    if let Err(error) = db.prune_automation_runs(retention) {
+        tracing::warn!(
+            target: "thegn::automation",
+            %error,
+            "failed to prune automation audit rows"
+        );
+    }
 }
 
 async fn run(
@@ -340,6 +383,14 @@ async fn run_bounded<F, Fut>(
 /// audit row records their terminal outcome.
 fn audit_superseded(event: AutomationEvent) -> anyhow::Result<()> {
     let db = thegn_core::db::Db::open()?;
+    audit_superseded_row(&db, event, audit_retention())
+}
+
+fn audit_superseded_row(
+    db: &thegn_core::db::Db,
+    event: AutomationEvent,
+    retention: usize,
+) -> anyhow::Result<()> {
     let now = thegn_core::util::now();
     let run_id = db.start_automation_run(&NewAutomationRun {
         rule_id: "__reload__".into(),
@@ -353,6 +404,7 @@ fn audit_superseded(event: AutomationEvent) -> anyhow::Result<()> {
         autonomy: None,
     })?;
     db.finish_automation_run(run_id, "dropped", Some("superseded"), None, now)?;
+    prune_audit_rows(db, retention);
     Ok(())
 }
 
@@ -416,15 +468,16 @@ async fn process_event(
                 rules.push(rule);
             }
         }
-        // One budget check per event, BEFORE admission, under a process-wide
-        // lock held through admission: admission writes each planned run's
-        // `started` row, which the next event's usage read counts, so two
-        // events processed concurrently cannot both see the same free slot.
-        let _admission = budget_admission_guard();
-        let rules = refuse_over_budget(&db, rules, &event, now, &|kind, pending| {
-            crate::automation_budget::admit_with_pending(&db, &cfg_for_budget, kind, pending)
-        })?;
-        let admissions = admit_and_prune(&db, &rules, &event, now, audit_retention_per_rule)?;
+        let admissions = admit_matching(
+            &db,
+            rules,
+            &event,
+            now,
+            audit_retention_per_rule,
+            &|kind, pending| {
+                crate::automation_budget::admit_with_pending(&db, &cfg_for_budget, kind, pending)
+            },
+        )?;
         if let Some((rule_id, reason)) = held_autopilot {
             let run_id = db.start_automation_run(&NewAutomationRun {
                 rule_id,
@@ -743,6 +796,38 @@ fn admit_unless_paused(
         return Ok(Vec::new());
     }
     db.admit_automation_event(rules, event, now)
+}
+
+/// Budget, admit and prune one enriched event against the assembled rules.
+/// An event no rule matches writes no audit row on any path (admission,
+/// pause and budget audits all filter on `rule_matches_event`), so it skips
+/// the process-wide budget lock, the `BEGIN IMMEDIATE` admission transaction
+/// and the per-rule ledger reads: most daemon facts (session exits, activity,
+/// notifications) match no rule. It still runs the retention prune outside
+/// that lock so over-retention rows, aged spawn rows and lowered retention
+/// settings stay bounded during unmatched traffic.
+fn admit_matching(
+    db: &thegn_core::db::Db,
+    rules: Vec<thegn_core::automation::AutomationRule>,
+    event: &AutomationEvent,
+    now: i64,
+    retention: usize,
+    admit: &BudgetAdmit<'_>,
+) -> anyhow::Result<Vec<AutomationAdmission>> {
+    if !rules
+        .iter()
+        .any(|rule| thegn_core::automation::rule_matches_event(rule, event))
+    {
+        db.prune_automation_runs(retention)?;
+        return Ok(Vec::new());
+    }
+    // One budget check per event, BEFORE admission, under a process-wide
+    // lock held through admission: admission writes each planned run's
+    // `started` row, which the next event's usage read counts, so two
+    // events processed concurrently cannot both see the same free slot.
+    let _admission = budget_admission_guard();
+    let rules = refuse_over_budget(db, rules, event, now, admit)?;
+    admit_and_prune(db, &rules, event, now, retention)
 }
 
 fn admit_and_prune(
@@ -1124,6 +1209,24 @@ const ORPHAN_ORIGIN_GRACE: Duration = Duration::from_secs(30);
 /// delivered within the broadcast's capacity (1024) or lost to a new lag.
 const RECONCILED_EXIT_HORIZON: u64 = 4096;
 
+/// Sessions this subscriber already exited: the frame position and the
+/// wall-clock Unix milliseconds at which it did so. The timestamp uses the
+/// same clock the daemon buries and reads tombstones with, so retention can
+/// follow the graveyard's expiry rule.
+type ReconciledExits = BTreeMap<String, (u64, i64)>;
+
+/// Forget an exited session only once both its late `SessionExit` frame can
+/// no longer arrive (`RECONCILED_EXIT_HORIZON`) and its tombstone can no
+/// longer be replayed by a lag reconcile. Tombstone expiry is measured on the
+/// same Unix-millisecond clock as `thegn_core::graveyard`, including its
+/// treatment of backward wall-clock skew as unexpired.
+fn retain_reconciled(reconciled: &mut ReconciledExits, position: u64, now_ms: i64) {
+    reconciled.retain(|_, (at, exited_ms)| {
+        position.saturating_sub(*at) <= RECONCILED_EXIT_HORIZON
+            || now_ms.saturating_sub(*exited_ms) <= crate::daemon::tombstone::TOMBSTONE_TTL_MS
+    });
+}
+
 /// Recent exits and sessions whose lifecycle needs another read after the
 /// orphan grace period.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1150,6 +1253,51 @@ fn reconcile_lagged(
             .cloned()
             .collect(),
     }
+}
+
+/// Drop a session whose exit is now handled from any pending orphan re-check
+/// so its grace timer cannot run the same exit actions again.
+fn clear_orphan_pending(
+    orphan_check: &mut Option<(tokio::time::Instant, std::collections::BTreeSet<String>)>,
+    session: &str,
+) {
+    let empty = if let Some((_, pending)) = orphan_check.as_mut() {
+        pending.remove(session);
+        pending.is_empty()
+    } else {
+        false
+    };
+    if empty {
+        *orphan_check = None;
+    }
+}
+
+/// Split a due orphan re-check into exits whose tombstones are now readable
+/// and sessions that still need another read. A session already handled
+/// through a lag reconcile or exit frame is dropped instead of exited twice.
+fn resolve_orphans(
+    pending: std::collections::BTreeSet<String>,
+    lifecycle: &SessionLifecycle,
+    reconciled: &ReconciledExits,
+    sessions: &BTreeMap<String, SessionView>,
+    origins: &std::collections::BTreeSet<String>,
+) -> (Vec<(String, SessionExitFacts)>, std::collections::BTreeSet<String>) {
+    let mut exited = Vec::new();
+    let mut still_unresolved = std::collections::BTreeSet::new();
+    for session in pending {
+        if reconciled.contains_key(&session) {
+            continue;
+        }
+        if let Some(facts) = lifecycle.exited.get(&session) {
+            exited.push((session, facts.clone()));
+        } else if lifecycle.live.contains(&session)
+            || sessions.contains_key(&session)
+            || origins.contains(&session)
+        {
+            still_unresolved.insert(session);
+        }
+    }
+    (exited, still_unresolved)
 }
 
 /// One session exit, from its frame or authoritative daemon exit record.
@@ -1255,9 +1403,9 @@ pub fn subscribe_daemon_events(
             ),
         >::new();
         // Frames seen or skipped so far, and the sessions a lag reconcile
-        // exited (with the position it did so at).
+        // exited (with the position and time it did so at).
         let mut position: u64 = 0;
-        let mut reconciled = BTreeMap::<String, u64>::new();
+        let mut reconciled = ReconciledExits::new();
         let mut orphan_check: Option<(tokio::time::Instant, std::collections::BTreeSet<String>)> =
             None;
         loop {
@@ -1285,6 +1433,7 @@ pub fn subscribe_daemon_events(
                                 "daemon event feed lagged; reconciling sessions from the live list"
                             );
                             for (session, facts) in lag.exited {
+                                clear_orphan_pending(&mut orphan_check, &session);
                                 if reconciled.contains_key(&session) {
                                     continue;
                                 }
@@ -1295,7 +1444,10 @@ pub fn subscribe_daemon_events(
                                     facts.code,
                                     facts.worktree,
                                 );
-                                reconciled.insert(session, position);
+                                reconciled.insert(
+                                    session,
+                                    (position, thegn_core::util::now_ms()),
+                                );
                             }
                             if !lag.recheck_sessions.is_empty() {
                                 let deadline = tokio::time::Instant::now() + ORPHAN_ORIGIN_GRACE;
@@ -1307,7 +1459,7 @@ pub fn subscribe_daemon_events(
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     };
                     position = position.saturating_add(1);
-                    reconciled.retain(|_, at| position.saturating_sub(*at) <= RECONCILED_EXIT_HORIZON);
+                    retain_reconciled(&mut reconciled, position, thegn_core::util::now_ms());
                     match frame.as_ref() {
                         EventFrame::Activity { json } => {
                             let Ok(activity) = serde_json::from_str::<SessionActivityEvent>(json) else { continue };
@@ -1342,16 +1494,17 @@ pub fn subscribe_daemon_events(
                             }
                         }
                         EventFrame::SessionExit { session, code } => {
+                            clear_orphan_pending(&mut orphan_check, session);
                             // Already exited by a lag reconcile: the frame
                             // was still in the broadcast when it ran.
                             if reconciled.contains_key(session) {
                                 continue;
                             }
-                            if let Some((_, pending)) = orphan_check.as_mut() {
-                                pending.remove(session);
-                            }
                             on_session_exit(&boot, &mut sessions, session, *code, None);
-                            reconciled.insert(session.clone(), position);
+                            reconciled.insert(
+                                session.clone(),
+                                (position, thegn_core::util::now_ms()),
+                            );
                         }
                         _ => {}
                     }
@@ -1362,23 +1515,21 @@ pub fn subscribe_daemon_events(
                     let now = tokio::time::Instant::now();
                     if let Some((_, pending)) = orphan_check.take_if(|(deadline, _)| *deadline <= now) {
                         let lifecycle = live_sessions().await;
-                        let mut still_unresolved = std::collections::BTreeSet::new();
-                        for session in pending {
-                            if let Some(facts) = lifecycle.exited.get(&session) {
-                                on_session_exit(
-                                    &boot,
-                                    &mut sessions,
-                                    &session,
-                                    facts.code,
-                                    facts.worktree.clone(),
-                                );
-                                reconciled.insert(session, position);
-                            } else if lifecycle.live.contains(&session)
-                                || sessions.contains_key(&session)
-                                || session_origin(&session).is_some()
-                            {
-                                still_unresolved.insert(session);
-                            }
+                        let origins = origin_session_ids();
+                        let (exited, still_unresolved) =
+                            resolve_orphans(pending, &lifecycle, &reconciled, &sessions, &origins);
+                        for (session, facts) in exited {
+                            on_session_exit(
+                                &boot,
+                                &mut sessions,
+                                &session,
+                                facts.code,
+                                facts.worktree,
+                            );
+                            reconciled.insert(
+                                session,
+                                (position, thegn_core::util::now_ms()),
+                            );
                         }
                         if !still_unresolved.is_empty() {
                             orphan_check = Some((
@@ -1672,6 +1823,151 @@ mod tests {
             db.automation_runs(Some("healthy"), 1).unwrap()[0].outcome,
             "started"
         );
+    }
+
+    /// Three finished, prunable audit rows for `rule_id`.
+    fn seed_finished_runs(db: &thegn_core::db::Db, rule_id: &str) {
+        for started_at in [100, 101, 102] {
+            let run_id = db
+                .start_automation_run(&NewAutomationRun {
+                    rule_id: rule_id.into(),
+                    event_id: format!("seed-{started_at}"),
+                    event_key: format!("seed-{started_at}"),
+                    trigger_kind: "issue_matched".into(),
+                    event_summary: String::new(),
+                    action_cap: String::new(),
+                    action_summary: String::new(),
+                    started_at,
+                    autonomy: None,
+                })
+                .unwrap();
+            db.finish_automation_run(run_id, "succeeded", None, None, started_at)
+                .unwrap();
+        }
+    }
+
+    /// HUNT2-perf-host-9: an event no rule matches skips the budget check and
+    /// the budget/admission lock entirely. Holding the lock while the unmatched
+    /// event runs proves the fast path never enters admission.
+    #[test]
+    fn unmatched_event_skips_budget_lock_and_admission() {
+        let rule = issue_rule("a", "notify.push");
+        let mut event = autopilot_fixture();
+        event.kind = thegn_core::automation::AutomationEventKind::AgentFinished;
+        assert!(!thegn_core::automation::rule_matches_event(&rule, &event));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let guard = budget_admission_guard();
+        let handle = std::thread::spawn(move || {
+            let db = thegn_core::db::Db::open_memory().unwrap();
+            let budget_calls = std::cell::Cell::new(0_u32);
+            let admit = |_, _: &thegn_core::automation_budget::BudgetUsage| {
+                budget_calls.set(budget_calls.get() + 1);
+                Ok(())
+            };
+            started_tx.send(()).unwrap();
+            let admissions =
+                admit_matching(&db, vec![rule], &event, event.occurred_at, 1, &admit).unwrap();
+            result_tx
+                .send((admissions.len(), budget_calls.get()))
+                .unwrap();
+        });
+        started_rx.recv().unwrap();
+        let result = result_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("unmatched event must not wait for the budget/admission lock");
+        assert_eq!(result, (0, 0));
+        drop(guard);
+        handle.join().unwrap();
+    }
+
+    /// Unmatched traffic still prunes over-retention rows to the configured
+    /// bound, including finished spawn rows already aged past the 24 h budget
+    /// window and a lowered retention setting.
+    #[test]
+    fn unmatched_event_prunes_retention() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let rule = issue_rule("a", "notify.push");
+        seed_finished_runs(&db, &rule.id);
+        let mut event = autopilot_fixture();
+        event.kind = thegn_core::automation::AutomationEventKind::AgentFinished;
+        let admit = |_, _: &thegn_core::automation_budget::BudgetUsage| Ok(());
+        let admissions =
+            admit_matching(&db, vec![rule], &event, event.occurred_at, 1, &admit).unwrap();
+        assert!(admissions.is_empty());
+        let rows = db.automation_runs(Some("a"), 10).unwrap();
+        assert_eq!(rows.len(), 1, "unmatched traffic still prunes to retention");
+        assert_eq!(rows[0].started_at, 102, "the newest row is kept");
+
+        for started_at in [100, 101, 102] {
+            let run_id = db
+                .start_automation_run(&NewAutomationRun {
+                    rule_id: "spawn".into(),
+                    event_id: format!("spawn-{started_at}"),
+                    event_key: format!("spawn-{started_at}"),
+                    trigger_kind: "issue_matched".into(),
+                    event_summary: String::new(),
+                    action_cap: "autopilot.run".into(),
+                    action_summary: String::new(),
+                    started_at,
+                    autonomy: None,
+                })
+                .unwrap();
+            db.finish_automation_run(run_id, "succeeded", None, None, started_at)
+                .unwrap();
+        }
+        let mut event = autopilot_fixture();
+        event.kind = thegn_core::automation::AutomationEventKind::AgentFinished;
+        let rule = issue_rule("other", "notify.push");
+        admit_matching(&db, vec![rule], &event, event.occurred_at, 1, &admit).unwrap();
+        assert_eq!(
+            db.automation_runs(Some("spawn"), 10).unwrap().len(),
+            1,
+            "finished spawn rows past the 24 h window are pruned"
+        );
+    }
+
+    /// Overflow (`__queue__`) and reload-superseded (`__reload__`) audit rows
+    /// are written outside event admission, so their writers prune to the
+    /// configured per-rule retention themselves.
+    #[test]
+    fn overflow_and_superseded_audits_obey_retention() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        seed_finished_runs(&db, "__queue__");
+        seed_finished_runs(&db, "__reload__");
+        let mut event = autopilot_fixture();
+        event.kind = thegn_core::automation::AutomationEventKind::AgentFinished;
+        audit_dropped_row(&db, event.clone(), QUEUE_OVERFLOW, 2).unwrap();
+        audit_superseded_row(&db, event, 2).unwrap();
+        let queue_rows = db.automation_runs(Some("__queue__"), 10).unwrap();
+        assert_eq!(queue_rows.len(), 2);
+        assert_eq!(queue_rows[0].outcome, "dropped");
+        assert_eq!(
+            queue_rows[0].skip_reason.as_deref(),
+            Some(QUEUE_OVERFLOW)
+        );
+        let reload_rows = db.automation_runs(Some("__reload__"), 10).unwrap();
+        assert_eq!(reload_rows.len(), 2);
+        assert_eq!(reload_rows[0].outcome, "dropped");
+        assert_eq!(reload_rows[0].skip_reason.as_deref(), Some("superseded"));
+    }
+
+    #[test]
+    fn matched_event_still_admits_and_prunes() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let rule = issue_rule("a", "notify.push");
+        seed_finished_runs(&db, &rule.id);
+        let event = autopilot_fixture();
+        let admit = |_, _: &thegn_core::automation_budget::BudgetUsage| Ok(());
+        let admissions =
+            admit_matching(&db, vec![rule], &event, event.occurred_at, 1, &admit).unwrap();
+        assert!(matches!(
+            admissions.as_slice(),
+            [AutomationAdmission::Planned { .. }]
+        ));
+        let rows = db.automation_runs(Some("a"), 10).unwrap();
+        assert_eq!(rows.len(), 1, "retention 1 keeps only the new run");
+        assert_eq!(rows[0].outcome, "started");
     }
 
     #[test]
@@ -2293,6 +2589,119 @@ mod tests {
             lag.recheck_sessions,
             ids(&["live", "unseen-gone", "unseen-live"])
         );
+    }
+
+    /// HUNT2-bug-host-9: an exit handled from its frame is still in the
+    /// daemon graveyard for `TOMBSTONE_TTL_MS`. Forgetting it after only
+    /// `RECONCILED_EXIT_HORIZON` frames let a later lag reconcile replay it,
+    /// filing a second `session_exited` (without its automation origin) and a
+    /// second pull-back. Retention follows the graveyard's wall clock rather
+    /// than monotonic time, so backward skew keeps both alive together.
+    #[tokio::test(start_paused = true)]
+    async fn reconciled_exit_outlives_the_frame_horizon_while_its_tombstone_lives() {
+        let ttl = crate::daemon::tombstone::TOMBSTONE_TTL_MS;
+        let exited_at = 1_700_000_000_000_i64;
+        let mut reconciled = ReconciledExits::new();
+        reconciled.insert("busy-exit".into(), (10, exited_at));
+        let far_frame = 10 + RECONCILED_EXIT_HORIZON + 1;
+
+        retain_reconciled(&mut reconciled, far_frame, exited_at + 60_000);
+        assert!(
+            reconciled.contains_key("busy-exit"),
+            "a tombstone a lag reconcile can still replay keeps the exit remembered"
+        );
+
+        // Wall clock rolls back five minutes, then eleven minutes of
+        // monotonic time pass (more than the TTL): only six wall minutes
+        // elapsed since the exit, and the graveyard still returns the
+        // tombstone, so the dedup entry must stay too.
+        tokio::time::advance(Duration::from_secs(11 * 60)).await;
+        let wall = exited_at - 5 * 60_000 + 11 * 60_000;
+        retain_reconciled(&mut reconciled, far_frame, wall);
+        assert!(
+            reconciled.contains_key("busy-exit"),
+            "backward wall-clock skew keeps the dedup entry while the tombstone lives"
+        );
+
+        let near_frame = 10 + RECONCILED_EXIT_HORIZON;
+        let past_ttl = exited_at + ttl + 1;
+        retain_reconciled(&mut reconciled, near_frame, past_ttl);
+        assert!(
+            reconciled.contains_key("busy-exit"),
+            "a late frame inside the horizon is still recognised"
+        );
+
+        retain_reconciled(&mut reconciled, far_frame, past_ttl);
+        assert!(reconciled.is_empty(), "both bounds passed: forgotten");
+    }
+
+    /// HUNT2-bug-host-9: a session left pending by a first lag can have its
+    /// exit reconciled by a second lag before the orphan grace timer runs.
+    /// The grace re-check must drop that pending id and never exit it again.
+    #[tokio::test(start_paused = true)]
+    async fn orphan_recheck_does_not_repeat_an_exit_reconciled_by_a_lag() {
+        let sessions: BTreeMap<String, SessionView> = [(
+            "twice-lagged",
+            (Some("/wt/twice".to_string()), false, "busy".to_string()),
+        )]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value))
+        .collect();
+        let origins = ids(&["twice-lagged"]);
+
+        let first_lifecycle = SessionLifecycle {
+            live: ids(&["twice-lagged"]),
+            exited: BTreeMap::new(),
+        };
+        let first = reconcile_lagged(&sessions, &origins, &first_lifecycle);
+        assert!(first.exited.is_empty());
+        assert_eq!(first.recheck_sessions, ids(&["twice-lagged"]));
+        let mut orphan_check = Some((
+            tokio::time::Instant::now(),
+            first.recheck_sessions,
+        ));
+
+        let second_lifecycle = SessionLifecycle {
+            live: Default::default(),
+            exited: [(
+                "twice-lagged".into(),
+                SessionExitFacts {
+                    code: Some(0),
+                    worktree: Some("/wt/twice".into()),
+                },
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let second = reconcile_lagged(&sessions, &origins, &second_lifecycle);
+        let mut reconciled = ReconciledExits::new();
+        let mut handled = Vec::new();
+        for (session, facts) in second.exited {
+            clear_orphan_pending(&mut orphan_check, &session);
+            if reconciled.contains_key(&session) {
+                continue;
+            }
+            handled.push((session.clone(), facts));
+            reconciled.insert(session, (1, thegn_core::util::now_ms()));
+        }
+        assert_eq!(handled.len(), 1, "the second lag handles the exit once");
+        assert_eq!(handled[0].1.code, Some(0));
+        assert!(
+            orphan_check.is_none(),
+            "the pending orphan id is cleared when its exit is handled"
+        );
+
+        // Even if a stale id remained pending, the grace re-check shares the
+        // deduplication guard and does not handle the exit a second time.
+        let (exited, still_unresolved) = resolve_orphans(
+            ids(&["twice-lagged"]),
+            &second_lifecycle,
+            &reconciled,
+            &sessions,
+            &origins,
+        );
+        assert!(exited.is_empty());
+        assert!(still_unresolved.is_empty());
     }
 
     /// THE-3415: a burst that overruns the daemon event broadcast must not

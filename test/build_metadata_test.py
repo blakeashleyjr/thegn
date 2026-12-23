@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -51,6 +52,31 @@ class MetadataTests(unittest.TestCase):
     def head(self, root):
         return self.command(root, "git", "rev-parse", "--short", "HEAD").stdout.strip()
 
+    def logged_git_env(self, log):
+        wrapper = self.root / "git-wrapper"
+        wrapper.mkdir(exist_ok=True)
+        git = shutil.which("git")
+        self.assertIsNotNone(git)
+
+        def quote(path):
+            return "'" + str(path).replace("'", "'\\''") + "'"
+
+        script = wrapper / "git"
+        script.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$*\" >> {quote(log)}\n"
+            f"exec {quote(git)} \"$@\"\n"
+        )
+        script.chmod(0o755)
+        env = dict(self.env)
+        env["PATH"] = str(wrapper) + os.pathsep + self.env.get("PATH", "")
+        return env
+
+    def force_build_script(self, root):
+        build_rs = root / "crates/thegn-host/build.rs"
+        stamp = max(time.time_ns(), build_rs.stat().st_mtime_ns) + 1_000_000_000
+        os.utime(build_rs, ns=(stamp, stamp))
+
     def test_main_ref_packing_switch_and_detached(self):
         self.assertEqual(self.build(self.repo), self.head(self.repo))
         self.build(self.repo, fresh=True)
@@ -77,6 +103,38 @@ class MetadataTests(unittest.TestCase):
         self.command(linked, "git", "commit", "--allow-empty", "-m", "advance")
         self.assertEqual(self.build(linked, env=hostile), self.head(linked))
         self.build(linked, fresh=True, env=hostile)
+
+    def test_build_script_git_spawn_budget(self):
+        log = self.root / "git.log"
+        env = self.logged_git_env(log)
+        self.assertEqual(self.build(self.repo, env=env), self.head(self.repo))
+        self.assertLessEqual(len(log.read_text().splitlines()), 3)
+        self.command(self.repo, "git", "checkout", "--detach", "main")
+        log.write_text("")
+        self.force_build_script(self.repo)
+        self.assertEqual(self.build(self.repo, env=env), self.head(self.repo))
+        self.assertLessEqual(len(log.read_text().splitlines()), 3)
+
+    def test_separate_git_directory_with_trailing_space(self):
+        separate = self.root / "separate"
+        gitdir = self.root / "metadata "
+        self.command(
+            self.root,
+            "git",
+            "init",
+            "-b",
+            "main",
+            f"--separate-git-dir={gitdir}",
+            str(separate),
+        )
+        self.package(separate)
+        self.command(separate, "git", "add", ".")
+        self.command(separate, "git", "commit", "-m", "initial")
+        self.assertEqual(self.build(separate), self.head(separate))
+        self.build(separate, fresh=True)
+        self.command(separate, "git", "commit", "--allow-empty", "-m", "metadata only")
+        self.assertEqual(self.build(separate), self.head(separate))
+        self.build(separate, fresh=True)
 
     @unittest.skipIf(os.name == "nt", "colon in fixture path is not valid on Windows")
     def test_git_path_with_newline_cannot_inject_cargo_directives(self):

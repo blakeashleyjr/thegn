@@ -166,7 +166,7 @@ fn next_generation(private: &crate::fsperm::PrivateDir, floor: u64) -> Result<u6
         .checked_add(1)
         .context("managed SSH custody generation counter is exhausted")?;
     private
-        .write_owner_only_atomic(GENERATION_FILE, format!("{next}\n").as_bytes())
+        .write_owner_only_atomic_strict(GENERATION_FILE, format!("{next}\n").as_bytes())
         .with_context(|| {
             format!(
                 "publish managed SSH custody generation counter {}",
@@ -612,12 +612,15 @@ fn publish_locked(
     let mut stamped = record.clone();
     stamped.generation = next_generation(private, floor)?;
     private
-        .write_owner_only_atomic(&name, &serde_json::to_vec_pretty(&stamped)?)
+        .write_owner_only_atomic_strict(&name, &serde_json::to_vec_pretty(&stamped)?)
         .with_context(|| format!("publish managed SSH custody record {}", path.display()))?;
-    if legacy_name != name {
-        private
+    // The strict row write above already supplied the directory barrier; only
+    // an actual legacy-row unlink needs another directory fsync.
+    if legacy_name != name
+        && private
             .remove_file(&legacy_name)
-            .with_context(|| format!("remove {}", legacy.display()))?;
+            .with_context(|| format!("remove {}", legacy.display()))?
+    {
         private
             .sync()
             .context("sync managed SSH custody directory")?;
@@ -677,7 +680,9 @@ fn record_revoked_audited_at(
         consumer = "managed-ssh:destroy",
         provider,
         instance,
-        account = existing.as_ref().map(|r| r.account.as_str()).unwrap_or("unknown"),
+        // The looked-up namespace: a present row is tuple-checked to match it,
+        // and an absent outcome must still say which account had no row.
+        account,
         key_fingerprint = existing
             .as_ref()
             .map(|r| r.key_fingerprint.as_str())
@@ -734,6 +739,9 @@ fn remove_record_path(
             .remove_file(name)
             .with_context(|| format!("remove {}", path.display()))?;
     }
+    // Always sync an existing ledger, even when both row names are already
+    // absent: an earlier revoke may have unlinked a row without completing
+    // this barrier, and the retry must make that deletion durable.
     private
         .sync()
         .context("sync managed SSH custody directory")?;
@@ -922,6 +930,12 @@ mod tests {
         });
         assert!(log.contains("outcome=\"absent\""), "{log}");
         assert!(!log.contains("outcome=\"revoked\""), "{log}");
+        // The absent outcome still names the account namespace that was
+        // checked, as it already names the provider and instance.
+        assert!(
+            log.contains(&format!("account=\"{}\"", input.account)),
+            "{log}"
+        );
 
         record_authorized_at(temp.path(), &input).unwrap();
         let log = capture_audit(|| {

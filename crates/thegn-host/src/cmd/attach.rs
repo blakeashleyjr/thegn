@@ -11,8 +11,9 @@
 //! bearer-authenticated TCP endpoint instead.
 //!
 //! Interactive input is decoded by termwiz and re-encoded with the same
-//! `crate::input::key_bytes` the compositor uses to feed its own panes, so a
-//! key reaches the daemon PTY identically whether typed here or in the TUI.
+//! `crate::input::key_bytes_mode` the compositor uses to feed its own panes,
+//! following the attached program's cursor-key mode, so a key reaches the
+//! daemon PTY identically whether typed here or in the TUI.
 
 use anyhow::{Context, Result};
 use std::sync::Arc;
@@ -28,7 +29,9 @@ use thegn_svc::control::client::AttachControl;
 
 /// What the blocking input thread forwards to the async pump.
 enum FromTty {
-    Input(Vec<u8>),
+    /// A key from the outer terminal. Encoded by the pump, which alone knows
+    /// the attached program's application-cursor mode.
+    Key(KeyEvent),
     /// A paste from the outer terminal. Encoded by the pump, which alone knows
     /// whether the attached program enabled bracketed paste.
     Paste(String),
@@ -51,7 +54,7 @@ async fn run_async(cfg: &Config, session: Option<String>) -> Result<()> {
         None => {
             // "SSH in and just run `thegn attach`": show what's live so the
             // user can pick a session to attach to.
-            let sessions = client.sessions().await?;
+            let sessions = live_sessions(client.sessions().await?);
             if sessions.is_empty() {
                 outln!("no live sessions — start work in the compositor, then `thegn attach <id>`");
             } else {
@@ -64,6 +67,17 @@ async fn run_async(cfg: &Config, session: Option<String>) -> Result<()> {
         }
         Some(session) => interactive(client, &session).await,
     }
+}
+
+/// Keep only sessions that can be attached: the daemon roster retains exited
+/// tombstones for recently ended sessions.
+fn live_sessions(
+    sessions: Vec<thegn_svc::control::SessionInfo>,
+) -> Vec<thegn_svc::control::SessionInfo> {
+    sessions
+        .into_iter()
+        .filter(|session| session.exited_at_ms.is_none())
+        .collect()
 }
 
 /// Grab one session interactively over the local socket. Raw TTY in, PTY bytes
@@ -202,8 +216,10 @@ async fn pump<W: std::io::Write>(
                 _ => {}
             },
             msg = tty_rx.recv() => match msg {
-                Some(FromTty::Input(bytes)) => {
-                    let _ = control.send(AttachControl::Input(bytes)).await; // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                Some(FromTty::Key(k)) => {
+                    if let Some(bytes) = key_bytes_for_modes(&k, &modes) {
+                        let _ = control.send(AttachControl::Input(bytes)).await; // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                    }
                 }
                 Some(FromTty::Paste(text)) => {
                     let bytes = paste_bytes(&text, &modes);
@@ -224,6 +240,14 @@ async fn pump<W: std::io::Write>(
             },
         }
     }
+}
+
+/// The bytes for one decoded key in the attached program's cursor-key mode.
+fn key_bytes_for_modes(
+    k: &KeyEvent,
+    modes: &crate::sprite_bridge::RemoteModes,
+) -> Option<Vec<u8>> {
+    crate::input::key_bytes_mode(&k.key, k.modifiers, modes.app_cursor)
 }
 
 /// The stdin bytes for one paste into the attached program: bracketed and
@@ -286,9 +310,7 @@ fn input_loop<T: Terminal>(
                     let _ = tx.blocking_send(FromTty::Detach); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                     break;
                 }
-                if let Some(bytes) = crate::input::key_bytes(&k.key, k.modifiers)
-                    && tx.blocking_send(FromTty::Input(bytes)).is_err()
-                {
+                if tx.blocking_send(FromTty::Key(k)).is_err() {
                     break;
                 }
             }
@@ -347,6 +369,37 @@ mod tests {
     }
 
     #[test]
+    fn arrow_keys_follow_the_pane_application_cursor_mode() {
+        let mut modes = crate::sprite_bridge::RemoteModes::default();
+        let up = key(KeyCode::UpArrow, Modifiers::NONE);
+        assert_eq!(key_bytes_for_modes(&up, &modes), Some(b"\x1b[A".to_vec()));
+        modes.observe(b"\x1b[?1h");
+        assert_eq!(key_bytes_for_modes(&up, &modes), Some(b"\x1bOA".to_vec()));
+        modes.observe(b"\x1b[?1l");
+        assert_eq!(key_bytes_for_modes(&up, &modes), Some(b"\x1b[A".to_vec()));
+    }
+
+    #[test]
+    fn live_session_list_omits_exited_tombstones() {
+        let live = thegn_svc::control::SessionInfo {
+            id: "live".into(),
+            ..Default::default()
+        };
+        let exited = thegn_svc::control::SessionInfo {
+            id: "gone".into(),
+            exited_at_ms: Some(1),
+            exit_code: Some(0),
+            ..Default::default()
+        };
+        let ids: Vec<String> = live_sessions(vec![live, exited])
+            .into_iter()
+            .map(|session| session.id)
+            .collect();
+        assert_eq!(ids, ["live"]);
+        assert!(live_sessions(Vec::new()).is_empty());
+    }
+
+    #[test]
     fn detach_chord_both_spellings() {
         // Ctrl-\ as a modified char…
         assert!(is_detach_chord(&key(KeyCode::Char('\\'), Modifiers::CTRL)));
@@ -363,6 +416,23 @@ mod tests {
     impl std::io::Write for BrokenStdout {
         fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
             Err(std::io::Error::from_raw_os_error(5)) // EIO
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A stdout that records bytes and wakes the test after a write.
+    struct RecordingStdout {
+        bytes: Vec<u8>,
+        wrote: Arc<tokio::sync::Notify>,
+    }
+
+    impl std::io::Write for RecordingStdout {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.bytes.extend_from_slice(bytes);
+            self.wrote.notify_one();
+            Ok(bytes.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
@@ -388,13 +458,19 @@ mod tests {
         let (control, _control_rx) = tokio::sync::mpsc::channel(4);
         for _ in 0..256 {
             tty_tx
-                .try_send(FromTty::Input(vec![b'x']))
+                .try_send(FromTty::Key(key(
+                    KeyCode::Char('x'),
+                    Modifiers::NONE,
+                )))
                 .expect("fill tty queue");
         }
         let restored = Arc::new(AtomicBool::new(false));
         let thread_restored = restored.clone();
         let input_thread = std::thread::spawn(move || {
-            let _ = tty_tx.blocking_send(FromTty::Input(vec![b'y']));
+            let _ = tty_tx.blocking_send(FromTty::Key(key(
+                KeyCode::Char('y'),
+                Modifiers::NONE,
+            )));
             thread_restored.store(true, Ordering::SeqCst);
         });
         frame_tx.send(delta(b"hello")).await.expect("queue frame");
@@ -473,6 +549,48 @@ mod tests {
         let end = pump(&mut frames, &mut tty_rx, &control, &mut out).await;
         assert_eq!(out, b"hello");
         assert!(end.write_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn pump_encodes_arrows_for_the_pane_application_cursor_mode() {
+        let (frame_tx, mut frames) = tokio::sync::mpsc::channel(4);
+        let (tty_tx, mut tty_rx) = tokio::sync::mpsc::channel::<FromTty>(4);
+        let (control, mut control_rx) = tokio::sync::mpsc::channel(4);
+        let wrote = Arc::new(tokio::sync::Notify::new());
+        let mut out = RecordingStdout {
+            bytes: Vec::new(),
+            wrote: wrote.clone(),
+        };
+        let pump_task = tokio::spawn(async move {
+            let end = pump(&mut frames, &mut tty_rx, &control, &mut out).await;
+            (end, out.bytes)
+        });
+
+        frame_tx
+            .send(delta(b"\x1b[?1h"))
+            .await
+            .expect("queue mode delta");
+        tokio::time::timeout(std::time::Duration::from_secs(5), wrote.notified())
+            .await
+            .expect("mode delta written");
+        tty_tx
+            .send(FromTty::Key(key(KeyCode::UpArrow, Modifiers::NONE)))
+            .await
+            .expect("queue arrow key");
+        match control_rx.recv().await.expect("encoded arrow key") {
+            AttachControl::Input(bytes) => assert_eq!(bytes, b"\x1bOA"),
+            _ => panic!("expected an attach input message"),
+        }
+        frame_tx
+            .send(EventFrame::SessionExit {
+                session: "s1".into(),
+                code: Some(0),
+            })
+            .await
+            .expect("queue exit");
+        let (end, bytes) = pump_task.await.expect("pump task");
+        assert!(end.write_error.is_none());
+        assert!(bytes.starts_with(b"\x1b[?1h"));
     }
 
     #[test]

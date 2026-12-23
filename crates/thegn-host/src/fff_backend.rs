@@ -368,6 +368,7 @@ pub fn content_search_with_batches(
     let walk = GrepWalk {
         include_hidden,
         is_cancelled,
+        accept: None,
     };
     grep_collect(
         root,
@@ -391,12 +392,16 @@ struct GrepWalk<'a> {
     include_hidden: bool,
     /// Polled before each file; `true` stops the walk.
     is_cancelled: &'a dyn Fn() -> bool,
+    /// When set, only files whose relative path it accepts are read, so the
+    /// match limit counts only lines from accepted files.
+    accept: Option<&'a dyn Fn(&str) -> bool>,
 }
 
 /// The walk every non-palette grep uses: dotfiles included, never cancelled.
 const FULL_WALK: GrepWalk<'static> = GrepWalk {
     include_hidden: true,
     is_cancelled: &|| false,
+    accept: None,
 };
 
 /// Matches the 2 MiB text-preview cap in `preview_pane.rs`.
@@ -466,6 +471,11 @@ where
         let Ok(relative_path) = path.strip_prefix(root) else {
             continue;
         };
+        if let Some(accept) = walk.accept
+            && !accept(&relative_path.to_string_lossy())
+        {
+            continue;
+        }
         let Ok(file) = crate::platform::open_read_nonblocking_nofollow(path) else {
             continue;
         };
@@ -534,13 +544,30 @@ pub fn locate(root: &Path, patterns: impl IntoIterator<Item = String>) -> Option
 /// lines (the format `task::parse_scan_output` consumes). Local worktrees only
 /// — replaces the `rg`/`grep` discovery subprocess. Blocking.
 pub fn scan(root: &Path, globs: &[&str], patterns: &[&str], limit: usize) -> String {
+    // Filter by file name before grepping (like `rg -g`), so lines in files
+    // the globs reject never consume the match limit.
+    let accept = |rel: &str| globs.is_empty() || globs.iter().any(|g| glob_match(g, rel));
+    let walk = GrepWalk {
+        include_hidden: true,
+        is_cancelled: &|| false,
+        accept: Some(&accept),
+    };
     let mut out = String::new();
     let mut count = 0usize;
     for pat in patterns {
-        for (rel, line_no, line) in regex_grep(root, pat, limit) {
-            if !globs.is_empty() && !globs.iter().any(|g| glob_match(g, &rel)) {
-                continue;
-            }
+        let Some(matcher) = regex_matcher(pat) else {
+            continue;
+        };
+        let hits = grep_collect(
+            root,
+            &matcher,
+            limit.saturating_sub(count),
+            &walk,
+            0,
+            |_| {},
+            |entry, line, text| (entry.display.clone(), line, text),
+        );
+        for (rel, line_no, line) in hits {
             out.push_str(&rel);
             out.push(':');
             out.push_str(&line_no.to_string());
@@ -704,6 +731,8 @@ mod tests {
         let Some(name) = crate::platform::test_non_utf8_file_name() else {
             return; // the OS cannot represent a non-UTF-8 file name
         };
+        // `file_search` opens the frecency database; keep it off real state.
+        let _state = crate::testenv::IsolatedState::new();
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         assert!(
@@ -1009,6 +1038,27 @@ mod tests {
         assert_eq!(
             scan(root, &["*_test.rs"], &[r"fn (\w+)"], 10),
             "tests/foo_test.rs:2:fn it_works() {}\n"
+        );
+    }
+
+    #[test]
+    fn scan_limit_counts_only_files_the_globs_accept() {
+        // Regression: the limit was applied to every regex match in the tree
+        // before the glob filter, so matches in earlier-sorted non-test files
+        // used it up and the test file was never reported.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(
+            root.join("a_src.rs"),
+            "fn one() {}\nfn two() {}\nfn three() {}\n",
+        )
+        .unwrap();
+        std::fs::create_dir(root.join("tests")).unwrap();
+        std::fs::write(root.join("tests/foo_test.rs"), "fn it_works() {}\n").unwrap();
+
+        assert_eq!(
+            scan(root, &["*_test.rs"], &[r"fn (\w+)"], 2),
+            "tests/foo_test.rs:1:fn it_works() {}\n"
         );
     }
 

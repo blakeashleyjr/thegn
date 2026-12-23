@@ -22,22 +22,32 @@ pub(crate) fn enabled(cfg: &thegn_core::config::Config) -> bool {
 /// One-line explanation shown on the sidebar when Lead cannot be launched.
 /// Stable's explicit preview marker is the documented exception to the
 /// channel registry's dev-only gate.
+///
+/// Runs on the loop (startup and every `[ui] sidebar_*` config reload), so
+/// the platform sandbox probe is consulted only once the channel gate has
+/// passed: a negative probe is cached for just 30 seconds and re-probing can
+/// spawn `bwrap` (bounded by a two-second timeout), which is wasted work when
+/// the channel gate already decides the answer.
 pub(crate) fn disabled_reason(cfg: &thegn_core::config::Config) -> Option<String> {
-    disabled_reason_with(cfg, crate::platform::lead_sandbox_available())
+    disabled_reason_with(
+        cfg,
+        crate::channel_state::current(),
+        crate::platform::lead_sandbox_available,
+    )
 }
 
 fn disabled_reason_with(
     cfg: &thegn_core::config::Config,
-    sandbox: Result<(), String>,
+    channel: thegn_core::channel::Channel,
+    sandbox: impl FnOnce() -> Result<(), String>,
 ) -> Option<String> {
-    let channel = crate::channel_state::current();
     let preview = cfg.lead.as_ref().is_some_and(|lead| lead.preview);
-    if !thegn_core::channel::Feature::Lead.allowed_in(channel)
-        && !(channel == thegn_core::channel::Channel::Stable && preview)
+    if !(thegn_core::channel::Feature::Lead.allowed_in(channel)
+        || channel == thegn_core::channel::Channel::Stable && preview)
     {
         return Some("disabled on stable; press Alt i to set up the preview".into());
     }
-    if let Err(reason) = sandbox {
+    if let Err(reason) = sandbox() {
         return Some(format!("disabled: {reason}; press Alt i"));
     }
     if !enabled(cfg) {
@@ -63,13 +73,34 @@ mod tests {
             }),
             ..Default::default()
         };
-        let reason = super::disabled_reason_with(
-            &cfg,
-            Err("the Lead needs /usr/bin/sandbox-exec (macOS); not available here".into()),
-        )
+        let reason = super::disabled_reason_with(&cfg, crate::channel_state::current(), || {
+            Err("the Lead needs /usr/bin/sandbox-exec (macOS); not available here".into())
+        })
         .unwrap();
         assert!(reason.contains("sandbox-exec"));
         assert!(!reason.contains("bwrap") && !reason.contains("pasta"));
-        assert!(super::disabled_reason_with(&cfg, Ok(())).is_none());
+        assert!(
+            super::disabled_reason_with(&cfg, crate::channel_state::current(), || Ok(())).is_none()
+        );
+    }
+
+    /// Regression: the sandbox probe (which can spawn `bwrap` on the loop when
+    /// its 30-second negative cache has lapsed) ran eagerly on every call,
+    /// even when the channel gate alone decided the answer.
+    #[test]
+    fn channel_gated_reason_never_probes_the_sandbox() {
+        use thegn_core::channel::{Channel, Feature};
+        let cfg = thegn_core::config::Config::default();
+        assert!(!Feature::Lead.allowed_in(Channel::Stable));
+        let probed = std::cell::Cell::new(false);
+        let reason = super::disabled_reason_with(&cfg, Channel::Stable, || {
+            probed.set(true);
+            Ok(())
+        });
+        assert!(reason.is_some_and(|text| text.contains("disabled on stable")));
+        assert!(
+            !probed.get(),
+            "a channel-gated answer must not probe the sandbox"
+        );
     }
 }

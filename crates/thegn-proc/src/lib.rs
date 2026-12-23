@@ -394,8 +394,8 @@ fn streaming_start_error(
     deadline: Instant,
 ) -> StreamingStartError {
     let remaining = deadline.saturating_duration_since(Instant::now());
-    let phase = remaining / 2;
-    let cleanup = owner.map(|owner| owner.stop(Duration::ZERO, phase));
+    let kill_settle = streaming_cleanup_kill_settle(remaining);
+    let cleanup = owner.map(|owner| owner.stop(Duration::ZERO, kill_settle));
     let stdout_reader_joined = join_reader_until(stdout_reader, deadline);
     let stderr_reader_joined = join_reader_until(stderr_reader, deadline);
     StreamingStartError {
@@ -408,17 +408,221 @@ fn streaming_start_error(
     }
 }
 
+/// Number of independent `kill_settle`-bounded phases in `TreeOwner::stop`
+/// when `term_grace` is zero: waiting for the container to empty after the
+/// kill, then reaping the leader.
+const TREE_STOP_KILL_SETTLE_PHASES: u32 = 2;
+
+/// Per-phase `kill_settle` for startup cleanup. Process-tree cleanup may use
+/// at most half of the remaining startup budget in total, summed across every
+/// bounded stop phase, so started readers keep the other half to join.
+fn streaming_cleanup_kill_settle(remaining: Duration) -> Duration {
+    remaining / (2 * TREE_STOP_KILL_SETTLE_PHASES)
+}
+
 fn join_reader_until(reader: Option<JoinHandle<()>>, deadline: Instant) -> bool {
+    join_reader_until_with(reader, deadline, || {})
+}
+
+fn join_reader_until_with<F>(
+    reader: Option<JoinHandle<()>>,
+    deadline: Instant,
+    before_receive: F,
+) -> bool
+where
+    F: FnOnce(),
+{
     let Some(reader) = reader else {
         return true;
     };
-    while !reader.is_finished() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    // Preserve the completed-reader fast path from the integration branch. An
+    // unfinished reader is handed to a reaper so join (including TLS teardown)
+    // cannot block this caller past its deadline.
     if reader.is_finished() {
-        reader.join().is_ok()
-    } else {
-        false
+        return reader.join().is_ok();
+    }
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    if std::thread::Builder::new()
+        .name("thegn-reader-reaper".to_owned())
+        .spawn(move || {
+            // The receiver may have given up waiting; nothing to report then.
+            let _sent = done_tx.send(reader.join().is_ok());
+        })
+        .is_err()
+    {
+        return false;
+    }
+    before_receive();
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    done_rx.recv_timeout(remaining).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod join_reader_tests {
+    use super::{join_reader_until, join_reader_until_with};
+    use std::{
+        cell::RefCell,
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    struct BlockingDrop {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+
+    impl Drop for BlockingDrop {
+        fn drop(&mut self) {
+            if self.entered.send(()).is_err() {
+                return;
+            }
+            let _ = self.release.recv();
+        }
+    }
+
+    thread_local! {
+        static BLOCKING_DROP: RefCell<Option<BlockingDrop>> = const { RefCell::new(None) };
+    }
+
+    #[test]
+    fn cleanup_reports_unjoined_reader_when_a_tls_destructor_blocks() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            BLOCKING_DROP.with(|slot| {
+                *slot.borrow_mut() = Some(BlockingDrop {
+                    entered: entered_tx,
+                    release: release_rx,
+                });
+            });
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader thread reached its TLS destructor");
+        let (done_tx, done_rx) = mpsc::channel();
+        let cleanup = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_millis(100);
+            let joined = join_reader_until(Some(reader), deadline);
+            if done_tx.send(joined).is_err() {
+                return joined;
+            }
+            joined
+        });
+        let started = Instant::now();
+        let result = done_rx.recv_timeout(Duration::from_secs(2));
+        let elapsed = started.elapsed();
+        // Always release the TLS destructor before asserting so a blocking join cannot hang the suite.
+        let _ = release_tx.send(());
+        assert!(
+            cleanup.join().is_ok(),
+            "cleanup thread should return after the destructor is released"
+        );
+        match result {
+            Ok(false) if elapsed < Duration::from_secs(1) => {}
+            Ok(joined) => panic!(
+                "cleanup should report an unjoined reader within its budget, got {joined} after {elapsed:?}"
+            ),
+            Err(error) => panic!("cleanup blocked past the destructor release wait: {error}"),
+        }
+    }
+
+    #[test]
+    fn cleanup_starts_the_reaper_while_the_reader_is_still_running() {
+        let (reader_started_tx, reader_started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            if reader_started_tx.send(()).is_err() {
+                return;
+            }
+            let _ = release_rx.recv();
+        });
+        reader_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader thread started");
+        let (wait_tx, wait_rx) = mpsc::channel();
+        let cleanup = thread::spawn(move || {
+            join_reader_until_with(
+                Some(reader),
+                Instant::now() + Duration::from_secs(5),
+                move || {
+                    let _ = wait_tx.send(());
+                },
+            )
+        });
+        let wait_started = wait_rx.recv_timeout(Duration::from_secs(1));
+        // Always release the reader even if the wait did not start while it was blocked.
+        let _ = release_tx.send(());
+        let joined = cleanup.join().expect("cleanup thread should not panic");
+        assert!(
+            wait_started.is_ok(),
+            "reader completion must wait for the reaper before the reader finishes"
+        );
+        assert!(joined, "released reader should be reported joined");
+    }
+
+    #[test]
+    fn cleanup_recomputes_the_deadline_before_waiting_for_the_reaper() {
+        let (reader_started_tx, reader_started_rx) = mpsc::channel();
+        let (reader_release_tx, reader_release_rx) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            if reader_started_tx.send(()).is_err() {
+                return;
+            }
+            let _ = reader_release_rx.recv();
+        });
+        reader_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader thread started");
+        let (wait_tx, wait_rx) = mpsc::channel();
+        let (wait_release_tx, wait_release_rx) = mpsc::channel();
+        let (cleanup_tx, cleanup_rx) = mpsc::channel();
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let cleanup = thread::spawn(move || {
+            let joined = join_reader_until_with(Some(reader), deadline, move || {
+                if wait_tx.send(()).is_err() {
+                    return;
+                }
+                let _ = wait_release_rx.recv();
+            });
+            let _ = cleanup_tx.send(joined);
+        });
+        wait_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wait hook ran");
+        let now = Instant::now();
+        if deadline > now {
+            thread::sleep(deadline - now + Duration::from_millis(20));
+        }
+        let released = Instant::now();
+        let _ = wait_release_tx.send(());
+        let result = cleanup_rx.recv_timeout(Duration::from_millis(100));
+        let waited = released.elapsed();
+        // Always release the reader so a regression waiting on it cannot hang the suite.
+        let _ = reader_release_tx.send(());
+        assert!(
+            cleanup.join().is_ok(),
+            "cleanup thread should return after the reader is released"
+        );
+        match result {
+            Ok(false) => {}
+            Ok(true) => panic!("expired cleanup must report the reader unjoined"),
+            Err(error) => panic!(
+                "cleanup waited past its absolute deadline after the controlled delay: {error} after {waited:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn join_reader_until_reports_a_finished_reader_past_the_deadline() {
+        let handle = thread::Builder::new()
+            .name("thegn-finished-rd".to_owned())
+            .spawn(|| {})
+            .expect("finished reader thread starts");
+        while !handle.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(super::join_reader_until(Some(handle), Instant::now()));
     }
 }
 
@@ -513,6 +717,28 @@ mod streaming_start_tests {
         let mut command = Command::new("sh");
         command.args(["-c", "sleep 30 & wait"]);
         command
+    }
+
+    #[test]
+    fn streaming_cleanup_stop_budget_leaves_half_for_reader_joins() {
+        for remaining in [
+            Duration::ZERO,
+            Duration::from_nanos(3),
+            Duration::from_millis(1),
+            Duration::from_millis(999),
+            Duration::from_secs(60),
+        ] {
+            let kill_settle = super::streaming_cleanup_kill_settle(remaining);
+            let worst_case_stop = kill_settle * super::TREE_STOP_KILL_SETTLE_PHASES;
+            assert!(
+                worst_case_stop <= remaining / 2,
+                "stop may use {worst_case_stop:?} of {remaining:?}, starving reader joins"
+            );
+        }
+        assert_eq!(
+            super::streaming_cleanup_kill_settle(Duration::from_secs(8)),
+            Duration::from_secs(2)
+        );
     }
 
     #[test]
@@ -641,7 +867,7 @@ pub fn spawn_tree(_cmd: &mut Command, _pipes: OwnedPipeRequest) -> io::Result<Ow
 }
 
 #[cfg(target_os = "linux")]
-pub use unix::group_has_live_members;
+pub use unix::{GroupLiveness, group_has_live_members};
 
 #[cfg(not(target_os = "linux"))]
 /// Return whether the process group has a live member.
@@ -652,9 +878,25 @@ pub fn group_has_live_members(_pgid: u32) -> bool {
     true
 }
 
+#[cfg(not(target_os = "linux"))]
+/// Reusable process-group liveness observer.
+///
+/// Platforms without the Linux `/proc` liveness probe conservatively report
+/// that the group is live.
+#[derive(Debug, Default)]
+pub struct GroupLiveness;
+
+#[cfg(not(target_os = "linux"))]
+impl GroupLiveness {
+    /// Return whether `pgid` has a live member.
+    pub fn group_has_live_members(&mut self, pgid: u32) -> bool {
+        group_has_live_members(pgid)
+    }
+}
+
 /// First drain/supervise poll interval; doubles up to BACKOFF_CAP.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(10);
-/// Ceiling of the supervise/drain backoff (each liveness check is a /proc scan on Linux).
+/// Ceiling of the supervise/drain backoff (Linux fallback scans reuse a 50 ms window).
 pub const BACKOFF_CAP: Duration = Duration::from_millis(250);
 /// Doubles `current`, never above BACKOFF_CAP, never above `remaining`.
 pub fn next_backoff(current: Duration, remaining: Duration) -> Duration {

@@ -27,7 +27,7 @@ pub struct HistoryPoint {
 pub fn parse_name(name: &str) -> Option<(HistoryKind, &str)> {
     let name = name.strip_suffix(".dat")?;
     let (kind, id) = name.strip_prefix("history-")?.split_once('-')?;
-    if id.is_empty() {
+    if id.is_empty() || id == "." || id == ".." || id.contains('/') || id.contains('\\') {
         return None;
     }
     let kind = match kind {
@@ -107,6 +107,8 @@ mod tests {
         );
         assert_eq!(parse_name("history-rate-X.dat.4H92Q3"), None);
         assert_eq!(parse_name("history-time-full-X.dat"), None);
+        assert_eq!(parse_name("history-charge-../../BAT0.dat"), None);
+        assert_eq!(parse_name("history-charge-..\\BAT0.dat"), None);
     }
     #[test]
     fn parser_reuses_output_and_counts_invalid_rows() {

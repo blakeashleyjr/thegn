@@ -174,6 +174,8 @@ struct FileBuilder {
     deleted: bool,
     binary: bool,
     submodule: bool,
+    /// Header metadata explicitly declared a mode other than gitlink `160000`.
+    non_gitlink_mode: bool,
     hunks: Vec<PatchHunk>,
 }
 
@@ -188,6 +190,13 @@ impl FileBuilder {
 
     /// Record a pre-hunk header line verbatim, sniffing paths and file kind.
     fn absorb_header(&mut self, line: &str) {
+        if let Some(mode) = explicit_mode(line) {
+            if mode == "160000" {
+                self.submodule = true;
+            } else {
+                self.non_gitlink_mode = true;
+            }
+        }
         if let Some(rest) = line.strip_prefix("--- ") {
             self.minus = Some(header_path(rest));
         } else if let Some(rest) = line.strip_prefix("+++ ") {
@@ -196,8 +205,6 @@ impl FileBuilder {
             self.added = true;
         } else if line.starts_with("deleted file mode") {
             self.deleted = true;
-        } else if is_submodule_header(line) {
-            self.submodule = true;
         } else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
             self.binary = true;
         }
@@ -218,12 +225,15 @@ impl FileBuilder {
             .flatten()
             .or_else(|| guess.map(|g| g.1))
             .unwrap_or_default();
+        // Explicit mode metadata wins: a non-gitlink mode header keeps even a
+        // pointer-only body line-stageable. Only a mode-less diff falls back
+        // to reading a body that is nothing but gitlink pointer lines as a
+        // submodule, so a text file that merely contains a `Subproject commit`
+        // line stays line-stageable.
         let submodule = self.submodule
-            || self
-                .hunks
-                .iter()
-                .flat_map(|h| &h.lines)
-                .any(|line| line.text.starts_with("Subproject commit "));
+            || (!self.non_gitlink_mode
+                && !self.hunks.is_empty()
+                && self.hunks.iter().all(is_gitlink_hunk));
         let kind = if submodule {
             FileKind::Submodule
         } else if self.binary {
@@ -252,16 +262,36 @@ impl FileBuilder {
     }
 }
 
-fn is_submodule_header(line: &str) -> bool {
-    let mode_160000 = line
-        .split_whitespace()
-        .any(|part| part.eq_ignore_ascii_case("160000"));
-    mode_160000
-        && (line.starts_with("index ")
-            || line.starts_with("new file mode ")
-            || line.starts_with("deleted file mode ")
-            || line.starts_with("old mode ")
-            || line.starts_with("new mode "))
+/// A gitlink hunk replaces at most one pointer line per side and carries no
+/// context: every body line is a `-`/`+` `Subproject commit …` line.
+fn is_gitlink_hunk(hunk: &PatchHunk) -> bool {
+    hunk.old_count <= 1
+        && hunk.new_count <= 1
+        && !hunk.lines.is_empty()
+        && hunk.lines.iter().all(|line| {
+            matches!(line.kind, LineKind::Add | LineKind::Del)
+                && line.text.starts_with("Subproject commit ")
+        })
+}
+
+/// The explicit file mode carried by a pre-hunk header line, if any.
+fn explicit_mode(line: &str) -> Option<&str> {
+    if let Some(rest) = line.strip_prefix("index ") {
+        let mut parts = rest.split_whitespace();
+        parts.next()?;
+        return parts.next();
+    }
+    for prefix in [
+        "new file mode ",
+        "deleted file mode ",
+        "old mode ",
+        "new mode ",
+    ] {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            return rest.split_whitespace().next();
+        }
+    }
+    None
 }
 
 /// Parse a (possibly multi-file) unified diff as produced by
@@ -1169,6 +1199,91 @@ mod tests {
             Err(SelectionError::SubmoduleAtomic)
         );
         assert_eq!(transform(file, &selection, false), None);
+    }
+
+    #[test]
+    fn headerless_gitlink_body_is_still_a_submodule() {
+        let file = &parse_patch(&d(&[
+            "diff --git a/lib b/lib",
+            "@@ -1 +1 @@",
+            "-Subproject commit aaaaaaa",
+            "+Subproject commit bbbbbbb",
+        ]))[0];
+        assert_eq!(file.kind, FileKind::Submodule);
+        let selection = Selection::whole_file(file);
+        assert_eq!(
+            selection.validate(file),
+            Err(SelectionError::SubmoduleAtomic)
+        );
+        assert_eq!(transform(file, &selection, false), None);
+    }
+
+    #[test]
+    fn explicit_regular_mode_overrides_gitlink_body_heuristic() {
+        // A one-line regular-file replacement that happens to look like a
+        // gitlink pointer is still a regular file: explicit mode metadata takes
+        // precedence over the mode-less body heuristic.
+        let file = &parse_patch(&d(&[
+            "diff --git a/notes.txt b/notes.txt",
+            "index 1111111..2222222 100644",
+            "--- a/notes.txt",
+            "+++ b/notes.txt",
+            "@@ -1 +1 @@",
+            "-Subproject commit aaaaaaa",
+            "+Subproject commit bbbbbbb",
+        ]))[0];
+        assert_eq!(file.kind, FileKind::Modified);
+        let selection = Selection::whole_file(file);
+        assert_eq!(selection.validate(file), Ok(()));
+        assert!(transform(file, &selection, false).is_some());
+    }
+
+    #[test]
+    fn added_and_deleted_regular_files_with_pointer_lines_stay_stageable() {
+        let files = parse_patch(&d(&[
+            "diff --git a/new.txt b/new.txt",
+            "new file mode 100644",
+            "index 0000000..1111111",
+            "--- /dev/null",
+            "+++ b/new.txt",
+            "@@ -0,0 +1 @@",
+            "+Subproject commit aaaaaaa",
+            "diff --git a/old.txt b/old.txt",
+            "deleted file mode 100644",
+            "index 1111111..0000000",
+            "--- a/old.txt",
+            "+++ /dev/null",
+            "@@ -1 +0,0 @@",
+            "-Subproject commit bbbbbbb",
+        ]));
+        assert_eq!(files.len(), 2);
+        for file in &files {
+            assert!(matches!(file.kind, FileKind::Added | FileKind::Deleted));
+            let selection = Selection::whole_file(file);
+            assert_eq!(selection.validate(file), Ok(()));
+            assert!(transform(file, &selection, false).is_some());
+        }
+    }
+
+    #[test]
+    fn text_file_mentioning_subproject_commit_stays_line_stageable() {
+        // A regular file whose content happens to contain a line starting
+        // with `Subproject commit ` used to be classified as a gitlink, which
+        // made every line of it unstageable.
+        let file = &parse_patch(&d(&[
+            "diff --git a/docs/submodules.md b/docs/submodules.md",
+            "index 1111111..2222222 100644",
+            "--- a/docs/submodules.md",
+            "+++ b/docs/submodules.md",
+            "@@ -1,2 +1,3 @@",
+            " # Submodules",
+            "+Subproject commit abc is what git diff prints",
+            " end",
+        ]))[0];
+        assert_eq!(file.kind, FileKind::Modified);
+        let selection = Selection::whole_file(file);
+        assert_eq!(selection.validate(file), Ok(()));
+        assert!(transform(file, &selection, false).is_some());
     }
 
     #[test]

@@ -80,8 +80,8 @@ fn byte_stream_corpus_matches_messages_and_reject_classes() {
         (Vec::new(), None),
         (Vec::new(), None),
         (b"\r{\"method\":\"bare-cr\"}".to_vec(), None),
-        (nested_frame(31).into_bytes(), None),
-        (nested_frame(32).into_bytes(), Some(FrameReject::Depth)),
+        (nested_frame(63).into_bytes(), None),
+        (nested_frame(64).into_bytes(), Some(FrameReject::Depth)),
         (
             b"{\"method\":\"duplicate\",\"method\":\"again\"}".to_vec(),
             Some(FrameReject::Member),

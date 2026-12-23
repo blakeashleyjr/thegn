@@ -12,6 +12,7 @@ use thegn_metrics::collect::{
     health::{Absent, Health},
     model::cpu_policy::CoreClass,
 };
+use unicode_width::UnicodeWidthStr;
 
 /// Hybrid core-class tag with its leading space, empty for `Unknown`.
 fn core_class_tag(class: CoreClass) -> &'static str {
@@ -289,7 +290,11 @@ pub(super) fn paint_policy(grid: &mut CellGrid, rect: Rect, model: &PowerModel) 
     ]
     .into_iter()
     {
-        let chip_width = label.len().saturating_add(1).min(rect.cols);
+        // Display cells, not UTF-8 bytes: the warming, absent and lock marks
+        // are multi-byte and would otherwise widen the chip and wrap it early.
+        let chip_width = UnicodeWidthStr::width(label.as_str())
+            .saturating_add(1)
+            .min(rect.cols);
         if chip_x > rect.x && chip_x + chip_width > rect.x + rect.cols {
             chip_x = rect.x;
             chip_y += 1;

@@ -2,6 +2,7 @@
 //! approach as the Go `metrics.go` (no Prometheus SDK). Milestone 1 tracks the
 //! headline counters; labelled per-backend families can be layered on later.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Mutex;
@@ -40,12 +41,25 @@ fn bump(map: &Mutex<BTreeMap<String, u64>>, label: String, by: u64) {
     *counter = counter.saturating_add(by);
 }
 
-/// Escapes a Prometheus label value (`\\`, `"` and newline).
-pub(crate) fn escape_label(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
+/// Escapes a Prometheus label value (`\\`, `"` and newline). Plain labels borrow
+/// the original string so the common case allocates nothing.
+pub(crate) fn escape_label(value: &str) -> Cow<'_, str> {
+    if !value
+        .bytes()
+        .any(|b| matches!(b, b'\\' | b'"' | b'\n'))
+    {
+        return Cow::Borrowed(value);
+    }
+    let mut escaped = String::with_capacity(value.len() + 2);
+    for ch in value.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            other => escaped.push(other),
+        }
+    }
+    Cow::Owned(escaped)
 }
 
 impl Metrics {
@@ -243,6 +257,15 @@ fn render_counter(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_labels_borrow_and_special_characters_still_escape() {
+        let plain = "backend-1:route_a";
+        assert!(
+            matches!(escape_label(plain), std::borrow::Cow::Borrowed(label) if label == plain)
+        );
+        assert_eq!(escape_label("a\\b\"c\nd").as_ref(), "a\\\\b\\\"c\\nd");
+    }
 
     #[test]
     fn token_metrics_saturate_instead_of_wrapping() {

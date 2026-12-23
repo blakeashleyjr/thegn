@@ -291,9 +291,10 @@ pub fn rows(area: Rect, row_h: f32, top: usize, n: usize) -> Vec<Rect> {
 /// The account picker's list area under its optional error line: the error
 /// band (empty when there is no error) and the list. What the key handler and
 /// the painter both use, so the rows a key scrolls to are the rows drawn.
-pub fn bindings_list(body: Rect, scale: f32, error: bool) -> (Rect, Rect) {
+pub fn bindings_list(body: Rect, scale: f32, error: bool, confirmation: bool) -> (Rect, Rect) {
     let eh = if error {
-        snap(PICKER_ERROR_H * scale.max(0.0)).min(body.h)
+        snap(PICKER_ERROR_H * if confirmation { 4.0 } else { 1.0 } * scale.max(0.0))
+            .min(body.h)
     } else {
         0.0
     };

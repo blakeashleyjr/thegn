@@ -153,6 +153,28 @@ or absolute filesystem paths.
 - **THEN** the daemon logs the cause with a request ID and includes that ID in
   the response so the caller can show it to the user
 
+### Requirement: Agent launch values never become vendor CLI options
+
+A daemon agent launch SHALL keep caller-supplied values from being read as
+options by the agent CLI. A resume session id that starts with `-` MUST be
+refused, as a fork session id already is. A prompt that starts with `-` and is
+transported as an argument SHALL be passed with one leading space, so the CLI
+reads it as the task text rather than a flag; shell quoting alone stops shell
+injection, not option injection. A prompt transported in a `{prompt_file}` file
+SHALL keep its exact bytes.
+
+#### Scenario: A flag-shaped resume id is refused
+
+- **WHEN** an agent launch asks to resume `--dangerously-bypass-approvals-and-sandbox`
+- **THEN** resolution fails with an invalid resume session id error and no
+  command is rendered
+
+#### Scenario: A flag-shaped prompt stays a prompt
+
+- **WHEN** an agent launch's prompt is `--dangerously-skip-permissions`
+- **THEN** the rendered command carries it as the single quoted word
+  `' --dangerously-skip-permissions'` and never as a bare flag
+
 ### Requirement: Expired daemon registry rows are swept in bounded batches
 
 Daemon startup SHALL purge up to 256 rows per state-scope alias whose heartbeat
@@ -226,7 +248,7 @@ Daemon routing SHALL be the default for local center-tree panes (`[daemon] enabl
 
 A client SHALL be able to warm-reattach to a daemon-owned session and MUST receive the current emulator screen as an initial snapshot followed by a live delta stream, and an inbound pane delta MUST mark only the affected pane dirty so the render plan is `Panes` (a bounded pane diff) rather than a chrome recompose.
 
-When an initial reattach fails because the session is gone (expired, reaped, or the daemon restarted — e.g. after a reboot), the pane MUST degrade to a freshly spawned shell showing the persisted scrollback tail and, when a foreground command was recorded, the relaunch overlay — never an error husk or dead pane. To support this, the daemon SHALL report each session's child pid so the compositor's cwd/foreground-command capture works for daemon panes, and scrollback snapshots SHALL be persisted for daemon panes like host panes.
+When an initial reattach fails because the session is gone (expired, reaped, or the daemon restarted — e.g. after a reboot), the pane MUST degrade to a freshly spawned shell showing the persisted scrollback tail and, when a foreground command was recorded, the relaunch overlay — never an error husk or dead pane. To support this, the daemon SHALL report each session's child pid so the compositor's cwd/foreground-command capture works for daemon panes, and scrollback snapshots SHALL be persisted for daemon panes like host panes. The relaunch overlay SHALL render the command with credential-shaped arguments redacted while preserving the recorded shell-ready command for Enter-to-relaunch.
 
 #### Scenario: Reattach restores live screen
 
@@ -247,6 +269,11 @@ When an initial reattach fails because the session is gone (expired, reaped, or 
 
 - **WHEN** the compositor reattaches a persisted daemon session that no longer exists
 - **THEN** the pane opens a fresh shell in the persisted cwd, repaints the persisted scrollback tail, and arms the relaunch overlay for the recorded foreground command
+
+#### Scenario: Relaunch overlay redacts credential arguments
+
+- **WHEN** the recorded foreground command carries a credential-shaped argument such as `--token=…`, a quoted secret value, an authorization header, or URL userinfo
+- **THEN** the overlay hides the secret value while still showing the relaunch prompt, and pressing Enter replays the original unredacted command
 
 #### Scenario: Daemon pane state is captured for resurrection
 
@@ -352,6 +379,41 @@ remain discoverable through the catalog or generated schemas.
   `POST /v1/browser`
 - **THEN** it receives the stable unknown-capability or HTTP 404 behavior and
   the operation is absent from gRPC and generated schema discovery
+
+### Requirement: Untrusted session input and replies are bounded and sanitized
+
+The CLI and MCP session paste paths SHALL refuse text containing the
+bracketed-paste end marker in either its 7-bit `ESC[201~` or 8-bit C1
+`U+009B` `201~` spelling in both bracketed and unbracketed modes. In bracketed
+mode they SHALL pass the payload through the shared paste sanitizer, removing
+complete `ESC[200~` start markers and every control character except tab,
+newline and carriage return before wrapping it, while leaving unbracketed
+paste of other text raw. Control clients SHALL reject a snapshot reply whose
+geometry lies outside `1..=MAX_PTY_ROWS` by `1..=MAX_PTY_COLS` before sizing
+an emulator, and CLI session fork human output SHALL render daemon-supplied
+session identity and lineage through the terminal-safe cell renderer.
+
+#### Scenario: Hostile bracketed paste input
+
+- **WHEN** a CLI or MCP paste payload contains an embedded end marker, or a
+  bracketed payload contains a complete start marker or terminal control
+  characters
+- **THEN** the end marker is refused in either mode, while the bracketed
+  payload has the start marker removed and other controls stripped before it
+  is wrapped
+
+#### Scenario: Out-of-range snapshot geometry is rejected
+
+- **WHEN** a control snapshot response reports zero rows or columns, or more
+  than `MAX_PTY_ROWS` rows or `MAX_PTY_COLS` columns
+- **THEN** the client rejects the response without allocating an emulator
+
+#### Scenario: Fork output stays on one terminal-safe line
+
+- **WHEN** a daemon fork reply carries control characters, newlines or bidi
+  overrides in the session id or lineage
+- **THEN** the human fork output renders them through the terminal-safe cell
+  renderer as one printable line
 
 ### Requirement: Serve mode pairs thin clients over a pairing URL
 
@@ -493,6 +555,66 @@ requiring UI hydration; in-process mode retains compositor-owned scheduling.
 
 - **WHEN** a server has no attached clients and no panes
 - **THEN** it remains available and continues provider reaping, measurement, and due-reminder evaluation
+
+### Requirement: Queue workers run in the service without a client
+
+The merge-queue driver, the fold actor, the merged-worktree sweep and the
+PR-queue driver SHALL be runnable by the daemon service and SHALL make progress
+with zero event subscribers and no attached client. A service queue worker MUST
+run off the runtime's async workers, MUST NOT require a terminal waker or a UI
+channel, and SHALL leave its result where a client that attaches later reads
+it: the queue rows, and the notification inbox for settled transitions and
+summaries. Publishing to the event feed is best-effort and a feed with no
+subscriber MUST NOT stop or fail a worker.
+
+The merge-queue driver and the fold actor both move a target ref, so the
+service SHALL run at most one of them per repository at a time, sharing the
+slot `merge.drain` holds for its drain; a second request for the same
+repository is refused, not queued. The sweep SHALL have its own per-repository
+slot. A worker SHALL observe daemon shutdown as cancellation, and a graceful
+shutdown SHALL wait a bounded time for running workers.
+
+Every daemon SHALL sweep merged worktrees on its existing maintenance cadence
+with no timer of its own: one read of the queue table per pass, and Git only
+for a repository that has a local, registered, landed worktree whose grace
+period (`on_landed = "expire"`, `merged_ttl_secs`) has elapsed. The pass at
+daemon start is skipped. A daemon sweep is never forced.
+
+A daemon started in server mode SHALL arm the PR-queue producer whenever
+`[pr_queue] enabled` is on, without `[daemon] headless_producers`, under the
+same single-producer lease and automation pause as an opted-in daemon. A local
+pane daemon SHALL keep the opt-in, and no other producer kind is armed by
+server mode alone.
+
+#### Scenario: A drain finishes with nobody subscribed
+
+- **WHEN** the service drains a repository's merge queue while no client is attached and the event feed has no subscriber
+- **THEN** the queued branch lands, its row reads `landed`, and the landing is in the notification inbox
+
+#### Scenario: The fold actor reports headlessly
+
+- **WHEN** the service batch-folds a repository's queued branches with no subscriber
+- **THEN** the target advances and one summary notification records how many landed and how many were deferred
+
+#### Scenario: One target-ref worker per repository
+
+- **WHEN** a drain or fold is requested for a repository that already has one running in the service
+- **THEN** the request is refused as already running and the queue rows are untouched
+
+#### Scenario: The daemon sweep waits for the grace period
+
+- **WHEN** a landed worktree is still inside `merged_ttl_secs` at a maintenance pass
+- **THEN** the pass runs no Git for its repository and the worktree stays
+
+#### Scenario: A server drives the PR queue without the opt-in
+
+- **WHEN** `thegn serve` starts with `[pr_queue] enabled = true` and `[daemon] headless_producers = false`
+- **THEN** the PR-queue producer is armed and takes the PR-queue lease, and no other producer kind is armed
+
+#### Scenario: A local pane daemon keeps the opt-in
+
+- **WHEN** a local pane daemon starts with `[pr_queue] enabled = true` and `[daemon] headless_producers = false`
+- **THEN** no producer is installed and the terminal UI drives the PR queue
 
 ### Requirement: Paired read-mostly clients can monitor and lightly control an instance
 
@@ -682,6 +804,23 @@ absent; unsupported fields on strict query routes SHALL be retained for handler
 validation, including when their value is null. Other `POST` parameters SHALL
 remain in the JSON body.
 
+### Requirement: Security-relevant OpenSpec fields need a daemon honoured echo
+
+A client open request that sets a security-relevant `OpenSpec` field SHALL be
+accepted only when the daemon's `SessionInfo` reply echoes that field in
+`honoured`. On a missing echo, every client path that opens a session —
+including `thegn api call sessions.open`, MCP generic dispatch, and
+`ControlClient::call_raw` — SHALL kill the freshly opened session and refuse
+with `daemon-skew` naming the missing fields rather than report the session as
+established.
+
+#### Scenario: Generic sessions.open against an older daemon
+
+- **WHEN** `thegn api call sessions.open` sends `secret_env_file_path` to a
+  daemon whose open reply has no matching `honoured` entry
+- **THEN** the client kills the new session and returns `daemon-skew` naming
+  `secret_env_file_path`
+
 ### Requirement: The control wire schema is pinned
 
 The control API's wire types SHALL derive a JSON schema emitted to `docs/api/control-v1.json`, and a snapshot test SHALL fail on any wire change that does not regenerate the file (`THEGN_UPDATE_SNAPSHOTS=1`).
@@ -729,12 +868,38 @@ The control API SHALL expose `POST /v1/daemon/shutdown` (capability
 clear message when no daemon is running. Local owner-protected unix-socket
 requests reach it through implicit admin (`[serve] local_admin`) only when the
 listener's verified Unix peer effective UID matches the daemon's effective UID.
-TCP callers MUST present an admin-scoped token.
+TCP callers MUST present an admin-scoped token. The CLI SHALL render
+listener-supplied errors, reported scopes, socket paths, aggregate failure or
+unknown labels and registry endpoints single-line with terminal controls and
+line breaks neutralized, and registry discovery SHALL reject endpoints
+containing such characters. Startup diagnostic error chains written to stderr
+or the startup log SHALL also remain single-line and terminal-safe.
 
 #### Scenario: An operator stops the daemon from the CLI
 
 - **WHEN** `thegn daemon stop` runs against a live daemon
 - **THEN** the daemon shuts down gracefully and the command reports it
+
+#### Scenario: A hostile listener cannot forge stop status lines
+
+- **WHEN** a listener answering `thegn daemon stop` returns a refusal
+  containing a newline and a forged status line, or a registry/socket path
+  contains controls
+- **THEN** each status line and the final aggregate failure or unknown verdict
+  stays on one line with no terminal-sensitive character
+
+#### Scenario: Registry endpoint with terminal controls is ignored
+
+- **WHEN** the daemon registry has an absolute current-user-owned socket path
+  containing a newline or escape sequence
+- **THEN** discovery rejects that endpoint instead of connecting to it
+
+#### Scenario: Startup error diagnostics stay single-line
+
+- **WHEN** an error chain written to the startup stderr detail or log contains
+  a newline and escape sequence
+- **THEN** the logged and stderr detail each render the chain on one line with
+  no terminal-sensitive character
 
 #### Scenario: A signal stops the daemon while event streams are open
 
@@ -771,6 +936,19 @@ unauthenticated-route list grows to exactly `/health`, `/pair`, `/v1/pair`.
   (`http://host:port/pair#t=tgp1_…`) for a valid unexpired code
 - **THEN** the page redeems the code and displays the scoped `tgc1_` token
   once, and the code is absent from the server's request log
+
+#### Scenario: A served browser client takes over the advertised link
+
+- **WHEN** the server also serves a browser bundle and a browser opens the
+  `/pair#t=…` URL without `manual=1`
+- **THEN** the page forwards the unspent code to `/#pair=…` on the same origin
+  without redeeming it, the browser client redeems it with the same
+  single-use, scope and approval rules, and the code stays in the fragment
+
+#### Scenario: Without a bundle the token page stays
+
+- **WHEN** no browser bundle is served, or the fragment carries `manual=1`
+- **THEN** the page redeems the code itself and shows the token once
 
 #### Scenario: A bad code fails on the page, burning nothing
 
@@ -829,7 +1007,11 @@ a wildcard origin MUST be rejected at config validation.
 ### Requirement: Serve can mount a configured static browser bundle
 
 `thegn serve` MAY serve public browser assets from `[serve].browser_bundle_dir`.
-The empty default SHALL disable static asset serving. A
+The empty default SHALL disable static asset serving, except that the server
+image MAY supply a packaged bundle through
+`THEGN_SERVE_PACKAGED_BROWSER_BUNDLE_DIR`, used only when the configured value
+(file or `THEGN_SERVE_BROWSER_BUNDLE_DIR`) is empty. The value `off` SHALL
+disable serving even when a packaged bundle is supplied. A
 configured path MUST resolve to an existing directory before the TCP listener
 starts; an invalid path MUST refuse startup. Static fallback routing MUST leave
 the existing control and pairing routes in place, including their existing
@@ -850,12 +1032,19 @@ authentication requirements.
 
 ### Requirement: Mutating control calls emit audit records
 
-Every control invocation whose required scope is `write`, `git`, `exec` or `admin`,
+Every control invocation whose required scope is anything other than `read`,
 and every authentication or scope rejection, SHALL emit one structured audit
 record on the tracing target `thegn::control::audit` carrying the caller's
 pairing id and label, the capability id, the target resource, and the
-outcome. Records MUST never contain a token secret, and emission MUST be free
-when no tracing subscriber is installed.
+outcome. The target resource SHALL be the caller-supplied resource unchanged
+when it is at most 256 bytes, and the fixed marker `<oversized>` when it is
+longer; it MUST NOT be a truncated prefix. The marker is valid UTF-8 and is
+itself within the 256-byte bound, so every transport keeps audit targets
+bounded without cutting a URL before the `@` that log redaction relies on to
+mask userinfo. Credential material therefore cannot escape redaction through
+truncation. This bound applies to refused calls and to successful calls on
+every transport. Records MUST never contain a token secret, and emission MUST
+be free when no tracing subscriber is installed.
 
 #### Scenario: A commit from a paired phone is attributable
 
@@ -869,6 +1058,22 @@ when no tracing subscriber is installed.
 - **WHEN** a client whose token lacks `write` calls `sessions.input`
 - **THEN** the call is rejected and one audit record is captured with outcome
   `no_scope`, containing no secret material
+
+#### Scenario: An oversized resource is replaced rather than truncated
+
+- **WHEN** a client calls any mutating control verb, refused or successful,
+  with a target resource longer than 256 bytes, including a URL whose userinfo
+  `@` falls past byte 256
+- **THEN** the audit record's resource is the fixed marker `<oversized>` and
+  the rendered, redacted audit output contains no credential from the target
+
+#### Scenario: A keyed refusal is recorded once
+
+- **WHEN** a read-scoped client sends an `actions.invoke` request with a valid
+  `Idempotency-Key` for an action requiring a higher scope
+- **THEN** the call is refused before any key is claimed and one audit record
+  is captured with capability `actions.invoke`, the action id as resource, and
+  outcome `no_scope`
 
 #### Scenario: A body-addressed mutation names its resource on every transport
 
@@ -885,6 +1090,13 @@ when no tracing subscriber is installed.
   `agent-hook:<agent>@<worktree>` over HTTP
 - **THEN** the audit record's resource is the worktree; an ordinary push with
   no agent-hook source keeps an empty resource
+- **AND** the delimiter is an `@` in the agent-name portion (which cannot
+  contain `/` or `\`) followed by an absolute worktree path (a leading `/` or
+  `\`, or a Windows drive prefix such as `C:/` or `C:\`), so an agent name
+  containing `@` keeps the whole absolute worktree
+- **AND** a relative worktree path still splits at the first `@`, so an agent
+  name containing `@` followed by a relative path is ambiguous and the worktree
+  is taken from the first `@`
 
 ### Requirement: Sessions record server-side as asciicast
 
@@ -897,11 +1109,27 @@ actor, so it MUST continue while no client is attached and MUST stop
 (finalizing the file) when the session exits. When no recording is active
 the tee MUST cost a single null check per output event — no allocation.
 Resizes are recorded as asciicast resize events. Files live under the
-per-profile recordings directory (directory 0700, files 0600), bounded by a
+per-profile recordings directory (directory 0700, files 0600) unless
+`[recording] dir` is nonblank, in which case it is the destination: the value
+is trimmed and a leading `~` or `~/` SHALL expand to `$HOME`, with the
+remainder always resolved beneath that home, so repeated separators after the
+`~/` cannot escape it. Files are bounded by a
 configured `[recording] max_bytes` cap that finalizes the file rather than
 filling the disk, and the control API returns recording status and path —
-never file content. A session being recorded MUST show a recording indicator
-in any attached UI.
+never file content. A configured `[recording] dir` that starts with `~` SHALL
+expand against a real absolute home in native path bytes, keep a
+slash-prefixed suffix under that home instead of replacing it, and fall back to
+the per-profile directory when no usable home is available — rather than
+selecting a filesystem root or an unrelated absolute path. A session being
+recorded MUST show a recording indicator in any attached UI.
+
+#### Scenario: A configured directory overrides the profile default
+
+- **WHEN** `[recording] dir` is set to a nonblank path, including a leading
+  `~` or `~/`, and a recording starts
+- **THEN** the cast file is written there (still 0600 under an 0700
+  directory) and the reported path names that directory, not the per-profile
+  default
 
 #### Scenario: Recording survives detach
 
@@ -909,6 +1137,17 @@ in any attached UI.
   detaches while the process keeps writing
 - **THEN** the daemon keeps appending output events to the cast file, and the
   file finalizes when recording is stopped or the session exits
+
+#### Scenario: A recording directory stays under home
+
+- **WHEN** `[recording] dir = "~//tmp"` and HOME is a normal absolute path
+- **THEN** casts are written under that home, not under `/tmp`
+
+#### Scenario: A tilde without a usable home falls back
+
+- **WHEN** `[recording] dir` starts with `~` but HOME is empty, unset or a
+  filesystem root
+- **THEN** casts are written under the per-profile recordings directory
 
 #### Scenario: Off means free
 
@@ -1119,6 +1358,16 @@ least 15 seconds old, its summary SHALL be amber and include its age even when
 the roster has no live rows. Attached-client totals SHALL display the full sum
 of the roster's individual counts without 32-bit overflow. Non-zero lease-grace
 and idle-exit policies below one minute SHALL display seconds rather than `0m`.
+The daemon footprint headline total SHALL include the daemon's sampled RSS only
+when the footprint table includes the daemon, so the headline total agrees with
+the table's total row.
+
+#### Scenario: Stale daemon sample does not inflate the footprint headline
+
+- **WHEN** the status modal renders an absent or stale daemon registry row that
+  retains a non-zero sampled RSS while child processes are present
+- **THEN** the footprint headline total counts only the compositor and child RSS
+  and equals the displayed footprint table's total row
 
 #### Scenario: A stale roster containing only tombstones has no session table
 
@@ -1272,7 +1521,16 @@ shell command. Canonical JSON SHALL sort object keys recursively so equivalent
 parameter objects produce the same signed bytes regardless of insertion order.
 Failed verification, replays, and refused capabilities SHALL
 be dropped with counters visible to doctor/logs; replies to an optional reply
-topic MUST be truncated to a fixed size cap.
+topic MUST be truncated to a fixed size cap and SHALL publish to the configured
+outbound ntfy server and token on `reply_topic` explicitly, independently of
+any named outbound sinks.
+
+#### Scenario: Replies ignore named outbound sinks
+
+- **WHEN** the inbox has `reply_topic` set and outbound push configures named
+  sinks
+- **THEN** command replies target the explicit reply topic on the outbound
+  ntfy server and token, not a named sink
 
 #### Scenario: A signed, allowlisted read command executes
 
@@ -1661,6 +1919,19 @@ continue as a silent best-effort downgrade.
 - **THEN** it refuses or disables implicit local Admin and reports the exact
   remediation
 
+#### Scenario: Owner-owned parent lacks read permission
+
+- **WHEN** a Unix control parent is owned by the daemon user with mode `0300`
+- **THEN** startup hardens it to `0700` through a pinned no-follow descriptor
+  and verifies the resulting mode
+
+#### Scenario: Owner-owned parent cannot be safely repaired
+
+- **WHEN** a Unix control parent cannot be hardened through a held no-follow
+  descriptor, such as an owner-unsearchable directory on macOS
+- **THEN** startup refuses the directory instead of chmodding through a
+  pathname and reports the exact remediation
+
 ### Requirement: Private daemon fallback reclamation probes are bounded
 
 When first-launch startup reclaims private temporary daemon-runtime directories,
@@ -1760,6 +2031,13 @@ defaults, repository overlays, or an unrelated bind-address change.
   without selecting a supported secure topology or unsafe opt-in
 - **THEN** validation/startup refuses the listener with actionable guidance
 
+#### Scenario: Root-dot localhost stays safe loopback
+
+- **WHEN** a direct loopback listener advertises a root-dot localhost name such
+  as `localhost.` or `thegn.localhost.`
+- **THEN** validation classifies the advertised host as loopback and accepts
+  the plaintext loopback listener
+
 ### Requirement: Every TCP control surface shares confidentiality policy
 
 HTTP requests, WebSocket/SSE event and PTY streams, gRPC, pairing, and advertised
@@ -1795,7 +2073,19 @@ existing control router with implicit local administration disabled. Pairing
 SHALL redeem the existing expiring single-use code and every later request
 SHALL verify the resulting scoped token against the existing revocation store.
 The direct control transport SHALL remain separate from sandbox `ExecReq`
-transport and existing SSH/dumbpipe host behavior.
+transport and existing SSH/dumbpipe host behavior. A direct pairing redeem reply
+SHALL be refused before storage or display when its token is malformed, is a
+pairing code rather than a control token, or has an id that does not match
+`pairing_id`, or when its `scopes` are not a canonical list from the protocol
+scope vocabulary. Direct pairing output SHALL redact credential-shaped tokens
+echoed in peer metadata on both human and JSON paths.
+
+#### Scenario: A malformed direct pairing reply is refused
+
+- **WHEN** a peer returns a redeem reply whose token is malformed, is a pairing
+  code, or has an id that does not match `pairing_id`, or whose scopes are
+  outside the protocol scope vocabulary
+- **THEN** redeem refuses the reply without storing or printing its token
 
 #### Scenario: A direct invitation is redeemed and reused
 
@@ -1811,12 +2101,30 @@ transport and existing SSH/dumbpipe host behavior.
 - **THEN** protected routes reject the request even if the listener process
   also owns a local Unix socket that grants same-UID administrator access
 
+#### Scenario: One peer cannot exhaust the direct control listener
+
+- **WHEN** a QUIC peer that knows the public endpoint ID opens many
+  connections, opens extra streams, or stalls or idles on an HTTP request head
+- **THEN** the listener holds at most four live connections per remote
+  endpoint ID (closing extra ones after the handshake), grants one
+  bidirectional stream and no unidirectional streams per connection, and
+  closes a connection whose request head (including a keep-alive wait) is not
+  complete within ten seconds, so other peers can still connect
+
 #### Scenario: Direct pairing is revoked or cannot be redeemed
 
 - **WHEN** a code is expired, already redeemed, or presented to a different
   endpoint, or a redeemed token is revoked
 - **THEN** the normal pairing/authentication path refuses it and does not grant
   broader local administrator authority
+
+#### Scenario: Direct pairing does not echo a bearer credential
+
+- **WHEN** a direct peer echoes its bearer token in a pairing reply or `/v1/me`
+  metadata field
+- **THEN** both human-readable and JSON output replace the credential-shaped
+  token instead of printing it, while legitimate metadata stays parseable with
+  its original value
 
 #### Scenario: No direct IP path exists
 
@@ -1859,6 +2167,68 @@ five-second deadline for its first stream.
 - **WHEN** an authenticated connection has no active bidi streams for 30
   seconds, or opens no first stream within five seconds
 - **THEN** the listener closes the connection and releases its connection slot
+
+### Requirement: The Iroh control client keeps one persistent session
+
+A control client for an Iroh address SHALL own one Iroh endpoint and at most
+one QUIC connection to the daemon. It SHALL connect on its first request, not
+when it is constructed, and SHALL carry each HTTP request and each WebSocket on
+its own bidirectional stream of that connection, so later requests make no new
+handshake. Clones of a client SHALL share the session. When the connection is
+closed or a stream cannot be opened on it, the next request SHALL dial again
+with the same endpoint identity; a request that was already in flight on the
+lost connection SHALL fail and SHALL NOT be replayed. The client SHALL treat a
+wall-clock advance that exceeds the monotonic-clock advance by more than five
+seconds between uses as a resume from suspend. The client SHALL detect that
+clock jump while the session is live, invalidate the old connection before any
+concurrent open can reuse it, and dial again with the same endpoint identity.
+Existing streams may fail with the closed connection; callers decide whether
+to resubscribe or replay.
+
+The client SHALL check the address against the relay policy on every request,
+before it binds or dials: an address with a relay under a direct-only policy,
+a relay outside a custom policy, or a relay URL that carries credentials SHALL
+be refused. Attach streams SHALL have a higher send priority than unary
+requests, and unary requests a higher priority than the event subscription.
+View subscriptions SHALL use the unary stream priority. The client SHALL
+report its endpoint ID, its handshake count, and the selected path kind and
+round-trip time of the open connection. Each opened stream SHALL keep its
+session alive until that stream finishes, even if the last client handle is
+dropped. When a session finishes, its endpoint SHALL be closed gracefully
+while the runtime is still active.
+
+`thegn pair direct` SHALL give each saved profile its own persistent client
+key, stored in the secret store as `iroh-client-<profile>` and created on
+first use, so the daemon sees the same endpoint ID from every process that
+uses the profile. A stored key that cannot be decoded or read SHALL be an
+error and SHALL NOT be replaced. First-use creation SHALL be serialized across
+processes so concurrent callers return the same persisted key. A client that
+is given no key SHALL use a key that is stable for the life of that client
+only.
+
+#### Scenario: Many requests share one handshake
+
+- **WHEN** a client makes 100 requests, some of them concurrently, to a
+  reachable daemon
+- **THEN** it completes exactly one QUIC handshake
+
+#### Scenario: The daemon restarts
+
+- **WHEN** the daemon closes its endpoint and comes back at the same address
+  with the same identity
+- **THEN** the client's next request dials once more, succeeds, and presents
+  the same client endpoint ID as before
+
+#### Scenario: The client machine resumes from suspend
+
+- **WHEN** the wall clock has advanced a minute further than the monotonic
+  clock since the client's last request
+- **THEN** the next request dials a new connection before it is sent
+
+#### Scenario: The client process restarts
+
+- **WHEN** two client processes use the same saved profile
+- **THEN** the daemon authenticates the same endpoint ID for both
 
 ### Requirement: Unsafe or incomplete topology is diagnosable
 

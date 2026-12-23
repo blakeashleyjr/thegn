@@ -335,13 +335,140 @@ impl AppEventParams {
         }
         // Input already crosses a bounded transport. This second aggregate
         // check also protects SDK users dispatching constructed events directly.
-        if serde_json::to_vec(self)
-            .map_err(|_| "cannot encode app event")?
-            .len()
-            >= 1024 * 1024
-        {
+        if encoded_len_reaches(self, MAX_EVENT_BYTES).map_err(|_| "cannot encode app event")? {
             return Err("app event exceeds encoded budget".into());
         }
         Ok(())
+    }
+}
+
+/// Encoded size at which `AppEventParams::validate` refuses an event.
+const MAX_EVENT_BYTES: usize = 1024 * 1024;
+
+/// Whether `value`'s JSON encoding is at least `limit` bytes long.
+///
+/// The encoding is counted, not buffered, and serialization stops as soon as
+/// the count reaches `limit`, so an oversized event costs at most `limit`
+/// bytes of encoding work and no allocation for its text.
+fn encoded_len_reaches<T: Serialize + ?Sized>(
+    value: &T,
+    limit: usize,
+) -> Result<bool, serde_json::Error> {
+    struct Counter {
+        len: usize,
+        limit: usize,
+    }
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.len = self.len.saturating_add(buf.len());
+            if self.len >= self.limit {
+                return Err(std::io::Error::other("encoded budget reached"));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter { len: 0, limit };
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => Ok(false),
+        Err(_) if counter.len >= counter.limit => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// A sequence of 1 KiB strings that counts how many it was asked to encode.
+    struct Chunks<'a> {
+        count: usize,
+        encoded: &'a Cell<usize>,
+    }
+
+    impl Serialize for Chunks<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeSeq as _;
+            let chunk = "x".repeat(1024);
+            let mut seq = serializer.serialize_seq(Some(self.count))?;
+            for _ in 0..self.count {
+                self.encoded.set(self.encoded.get() + 1);
+                seq.serialize_element(&chunk)?;
+            }
+            seq.end()
+        }
+    }
+
+    #[test]
+    fn encoded_size_check_stops_at_the_limit() {
+        let encoded = Cell::new(0);
+        let value = Chunks {
+            count: 1000,
+            encoded: &encoded,
+        };
+        assert!(encoded_len_reaches(&value, 10 * 1024).expect("countable"));
+        // Buffering the whole encoding would serialize all 1000 chunks.
+        assert!(encoded.get() <= 11, "{} chunks encoded", encoded.get());
+    }
+
+    #[test]
+    fn encoded_size_check_matches_the_buffered_length_at_the_boundary() {
+        let event = AppEventParams {
+            surface: "surface".into(),
+            session: String::new(),
+            state_scope: String::new(),
+            revision: 1,
+            focus_ticket: None,
+            event: AppEvent::Paste {
+                widget: "w".into(),
+                text: "p".repeat(4096),
+            },
+        };
+        let len = serde_json::to_vec(&event).expect("encode").len();
+        for limit in [1, len - 1, len] {
+            assert!(
+                encoded_len_reaches(&event, limit).expect("encode"),
+                "{limit}"
+            );
+        }
+        for limit in [len + 1, len * 2] {
+            assert!(
+                !encoded_len_reaches(&event, limit).expect("encode"),
+                "{limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_change_event_is_refused_without_buffering_it() {
+        // 64 values of 32 KiB each pass the per-value bounds but encode to
+        // about 2 MiB, past the aggregate budget.
+        let values = (0..64)
+            .map(|n| (format!("f{n}"), "v".repeat(32 * 1024)))
+            .collect();
+        let mut event = AppEventParams {
+            surface: "surface".into(),
+            session: String::new(),
+            state_scope: String::new(),
+            revision: 1,
+            focus_ticket: None,
+            event: AppEvent::Change(FormEdit {
+                widget: "form".into(),
+                instance: String::new(),
+                values,
+                draft_version: 1,
+            }),
+        };
+        assert_eq!(
+            event.validate().unwrap_err(),
+            "app event exceeds encoded budget"
+        );
+        if let AppEvent::Change(edit) = &mut event.event {
+            edit.values.retain(|key, _| key.len() == 2);
+        }
+        assert!(event.validate().is_ok());
     }
 }

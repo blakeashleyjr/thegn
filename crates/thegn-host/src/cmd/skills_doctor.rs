@@ -6,6 +6,7 @@ use std::path::Path;
 use serde::Serialize;
 use thegn_core::config::Config;
 use thegn_core::skills::{document_hash, inspect_managed, skill_relative};
+use thegn_core::terminal_text::display_text;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SkillsDoctorReport {
@@ -116,20 +117,28 @@ pub fn inspect(cfg: &Config, worktree: &Path) -> SkillsDoctorReport {
 }
 
 pub fn print(report: &SkillsDoctorReport) {
-    thegn_core::outln!("Skills ([skills])");
-    thegn_core::outln!(
-        "  enabled: {} · worktree: {}",
-        report.enabled,
-        report.worktree
-    );
+    for line in lines(report) {
+        thegn_core::outln!("{line}");
+    }
+}
+
+fn lines(report: &SkillsDoctorReport) -> Vec<String> {
+    let mut lines = vec![
+        "Skills ([skills])".to_string(),
+        format!(
+            "  enabled: {} · worktree: {}",
+            report.enabled,
+            display_text(&report.worktree)
+        ),
+    ];
     for row in &report.harnesses {
         let target = match (&row.project_root, row.supported) {
-            (Some(root), true) => root.as_str(),
-            _ => "unsupported",
+            (Some(root), true) => display_text(root).into_owned(),
+            _ => "unsupported".to_string(),
         };
-        thegn_core::outln!(
+        lines.push(format!(
             "  {:<12} configured: {:<3} target: {:<18} found: {:<3} current: {} · stale: {} · modified: {} · unmarked: {} · absent: {}",
-            row.id,
+            display_text(&row.id),
             if row.configured { "yes" } else { "no" },
             target,
             if row.target_directory_found {
@@ -142,11 +151,12 @@ pub fn print(report: &SkillsDoctorReport) {
             row.managed_user_modified,
             row.unmarked,
             row.absent,
-        );
+        ));
     }
     for diagnostic in &report.diagnostics {
-        thegn_core::outln!("  ! {diagnostic}");
+        lines.push(format!("  ! {}", display_text(diagnostic)));
     }
+    lines
 }
 
 #[cfg(test)]
@@ -171,5 +181,39 @@ mod tests {
         assert_eq!(claude.absent, 5);
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["harnesses"][1]["id"], "claude");
+    }
+
+    #[test]
+    fn printed_lines_sanitize_worktree_paths_and_diagnostics() {
+        let report = SkillsDoctorReport {
+            enabled: true,
+            worktree: "/tmp/wt\x1b]52;c;ZXZpbA==\x07\u{202e}".into(),
+            harnesses: vec![HarnessSkillState {
+                id: "claude".into(),
+                configured: true,
+                supported: true,
+                project_root: Some(".claude/skills".into()),
+                target_directory_found: false,
+                managed_current: 0,
+                managed_stale: 0,
+                managed_user_modified: 0,
+                unmarked: 0,
+                absent: 0,
+            }],
+            diagnostics: vec!["claude: bad\nrow\x1b[2J\u{202e}".into()],
+        };
+        let rendered = lines(&report);
+        for line in &rendered {
+            assert!(!line.contains('\x1b'), "{line:?}");
+            assert!(!line.contains('\x07'), "{line:?}");
+            assert!(!line.contains('\n'), "{line:?}");
+            assert!(!line.contains('\u{202e}'), "{line:?}");
+        }
+        assert!(
+            rendered
+                .iter()
+                .any(|line| line.contains("bad\u{fffd}row")),
+            "{rendered:?}"
+        );
     }
 }

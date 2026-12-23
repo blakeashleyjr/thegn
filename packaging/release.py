@@ -654,6 +654,7 @@ def stage_verified_binary(
     binary_name = manifest["project"]["binary"]
     metadata = {
         "schema_version": 1,
+        "context": "release",
         "tag": tag,
         "target": target,
         "source_digest": source_digest,
@@ -1717,6 +1718,324 @@ def load_attestation_verification(path: Path) -> Any:
             os.close(descriptor)
 
 
+def verify_manifest_attestation(
+    manifest_path: Path,
+    *,
+    repository: str,
+    release_workflow: str,
+    source_digest: str,
+) -> Any:
+    """Run GitHub's attestation verifier for a pinned release manifest."""
+    if not isinstance(repository, str) or re.fullmatch(
+        r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository
+    ) is None:
+        raise ReleaseError(f"invalid release repository: {repository!r}")
+    if release_workflow != ".github/workflows/release.yml":
+        raise ReleaseError(f"unsupported release workflow: {release_workflow!r}")
+    if not isinstance(source_digest, str) or re.fullmatch(
+        r"[0-9a-f]{40}|[0-9a-f]{64}", source_digest
+    ) is None:
+        raise ReleaseError("invalid release source digest")
+    try:
+        result = subprocess.run(
+            [
+                "gh",
+                "attestation",
+                "verify",
+                str(manifest_path),
+                "--repo",
+                repository,
+                "--signer-workflow",
+                f"{repository}/{release_workflow}",
+                "--source-digest",
+                source_digest,
+                "--deny-self-hosted-runners",
+                "--format",
+                "json",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except OSError as error:
+        raise ReleaseError(f"cannot run gh attestation verify: {error}") from error
+    if result.returncode != 0:
+        detail = result.stderr.strip()[:500]
+        raise ReleaseError(
+            "release manifest attestation did not verify"
+            + (f": {detail}" if detail else "")
+        )
+    try:
+        verification = json.loads(result.stdout)
+    except (json.JSONDecodeError, RecursionError) as error:
+        raise ReleaseError(f"gh attestation verify returned invalid JSON: {error}") from error
+    return verification
+
+
+def _gh_json(*arguments: str, purpose: str) -> Any:
+    try:
+        result = subprocess.run(
+            ["gh", "api", *arguments],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except OSError as error:
+        raise ReleaseError(f"cannot run gh api for {purpose}: {error}") from error
+    if result.returncode != 0:
+        detail = result.stderr.strip()[:500]
+        raise ReleaseError(
+            f"cannot verify {purpose}" + (f": {detail}" if detail else "")
+        )
+    try:
+        return json.loads(result.stdout)
+    except (json.JSONDecodeError, RecursionError) as error:
+        raise ReleaseError(f"gh api returned invalid {purpose} JSON: {error}") from error
+
+
+def _current_release_tag_identity(repository: str, tag: str) -> tuple[str, str]:
+    reference = _gh_json(
+        f"repos/{repository}/git/ref/tags/{tag}",
+        purpose="current release tag",
+    )
+    if not isinstance(reference, dict):
+        raise ReleaseError("current release tag metadata is malformed")
+    tag_object = reference.get("object")
+    if not isinstance(tag_object, dict) or tag_object.get("type") != "tag":
+        raise ReleaseError("release tag is missing or is not annotated")
+    tag_sha = tag_object.get("sha")
+    if not isinstance(tag_sha, str):
+        raise ReleaseError("current release tag has an invalid tag object")
+    object_type = "tag"
+    object_sha = tag_sha
+    seen: set[str] = set()
+    while object_type == "tag":
+        if object_sha in seen or len(seen) >= 16:
+            raise ReleaseError("annotated release tag has an invalid tag chain")
+        seen.add(object_sha)
+        annotated_tag = _gh_json(
+            f"repos/{repository}/git/tags/{object_sha}",
+            purpose="annotated release tag",
+        )
+        if not isinstance(annotated_tag, dict):
+            raise ReleaseError("annotated release tag metadata is malformed")
+        target_object = annotated_tag.get("object")
+        if not isinstance(target_object, dict):
+            raise ReleaseError("annotated release tag target is malformed")
+        object_type = target_object.get("type")
+        object_sha = target_object.get("sha")
+        if not isinstance(object_sha, str):
+            raise ReleaseError("annotated release tag target has an invalid SHA")
+    if object_type != "commit":
+        raise ReleaseError("annotated release tag does not point to a commit")
+    return tag_sha, object_sha
+
+
+def verify_and_stage_binary(
+    *,
+    release_manifest: Path,
+    assets_dir: Path,
+    tag: str,
+    repository: str,
+    release_workflow: str,
+    source_digest: str,
+    target: str,
+    output_dir: Path,
+    server_url: str = "https://github.com",
+) -> dict[str, Any]:
+    """Verify a pinned release and atomically stage its exact target binary."""
+    if RELEASE_TAG_RE.fullmatch(tag) is None:
+        raise ReleaseError(f"invalid release tag {tag!r}")
+    if not isinstance(source_digest, str) or re.fullmatch(
+        r"[0-9a-f]{40}|[0-9a-f]{64}", source_digest
+    ) is None:
+        raise ReleaseError("invalid release source digest")
+    release = load_manifest()
+    target_config = release["targets"].get(target)
+    if target_config is None or not target_config["enabled"]:
+        raise ReleaseError(f"release target is not enabled: {target}")
+    if target_config["platform"] != "unix":
+        raise ReleaseError(f"verified binary staging supports unix targets only: {target}")
+
+    output_parent = output_dir.parent
+    try:
+        parent_stat = output_parent.lstat()
+    except OSError as error:
+        raise ReleaseError(f"cannot inspect staging parent {output_parent}: {error}") from error
+    if not stat.S_ISDIR(parent_stat.st_mode):
+        raise ReleaseError(f"staging parent is not a real directory: {output_parent}")
+    if os.path.lexists(output_dir):
+        raise ReleaseError(f"verified binary staging output already exists: {output_dir}")
+
+    invocation_dir = Path(
+        tempfile.mkdtemp(prefix=f".{output_dir.name}.verify-", dir=output_parent)
+    )
+    candidate = invocation_dir / "binary"
+    try:
+        manifest_snapshot = invocation_dir / release_manifest.name
+        manifest_digest = _copy_verified_input(
+            release_manifest,
+            manifest_snapshot,
+            max_bytes=MAX_TRUSTED_DIGESTS_BYTES,
+            label="release manifest",
+        )
+        record = load_release_manifest_record(manifest_snapshot, tag)
+        signed_assets = {
+            item["name"]: (item["sha256"], item["size"])
+            for item in record["assets"]
+        }
+
+        workflow_run = _gh_json(
+            f"repos/{repository}/actions/runs/{record['run_id']}",
+            purpose="release workflow run",
+        )
+        if not isinstance(workflow_run, dict):
+            raise ReleaseError("malformed workflow run metadata")
+        run_head_sha = workflow_run.get("head_sha")
+        verification = verify_manifest_attestation(
+            manifest_snapshot,
+            repository=repository,
+            release_workflow=release_workflow,
+            source_digest=run_head_sha,
+        )
+        check_attestation_verification(
+            verification,
+            archive_sha256=manifest_digest,
+            repository=repository,
+            server_url=server_url,
+            source_digest=run_head_sha,
+            run_id=record["run_id"],
+            run_attempt=workflow_run.get("run_attempt"),
+        )
+        tag_object, commit = _current_release_tag_identity(repository, tag)
+        check_publication_identity(
+            manifest_path=manifest_snapshot,
+            verification=verification,
+            workflow_run=workflow_run,
+            tag=tag,
+            tag_object=tag_object,
+            commit=commit,
+            repository=repository,
+            server_url=server_url,
+            manifest_record=record,
+            manifest_sha256=manifest_digest,
+        )
+        if record["commit"] != source_digest:
+            raise ReleaseError("release manifest source commit does not match the pinned source")
+        if commit != source_digest:
+            raise ReleaseError("current release tag commit does not match the pinned source")
+
+        archive_name, _ = _asset_names(release, tag, target)
+        if archive_name not in signed_assets:
+            raise ReleaseError(f"release manifest does not contain target archive {archive_name}")
+        private_assets = invocation_dir / "assets"
+        private_assets.mkdir(mode=0o700)
+        archive_snapshot = private_assets / archive_name
+        _copy_verified_input(
+            assets_dir / archive_name,
+            archive_snapshot,
+            max_bytes=MAX_ARCHIVE_BYTES,
+            label="release archive",
+        )
+        verified = verify_release_asset_files(signed_assets, [archive_snapshot])
+        staged = stage_archive(
+            release,
+            tag,
+            private_assets,
+            target,
+            candidate,
+            {archive_name: verified[archive_name]},
+        )
+        binary_name = target_config.get("binary", release["project"]["binary"])
+        binary_digest = staged.get(binary_name)
+        if binary_digest is None:
+            raise ReleaseError(f"verified archive did not stage binary {binary_name}")
+        metadata = {
+            "schema_version": 1,
+            "release": {
+                "tag": tag,
+                "repository": repository,
+                "workflow": release_workflow,
+                "source_commit": source_digest,
+                "run_id": record["run_id"],
+                "tag_object": record["tag_object"],
+                "manifest_sha256": manifest_digest,
+            },
+            "target": target,
+            "archive": {
+                "name": archive_name,
+                "sha256": verified[archive_name],
+                "size": signed_assets[archive_name][1],
+            },
+            "binary": {"name": binary_name, "sha256": binary_digest},
+        }
+        metadata_path = candidate / "release-identity.json"
+        descriptor = os.open(
+            metadata_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+        )
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        publish_lock = output_dir.with_name(f".{output_dir.name}.publish-lock")
+        try:
+            os.mkdir(publish_lock, mode=0o700)
+        except FileExistsError as error:
+            raise ReleaseError(
+                f"verified binary staging output already exists: {output_dir}"
+            ) from error
+        try:
+            if os.path.lexists(output_dir):
+                raise ReleaseError(f"verified binary staging output already exists: {output_dir}")
+            os.rename(candidate, output_dir)
+        finally:
+            os.rmdir(publish_lock)
+        return metadata
+    except (OSError, ReleaseError) as error:
+        if isinstance(error, ReleaseError):
+            raise
+        raise ReleaseError(f"cannot stage verified release binary in {output_parent}: {error}") from error
+    finally:
+        shutil.rmtree(invocation_dir, ignore_errors=True)
+
+
+def _copy_verified_input(
+    source: Path, destination: Path, *, max_bytes: int, label: str
+) -> str:
+    descriptor: int | None = None
+    try:
+        source_metadata = source.lstat()
+        if not stat.S_ISREG(source_metadata.st_mode):
+            raise ReleaseError(f"{label} is not a regular file: {source}")
+        descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ReleaseError(f"{label} is not a regular file: {source}")
+        if metadata.st_size > max_bytes:
+            raise ReleaseError(f"{label} {source} exceeds {max_bytes} bytes")
+        digest = hashlib.sha256()
+        copied = 0
+        with os.fdopen(descriptor, "rb") as source_handle:
+            descriptor = None
+            with destination.open("xb") as destination_handle:
+                while block := source_handle.read(1024 * 1024):
+                    copied += len(block)
+                    if copied > max_bytes:
+                        raise ReleaseError(f"{label} {source} exceeds {max_bytes} bytes")
+                    digest.update(block)
+                    destination_handle.write(block)
+                destination_handle.flush()
+                os.fsync(destination_handle.fileno())
+        return digest.hexdigest()
+    except OSError as error:
+        raise ReleaseError(f"cannot snapshot {label} {source}: {error}") from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
 def _trusted_consumer_inputs(
     *,
     manifest_path: Path,
@@ -1822,10 +2141,16 @@ def check_publication_identity(
     commit: str,
     repository: str,
     server_url: str,
+    manifest_record: Mapping[str, Any] | None = None,
+    manifest_sha256: str | None = None,
     manifest_snapshot: bytes | None = None,
 ) -> str:
     """Bind a published manifest to its successful release run and current tag."""
-    record = load_release_manifest_record(manifest_path, tag, snapshot=manifest_snapshot)
+    record = (
+        load_release_manifest_record(manifest_path, tag, snapshot=manifest_snapshot)
+        if manifest_record is None
+        else manifest_record
+    )
     oid_pattern = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
     for name, value in (("tag object", tag_object), ("tag commit", commit)):
         if not isinstance(value, str) or oid_pattern.fullmatch(value) is None:
@@ -1858,11 +2183,15 @@ def check_publication_identity(
     run_attempt = workflow_run.get("run_attempt")
     check_attestation_verification(
         verification,
-        archive_sha256=hashlib.sha256(
-            manifest_snapshot
-            if manifest_snapshot is not None
-            else _read_release_manifest_snapshot(manifest_path)
-        ).hexdigest(),
+        archive_sha256=(
+            manifest_sha256
+            if manifest_sha256 is not None
+            else hashlib.sha256(
+                manifest_snapshot
+                if manifest_snapshot is not None
+                else _read_release_manifest_snapshot(manifest_path)
+            ).hexdigest()
+        ),
         repository=repository,
         server_url=server_url,
         source_digest=source_digest,
@@ -3487,6 +3816,23 @@ def _run(args: argparse.Namespace) -> int | None:
         )
         print(f"{args.archive.name}: {count} attestation(s) bound to this run")
         return
+    if args.command == "verify-binary":
+        metadata = verify_and_stage_binary(
+            release_manifest=args.release_manifest,
+            assets_dir=args.assets_dir,
+            tag=args.tag,
+            repository=args.repository,
+            release_workflow=args.release_workflow,
+            source_digest=args.source_digest,
+            target=args.target,
+            output_dir=args.output_dir,
+            server_url=args.server_url,
+        )
+        print(
+            f"{metadata['binary']['name']}: verified for {metadata['target']} "
+            f"({metadata['binary']['sha256']})"
+        )
+        return
     if args.command == "verify-publication-identity":
         try:
             workflow_run = json.loads(args.workflow_run.read_text(encoding="utf-8"))
@@ -3940,6 +4286,18 @@ def build_parser() -> argparse.ArgumentParser:
     verify_attestation_parser.add_argument("--server-url", required=True)
     verify_attestation_parser.add_argument("--source-digest", required=True)
     verify_attestation_parser.add_argument("--run-id", required=True)
+    verify_binary_parser = subparsers.add_parser(
+        "verify-binary", help="verify an attested release and stage its target binary"
+    )
+    verify_binary_parser.add_argument("--release-manifest", required=True, type=Path)
+    verify_binary_parser.add_argument("--assets-dir", required=True, type=Path)
+    verify_binary_parser.add_argument("--tag", required=True)
+    verify_binary_parser.add_argument("--repository", required=True)
+    verify_binary_parser.add_argument("--release-workflow", required=True)
+    verify_binary_parser.add_argument("--source-digest", required=True)
+    verify_binary_parser.add_argument("--target", required=True)
+    verify_binary_parser.add_argument("--output-dir", required=True, type=Path)
+    verify_binary_parser.add_argument("--server-url", default="https://github.com")
     publication_identity_parser = subparsers.add_parser("verify-publication-identity")
     publication_identity_parser.add_argument("--release-manifest", required=True, type=Path)
     publication_identity_parser.add_argument("--verification", required=True, type=Path)

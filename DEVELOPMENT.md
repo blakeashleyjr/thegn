@@ -199,8 +199,8 @@ run a step in `nix develop .#mobile` (for example,
 provide the host by default, and `THEGN_MOBILE_FETCH` to copy a named remote
 file back into `target/mobile/`. The fetch path is relative to the remote
 runner's work directory (for example, `target/mobile/app.apk`); the step itself
-runs from `src/`. Available steps are `doctor` and
-`rust-check <manifest>`. Coding agents never run this command; it is the Mac
+runs from `src/`. Available steps are `doctor`, `rust-check <manifest>`
+(an `arm64-v8a` check) and `rust-test <manifest>` (host-target unit tests). Coding agents never run this command; it is the Mac
 build and verify step for issues marked `needs_mac_build`.
 
 There used to be a devenv shell,

@@ -139,10 +139,9 @@ impl ProviderBridge {
                     bridge.close(error);
                 }
             }),
-            Arc::new(move |response| {
-                routing
-                    .upgrade()
-                    .is_some_and(|bridge| bridge.resolve(response))
+            Arc::new(move |response| match routing.upgrade() {
+                Some(bridge) => bridge.resolve(response),
+                None => Some(response),
             }),
         ) {
             bridge.close(error);
@@ -181,25 +180,26 @@ impl ProviderBridge {
     }
 
     /// Route a response from the session reader to its waiting call.
-    /// Returns `false` when the id belongs to no pending call (the drain
-    /// then logs it as junk).
-    pub fn resolve(&self, resp: RpcResponse) -> bool {
+    /// Returns `None` when delivered to a pending call, or `Some(response)`
+    /// unchanged when the id belongs to no pending call (the drain then logs
+    /// it as junk).
+    pub fn resolve(&self, resp: RpcResponse) -> Option<RpcResponse> {
         let tx = {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             pending.calls.remove(&resp.id)
         };
         match tx {
-            Some(tx) => {
-                if tx.send(Ok(resp)).is_err() {
+            Some(tx) => match tx.send(Ok(resp)) {
+                Ok(()) => None,
+                Err(Ok(resp)) => {
                     self.counters.late_replies.fetch_add(1, Ordering::Relaxed);
-                    false
-                } else {
-                    true
+                    Some(resp)
                 }
-            }
+                Err(Err(_)) => unreachable!("resolve only sends success outcomes"),
+            },
             None => {
                 self.counters.late_replies.fetch_add(1, Ordering::Relaxed);
-                false
+                Some(resp)
             }
         }
     }
@@ -248,11 +248,7 @@ impl ProviderBridge {
             id,
             finished: false,
         };
-        let msg = RpcMessage {
-            id: Some(id),
-            method: PROVIDER_CALL_METHOD.to_string(),
-            params: serde_json::json!({ "seam": seam, "op": op, "args": args }),
-        };
+        let msg = provider_call_message(id, seam, op, args);
         let sent = self.writer.send_json(&msg);
         if let Err(e) = sent {
             pending_guard.finished = true;
@@ -277,6 +273,24 @@ impl ProviderBridge {
                 )))
             }
         }
+    }
+}
+
+fn provider_call_message(id: u64, seam: &str, op: &str, args: serde_json::Value) -> RpcMessage {
+    // Move `args` straight into the parameter object: building it through
+    // `serde_json::json!` would serialize and deep-clone the whole argument
+    // value on every provider call.
+    let mut params = serde_json::Map::new();
+    params.insert(
+        "seam".to_string(),
+        serde_json::Value::String(seam.to_string()),
+    );
+    params.insert("op".to_string(), serde_json::Value::String(op.to_string()));
+    params.insert("args".to_string(), args);
+    RpcMessage {
+        id: Some(id),
+        method: PROVIDER_CALL_METHOD.to_string(),
+        params: serde_json::Value::Object(params),
     }
 }
 
@@ -427,16 +441,19 @@ impl PluginIssueBackend {
     }
 
     fn checked_input<'a>(&self, id: &'a str) -> Result<&'a str, IssueError> {
-        let prefix = format!("{}:", self.provider_id.as_ref());
-        let key = id.strip_prefix(&prefix).ok_or_else(|| {
-            IssueError::Parse("plugin issue id does not match the exact plugin namespace".into())
-        })?;
+        let key = id
+            .strip_prefix(self.provider_id.as_ref())
+            .and_then(|rest| rest.strip_prefix(':'))
+            .ok_or_else(|| {
+                IssueError::Parse(
+                    "plugin issue id does not match the exact plugin namespace".into(),
+                )
+            })?;
         crate::issue::identity::plugin_key(key).map_err(IssueError::Parse)
     }
 
     fn validate_issue(&self, issue: Issue) -> Result<Issue, IssueError> {
-        let key = self.checked_input(&issue.id)?;
-        crate::issue::identity::plugin_key(key).map_err(IssueError::Parse)?;
+        self.checked_input(&issue.id)?;
         if issue.provider != self.provider_id.as_ref() {
             return Err(IssueError::Parse(
                 "plugin issue provider does not match its bridge".into(),
@@ -765,6 +782,42 @@ done
     }
 
     #[test]
+    fn provider_call_moves_args_instead_of_re_cloning_them() {
+        let args = serde_json::json!({
+            "id": "plugin:demo:1",
+            "patch": { "description": "x".repeat(64 * 1024) },
+        });
+        let original = args["patch"]["description"].as_str().unwrap().as_ptr() as usize;
+        let message = provider_call_message(11, "issues", "update_issue", args);
+        assert_eq!(message.id, Some(11));
+        assert_eq!(message.method, PROVIDER_CALL_METHOD);
+        assert_eq!(message.params["seam"], "issues");
+        assert_eq!(message.params["op"], "update_issue");
+        assert_eq!(
+            message.params["args"]["patch"]["description"]
+                .as_str()
+                .unwrap()
+                .as_ptr() as usize,
+            original,
+            "provider.call must move args, not deep-clone the value"
+        );
+    }
+
+    #[test]
+    fn checked_input_does_not_allocate_for_a_valid_issue_id() {
+        let (_fixture, _session, bridge) = live_bridge();
+        let backend = PluginIssueBackend::new(bridge, "demo", IssueCaps::default()).unwrap();
+        let (key, counts) =
+            crate::bridge::test_alloc::measure(|| backend.checked_input("plugin:demo:7"));
+        assert_eq!(key.unwrap(), "7");
+        assert_eq!(
+            counts.requested_bytes, 0,
+            "checked_input allocated {} bytes",
+            counts.requested_bytes
+        );
+    }
+
+    #[test]
     fn bound_rows_refuses_duplicate_ids() {
         let rows = vec![
             Issue {
@@ -853,7 +906,7 @@ done
                 if let SessionEvent::Response(resp) = ev
                     && let Some(b) = route.lock().unwrap().as_ref()
                 {
-                    b.resolve(resp);
+                    let _routed = b.resolve(resp);
                 }
             })
             .unwrap();
@@ -939,7 +992,7 @@ done
                 if let SessionEvent::Response(response) = event
                     && let Some(bridge) = route.lock().unwrap().as_ref()
                 {
-                    bridge.resolve(response);
+                    let _routed = bridge.resolve(response);
                 }
             })
             .unwrap();
@@ -975,7 +1028,7 @@ done
                 if let SessionEvent::Response(response) = event
                     && let Some(bridge) = route.lock().unwrap().as_ref()
                 {
-                    bridge.resolve(response);
+                    let _routed = bridge.resolve(response);
                 }
             })
             .unwrap();
@@ -1136,7 +1189,7 @@ done
                 if let SessionEvent::Response(response) = event
                     && let Some(bridge) = route.lock().unwrap().as_ref()
                 {
-                    bridge.resolve(response);
+                    let _routed = bridge.resolve(response);
                 }
             })
             .unwrap();
@@ -1336,7 +1389,11 @@ done
     #[test]
     fn late_and_unknown_responses_are_reported_unroutable() {
         let (_fixture, _session, bridge) = live_bridge();
-        assert!(!bridge.resolve(RpcResponse::ok(424242, serde_json::Value::Null)));
+        assert!(
+            bridge
+                .resolve(RpcResponse::ok(424242, serde_json::Value::Null))
+                .is_some()
+        );
     }
     #[test]
     fn resident_final_reply_before_exit_is_delivered_and_late_call_is_closed() {
@@ -1476,10 +1533,15 @@ done
             .unwrap()
             .calls
             .insert(1_000_000, sender);
-        assert!(!old.route_response(&RpcResponse::ok(1_000_000, serde_json::json!("stale"))));
+        assert!(
+            old.route_response(RpcResponse::ok(1_000_000, serde_json::json!("stale")))
+                .is_some()
+        );
         assert!(receiver.try_recv().is_err());
         assert!(
-            replacement.route_response(&RpcResponse::ok(1_000_000, serde_json::json!("current")))
+            replacement
+                .route_response(RpcResponse::ok(1_000_000, serde_json::json!("current")))
+                .is_none()
         );
         assert_eq!(
             receiver.blocking_recv().unwrap().unwrap().result,
@@ -1523,7 +1585,11 @@ done
             receiver.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
-        assert!(bridge.resolve(RpcResponse::ok(1_000_000, serde_json::json!("original"))));
+        assert!(
+            bridge
+                .resolve(RpcResponse::ok(1_000_000, serde_json::json!("original")))
+                .is_none()
+        );
         assert!(matches!(
             receiver.try_recv(),
             Ok(Ok(resp)) if resp.result == Some(serde_json::json!("original"))
@@ -1742,15 +1808,23 @@ done
                 )));
                 assert!(bridge.pending.lock().unwrap().calls.is_empty());
                 assert_eq!(Arc::strong_count(&bridge), 1);
-                assert!(!shared.route_response(&RpcResponse::ok(
-                    1_000_000,
-                    serde_json::json!("late"),
-                )));
+                assert!(
+                    shared
+                        .route_response(RpcResponse::ok(
+                            1_000_000,
+                            serde_json::json!("late"),
+                        ))
+                        .is_some()
+                );
                 drop(bridge);
-                assert!(!shared.route_response(&RpcResponse::ok(
-                    1_000_001,
-                    serde_json::json!("late"),
-                )));
+                assert!(
+                    shared
+                        .route_response(RpcResponse::ok(
+                            1_000_001,
+                            serde_json::json!("late"),
+                        ))
+                        .is_some()
+                );
             }
         });
         assert!(
@@ -1929,7 +2003,7 @@ done
                     if let SessionEvent::Response(response) = event
                         && let Some(bridge) = route.lock().unwrap().as_ref()
                     {
-                        bridge.resolve(response);
+                        let _routed = bridge.resolve(response);
                     }
                 })
                 .unwrap();
@@ -2035,11 +2109,15 @@ done
                                 .copied()
                         };
                         if let Some(id) = id {
-                            assert!(first_bridge.resolve(RpcResponse {
-                                id,
-                                result: None,
-                                error: None,
-                            }));
+                            assert!(
+                                first_bridge
+                                    .resolve(RpcResponse {
+                                        id,
+                                        result: None,
+                                        error: None,
+                                    })
+                                    .is_none()
+                            );
                             break;
                         }
                         tokio::task::yield_now().await;
@@ -2062,11 +2140,15 @@ done
                                 .copied()
                         };
                         if let Some(id) = id {
-                            assert!(second_bridge.resolve(RpcResponse {
-                                id,
-                                result: Some(serde_json::json!(1)),
-                                error: Some(RpcError::new(RpcErrorCode::Other, "x")),
-                            }));
+                            assert!(
+                                second_bridge
+                                    .resolve(RpcResponse {
+                                        id,
+                                        result: Some(serde_json::json!(1)),
+                                        error: Some(RpcError::new(RpcErrorCode::Other, "x")),
+                                    })
+                                    .is_none()
+                            );
                             break;
                         }
                         tokio::task::yield_now().await;
@@ -2087,7 +2169,11 @@ done
         #[test]
         fn bridge_stats_count_late_and_unknown_replies() {
             let (_fixture, _session, bridge) = live_bridge();
-            assert!(!bridge.resolve(RpcResponse::ok(424242, serde_json::Value::Null)));
+            assert!(
+                bridge
+                    .resolve(RpcResponse::ok(424242, serde_json::Value::Null))
+                    .is_some()
+            );
             assert_eq!(bridge.stats().late_replies, 1);
 
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -2113,7 +2199,11 @@ done
                     .insert(424243, sender)
                     .is_none()
             );
-            assert!(!bridge.resolve(RpcResponse::ok(424243, serde_json::Value::Null)));
+            assert!(
+                bridge
+                    .resolve(RpcResponse::ok(424243, serde_json::Value::Null))
+                    .is_some()
+            );
             assert_eq!(bridge.stats().late_replies, 2);
         }
 

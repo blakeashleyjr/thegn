@@ -173,9 +173,11 @@ impl HostCandidate {
     }
 
     /// Whether `sel` names this candidate (its FQDN or short name, case-folded).
+    /// A fully-qualified selector's trailing root dot (`nuc.tail….ts.net.`, as
+    /// `tailscale status` prints `DNSName`) is ignored, like the stored FQDN's.
     pub fn matches(&self, sel: &str) -> bool {
-        let s = sel.trim();
-        self.fqdn.eq_ignore_ascii_case(s) || self.name.eq_ignore_ascii_case(s)
+        let s = sel.trim().trim_end_matches('.');
+        !s.is_empty() && (self.fqdn.eq_ignore_ascii_case(s) || self.name.eq_ignore_ascii_case(s))
     }
 }
 
@@ -357,9 +359,64 @@ struct RawPeer {
     /// Older clients: a flat capability list.
     #[serde(rename = "Capabilities")]
     capabilities: Option<Vec<String>>,
-    /// Newer clients: a capability map keyed by cap name.
+    /// Newer clients: a capability map keyed by cap name. Only the keys are
+    /// read, so each value is fully validated and discarded (`Discard`) rather
+    /// than built into a `serde_json::Value` tree per peer.
     #[serde(rename = "CapMap")]
-    cap_map: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+    cap_map: Option<std::collections::BTreeMap<String, Discard>>,
+}
+
+/// Validates a value exactly like `serde_json::Value` would (strings decoded,
+/// recursion limit enforced) but keeps nothing. Unlike `IgnoredAny`, which
+/// takes serde_json's unchecked skip path, this walks the normal `deserialize_any`.
+struct Discard;
+
+impl<'de> Deserialize<'de> for Discard {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Discard;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Discard, E> {
+                Ok(Discard)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Discard, E> {
+                Ok(Discard)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Discard, E> {
+                Ok(Discard)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Discard, E> {
+                Ok(Discard)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Discard, E> {
+                Ok(Discard)
+            }
+            fn visit_none<E>(self) -> Result<Discard, E> {
+                Ok(Discard)
+            }
+            fn visit_unit<E>(self) -> Result<Discard, E> {
+                Ok(Discard)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Discard, A::Error> {
+                while seq.next_element::<Discard>()?.is_some() {}
+                Ok(Discard)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Discard, A::Error> {
+                while map.next_entry::<Discard, Discard>()?.is_some() {}
+                Ok(Discard)
+            }
+        }
+        de.deserialize_any(V)
+    }
 }
 
 /// Does any capability name look like the Tailscale-SSH capability? The cap has
@@ -453,14 +510,13 @@ pub fn parse_status_json(bytes: &str) -> Result<TailnetStatus, TailnetParseError
         .collect();
     peers.sort_by(|a, b| a.fqdn.cmp(&b.fqdn).then_with(|| a.node_id.cmp(&b.node_id)));
     let tailnet = raw.current_tailnet;
+    // Normalize BEFORE falling back: an empty/blank top-level field must not
+    // mask the `CurrentTailnet` value.
     let opt = |s: Option<String>| s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let tailnet_name = opt(tailnet.as_ref().and_then(|t| t.name.clone()));
-    let magic_dns_suffix = opt(raw
-        .magic_dns_suffix
-        .or_else(|| tailnet.as_ref().and_then(|t| t.magic_dns_suffix.clone())));
-    let control_url = opt(raw
-        .control_url
-        .or_else(|| tailnet.and_then(|t| t.control_url)));
+    let magic_dns_suffix = opt(raw.magic_dns_suffix)
+        .or_else(|| opt(tailnet.as_ref().and_then(|t| t.magic_dns_suffix.clone())));
+    let control_url = opt(raw.control_url).or_else(|| opt(tailnet.and_then(|t| t.control_url)));
     Ok(TailnetStatus {
         backend_state,
         version: raw.version.unwrap_or_default(),
@@ -484,17 +540,17 @@ pub fn parse_prefs_control_url(bytes: &str) -> Option<String> {
         config: Option<Box<RawPrefs>>,
     }
     let prefs: RawPrefs = serde_json::from_str(bytes).ok()?;
-    prefs
-        .control_url
-        .or_else(|| prefs.config.and_then(|c| c.control_url))
-        .map(|u| u.trim().to_string())
-        .filter(|u| !u.is_empty())
+    // Normalize before falling back, so a blank top-level `ControlURL` does
+    // not mask the nested `Config.ControlURL`.
+    let norm = |u: Option<String>| u.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+    norm(prefs.control_url).or_else(|| norm(prefs.config.and_then(|c| c.control_url)))
 }
 
 /// Filter candidates for display/promotion: drop offline peers when
 /// `online_only`, and keep only those with a tag matching `tag_filter` (a glob
 /// with `*`; empty ⇒ no tag filter). A candidate matches if ANY of its tags
-/// matches. Never mutates its input.
+/// matches. Never mutates its input; a caller that owns the candidates should
+/// use [`retain_candidates`] instead, which keeps them without cloning.
 pub fn filter_candidates(
     candidates: &[HostCandidate],
     online_only: bool,
@@ -503,10 +559,21 @@ pub fn filter_candidates(
     let pat = tag_filter.trim();
     candidates
         .iter()
-        .filter(|c| !online_only || c.online)
-        .filter(|c| pat.is_empty() || c.tags.iter().any(|t| crate::grants::glob_match(pat, t)))
+        .filter(|c| candidate_passes(c, online_only, pat))
         .cloned()
         .collect()
+}
+
+/// In-place [`filter_candidates`]: the same selection and order, applied to an
+/// owned list, so the kept candidates are moved rather than cloned.
+pub fn retain_candidates(candidates: &mut Vec<HostCandidate>, online_only: bool, tag_filter: &str) {
+    let pat = tag_filter.trim();
+    candidates.retain(|c| candidate_passes(c, online_only, pat));
+}
+
+fn candidate_passes(c: &HostCandidate, online_only: bool, pat: &str) -> bool {
+    (!online_only || c.online)
+        && (pat.is_empty() || c.tags.iter().any(|t| crate::grants::glob_match(pat, t)))
 }
 
 /// How much identifying detail the doctor-probe notes carry. `thegn doctor`
@@ -570,7 +637,12 @@ pub fn probe_summary(
         });
     }
     // The control URL surfaces headscale deployments; honest when unknown.
-    match control_url.map(str::trim).filter(|u| !u.is_empty()) {
+    // The probe's prefs value wins; the status's own URL is the fallback.
+    let control_url = control_url
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .or(status.control_url.as_deref());
+    match control_url {
         Some(url) => notes.push(match detail {
             IdentityDetail::Full => format!("control URL: {url}"),
             IdentityDetail::Redacted => {
@@ -878,6 +950,62 @@ mod tests {
     }
 
     #[test]
+    fn retain_candidates_matches_filter_without_cloning() {
+        let st = parse(TAILSCALE_STATUS);
+        for (online_only, tag) in [(true, ""), (false, ""), (false, "tag:server"), (true, "x*")] {
+            let expected = filter_candidates(&st.peers, online_only, tag);
+            let mut owned = st.peers.clone();
+            let buffers: Vec<(String, *const u8)> = owned
+                .iter()
+                .map(|c| (c.fqdn.clone(), c.fqdn.as_ptr()))
+                .collect();
+            retain_candidates(&mut owned, online_only, tag);
+            assert_eq!(owned, expected, "online_only={online_only} tag={tag:?}");
+            // The kept candidates are the original allocations, moved not cloned.
+            for c in &owned {
+                let (_, ptr) = buffers.iter().find(|(f, _)| *f == c.fqdn).unwrap();
+                assert_eq!(c.fqdn.as_ptr(), *ptr, "{} was reallocated", c.fqdn);
+            }
+        }
+    }
+
+    #[test]
+    fn cap_map_values_are_skipped_not_materialized() {
+        // Only CapMap keys decide the SSH advert; values are syntax-checked and
+        // dropped while parsing instead of becoming a `serde_json::Value` tree.
+        fn keys_only(_: Option<&std::collections::BTreeMap<String, Discard>>) {}
+        let raw: RawPeer = serde_json::from_str(
+            r#"{ "CapMap": { "https://tailscale.com/cap/ssh": [{"a": [1, 2, {"b": null}]}],
+                 "funnel": {"nested": ["x", "y"]} } }"#,
+        )
+        .unwrap();
+        keys_only(raw.cap_map.as_ref());
+        assert_eq!(raw.cap_map.as_ref().map(|m| m.len()), Some(2));
+        assert_eq!(raw.ssh_advert(), SshAdvert::Advertised);
+        // A malformed value is still a parse error, not silently accepted.
+        assert!(serde_json::from_str::<RawPeer>(r#"{ "CapMap": { "k": [1, } }"#).is_err());
+    }
+
+    #[test]
+    fn cap_map_values_keep_full_validation() {
+        let wrap = |v: &str| {
+            format!(
+                r#"{{"BackendState":"Running","Peer":{{"p":{{"HostName":"p","CapMap":{{"https://tailscale.com/cap/ssh":{v}}}}}}}}}"#
+            )
+        };
+        // An unpaired surrogate escape is rejected, as it was with `Value`.
+        assert!(matches!(
+            parse_status_json(&wrap(r#""\uD800""#)),
+            Err(TailnetParseError::Json(_))
+        ));
+        // Excessive nesting hits the recursion limit, as it did with `Value`.
+        let deep = format!("{}{}", "[".repeat(150), "]".repeat(150));
+        assert!(matches!(parse_status_json(&wrap(&deep)), Err(TailnetParseError::Json(_))));
+        // A well-formed value still parses.
+        assert!(parse_status_json(&wrap(r#"[{"a":[1,"x",null,true,1.5]}]"#)).is_ok());
+    }
+
+    #[test]
     fn promotion_is_credential_free() {
         let st = parse(TAILSCALE_STATUS);
         let nuc = st.peers.iter().find(|p| p.name == "nuc").unwrap();
@@ -918,6 +1046,60 @@ mod tests {
         assert!(nuc.matches("nuc.tail9a1b2.ts.net"));
         assert!(nuc.matches("  nuc.tail9a1b2.ts.net  "));
         assert!(!nuc.matches("pixel"));
+    }
+
+    #[test]
+    fn candidate_matches_fqdn_with_trailing_root_dot() {
+        // `tailscale status` prints DNSName with the root dot; a user pasting
+        // it into `--promote` must still select the candidate.
+        let st = parse(TAILSCALE_STATUS);
+        let nuc = st.peers.iter().find(|p| p.name == "nuc").unwrap();
+        assert!(nuc.matches("nuc.tail9a1b2.ts.net."));
+        assert!(nuc.matches(" NUC.tail9a1b2.ts.net. "));
+        assert!(!nuc.matches("."), "a bare dot names nothing");
+        assert!(!nuc.matches(""), "an empty selector names nothing");
+    }
+
+    #[test]
+    fn blank_top_level_fields_fall_back_to_current_tailnet() {
+        let st = parse(
+            r#"{ "BackendState": "Running", "MagicDNSSuffix": "", "ControlURL": "  ",
+            "CurrentTailnet": { "Name": "t", "MagicDNSSuffix": "tail1.ts.net",
+                                "ControlURL": "https://hs.example.org" } }"#,
+        );
+        assert_eq!(st.magic_dns_suffix.as_deref(), Some("tail1.ts.net"));
+        assert_eq!(st.control_url.as_deref(), Some("https://hs.example.org"));
+    }
+
+    #[test]
+    fn blank_top_level_prefs_control_url_falls_back_to_config() {
+        assert_eq!(
+            parse_prefs_control_url(
+                r#"{"ControlURL":"","Config":{"ControlURL":"https://n.example"}}"#
+            )
+            .as_deref(),
+            Some("https://n.example")
+        );
+    }
+
+    #[test]
+    fn probe_summary_falls_back_to_the_status_control_url() {
+        // Documented: the prefs URL is authoritative, falling back to any URL
+        // the status itself carried (headscale capture carries one).
+        let st = parse(HEADSCALE_STATUS);
+        let (_, notes) = probe_summary(&st, None, IdentityDetail::Full);
+        let flat = notes.join("\n");
+        assert!(
+            flat.contains("control URL: https://headscale.example.com"),
+            "{flat}"
+        );
+        let (_, notes) = probe_summary(&st, Some("https://prefs.example"), IdentityDetail::Full);
+        let flat = notes.join("\n");
+        assert!(
+            flat.contains("control URL: https://prefs.example"),
+            "{flat}"
+        );
+        assert!(!flat.contains("headscale.example.com"), "{flat}");
     }
 
     #[test]

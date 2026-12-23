@@ -389,6 +389,23 @@ pub fn parse_pr_search(json: &str) -> Vec<PrSearchRow> {
     serde_json::from_str(json).unwrap_or_default()
 }
 
+/// RFC 3986 scheme: ALPHA *( ALPHA / DIGIT / `+` / `-` / `.` ).
+fn valid_url_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// True for Windows drive paths (`C:repo` and `C:/repo`), which are local
+/// path syntax rather than SCP's `host:path` form.
+fn is_windows_drive_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 /// Parse `owner/repo` from any git remote URL form: `https://host/owner/repo`,
 /// `ssh://git@host/owner/repo`, or the scp-like `git@host:owner/repo` — with an
 /// optional trailing `.git`. Forge-host agnostic (mirrors [`owner_repo_from_url`]).
@@ -397,9 +414,24 @@ pub fn nwo_from_remote_url(url: &str) -> Option<String> {
     let s = s.strip_suffix(".git").unwrap_or(s);
     // Drop the scheme+host (`scheme://host/…`) or the scp `git@host:` prefix,
     // leaving the `owner/repo[/…]` path.
-    let path = if let Some((_, rest)) = s.split_once("://") {
-        rest.split_once('/').map(|(_, p)| p)?
-    } else if let Some((_, rest)) = s.split_once(':') {
+    // A `file://` URL, a path with a `://` that is not a valid URL scheme (for
+    // example `./mirrors/cache://host/team/app.git`), a Windows drive path, or
+    // a local path with a `/` before the first `:` names no forge repository.
+    let path = if is_windows_drive_path(s) {
+        return None;
+    } else if let Some((scheme, rest)) = s.split_once("://") {
+        if !valid_url_scheme(scheme) || scheme.eq_ignore_ascii_case("file") {
+            return None;
+        }
+        let (host, path) = rest.split_once('/')?;
+        if host.is_empty() {
+            return None;
+        }
+        path
+    } else if let Some((host, rest)) = s.split_once(':')
+        && !host.is_empty()
+        && !host.contains('/')
+    {
         rest
     } else {
         return None;
@@ -719,13 +751,21 @@ pub struct PrDiff {
 }
 
 impl PrDiff {
-    /// Clear line anchors from cached hunks whose headers cannot be parsed.
-    /// Older snapshots may contain counters inherited from the prior hunk.
+    /// Clear cached line anchors that cannot be reproduced from the hunk
+    /// header: malformed headers, and counters that exhausted the `u64` range
+    /// in a cache written before overflow was checked. Uses the same
+    /// advancement rule as `parse_unified_diff`.
     pub(crate) fn clear_malformed_hunk_anchors(&mut self) {
         for hunk in self.files.iter_mut().flat_map(|file| &mut file.hunks) {
-            if parse_hunk_header(&hunk.header).is_none() {
-                for line in &mut hunk.lines {
+            let mut counters = parse_hunk_header(&hunk.header);
+            for line in &mut hunk.lines {
+                let (next, (expected_old, expected_new)) =
+                    advance_hunk_counters(counters, line.kind);
+                counters = next;
+                if expected_old.is_none() {
                     line.old_lineno = None;
+                }
+                if expected_new.is_none() {
                     line.new_lineno = None;
                 }
             }
@@ -771,6 +811,34 @@ pub enum DiffLineKind {
     Context,
     Add,
     Del,
+}
+
+type HunkCounters = Option<(u64, u64)>;
+type LineAnchors = (Option<u64>, Option<u64>);
+
+/// Advance a hunk's `(old, new)` line counters by one body line, returning the
+/// next counters and this line's old/new anchors. A counter at `u64::MAX`
+/// emits its own anchor but cannot advance: the rest of the hunk then carries
+/// no line numbers rather than panicking (debug) or wrapping (release).
+fn advance_hunk_counters(
+    counters: HunkCounters,
+    kind: DiffLineKind,
+) -> (HunkCounters, LineAnchors) {
+    match (kind, counters) {
+        (_, None) => (None, (None, None)),
+        (DiffLineKind::Context, Some((old_no, new_no))) => (
+            old_no.checked_add(1).zip(new_no.checked_add(1)),
+            (Some(old_no), Some(new_no)),
+        ),
+        (DiffLineKind::Add, Some((old_no, new_no))) => (
+            new_no.checked_add(1).map(|next| (old_no, next)),
+            (None, Some(new_no)),
+        ),
+        (DiffLineKind::Del, Some((old_no, new_no))) => (
+            old_no.checked_add(1).map(|next| (next, new_no)),
+            (Some(old_no), None),
+        ),
+    }
 }
 
 /// Parse a unified diff (as printed by `gh pr diff`) into a structured [`PrDiff`],
@@ -868,25 +936,11 @@ pub fn parse_unified_diff(raw: &str) -> PrDiff {
             _ => continue, // `\ No newline at end of file`, stray lines, etc.
         };
         let text = line[1..].to_string();
-        let (old_lineno, new_lineno) = match (kind, counters.as_mut()) {
-            (_, None) => (None, None),
-            (DiffLineKind::Context, Some((old_no, new_no))) => {
-                let pair = (Some(*old_no), Some(*new_no));
-                *old_no += 1;
-                *new_no += 1;
-                pair
-            }
-            (DiffLineKind::Add, Some((_, new_no))) => {
-                let n = Some(*new_no);
-                *new_no += 1;
-                (None, n)
-            }
-            (DiffLineKind::Del, Some((old_no, _))) => {
-                let o = Some(*old_no);
-                *old_no += 1;
-                (o, None)
-            }
-        };
+        // A header near `u64::MAX` must not overflow the counters (a panic in
+        // debug builds, a wrap to 0 in release): once a counter cannot advance,
+        // the rest of the hunk carries no line numbers.
+        let (next, (old_lineno, new_lineno)) = advance_hunk_counters(counters, kind);
+        counters = next;
         hunk.lines.push(DiffLine {
             kind,
             text,
@@ -915,6 +969,15 @@ pub fn parse_unified_diff(raw: &str) -> PrDiff {
 /// paths containing spaces survive — binary/rename-only files emit no `+++`
 /// header to correct a mis-split, so this is the final path for them.
 fn git_header_path(rest: &str) -> String {
+    // A C-quoted new side (`"a/…" "b/…"` or `a/… "b/…"`) is checked first: a
+    // quoted name may itself contain ` b/`. Inside a quoted token `"` is always
+    // escaped, so ` "b/` can only start the new-side token.
+    if rest.ends_with('"')
+        && let Some((_, b)) = rest.rsplit_once(" \"b/")
+        && let Some(path) = unquote_git_path(&format!("\"b/{b}"))
+    {
+        return path.strip_prefix("b/").unwrap_or(&path).to_string();
+    }
     if let Some((_, b)) = rest.rsplit_once(" b/") {
         return b.to_string();
     }
@@ -931,11 +994,88 @@ fn strip_ab(operand: &str) -> Option<String> {
     if path == "/dev/null" {
         return None;
     }
+    let unquoted = path
+        .starts_with('"')
+        .then(|| unquote_git_path(path))
+        .flatten();
+    let path = unquoted.as_deref().unwrap_or(path);
     let p = path
         .strip_prefix("a/")
         .or_else(|| path.strip_prefix("b/"))
         .unwrap_or(path);
     (!p.is_empty()).then(|| p.to_string())
+}
+
+/// Decode one Git C-style quoted path token (`"b/caf\303\251.txt"`). Git
+/// quotes a diff path holding non-ASCII bytes (under the default
+/// `core.quotePath`), control characters, `"` or `\`. `None` when `token` is
+/// not one complete quoted token.
+///
+/// Valid UTF-8 decodes exactly. A pathname whose bytes are not valid UTF-8
+/// cannot be represented in `String`: rather than lossily decoding it onto the
+/// replacement-character spelling of a different file, it becomes a
+/// NUL-prefixed hex spelling. NUL cannot occur in a Git pathname, so the
+/// spelling stays distinct per byte sequence and is not an actionable path.
+fn unquote_git_path(token: &str) -> Option<String> {
+    let bytes = token.strip_prefix('"')?.strip_suffix('"')?.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        i += 1;
+        if byte == b'"' {
+            return None;
+        }
+        if byte != b'\\' {
+            decoded.push(byte);
+            continue;
+        }
+        let escaped = *bytes.get(i)?;
+        i += 1;
+        let value = match escaped {
+            b'"' | b'\\' => escaped,
+            b'a' => 0x07,
+            b'b' => 0x08,
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'v' => 0x0b,
+            b'f' => 0x0c,
+            b'r' => b'\r',
+            // Git always writes three octal digits; a leading 0-3 keeps the
+            // value within one byte.
+            b'0'..=b'3' => {
+                let mut value = escaped - b'0';
+                for _ in 0..2 {
+                    let digit = *bytes.get(i)?;
+                    if !(b'0'..=b'7').contains(&digit) {
+                        return None;
+                    }
+                    value = value * 8 + (digit - b'0');
+                    i += 1;
+                }
+                value
+            }
+            _ => return None,
+        };
+        decoded.push(value);
+    }
+    match std::str::from_utf8(&decoded) {
+        Ok(path) if !path.contains('\0') => Some(path.to_owned()),
+        _ => Some(unrepresentable_path(&decoded)),
+    }
+}
+
+/// Hex-encode pathname bytes behind a leading NUL, a spelling no real Git
+/// pathname can have and therefore not an actionable path for another file.
+fn unrepresentable_path(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(1 + bytes.len() * 2);
+    out.push('\0');
+    for &byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
 }
 
 /// Parse `@@ -old_start[,n] +new_start[,n] @@ …` → `(old_start, new_start)`.
@@ -958,18 +1098,19 @@ fn parse_hunk_header(line: &str) -> Option<(u64, u64)> {
 /// [`PrConversation`]. Accepts either the full `{data:{repository:{pullRequest}}}`
 /// envelope or a bare `pullRequest` object (for tests).
 pub fn parse_conversation(v: &serde_json::Value) -> PrConversation {
-    let pr = v.pointer("/data/repository/pullRequest").unwrap_or(v);
-    let node_array = |ptr: &str| {
+    // Borrow the node lists: every field is copied out by the `*_from_node`
+    // mappers, so cloning whole comment/review bodies first was pure waste.
+    fn node_array<'a>(pr: &'a serde_json::Value, ptr: &str) -> &'a [serde_json::Value] {
         pr.pointer(ptr)
-            .and_then(|n| n.as_array())
-            .cloned()
-            .unwrap_or_default()
-    };
-    let comments = node_array("/comments/nodes")
+            .and_then(serde_json::Value::as_array)
+            .map_or(&[], Vec::as_slice)
+    }
+    let pr = v.pointer("/data/repository/pullRequest").unwrap_or(v);
+    let comments = node_array(pr, "/comments/nodes")
         .iter()
         .map(comment_from_node)
         .collect();
-    let reviews = node_array("/reviews/nodes")
+    let reviews = node_array(pr, "/reviews/nodes")
         .iter()
         .filter_map(review_from_node)
         .collect();
@@ -1194,6 +1335,29 @@ mod tests {
         );
         assert_eq!(nwo_from_remote_url("not a url"), None);
         assert_eq!(nwo_from_remote_url(""), None);
+        // Ports on SSH URLs keep working.
+        assert_eq!(
+            nwo_from_remote_url("ssh://git@ghe.corp.example:2222/org/repo.git").as_deref(),
+            Some("org/repo")
+        );
+    }
+
+    /// A local origin names no forge repository: `file://` URLs and paths
+    /// that Git does not read as scp-like (a `/` before the first `:`).
+    #[test]
+    fn nwo_from_remote_url_rejects_local_origins() {
+        for url in [
+            "file:///srv/git/team/app.git",
+            "FILE://localhost/srv/git/team/app.git",
+            "/srv/git/build-host-1:8/team/app.git",
+            "./mirrors/a:b/app.git",
+            "./mirrors/cache://host/team/app.git",
+            "C:mirrors/team/app.git",
+            "C://host/team/app.git",
+            ":team/app.git",
+        ] {
+            assert_eq!(nwo_from_remote_url(url), None, "{url}");
+        }
     }
 
     #[test]
@@ -1519,6 +1683,157 @@ mod tests {
         );
         // Odd input with no ` b/` falls back to the leading-token behavior.
         assert_eq!(git_header_path("a/only.txt"), "only.txt");
+    }
+
+    /// Git C-quotes non-ASCII (default `core.quotePath`), control-character,
+    /// `"` and `\` paths in `diff --git` and `---`/`+++` headers. The parsed
+    /// path must be the real file name, not the quoted spelling.
+    #[test]
+    fn unified_diff_decodes_c_quoted_paths() {
+        let raw = [
+            r#"diff --git "a/caf\303\251.txt" "b/caf\303\251.txt""#,
+            "index 1111111..2222222 100644",
+            r#"--- "a/caf\303\251.txt""#,
+            r#"+++ "b/caf\303\251.txt""#,
+            "@@ -1 +1 @@",
+            "-old",
+            "+new",
+            r#"diff --git "a/x b/tab\there" "b/x b/tab\there""#,
+            "index 3333333..4444444 100644",
+            "Binary files differ",
+            r#"diff --git a/plain.txt "b/say \"hi\".txt""#,
+            "similarity index 100%",
+            "rename from plain.txt",
+            r#"rename to "say \"hi\".txt""#,
+        ]
+        .join("\n");
+        let diff = parse_unified_diff(&raw);
+        assert_eq!(diff.files.len(), 3);
+        assert_eq!(diff.files[0].path, "café.txt");
+        assert_eq!(diff.files[0].old_path.as_deref(), Some("café.txt"));
+        // No `+++` header: the `diff --git` line is the final path, and a
+        // quoted name containing ` b/` must not be split there.
+        assert_eq!(diff.files[1].path, "x b/tab\there");
+        assert_eq!(diff.files[2].path, "say \"hi\".txt");
+
+        assert_eq!(
+            unquote_git_path(r#""a/\101\\\"""#).as_deref(),
+            Some("a/A\\\"")
+        );
+        // Malformed quoting is not decoded.
+        assert_eq!(unquote_git_path(r#""a/\9""#), None);
+        assert_eq!(unquote_git_path(r#""a/"b""#), None);
+        assert_eq!(unquote_git_path("a/plain"), None);
+        assert_eq!(
+            strip_ab(r#""a/\"broken"#).as_deref(),
+            Some("\"a/\\\"broken")
+        );
+    }
+
+    /// Distinct non-UTF-8 pathnames must not collapse onto the same lossy
+    /// replacement-character spelling (which would let an action or discard
+    /// target another file). Both the file-header-only and `---`/`+++` paths
+    /// keep them distinct and non-actionable.
+    #[test]
+    fn unified_diff_keeps_distinct_non_utf8_paths_non_actionable() {
+        let raw = [
+            r#"diff --git "a/bad\377.rs" "b/bad\377.rs""#,
+            "index 1111111..2222222 100644",
+            "Binary files differ",
+            r#"diff --git "a/bad\357\277\275.rs" "b/bad\357\277\275.rs""#,
+            "index 3333333..4444444 100644",
+            "Binary files differ",
+            r#"diff --git "a/bad\377.rs" "b/bad\377.rs""#,
+            "index 5555555..6666666 100644",
+            r#"--- "a/bad\377.rs""#,
+            r#"+++ "b/bad\377.rs""#,
+            "@@ -1 +1 @@",
+            "-old",
+            "+new",
+            r#"diff --git "a/bad\357\277\275.rs" "b/bad\357\277\275.rs""#,
+            "index 7777777..8888888 100644",
+            r#"--- "a/bad\357\277\275.rs""#,
+            r#"+++ "b/bad\357\277\275.rs""#,
+            "@@ -1 +1 @@",
+            "-old",
+            "+new",
+        ]
+        .join("\n");
+        let diff = parse_unified_diff(&raw);
+        assert_eq!(diff.files.len(), 4);
+        let header_ff = &diff.files[0].path;
+        let header_replacement = &diff.files[1].path;
+        let body_ff = &diff.files[2].path;
+        let body_replacement = &diff.files[3].path;
+        assert_eq!(header_ff, body_ff);
+        assert_eq!(header_replacement, body_replacement);
+        assert_ne!(header_ff, header_replacement);
+        for path in [header_ff, header_replacement] {
+            assert_ne!(path, "bad\u{fffd}.rs");
+            assert!(path.starts_with('\0'), "non-actionable: {path:?}");
+        }
+        for file in &diff.files[2..] {
+            assert!(
+                file.old_path
+                    .as_deref()
+                    .is_some_and(|path| path.starts_with('\0')),
+                "{file:?}"
+            );
+        }
+        let ff = unquote_git_path(r#""a/bad\377.rs""#).unwrap();
+        let replacement = unquote_git_path(r#""a/bad\357\277\275.rs""#).unwrap();
+        assert_ne!(ff, replacement);
+        assert!(ff.starts_with('\0'));
+        assert!(replacement.starts_with('\0'));
+    }
+
+    /// A hunk header at the top of the `u64` range must not overflow the line
+    /// counters (a debug-build panic on provider-supplied diff text).
+    #[test]
+    fn unified_diff_hunk_start_at_u64_max_does_not_overflow() {
+        let max = u64::MAX;
+        let raw = [
+            "diff --git a/f.rs b/f.rs",
+            "--- a/f.rs",
+            "+++ b/f.rs",
+            &format!("@@ -{max} +{max} @@"),
+            " ctx",
+            " ctx2",
+            "+add",
+            "-del",
+        ]
+        .join("\n");
+        let diff = parse_unified_diff(&raw);
+        let lines = &diff.files[0].hunks[0].lines;
+        assert_eq!(lines.len(), 4);
+        assert_eq!(
+            (lines[0].old_lineno, lines[0].new_lineno),
+            (Some(max), Some(max))
+        );
+        for line in &lines[1..] {
+            assert_eq!((line.old_lineno, line.new_lineno), (None, None), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn unified_diff_add_and_del_at_u64_max_do_not_overflow() {
+        let max = u64::MAX;
+        for (body, expected) in [
+            (["+a", "+b"], [(None, Some(max)), (None, None)]),
+            (["-a", "-b"], [(Some(max), None), (None, None)]),
+        ] {
+            let raw = format!(
+                "diff --git a/f b/f\n@@ -{max} +{max} @@\n{}\n{}\n",
+                body[0], body[1]
+            );
+            let diff = parse_unified_diff(&raw);
+            let got: Vec<_> = diff.files[0].hunks[0]
+                .lines
+                .iter()
+                .map(|line| (line.old_lineno, line.new_lineno))
+                .collect();
+            assert_eq!(got, expected.to_vec(), "{body:?}");
+        }
     }
 
     #[test]

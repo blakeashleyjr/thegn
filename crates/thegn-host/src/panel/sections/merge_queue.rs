@@ -50,11 +50,44 @@ fn unknown_status_glyph() -> Seg {
     seg(hue(Hue::Red), crate::caps::active_glyphs().attention)
 }
 
+/// Indices into `model.panel.merge_queue` of the rows the section shows: all
+/// of them, or only the selected pipeline lane's worktrees. The renderer, the
+/// cursor-list length, and the action keys all read this one list, so the row
+/// a key acts on is the row under the highlighted cursor.
+pub(crate) fn visible_indices(model: &crate::chrome::FrameModel, lane: Option<&str>) -> Vec<usize> {
+    let paths = super::pipeline::lane_worktree_paths(model, lane);
+    model
+        .panel
+        .merge_queue
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            paths.as_ref().is_none_or(|paths| {
+                paths.contains(&crate::sidebar_pipeline::path_identity(&row.worktree))
+            })
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The queue row under visible cursor position `cursor`, honouring the
+/// selected pipeline lane (see [`visible_indices`]).
+pub(crate) fn row_at_cursor<'a>(
+    model: &'a crate::chrome::FrameModel,
+    lane: Option<&str>,
+    cursor: usize,
+) -> Option<&'a thegn_core::db::MergeQueueRow> {
+    visible_indices(model, lane)
+        .get(cursor)
+        .and_then(|&i| model.panel.merge_queue.get(i))
+}
+
 pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
-    let mut rows = ctx.model.panel.merge_queue.clone();
-    if let Some(paths) = super::pipeline::selected_worktree_paths(ctx) {
-        rows.retain(|row| paths.contains(&crate::sidebar_pipeline::path_identity(&row.worktree)));
-    }
+    let rows: Vec<thegn_core::db::MergeQueueRow> =
+        visible_indices(ctx.model, ctx.pipeline_lane.as_deref())
+            .into_iter()
+            .map(|i| ctx.model.panel.merge_queue[i].clone())
+            .collect();
     let scope_tail = if crate::panel::scope::merge_all() {
         "merge queue empty (all projects)"
     } else {
@@ -117,7 +150,7 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
         // "landed", which the ✓ glyph already conveys.
         let right = right_label(r);
         // Each queue row carries a `Row` hit so the enumerate index lines up
-        // with `ui.cursor` and with `model.panel.merge_queue`.
+        // with `ui.cursor` and with `row_at_cursor` (the lane-scoped list).
         out.push(
             PanelRow::plain(Line::split(left, vec![seg(g2(), right)]))
                 .with_hit(PanelHit::Row(Section::MergeQueue, i)),
@@ -786,5 +819,120 @@ mod claim_tests {
         let live = claim("claimed_no_child", Some(70_000), Some("test-drain"));
         let chip = row_claim_chip(Some(&live), 10_000).unwrap();
         assert_eq!(chip.text, "claimed");
+    }
+}
+
+#[cfg(test)]
+mod lane_scope_tests {
+    use super::*;
+
+    fn queue_row(worktree: &str, branch: &str) -> thegn_core::db::MergeQueueRow {
+        thegn_core::db::MergeQueueRow {
+            worktree: worktree.into(),
+            branch: branch.into(),
+            target_branch: "main".into(),
+            status: "queued".into(),
+            queued_at: 1,
+            updated_at: 1,
+            result_oid: None,
+            conflict_paths: None,
+            error_detail: None,
+            location: String::new(),
+            agent_attempts: 0,
+            isolated: false,
+        }
+    }
+
+    /// Two queued branches; the only pipeline lane (`THE-1`) owns the second.
+    fn lane_model() -> crate::chrome::FrameModel {
+        let mut model = crate::chrome::FrameModel::default();
+        model.panel.merge_queue = vec![
+            queue_row("/wt/a", "branch-a"),
+            queue_row("/wt/b", "branch-b"),
+        ];
+        model.dispatches.rows = vec![thegn_core::issue::AgentDispatch {
+            id: 1,
+            issue_id: "THE-1".to_string(),
+            worktree_path: "/wt/b".to_string(),
+            agent_name: "worker".to_string(),
+            dispatched_at_ms: 1_000,
+            status: thegn_core::issue::AgentDispatchStatus::Running,
+            stage: Some("code".to_string()),
+            parent_id: None,
+            session_id: None,
+            artifact_path: None,
+            note: None,
+            chunk_path: None,
+            report: None,
+            exit_code: None,
+            exited_at_ms: None,
+        }];
+        model.dispatches.lanes = crate::sidebar_pipeline::lanes(&model.dispatches.rows);
+        model
+    }
+
+    fn row_text(line: &Line) -> String {
+        match line {
+            Line::Segs(parts) => parts.iter().map(|part| part.text.as_str()).collect(),
+            Line::Split { l, r } | Line::SplitMinLeft { l, r, .. } => l
+                .iter()
+                .chain(r.iter())
+                .map(|part| part.text.as_str())
+                .collect(),
+            Line::Blank | Line::Fill { .. } => String::new(),
+        }
+    }
+
+    /// Regression: with a lane selected the section shows only that lane's
+    /// rows, but the action keys indexed the UNFILTERED queue, so `x`/`l` on
+    /// the highlighted `branch-b` (visible row 0) acted on `branch-a`.
+    #[test]
+    fn lane_scoped_cursor_resolves_to_the_highlighted_row() {
+        let model = lane_model();
+        let lane = Some("THE-1");
+        assert_eq!(visible_indices(&model, lane), vec![1]);
+        let row = row_at_cursor(&model, lane, 0).expect("lane row at cursor 0");
+        assert_eq!(row.branch, "branch-b");
+        assert!(row_at_cursor(&model, lane, 1).is_none());
+
+        let ui = crate::panel::PanelUi {
+            open: Section::MergeQueue,
+            ..Default::default()
+        };
+        let ctx = SectionCtx {
+            pipeline_lane: lane.map(str::to_string),
+            model: &model,
+            ui: &ui,
+            cols: 80,
+            rows: 30,
+        };
+        let rendered = content(&ctx);
+        let hit_row = rendered
+            .iter()
+            .find(|r| r.hit == Some(PanelHit::Row(Section::MergeQueue, 0)))
+            .expect("visible row 0 has a cursor hit");
+        assert!(row_text(&hit_row.line).contains("branch-b"));
+        assert_eq!(
+            super::super::list_len(Section::MergeQueue, &ctx),
+            Some(1),
+            "cursor list length must match the lane-scoped rows"
+        );
+    }
+
+    #[test]
+    fn no_lane_keeps_every_row_in_queue_order() {
+        let model = lane_model();
+        assert_eq!(visible_indices(&model, None), vec![0, 1]);
+        assert_eq!(
+            row_at_cursor(&model, None, 1).map(|r| r.branch.as_str()),
+            Some("branch-b")
+        );
+    }
+
+    #[test]
+    fn a_vanished_lane_scopes_to_nothing() {
+        let model = lane_model();
+        assert!(visible_indices(&model, Some("THE-404")).is_empty());
+        assert!(row_at_cursor(&model, Some("THE-404"), 0).is_none());
     }
 }

@@ -520,12 +520,20 @@ impl ControlStore for Db {
     }
 
     fn put_pairing(&self, row: &PairingRow) -> Result<()> {
-        self.conn().execute(
+        // A child token must not be persisted after its pairing code was
+        // revoked: a concurrent redeem can finish between the code's atomic
+        // consume and this insert, after the revocation cascade has already
+        // run. The guard is part of the insert so the two statements cannot
+        // interleave across processes.
+        let changed = self.conn().execute(
             "INSERT OR REPLACE INTO pairings \
              (pairing_id, kind, token_hash, scope, label, parent_id, \
               created_at, expires_at, redeemed_at, approved_at, revoked_at, \
               device_kind, device_policy, bound_peer, allow_topics) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15 \
+             WHERE NOT EXISTS (SELECT 1 FROM pairings parent \
+               WHERE parent.pairing_id = ?6 AND parent.kind = 'code' \
+                 AND parent.revoked_at IS NOT NULL)",
             params![
                 row.pairing_id,
                 row.kind,
@@ -544,6 +552,10 @@ impl ControlStore for Db {
                 serde_json::to_string(&row.allow_topics).unwrap_or_else(|_| "[]".into())
             ],
         )?;
+        anyhow::ensure!(
+            changed > 0,
+            "cannot persist a pairing whose code parent is revoked"
+        );
         Ok(())
     }
 
@@ -574,7 +586,10 @@ impl ControlStore for Db {
                 &format!(
                     "SELECT {PAIRING_COLS} FROM pairings \
                      WHERE pairing_id = ?1 AND kind = 'token' AND approved_at IS NULL \
-                       AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2)"
+                       AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2) \
+                       AND NOT EXISTS (SELECT 1 FROM pairings parent \
+                         WHERE parent.pairing_id = pairings.parent_id \
+                           AND parent.kind = 'code' AND parent.revoked_at IS NOT NULL)"
                 ),
                 params![pairing_id, now_ms],
                 pairing_row,
@@ -603,7 +618,10 @@ impl ControlStore for Db {
                     "SELECT {PAIRING_COLS} FROM pairings \
                      WHERE pairing_id = ?1 AND kind = 'token' AND revoked_at IS NULL \
                        AND approved_at IS NOT NULL \
-                       AND (expires_at IS NULL OR expires_at > ?2)"
+                       AND (expires_at IS NULL OR expires_at > ?2) \
+                       AND NOT EXISTS (SELECT 1 FROM pairings parent \
+                         WHERE parent.pairing_id = pairings.parent_id \
+                           AND parent.kind = 'code' AND parent.revoked_at IS NOT NULL)"
                 ),
                 params![pairing_id, now_ms],
                 pairing_row,
@@ -637,7 +655,10 @@ impl ControlStore for Db {
             "UPDATE pairings SET approved_at = ?2 \
              WHERE pairing_id = ?1 AND kind = 'token' \
                AND approved_at IS NULL AND revoked_at IS NULL \
-               AND (expires_at IS NULL OR expires_at > ?2)",
+               AND (expires_at IS NULL OR expires_at > ?2) \
+               AND NOT EXISTS (SELECT 1 FROM pairings parent \
+                 WHERE parent.pairing_id = pairings.parent_id \
+                   AND parent.kind = 'code' AND parent.revoked_at IS NOT NULL)",
             params![pairing_id, now_ms],
         )?;
         Ok(changed > 0)
@@ -675,6 +696,8 @@ impl ControlStore for Db {
               state = excluded.state, updated_at = excluded.updated_at \
              WHERE owner = excluded.owner AND worktree = excluded.worktree \
                AND generation = excluded.generation \
+               AND predecessor_pairing_id IS excluded.predecessor_pairing_id \
+               AND successor_pairing_id IS excluded.successor_pairing_id \
                AND (state = excluded.state \
                  OR (state = 'pending' AND excluded.state = 'verified') \
                  OR (state IN ('verified', 'active') AND excluded.state = 'retiring') \
@@ -808,7 +831,8 @@ impl IdempotencyStore for Db {
         let IdempotencyState::Done(response) = &row.state else {
             return Ok(false);
         };
-        let capped = StoredResponse::capped(
+        let capped = StoredResponse::for_capability(
+            &row.capability,
             response.status,
             response.code.clone(),
             response.body.clone(),
@@ -1093,6 +1117,34 @@ mod tests {
             "status survives: a replay is `already_applied`"
         );
         assert!(stored("key-1").body.is_some(), "only as many as needed");
+    }
+
+    #[test]
+    fn idempotency_store_never_persists_uncacheable_reply_bodies() {
+        let db = Db::open_memory().unwrap();
+        let mut row = idem_record("key-secret", IdempotencyState::InFlight);
+        row.capability = "pairings.issue".into();
+        assert!(db.insert_idempotency_if_absent(&row).unwrap());
+        let mut done = row.clone();
+        done.state = IdempotencyState::Done(StoredResponse::capped(
+            200,
+            Some("tgp1_secret".into()),
+            Some(br#"{"code":"tgp1_secret"}"#.to_vec()),
+        ));
+        assert!(db.complete_idempotency(&done, 200).unwrap());
+        let stored = db.idempotency_record(&row.identity).unwrap().unwrap();
+        let IdempotencyState::Done(response) = stored.state else {
+            panic!("completed response must remain done")
+        };
+        assert!(
+            response.body.is_none(),
+            "secret-bearing capability replies must not be stored"
+        );
+        assert!(
+            response.code.is_none(),
+            "secret-bearing reply metadata must not be stored"
+        );
+        assert!(response.truncated);
     }
 
     #[test]
@@ -1389,6 +1441,30 @@ mod tests {
     }
 
     #[test]
+    fn route_rotation_progress_rejects_rewritten_pairing_bindings() {
+        let db = Db::open_memory().unwrap();
+        let pending = RouteCredentialRotation {
+            operation_id: "pairing-public-id".into(),
+            owner: "owner-label".into(),
+            worktree: "/worktree/a".into(),
+            generation: "generation-1".into(),
+            predecessor_pairing_id: Some("prior-public-id".into()),
+            successor_pairing_id: Some("pairing-public-id".into()),
+            state: RouteCredentialState::Pending,
+            updated_at: 10,
+        };
+        db.put_route_credential_rotation(&pending).unwrap();
+
+        let mut rewritten_successor = pending.clone();
+        rewritten_successor.successor_pairing_id = Some("other-public-id".into());
+        assert!(db.put_route_credential_rotation(&rewritten_successor).is_err());
+        let mut rewritten_predecessor = pending.clone();
+        rewritten_predecessor.predecessor_pairing_id = None;
+        assert!(db.put_route_credential_rotation(&rewritten_predecessor).is_err());
+        assert_eq!(db.route_credential_rotations().unwrap(), vec![pending]);
+    }
+
+    #[test]
     fn daemon_registry_round_trip_and_heartbeat() {
         let db = Db::open_memory().unwrap();
         db.put_daemon(&daemon("d1", "/state/a", 5_000)).unwrap();
@@ -1599,6 +1675,46 @@ mod tests {
         db.revoke_pairing("code-parent", 2_000).unwrap();
         assert!(db.pairing_for_auth("token-child", 2_001).unwrap().is_none());
         assert_eq!(db.pending_pairing("token-child", 2_001).unwrap(), None);
+    }
+
+    #[test]
+    fn revoked_code_blocks_late_child_tokens_and_their_authorization() {
+        let db = Db::open_memory().unwrap();
+        let code = pairing("code-race", "code", "hash-code", Some(9_000));
+        db.put_pairing(&code).unwrap();
+        assert!(db.redeem_pairing_code("code-race", 2_000).unwrap().is_some());
+        assert!(db.revoke_pairing("code-race", 2_100).unwrap());
+
+        // A redeem racing a revoke can mint after the cascade already ran;
+        // the write boundary refuses the late child atomically.
+        let mut late = pairing("tok-late", "token", "hash-late", Some(9_000));
+        late.parent_id = Some("code-race".into());
+        late.approved_at = Some(2_200);
+        assert!(db.put_pairing(&late).is_err());
+        assert!(db.pairing_by_id("tok-late").unwrap().is_none());
+
+        // Pre-existing rows that slipped past the cascade are still refused
+        // at auth and approval time.
+        {
+            let conn = db.conn();
+            conn.execute(
+                "INSERT INTO pairings (pairing_id, kind, token_hash, scope, parent_id, \
+                 created_at, approved_at) VALUES ('tok-stale', 'token', 'hash-stale', \
+                 'read', 'code-race', 1_000, 1_500)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pairings (pairing_id, kind, token_hash, scope, parent_id, \
+                 created_at, approved_at) VALUES ('tok-pending', 'token', 'hash-pending', \
+                 'read', 'code-race', 1_000, NULL)",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(db.pairing_for_auth("tok-stale", 3_000).unwrap().is_none());
+        assert!(db.pending_pairing("tok-pending", 3_000).unwrap().is_none());
+        assert!(!db.approve_pairing("tok-pending", 3_000).unwrap());
     }
 
     #[test]
@@ -1864,16 +1980,19 @@ mod tests {
         for (query, expected) in [
             (
                 "pending_pairing",
-                "SEARCH pairings USING INDEX sqlite_autoindex_pairings_1",
+                vec![
+                    "SEARCH pairings USING INDEX sqlite_autoindex_pairings_1",
+                    "SEARCH parent USING INDEX sqlite_autoindex_pairings_1",
+                ],
             ),
             (
                 "pairing_code",
-                "SEARCH pairings USING INDEX sqlite_autoindex_pairings_1",
+                vec!["SEARCH pairings USING INDEX sqlite_autoindex_pairings_1"],
             ),
         ] {
             let sql = match query {
                 "pending_pairing" => format!(
-                    "SELECT {PAIRING_COLS} FROM pairings WHERE pairing_id = ?1 AND kind = 'token' AND approved_at IS NULL AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2)"
+                    "SELECT {PAIRING_COLS} FROM pairings WHERE pairing_id = ?1 AND kind = 'token' AND approved_at IS NULL AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2) AND NOT EXISTS (SELECT 1 FROM pairings parent WHERE parent.pairing_id = pairings.parent_id AND parent.kind = 'code' AND parent.revoked_at IS NOT NULL)"
                 ),
                 _ => format!(
                     "SELECT {PAIRING_COLS} FROM pairings WHERE pairing_id = ?1 AND kind = 'code'"
@@ -1884,12 +2003,21 @@ mod tests {
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .unwrap();
             let details = if query == "pending_pairing" {
-                stmt.query_row(params!["pending", 2_000_i64], |row| row.get::<_, String>(3))
+                stmt.query_map(params!["pending", 2_000_i64], |row| row.get::<_, String>(3))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap()
+                    .join("\n")
             } else {
-                stmt.query_row(params!["code"], |row| row.get::<_, String>(3))
+                stmt.query_map(params!["code"], |row| row.get::<_, String>(3))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap()
+                    .join("\n")
+            };
+            for wanted in expected {
+                assert!(details.contains(wanted), "{query}: {details}");
             }
-            .unwrap();
-            assert!(details.contains(expected), "{query}: {details}");
         }
     }
 

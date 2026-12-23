@@ -198,6 +198,25 @@ fn spawn_writer_shared(open: impl Fn() -> anyhow::Result<Shared> + Send + 'stati
     Writer { tx, state }
 }
 
+/// Spawn a replacement writer for a disconnected channel, preserving the
+/// session's accumulated loss totals while keeping the new writer's queue
+/// reservations and pending slots scoped to its own state.
+fn spawn_writer_replacing(
+    previous: &Writer,
+    open: impl Fn() -> anyhow::Result<Shared> + Send + 'static,
+) -> Writer {
+    let replacement = spawn_writer_shared(open);
+    replacement
+        .state
+        .dropped
+        .store(previous.state.dropped.load(Ordering::Relaxed), Ordering::Relaxed);
+    replacement.state.critical_lost.store(
+        previous.state.critical_lost.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
+    replacement
+}
+
 /// Spawn the writer thread with a connection opener and return its send handle.
 /// Split from [`writer`] so tests can drive [`run`] with an isolated DB.
 #[cfg(test)]
@@ -436,7 +455,8 @@ fn enqueue_recovering(
         Ok(accepted) => return accepted,
         Err(job) => job,
     };
-    *writer = spawn_writer_shared(open);
+    let replacement = spawn_writer_replacing(writer, open);
+    *writer = replacement;
     match enqueue_job(writer, job) {
         Ok(accepted) => accepted,
         Err(_job) => {
@@ -449,14 +469,16 @@ fn enqueue_recovering(
 
 /// Queue required resurrection/removal state. Critical jobs bypass the
 /// best-effort cap and are never evicted while a DB open is unavailable.
+/// Like `persist`, a disconnected writer is restarted and the write retried
+/// before the write is counted as lost.
 pub(crate) fn persist_critical(job: impl FnOnce(&Db) + Send + 'static) {
-    let writer = writer();
-    persist_critical_for(&writer, job);
+    persist_critical_reported(job);
 }
 
 /// Queue a critical job and report whether the writer accepted it.
 pub(crate) fn persist_critical_reported(job: impl FnOnce(&Db) + Send + 'static) -> bool {
-    persist_critical_for(&writer(), job)
+    let mut writer = writer();
+    persist_critical_recovering(&mut writer, Box::new(job), shared_connection)
 }
 
 #[cfg(test)]
@@ -473,18 +495,47 @@ pub(crate) fn persist_critical_to_closed_writer_for_test(
 }
 
 fn persist_critical_for(writer: &Writer, job: impl FnOnce(&Db) + Send + 'static) -> bool {
+    match send_critical(writer, Box::new(job)) {
+        Ok(()) => true,
+        Err(_job) => {
+            writer.state.critical_lost.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!("db-writer stopped before critical write could be queued");
+            notify_drop_target("A required database write was lost");
+            false
+        }
+    }
+}
+
+/// Send a critical job, handing it back if the writer thread is gone.
+fn send_critical(writer: &Writer, job: Job) -> Result<(), Job> {
     writer.state.depth.fetch_add(1, Ordering::AcqRel);
     if let Err(error) = writer.tx.send(Msg::RunCritical(QueuedJob {
-        job: Box::new(job),
+        job,
         critical: true,
     })) {
         writer.state.depth.fetch_sub(1, Ordering::AcqRel);
-        writer.state.critical_lost.fetch_add(1, Ordering::Relaxed);
-        tracing::warn!(%error, "db-writer stopped before critical write could be queued");
-        notify_drop_target("A required database write was lost");
-        return false;
+        return match error.0 {
+            Msg::RunCritical(queued) => Err(queued.job),
+            _ => unreachable!("send_critical sent a RunCritical message"),
+        };
     }
-    true
+    Ok(())
+}
+
+/// `enqueue_recovering` for critical jobs: a stopped writer is restarted
+/// once and the job resent before it is counted as a required-write loss.
+fn persist_critical_recovering(
+    writer: &mut Writer,
+    job: Job,
+    open: impl Fn() -> anyhow::Result<Shared> + Send + 'static,
+) -> bool {
+    let job = match send_critical(writer, job) {
+        Ok(()) => return true,
+        Err(job) => job,
+    };
+    let replacement = spawn_writer_replacing(writer, open);
+    *writer = replacement;
+    persist_critical_for(writer, job)
 }
 
 fn drain_retained(
@@ -675,10 +726,13 @@ pub(crate) fn shutdown_notice(flush: &ShutdownFlush) -> Option<String> {
         ));
     }
     let mut details = Vec::new();
-    if !flush.writer_gone {
-        details.push(format!("{} write(s) still pending", flush.pending));
-    } else if flush.pending > 0 {
-        details.push(format!("{} queued write(s) not written", flush.pending));
+    // A drained flush has nothing pending; only earlier losses remain.
+    if !flush.drained {
+        if !flush.writer_gone {
+            details.push(format!("{} write(s) still pending", flush.pending));
+        } else if flush.pending > 0 {
+            details.push(format!("{} queued write(s) not written", flush.pending));
+        }
     }
     if flush.dropped > 0 {
         details.push(format!("{} write(s) dropped", flush.dropped));
@@ -686,7 +740,9 @@ pub(crate) fn shutdown_notice(flush: &ShutdownFlush) -> Option<String> {
     if flush.critical_lost > 0 {
         details.push(format!("{} required write(s) lost", flush.critical_lost));
     }
-    let headline = if flush.writer_gone {
+    let headline = if flush.drained {
+        "thegn: database writes were lost this session"
+    } else if flush.writer_gone {
         "thegn: database writer unavailable at shutdown"
     } else {
         "thegn: database shutdown flush incomplete"
@@ -765,6 +821,8 @@ mod tests {
             state: Arc::new(QueueState::default()),
         };
         let open_path = path.clone();
+        assert!(!enqueue(&writer, |_db| {}));
+        assert_eq!(writer.state.dropped.load(Ordering::Relaxed), 1);
 
         assert!(enqueue_recovering(
             &mut writer,
@@ -775,9 +833,62 @@ mod tests {
         ));
         barrier(&writer);
 
+        assert_eq!(writer.state.dropped.load(Ordering::Relaxed), 1);
+        let shutdown = shutdown_flush_for(&writer, Duration::from_secs(5));
+        assert!(shutdown.drained);
+        assert_eq!(shutdown.dropped, 1);
+        assert_eq!(
+            shutdown_notice(&shutdown).as_deref(),
+            Some("thegn: 1 best-effort database write(s) were dropped this session")
+        );
+
         let db = Db::open_at(&path).unwrap();
         assert_eq!(
             db.get_ui_state("t", "recovered").unwrap().as_deref(),
+            Some("yes")
+        );
+    }
+
+    /// A critical write to a stopped writer thread restarts it, exactly as a
+    /// best-effort `persist` does, instead of being reported lost while the
+    /// next best-effort write would have recovered.
+    #[test]
+    fn critical_write_restarts_a_closed_writer_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("critical-recovered.db");
+        let (tx, rx) = channel();
+        drop(rx);
+        let mut writer = Writer {
+            tx,
+            state: Arc::new(QueueState::default()),
+        };
+        let open_path = path.clone();
+        assert!(!persist_critical_for(&writer, |_db| {}));
+        assert_eq!(writer.state.critical_lost.load(Ordering::Relaxed), 1);
+
+        assert!(persist_critical_recovering(
+            &mut writer,
+            Box::new(|db| {
+                db.set_ui_state("t", "critical-recovered", "yes").unwrap();
+            }),
+            move || Db::open_at(&open_path).map(|db| Arc::new(Mutex::new(db))),
+        ));
+        barrier(&writer);
+
+        assert_eq!(writer.state.critical_lost.load(Ordering::Relaxed), 1);
+        let shutdown = shutdown_flush_for(&writer, Duration::from_secs(5));
+        assert!(shutdown.drained);
+        assert_eq!(shutdown.critical_lost, 1);
+        assert!(
+            shutdown_notice(&shutdown)
+                .unwrap()
+                .contains("1 required write(s) lost")
+        );
+        let db = Db::open_at(&path).unwrap();
+        assert_eq!(
+            db.get_ui_state("t", "critical-recovered")
+                .unwrap()
+                .as_deref(),
             Some("yes")
         );
     }
@@ -1034,6 +1145,28 @@ mod tests {
             dropped,
             "thegn: 2 best-effort database write(s) were dropped this session"
         );
+    }
+
+    /// A flush that fully drained must not call itself incomplete or claim
+    /// "0 write(s) still pending" just because a required write was lost
+    /// earlier in the session (e.g. a critical job panicked).
+    #[test]
+    fn drained_flush_with_critical_loss_is_not_reported_incomplete() {
+        let notice = shutdown_notice(&ShutdownFlush {
+            drained: true,
+            writer_gone: false,
+            pending: 0,
+            dropped: 2,
+            critical_lost: 1,
+        })
+        .unwrap();
+        assert_eq!(
+            notice,
+            "thegn: database writes were lost this session \
+             (2 write(s) dropped, 1 required write(s) lost)"
+        );
+        assert!(!notice.contains("still pending"));
+        assert!(!notice.contains("incomplete"));
     }
 
     #[test]

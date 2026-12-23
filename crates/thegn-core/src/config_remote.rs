@@ -73,7 +73,9 @@ pub struct RemoteConfig {
     /// ssh `ConnectTimeout` (seconds).
     #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
     pub connect_timeout_secs: u32,
-    /// ssh `ControlPersist` — idle ControlMaster lifetime (seconds).
+    /// ssh `ControlPersist` — idle ControlMaster lifetime (seconds). `0` is
+    /// clamped to `1` because ssh treats `ControlPersist=0` as indefinite
+    /// persistence.
     #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
     pub control_persist_secs: u32,
     /// Kernel-level `TCPKeepAlive` alongside the application probes.
@@ -110,13 +112,15 @@ impl Default for RemoteConfig {
 }
 
 impl RemoteConfig {
-    /// The ssh tuning this config resolves to.
+    /// The ssh tuning this config resolves to. `control_persist_secs = 0` is
+    /// raised to one second: ssh reads `ControlPersist=0` as "keep the master
+    /// in the background indefinitely", the opposite of the shortest lifetime.
     pub fn ssh_tune(&self) -> crate::remote_tune::SshTune {
         crate::remote_tune::SshTune {
             keepalive_interval_secs: self.keepalive_interval_secs,
             keepalive_count_max: self.keepalive_count_max.max(1),
             connect_timeout_secs: self.connect_timeout_secs.max(1),
-            control_persist_secs: self.control_persist_secs,
+            control_persist_secs: self.control_persist_secs.max(1),
             tcp_keepalive: self.tcp_keepalive,
         }
     }
@@ -175,6 +179,22 @@ mod tests {
         let p = rc.control_plane_policy();
         assert_eq!(p.max_attempts, 1);
         assert_eq!(p.max_delay_ms, 1000, "ceiling never below base");
+    }
+
+    #[test]
+    fn zero_control_persist_never_reaches_ssh_as_indefinite() {
+        // ssh treats `ControlPersist=0` as "persist forever", so a configured
+        // zero lifetime would leak a background master per host.
+        let rc = RemoteConfig {
+            control_persist_secs: 0,
+            ..RemoteConfig::default()
+        };
+        assert_eq!(rc.ssh_tune().control_persist_secs, 1);
+        let rc = RemoteConfig {
+            control_persist_secs: 45,
+            ..RemoteConfig::default()
+        };
+        assert_eq!(rc.ssh_tune().control_persist_secs, 45);
     }
 
     #[test]

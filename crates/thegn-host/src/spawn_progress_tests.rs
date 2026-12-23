@@ -302,7 +302,7 @@ fn fork_one(
             &[(3, spec)],
             center,
             &[],
-            None,
+            crate::provider_route::ProviderPaneRoutes::default(),
         )
         .expect("fork");
 }

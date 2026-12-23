@@ -181,7 +181,8 @@ Connection reuse SHALL be keyed by endpoint and effective connector settings.
 SSH ControlMaster MAY be used only when supported by the selected SSH binary;
 otherwise the connector SHALL use a supported independent connection or the
 thegn mux. The mux SHALL use wire version 2, bounded frames, and bounded
-per-channel flow control. OPEN MAY be optimistic, but the open reply SHALL
+per-channel flow control with an initial window of 65536 bytes (64 KiB). OPEN
+MAY be optimistic, but the open reply SHALL
 confirm whether the request was honoured. Latency statements SHALL be advisory
 and tied to recorded measurements.
 

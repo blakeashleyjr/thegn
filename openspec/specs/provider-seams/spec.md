@@ -228,10 +228,15 @@ The Jira issue adapter SHALL verify title and status mutations against the
 final fetched issue. When no transition matches, it SHALL skip the transition
 POST; a valid refresh showing another status category SHALL report status as
 unapplied, while an already-matching category SHALL count as successful. A
-failed refresh SHALL preserve its typed error, and a successful title PUT
-followed by an inconclusive refresh SHALL report title as applied and status
-as unverified. A valid refresh SHALL report each requested field independently,
-including an unapplied status and an unverified title when both disagree.
+definitive transition rejection (HTTP 400, 404, 409, 422, or an authentication
+or permission denial such as HTTP 403) SHALL skip the final refresh and return
+that rejection immediately; if a preceding title PUT was applied, the patch
+SHALL report title as applied and status as unapplied with the rejection as
+the source. A failed refresh SHALL preserve its typed error, and a successful
+title PUT followed by an inconclusive refresh SHALL report title as applied
+and status as unverified. A valid refresh SHALL report each requested field
+independently, including an unapplied status and an unverified title when both
+disagree.
 
 ADF plain-text extraction SHALL concatenate inline text runs without adding
 spaces, render hard breaks as newlines, and preserve this behavior when inline
@@ -252,7 +257,8 @@ with a personal access token when `email` is empty. Jira Cloud listing and searc
 an empty page with a valid nonterminal token SHALL continue to the next page.
 The existing page cap, deduplication and partial-list behavior SHALL remain.
 JQL text literals SHALL escape Lucene reserved characters as well as JQL
-quotes, backslashes and line breaks.
+quotes, backslashes and line breaks. Jira issue and comment timestamps SHALL
+accept both RFC 3339 and Jira's compact `+HHMM` offset form.
 
 #### Scenario: Jira status already matches without a transition
 
@@ -263,6 +269,11 @@ quotes, backslashes and line breaks.
 
 - **WHEN** no transition matches and the final issue refresh fails
 - **THEN** the refresh error retains its error class and a preceding successful title PUT is reported as applied
+
+#### Scenario: Jira definitive transition rejection skips the refresh
+
+- **WHEN** a transition POST is rejected with HTTP 403
+- **THEN** no final issue fetch is made, the patch returns `PermissionDenied`, and any preceding applied title is reported as applied with status as unapplied
 
 #### Scenario: Jira mutation refresh reports independent field outcomes
 

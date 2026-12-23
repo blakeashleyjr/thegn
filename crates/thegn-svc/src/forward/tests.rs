@@ -108,6 +108,136 @@ fn classify_probe_keeps_a_timeout_unknown() {
 }
 
 #[test]
+fn probe_runtimes_asks_every_runtime_at_once_and_keeps_their_order() {
+    // Each probe holds until all three are in flight (or a bounded wait runs
+    // out), so probing in turn would leave every probe alone and fail here.
+    let in_flight = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+    let all_started = std::sync::Arc::new(std::sync::Condvar::new());
+    let runtimes = vec![
+        runtime(&["podman"]),
+        runtime(&["docker"]),
+        runtime(&["sudo", "-n", "podman"]),
+    ];
+    let expected = runtimes.len();
+
+    let outcomes = probe_runtimes(runtimes, move |probed| {
+        let mut started = in_flight.lock().unwrap();
+        *started += 1;
+        all_started.notify_all();
+        let (started, _) = all_started
+            .wait_timeout_while(started, std::time::Duration::from_secs(2), |started| {
+                *started < expected
+            })
+            .unwrap();
+        if *started < expected {
+            Reach::Unknown(format!("only {} probes in flight", *started))
+        } else if probed.prefix == names(&["docker"]) {
+            Reach::Reached(ports(&[8080]))
+        } else {
+            Reach::Absent
+        }
+    });
+
+    assert_eq!(
+        outcomes,
+        vec![
+            (runtime(&["podman"]), Reach::Absent),
+            (runtime(&["docker"]), Reach::Reached(ports(&[8080]))),
+            (runtime(&["sudo", "-n", "podman"]), Reach::Absent),
+        ]
+    );
+}
+
+#[test]
+fn probe_runtimes_marks_a_refused_worker_unknown_and_keeps_other_workers_joined() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let first_started = std::sync::Arc::new(AtomicBool::new(false));
+    let first_started_lock = std::sync::Arc::new((
+        std::sync::Mutex::new(false),
+        std::sync::Condvar::new(),
+    ));
+    let first_started_worker = std::sync::Arc::clone(&first_started_lock);
+    let first_started_spawner = std::sync::Arc::clone(&first_started_lock);
+    let first_started_probe = std::sync::Arc::clone(&first_started);
+    let spawns = std::cell::Cell::new(0usize);
+    let runtimes = vec![
+        runtime(&["podman"]),
+        runtime(&["docker"]),
+        runtime(&["sudo", "-n", "podman"]),
+    ];
+
+    let outcomes = probe_runtimes_with(
+        runtimes,
+        move |probed| {
+            if probed.prefix == names(&["podman"]) {
+                first_started_probe.store(true, Ordering::SeqCst);
+                let (lock, condvar) = &*first_started_worker;
+                *lock.lock().unwrap() = true;
+                condvar.notify_all();
+                Reach::Reached(ports(&[3000]))
+            } else {
+                Reach::Absent
+            }
+        },
+        move |name, work| {
+            let spawn = spawns.get();
+            spawns.set(spawn + 1);
+            if spawn == 0 {
+                return thegn_core::thread_name::try_spawn_named(name, work);
+            }
+            // Refuse only after the earlier worker has actually started, so the
+            // call also proves that started workers are joined and reported.
+            let (lock, condvar) = &*first_started_spawner;
+            let started = lock.lock().unwrap();
+            let (_started, _) = condvar
+                .wait_timeout_while(started, std::time::Duration::from_secs(2), |started| {
+                    !*started
+                })
+                .unwrap();
+            Err(std::io::Error::other("fixture thread limit"))
+        },
+    );
+
+    assert!(first_started.load(Ordering::SeqCst));
+    assert_eq!(outcomes.len(), 3);
+    assert_eq!(
+        outcomes[0],
+        (runtime(&["podman"]), Reach::Reached(ports(&[3000])))
+    );
+    assert!(matches!(
+        &outcomes[1].1,
+        Reach::Unknown(reason) if reason.contains("failed to start")
+    ));
+    assert!(matches!(&outcomes[2].1, Reach::Unknown(reason) if reason.contains("failed to start")));
+    // Unknown answers still refuse selection, but the call returned normally.
+    assert!(pick_runtime("thegn-app", outcomes).is_err());
+
+    // A later resolution in the same process is unaffected by the refusal.
+    let retried = probe_runtimes(vec![runtime(&["docker"])], |_| {
+        Reach::Reached(ports(&[8080]))
+    });
+    assert_eq!(
+        retried,
+        vec![(runtime(&["docker"]), Reach::Reached(ports(&[8080])))]
+    );
+    assert!(pick_runtime("thegn-app", retried).is_ok());
+}
+
+#[test]
+fn probe_runtimes_reports_a_panicking_probe_as_unknown() {
+    let outcomes = probe_runtimes(vec![runtime(&["podman"]), runtime(&["docker"])], |probed| {
+        assert!(probed.prefix != names(&["docker"]), "fixture probe panic");
+        Reach::Reached(ports(&[3000]))
+    });
+
+    assert_eq!(outcomes[0].1, Reach::Reached(ports(&[3000])));
+    assert!(matches!(&outcomes[1].1, Reach::Unknown(reason) if reason.contains("panicked")));
+    // An unknown probe still blocks selection, as for a timed-out runtime.
+    assert!(pick_runtime("thegn-app", outcomes).is_err());
+}
+
+#[test]
 fn ss_probe_cmd_prefers_ss_then_netstat() {
     let c = ss_probe_cmd();
     assert_eq!(c[0], "sh");
@@ -159,20 +289,57 @@ fn run_bridge_with(socat_exit: Option<i32>, missing_interpreter: bool) -> String
         write_tool("socat", exit);
     }
     write_tool("nc", 0);
-    // Only the fakes are on PATH, so a socat installed on the test host cannot
-    // stand in for the "missing" case; the fakes use shell builtins only.
+    run_bridge_script_in(dir.path())
+}
+
+/// Run the bridge script in `dir` with only `dir/tools` on PATH, so a socat
+/// installed on the test host cannot stand in for a fake; returns the log the
+/// fakes (shell builtins only) append to.
+#[cfg(unix)]
+fn run_bridge_script_in(dir: &std::path::Path) -> String {
     let script = exec_bridge_argv(&["podman".into()], "c", 3000)
         .pop()
         .unwrap();
     std::process::Command::new("/bin/sh")
         .args(["-c", &script])
-        .current_dir(dir.path())
+        .current_dir(dir)
         .env("PATH", "./tools")
         .stdin(std::process::Stdio::null())
         .status()
         .unwrap();
-    std::fs::read_to_string(dir.path().join("calls.log"))
-        .expect("fake bridge tools must write calls.log")
+    std::fs::read_to_string(dir.join("calls.log")).expect("fake bridge tools must write calls.log")
+}
+
+/// socat before 1.8 accepts only `-d`, `-dd`, ... as debug options: any other
+/// `-d<x>` prints the usage text and exits 1 without opening an address.
+#[cfg(unix)]
+#[test]
+fn bridge_passes_socat_only_options_that_releases_before_1_8_accept() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let tools = dir.path().join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    let socat = tools.join("socat");
+    std::fs::write(
+        &socat,
+        concat!(
+            "#!/bin/sh\n",
+            "for arg in \"$@\"; do\n",
+            "  case \"$arg\" in\n",
+            "    -d|-dd|-ddd|-dddd) ;;\n",
+            "    -d*) echo \"usage $arg\" >> calls.log; exit 1 ;;\n",
+            "  esac\n",
+            "done\n",
+            "echo \"socat $*\" >> calls.log\n",
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&socat, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(
+        run_bridge_script_in(dir.path()),
+        "socat STDIO TCP:127.0.0.1:3000\n"
+    );
 }
 
 #[cfg(unix)]

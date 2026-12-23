@@ -770,10 +770,17 @@ pub fn stable_order(
     prev: &[(String, AttentionTier)],
     fresh: &[(String, AttentionScore)],
 ) -> Vec<String> {
-    let same_membership = prev.len() == fresh.len()
-        && fresh
+    let same_membership = if prev.len() == fresh.len() {
+        let prev_tiers: std::collections::HashSet<(&str, AttentionTier)> = prev
             .iter()
-            .all(|(p, s)| prev.iter().any(|(q, t)| q == p && *t == s.tier));
+            .map(|(path, tier)| (path.as_str(), *tier))
+            .collect();
+        fresh
+            .iter()
+            .all(|(path, score)| prev_tiers.contains(&(path.as_str(), score.tier)))
+    } else {
+        false
+    };
     if same_membership {
         prev.iter().map(|(p, _)| p.clone()).collect()
     } else {
@@ -1450,6 +1457,27 @@ mod tests {
         // Empty prev (first hydration): adopt fresh.
         let fresh = vec![("x".to_string(), sc(T::Idle, None))];
         assert_eq!(stable_order(&[], &fresh), vec!["x"]);
+    }
+
+    #[test]
+    fn stable_order_membership_check_is_linear() {
+        let n = 40_000usize;
+        let prefix = "p".repeat(200);
+        let prev: Vec<(String, T)> = (0..n)
+            .map(|i| (format!("{prefix}{i:08}"), T::Idle))
+            .collect();
+        let fresh: Vec<(String, AttentionScore)> = prev
+            .iter()
+            .rev()
+            .map(|(path, tier)| (path.clone(), sc(*tier, None)))
+            .collect();
+        let started = std::time::Instant::now();
+        let order = stable_order(&prev, &fresh);
+        // Quadratic membership would be ~n^2/2 = 800M shared-prefix comparisons.
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(order.len(), n);
+        assert_eq!(order[0], prev[0].0);
+        assert_eq!(order[n - 1], prev[n - 1].0);
     }
 
     #[test]

@@ -175,7 +175,17 @@ impl UsageAlertState {
         let mut unreadable: Vec<&AccountUsage> = Vec::new();
         for a in accounts {
             if a.state == UsageState::Ok {
-                observed.extend(a.windows.iter().map(|w| (latch_key(a, w), a, w)));
+                for w in &a.windows {
+                    let key = latch_key(a, w);
+                    // Two windows sharing a label share a latch. Feeding both
+                    // would fire on the hot one and clear on the cool one every
+                    // poll, so the latch sees only the most-consumed of them.
+                    match observed.iter_mut().find(|(k, _, _)| *k == key) {
+                        Some(slot) if w.used_percent > slot.2.used_percent => *slot = (key, a, w),
+                        Some(_) => {}
+                        None => observed.push((key, a, w)),
+                    }
+                }
             } else {
                 unreadable.push(a);
             }
@@ -712,6 +722,23 @@ mod tests {
         );
         assert_eq!(repeated.len(), 1);
         assert_eq!(first[0].claim_key(), repeated[0].claim_key());
+    }
+
+    #[test]
+    fn duplicate_window_labels_share_one_latch_without_flapping() {
+        // Regression: two windows with the same label (provider-authored, e.g.
+        // two Antigravity pools both named "daily") were both folded into one
+        // latch, so every poll fired Critical for the hot one and then cleared
+        // it for the cool one — an alert and a clear on every poll.
+        let mut a = account("a", 95.0);
+        a.windows
+            .push(UsageWindow::new("5h", 10.0, Some(1_700_000_000)));
+        let mut s = UsageAlertState::new();
+        let ev = s.observe(std::slice::from_ref(&a), &cfg(), 0);
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert_eq!(ev[0].level, AlertLevel::Critical);
+        assert_eq!(ev[0].used_percent, 95.0);
+        assert!(s.observe(&[a], &cfg(), 1000).is_empty());
     }
 
     #[test]

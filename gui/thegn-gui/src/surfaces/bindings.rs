@@ -1,7 +1,10 @@
-//! The account, environment bundle and identity picker.
+//! The account, environment bundle and identity picker, and the account
+//! access controls reached from it.
 
 use thegn_proto::control_dto::AccountVerificationStatus;
-use thegn_proto::control_dto::{BindingKind, BindingsReply};
+use thegn_proto::control_dto::{
+    BindingKind, BindingsReply, ConnectionActionReq, ConnectionOwnerKind, ConnectionRow,
+};
 
 const VERIFICATION_STALE_AFTER_MS: i64 = 5 * 60 * 1000;
 
@@ -10,14 +13,20 @@ pub enum PickerMode {
     Account,
     Bundle,
     Identity,
+    /// The access controls of the accounts: reconnect, replace credential,
+    /// disconnect, grant and revoke, each through its owner.
+    Connections,
 }
 
 impl PickerMode {
-    pub fn kind(self) -> BindingKind {
+    /// The binding this mode sets. `None` for the access controls, which
+    /// change no binding.
+    pub fn kind(self) -> Option<BindingKind> {
         match self {
-            Self::Account => BindingKind::Account,
-            Self::Bundle => BindingKind::Bundle,
-            Self::Identity => BindingKind::Identity,
+            Self::Account => Some(BindingKind::Account),
+            Self::Bundle => Some(BindingKind::Bundle),
+            Self::Identity => Some(BindingKind::Identity),
+            Self::Connections => None,
         }
     }
     pub fn title(self) -> &'static str {
@@ -25,6 +34,18 @@ impl PickerMode {
             Self::Account => "Switch account",
             Self::Bundle => "Switch environment bundle",
             Self::Identity => "Switch identity",
+            Self::Connections => "Account access",
+        }
+    }
+    /// The key hints under the picker.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Account | Self::Bundle | Self::Identity => {
+                "Type to filter · ↑/↓ move · Enter apply · Tab account access · Esc close"
+            }
+            Self::Connections => {
+                "Type to filter · ↑/↓ move · Enter choose, then confirm · Tab accounts · Esc back"
+            }
         }
     }
 }
@@ -40,6 +61,10 @@ pub struct BindingsState {
     pub top: usize,
     pub error: Option<String>,
     pub busy: bool,
+    /// The access control chosen and not yet confirmed. It holds the exact
+    /// identity, owner and scope the confirmation line shows, and is what is
+    /// sent when the choice is confirmed.
+    pub confirm: Option<ConnectionActionReq>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +76,8 @@ pub struct Choice {
     pub active: bool,
     pub disabled_reason: Option<String>,
     pub provider: Option<String>,
+    /// An access control: what confirming this row would send.
+    pub connection: Option<ConnectionActionReq>,
 }
 
 /// How a row's second line reads.
@@ -67,6 +94,23 @@ impl Choice {
     /// rows are two lines tall, and a row that says nothing about its state
     /// leaves the reader guessing what "available" means.
     pub fn detail(&self) -> (String, DetailTone) {
+        if let Some(req) = &self.connection {
+            // An unsupported control is explained, never hidden; it is not a fault.
+            let text = match &self.disabled_reason {
+                Some(reason) => format!("Not available: {reason}"),
+                None => format!(
+                    "{} owner {} · {}",
+                    match req.owner_kind {
+                        ConnectionOwnerKind::Provider => "Provider",
+                        ConnectionOwnerKind::Policy => "Policy",
+                        ConnectionOwnerKind::Unknown => "Unknown",
+                    },
+                    req.owner,
+                    scope_text(req)
+                ),
+            };
+            return (text, DetailTone::Quiet);
+        }
         if let Some(reason) = &self.disabled_reason {
             // A named account that cannot be used is a problem; the provider
             // default simply is what it is.
@@ -86,6 +130,46 @@ impl Choice {
     }
 }
 
+/// A request's permission scope with its capabilities.
+fn scope_text(req: &ConnectionActionReq) -> String {
+    if req.capabilities.is_empty() {
+        req.scope.clone()
+    } else {
+        format!("{} [{}]", req.scope, req.capabilities.join(", "))
+    }
+}
+
+/// The rows of one account or agent-access target: every control, in the
+/// daemon's order, whether or not it can be used.
+fn connection_choices(worktree: &str, row: &ConnectionRow) -> Vec<Choice> {
+    row.actions
+        .iter()
+        .map(|state| {
+            let label = state.action.label();
+            let mut name = String::with_capacity(label.len() + row.account.len() + 8);
+            let mut chars = label.chars();
+            if let Some(first) = chars.next() {
+                name.extend(first.to_uppercase());
+                name.push_str(chars.as_str());
+            }
+            name.push_str(&format!(" {} via {}", row.account, row.client));
+            Choice {
+                name,
+                value: None,
+                active: false,
+                disabled_reason: (!state.supported).then(|| {
+                    state
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| format!("{} does not support this", row.owner))
+                }),
+                provider: Some(row.provider.clone()),
+                connection: Some(ConnectionActionReq::for_row(worktree, row, state.action)),
+            }
+        })
+        .collect()
+}
+
 impl BindingsState {
     pub fn hash_into(&self, h: &mut crate::ui::hash::InputHasher) {
         h.put(&self.worktree)
@@ -95,7 +179,10 @@ impl BindingsState {
             .put(&self.selected)
             .put(&self.top)
             .put(&self.error)
-            .put(&self.busy);
+            .put(&self.busy)
+            .put(&self.confirm.as_ref().map(ConnectionActionReq::summary))
+            .put(&self.confirm.as_ref().map(|req| &req.owner))
+            .put(&self.confirm.as_ref().map(|req| format!("{:?}", req.owner_kind)));
         if let Some(data) = &self.data {
             h.put(&data.worktree);
             if let Some(check) = &data.verification {
@@ -109,6 +196,20 @@ impl BindingsState {
                 h.put(&a.provider).put(&a.active);
                 for c in &a.accounts {
                     h.put(&c.name).put(&c.authed);
+                }
+            }
+            for row in &data.connections {
+                h.put(&row.provider)
+                    .put(&row.account)
+                    .put(&row.client)
+                    .put(&format!("{:?}", row.owner_kind))
+                    .put(&row.owner)
+                    .put(&row.scope)
+                    .put(&row.capabilities);
+                for state in &row.actions {
+                    h.put(&state.action.label())
+                        .put(&state.supported)
+                        .put(&state.reason);
                 }
             }
             h.put(&data.bundles.active)
@@ -134,6 +235,7 @@ impl BindingsState {
                         active: a.active.is_none(),
                         disabled_reason: Some("The provider default cannot be changed here".into()),
                         provider: Some(a.provider.clone()),
+                        connection: None,
                     });
                     default.chain(a.accounts.iter().map(move |c| Choice {
                         name: c.name.clone(),
@@ -141,6 +243,7 @@ impl BindingsState {
                         active: a.active.as_deref() == Some(c.name.as_str()),
                         disabled_reason: (!c.authed).then(|| "Not signed in".into()),
                         provider: Some(a.provider.clone()),
+                        connection: None,
                     }))
                 })
                 .collect(),
@@ -150,6 +253,7 @@ impl BindingsState {
                 active: data.bundles.active.is_none(),
                 disabled_reason: None,
                 provider: None,
+                connection: None,
             })
             .chain(data.bundles.names.iter().map(|name| Choice {
                 name: name.clone(),
@@ -157,6 +261,7 @@ impl BindingsState {
                 active: data.bundles.active.as_deref() == Some(name),
                 disabled_reason: None,
                 provider: None,
+                connection: None,
             }))
             .collect(),
             PickerMode::Identity => std::iter::once(Choice {
@@ -165,6 +270,7 @@ impl BindingsState {
                 active: data.identities.active.is_none(),
                 disabled_reason: None,
                 provider: None,
+                connection: None,
             })
             .chain(data.identities.names.iter().map(|name| Choice {
                 name: name.clone(),
@@ -172,8 +278,15 @@ impl BindingsState {
                 active: data.identities.active.as_deref() == Some(name),
                 disabled_reason: None,
                 provider: None,
+                connection: None,
             }))
             .collect(),
+            PickerMode::Connections => data
+                .connections
+                .iter()
+                .filter(|row| self.provider.as_deref().is_none_or(|p| p == row.provider))
+                .flat_map(|row| connection_choices(&self.worktree, row))
+                .collect(),
         };
         let q = self.filter.text().to_lowercase();
         if !q.is_empty() {
@@ -185,6 +298,44 @@ impl BindingsState {
             });
         }
         rows
+    }
+
+    /// The line asking for confirmation: the selected identity, the owner and
+    /// the permission scope, before anything is sent.
+    pub fn confirmation_detail(&self) -> Option<String> {
+        let req = self.confirm.as_ref()?;
+        Some(format!(
+            "Confirm {} · owner {} · Enter confirms, Esc cancels",
+            req.summary(),
+            req.owner
+        ))
+    }
+
+    /// Enter on an access control. The first press asks for confirmation and
+    /// sends nothing; a second press on the same control returns what to send.
+    /// Moving to another control starts over.
+    pub fn choose_connection(&mut self, req: ConnectionActionReq) -> Option<ConnectionActionReq> {
+        if self.confirm.as_ref() == Some(&req) {
+            return self.confirm.take();
+        }
+        self.confirm = Some(req);
+        None
+    }
+
+    /// Switch between the account picker and its access controls (Tab).
+    /// `false` when this picker has no such pair.
+    pub fn toggle_connections(&mut self) -> bool {
+        self.mode = Some(match self.mode {
+            Some(PickerMode::Account) => PickerMode::Connections,
+            Some(PickerMode::Connections) => PickerMode::Account,
+            _ => return false,
+        });
+        self.confirm = None;
+        self.error = None;
+        self.filter.set_text("");
+        self.top = 0;
+        self.selected = self.initial_selection();
+        true
     }
 
     /// The checked identity and result, including whether the cached result is
@@ -324,6 +475,7 @@ mod tests {
                     names: vec!["personal".into()],
                 },
                 verification: None,
+                connections: Vec::new(),
             }),
             ..BindingsState::default()
         }
@@ -409,6 +561,7 @@ mod tests {
                 bundles: NamedBindings::default(),
                 identities: NamedBindings::default(),
                 verification: None,
+                connections: Vec::new(),
             }),
             ..BindingsState::default()
         };
@@ -435,11 +588,113 @@ mod tests {
                 bundles: NamedBindings::default(),
                 identities: NamedBindings::default(),
                 verification: None,
+                connections: Vec::new(),
             }),
             ..BindingsState::default()
         };
         empty.move_selection(1, 2);
         assert_eq!(empty.selected, 0);
+    }
+
+    fn access_state() -> BindingsState {
+        use thegn_proto::control_dto::{
+            ConnectionAction, ConnectionActionState, ConnectionOwnerKind, ConnectionRow,
+        };
+        let mut s = state(PickerMode::Connections);
+        s.worktree = "/repo/wt".into();
+        let action = |action, reason: Option<&str>| ConnectionActionState {
+            action,
+            supported: reason.is_none(),
+            reason: reason.map(str::to_owned),
+        };
+        s.data.as_mut().unwrap().connections = vec![ConnectionRow {
+            provider: "claude".into(),
+            account: "work".into(),
+            client: "claude".into(),
+            owner_kind: ConnectionOwnerKind::Provider,
+            owner: "agent-accounts".into(),
+            scope: "credential home".into(),
+            capabilities: vec!["agent:login".into()],
+            actions: vec![
+                action(
+                    ConnectionAction::Reconnect,
+                    Some("Signing in is interactive"),
+                ),
+                action(ConnectionAction::Disconnect, None),
+            ],
+        }];
+        s
+    }
+
+    #[test]
+    fn access_controls_name_the_owner_and_scope_and_explain_what_is_unsupported() {
+        let s = access_state();
+        let rows = s.choices();
+        assert_eq!(
+            rows.len(),
+            2,
+            "an unsupported control is listed, not hidden"
+        );
+        assert_eq!(rows[0].name, "Reconnect work via claude");
+        assert_eq!(
+            rows[0].detail(),
+            (
+                "Not available: Signing in is interactive".into(),
+                DetailTone::Quiet
+            )
+        );
+        assert!(rows[0].disabled_reason.is_some());
+        assert_eq!(rows[1].name, "Disconnect work via claude");
+        assert_eq!(
+            rows[1].detail().0,
+            "Provider owner agent-accounts · credential home [agent:login]"
+        );
+        assert_eq!(
+            s.initial_selection(),
+            1,
+            "the selection starts on a control that can be used"
+        );
+    }
+
+    #[test]
+    fn an_access_control_is_sent_only_on_a_second_enter_for_the_same_target() {
+        let mut s = access_state();
+        let disconnect = s.choices()[1].connection.clone().unwrap();
+        assert_eq!(s.confirmation_detail(), None);
+        assert_eq!(s.choose_connection(disconnect.clone()), None);
+        let shown = s.confirmation_detail().unwrap();
+        assert!(
+            shown.contains("disconnect claude / work via claude"),
+            "{shown}"
+        );
+        assert!(shown.contains("credential home [agent:login]"), "{shown}");
+        assert!(shown.contains("owner agent-accounts"), "{shown}");
+
+        // Choosing a different target restarts the confirmation.
+        let mut other = disconnect.clone();
+        other.account = "home".into();
+        assert_eq!(s.choose_connection(other.clone()), None);
+        assert!(s.confirmation_detail().unwrap().contains("claude / home"));
+        assert_eq!(s.choose_connection(disconnect.clone()), None);
+
+        let sent = s.choose_connection(disconnect.clone()).unwrap();
+        assert_eq!(sent, disconnect);
+        assert_eq!(sent.worktree, "/repo/wt");
+        assert_eq!(s.confirm, None);
+    }
+
+    #[test]
+    fn tab_switches_between_accounts_and_their_access_controls_only() {
+        let mut s = access_state();
+        s.confirm = s.choices()[1].connection.clone();
+        assert!(s.toggle_connections());
+        assert_eq!(s.mode, Some(PickerMode::Account));
+        assert_eq!(s.confirm, None, "leaving withdraws a pending confirmation");
+        assert!(s.toggle_connections());
+        assert_eq!(s.mode, Some(PickerMode::Connections));
+        let mut bundles = state(PickerMode::Bundle);
+        assert!(!bundles.toggle_connections());
+        assert_eq!(bundles.mode, Some(PickerMode::Bundle));
     }
 
     #[test]

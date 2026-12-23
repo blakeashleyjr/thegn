@@ -199,11 +199,11 @@ pub(crate) fn request(
 
 /// The blocking body of a worktree rename, shared by the loop's off-thread
 /// [`request`] and the control API's `worktrees.rename`: refuse a worktree with
-/// a merge-queue row, dedupe `text` against the repository's branches
-/// (excluding `old_branch`), then move the branch and directory. Returns the
-/// name the user actually got (the typed one on a refusal) and the new path.
-/// `observed` is the merge-queue read of `old_path`, so the caller chooses which
-/// database answers it.
+/// a merge-queue row, reconcile any pending rename journal, dedupe `text`
+/// against the repository's branches (excluding `old_branch`), then move the
+/// branch and directory. Returns the name the user actually got (the typed one
+/// on a refusal) and the new path. `observed` is the merge-queue read of
+/// `old_path`, so the caller chooses which database answers it.
 pub(crate) fn rename_checked(
     root: &Path,
     old_path: &str,
@@ -215,6 +215,15 @@ pub(crate) fn rename_checked(
     if let Some(reason) = merge_claim_refusal(observed, old_branch) {
         return (text.trim().to_string(), Err(reason));
     }
+    // Recover an interrupted rename before reading the branch inventory: a
+    // split rename leaves its temporary branch in Git, which would otherwise
+    // look like an ancestor collision against the name the user wants.
+    if let Err(reason) = recover_pending_rename(root) {
+        return (
+            text.trim().to_string(),
+            Err(format!("refusing to rename {old_branch}: {reason}")),
+        );
+    }
     // Dedupe the typed name against existing branches (excluding the one being
     // renamed) — this is a git read, hence off-loop.
     let want = match deduped_name(root, old_branch, text.trim()) {
@@ -223,6 +232,15 @@ pub(crate) fn rename_checked(
     };
     let result = thegn_core::worktree::rename(root, Path::new(old_path), old_branch, &want, cfg);
     (want, result)
+}
+
+/// Reconcile an interrupted rename journal before choosing the destination
+/// branch. Returns `Ok(())` when no journal is pending.
+fn recover_pending_rename(root: &Path) -> Result<(), String> {
+    if thegn_core::worktree::rename_intent_pending(root)? {
+        thegn_core::worktree::reconcile_rename_intent(root)?;
+    }
+    Ok(())
 }
 
 /// Apply a finished rename optimistically to the live session. The registry
@@ -260,12 +278,29 @@ pub(crate) fn registry_failure_status(want: &str, error: &str) -> String {
 /// Dedupe `typed` against the repo's branches (excluding `old_branch`),
 /// refusing when Git cannot provide the inventory that proves the name free.
 fn deduped_name(root: &std::path::Path, old_branch: &str, typed: &str) -> Result<String, String> {
-    let mut taken = thegn_core::worktree::BranchSet::load_checked(root).map_err(|error| {
+    let taken = thegn_core::worktree::BranchSet::load_checked(root).map_err(|error| {
         format!(
             "refusing to rename {old_branch}: could not list existing branches ({error}); nothing was changed"
         )
     })?;
+    dedupe_against(taken, old_branch, typed)
+}
+
+/// Dedupe `typed` against `taken` minus `old_branch`. An existing branch that
+/// is a path ancestor of `typed` (`tg` for `tg/x`) is refused here: Git cannot
+/// store both refs and no suffix clears the clash, so `dedupe` hands the name
+/// back unchanged and the rename would only fail later inside `git branch -m`.
+fn dedupe_against(
+    mut taken: thegn_core::worktree::BranchSet,
+    old_branch: &str,
+    typed: &str,
+) -> Result<String, String> {
     taken.remove(old_branch);
+    if let Some(ancestor) = taken.ancestor_taken(typed) {
+        return Err(format!(
+            "refusing to rename {old_branch}: branch '{typed}' cannot exist because branch '{ancestor}' already exists; nothing was changed"
+        ));
+    }
     Ok(thegn_core::worktree::dedupe(typed, &taken))
 }
 
@@ -842,6 +877,145 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn dedupe_refuses_a_name_under_an_existing_branch() {
+        let taken = thegn_core::worktree::BranchSet::from_names([
+            "tg".to_string(),
+            "feature".to_string(),
+        ]);
+        let error = dedupe_against(taken, "feature", "tg/new").unwrap_err();
+        assert!(error.contains("branch 'tg' already exists"), "{error}");
+        assert!(error.contains("nothing was changed"), "{error}");
+
+        // The branch being renamed never blocks its own descendants, and an
+        // ordinary collision is still suffixed.
+        let taken = || {
+            thegn_core::worktree::BranchSet::from_names([
+                "feature".to_string(),
+                "other".to_string(),
+            ])
+        };
+        assert_eq!(
+            dedupe_against(taken(), "feature", "feature/x").unwrap(),
+            "feature/x"
+        );
+        assert_eq!(
+            dedupe_against(taken(), "feature", "other").unwrap(),
+            "other-1"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "real git fixture exercises rename recovery ordering"
+    )]
+    fn rename_checked_recovers_split_rename_before_ancestor_refusal() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let run = |args: &[&str]| {
+            thegn_core::util::git_cmd(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .status()
+                .unwrap()
+        };
+        assert!(run(&["init", "-q", "-b", "main"]).success());
+        assert!(run(&["config", "user.email", "t@t.t"]).success());
+        assert!(run(&["config", "user.name", "t"]).success());
+        assert!(
+            run(&[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-m",
+                "init"
+            ])
+            .success()
+        );
+
+        let wt_alpha = dir.path().join("wt-alpha");
+        assert!(
+            run(&[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "alpha",
+                wt_alpha.to_str().unwrap(),
+                "main"
+            ])
+            .success()
+        );
+        let wt_feature = dir.path().join("wt-feature");
+        assert!(
+            run(&[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature",
+                wt_feature.to_str().unwrap(),
+                "main"
+            ])
+            .success()
+        );
+        let repo = std::fs::canonicalize(repo).unwrap();
+        let wt_alpha = std::fs::canonicalize(wt_alpha).unwrap();
+        let wt_feature = std::fs::canonicalize(wt_feature).unwrap();
+        let journal = repo.join(".git/thegn-rename-intent.json");
+        std::fs::write(
+            journal.as_path(),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "old_branch": "alpha",
+                "new_branch": "tg",
+                "old_path": wt_alpha.to_string_lossy(),
+                "new_path": dir.path().join("wt-tg").to_string_lossy(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // Split state: the branch rename landed, the checkout move did not.
+        assert!(
+            thegn_core::util::git_cmd(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["branch", "-m", "alpha", "tg"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let cfg = thegn_core::config::Config {
+            worktrees_dir: dir.path().join("checkouts").to_string_lossy().into_owned(),
+            ..thegn_core::config::Config::default()
+        };
+        let (want, result) = rename_checked(
+            &repo,
+            wt_feature.to_str().unwrap(),
+            "feature",
+            "tg/new",
+            &cfg,
+            Ok(None),
+        );
+        assert_eq!(want, "tg/new");
+        let new_path = result.expect("rename after recovery succeeds");
+        assert!(new_path.is_dir(), "renamed checkout at {}", new_path.display());
+        for (branch, expected) in [("alpha", true), ("tg", false), ("tg/new", true)] {
+            let ref_name = format!("refs/heads/{branch}");
+            let status = thegn_core::util::git_cmd(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["show-ref", "--verify", "--quiet", ref_name.as_str()])
+                .status()
+                .unwrap();
+            assert_eq!(status.success(), expected, "branch {branch}");
+        }
+        assert!(!journal.exists());
     }
 
     #[test]

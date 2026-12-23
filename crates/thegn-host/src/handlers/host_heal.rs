@@ -133,10 +133,32 @@ pub(crate) fn on_heal_tick(
 ) -> bool {
     let now = unix_now();
     let recovered = st.reconcile(rt, now);
-    let due = st.due_hosts(&model.panel.hosts, now);
-    for name in &due {
-        spawn_heal(name, cfg, host_ui);
-    }
+    // `due_hosts` marks a due host as an attempt before we know whether a
+    // drive can actually be spawned. Keep the prior backoff so a binding
+    // rejection can restore it: an unavailable ticket must not burn attempts.
+    let attempts_before = st.attempts.clone();
+    let mut due = st.due_hosts(&model.panel.hosts, now);
+    // A host whose `[host.*]` config no longer yields a binding gets no drive:
+    // drop its inflight mark, restore its previous attempt count and keep it
+    // out of the "retrying" status rather than reporting a bring-up that
+    // never started.
+    due.retain(|name| {
+        if spawn_heal(name, cfg, host_ui) {
+            return true;
+        }
+        if let Some(h) = model.panel.hosts.iter().find(|h| &h.name == name) {
+            st.inflight.remove(&h.id);
+            match attempts_before.get(&h.id) {
+                Some(prev) => {
+                    st.attempts.insert(h.id.clone(), *prev);
+                }
+                None => {
+                    st.attempts.remove(&h.id);
+                }
+            }
+        }
+        false
+    });
     if let Some(n) = recovered.first() {
         let name = n.strip_prefix("host:").unwrap_or(n);
         model.status = format!("host {name} recovered — retrying blocked worktrees");
@@ -151,10 +173,15 @@ pub(crate) fn on_heal_tick(
 
 /// One background re-drive. `BackgroundSkip` never installs anything without
 /// consent; outcomes flow back through the shared `HostUiEvent` channel like
-/// every other driver.
-fn spawn_heal(name: &str, cfg: &thegn_core::config::Config, host_ui: &crate::host_flow::HostUiTx) {
+/// every other driver. Returns whether a drive was spawned (false when the
+/// host's config no longer yields a binding).
+fn spawn_heal(
+    name: &str,
+    cfg: &thegn_core::config::Config,
+    host_ui: &crate::host_flow::HostUiTx,
+) -> bool {
     let Some(binding) = cfg.host_binding(name) else {
-        return;
+        return false;
     };
     let ui = host_ui.clone();
     tokio::task::spawn_blocking(move || {
@@ -167,6 +194,7 @@ fn spawn_heal(name: &str, cfg: &thegn_core::config::Config, host_ui: &crate::hos
             &mut |reach| thegn_svc::host::runner_for(reach),
         );
     });
+    true
 }
 
 fn unix_now() -> i64 {
@@ -414,6 +442,47 @@ mod tests {
         assert_eq!(st.attempts["host:a"], (0, 1021));
         assert!(st.due_hosts(&failed, 1035).is_empty());
         assert_eq!(st.due_hosts(&failed, 1037).len(), 1);
+    }
+
+    /// A due host whose config yields no binding spawns nothing, so the tick
+    /// must not claim a retry, nor leave an inflight mark for a drive that
+    /// never started.
+    #[test]
+    fn heal_tick_without_a_binding_reports_no_retry() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let mut st = test_state();
+        let mut model = crate::chrome::FrameModel::default();
+        model.panel.hosts = vec![failed_snap("gone", true)];
+        // Attempt 0 stamped 20s ago: past the first 15s step, due on this tick.
+        let failed_at = unix_now() - 20;
+        st.attempts.insert("host:gone".into(), (0, failed_at));
+        let cfg = thegn_core::config::Config::default();
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let host_ui = crate::host_flow::HostUiTx { tx, waker };
+
+        let dirty = on_heal_tick(&mut st, &mut model, &empty_rt(), &cfg, &host_ui);
+
+        assert!(!dirty, "nothing spawned, nothing recovered");
+        assert!(model.status.is_empty(), "status: {:?}", model.status);
+        assert!(!st.inflight.contains_key("host:gone"));
+        assert_eq!(
+            st.attempts["host:gone"],
+            (0, failed_at),
+            "a rejected binding records no attempt"
+        );
+        // The next eligible check still uses attempt 0's original 15s step.
+        assert!(
+            st.due_hosts(&model.panel.hosts, failed_at + 14).is_empty(),
+            "not due before the original step"
+        );
+        assert_eq!(
+            st.due_hosts(&model.panel.hosts, failed_at + 15).len(),
+            1,
+            "due on the original first step"
+        );
     }
 
     #[test]

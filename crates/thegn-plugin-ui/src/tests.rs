@@ -43,6 +43,43 @@ fn text_scroll_is_clamped_to_wrapped_content_and_can_return_to_top() {
 }
 
 #[test]
+fn text_wrapped_line_count_is_cached_and_invalidated_by_width_and_view() {
+    let long_text = "x".repeat(80);
+    let view = serde_json::from_value(json!({
+        "state_scope":"a",
+        "revision":1,
+        "root":{"kind":"text","id":"text","title":"Text","text":long_text}
+    }))
+    .unwrap();
+    let mut ui = UiEngine::new(Theme::prism());
+    ui.replace_view(view).unwrap();
+    ui.prepare(Rect::new(0, 0, 10, 5));
+    assert_eq!(ui.wrapped_line_computations, 1);
+
+    ui.prepare(Rect::new(0, 0, 10, 5));
+    ui.input(InputEvent::key(Key::Down));
+    assert_eq!(ui.wrapped_line_computations, 1);
+
+    ui.input(InputEvent::key(Key::PageDown));
+    assert_eq!(ui.scroll.get("text"), Some(&7));
+    ui.prepare(Rect::new(0, 0, 20, 5));
+    assert_eq!(ui.wrapped_line_computations, 2);
+    assert_eq!(ui.scroll.get("text"), Some(&2));
+
+    let replacement = serde_json::from_value(json!({
+        "state_scope":"a",
+        "revision":2,
+        "root":{"kind":"text","id":"text","title":"Text","text":"short"}
+    }))
+    .unwrap();
+    ui.replace_view(replacement).unwrap();
+    ui.prepare(Rect::new(0, 0, 20, 5));
+    assert_eq!(ui.wrapped_line_computations, 3);
+    assert_eq!(ui.scroll.get("text"), Some(&0));
+    assert_eq!(ui.text_line_counts.len(), 1);
+}
+
+#[test]
 fn text_scroll_uses_renderer_wrapping_and_never_paints_a_blank_tail() {
     let view = serde_json::from_value(json!({
         "state_scope":"a",
@@ -493,6 +530,73 @@ fn typed_validation_preserves_raw_intermediate_text() {
             .any(|e| matches!(e, AppEvent::Submit(_)))
     );
     assert!(!ui.forms.values().next().unwrap().errors.is_empty());
+}
+fn integer_form(value: &str) -> AppView {
+    let mut view = form("a", "1", value);
+    if let Widget::Form { fields, .. } = &mut view.root {
+        fields[0].kind = FieldKind::Integer;
+    }
+    view
+}
+fn painted(ui: &UiEngine) -> String {
+    let mut buffer = Buffer::empty(ui.area);
+    ui.paint(&mut buffer);
+    buffer.content.iter().map(|cell| cell.symbol()).collect()
+}
+#[test]
+fn clean_refresh_with_new_value_clears_stale_local_validation_error() {
+    let mut ui = ui(integer_form("abc"));
+    ui.input(ctrl(Key::Enter));
+    assert!(
+        ui.forms
+            .values()
+            .next()
+            .unwrap()
+            .errors
+            .contains_key("title")
+    );
+    assert!(painted(&ui).contains("Enter a whole number"));
+    // Same clean value again: the error still describes what is shown.
+    ui.replace_view(integer_form("abc")).unwrap();
+    assert!(
+        ui.forms
+            .values()
+            .next()
+            .unwrap()
+            .errors
+            .contains_key("title")
+    );
+    ui.replace_view(integer_form("42")).unwrap();
+    assert!(ui.forms.values().next().unwrap().errors.is_empty());
+    assert!(!painted(&ui).contains("Enter a whole number"));
+}
+#[test]
+fn removed_field_validation_error_does_not_return_with_the_field() {
+    let mut ui = ui(integer_form("abc"));
+    ui.input(ctrl(Key::Enter));
+    assert!(
+        ui.forms
+            .values()
+            .next()
+            .unwrap()
+            .errors
+            .contains_key("title")
+    );
+    let mut without: AppView = integer_form("abc");
+    if let Widget::Form { fields, .. } = &mut without.root {
+        fields[0].id = "other".into();
+    }
+    ui.replace_view(without).unwrap();
+    assert!(
+        !ui.forms
+            .values()
+            .next()
+            .unwrap()
+            .errors
+            .contains_key("title")
+    );
+    ui.replace_view(integer_form("abc")).unwrap();
+    assert!(!painted(&ui).contains("Enter a whole number"));
 }
 #[test]
 fn weighted_splits_collapse_to_focused_branch_and_report_grid_viewport() {
@@ -979,6 +1083,37 @@ fn single_line_selection_and_caret_stay_off_scrolled_helper_row() {
         .collect::<String>();
     assert!(rendered.contains("helper text"));
     assert!(!rendered.contains("draft"));
+}
+#[test]
+fn recovery_index_is_clamped_when_a_refresh_shrinks_recoveries() {
+    let rendered = |ui: &UiEngine| {
+        let mut buffer = Buffer::empty(ui.area);
+        ui.paint(&mut buffer);
+        buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+    };
+    let mut ui = ui(form("a", "1", ""));
+    ui.input(InputEvent::key(Key::Char('x')));
+    ui.replace_view(form("a", "2", "")).unwrap();
+    ui.input(InputEvent::key(Key::Char('y')));
+    ui.replace_view(form("a", "3", "")).unwrap();
+    assert_eq!(ui.recovery_count(), 2);
+    ui.toggle_recovery();
+    ui.input(InputEvent::key(Key::Right));
+    assert_eq!(ui.recovery_index, 1);
+    // The refresh makes draft a/2 current again, so only a/1 is recoverable.
+    ui.replace_view(form("a", "2", "")).unwrap();
+    assert_eq!(ui.recovery_count(), 1);
+    assert_eq!(ui.recovery_index, 0);
+    let screen = rendered(&ui);
+    assert!(screen.contains("Record 1/1"), "{screen}");
+    assert!(!screen.contains("No removed unsaved forms"));
+    ui.input(ctrl(Key::Delete));
+    assert_eq!(ui.recovery_count(), 0);
+    assert!(ui.recovery_values("a", "edit", "1").is_none());
 }
 
 #[test]

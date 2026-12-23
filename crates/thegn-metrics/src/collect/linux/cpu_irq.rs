@@ -880,6 +880,71 @@ mod tests {
     }
 
     #[test]
+    fn sparse_high_cpu_id_keeps_cell_rates_but_omits_incomplete_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let soft = dir.path().join("softirqs");
+        let irq = dir.path().join("interrupts");
+        fs::write(&soft, b" CPU0 CPU512\nTIMER: 10 100\n").unwrap();
+        fs::write(
+            &irq,
+            b" CPU0 CPU512\nRES: 10 100\nCAL: 10 100\nTLB: 10 100\nLOC: 10 100\nTHR: 10 100\n7: 10 100 device\n",
+        )
+        .unwrap();
+        let mut collector = CpuIrqCollector::at(&soft, &irq);
+        assert_eq!(collector.discover(&Env::default()), Health::Warming);
+        let mut frame = MonitorFrame::default();
+        collector
+            .sample(
+                &TickCtx {
+                    tick: 1,
+                    now_ms: 1000,
+                },
+                &mut frame,
+            )
+            .unwrap();
+        let write = |path: &std::path::Path, bytes: &[u8]| {
+            let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_len(0).unwrap();
+            file.write_at(bytes, 0).unwrap();
+        };
+        write(&soft, b" CPU0 CPU512\nTIMER: 10 200\n");
+        write(
+            &irq,
+            b" CPU0 CPU512\nRES: 10 200\nCAL: 10 200\nTLB: 10 200\nLOC: 10 200\nTHR: 10 200\n7: 10 200 device\n",
+        );
+        collector
+            .sample(
+                &TickCtx {
+                    tick: 2,
+                    now_ms: 2000,
+                },
+                &mut frame,
+            )
+            .unwrap();
+
+        assert_eq!(frame.parts.cpu_irq.cores.len(), 1);
+        assert_eq!(frame.parts.cpu_irq.cores[0].id, 0);
+        assert_eq!(frame.parts.cpu_irq.cores[0].res_per_s, Some(0.0));
+        let timer_slot = frame
+            .parts
+            .cpu_irq
+            .softirq_top
+            .iter()
+            .position(|top| top.name_hash == interrupts::name_hash(b"TIMER"))
+            .unwrap();
+        assert_eq!(
+            frame.parts.cpu_irq.cores[0].softirq_per_s[timer_slot],
+            Some(0.0)
+        );
+        assert_eq!(
+            frame.parts.cpu_irq.softirq_top[timer_slot].total_per_s,
+            None
+        );
+        assert_eq!(frame.parts.cpu_irq.thr_per_s, None);
+        assert!(frame.parts.cpu_irq.numeric_top.is_empty());
+    }
+
+    #[test]
     fn ranks_all_softirq_types_for_top_three_and_core_rates() {
         let dir = crate::collect::linux::private_tempdir();
         let soft = dir.path().join("softirqs");

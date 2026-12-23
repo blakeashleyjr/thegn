@@ -212,6 +212,10 @@ resolves symlinks and reports fully resolved paths.
 - **WHEN** an event path falls outside the matcher's root
 - **THEN** it is treated as an ordinary edit, because a filter must not be able
   to kill the thread that feeds it
+- **AND** filtering is limited to confirmed irrelevant siblings of the parent
+  directory watched for a global excludes file (such as shell history), while
+  Git configuration or attributes changes and every unclassifiable event still
+  invalidate coverage and request a refresh
 
 ### Requirement: Terminal capabilities are detected, probed, and reported consistently
 
@@ -332,18 +336,27 @@ bytes tighter than Linux's 108.
 - **THEN** `thegn doctor` says so, because the failure otherwise manifests only
   as panes silently running in-process
 
-### Requirement: A local OCI backend on macOS is reported as guest-kernel isolation
+### Requirement: A verified local OCI backend on macOS is reported as guest-kernel isolation
 
 On macOS an OCI runtime reaches its Linux container through a virtual machine, so
 relative to the host the boundary is a guest kernel. thegn SHALL report that
-class for a local OCI backend on macOS rather than the shared-kernel class that
-describes the same runtime on Linux. An explicitly configured stronger OCI
-runtime (`runsc`, `krun`) MUST still win, and Linux reporting MUST be unchanged.
+class for a verified local OCI backend on macOS rather than the shared-kernel
+class that describes the same runtime on Linux. Reserved, unverified OCI kinds
+(`smol`, `wsl`) have no engine behind them, so they SHALL keep the shared-kernel
+under-promise rather than claim a guest kernel they have not proved. An
+explicitly configured stronger OCI runtime (`runsc`, `krun`) MUST still win, and
+Linux reporting MUST be unchanged.
 
 #### Scenario: Doctor reports guest-kernel for podman on macOS
 
 - **WHEN** `thegn doctor` runs on macOS with a local podman or docker backend
 - **THEN** the backend's isolation is reported as guest-kernel
+
+#### Scenario: Reserved OCI rows on macOS under-promise as shared-kernel
+
+- **WHEN** `thegn doctor` runs on macOS with a reserved `smol` or `wsl` backend
+- **THEN** its matrix row reports shared-kernel with the unverified caveat, and
+  the classifier reports shared-kernel
 
 #### Scenario: Linux reporting is unchanged
 

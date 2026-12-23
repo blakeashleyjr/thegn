@@ -16,17 +16,20 @@ use crate::chrome::LoadStep;
 /// Derive the active tab's drawn splash and whether the run loop needs periodic
 /// repaint ticks. Keep both decisions here so tests exercise the same ticker
 /// visibility rule used by `run.rs`.
-pub(crate) fn derive_splash(
-    loading_state: &track::LoadingTracker,
+///
+/// Returns a BORROW of the tracker's steps: `run.rs` calls this on every loop
+/// iteration and only copies when the drawn list actually changed, so an
+/// unchanged splash costs a comparison, not a `Vec<LoadStep>` clone per tick.
+pub(crate) fn derive_splash<'a>(
+    loading_state: &'a track::LoadingTracker,
     session: &crate::session::Session,
-) -> (Vec<LoadStep>, bool) {
-    let steps = session
+) -> (&'a [LoadStep], bool) {
+    let steps: &'a [LoadStep] = session
         .worktrees
         .get(session.active)
         .and_then(|group| loading_state.get(&(group.name.clone(), group.active_tab)))
-        .cloned()
-        .unwrap_or_default();
-    let ticker_visible = ticker::is_animating(&steps);
+        .map_or(&[], Vec::as_slice);
+    let ticker_visible = ticker::is_animating(steps);
     (steps, ticker_visible)
 }
 
@@ -246,6 +249,42 @@ pub(crate) fn splash_update_allowed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn derive_splash_borrows_the_tracker_steps_instead_of_cloning() {
+        // `run.rs` derives the splash on EVERY loop iteration; a clone per
+        // tick allocated a fresh `Vec<LoadStep>` (labels, details) just to
+        // compare it with the drawn list. The derived steps must be the
+        // tracker's own storage, not a copy.
+        let session = crate::session::Session {
+            id: "test".into(),
+            worktrees: vec![crate::session::WorktreeGroup::new(
+                "app/home",
+                crate::session::GroupKind::Home,
+                "",
+            )],
+            active: 0,
+        };
+        let key = ("app/home".to_string(), 0usize);
+        let mut tracker = track::LoadingTracker::default();
+        tracker.set(
+            key.clone(),
+            vec![LoadStep::done("sandbox"), LoadStep::active("shell")],
+        );
+        let (steps, ticker_visible) = derive_splash(&tracker, &session);
+        let stored = tracker.get(&key).expect("seeded steps");
+        assert!(
+            std::ptr::eq(steps.as_ptr(), stored.as_ptr()),
+            "derived steps must borrow the tracker's Vec, not clone it"
+        );
+        assert_eq!(steps.len(), 2);
+        assert!(ticker_visible);
+        // No splash for the active tab ⇒ empty, no ticker.
+        let empty = track::LoadingTracker::default();
+        let (steps, ticker_visible) = derive_splash(&empty, &session);
+        assert!(steps.is_empty());
+        assert!(!ticker_visible);
+    }
 
     #[test]
     fn watchdog_deadline_gives_provider_panes_the_long_window() {

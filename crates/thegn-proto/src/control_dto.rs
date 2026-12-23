@@ -1190,6 +1190,136 @@ pub struct BindingsReply {
     /// configured issue-tracker account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<AccountVerification>,
+    /// The account and agent access controls this worktree's owners expose
+    /// (`connections.act` takes one row back). Empty from an older daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<ConnectionRow>,
+}
+
+/// An access control a Connections row can name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionAction {
+    Reconnect,
+    ReplaceCredential,
+    Disconnect,
+    Grant,
+    Revoke,
+    /// What an older peer reads for an action a newer one adds. Never
+    /// dispatched: `connections.act` refuses it.
+    #[serde(other)]
+    Unknown,
+}
+
+impl ConnectionAction {
+    /// The lower-case phrase shown to a person.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Reconnect => "reconnect",
+            Self::ReplaceCredential => "replace credential",
+            Self::Disconnect => "disconnect",
+            Self::Grant => "grant",
+            Self::Revoke => "revoke",
+            Self::Unknown => "unknown action",
+        }
+    }
+}
+
+/// Who applies a Connections action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionOwnerKind {
+    /// The configured provider that holds the account.
+    Provider,
+    /// The policy owner that decides which agents may use it.
+    Policy,
+    /// An owner kind this build cannot name; its actions are refused.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Whether one action can be taken on a row, and why not when it cannot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ConnectionActionState {
+    pub action: ConnectionAction,
+    pub supported: bool,
+    /// Why the owner cannot do this here. Present when `supported` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// One account or agent-access target and its owner. It never carries a
+/// credential value, a URL or a credential path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ConnectionRow {
+    pub provider: String,
+    pub account: String,
+    /// The client that uses the account (`claude`, `linear`, `agents`).
+    pub client: String,
+    pub owner_kind: ConnectionOwnerKind,
+    /// Stable id of the owner that applies this row's actions.
+    pub owner: String,
+    /// What the row's permission covers (`workspace thegn`, `issue tracker`).
+    pub scope: String,
+    /// The capabilities inside that scope.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Every action, supported or explained.
+    #[serde(default)]
+    pub actions: Vec<ConnectionActionState>,
+}
+
+/// `connections.act`: apply one confirmed action to exactly the row the
+/// confirmation showed. The daemon rebuilds its inventory and refuses when the
+/// identity, owner or scope no longer match. There is no credential field:
+/// the owner reads its own store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectionActionReq {
+    /// Absolute path of a registered worktree.
+    pub worktree: String,
+    pub provider: String,
+    pub account: String,
+    pub client: String,
+    pub owner_kind: ConnectionOwnerKind,
+    pub owner: String,
+    pub scope: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    pub action: ConnectionAction,
+}
+
+impl ConnectionActionReq {
+    /// The confirmation for `action` on `row`, as the row was shown.
+    pub fn for_row(worktree: &str, row: &ConnectionRow, action: ConnectionAction) -> Self {
+        Self {
+            worktree: worktree.to_owned(),
+            provider: row.provider.clone(),
+            account: row.account.clone(),
+            client: row.client.clone(),
+            owner_kind: row.owner_kind,
+            owner: row.owner.clone(),
+            scope: row.scope.clone(),
+            capabilities: row.capabilities.clone(),
+            action,
+        }
+    }
+
+    /// The selected identity and permission scope, for the confirmation step.
+    pub fn summary(&self) -> String {
+        let scope = if self.capabilities.is_empty() {
+            self.scope.clone()
+        } else {
+            format!("{} [{}]", self.scope, self.capabilities.join(", "))
+        };
+        format!(
+            "{} {} / {} via {} · {scope}",
+            self.action.label(),
+            self.provider,
+            self.account,
+            self.client
+        )
+    }
 }
 
 /// Result of a bounded owner-side check against one configured provider account.
@@ -1482,6 +1612,98 @@ pub struct PrQueueAddReply {
     pub branch: String,
     /// The pull request's base branch.
     pub base_branch: String,
+}
+
+/// `shares.start`: start an ingress share the service supervises.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ShareStartReq {
+    /// Absolute path of a registered worktree.
+    pub worktree: String,
+    /// The worktree-local TCP port to expose.
+    pub port: u16,
+    /// Reach intent: `public`, `team` or `peer`. Omitted uses `[share] provider`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach: Option<String>,
+}
+
+/// Reply of `shares.start`. The share is still coming up: its URL arrives on
+/// the `shares` topic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ShareStartReply {
+    pub worktree: String,
+    pub port: u16,
+    /// The provider that was selected (`bore`, `frp`, `tailscale`, `iroh`).
+    pub provider: String,
+    /// Whether the share is reachable from the public internet.
+    pub public: bool,
+}
+
+/// `shares.stop`: stop service-supervised shares on a worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ShareStopReq {
+    /// Absolute path of a registered worktree.
+    pub worktree: String,
+    /// One port; omitted stops every share on the worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
+
+/// Reply of `shares.stop`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ShareStopReply {
+    /// Ports whose share is gone and whose record was removed.
+    #[serde(default)]
+    pub stopped: Vec<u16>,
+    /// Ports whose tunnel is still tearing down; the `shares` topic reports
+    /// the end.
+    #[serde(default)]
+    pub stopping: Vec<u16>,
+    /// Ports whose tunnel could not be stopped; stop again to retry.
+    #[serde(default)]
+    pub failed: Vec<u16>,
+    /// One line for a status bar.
+    #[serde(default)]
+    pub message: String,
+}
+
+/// `forwards.add`: forward a sandbox port to a host port from the service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardAddReq {
+    /// Absolute path of a registered worktree with a running sandbox.
+    pub worktree: String,
+    /// The port inside the sandbox.
+    pub container_port: u16,
+}
+
+/// Reply of `forwards.add`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ForwardAddReply {
+    pub worktree: String,
+    pub container_port: u16,
+    /// The host port that was bound.
+    pub host_port: u16,
+    pub url: String,
+    /// Whether the host port differs from the container port.
+    pub remapped: bool,
+}
+
+/// `forwards.remove`: remove a service-supervised forward.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardRemoveReq {
+    /// Absolute path of a registered worktree.
+    pub worktree: String,
+    pub container_port: u16,
+}
+
+/// Reply of `forwards.remove`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ForwardRemoveReply {
+    /// Whether a forward was running and was removed.
+    pub removed: bool,
 }
 
 /// `pr_queue.refresh`: start one refresh pass over a repository's queue.

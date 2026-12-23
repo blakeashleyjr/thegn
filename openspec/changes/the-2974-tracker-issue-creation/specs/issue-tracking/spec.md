@@ -23,7 +23,16 @@ fail before any write.
 Tracker creation SHALL accept at most 50 child drafts. The CLI SHALL validate
 all titles and resolve all requested labels before its first mutation. If a
 later mutation fails, the result SHALL identify the exact successful prefix
-and SHALL NOT retry any request automatically.
+and SHALL NOT retry any request automatically. `--body-file` SHALL be the body
+of the issue created by `--title` and SHALL be refused without it, including a
+children-only invocation with `--children-file`.
+
+#### Scenario: A body file without a title is refused
+
+- **WHEN** an operator passes `--body-file` without `--title`, including a
+  children-only batch with `--children-file` and `--parent`
+- **THEN** the CLI refuses the invocation before reading or creating anything
+  instead of dropping the body
 
 ### Requirement: Agent tracker creation is explicitly granted
 

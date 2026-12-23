@@ -619,13 +619,13 @@ fn resolved_chord_for_mode_with_layers(
         }
     };
     let last_override = |table: &std::collections::BTreeMap<String, String>| {
-        table
-            .iter()
-            .rev()
-            .find(|(id, chord)| {
-                rebinds(id) && !chord.chars().any(char::is_control) && parse_chord(chord).is_ok()
-            })
-            .map(|(_, c)| c.clone())
+        table.iter().rev().find_map(|(id, chord)| {
+            if rebinds(id) {
+                normalized_chord_display(chord)
+            } else {
+                None
+            }
+        })
     };
     let mut overridden = false;
     for layer in layers {
@@ -644,7 +644,19 @@ fn resolved_chord_for_mode_with_layers(
             overridden = true;
         }
     }
-    (chord.map(|c| c.replace(' ', "-")), overridden)
+    (
+        chord.map(|c| c.split_whitespace().collect::<Vec<_>>().join("-")),
+        overridden,
+    )
+}
+
+/// A display form for a chord the host dispatch accepts. Dispatch treats any
+/// whitespace (`parse_chord`) as a separator, so collapse whitespace runs to
+/// single dashes; reject control characters so a hint never emits raw escapes.
+fn normalized_chord_display(chord: &str) -> Option<String> {
+    parse_chord(chord).ok()?;
+    let display = chord.split_whitespace().collect::<Vec<_>>().join("-");
+    (!display.chars().any(char::is_control)).then_some(display)
 }
 
 impl Action {

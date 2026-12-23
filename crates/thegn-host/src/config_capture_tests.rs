@@ -464,6 +464,88 @@ fn pre_resolved_profile_mismatch_is_refused_without_using_the_frozen_root() {
 }
 
 #[test]
+fn pre_resolved_legacy_capped_profile_is_bound_through_startup_marker() {
+    let cwd = std::env::temp_dir().join("thegn-capture-profile-legacy-marker");
+    let keys = crate::platform::config_file_capture::native_path_keys();
+    let long = format!("{}-{}", "a".repeat(24), "b".repeat(20));
+    let legacy = thegn_core::profile::legacy_cap_name(
+        &long,
+        thegn_core::profile::MAX_NEW_PROFILE_NAME,
+    )
+    .expect("cut follows a dash");
+    let selected_root = cwd.join("app/profiles").join(&legacy);
+    let vars = BTreeMap::from([
+        (keys.home.to_owned(), OsString::from(cwd.join("home"))),
+        (keys.config.to_owned(), OsString::from(cwd.join("config"))),
+        (keys.state.to_owned(), OsString::from(cwd.join("state"))),
+        (
+            "THEGN_DIR".to_owned(),
+            selected_root.clone().into_os_string(),
+        ),
+        ("THEGN_PROFILE".to_owned(), OsString::from(legacy.as_str())),
+    ]);
+    let profile_paths = thegn_core::profile::ProfilePaths {
+        name: legacy.clone(),
+        root: selected_root.clone(),
+    };
+    let captured = ConfigCaptureSeed::capture_with(
+        CapturedCliInputs {
+            config: None,
+            profile: None,
+            profile_paths: Some(&profile_paths),
+            overrides: &[],
+        },
+        cwd,
+        |key| vars.get(key).cloned(),
+        Config::default,
+    )
+    .unwrap();
+    assert_eq!(captured.profile_name, legacy);
+    assert_eq!(captured.app_root, selected_root);
+}
+
+#[test]
+fn pre_resolved_legacy_capped_profile_is_bound_for_full_cli_selector() {
+    let cwd = std::env::temp_dir().join("thegn-capture-profile-legacy-cli");
+    let keys = crate::platform::config_file_capture::native_path_keys();
+    let long = format!("{}-{}", "a".repeat(24), "b".repeat(20));
+    let legacy = thegn_core::profile::legacy_cap_name(
+        &long,
+        thegn_core::profile::MAX_NEW_PROFILE_NAME,
+    )
+    .expect("cut follows a dash");
+    let selected_root = cwd.join("app/profiles").join(&legacy);
+    let vars = BTreeMap::from([
+        (keys.home.to_owned(), OsString::from(cwd.join("home"))),
+        (keys.config.to_owned(), OsString::from(cwd.join("config"))),
+        (keys.state.to_owned(), OsString::from(cwd.join("state"))),
+        (
+            "THEGN_DIR".to_owned(),
+            selected_root.clone().into_os_string(),
+        ),
+        ("THEGN_PROFILE".to_owned(), OsString::from(legacy.as_str())),
+    ]);
+    let profile_paths = thegn_core::profile::ProfilePaths {
+        name: legacy.clone(),
+        root: selected_root.clone(),
+    };
+    let captured = ConfigCaptureSeed::capture_with(
+        CapturedCliInputs {
+            config: None,
+            profile: Some(long.as_str()),
+            profile_paths: Some(&profile_paths),
+            overrides: &[],
+        },
+        cwd,
+        |key| vars.get(key).cloned(),
+        Config::default,
+    )
+    .unwrap();
+    assert_eq!(captured.profile_name, legacy);
+    assert_eq!(captured.app_root, selected_root);
+}
+
+#[test]
 fn keybind_profile_override_does_not_change_captured_storage_profile() {
     let overrides = vec!["profile=vim".to_owned()];
     let captured = seed(&[("THEGN_PROFILE", "work")], &overrides);
