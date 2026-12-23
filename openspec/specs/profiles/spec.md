@@ -94,6 +94,14 @@ that references no identity SHALL resolve exactly the profile-root paths as befo
 - **THEN** tokens/keys the launching shell exported are absent and `git config
 user.email` resolves to the profile's identity
 
+#### Scenario: Allowlisted name families do not carry secrets
+
+- **WHEN** the launching shell exports a credential-shaped name inside an
+  allowlisted family, such as `THEGN_INBOX_SECRET` or `THEGN_SIGNING_KEY`
+- **THEN** a spawned pane does not inherit it, while instance-routing variables
+  (`THEGN_CONTROL_TOKEN`, `THEGN_ROUTE_TOKEN`) and names the operator re-admits
+  explicitly still pass
+
 #### Scenario: Per-tool identity resolution with fallback
 
 - **WHEN** a profile references an identity that sets only git and SSH
