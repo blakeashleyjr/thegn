@@ -4831,11 +4831,16 @@ device_token_idle_days = 30
 device_token_max_days = 90
 
 [serve.iroh]
+# Iroh control listener `thegn serve` starts when no --iroh-direct/--iroh-relay
+# flag is given: "off" (default), "direct" (direct-only, never relays or
+# lookup) or "relay" (uses the relay policy below; dev channel only). A flag
+# always wins.
+listen = "off"
 # Relay for the Iroh listener: "off" (default, no relay), "custom" (your own
 # self-hosted iroh-relay; list it in relay_urls), or "n0" (n0's public relays,
 # an explicit opt-in: third-party servers that see connection metadata such as
 # IP addresses and timing, but not content). Validated by `config validate`;
-# `thegn serve` does not read it yet. Global user config only.
+# relay policy is read by `thegn serve` in relay mode. Global user config only.
 relay = "off"
 # https://host[:port] only: no path beyond "/", no query, no credentials.
 # Required for "custom"; must be empty for "n0"; ignored (with a warning) for
@@ -5508,9 +5513,10 @@ vocabulary = []
 # a "resets in …" countdown, modeled on orca. Strictly additive — the AI-free
 # shell never depends on it. It only READS credentials the harnesses already
 # wrote locally; thegn never asks for or stores an API key.
-# Opt in to gathering usage. Off by default, including on the stable channel;
-# while off, no usage polls, transcript scans, or credential reads occur.
-enabled = false
+# Gather local usage by default. Set false to stop all usage polls, transcript
+# scans, and credential reads. Live Claude and Antigravity fetches remain off
+# until allow_network is enabled below.
+enabled = true
 # Allow live fetches for Claude and Antigravity. Claude's /api/oauth/usage is
 # undocumented, and Anthropic documents subscription OAuth for native apps;
 # enabling this sends the saved token to an unsupported third-party endpoint.
