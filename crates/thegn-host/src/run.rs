@@ -34312,7 +34312,7 @@ async fn event_loop<T: Terminal>(
                             keymap.custom_actions(),
                         );
                         which_key_filter = None;
-                        model.status = format!("{} mode   next key…  (/ to filter)", mode.as_str());
+                        model.status = crate::keyhint::pending_status(mode, &which_key);
                         dirty = true;
                         continue;
                     }

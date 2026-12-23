@@ -70,6 +70,22 @@ other actions.
 
 - **WHEN** a partial sequence has been typed
 - **THEN** the possible continuations are surfaced as which-key hints
+- **AND** the plain popup footer and pending-prefix status advertise `/` as the
+  filter shortcut only when an unmodified `/` is not a bound continuation
+
+#### Scenario: A bound slash continuation takes precedence
+
+- **WHEN** a pending sequence has a continuation bound to a slash key and that
+  exact key (including modifiers) is pressed
+- **THEN** the continuation runs instead of opening the filter or being ignored
+- **AND** a slash event that differs only by modifiers still opens the filter
+
+#### Scenario: Enter runs the selected filter row
+
+- **WHEN** the which-key filter is open and a row is selected
+- **THEN** `Enter` runs that row
+- **AND** the plain popup, which has no selection, does not advertise `Enter` as
+  a run key
 
 ### Requirement: A mismatching key is retried as fresh input
 
