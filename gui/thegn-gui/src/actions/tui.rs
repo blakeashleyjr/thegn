@@ -3,7 +3,7 @@
 //! The GUI reuses the TUI's `ACTION_SPECS` ids wherever the action is the same
 //! (see `UiAction::id`), so a `[keybinds]` line means one thing in both
 //! frontends. [`implemented`] lists the ones the GUI runs today; the test
-//! below prints, from `test/action-routes.tsv` (the audit of all 170 ids), the
+//! below prints, from `test/action-routes.tsv` (the audit of all 171 ids), the
 //! ones it does not, grouped by route.
 
 use super::id_table;
@@ -21,10 +21,11 @@ pub const PROPOSED: &[(&str, &str)] = &[];
 /// TUI actions main added after the GUI's route audit (the native-client
 /// rebase onto alpha.180-182) that the GUI does not implement yet: TUI-side
 /// surfaces (key list, log viewer, repo map, content and file palettes,
-/// placement explain/plan, mark-unread) and split rotation, which has no
+/// placement explain/plan, mark-unread, Lead approvals review) and split rotation, which has no
 /// `SessionOp` in `thegn-ui-core`. Shrink-only: remove an id when the GUI
 /// implements it. These are the only Local and Session ids allowed unmapped.
 pub const MAIN_PENDING: &[&str] = &[
+    "lead-approvals",
     "mark-unread",
     "open-keys",
     "open-logs",
@@ -136,7 +137,7 @@ mod tests {
             "the GUI has a native monospace font picker"
         );
         let rows = rows();
-        assert_eq!(rows.len(), 170, "the audit lists every ACTION_SPECS id");
+        assert_eq!(rows.len(), 171, "the audit lists every ACTION_SPECS id");
         for id in implemented() {
             let route = rows
                 .iter()
@@ -165,7 +166,7 @@ mod tests {
         assert!(implemented().contains(&"toggle-recorder"));
     }
 
-    /// The audited count: 136 of the 170 ids (the three of the first daemon
+    /// The audited count: 136 of the 171 ids (the three of the first daemon
     /// verbs lane: `open-info`, `pr-queue-add`, `pr-queue-refresh`), i.e. the
     /// 133 below, which are the 69-action baseline plus
     /// the following 21 actions verified end to end, fourteen seat-local media

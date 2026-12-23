@@ -2642,6 +2642,22 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
         keywords: &["lead", "meta", "overview", "assistant"],
     },
     ActionSpec {
+        id: "lead-approvals",
+        label: "Lead: Review pending approvals",
+        message_key: "action-lead-approvals",
+        hint: "approvals",
+        default_chords: &["Alt I"],
+        palette: true,
+        keywords: &[
+            "approvals",
+            "approve",
+            "reject",
+            "review",
+            "needs you",
+            "lead",
+        ],
+    },
+    ActionSpec {
         id: "mark-all-read",
         label: "Notifications: Mark all as read",
         message_key: "action-mark-all-read",

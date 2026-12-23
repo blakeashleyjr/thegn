@@ -5950,3 +5950,29 @@ fn split_rotation_dispatch_ignores_alt_open_bracket_after_non_wheel_mouse_then_r
     assert_eq!(rotated_layout[0].1.cols, 80);
     assert_eq!(rotated_layout[0].1.rows, 12);
 }
+
+/// THE-4070: the approvals chip and the `lead-approvals` chord run the same
+/// handler and focus the panel, and the handler widens the scope before the
+/// open spawns the hydration that captures it.
+#[test]
+fn lead_approvals_chip_and_chord_share_one_handler() {
+    let run: String = include_str!("run.rs").split_whitespace().collect();
+    for arm in [
+        "Some(crate::panel::PanelHit::LeadApprovals)=>{",
+        "Action::LeadApprovals=>{",
+    ] {
+        let (_, body) = run.split_once(arm).expect(arm);
+        // This arm only: up to its focus move, which must follow the call.
+        let (body, _) = body
+            .split_once("focus.zone=crate::focus::Zone::Panel;}")
+            .expect("the arm focuses the panel");
+        assert_eq!(body.matches("=>").count(), 0, "{arm} never focuses: {body}");
+        assert!(body.contains("model.status=open_lead_approvals("), "{arm}");
+    }
+    let (_, handler) = run
+        .split_once("fnopen_lead_approvals(")
+        .expect("shared handler");
+    let widen = handler.find("set_system_all(true)").expect("widens scope");
+    let open = handler.find("open_panel_section(").expect("opens section");
+    assert!(widen < open);
+}

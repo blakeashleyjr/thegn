@@ -7,6 +7,10 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Lead footer: the needs-you hint now names the `lead-approvals` chord (`Alt I`) instead of `y/n`, which only worked inside Notifications. The chord and the approvals chip open every repo's pending approvals with row mode on.
+
 ## [0.1.0-alpha.183] — 2026-12-19
 
 ### Fixed

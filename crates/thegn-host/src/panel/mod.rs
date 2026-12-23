@@ -1464,6 +1464,9 @@ pub struct PanelUi {
     /// The API fetch for `issues_detail` (description + comments). `None`
     /// while it is in flight; a load for another id is ignored.
     pub issues_detail_loaded: Option<IssueDetailLoad>,
+    /// One-shot: the next [`Self::enter`] keeps row mode on. Set by an action
+    /// that moves focus to a specific panel row from another zone.
+    pub keep_rows_on_enter: bool,
     /// Row cursor within the Notifications section's list.
     pub notifications_cursor: usize,
     /// Expanded notification id in the compact inbox views.
@@ -1532,6 +1535,7 @@ impl Default for PanelUi {
             issues_detail: None,
             issues_detail_account: None,
             issues_detail_loaded: None,
+            keep_rows_on_enter: false,
             notifications_cursor: 0,
             notifications_expanded: None,
             notifications_show_read: false,
@@ -1576,11 +1580,18 @@ impl PanelUi {
         self.hunks_unavailable.clear();
     }
 
+    /// Focus entered the panel: start in section mode, unless the action that
+    /// moved focus here targets a row (`keep_rows_on_enter`).
+    pub fn enter(&mut self) {
+        self.row_mode = std::mem::take(&mut self.keep_rows_on_enter);
+    }
+
     /// Reset when focus leaves the panel: drop back to section mode and
     /// dismiss the change preview. The open section, width, and row cursor
     /// are intentionally kept so returning lands where you left off.
     pub fn reset_on_leave(&mut self) {
         self.row_mode = false;
+        self.keep_rows_on_enter = false;
         self.chg_sel = None;
         self.impact_open = false;
         if let Some(filter) = self.git.filter.as_mut() {

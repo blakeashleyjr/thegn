@@ -3368,6 +3368,36 @@ fn open_panel_section(
     sync_panel_docs(panel_ui, session, docs.generation, docs.tx, waker);
 }
 
+/// The one handler behind the `lead-approvals` chord and the Lead footer's
+/// approvals chip: widen System to every repo, open Notifications and land on
+/// the first pending approval with row mode on. Returns the status line.
+fn open_lead_approvals(
+    panel_ui: &mut crate::panel::PanelUi,
+    hydration_gen: &mut u64,
+    model_tx: &tokio_mpsc::UnboundedSender<(u64, FrameModel)>,
+    session: &crate::session::Session,
+    waker: &TerminalWaker,
+    docs: PanelDocsWiring<'_>,
+) -> String {
+    // Before opening: the hydration that spawns captures the scope.
+    crate::panel::scope::set_system_all(true);
+    open_panel_section(
+        crate::panel::Section::Notifications,
+        panel_ui,
+        hydration_gen,
+        model_tx,
+        session,
+        waker,
+        docs,
+    );
+    // `[panel] sections` can hide Notifications; opening then snaps elsewhere.
+    if panel_ui.open != crate::panel::Section::Notifications {
+        return "Notifications is hidden by [panel] sections".to_string();
+    }
+    crate::panel::sections::notifications::focus_first_approval(panel_ui);
+    "Approvals (all repos): y approve · n reject".to_string()
+}
+
 /// Cycle the accordion's view (`e`): persist + rehydrate (section bodies
 /// change with the width) and start any document fetch the wider view needs.
 /// The pre-render expansion detector picks up the new state and recomputes
@@ -11521,8 +11551,9 @@ async fn event_loop<T: Terminal>(
         }
         // On entering the panel, clamp the cursor to the current section's
         // bounds but stay in section-navigation mode — Enter drills into rows.
+        // (An action aimed at a row keeps row mode on: `PanelUi::enter`.)
         if prev_zone != crate::focus::Zone::Panel && focus.panel() {
-            panel_ui.row_mode = false;
+            panel_ui.enter();
             let (pc, pr) = panel_geom(&chrome, &model);
             let max =
                 crate::panel::frame::actionable_rows(&model, &panel_ui, pc, pr).saturating_sub(1);
@@ -22391,8 +22422,7 @@ async fn event_loop<T: Terminal>(
                                 focus.zone = crate::focus::Zone::Center;
                             }
                             Some(crate::panel::PanelHit::LeadApprovals) => {
-                                open_panel_section(
-                                    crate::panel::Section::Notifications,
+                                model.status = open_lead_approvals(
                                     &mut panel_ui,
                                     &mut hydration_gen,
                                     &model_tx,
@@ -22403,20 +22433,7 @@ async fn event_loop<T: Terminal>(
                                         tx: &docs_tx,
                                     },
                                 );
-                                panel_ui.row_mode = true;
-                                let first_is_approval =
-                                    crate::panel::sections::notifications::visible_indices(
-                                        &model.panel,
-                                        &panel_ui,
-                                    )
-                                    .first()
-                                    .and_then(|&i| model.panel.notifications.get(i))
-                                    .is_some_and(
-                                        crate::panel::sections::notifications::is_approval,
-                                    );
-                                if !first_is_approval {
-                                    model.status = "The pending request is in another repo: press g in Notifications to show every repo".into();
-                                }
+                                focus.zone = crate::focus::Zone::Panel;
                             }
                         }
                     }
@@ -31559,6 +31576,27 @@ async fn event_loop<T: Terminal>(
                                         ),
                                     );
                                 }
+                            }
+                            Action::LeadApprovals => {
+                                panel_auto_revealed = None;
+                                if chrome.panel.is_none() {
+                                    want_panel = true;
+                                    panel_forced = cols < layout::PANEL_MIN_COLS;
+                                    chrome = recompute_chrome!();
+                                    need_relayout = true;
+                                }
+                                model.status = open_lead_approvals(
+                                    &mut panel_ui,
+                                    &mut hydration_gen,
+                                    &model_tx,
+                                    &session,
+                                    &waker,
+                                    PanelDocsWiring {
+                                        generation: docs_gen,
+                                        tx: &docs_tx,
+                                    },
+                                );
+                                focus.zone = crate::focus::Zone::Panel;
                             }
                             Action::OpenRepoMap => {
                                 panel_auto_revealed = None;

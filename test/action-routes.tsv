@@ -48,6 +48,7 @@ integrate	CatalogMissing	merge.integrate
 jump-lead	CatalogMissing	lead.open
 launch-menu	Local	-
 lazygit	Session	OpenToolTab
+lead-approvals	Local	-
 mark-all-read	Catalog	notify.mark_all_read
 mark-unread	Local	-
 media-chapter-next	HostOnly	-

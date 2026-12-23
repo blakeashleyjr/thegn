@@ -3,7 +3,7 @@ id: lead
 title: The Lead
 parent: workflows
 order: 21
-actions: [jump-lead]
+actions: [jump-lead, lead-approvals]
 ---
 
 # The Lead
@@ -194,17 +194,18 @@ The state word is the first of these that applies:
 7. **not started**: the Lead has not been opened yet.
 
 The approval count covers every repo, the same list `approvals.list` returns;
-the chip is amber and inverse, and reads `99+` at the cap. Click it to open
-System > Notifications on the first row (approvals sort first) with row mode
-on, so `y` and `n` work at once. If that row is not an approval, the request
-is in another repo: the status line says so and names `g` to widen the scope.
+the chip is amber and inverse, and reads `99+` at the cap. Click it, or
+press `Alt I` (**Lead: Review pending approvals**, `lead-approvals`), to widen
+System to every repo and open System > Notifications on the first pending
+approval with row mode on, so `y` and `n` work at once.
 Clicking anywhere else on the footer jumps to the Lead, exactly like `Alt i`.
 
 The last-action line shows the newest Lead rule or `lead.wake` run (skipped
 and dropped runs are ignored), or the newest pending request ("asked
-<issue> <stage>") if that is newer. The right side shows `y/n` while you are
-needed, `thegn lead resume` when paused or `thegn lead pause` otherwise (wide
-footers only), and the live chord for **Jump to the Lead**.
+<issue> <stage>") if that is newer. The right side shows the chord for
+**Lead: Review pending approvals** and `review` while you are needed,
+`thegn lead resume` when paused or `thegn lead pause` otherwise (wide footers
+only), and the live chord for **Jump to the Lead**.
 
 Limits: the footer sees automation rule runs and approval requests only.
 Interactive tool calls you make in a Lead tab are not recorded, so they never

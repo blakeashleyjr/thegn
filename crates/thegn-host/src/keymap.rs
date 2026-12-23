@@ -360,6 +360,8 @@ pub enum Action {
     JumpAttention,
     /// Jump to the Lead (the meta-agent terminal group), creating it on first use.
     JumpLead,
+    /// Open every repo's pending approvals in System > Notifications.
+    LeadApprovals,
     /// Mark everything read: all stored notifications read + every live
     /// "Needs you" signal acknowledged (quieted). The full "clear the nag"
     /// gesture; also available as `a` / `Shift+R` inside either popup.
@@ -840,6 +842,7 @@ impl Action {
             Action::NotifyModeCycle => "notify-mode-cycle",
             Action::JumpAttention => "attention-next",
             Action::JumpLead => "jump-lead",
+            Action::LeadApprovals => "lead-approvals",
             Action::MarkAllRead => "mark-all-read",
             Action::Quit => "quit",
             Action::Detach => "detach",
@@ -1019,6 +1022,7 @@ impl Action {
             "notify-mode-cycle" | "notify-mode" => Action::NotifyModeCycle,
             "attention-next" | "jump-attention" => Action::JumpAttention,
             "jump-lead" | "lead" => Action::JumpLead,
+            "lead-approvals" | "approvals" => Action::LeadApprovals,
             "mark-all-read" | "notify-mark-all-read" => Action::MarkAllRead,
             // `summon-pin-N` / `pin-N` → SummonPin(N) (1..=9);
             // `summon-project-N` / `project-N` → SummonWorkspace(N) (1..=9);
@@ -1903,6 +1907,7 @@ pub fn default_keymap() -> KeyMap {
         .unwrap();
     map.insert_all("Alt a", Action::JumpAttention).unwrap();
     map.insert_all("Alt i", Action::JumpLead).unwrap();
+    map.insert_all("Alt I", Action::LeadApprovals).unwrap();
     map.insert_all("Alt Shift R", Action::MarkAllRead).unwrap();
 
     // Vim-normal mode: one-key navigation plus leader-like Space sequences.
@@ -2941,6 +2946,25 @@ mod tests {
                 Key::modified(KeyCode::Char('i'), Modifiers::ALT)
             ),
             MatchResult::Matched(Action::JumpLead)
+        );
+    }
+
+    #[test]
+    fn lead_approvals_round_trips_and_binds_alt_shift_i() {
+        assert_eq!(Action::LeadApprovals.key(), "lead-approvals");
+        for id in ["lead-approvals", "approvals"] {
+            assert_eq!(Action::from_key(id), Some(Action::LeadApprovals));
+        }
+        let spec = action_spec("lead-approvals").expect("spec registered");
+        assert!(spec.palette);
+        assert_eq!(spec.default_chords, &["Alt I"]);
+        let mut map = default_keymap();
+        assert_eq!(
+            map.dispatch(
+                Mode::Normal,
+                Key::modified(KeyCode::Char('I'), Modifiers::ALT)
+            ),
+            MatchResult::Matched(Action::LeadApprovals)
         );
     }
 

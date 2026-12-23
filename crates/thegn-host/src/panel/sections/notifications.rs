@@ -114,6 +114,20 @@ pub(crate) fn selected_notification<'a>(
         .and_then(|&i| panel.notifications.get(i))
 }
 
+/// Point the view at the first pending approval: drop the text filter (it could
+/// hide the row, or swallow `y`/`n` while being edited), turn row mode on and
+/// put the cursor on row 0, where [`visible_indices`] pins approvals. Row mode
+/// is also kept through the event loop's panel-entry reset, so this works from
+/// any focus.
+pub(crate) fn focus_first_approval(ui: &mut crate::panel::PanelUi) {
+    ui.notifications_filter.clear();
+    ui.notifications_filter_editing = false;
+    ui.row_mode = true;
+    ui.keep_rows_on_enter = true;
+    ui.cursor = 0;
+    ui.notifications_cursor = 0;
+}
+
 /// True for an approval-request row (`agent_attention` with a well-formed
 /// `approval:` source ref).
 pub(crate) fn is_approval(n: &Notification) -> bool {
@@ -786,6 +800,47 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(visible_indices(&model.panel, &ui), vec![1, 3, 0, 2]);
+    }
+
+    /// THE-4070: the review action lands on an approval of another repo, past
+    /// a stale cursor and filter, and row mode survives entering the panel
+    /// from another zone.
+    #[test]
+    fn focus_first_approval_lands_on_cross_repo_approval() {
+        let mut model = crate::chrome::FrameModel::default();
+        let mut here = test_notification(NotificationKind::AgentDone, false, "done");
+        here.worktree_path = "/repo-a/wt".into();
+        let mut elsewhere = approval_row(2, "abcdef1", "request");
+        elsewhere.worktree_path = "/repo-b/wt".into();
+        model.panel.notifications = vec![here, elsewhere];
+        let mut ui = crate::panel::PanelUi {
+            open: Section::Notifications,
+            notifications_filter: "zzz".into(),
+            notifications_filter_editing: true,
+            notifications_cursor: 1,
+            cursor: 1,
+            ..Default::default()
+        };
+
+        focus_first_approval(&mut ui);
+        ui.enter();
+
+        assert!(ui.row_mode);
+        assert!(!ui.notifications_filter_editing);
+        assert_eq!(ui.cursor, ui.notifications_cursor);
+        let row = selected_notification(&model.panel, &ui).expect("a selected row");
+        assert!(is_approval(row));
+        assert_eq!(row.worktree_path, "/repo-b/wt");
+
+        // One-shot: an ordinary re-entry starts in section mode again.
+        ui.reset_on_leave();
+        ui.enter();
+        assert!(!ui.row_mode);
+        // Used while already in the panel, it does not leak past the leave.
+        focus_first_approval(&mut ui);
+        ui.reset_on_leave();
+        ui.enter();
+        assert!(!ui.row_mode);
     }
 
     #[test]

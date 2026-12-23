@@ -237,6 +237,7 @@ action-notify-dnd-toggle = Notifications: Toggle do-not-disturb
 action-notify-mode-cycle = Notifications: Cycle routing mode
 action-attention-next = Jump to next attention
 action-jump-lead = Jump to the Lead
+action-lead-approvals = Lead: Review pending approvals
 action-mark-all-read = Notifications: Mark all as read
 action-fork-session = Fork live session
 action-theme-builder-open = Open theme builder
