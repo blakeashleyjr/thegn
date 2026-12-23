@@ -499,12 +499,41 @@ pub(crate) fn write_wrappers(dir: &Path) -> Result<PathBuf> {
         dir.to_str().is_some(),
         "job shim does not support a non-UTF-8 install directory"
     );
+    // Pin the directory once and install every wrapper through that descriptor.
+    // Each wrapper is staged exclusively under a per-invocation name, made
+    // executable on the open handle, then renamed over the final name, so a
+    // planted link is never written through and concurrent installs cannot
+    // publish each other's unfinished stage.
+    let pinned = crate::platform::open_beneath::open_dir(&dir)
+        .with_context(|| format!("cannot open {}", dir.display()))?;
     for tool in SHIM_TOOLS {
         let path = dir.join(tool);
-        std::fs::write(&path, wrapper_script(&exe, &dir, tool))
+        let script = wrapper_script(&exe, &dir, tool);
+        // Read through the pinned directory so an unchanged wrapper can keep
+        // its existing permissions without following a planted symlink.
+        let up_to_date = pinned
+            .read_regular(std::ffi::OsStr::new(tool))
+            .is_ok_and(|(bytes, permissions)| {
+                let executable = {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        permissions.mode() & 0o111 != 0
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = permissions;
+                        true
+                    }
+                };
+                bytes == script.as_bytes() && executable
+            });
+        if up_to_date {
+            continue;
+        }
+        pinned
+            .install_executable(std::ffi::OsStr::new(tool), script.as_bytes())
             .with_context(|| format!("cannot write {}", path.display()))?;
-        crate::platform::make_shim_executable(&path)
-            .with_context(|| format!("cannot make {} executable", path.display()))?;
     }
     Ok(dir)
 }

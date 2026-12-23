@@ -651,6 +651,37 @@ mod tests {
         }
     }
 
+    /// The Width help tells rail users which chord grows the rail back. That
+    /// instruction must match the default focus-sidebar binding (not the
+    /// toggle-sidebar chord, which advances rail -> hidden); the character-key
+    /// drift test only checks that keys are mentioned somewhere on the page.
+    #[test]
+    fn width_help_points_at_the_default_focus_sidebar_chord() {
+        let page = include_str!("../../../docs/help/sidebar.md");
+        let width = page
+            .split_once("## Width")
+            .map(|(_, rest)| rest)
+            .expect("docs/help/sidebar.md has a Width section");
+        let focus =
+            crate::keymap::chord_hint_for(&thegn_core::config::Config::default(), "focus-sidebar")
+                .expect("the default focus-sidebar chord");
+        let instruction = format!("press `{focus}` to grow the rail back");
+        assert!(
+            width.contains(&instruction),
+            "Width help must tell rail users `{instruction}`: {width}"
+        );
+
+        let mut map = crate::keymap::default_keymap();
+        let mut result = crate::sequence::MatchResult::Pending;
+        for key in crate::keymap::parse_chord(&focus).expect("parse focus-sidebar chord") {
+            result = map.dispatch(crate::keymap::Mode::Normal, key);
+        }
+        assert_eq!(
+            result,
+            crate::sequence::MatchResult::Matched(crate::keymap::Action::FocusSidebar)
+        );
+    }
+
     #[test]
     fn chord_of_reads_the_table() {
         assert_eq!(chord_of(SidebarKeyId::ToggleFlat), "g");

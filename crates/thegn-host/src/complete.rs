@@ -59,14 +59,8 @@ use thegn_core::config::Config;
 
 /// Print registration for the invoked executable alias, without loading configuration.
 pub(crate) fn print_registration(shell: clap_complete::Shell, static_: bool) -> anyhow::Result<()> {
-    let bin = std::env::args()
-        .next()
-        .and_then(|p| {
-            std::path::Path::new(&p)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-        })
-        .unwrap_or_else(|| "thegn".into());
+    // `args_os`, not `args()`: the latter panics on a non-UTF-8 argv[0].
+    let bin = bin_name();
     // Buffer first, both paths: the generators panic on write errors,
     // and a consumer like `… | head` closing the pipe early is normal
     // CLI life.
@@ -435,15 +429,18 @@ fn config() -> Option<&'static Config> {
 
 /// `argv[0]`'s file name, defaulting to `thegn`.
 fn bin_name() -> String {
-    std::env::args_os()
-        .next()
-        .and_then(|p| {
-            std::path::Path::new(&p)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-        })
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| "thegn".into())
+    bin_name_from(std::env::args_os().next())
+}
+
+/// [`bin_name`] for an explicit argv[0]; lossy, so it never panics.
+fn bin_name_from(arg0: Option<std::ffi::OsString>) -> String {
+    arg0.and_then(|p| {
+        std::path::Path::new(&p)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+    })
+    .filter(|n| !n.is_empty())
+    .unwrap_or_else(|| "thegn".into())
 }
 
 #[cfg(test)]

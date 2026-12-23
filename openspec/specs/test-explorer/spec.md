@@ -12,13 +12,20 @@ run is resource-capped.
 
 ### Requirement: Discovery is lazy and cached
 
-Worktree switches SHALL perform only cheap manifest sniffing; expensive test-target discovery runs only when the Tests panel opens or the user refreshes, and results are cached per worktree.
+Worktree switches SHALL perform only cheap manifest sniffing; expensive test-target discovery runs only when the Tests panel opens or the user refreshes, and results are cached per worktree. Local source-scan discovery SHALL skip files the discovery rule's globs reject before matching, so its match limit counts only eligible files.
 
 #### Scenario: Switch stays cheap
 
 - **WHEN** the user switches to a worktree
 - **THEN** only cheap manifest sniffing runs; full target discovery does not run
   until the panel opens or the user refreshes
+
+#### Scenario: Local source scan budget counts only eligible files
+
+- **WHEN** local source-scan discovery searches a worktree with a file glob
+  and a match limit
+- **THEN** matches in files the glob rejects neither consume the limit nor hide
+  matches in eligible files
 
 ### Requirement: Discovery reports unusable remote scans
 

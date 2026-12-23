@@ -6,6 +6,18 @@ Define bounded ownership for long-lived local subprocess trees and their standar
 
 ## Requirements
 
+### Requirement: Empty stdin input is delivered as EOF synchronously
+
+When `run_with_input` receives an empty payload, the process crate SHALL close
+the child's stdin pipe before supervision begins and report complete delivery
+of zero bytes. This outcome SHALL not depend on feeder thread scheduling.
+
+#### Scenario: A child reads empty stdin and exits promptly
+
+- **WHEN** `run_with_input` starts a child with an empty payload
+- **THEN** the child observes EOF and the result reports zero bytes written,
+  complete delivery, and no input error
+
 ### Requirement: Repeated group liveness observations have bounded scan reuse
 
 On Linux, the process crate SHALL provide reusable liveness state so repeated
@@ -84,6 +96,21 @@ may block; callers that need a bounded outcome SHALL use explicit stop.
 - **WHEN** the process group remains observable after the forced-stop budget
 - **THEN** the owner returns an unverified outcome within its bounded teardown
   phases
+
+### Requirement: A natural leader exit takes precedence over supervision deadlines
+
+Supervision SHALL observe the leader's exit before evaluating the execution
+timeout or idle-output deadline. When the leader has already exited, the run
+SHALL report `End::LeaderExited` with the reaped leader status, including when
+the execution or idle deadline has elapsed by the time the exit is observed.
+`idle_expired` SHALL remain false in that case.
+
+#### Scenario: Leader exits before an elapsed deadline is observed
+
+- **WHEN** the leader exits naturally before a supervision poll and the
+  execution timeout or idle-output deadline has elapsed at that poll
+- **THEN** the run reports `End::LeaderExited`, marks `leader_exited_first`,
+  reaps the leader's status, and does not set `idle_expired`
 
 ### Requirement: Streaming child startup owns both output readers
 

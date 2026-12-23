@@ -472,10 +472,8 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
                 inner.width.saturating_sub(8) as usize
             )
         ))];
-        if let Some(Widget::Form { fields, .. }) = widgets
-            .iter()
-            .copied()
-            .find(|w| w.id() == popup.widget)
+        if let Some(Widget::Form { fields, .. }) =
+            widgets.iter().copied().find(|w| w.id() == popup.widget)
             && let Some(f) = fields.iter().find(|f| f.id == popup.field)
         {
             let query = popup.query.text().to_lowercase();
@@ -535,11 +533,12 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
         block.render(area, buf);
         let records = ui.recoveries();
         let mut lines = Vec::new();
-        if let Some((scope, widget, instance)) = records.get(ui.recovery_index) {
+        let index = ui.recovery_cursor(records.len());
+        if let Some((scope, widget, instance)) = records.get(index) {
             lines.push(Line::styled(
                 format!(
                     "Record {}/{} {} scope: {} {} form: {} {} instance: {}",
-                    ui.recovery_index + 1,
+                    index + 1,
                     records.len(),
                     ui.glyphs.middot,
                     display_safe(scope),
@@ -625,6 +624,37 @@ fn clip_columns(s: &str, skip: usize, width: usize) -> String {
     out
 }
 
+/// The byte offset and text of row `line`, only when `selection` reaches into it.
+///
+/// Rows break at a `\n` that is its own grapheme (a `\r\n` pair is one grapheme and does not
+/// break), so the returned slice segments exactly as it does inside the whole text. The scan stops
+/// at the target row, or as soon as a row starts at or past the selection end, so painting one row
+/// never segments the rest of a large field.
+fn selected_line<'a>(
+    text: &'a str,
+    selection: &std::ops::Range<usize>,
+    line: usize,
+) -> Option<(usize, &'a str)> {
+    let bytes = text.as_bytes();
+    let breaks = bytes
+        .iter()
+        .enumerate()
+        .filter(|&(i, b)| *b == b'\n' && (i == 0 || bytes[i - 1] != b'\r'))
+        .map(|(i, _)| i)
+        .chain(std::iter::once(text.len()));
+    let mut start = 0usize;
+    for (index, end) in breaks.enumerate() {
+        if start >= selection.end {
+            return None;
+        }
+        if index == line {
+            return (selection.start < end).then(|| (start, &text[start..end]));
+        }
+        start = end + 1;
+    }
+    None
+}
+
 fn draw_editor_selection(
     buf: &mut Buffer,
     x: u16,
@@ -637,13 +667,14 @@ fn draw_editor_selection(
     let Some(selection) = e.selection() else {
         return;
     };
-    let mut line_index = 0;
+    let Some((line_start, text)) = selected_line(e.text(), &selection, line) else {
+        return;
+    };
     let mut col = 0usize;
-    for (byte, raw) in e.text().grapheme_indices(true) {
-        if raw == "\n" {
-            line_index += 1;
-            col = 0;
-            continue;
+    for (offset, raw) in text.grapheme_indices(true) {
+        let byte = line_start + offset;
+        if byte >= selection.end {
+            break;
         }
         let clean = display_safe(raw);
         let g = clean.as_ref();
@@ -652,11 +683,7 @@ fn draw_editor_selection(
         } else {
             UnicodeWidthStr::width(g)
         };
-        if line_index == line
-            && byte >= selection.start
-            && byte < selection.end
-            && col >= e.scroll_column
-        {
+        if byte >= selection.start && col >= e.scroll_column {
             let cx = x.saturating_add((col - e.scroll_column).min(u16::MAX as usize) as u16);
             if cx.saturating_add(width as u16) <= right && buf.area.contains((cx, y).into()) {
                 Span::styled(
@@ -732,5 +759,77 @@ mod tests {
         let far = table_text(&cols, &cells, 12, 60000);
         assert_eq!(far.len(), 12);
         assert!(far.chars().all(|c| c == ' '));
+    }
+
+    /// The pre-fix row walk: segment the whole text and collect the selected bytes of `line`.
+    fn reference_selected(
+        text: &str,
+        selection: &std::ops::Range<usize>,
+        line: usize,
+    ) -> Vec<usize> {
+        let mut row = 0;
+        let mut out = Vec::new();
+        for (byte, raw) in text.grapheme_indices(true) {
+            if raw == "\n" {
+                row += 1;
+            } else if row == line && selection.contains(&byte) {
+                out.push(byte);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn selected_line_matches_the_whole_text_walk() {
+        for text in [
+            "",
+            "one",
+            "one\ntwo\nthree",
+            "\n\nx\n",
+            "a\tb\n界界\ne\u{301}f",
+            "cr\r\nlf\nlone\rcr\r\r\nend",
+        ] {
+            let bounds: Vec<usize> = (0..=text.len())
+                .filter(|i| text.is_char_boundary(*i))
+                .collect();
+            for &from in &bounds {
+                for &to in bounds.iter().filter(|to| **to > from) {
+                    let selection = from..to;
+                    for line in 0..6 {
+                        let got: Vec<usize> = selected_line(text, &selection, line)
+                            .into_iter()
+                            .flat_map(|(start, row)| {
+                                row.grapheme_indices(true).map(move |(i, _)| start + i)
+                            })
+                            .filter(|byte| selection.contains(byte))
+                            .collect();
+                        assert_eq!(
+                            got,
+                            reference_selected(text, &selection, line),
+                            "{text:?} {selection:?} line {line}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selected_line_returns_one_row_and_skips_rows_outside_the_selection() {
+        let row = "x".repeat(100);
+        let text = vec![row.as_str(); 300].join("\n");
+        // Row 2 starts at byte 202; select ten bytes of it.
+        let selection = 210..220;
+        assert_eq!(
+            selected_line(&text, &selection, 2),
+            Some((202, row.as_str()))
+        );
+        // Rows before, after and far past the selection are never handed to the painter.
+        for line in [0, 1, 3, 299, 300, 5000] {
+            assert_eq!(selected_line(&text, &selection, line), None, "line {line}");
+        }
+        // A selection ending exactly at a row start does not reach into that row.
+        assert_eq!(selected_line(&text, &(150..202), 2), None);
+        assert_eq!(selected_line(&text, &(150..203), 2), Some((202, &*row)));
     }
 }

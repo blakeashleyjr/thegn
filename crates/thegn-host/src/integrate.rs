@@ -65,27 +65,37 @@ fn parse_merge_config(bytes: &[u8]) -> Result<RefusedDrivers> {
         "truncated git merge config output"
     );
     for record in bytes[..bytes.len() - 1].split(|byte| *byte == 0) {
-        let Some(split) = record.iter().position(|byte| *byte == b'\n') else {
-            anyhow::bail!("invalid git merge config record");
+        // `--null` separates key and value with a newline, but a valueless
+        // setting (`[merge] autostash`) is printed as the bare key with no
+        // separator. Booleans and unknown metadata may be valueless; string
+        // settings Git requires a value for must stay errors so the probe
+        // holds the fold instead of letting Git fail lazily mid-merge. Only
+        // `merge.default` needs its value decoded; an unrelated key's value
+        // (e.g. a non-UTF-8 `merge.<name>.name` description) must not make the
+        // whole configuration unreadable.
+        let (key, value) = match record.iter().position(|byte| *byte == b'\n') {
+            Some(split) => (&record[..split], Some(&record[split + 1..])),
+            None => (record, None),
         };
-        let key = std::str::from_utf8(&record[..split])?;
-        let value = std::str::from_utf8(&record[split + 1..])?;
-        if let Some(name) = key
+        anyhow::ensure!(!key.is_empty(), "invalid git merge config record");
+        let key = std::str::from_utf8(key)?;
+        if let Some((name, var)) = key
             .strip_prefix("merge.")
-            .and_then(|key| key.strip_suffix(".driver"))
+            .and_then(|key| key.rsplit_once('.'))
         {
+            // Git registers a custom driver for ANY `merge.<name>.<var>`
+            // (`driver`, `name`, `recursive`, ...), even if the `driver`
+            // command is missing. In particular, this takes precedence over a
+            // built-in named by `merge.default`.
             validate_driver_name(name)?;
-            out.names.insert(name.to_owned());
-        } else if let Some(name) = key
-            .strip_prefix("merge.")
-            .and_then(|key| key.strip_suffix(".name"))
-        {
-            // Git registers a custom driver when its subsection has metadata,
-            // even if the `driver` command is missing. In particular, this
-            // takes precedence over a built-in named by `merge.default`.
-            validate_driver_name(name)?;
+            anyhow::ensure!(
+                value.is_some() || !matches!(var, "driver" | "name" | "recursive"),
+                "valueless git merge driver setting"
+            );
             out.names.insert(name.to_owned());
         } else if key == "merge.default" {
+            let value = value.ok_or_else(|| anyhow::anyhow!("valueless git merge default"))?;
+            let value = std::str::from_utf8(value)?;
             validate_driver_name(value)?;
             out.default = Some(value.to_owned());
         }
@@ -1675,18 +1685,35 @@ pub fn main_checkout(start: &Path) -> Option<PathBuf> {
     )
 }
 
+/// Why `root`'s effective merge-queue policy refuses queue work: a refused
+/// (ambiguous) trusted overlay, or a repo-resolved `merge_queue.enabled = false`.
+/// Used by every entry point, including the shared fold and queue-aware land
+/// paths so a failed preliminary checkout lookup cannot fail open.
+pub(crate) fn repo_queue_refusal(cfg: &thegn_core::config::Config, root: &Path) -> Option<String> {
+    if let Some(refusal) = cfg.workspace_overlay_refusal(root) {
+        return Some(format!("{}: {refusal}", root.display()));
+    }
+    (!cfg.repo_merge_queue(root).enabled).then(|| {
+        format!(
+            "Merge queue disabled for {} by its [project.*.merge_queue] block",
+            root.display()
+        )
+    })
+}
+
 /// One-shot fold of the repo containing `any_path`: resolve the main checkout +
 /// target branch, gather candidate branches, fold/gate/CAS-advance, and mirror
 /// the outcome into the queue cache. The shared entry point for both the CLI
 /// command and the in-app (off-loop) runner.
 pub fn fold_active_repo(cfg: &thegn_core::config::Config, any_path: &Path) -> Result<FoldReport> {
     let repo_root = main_checkout(any_path).context("not inside a git repository")?;
-    // THE-515: an ambiguous trusted overlay is refused HERE, in the shared
-    // entry, not only in a CLI wrapper — the in-app Integrate action is armed
-    // on the GLOBAL `enabled` flag and this fold lands even with `auto_land`
-    // off, so without this check it would fold under the weaker global gate.
-    if let Some(refusal) = cfg.workspace_overlay_refusal(&repo_root) {
-        anyhow::bail!("{}: {refusal}", repo_root.display());
+    // THE-515 + repo enablement: refuse HERE, on the actual repository and its
+    // effective policy, before any DB access or candidate discovery. The in-app
+    // Integrate action is armed on the GLOBAL `enabled` flag and this fold lands
+    // even with `auto_land` off, so a handler-level pre-check cannot be the only
+    // gate (and must not fail open if checkout resolution transiently fails).
+    if let Some(refusal) = repo_queue_refusal(cfg, &repo_root) {
+        anyhow::bail!("{refusal}");
     }
     // Resolved here (off the loop — this runs inside spawn_fold's blocking task)
     // because the per-repo `[merge_queue]` layer needs the repo root.
@@ -1925,7 +1952,7 @@ pub(crate) fn gate_tip(repo_root: &Path, oid: &str, cfg: &MergeQueueConfig) -> R
                 .filter(|c| diagnostic_char(*c))
                 .collect::<String>();
             let log = tail(&detail, 4000);
-            let reason = tail(&detail.replace('\n', " | "), 1200);
+            let reason = gate_error_headline(&detail);
             GateVerdict::Error {
                 reason,
                 log,
@@ -1934,6 +1961,12 @@ pub(crate) fn gate_tip(repo_root: &Path, oid: &str, cfg: &MergeQueueConfig) -> R
             }
         }),
     )
+}
+
+/// A bounded single-line headline for a gate preparation error. `tail`'s
+/// truncation marker carries its own newline, so flatten after bounding too.
+fn gate_error_headline(detail: &str) -> String {
+    tail(&detail.replace('\n', " | "), 1200).replace('\n', " ")
 }
 
 fn gate_refusal_reason(cfg: &MergeQueueConfig) -> String {
@@ -3571,6 +3604,120 @@ mod tests {
         assert!(parse_merge_config(b"merge.bad.driver\ncmd\0merge.bad.driver\ncmd=evil\0").is_ok());
     }
 
+    /// `git config --null` prints a valueless boolean as the bare key with no
+    /// newline. That valid configuration used to fail the probe and hold
+    /// every candidate; a non-UTF-8 description did the same. String settings
+    /// Git requires a value for must still fail the probe.
+    #[test]
+    fn parse_merge_config_accepts_valueless_boolean_and_rejects_valueless_strings() {
+        let parsed = parse_merge_config(
+            b"merge.autostash\0merge.foo.driver\ncmd\0merge.foo.name\n\xff\xfe\0merge.log\n5\0",
+        )
+        .unwrap();
+        assert_eq!(parsed.names, HashSet::from(["foo".into()]));
+        assert_eq!(parsed.default, None);
+        for setting in [
+            &b"merge.bare.driver\0"[..],
+            &b"merge.foo.name\0"[..],
+            &b"merge.foo.recursive\0"[..],
+            &b"merge.default\0"[..],
+        ] {
+            assert!(parse_merge_config(setting).is_err(), "{setting:?}");
+        }
+        assert!(parse_merge_config(b"\0").is_err());
+        assert!(parse_merge_config(b"merge.default\n\xff\0").is_err());
+    }
+
+    /// Any `merge.<name>.<var>` registers a custom driver in Git, not just
+    /// `driver` and `name`; a `recursive`-only subsection made Git die with
+    /// "lacks command line" and the fold reported an infrastructure hold.
+    #[test]
+    fn parse_merge_config_registers_any_driver_subsection_key() {
+        let parsed = parse_merge_config(
+            b"merge.foo.recursive\ntext\0merge.default\nfoo\0merge.renormalize\ntrue\0",
+        )
+        .unwrap();
+        assert_eq!(parsed.names, HashSet::from(["foo".into()]));
+        assert_eq!(parsed.default.as_deref(), Some("foo"));
+    }
+
+    #[test]
+    fn recursive_only_custom_driver_defers_branch_with_refusal() {
+        let repo = Repo::new("recursive-only-driver");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        repo.commit(".gitattributes", "data.txt merge=foo\n", "attrs");
+        repo.commit("data.txt", "base\n", "seed");
+        repo.feature("feat", "data.txt", "feature\n");
+        repo.commit("data.txt", "main\n", "main edit");
+        git(&repo.dir, &["config", "merge.foo.recursive", "text"]);
+
+        let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
+        assert!(
+            !matches!(report.gate, GateOutcome::Errored { .. }),
+            "{report:?}"
+        );
+        assert!(!report.advanced, "{report:?}");
+        assert_eq!(report.deferred.len(), 1, "{report:?}");
+        assert!(
+            report.deferred[0]
+                .driver_refusal
+                .as_deref()
+                .is_some_and(|reason| reason.contains("data.txt") && reason.contains("foo")),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn valueless_merge_boolean_does_not_hold_the_fold() {
+        let repo = Repo::new("valueless-merge-bool");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        repo.feature("feat", "feat.txt", "feature\n");
+        let config = repo.dir.join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str("[merge]\n\tautostash\n");
+        std::fs::write(&config, text).unwrap();
+        assert!(configured_merge_drivers(&repo.dir).unwrap().is_empty());
+
+        let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
+        assert!(report.advanced, "{report:?}");
+        assert_eq!(report.landed.len(), 1, "{report:?}");
+    }
+
+    /// Git defers validating a valueless string setting until it needs a
+    /// content merge, so a clean candidate could otherwise land on a broken
+    /// config and only the next both-sides edit would fail.
+    #[test]
+    fn valueless_merge_default_holds_clean_candidate() {
+        let repo = Repo::new("valueless-merge-default");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        repo.feature("feat", "feat.txt", "feature\n");
+        let config = repo.dir.join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str("[merge]\n\tdefault\n");
+        std::fs::write(&config, text).unwrap();
+        assert!(configured_merge_drivers(&repo.dir).is_err());
+
+        let original = repo.out(&["rev-parse", "main"]);
+        let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
+        assert!(!report.advanced, "{report:?}");
+        assert!(report.landed.is_empty(), "{report:?}");
+        assert!(
+            matches!(
+                &report.gate,
+                GateOutcome::Errored { reason, .. }
+                    if reason == "merge driver configuration unreadable"
+            ),
+            "{report:?}"
+        );
+        assert_eq!(repo.out(&["rev-parse", "main"]), original);
+    }
+
     #[test]
     fn gate_skip_tree_probe_reports_a_git_failure() {
         let dir = tempfile::tempdir().unwrap();
@@ -4888,6 +5035,21 @@ mod tests {
         assert_eq!(
             all,
             BTreeMap::from([("d.txt".to_string(), "custom".to_string())])
+        );
+    }
+
+    /// A long multi-line preparation error is truncated for its headline;
+    /// the truncation marker must not reintroduce a line break.
+    #[test]
+    fn gate_error_headline_stays_single_line_when_truncated() {
+        let detail = "setup could not start\n".repeat(200);
+        let headline = gate_error_headline(&detail);
+        assert!(!headline.contains('\n'), "{headline:?}");
+        assert!(headline.starts_with('…'), "{headline:?}");
+        assert!(headline.len() <= 1200 + "… ".len(), "{}", headline.len());
+        assert_eq!(
+            gate_error_headline("short\nerror"),
+            "short | error".to_string()
         );
     }
 
