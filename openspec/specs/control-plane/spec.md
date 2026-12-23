@@ -824,6 +824,9 @@ established.
 ### Requirement: The control wire schema is pinned
 
 The control API's wire types SHALL derive a JSON schema emitted to `docs/api/control-v1.json`, and a snapshot test SHALL fail on any wire change that does not regenerate the file (`THEGN_UPDATE_SNAPSHOTS=1`).
+Every route object in the schema SHALL carry `req` and `reply`, each a `$ref` to a wire type, an `{"inline": shape}` for an ad-hoc shape, or an explicit `null`.
+The routes outside the capability catalog (`/health`, `/pair`, `/v1/pair`, `/v1/events/sse`) SHALL appear under `public`.
+The number of inline shapes in `ROUTE_TYPES` SHALL be pinned and may only shrink.
 
 #### Scenario: A silent wire change fails
 

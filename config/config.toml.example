@@ -5578,11 +5578,19 @@ allow_network = false
 # Account labels or credential-home paths to hide from the overlay and badge.
 # Press `t` in the Usage overlay to reveal these accounts for this session.
 hidden = []
-# The always-on statusbar gauge (the worst window across all tracked accounts).
+# The always-on statusbar gauge. By default it uses the general Claude window
+# on the first Claude account; "worst" restores the all-window behavior, and
+# another value selects an exact provider window label.
 # Unlike the other badges it is NOT silent when healthy: it is a gauge, not an
 # alarm, and one that only appears when you are nearly out is no use. Turn it off
 # to keep the overlay and panel section without spending statusbar width.
 statusbar = true
+# Which window drives the gauge: "general", "worst", or an exact label such
+# as "weekly Fable". Default: "general".
+statusbar_window = "general"
+# Optional account label to pin the gauge. Empty prefers an account matching
+# the running profile name, then falls back to the first Claude account.
+statusbar_account = ""
 # Percent used at which a window turns amber / red. These also drive the alert
 # thresholds below unless [usage.alerts] overrides them.
 warn_percent = 75.0
@@ -5602,6 +5610,10 @@ discover_profiles = true
 # child itself (an adopted CLAUDE_CONFIG_DIR) or one level in (a fake-$HOME
 # profile dir, e.g. ~/.claude-profiles/work/.claude). Absent roots are ignored.
 profile_roots = ["~/.claude-profiles"]
+# Extra Codex homes (CODEX_HOME directories) to track, in addition to both
+# $CODEX_HOME and ~/.codex (each tracked when it exists). A home with no auth.json shows as "signed out", not unavailable.
+# An explicit [[usage.accounts]] with provider = "codex" works too.
+codex_homes = []
 # Aggregate token counts from the harnesses' local transcripts. HOST-WIDE ONLY,
 # and deliberately labelled as such in the UI: transcript records carry no
 # account field, and profiles routinely share one transcript directory, so these
@@ -5621,6 +5633,12 @@ history_days = 14
 # dir = "~/.claude-profiles/work/.claude"  # the credential home
 # label = "Work (Acme)"                 # display override; beats the account's own identity
 # enabled = true                        # false excludes it even if discovery finds it
+#
+# A Codex login in a non-default CODEX_HOME:
+# [[usage.accounts]]
+# name = "codex-pipeline"
+# provider = "codex"
+# dir = "~/.superzej/codex-pipeline"
 
 # Warn as an account approaches its limit. Same knob vocabulary as
 # [stats.alerts] — sustain/repeat/clear_margin/notify_clear mean exactly what
