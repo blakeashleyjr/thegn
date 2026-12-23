@@ -2525,6 +2525,7 @@ fn get_dotted_covers_all_keys() {
         "base_branch",
         "branch_prefix",
         "default_folder",
+        "channel",
         "picker",
         "worktree_mode",
         "name_scheme",

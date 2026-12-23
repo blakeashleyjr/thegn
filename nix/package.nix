@@ -48,7 +48,8 @@
   # no extra code — so experimental subsystems (remotes,
   # placement, non-GitHub trackers) are honoured instead of clamped off. It
   # installs as `thegn-dev`/`tg-dev` so it can sit beside a stable install.
-  # `THEGN_CHANNEL` overrides the default at runtime for either binary.
+  # An installed instance's own channel wins over it; see
+  # docs/help/release-channels.md.
   channel ? "stable",
   # Optional static musl bridge (the flake's `thegnMusl`). When set, the
   # wrapper exports THEGN_BRIDGE_BINARY (unless the user already set it) so

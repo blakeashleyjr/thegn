@@ -1913,7 +1913,10 @@ fn channel_report(cfg: &Config) {
     );
     if matches!(channel, thegn_core::channel::Channel::Stable) {
         outln!("  note             experimental features need the dev build (`nix run .#dev`)");
-        outln!("                   or THEGN_CHANNEL=dev. GitHub PR/issue viewing stays available.");
+        outln!(
+            "                   or {}. GitHub PR/issue viewing stays available.",
+            crate::channel_state::enable_hint()
+        );
     }
 }
 
@@ -4025,6 +4028,7 @@ fn instance_info(cfg: &Config) -> InstanceInfo {
         &|path| path.exists(),
         &|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
     ))
+    .chain(crate::channel_state::ignored_env_note())
     .collect();
     InstanceInfo {
         binary,

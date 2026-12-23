@@ -18,7 +18,7 @@ can be rebuilt and restarted freely without touching the stable one.
 | State       | the default state dir                             | `~/.thegn-devel/state` (`XDG_STATE_HOME`)                                       |
 | Runtime     | the login runtime dir (not overridden)            | the login runtime dir (not overridden)                                          |
 | `THEGN_DIR` | `~/.thegn`                                        | `~/.thegn-devel/home`                                                           |
-| Channel     | stable                                            | dev (`THEGN_CHANNEL=dev`)                                                       |
+| Channel     | stable, unless `channel` is set in its config     | dev                                                                             |
 
 Each instance has its own daemon, database, worktrees and config.
 

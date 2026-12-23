@@ -14,8 +14,29 @@ so nothing is missing, it is simply inert and hidden.
 - **dev** — everything, including the experimental subsystems below.
 
 `thegn doctor` prints the channel you are running in and the state of
-every gated feature. Set `THEGN_CHANNEL=dev` to switch for one run.
-To keep a dev instance beside your stable one, see [[two-instances]].
+every gated feature.
+
+## Which channel an instance runs in
+
+The channel follows the installed instance: the stable instance runs stable
+and the dev instance runs dev. To keep a dev instance beside your stable one,
+see [[two-instances]]. To opt one instance into the other channel, set the
+root key in that instance's own `config.toml` and restart it:
+
+```toml
+channel = "dev"
+```
+
+The key is read only from that file. Profile overlays, `--config`, `--set` and
+a repo's `.thegn.toml` do not change the channel.
+
+An installed instance ignores a `THEGN_CHANNEL` that disagrees with it, logs a
+warning and shows a note in `thegn doctor`. A variable inherited from a dev
+pane therefore never turns on experimental features over your stable data.
+`THEGN_CHANNEL` still picks the channel for a throwaway instance (an
+`XDG_STATE_HOME` that is neither the stable nor the dev state directory) and
+for the dev build (`nix run .#dev`) on the default directories. On Windows
+installed instances are not recognised, so `THEGN_CHANNEL` always applies.
 
 ## What is dev-only
 
@@ -61,7 +82,7 @@ worktree's `[sandbox] default_env` names an env that is missing, its pane halts
 by default with a hint; `failover = "ask"` prompts instead.
 `failover = "auto"` halts too: it never falls back to the host.
 
-Cloud workers remain experimental and require `THEGN_CHANNEL=dev`; stable
+Cloud workers remain experimental and require the dev channel; stable
 clamps agent-only environments until the Claude Cloud worker adapter and two
 green live release proofs on different days are recorded. These environments
 have no shell transport and are not listed by `thegn fleet`; see

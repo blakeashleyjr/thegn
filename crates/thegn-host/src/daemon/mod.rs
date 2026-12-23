@@ -1773,6 +1773,7 @@ async fn run(
         let mut log = cfg.log.clone();
         log.file = cfg.log.file || std::env::var_os("THEGN_LOG").is_some();
         thegn_core::log_trace::install(thegn_core::log_trace::Role::Daemon, &log);
+        crate::channel_state::warn_ignored_env();
     }
     let serve_transport = serve
         .as_ref()

@@ -2708,7 +2708,8 @@ fn stable_refusal_message(verb: &str, feature_id: &str) -> String {
     };
     format!(
         "`thegn {verb}` is a dev-channel feature ({feature_id}); this is the stable build. \
-         Run the dev build (`nix run .#dev`) or set THEGN_CHANNEL=dev to enable it.{alt}"
+         Run the dev build (`nix run .#dev`) or {} to enable it.{alt}",
+        crate::channel_state::enable_hint()
     )
 }
 
@@ -2936,6 +2937,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
     if !verb_manages_own_logging(&command) {
         crate::diag::register_identity(channel.as_str());
         thegn_core::log_trace::install(thegn_core::log_trace::Role::Cli, &cfg.log);
+        crate::channel_state::warn_ignored_env();
     } else {
         match &command {
             Command::Daemon { .. } | Command::Serve { .. } => {}

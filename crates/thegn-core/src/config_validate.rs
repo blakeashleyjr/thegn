@@ -3475,9 +3475,11 @@ mod tests {
         // - OpenAI Agents worker network mode.
         // 130 -> 131 (THE-3700): `[sidebar] inactive_workspaces` folds
         // inactive workspace rows to the main worktree.
+        // 131 -> 132 (THE-4039): root `channel` (ReleaseChannel) - the
+        // per-instance release channel opt-in.
         assert_eq!(
             defs.len(),
-            131,
+            132,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );
@@ -3496,6 +3498,7 @@ mod tests {
         };
         // All 16 legacy hand-checked paths.
         has("picker", "Picker");
+        has("channel", "ReleaseChannel");
         has("worktree_mode", "WorktreeMode");
         has("name_scheme", "NameScheme");
         has("sandbox.backend", "SandboxBackend");

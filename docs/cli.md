@@ -50,9 +50,10 @@ their configuration and environment resolve in the local compositor.
 ### Channels
 
 Stable verbs are available in every build. Dev verbs are available in the dev
-channel (`.#dev` flake output or `THEGN_CHANNEL=dev`); a stable build refuses
+channel (`.#dev` flake output, the dev instance, or `channel = "dev"` in the
+instance's `config.toml`); a stable build refuses
 dev-only verbs with a message identifying each as a dev-channel feature and
-directing you to the dev build or `THEGN_CHANNEL=dev`. Remote offload
+directing you to the dev build or the setting that enables it. Remote offload
 (`host`, `placement`, `fleet`, `job`, Sprites and Vercel environments) is
 stable. Plugin app tabs are stable. The stable/dev matrix is shown by
 `thegn doctor` and [release channels](help/release-channels.md).
