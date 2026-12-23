@@ -585,6 +585,36 @@ A sandboxed worktree SHALL remain on the host filesystem and MUST be bind-mounte
 - **THEN** the worktree is bind-mounted at its real path and git status/diff read
   from the host see the same working tree the sandboxed process edits
 
+### Requirement: Explicit mount remaps survive a covering source bind
+
+Mount resolution SHALL retain an explicit `host:dest` mount whose source lies
+under an already-bound host path when that existing mount exposes the source at
+a different guest path, so the requested destination is still bound. An
+explicit path-preserving mount whose guest path matches the covering mount's
+host projection SHALL remain deduplicated. A remap destination inside an
+existing read-only bind SHALL be retained only when the destination mountpoint
+already exists in that bind's host tree, because bwrap cannot create it there.
+
+#### Scenario: Explicit read-only remap beneath an already bound source
+
+- **WHEN** `mounts` contains `~/data:/data:ro` and the standard read-only
+  `$HOME` bind already exposes `~/data` only at `$HOME/data`
+- **THEN** the effective mount plan retains the remap and binds `~/data` at
+  `/data` in the guest
+
+#### Scenario: Path-preserving entry under a covering bind is deduplicated
+
+- **WHEN** `mounts` contains a read-only mount for a path already bound at the
+  same guest path by a covering parent mount
+- **THEN** the effective mount plan omits the duplicate entry
+
+#### Scenario: Remap destination missing from a read-only bind is omitted
+
+- **WHEN** `mounts` contains `~/data:~/alias:ro` and `~/alias` does not exist
+  in the host `$HOME` tree bound read-only in the guest
+- **THEN** the effective mount plan omits the remap rather than emitting a
+  destination bwrap cannot create
+
 ### Requirement: Sandbox environment names are safe to render
 
 Before constructing either sandbox entry mode, thegn SHALL validate every name
