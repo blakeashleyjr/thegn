@@ -6,6 +6,7 @@
 //! confirm what a given terminal gets without launching the compositor.
 
 use anyhow::Result;
+use std::path::PathBuf;
 use thegn_core::capabilities::{Capabilities, IsolationClass};
 use thegn_core::config::{
     Config, EnvProviderKind, FileAccess, IsolationFloor, SandboxBackend, SandboxGitMode,
@@ -5134,6 +5135,46 @@ fn reaper_holds_json(holds: &[ReaperHold]) -> serde_json::Value {
     clippy::too_many_arguments,
     reason = "the doctor CLI entry mirrors its flags; one caller"
 )]
+#[expect(clippy::too_many_arguments, reason = "the doctor CLI entry mirrors its flags; one caller")]
+pub fn run_cli(
+    cfg: &Config,
+    json: bool,
+    strict: bool,
+    fix: bool,
+    fix_terminal: bool,
+    full: bool,
+    action: Option<crate::DoctorAction>,
+    config_path: PathBuf,
+    repo_context: Option<PathBuf>,
+    cli_overrides: &[String],
+) -> Result<()> {
+    if (fix || fix_terminal) && action.is_some() {
+        anyhow::bail!("doctor fix options cannot be combined with a subcommand");
+    }
+    if fix && fix_terminal {
+        anyhow::bail!("--fix and --fix-terminal cannot be combined");
+    }
+    if fix_terminal && json {
+        anyhow::bail!("--fix-terminal cannot be combined with --json");
+    }
+    match action {
+        Some(crate::DoctorAction::Bundle { args }) => {
+            crate::cmd::bundle::run(cfg, args, config_path, repo_context)
+        }
+        None => run(
+            cfg,
+            json,
+            strict,
+            fix,
+            fix_terminal,
+            full,
+            config_path,
+            repo_context,
+            cli_overrides,
+        ),
+    }
+}
+
 pub fn run(
     cfg: &Config,
     json: bool,

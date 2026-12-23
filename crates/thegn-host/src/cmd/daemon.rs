@@ -33,6 +33,15 @@ pub fn run(cfg: &Config, action: DaemonAction) -> Result<()> {
     }
 }
 
+pub fn run_or_serve(cfg: &Config, socket: Option<PathBuf>, action: Option<DaemonAction>) -> Result<()> {
+    match action {
+        // `thegn daemon stop` (and any future daemon verb) drives the
+        // control socket; bare `thegn daemon [--socket]` runs the daemon.
+        Some(action) => run(cfg, action),
+        None => crate::daemon::run_blocking(cfg, socket),
+    }
+}
+
 fn stop_targets(
     registry: Vec<PathBuf>,
     configured: PathBuf,

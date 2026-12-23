@@ -61,6 +61,18 @@ pub fn run_with_context(
     }
 }
 
+pub fn run_cli(cfg: &Config, action: &Action, cwd: Option<&std::path::Path>) -> Result<()> {
+    let repo_root = cwd.and_then(thegn_core::repo::toplevel);
+    let root = repo_root.as_deref();
+    let slug = root.and_then(|path| {
+        let db = thegn_core::db::Db::open_read_only_current().ok().flatten()?;
+        thegn_core::store::WorkspaceStore::repo_slug_lookup(&db, &path.to_string_lossy())
+            .ok()
+            .flatten()
+    });
+    run_with_context(cfg, action, root, slug.as_deref())
+}
+
 /// One printable binding. A flattened [`crate::keymap_merge::Binding`]: the
 /// chord column shows every chord, separated by ` / `, or `—` for palette-only
 /// actions.
