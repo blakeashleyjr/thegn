@@ -1049,6 +1049,9 @@ ratchets:
     # Guardrail: pre-rename brand tokens must not come back — this is thegn.
     # Token list + allowlist live in the script. See test/brand-guard.sh.
     bash test/brand-guard.sh
+    # Lane scratch (.lane/) must never be tracked; see scripts/check-no-lane-scratch.sh (THE-4278).
+    bash scripts/check-no-lane-scratch.sh
+    bash test/check-no-lane-scratch-test.sh
     python3 -B test/privacy_guard.py
     # Guardrail: stale architecture claims (old emulator name, never-landed ssh crate,
     # removed per-file size limit, "e2e runs every push") must not come back.
