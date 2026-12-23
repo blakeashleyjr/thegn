@@ -1348,17 +1348,17 @@ lease name; use it with `--lease` on Lead mutations. TTL is bounded to
 acquisition fails closed while any live legacy-key lease remains; old dispatch
 bindings stay attached to their legacy key.
 
-The `[pipeline.transport_retry]` budget is stored on each dispatch row and
-counted once per run. It survives daemon restarts without exceeding the
-configured budget; a human re-drive starts a fresh budget. If a stage launch
-cannot bind its session to its dispatch row, the worker is stopped and the
+The `[pipeline.transport_retry]` budget plumbing is stored on each dispatch
+row, but transport retry is inert and off by default until typed exit
+categories land (LD-38): every nonzero worker exit parks for a human. See
+`pipeline-board`. If a stage launch cannot bind its session to its dispatch row, the worker is stopped and the
 launch is refused.
 The daemon also trusts the dispatch row when deciding whether an unbound launch
 is a pipeline stage: it stops and refuses a stage row or a vanished row even if
 the client did not mark the launch as a stage. `dispatch set-status --force` on
 a missing row reports `missing_row`, including with `--json`.
 
-`session open --resume-work` and the daemon's transport retry carry the same
+`session open --resume-work` carries the same
 stage configuration digest as a fresh stage dispatch. If the stage or agent was
 edited after the prompt was rendered, the launch is refused as changed between
 claim and launch. A launch-id-bound pipeline stage launch without a digest is

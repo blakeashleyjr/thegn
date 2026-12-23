@@ -2940,6 +2940,20 @@ mod tests {
     }
 
     #[test]
+    fn enabled_transport_retry_warns_that_it_is_inert() {
+        let has_warning = |body: &str| {
+            validate_diagnostics_with_policy(body, UnknownKeys::RejectSecurityRelevant)
+                .iter()
+                .any(|diagnostic| {
+                    diagnostic.severity == ValidationSeverity::Warning
+                        && diagnostic.message.contains("LD-38")
+                })
+        };
+        assert!(has_warning("[pipeline.transport_retry]\nenabled = true\n"));
+        assert!(!has_warning(""));
+    }
+
+    #[test]
     fn client_scope_typos_are_errors_under_security_relevant_policy() {
         let diagnostics = validate_diagnostics_with_policy(
             "[client.scope]\nmedai = \"client\"\n",

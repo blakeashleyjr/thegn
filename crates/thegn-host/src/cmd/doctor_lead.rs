@@ -403,7 +403,7 @@ pub(crate) fn check_transport_retry(warning: Option<String>) -> Option<Check> {
             "transport_retry",
             Level::Warn,
             text,
-            Some("set [pipeline.transport_retry] enabled = false"),
+            Some("set [pipeline.transport_retry] enabled = false, or remove the key (default is off)"),
         )
     })
 }

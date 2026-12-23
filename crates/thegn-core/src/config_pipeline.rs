@@ -325,7 +325,8 @@ pub struct Pipeline {
     /// stage worker that died of a transport failure (THE-86). Structure, not
     /// judgment like the rest of the section: the daemon writes only
     /// `waiting_human` + a `note` (it can park a row, never finish one), and
-    /// the retry budget/backoff/lists are data an operator tunes.
+    /// the retry budget/backoff/lists are data an operator tunes. Inert until
+    /// LD-38 (typed exit categories) lands: nothing relaunches today.
     pub transport_retry: TransportRetry,
     /// `[pipeline.supervisor]` — the mechanical half of the chart, run
     /// durably. Off by default; see [`Supervisor`].
@@ -463,6 +464,8 @@ impl Supervisor {
 /// provider outage). Every outcome parks the row `waiting_human` with a `note`
 /// and never writes `done`/`failed`; a usage **limit** parks immediately at
 /// any attempt — spending money is never the daemon's call.
+///
+/// Inert until LD-38 (typed exit categories) lands: nothing relaunches today.
 ///
 /// Nested table ⇒ depth 2 ⇒ deliberately out of env-overlay scope, and the
 /// hm module does not render `[pipeline]`, so there is no nix mirror to keep
