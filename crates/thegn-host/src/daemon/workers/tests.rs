@@ -534,17 +534,26 @@ async fn acting_verbs_refuse_while_env_recovers() {
     ] {
         assert_recovering(call(&rig, verb, body).await);
     }
-    // Reads come from the ledger and keep answering.
+    // Reads come from the ledger and keep answering, flagged as possibly stale.
     for (verb, body) in [
         (Verb::WorkersList, json!({})),
         (Verb::WorkersStatus, json!({ "id": id })),
         (Verb::WorkersTranscript, json!({ "id": id })),
     ] {
-        call(&rig, verb, body).await.unwrap();
+        let reply = call(&rig, verb, body).await.unwrap();
+        assert_eq!(reply["recovering"], json!([ENV]), "{verb:?}");
     }
 
     rig.svc.workers.end_recovery(ENV);
     call(&rig, Verb::WorkersSend, send).await.unwrap();
+    for (verb, body) in [
+        (Verb::WorkersList, json!({})),
+        (Verb::WorkersStatus, json!({ "id": id })),
+        (Verb::WorkersTranscript, json!({ "id": id })),
+    ] {
+        let reply = call(&rig, verb, body).await.unwrap();
+        assert!(reply.get("recovering").is_none(), "{verb:?}: {reply}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

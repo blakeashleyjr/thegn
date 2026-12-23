@@ -83,10 +83,10 @@ impl WorkerRuntime {
                 .await
             {
                 Ok(()) | Err(ProviderError::NotFound) => {
-                    self.ledger.set_cancel_pending(id, false).await?;
                     self.ledger
                         .apply_state(id, WorkerState::Cancelled, false, None, None)
                         .await?;
+                    self.ledger.set_cancel_pending(id, false).await?;
                     return Ok(Tick::Done);
                 }
                 Err(ProviderError::RateLimited { retry_after }) => {

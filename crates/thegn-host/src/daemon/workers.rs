@@ -83,6 +83,24 @@ impl WorkerRegistry {
         }
     }
 
+    /// Whether any env's startup recovery pass is still running.
+    pub(crate) fn any_recovering(&self) -> bool {
+        self.recovering.read().is_ok_and(|envs| !envs.is_empty())
+    }
+
+    /// The distinct, sorted envs among `envs` still recovering.
+    fn recovering_among<'a>(&self, envs: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+        let Ok(recovering) = self.recovering.read() else {
+            return Vec::new();
+        };
+        envs.into_iter()
+            .filter(|env| recovering.contains(*env))
+            .map(str::to_string)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     fn refuse_while_recovering(&self, env: &str) -> ControlResult<()> {
         if self.recovering.read().is_ok_and(|envs| envs.contains(env)) {
             return Err(ControlError::Unavailable(format!(
@@ -122,6 +140,17 @@ pub(crate) async fn recover_env(
         tracing::warn!(target: "thegn::worker", environment = %env, %error, "worker recovery pass failed");
     }
     svc.workers.end_recovery(&env);
+}
+
+/// Mark a read reply whose ledger state may predate the startup recovery pass:
+/// `recovering` names the envs still recovering, and is absent otherwise.
+fn with_recovering(mut reply: Value, envs: Vec<String>) -> Value {
+    if !envs.is_empty()
+        && let Some(object) = reply.as_object_mut()
+    {
+        object.insert("recovering".into(), json!(envs));
+    }
+    reply
 }
 
 fn decode<T: serde::de::DeserializeOwned>(req: Value) -> ControlResult<T> {
@@ -184,7 +213,11 @@ impl DaemonService {
             Verb::WorkersStatus => {
                 let req: WorkerIdRequest = decode(req)?;
                 let row = self.worker_row(&req.id).await?;
-                encode(json!({ "worker": self.worker_view(&row).await? }))
+                let reply = encode(json!({ "worker": self.worker_view(&row).await? }))?;
+                Ok(with_recovering(
+                    reply,
+                    self.workers.recovering_among([row.env.as_str()]),
+                ))
             }
             Verb::WorkersTranscript => self.workers_transcript(decode(req)?).await,
             Verb::WorkersSend => {
@@ -467,7 +500,16 @@ impl DaemonService {
         for row in list_rows(rows, &req) {
             workers.push(self.worker_view(&row).await?);
         }
-        encode(WorkerListReply { workers })
+        let recovering = self.workers.recovering_among(
+            workers
+                .iter()
+                .map(|worker| worker.env.as_str())
+                .chain(req.env.as_deref()),
+        );
+        Ok(with_recovering(
+            encode(WorkerListReply { workers })?,
+            recovering,
+        ))
     }
 
     async fn workers_transcript(&self, req: WorkerTranscriptRequest) -> ControlResult<Value> {
@@ -480,11 +522,13 @@ impl DaemonService {
             .await
             .map_err(ledger_error)?;
         let next_after_seq = events.last().map_or(req.after_seq.max(0), |e| e.seq);
-        encode(WorkerTranscriptReply {
+        let recovering = self.workers.recovering_among([row.env.as_str()]);
+        let reply = encode(WorkerTranscriptReply {
             id: row.id,
             events: events.iter().map(WorkerEventView::from_row).collect(),
             next_after_seq,
-        })
+        })?;
+        Ok(with_recovering(reply, recovering))
     }
 
     async fn workers_collect(&self, id: &str, caller: Option<&LeadCaller>) -> ControlResult<Value> {

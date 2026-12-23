@@ -337,6 +337,62 @@ async fn reattach_all_bounds_a_slow_inventory_and_still_drives_workers() {
     assert_eq!(row.state, WorkerState::Completed);
 }
 
+/// THE-4112: a recovery deadline that drops reconcile while it acknowledges a
+/// pending cancel never leaves a live row without its cancel intent, and a
+/// reconcile that finishes leaves the row cancelled and its slot released.
+#[tokio::test]
+async fn reconcile_deadline_never_drops_a_pending_cancel_intent() {
+    for micros in (0..4000).step_by(100) {
+        let fake = FakeWorkerProvider::new();
+        let first = runtime(&fake);
+        let id = first
+            .spawn("build-host-1", spec(), "wt/deadline", "abc", "worker:deadline")
+            .await
+            .unwrap();
+        fake.fail_next("cancel", ProviderError::Transient("down".into()));
+        assert!(first.cancel(&id).await.is_err());
+        let restarted = WorkerRuntime::new(first.ledger().clone(), Arc::new(fake.clone()));
+        let finished = tokio::time::timeout(Duration::from_micros(micros), restarted.reconcile())
+            .await
+            .is_ok();
+        let row = restarted.ledger().get(&id).await.unwrap().unwrap();
+        assert!(
+            row.state.is_terminal() || row.cancel_pending,
+            "a live row kept no cancel intent after a {micros}us deadline"
+        );
+        if finished {
+            assert_eq!(row.state, WorkerState::Cancelled);
+            assert!(!row.cancel_pending);
+            assert!(
+                restarted
+                    .ledger()
+                    .slot_holders(None)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        // Whatever the deadline dropped, the recovery drivers finish it.
+        for (_, handle) in reattach_all(&restarted, fast()).await.unwrap() {
+            tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .expect("driver finishes")
+                .unwrap();
+        }
+        let row = restarted.ledger().get(&id).await.unwrap().unwrap();
+        assert_eq!(row.state, WorkerState::Cancelled);
+        assert!(!row.cancel_pending);
+        assert!(
+            restarted
+                .ledger()
+                .slot_holders(None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
 /// A restart reattaches every non-terminal worker and leaves terminal ones alone.
 #[tokio::test]
 async fn restart_reattaches_every_non_terminal_worker() {

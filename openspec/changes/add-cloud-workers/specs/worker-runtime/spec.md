@@ -39,7 +39,9 @@ bounded.
   background
 - **AND** `workers.*` verbs that act on that environment answer `unavailable`
   until its recovery pass ends, while list, status and transcript keep
-  answering from the ledger
+  answering from the ledger and name the recovering envs in a `recovering`
+  field
+- **AND** the daemon's idle exit does not fire while a recovery pass runs
 - **AND** when the bound expires, recorded workers are driven without the
   inventory and unresolved intents stay recoverable
 

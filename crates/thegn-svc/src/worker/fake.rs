@@ -73,6 +73,7 @@ struct Inner {
     inventory_delay: Option<std::time::Duration>,
     replay_all: bool,
     spawn_calls: u32,
+    status_calls: u32,
     health: FakeHealth,
     preflight_calls: u32,
     stale_status_once: Option<WorkerState>,
@@ -114,6 +115,7 @@ impl FakeWorkerProvider {
                 inventory_delay: None,
                 replay_all: false,
                 spawn_calls: 0,
+                status_calls: 0,
                 health: FakeHealth::Good,
                 preflight_calls: 0,
                 stale_status_once: None,
@@ -174,6 +176,11 @@ impl FakeWorkerProvider {
 
     pub fn spawn_calls(&self) -> u32 {
         self.lock().spawn_calls
+    }
+
+    /// How many `status` calls the provider has answered: a driver is polling.
+    pub fn status_calls(&self) -> u32 {
+        self.lock().status_calls
     }
 
     pub fn preflight_calls(&self) -> u32 {
@@ -348,6 +355,7 @@ impl WorkerProvider for FakeWorkerProvider {
 
     fn status<'a>(&'a self, worker: &'a ProviderRef) -> PFuture<'a, WorkerStatus> {
         let mut inner = self.lock();
+        inner.status_calls += 1;
         if let Some(error) = Self::take_failure(&mut inner, verb::STATUS) {
             return ready(Err(error));
         }
