@@ -1483,6 +1483,17 @@ impl Db {
     /// previous run's exit stamp like every other run publication. Returns
     /// whether a row was bound.
     pub fn bind_dispatch_session(&self, id: i64, session_id: &str) -> Result<bool> {
+        self.bind_dispatch_session_in_epoch(id, session_id, None)
+    }
+
+    /// [`Self::bind_dispatch_session`] by the daemon that hosts the session,
+    /// recording its epoch in the same write (THE-4042).
+    pub fn bind_dispatch_session_in_epoch(
+        &self,
+        id: i64,
+        session_id: &str,
+        daemon_epoch: Option<&str>,
+    ) -> Result<bool> {
         if session_id.is_empty() {
             return Ok(false);
         }
@@ -1503,9 +1514,9 @@ impl Db {
         }
         let changed = self.conn().execute(
             "UPDATE agent_dispatches SET session_id=?1, run_gen=run_gen+1, native_session_id=NULL, report_head_oid=NULL, \
-             exit_code=NULL, exited_at_ms=NULL \
+             exit_code=NULL, exited_at_ms=NULL, daemon_epoch=?4 \
              WHERE id=?2 AND status=?3 AND COALESCE(session_id,'')=''",
-            rusqlite::params![session_id, id, status],
+            rusqlite::params![session_id, id, status, daemon_epoch],
         )?;
         Ok(changed != 0)
     }
@@ -1515,6 +1526,10 @@ impl Db {
     /// admissible: a concurrent terminal or parked verdict wins and is never
     /// resurrected. Every refusal is returned as a typed outcome so the caller
     /// can tear down the process it already opened.
+    ///
+    /// The caller is usually the CLI, not the daemon hosting the session, so an
+    /// epoch the daemon already recorded for this same session is kept and any
+    /// other is cleared.
     pub fn publish_dispatch_run(
         &self,
         id: i64,
@@ -1526,7 +1541,8 @@ impl Db {
         let changed = tx.execute(
             "UPDATE agent_dispatches SET session_id=?1, artifact_path=?2, status=?3, \
              run_gen=run_gen+1, exit_code=NULL, exited_at_ms=NULL, native_session_id=NULL, report_head_oid=NULL, \
-             retry_attempt=0, retry_counted_gen=NULL, retry_last_class=NULL \
+             retry_attempt=0, retry_counted_gen=NULL, retry_last_class=NULL, \
+             daemon_epoch=CASE WHEN session_id=?1 THEN daemon_epoch END \
              WHERE id=?4 AND status IN (?5, ?6)",
             rusqlite::params![
                 session_id,
@@ -1885,6 +1901,25 @@ impl Db {
         session_id: &str,
         artifact_path: &str,
     ) -> Result<bool> {
+        self.compare_and_set_dispatch_retry_run_in_epoch(
+            id,
+            expected,
+            session_id,
+            artifact_path,
+            None,
+        )
+    }
+
+    /// [`Self::compare_and_set_dispatch_retry_run`] by the daemon that hosts
+    /// the relaunched session, recording its epoch in the same write (THE-4042).
+    pub fn compare_and_set_dispatch_retry_run_in_epoch(
+        &self,
+        id: i64,
+        expected: AgentDispatchStatus,
+        session_id: &str,
+        artifact_path: &str,
+        daemon_epoch: Option<&str>,
+    ) -> Result<bool> {
         if expected != AgentDispatchStatus::Spawning {
             return Err(anyhow::Error::new(DispatchTransitionConflict::Illegal {
                 id,
@@ -1894,14 +1929,16 @@ impl Db {
         }
         Ok(self.conn().execute(
             "UPDATE agent_dispatches SET status=?1, session_id=?2, artifact_path=?3, \
-             exit_code=NULL, exited_at_ms=NULL, run_gen=run_gen+1, native_session_id=NULL, report_head_oid=NULL \
+             exit_code=NULL, exited_at_ms=NULL, run_gen=run_gen+1, native_session_id=NULL, report_head_oid=NULL, \
+             daemon_epoch=?6 \
              WHERE id=?4 AND status=?5",
             rusqlite::params![
                 AgentDispatchStatus::Running.as_str(),
                 session_id,
                 artifact_path,
                 id,
-                expected.as_str()
+                expected.as_str(),
+                daemon_epoch
             ],
         )? != 0)
     }

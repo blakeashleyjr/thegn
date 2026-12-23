@@ -2798,6 +2798,13 @@
       "changes": [
         "select-installed-instance"
       ]
+    },
+    {
+      "issue": "THE-4023",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "usage-tracking-opt-in-default"
+      ]
     }
   ]
 }

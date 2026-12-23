@@ -600,7 +600,8 @@ pub(crate) fn cli_check_argv(program: &str) -> Vec<String> {
         "/bin/sh".to_string(),
         "-lc".to_string(),
         format!(
-            "command -v {} >/dev/null 2>&1",
+            "{}command -v {} >/dev/null 2>&1",
+            thegn_core::remote::REMOTE_PATH_PRELUDE,
             thegn_core::util::sh_quote(program)
         ),
     ]
@@ -3171,14 +3172,19 @@ mod tests {
 
     #[test]
     fn cli_check_argv_quotes_the_program() {
+        let argv = cli_check_argv("a'b");
+        assert_eq!(argv[0], "/bin/sh");
+        assert_eq!(argv[1], "-lc");
         assert_eq!(
-            cli_check_argv("a'b"),
-            [
-                "/bin/sh".to_string(),
-                "-lc".to_string(),
-                "command -v 'a'\\''b' >/dev/null 2>&1".to_string(),
-            ]
+            argv[2],
+            format!(
+                "{}command -v 'a'\\''b' >/dev/null 2>&1",
+                thegn_core::remote::REMOTE_PATH_PRELUDE
+            )
         );
+        assert!(argv[2].starts_with(thegn_core::remote::REMOTE_PATH_PRELUDE));
+        assert!(argv[2].find(thegn_core::remote::REMOTE_PATH_PRELUDE)
+            < argv[2].find("command -v"));
     }
 
     #[test]

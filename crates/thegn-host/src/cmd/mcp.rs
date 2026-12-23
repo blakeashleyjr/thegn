@@ -445,7 +445,6 @@ fn serve(
     allow_session_input: bool,
 ) -> Result<()> {
     use thegn_core::mcp::docs::{DocResource, DocsRouter, redact};
-    use thegn_core::mcp::state::StateRouter;
 
     // Authored pages + the generated keybindings & config-reference pages.
     let (reg, errors) = crate::help::pages::build_registry(cfg);
@@ -535,7 +534,7 @@ fn serve(
         explain,
     )
     .with_state(
-        StateRouter::new_with_error_codes(allowed, fetch)
+        state_router(allowed_caps, token_addressed, fetch)
             .with_caller(thegn_core::mcp::caller::caller_from_env())
             .with_worktree_scope(worktree_scope),
     );
@@ -708,14 +707,16 @@ fn with_terminal_search_opt_in(
 /// `agent.dispatch` and `agents.run` write their roster row from this MCP
 /// process, so they are neither listed nor runnable when the server reaches the
 /// daemon through a scoped control token (`THEGN_CONTROL_ADDR`, the Lead's path).
-fn without_local_orchestration(
+fn state_router<'a>(
     mut caps: Vec<&'static str>,
     token_addressed: bool,
-) -> Vec<&'static str> {
+    fetch: impl Fn(&str, &serde_json::Value) -> Result<serde_json::Value, (i32, String)> + 'a,
+) -> thegn_core::mcp::state::StateRouter<'a> {
     if token_addressed {
         caps.retain(|id| *id != "agent.dispatch");
     }
-    caps
+    thegn_core::mcp::state::StateRouter::new_with_error_codes(caps, fetch)
+        .with_lead_confinement(token_addressed)
 }
 
 /// `(agent, worktree, issue_id, prompt, stage, exec_env, identity)` admitted by `agent.dispatch`.
@@ -3831,15 +3832,35 @@ api_key = "mcp-token-sentinel-9e0"
 
     #[test]
     fn agent_dispatch_is_not_listed_over_a_scoped_token() {
-        let write = allowed_state_caps(ScopeSet::parse("write"), false);
+        let write = allowed_state_caps(ScopeSet::parse("read,write"), true);
         assert!(write.contains(&"agent.dispatch"));
         assert!(write.contains(&"agents.run"));
-        let local = super::without_local_orchestration(write.clone(), false);
-        assert!(local.contains(&"agent.dispatch"));
-        let token = super::without_local_orchestration(write, true);
-        assert!(!token.contains(&"agent.dispatch"));
-        assert!(token.contains(&"agents.run"));
-        assert!(token.contains(&"sessions.open"));
+        let token_router = super::state_router(write.clone(), true, |_, _| {
+            Ok(serde_json::Value::Null)
+        });
+        let token_entries = token_router.tool_entries();
+        let token_names: Vec<&str> = token_entries
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        assert!(!token_names.contains(&"agent_dispatch"));
+        assert!(!token_names.contains(&"sessions_split"));
+        assert!(!token_names.contains(&"sessions_fork"));
+        assert!(!token_names.contains(&"agents_run"));
+        assert!(token_names.contains(&"sessions_input"));
+
+        let local_router = super::state_router(write, false, |_, _| {
+            Ok(serde_json::Value::Null)
+        });
+        let local_entries = local_router.tool_entries();
+        let local_names: Vec<&str> = local_entries
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        assert!(local_names.contains(&"sessions_split"));
+        assert!(local_names.contains(&"sessions_fork"));
+        assert!(local_names.contains(&"agents_run"));
+        assert!(local_names.contains(&"sessions_input"));
     }
 
     #[test]
