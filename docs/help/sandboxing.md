@@ -461,7 +461,15 @@ Seatbelt (`/usr/bin/sandbox-exec`) on macOS. Its
   `DBUS_SESSION_BUS_ADDRESS`, `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY`
   and `XAUTHORITY` are unset.
   `~/.ssh`, `~/.gnupg`, `~/.config/gh`, `~/.config/glab-cli`,
-  `~/.git-credentials` and `~/.netrc` are hidden too.
+  `~/.git-credentials`, `~/.netrc`, `~/.mcp-auth` and `~/.npmrc` are hidden
+  too, as is every entry in the portable credential list a `standard` pane
+  hides on every platform (`~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube`,
+  `~/.docker/config.json`, token files, password stores, keyrings and the
+  portable browser profiles). The other macOS-only entries under `~/Library`
+  (browser profiles, Cookies, Mail, Messages) and configurable Atuin data
+  directories are not masked; `~/Library/Keychains` follows the
+  `[lead] macos_keychain` policy below. A `file:~/...` secret reference is
+  hidden at both your account home and `$HOME` when they differ.
 - **Other instance state:** the dev instance's `$HOME/.thegn-devel/state/thegn`
   and `$HOME/.thegn-devel/home` are masked even when the Lead belongs to the
   stable instance. The Lead's notes, private agent home and MCP content below
