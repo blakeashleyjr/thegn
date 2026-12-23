@@ -247,6 +247,19 @@ active.
 - **WHEN** the user commits composed text while an editor mode is active
 - **THEN** the committed text is sent to the focused PTY as text
 
+### Requirement: The graphical client has separate chords for selection and pane copy
+
+By default the graphical client SHALL bind Ctrl+Shift+C to copying the current
+selection and Ctrl+Alt+C to `copy-pane`, which copies the focused pane's
+visible screen whether or not text is selected. Both chords SHALL be reserved:
+they run in an interactive pane and are not sent to its program.
+
+#### Scenario: Copy the whole pane from an interactive pane
+
+- **WHEN** the user presses Ctrl+Alt+C while an interactive pane has focus
+- **THEN** the pane's visible screen is copied to the clipboard
+- **AND** the chord is not sent to the PTY
+
 ### Requirement: The GUI selects and persists a local monospace family
 
 The GUI SHALL offer locally discovered monospace families through the
