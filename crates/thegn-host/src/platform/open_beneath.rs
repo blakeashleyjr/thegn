@@ -6,6 +6,17 @@ use std::path::{Component, Path};
 
 static NEXT_SHIM_STAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// Per-thread fault injection, so parallel tests do not affect each other.
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    /// Make the `openat2` probe report a filtered syscall.
+    static FORCE_OPENAT2_FILTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Make the `openat2` lookup itself fail with `ENOSYS`.
+    static FORCE_OPENAT2_ENOSYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Make the procfs reopen fail with `ENOENT`, as without a mounted `/proc`.
+    static FORCE_PROC_REOPEN_ENOENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// A selected file whose later open must still identify the same regular file
 /// beneath the same permitted root.
 pub(crate) struct SelectedRegularFile {
@@ -58,8 +69,10 @@ pub(crate) fn select_regular_beneath(root: &Path, rel: &Path) -> io::Result<Sele
 ///
 /// Linux uses one `openat2` lookup with beneath-root and no-symlink resolution.
 /// Other Unix platforms pin the root and walk each component with `openat`,
-/// refusing symlinks without blocking. Remaining platforms fail closed because
-/// this module cannot bind a path lookup to the verified directory handle there.
+/// refusing symlinks without blocking. When `openat2` is unavailable (pre-5.6
+/// kernel or seccomp), Linux uses the same component walk. Remaining platforms
+/// fail closed because this module cannot bind a path lookup to the verified
+/// directory handle there.
 pub(crate) fn open_regular_beneath(root: &Path, rel: &Path) -> io::Result<File> {
     validate_relative(rel)?;
     let root = open_root(root)?;
@@ -110,7 +123,9 @@ pub(crate) fn open_root_dir(root: &Path) -> io::Result<File> {
 
 /// Open a regular file beneath an already-held root directory handle. With
 /// `same_mount`, resolution also refuses to cross a mount point (including a
-/// bind mount), so the file stays on the root's filesystem.
+/// bind mount), so the file stays on the root's filesystem. Where Linux has to
+/// use the component walk instead of `openat2`, `same_mount` compares `st_dev`
+/// per component, so a bind mount of the same filesystem is not detected there.
 pub(crate) fn open_regular_beneath_dir(
     _root: &File,
     rel: &Path,
@@ -119,8 +134,7 @@ pub(crate) fn open_regular_beneath_dir(
     validate_relative(rel)?;
     #[cfg(target_os = "linux")]
     {
-        // RESOLVE_NO_XDEV.
-        open_linux_with(_root, rel, if _same_mount { 0x01 } else { 0 })
+        open_linux_with(_root, rel, if _same_mount { RESOLVE_NO_XDEV } else { 0 })
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -249,7 +263,7 @@ fn open_from_root(_root: &File, _rel: &Path) -> io::Result<File> {
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        open_unix_walk(_root, _rel)
+        open_unix_walk(_root, _rel, false)
     }
     #[cfg(not(unix))]
     {
@@ -263,9 +277,24 @@ fn open_from_root(_root: &File, _rel: &Path) -> io::Result<File> {
 }
 
 /// Open every component relative to the pinned root directory, refusing a
-/// symlink or non-directory in each parent and a non-regular final file.
-#[cfg(all(unix, not(target_os = "linux")))]
-fn open_unix_walk(root: &File, rel: &Path) -> io::Result<File> {
+/// symlink or non-directory in each parent and a non-regular final file. With
+/// `same_mount`, also refuse a component whose `st_dev` differs from the root's.
+#[cfg(unix)]
+fn open_unix_walk(root: &File, rel: &Path, same_mount: bool) -> io::Result<File> {
+    use std::os::unix::fs::MetadataExt;
+    let root_dev = if same_mount {
+        Some(root.metadata()?.dev())
+    } else {
+        None
+    };
+    let check_mount = |opened: &File| -> io::Result<()> {
+        match root_dev {
+            Some(dev) if opened.metadata()?.dev() != dev => {
+                Err(io::Error::from_raw_os_error(libc::EXDEV))
+            }
+            _ => Ok(()),
+        }
+    };
     let parts: Vec<Component<'_>> = rel.components().collect();
     let Some((Component::Normal(name), parents)) = parts.split_last() else {
         return Err(io::Error::new(
@@ -281,12 +310,8 @@ fn open_unix_walk(root: &File, rel: &Path) -> io::Result<File> {
                 "path must contain only normal relative components",
             ));
         };
-        let flags = libc::O_RDONLY
-            | libc::O_DIRECTORY
-            | libc::O_NOFOLLOW
-            | libc::O_CLOEXEC
-            | libc::O_NONBLOCK;
-        dir = openat_unix(&dir, name, flags, 0)?;
+        dir = open_walk_dir(&dir, name)?;
+        check_mount(&dir)?;
     }
     let flags = libc::O_RDONLY
         | libc::O_NOFOLLOW
@@ -294,6 +319,7 @@ fn open_unix_walk(root: &File, rel: &Path) -> io::Result<File> {
         | libc::O_NOCTTY
         | libc::O_CLOEXEC;
     let file = openat_unix(&dir, name, flags, 0)?;
+    check_mount(&file)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -301,6 +327,37 @@ fn open_unix_walk(root: &File, rel: &Path) -> io::Result<File> {
         ));
     }
     Ok(file)
+}
+
+/// Open the directory `name` in `dir` without following a symlink. Linux checks
+/// `O_DIRECTORY` before `O_NOFOLLOW` and reports a symlink as `ENOTDIR`; that
+/// case becomes `ELOOP`, so callers see the same refusal as from `openat2`.
+#[cfg(unix)]
+fn open_walk_dir(dir: &File, name: &std::ffi::OsStr) -> io::Result<File> {
+    use std::os::fd::AsRawFd;
+    let flags =
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+    let error = match openat_unix(dir, name, flags, 0) {
+        Err(error) if error.raw_os_error() == Some(libc::ENOTDIR) => error,
+        other => return other,
+    };
+    let name = component_cstring(name)?;
+    // SAFETY: `libc::stat` is a plain C struct valid when zeroed.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: the directory descriptor stays open for the call and `name` is
+    // one NUL-terminated component.
+    let status = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if status == 0 && stat.st_mode & libc::S_IFMT == libc::S_IFLNK {
+        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+    }
+    Err(error)
 }
 
 fn validate_relative(rel: &Path) -> io::Result<()> {
@@ -351,18 +408,72 @@ fn open_linux(root: &File, rel: &Path) -> io::Result<File> {
     open_linux_with(root, rel, 0)
 }
 
+/// The kernel's `struct open_how`.
 #[cfg(target_os = "linux")]
-fn open_linux_with(root: &File, rel: &Path, extra_resolve: u64) -> io::Result<File> {
-    use std::ffi::CString;
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+/// `RESOLVE_NO_XDEV`: refuse to cross a mount point.
+#[cfg(target_os = "linux")]
+const RESOLVE_NO_XDEV: u64 = 0x01;
+
+/// Whether this process can call `openat2`. A probe with a zero-size `open_how`
+/// returns `EINVAL` when the syscall is reachable and never opens anything. A
+/// kernel without it returns `ENOSYS`, and a seccomp filter its own error,
+/// usually `EPERM`.
+#[cfg(target_os = "linux")]
+fn openat2_usable() -> bool {
+    use std::os::fd::FromRawFd;
+    static OPENAT2_USABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if FORCE_OPENAT2_FILTERED.get() {
+        return false;
+    }
+    *OPENAT2_USABLE.get_or_init(|| {
+        let how = OpenHow {
+            flags: 0,
+            mode: 0,
+            resolve: 0,
+        };
+        // SAFETY: the path is a NUL-terminated literal and `how` outlives the
+        // call; the zero size makes the kernel reject the call without a lookup.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                libc::AT_FDCWD,
+                c".".as_ptr(),
+                &how,
+                0usize,
+            ) as libc::c_int
+        };
+        if fd >= 0 {
+            // SAFETY: the call returned a new, exclusively owned descriptor.
+            drop(unsafe { File::from_raw_fd(fd) });
+            return true;
+        }
+        let error = io::Error::last_os_error();
+        let usable = error.raw_os_error() == Some(libc::EINVAL);
+        if !usable {
+            tracing::debug!(%error, "openat2 unavailable; beneath-root opens use the openat walk");
+        }
+        usable
+    })
+}
+
+/// Look up `rel` beneath `root` with one `openat2` call, as an `O_PATH` handle.
+#[cfg(target_os = "linux")]
+fn openat2_path(root: &File, rel: &Path, extra_resolve: u64) -> io::Result<File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
-    #[repr(C)]
-    struct OpenHow {
-        flags: u64,
-        mode: u64,
-        resolve: u64,
+    #[cfg(test)]
+    if FORCE_OPENAT2_ENOSYS.get() {
+        return Err(io::Error::from_raw_os_error(libc::ENOSYS));
     }
-    let path = CString::new(rel.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    let path = std::ffi::CString::new(rel.as_os_str().as_bytes()).map_err(io::Error::other)?;
     let how = OpenHow {
         flags: (libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64,
         mode: 0,
@@ -385,7 +496,33 @@ fn open_linux_with(root: &File, rel: &Path, extra_resolve: u64) -> io::Result<Fi
         return Err(io::Error::last_os_error());
     }
     // SAFETY: successful openat2 returned a new, exclusively owned descriptor.
-    let file = unsafe { File::from_raw_fd(fd) };
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Reopen an `O_PATH` handle for reading through procfs.
+#[cfg(target_os = "linux")]
+fn reopen_through_proc(file: &File) -> io::Result<File> {
+    use std::os::fd::AsRawFd;
+    #[cfg(test)]
+    if FORCE_PROC_REOPEN_ENOENT.get() {
+        return Err(io::Error::from_raw_os_error(libc::ENOENT));
+    }
+    File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+#[cfg(target_os = "linux")]
+fn open_linux_with(root: &File, rel: &Path, extra_resolve: u64) -> io::Result<File> {
+    let walk = || open_unix_walk(root, rel, extra_resolve & RESOLVE_NO_XDEV != 0);
+    if !openat2_usable() {
+        return walk();
+    }
+    let file = match openat2_path(root, rel, extra_resolve) {
+        Ok(file) => file,
+        Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => return walk(),
+        // Any other error, EPERM included, is a refusal of this path: the probe
+        // has already shown that the syscall itself is not filtered.
+        Err(error) => return Err(error),
+    };
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -395,7 +532,12 @@ fn open_linux_with(root: &File, rel: &Path, extra_resolve: u64) -> io::Result<Fi
     let before = file_stamp(&file)?;
     // Reopen the already verified O_PATH inode through procfs. This avoids a
     // second pathname lookup that could race with replacement by a device.
-    let data = File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+    // Without procfs, walk the path again; the stamp check below still requires
+    // the walk to reach the verified inode.
+    let data = match reopen_through_proc(&file) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => walk()?,
+        reopened => reopened?,
+    };
     if file_stamp(&data)? != before {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -960,5 +1102,133 @@ mod tests {
 
         let error = selected.open().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// Sets a fault-injection hook for this thread and clears it on drop.
+    #[cfg(target_os = "linux")]
+    struct Forced(&'static std::thread::LocalKey<std::cell::Cell<bool>>);
+
+    #[cfg(target_os = "linux")]
+    impl Forced {
+        fn new(hook: &'static std::thread::LocalKey<std::cell::Cell<bool>>) -> Self {
+            hook.set(true);
+            Self(hook)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Forced {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn nested_file_root() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("a/b")).unwrap();
+        std::fs::write(root.path().join("a/b/c.txt"), "x").unwrap();
+        root
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn enosys_fallback_opens_nested_regular_file() {
+        let root = nested_file_root();
+        let _forced = Forced::new(&FORCE_OPENAT2_ENOSYS);
+        let file = open_regular_beneath(root.path(), Path::new("a/b/c.txt")).unwrap();
+        assert_eq!(io::read_to_string(file).unwrap(), "x");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn filtered_probe_opens_nested_file_through_the_walk() {
+        let root = nested_file_root();
+        let _forced = Forced::new(&FORCE_OPENAT2_FILTERED);
+        let file = open_regular_beneath(root.path(), Path::new("a/b/c.txt")).unwrap();
+        assert_eq!(io::read_to_string(file).unwrap(), "x");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn enosys_fallback_refuses_symlink_parent_with_eloop() {
+        let root = nested_file_root();
+        std::os::unix::fs::symlink("a/b", root.path().join("link")).unwrap();
+        let _forced = Forced::new(&FORCE_OPENAT2_ENOSYS);
+        let error = open_regular_beneath(root.path(), Path::new("link/c.txt")).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ELOOP));
+        // A regular file as a parent is not a link refusal.
+        let error = open_regular_beneath(root.path(), Path::new("a/b/c.txt/d")).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOTDIR));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn enosys_fallback_refuses_symlink_final_with_eloop() {
+        let root = nested_file_root();
+        std::os::unix::fs::symlink("a/b/c.txt", root.path().join("l")).unwrap();
+        let _forced = Forced::new(&FORCE_OPENAT2_ENOSYS);
+        let error = open_regular_beneath(root.path(), Path::new("l")).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ELOOP));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn enosys_fallback_refuses_directory_and_missing() {
+        let root = nested_file_root();
+        let _forced = Forced::new(&FORCE_OPENAT2_ENOSYS);
+        let kind = |rel: &str| {
+            open_regular_beneath(root.path(), Path::new(rel))
+                .unwrap_err()
+                .kind()
+        };
+        assert_eq!(kind("a"), io::ErrorKind::InvalidInput);
+        assert_eq!(kind("nope"), io::ErrorKind::NotFound);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn enosys_fallback_nested_git_dir_detected() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("sub/.git")).unwrap();
+        std::fs::create_dir(root.path().join("other")).unwrap();
+        let _forced = Forced::new(&FORCE_OPENAT2_ENOSYS);
+        let dir = open_root_dir(root.path()).unwrap();
+        assert!(has_nested_git_dir(&dir, Path::new("sub/file")).unwrap());
+        assert!(!has_nested_git_dir(&dir, Path::new("other/file")).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_reopen_enoent_falls_back_to_walk() {
+        let root = nested_file_root();
+        let _forced = Forced::new(&FORCE_PROC_REOPEN_ENOENT);
+        let file = open_regular_beneath(root.path(), Path::new("a/b/c.txt")).unwrap();
+        assert_eq!(io::read_to_string(file).unwrap(), "x");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn enosys_fallback_same_mount_ok_on_one_fs() {
+        let root = nested_file_root();
+        let _forced = Forced::new(&FORCE_OPENAT2_ENOSYS);
+        let dir = open_root_dir(root.path()).unwrap();
+        let file = open_regular_beneath_dir(&dir, Path::new("a/b/c.txt"), true).unwrap();
+        assert_eq!(io::read_to_string(file).unwrap(), "x");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn enosys_fallback_same_mount_refuses_another_filesystem() {
+        // Without a mounted procfs there is no second filesystem to cross into.
+        if !Path::new("/proc/version").exists() {
+            return;
+        }
+        let _forced = Forced::new(&FORCE_OPENAT2_ENOSYS);
+        let dir = open_root_dir(Path::new("/")).unwrap();
+        let rel = Path::new("proc/version");
+        open_regular_beneath_dir(&dir, rel, false).unwrap();
+        let error = open_regular_beneath_dir(&dir, rel, true).unwrap_err();
+        assert_eq!(beneath_refusal(&error), Some(BeneathRefusal::CrossesRoot));
     }
 }
