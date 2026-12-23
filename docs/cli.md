@@ -531,6 +531,7 @@ only with `--brief-file`. `--agent` selects a configured agent/tool or a bare
 harness id; `--backend <name>` pins a backend and `--env <name>` persists the
 worktree's environment pin, the same pin changed by `env set`. `--track <issue>` records the run in the dispatch roster;
 `--account <name>` qualifies that identity and requires `--track`.
+`--supersede` abandons the issue's active row, even a live one, and requires `--track`.
 `--wait` waits for completion (default timeout 3600 seconds); an explicit
 `--timeout <secs>` requires `--wait` and changes that limit. `--pull` fetches provider sandbox commits after exit, and
 `--keep-running` leaves supported machines running; both require `--wait`.

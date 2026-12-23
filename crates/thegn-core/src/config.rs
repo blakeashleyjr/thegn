@@ -956,6 +956,10 @@ pub struct MergeQueueConfig {
     /// Throwaway-worktree command rebuilding `regenerate_paths` to auto-land a
     /// lockfile-only conflict. Empty defers instead.
     pub regenerate_command: String,
+    /// Paths removed from every folded tree, including clean merges. Conflicts
+    /// confined to these paths fold clean. Uses exact paths, `**/<path>`, and
+    /// `<dir>/**` for paths strictly under a directory. Empty disables stripping.
+    pub strip_paths: Vec<String>,
     /// What to do with a deferred (conflicting) branch.
     pub conflict_handoff: ConflictHandoff,
     /// Headless CLI agent the driver runs in the branch's worktree to rebase/fix,
@@ -1147,6 +1151,7 @@ impl Default for MergeQueueConfig {
             .map(|s| (*s).to_string())
             .collect(),
             regenerate_command: String::new(),
+            strip_paths: vec![".lane/**".to_string()],
             conflict_handoff: ConflictHandoff::default(),
             agent_command: String::new(),
             agent: String::new(),
@@ -1262,6 +1267,8 @@ pub struct MergeQueueOverlay {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub regenerate_paths: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub strip_paths: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub regenerate_command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conflict_handoff: Option<ConflictHandoff>,
@@ -1361,6 +1368,7 @@ impl MergeQueueOverlay {
             && self.require_enqueue.is_none()
             && self.snapshot_dirty.is_none()
             && self.regenerate_paths.is_none()
+            && self.strip_paths.is_none()
             && self.regenerate_command.is_none()
             && self.conflict_handoff.is_none()
             && self.agent_command.is_none()
@@ -1409,6 +1417,7 @@ impl MergeQueueOverlay {
             require_enqueue,
             snapshot_dirty,
             regenerate_paths,
+            strip_paths,
             regenerate_command,
             conflict_handoff,
             agent_command,
@@ -1484,6 +1493,9 @@ impl MergeQueueOverlay {
         }
         if let Some(v) = regenerate_paths {
             base.regenerate_paths = v;
+        }
+        if let Some(v) = strip_paths {
+            base.strip_paths = v;
         }
         if let Some(v) = regenerate_command {
             base.regenerate_command = v;
@@ -1822,6 +1834,13 @@ pub struct ClipboardConfig {
     /// `false`: enabling this is explicit user consent for pane output to
     /// change the clipboard; OSC 52 reads remain unsupported.
     pub allow_pane_writes: bool,
+    /// Copy text as soon as a mouse selection ends (drag, double or triple
+    /// click), to the clipboard and to the PRIMARY selection where there is
+    /// one. `false`: selecting only highlights; the copy key copies.
+    pub copy_on_select: bool,
+    /// The characters that end a word when a double click selects one. Blank
+    /// cells are spaces, so keep the space in this list.
+    pub word_separators: String,
 }
 
 impl Default for ClipboardConfig {
@@ -1833,6 +1852,8 @@ impl Default for ClipboardConfig {
             keep_hours: 24,
             persist_registers: false,
             allow_pane_writes: false,
+            copy_on_select: true,
+            word_separators: ",│`|:\"' ()[]{}<>\t".to_string(),
         }
     }
 }
@@ -3240,6 +3261,13 @@ pub struct SecretsConfig {
     /// `systemd-creds:NAME`, `aws-secretsmanager:SECRET_ID` or `aws-kms:PATH`.
     /// Environment sources are removed from the host process after startup
     /// reads them; file and systemd credential sources must be owner-only.
+    /// Optional managed-store key source (`env:NAME` or `file:PATH`).
+    /// Environment sources are removed from the host process after startup
+    /// reads them; file sources must be owner-only.
+    /// Optional managed-store key source (`env:NAME`, `file:PATH` or
+    /// `keychain:ACCOUNT`). Environment sources are removed from the host
+    /// process after startup reads them; file sources must be owner-only;
+    /// keychain sources read the macOS login Keychain item `thegn-seal`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_source: Option<String>,
 }

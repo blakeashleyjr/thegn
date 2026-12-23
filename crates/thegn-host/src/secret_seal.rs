@@ -156,7 +156,7 @@ impl SealKeySource for AwsKmsSealKeySource {
     }
 }
 
-const KEY_SOURCE_FORMS: &str = "key_source must be env:NAME, file:PATH, systemd-creds:NAME, aws-secretsmanager:SECRET_ID or aws-kms:PATH";
+const KEY_SOURCE_FORMS: &str = "key_source must be env:NAME, file:PATH, systemd-creds:NAME, aws-secretsmanager:SECRET_ID, aws-kms:PATH or keychain:ACCOUNT";
 
 /// Parse a `[secrets].key_source` value into its source without reading it.
 fn parse_source(value: &str) -> std::result::Result<Box<dyn SealKeySource>, String> {
@@ -175,8 +175,134 @@ fn parse_source(value: &str) -> std::result::Result<Box<dyn SealKeySource>, Stri
         "aws-kms" => Box::new(AwsKmsSealKeySource(
             thegn_core::util::expand_tilde(operand).into(),
         )),
+        "keychain" => Box::new(KeychainSealKeySource::login(operand)),
         _ => return Err(KEY_SOURCE_FORMS.to_string()),
     })
+}
+
+/// The Keychain service every `keychain:ACCOUNT` seal key lives under.
+pub(crate) const KEYCHAIN_SEAL_SERVICE: &str = "thegn-seal";
+/// How long the startup read may wait on the Keychain before it is abandoned.
+const KEYCHAIN_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Upper bound on the key bytes accepted from the Keychain tool.
+const KEYCHAIN_MAX_KEY_BYTES: u64 = 64 * 1024;
+/// `security` exit status for errSecItemNotFound (-25300).
+const SECURITY_EXIT_ITEM_NOT_FOUND: i32 = 44;
+/// `security` exit status for errSecInteractionNotAllowed (-25308).
+const SECURITY_EXIT_INTERACTION_NOT_ALLOWED: i32 = 36;
+/// `security` exit status for errSecAuthFailed (-25293).
+const SECURITY_EXIT_AUTH_FAILED: i32 = 51;
+
+/// Read seal key material from the macOS login Keychain.
+///
+/// The read goes through `/usr/bin/security` rather than the Keychain API so
+/// the item's access list names the Apple-signed tool, not the `thegn` binary:
+/// an upgraded binary at a new path then keeps headless access without a
+/// Keychain prompt. Running a child process also starts no thread in the host,
+/// which keeps the single-threaded startup contract of `install`.
+pub(crate) struct KeychainSealKeySource {
+    pub(crate) account: String,
+    pub(crate) program: std::path::PathBuf,
+    pub(crate) keychain: std::path::PathBuf,
+    pub(crate) timeout: std::time::Duration,
+}
+
+impl KeychainSealKeySource {
+    /// The login-Keychain source for `account` in the current user's home.
+    pub(crate) fn login(account: &str) -> Self {
+        let home = crate::platform::account_home().unwrap_or_else(thegn_core::util::home);
+        Self {
+            account: account.to_string(),
+            program: "/usr/bin/security".into(),
+            keychain: home.join("Library/Keychains/login.keychain-db"),
+            timeout: KEYCHAIN_READ_TIMEOUT,
+        }
+    }
+}
+
+impl SealKeySource for KeychainSealKeySource {
+    fn read_key(&self) -> Result<Vec<u8>> {
+        use std::io::Read;
+        let mut child = std::process::Command::new(&self.program)
+            .arg("find-generic-password")
+            .arg("-s")
+            .arg(KEYCHAIN_SEAL_SERVICE)
+            .arg("-a")
+            .arg(&self.account)
+            .arg("-w")
+            .arg(&self.keychain)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "login Keychain is unavailable: could not run {} ({error}); keychain key sources need macOS",
+                    self.program.display()
+                )
+            })?;
+        let deadline = std::time::Instant::now() + self.timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Ok(None) => {
+                    if let Err(error) = child.kill() {
+                        tracing::debug!(target: "thegn::secret", %error, "keychain read kill failed");
+                    }
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "startup-only reap of a child that was just killed, before the event loop exists"
+                    )]
+                    let reaped = child.wait();
+                    if let Err(error) = reaped {
+                        tracing::debug!(target: "thegn::secret", %error, "keychain read reap failed");
+                    }
+                    bail!(
+                        "login Keychain read timed out after {}s; unlock the login Keychain and restart",
+                        self.timeout.as_secs()
+                    );
+                }
+                Err(error) => bail!("login Keychain read failed: {error}"),
+            }
+        };
+        match status.code() {
+            Some(0) => {}
+            Some(SECURITY_EXIT_ITEM_NOT_FOUND) => bail!(
+                "login Keychain has no {KEYCHAIN_SEAL_SERVICE} item for account {}",
+                self.account
+            ),
+            Some(SECURITY_EXIT_INTERACTION_NOT_ALLOWED | SECURITY_EXIT_AUTH_FAILED) => bail!(
+                "login Keychain denied the {KEYCHAIN_SEAL_SERVICE} item for account {}; unlock the login Keychain or allow /usr/bin/security on the item",
+                self.account
+            ),
+            Some(code) => bail!("login Keychain read failed with status {code}"),
+            None => bail!("login Keychain read was terminated by a signal"),
+        }
+        let mut key = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            stdout
+                .take(KEYCHAIN_MAX_KEY_BYTES + 1)
+                .read_to_end(&mut key)
+                .context("login Keychain key could not be read")?;
+        }
+        if key.len() as u64 > KEYCHAIN_MAX_KEY_BYTES {
+            bail!("login Keychain key exceeds {KEYCHAIN_MAX_KEY_BYTES} bytes");
+        }
+        // `security -w` terminates the password with one newline.
+        if key.ends_with(b"\n") {
+            key.pop();
+            if key.ends_with(b"\r") {
+                key.pop();
+            }
+        }
+        if key.iter().all(u8::is_ascii_whitespace) {
+            bail!("login Keychain item contains no key material");
+        }
+        Ok(key)
+    }
 }
 
 /// Install the configured source once, before host threads can start.
@@ -311,6 +437,111 @@ fn key(bytes: &[u8; 32]) -> Result<LessSafeKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stand-in for `/usr/bin/security` that records its argv and runs `body`.
+    #[cfg(unix)]
+    fn fake_security(dir: &std::path::Path, body: &str) -> KeychainSealKeySource {
+        use std::os::unix::fs::PermissionsExt;
+        let program = dir.join("security");
+        let argv = dir.join("argv");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n{body}\n",
+                argv.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        KeychainSealKeySource {
+            account: "build-host-1".to_string(),
+            program,
+            keychain: dir.join("login.keychain-db"),
+            timeout: std::time::Duration::from_secs(5),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keychain_source_reads_login_keychain_item_without_trailing_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = fake_security(dir.path(), "printf 'keychain-fixture-key\\n'");
+        assert_eq!(source.read_key().unwrap(), b"keychain-fixture-key");
+        let argv = std::fs::read_to_string(dir.path().join("argv")).unwrap();
+        let expected = format!(
+            "find-generic-password\n-s\nthegn-seal\n-a\nbuild-host-1\n-w\n{}\n",
+            dir.path().join("login.keychain-db").display()
+        );
+        assert_eq!(argv, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keychain_source_unseals_what_its_key_sealed() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = fake_security(dir.path(), "printf 'restart-stable-key\\n'");
+        let sealed = seal(b"sentinel secret", &source.read_key().unwrap()).unwrap();
+        assert_eq!(
+            unseal(&sealed, &source.read_key().unwrap())
+                .unwrap()
+                .as_slice(),
+            b"sentinel secret"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keychain_source_distinguishes_missing_denied_and_empty_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = fake_security(dir.path(), "exit 44").read_key().unwrap_err();
+        assert!(
+            missing.to_string().contains("has no thegn-seal item"),
+            "{missing}"
+        );
+        let denied = fake_security(dir.path(), "exit 36").read_key().unwrap_err();
+        assert!(denied.to_string().contains("denied"), "{denied}");
+        let empty = fake_security(dir.path(), "printf '\\n'")
+            .read_key()
+            .unwrap_err();
+        assert!(empty.to_string().contains("no key material"), "{empty}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keychain_source_abandons_a_hung_keychain_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut source = fake_security(dir.path(), "exec sleep 30");
+        source.timeout = std::time::Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        let error = source.read_key().unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn keychain_source_without_the_security_tool_is_unavailable() {
+        let source = KeychainSealKeySource {
+            account: "build-host-1".to_string(),
+            program: "/nonexistent/thegn-test/security".into(),
+            keychain: "/nonexistent/login.keychain-db".into(),
+            timeout: std::time::Duration::from_secs(1),
+        };
+        let error = source.read_key().unwrap_err().to_string();
+        assert!(
+            error.contains("unavailable") && error.contains("macOS"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn key_source_scheme_accepts_keychain_and_rejects_unknown_forms() {
+        assert!(configured_source("keychain:build-host-1").is_ok());
+        assert!(configured_source("env:THEGN_SEAL_KEY").is_ok());
+        for invalid in ["keychain:", "keychain:  ", "vault:x", "nothing"] {
+            let error = configured_source(invalid).err().unwrap();
+            assert!(error.contains("keychain:ACCOUNT"), "{invalid}: {error}");
+        }
+    }
 
     #[test]
     fn managed_secret_envelope_round_trips() {

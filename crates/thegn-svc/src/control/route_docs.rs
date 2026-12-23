@@ -75,7 +75,7 @@ fn rows() -> Vec<(String, String, String)> {
                 "stable"
             };
             let surfaces = capability
-                .surfaces
+                .surfaces()
                 .names()
                 .into_iter()
                 .filter(|surface| {
