@@ -23,7 +23,6 @@
 
 use super::{JsonResult, decode, encode};
 use crate::daemon::service::DaemonService;
-use serde_json::json;
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};

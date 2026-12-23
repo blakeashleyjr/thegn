@@ -8,6 +8,7 @@ use axum::{
     extract::{Query, State},
     response::{IntoResponse, Response},
 };
+use serde::Deserialize;
 use thegn_core::control::Verb;
 
 use super::http::{ControlState, RequestAuth, authed_target};

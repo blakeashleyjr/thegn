@@ -120,6 +120,7 @@ fn wire_schema() -> serde_json::Value {
         LaunchOpenReq,
         LaunchOpenReply,
         CiRunsReply,
+        EmptyRequest,
         CiLogsReply,
         CiControlCaps,
         CiRerunReq,
@@ -468,28 +469,30 @@ fn http_dtos_are_all_registered_in_the_published_schema() {
     let mut missing: Vec<String> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     for source in sources {
-      for open in ["Json<", "Query<", "axum::Json<"] {
-        let mut rest = source;
-        while let Some(at) = rest.find(open) {
-            rest = &rest[at + open.len()..];
-            let Some(end) = rest.find('>') else { break };
-            let name = rest[..end].trim().to_string();
-            // Simple identifiers only: a generic or qualified extractor payload
-            // (`Json<serde_json::Value>`) is not a DTO type of ours.
-            if name.is_empty()
-                || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                || !name.starts_with(|c: char| c.is_ascii_uppercase())
-            {
-                continue;
-            }
-            if !seen.contains(&name) {
-                seen.push(name.clone());
-                if !registered.contains_key(&name) && !UNREPRESENTABLE.contains(&name.as_str()) {
-                    missing.push(name);
+        for open in ["Json<", "Query<"] {
+            let mut rest = source;
+            while let Some(at) = rest.find(open) {
+                rest = &rest[at + open.len()..];
+                let Some(end) = rest.find('>') else { break };
+                let name = rest[..end].trim().to_string();
+                // Simple identifiers only: a generic or qualified extractor payload
+                // (`Json<serde_json::Value>`) is not a DTO type of ours.
+                if name.len() < 2
+                    || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    || !name.starts_with(|c: char| c.is_ascii_uppercase())
+                {
+                    continue;
+                }
+                if !seen.contains(&name) {
+                    seen.push(name.clone());
+                    if !registered.contains_key(&name)
+                        && !UNREPRESENTABLE.contains(&name.as_str())
+                    {
+                        missing.push(name);
+                    }
                 }
             }
         }
-      }
     }
 
     assert!(
@@ -505,6 +508,12 @@ fn http_dtos_are_all_registered_in_the_published_schema() {
          schemars::JsonSchema on it), then regenerate the snapshot with \
          THEGN_UPDATE_SNAPSHOTS=1 cargo test -p thegn-svc --test control_schema"
     );
+}
+
+#[test]
+fn empty_request_rejects_undeclared_fields() {
+    assert!(serde_json::from_str::<EmptyRequest>("{}").is_ok());
+    assert!(serde_json::from_str::<EmptyRequest>(r#"{"unexpected":true}"#).is_err());
 }
 
 #[test]
@@ -531,18 +540,18 @@ fn lead_skill_actions_use_registered_request_types() {
         {
             continue;
         }
-        let capability = part.replacen('_', ".", 1);
-        if !thegn_svc::control::routes::API_CALLS
+        let Some((capability, _, _)) = thegn_svc::control::routes::API_CALLS
             .iter()
-            .any(|(route, _, _)| *route == capability)
-        {
+            .find(|(route, _, _)| route.replace('.', "_") == part)
+        else {
             continue;
-        }
+        };
+        let capability = *capability;
         if actions.contains(&capability) {
             continue;
         }
         actions.push(capability.clone());
-        let (request, _) = route_types::route_types_for(&capability)
+        let (request, _) = route_types::route_types_for(capability)
             .unwrap_or_else(|| panic!("missing route types for {capability}"));
         if request == "—" {
             continue;

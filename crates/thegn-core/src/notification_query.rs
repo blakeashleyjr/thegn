@@ -96,7 +96,7 @@ pub struct NotificationsAckReply {
 }
 
 /// What an ack applies to.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AckTarget {
     One(i64),
     All,

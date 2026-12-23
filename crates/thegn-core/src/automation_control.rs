@@ -56,7 +56,17 @@ pub fn paused_fail_closed(store: &dyn WorkspaceStore) -> bool {
 
 /// `automations.halt` (Admin; HTTP + CLI; b155 6f): kill every live
 /// automation-started or Lead-opened session unless `keep_sessions`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct HaltRequest {
     #[serde(default)]
@@ -64,7 +74,16 @@ pub struct HaltRequest {
 }
 
 /// Reply from `automations.pause` and `automations.resume`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
 pub struct AutomationsPauseReply {
     pub paused: bool,
 }
@@ -101,7 +120,17 @@ pub struct MergeDrainReply {
 }
 
 /// Empty request body for the automation pause verbs.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct AutomationsPauseRequest {}
 

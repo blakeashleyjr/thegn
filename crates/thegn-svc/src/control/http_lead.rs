@@ -2,7 +2,9 @@
 //!
 //! Every route is a `POST` with a typed request body. The [`super::ControlApi`]
 //! methods still take and return `serde_json::Value`; these handlers decode the
-//! request DTO after authorization, then forward its serialized form.
+//! request DTO after authorization, then forward its serialized form. A malformed
+//! body is authorized against an empty target before returning 400, so an
+//! unauthenticated malformed request receives 401 before the body error.
 //!
 //! Confinement: a provider-injected route-to-host token (the only
 //! target-confined credential, see
@@ -25,7 +27,7 @@ use thegn_core::approval_request::{
 use thegn_core::automation_authoring::{
     AutomationRunsQuery, LeadRuleEnable, LeadRulePut, LeadRuleRm,
 };
-use thegn_core::automation_control::{AutomationsPauseRequest, HaltRequest, MergeDrainRequest};
+use thegn_core::automation_control::{HaltRequest, MergeDrainRequest};
 use thegn_core::control::{RouteToHostTokenBinding, Scope, Verb};
 use thegn_core::control_wire::ProfileEnvRequest;
 use thegn_core::notification_query::{NotificationsAckRequest, NotificationsListRequest};
@@ -93,12 +95,15 @@ async fn lead_post<T>(
 where
     T: DeserializeOwned + Serialize,
 {
-    let (target, parsed) = match body {
+    let (target, parsed, serialized) = match body {
         Ok(axum::Json(request)) => {
-            let value = serde_json::to_value(&request).unwrap_or_default();
-            (lead_target(verb, &value), Ok(request))
+            let value = serde_json::to_value(&request);
+            let target = value
+                .as_ref()
+                .map_or_else(|_| String::new(), |body| lead_target(verb, body));
+            (target, Ok(request), Some(value))
         }
-        Err(rejection) => (String::new(), Err(rejection)),
+        Err(rejection) => (String::new(), Err(rejection), None),
     };
     let ctx = match authed_target(state, headers, verb, &target).await {
         Ok(ctx) => ctx,
@@ -125,13 +130,17 @@ where
     if matches!(verb, Verb::MergeDrain) && !ctx.may_route_merge(&target) {
         return ControlError::NoScope { need: Scope::Git }.into_response();
     }
-    let request = match parsed {
-        Ok(request) => request,
+    match parsed {
+        Ok(_) => {}
         Err(rejection) => return bad_request(&rejection.body_text()),
-    };
-    let body = match serde_json::to_value(request) {
-        Ok(body) => body,
-        Err(error) => return ControlError::Internal(error.into()).into_response(),
+    }
+    let body = match serialized {
+        Some(Ok(body)) => body,
+        Some(Err(error)) => return ControlError::Internal(error.into()).into_response(),
+        None => {
+            return ControlError::Internal(anyhow::anyhow!("decoded request body disappeared"))
+                .into_response();
+        }
     };
     if verb == Verb::OverviewGet
         && let Some(device) = &ctx.device
@@ -204,7 +213,7 @@ macro_rules! lead_handlers {
 lead_handlers!(
     (overview_get, OverviewGet, overview_get, OverviewRequest),
     // b163: producer and inbox state (Read; the Lead may call it).
-    (producers_status, ProducersStatus, producers_status, AutomationsPauseRequest),
+    (producers_status, ProducersStatus, producers_status, super::EmptyRequest),
     (notifications_list, NotificationsList, notifications_list, NotificationsListRequest),
     (notifications_ack, NotificationsAck, notifications_ack, NotificationsAckRequest),
     (automations_put, AutomationsPut, automations_put, LeadRulePut),
@@ -216,8 +225,8 @@ lead_handlers!(
     (approvals_resolve, ApprovalsResolve, approvals_resolve, ApprovalResolve),
     (merge_drain, MergeDrain, merge_drain, MergeDrainRequest),
     // THE-2197 kill switch: pause is Write; resume is Admin (operator only).
-    (automations_pause, AutomationsPause, automations_pause, AutomationsPauseRequest),
-    (automations_resume, AutomationsResume, automations_resume, AutomationsPauseRequest),
+    (automations_pause, AutomationsPause, automations_pause, super::EmptyRequest),
+    (automations_resume, AutomationsResume, automations_resume, super::EmptyRequest),
     // b155: the phone's answer (Write; the Lead is refused) and the
     // operator's kill switch (Admin).
     (approvals_redeem, ApprovalsRedeem, approvals_redeem, ApprovalRedeem),
@@ -252,12 +261,13 @@ pub(super) async fn approvals_answer(
     };
     let pending = match state
         .api
-        .approvals_list(
-            serde_json::json!({ "limit": thegn_core::approval_request::MAX_LIST_LIMIT, "worktrees": device.policy.worktrees }),
-        )
+        .approvals_list(serde_json::json!({
+            "limit": thegn_core::approval_request::MAX_LIST_LIMIT,
+            "worktrees": device.policy.worktrees
+        }))
         .await
     {
-            Ok(reply) => match serde_json::from_value::<ApprovalsListReply>(reply) {
+        Ok(reply) => match serde_json::from_value::<ApprovalsListReply>(reply) {
             Ok(reply) => reply.pending,
             Err(error) => return ControlError::Internal(error.into()).into_response(),
         },
@@ -300,7 +310,10 @@ pub(super) async fn approvals_answer(
     match state
         .api
         .approvals_answer(
-            serde_json::to_value(answer).unwrap_or_default(),
+            match serde_json::to_value(answer) {
+                Ok(body) => body,
+                Err(error) => return ControlError::Internal(error.into()).into_response(),
+            },
             format!("device:{}", ctx.pairing_id),
             device.policy.worktrees.clone(),
         )
@@ -355,10 +368,11 @@ pub(super) async fn mcp_proxy_profile_env(
         Err(rejection) => return bad_request(&rejection.body_text()),
     };
     let caller = profile_env_caller(&ctx);
-    match state.api.mcp_proxy_profile_env(
-        serde_json::to_value(body).unwrap_or_default(),
-        caller,
-    ).await {
+    let body = match serde_json::to_value(body) {
+        Ok(body) => body,
+        Err(error) => return ControlError::Internal(error.into()).into_response(),
+    };
+    match state.api.mcp_proxy_profile_env(body, caller).await {
         Ok(reply) => axum::Json(reply).into_response(),
         Err(error) => error.into_response(),
     }

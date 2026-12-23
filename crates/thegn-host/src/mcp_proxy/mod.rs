@@ -27,7 +27,6 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
 use thegn_core::config::Config;
 
 pub use hub::{EnvSource, Hub, now_ms};
@@ -137,20 +136,6 @@ fn fetch_profile_env(addr: String, token: String, profile: &str) -> Result<Profi
 }
 
 pub use thegn_core::control_dto::{ProfileEnvReply, ProfileServerEnv as ServerEnv};
-
-impl ProfileEnvReply {
-    /// Server `name`'s env, or the reason it has none. A server the daemon
-    /// did not answer for is an error (never resolved locally).
-    pub fn env_for(&self, name: &str) -> Result<BTreeMap<String, String>, String> {
-        match self.servers.get(name) {
-            Some(ServerEnv {
-                error: Some(error), ..
-            }) => Err(error.clone()),
-            Some(ServerEnv { env, error: None }) => Ok(env.clone()),
-            None => Err("the daemon returned no env for this server".to_string()),
-        }
-    }
-}
 
 /// Resolve one server's (placeholder-expanded) env secret refs to concrete
 /// values. Shared by the default hub (at spawn) and the daemon's

@@ -840,6 +840,15 @@ The number of inline shapes in `ROUTE_TYPES` SHALL be pinned and may only shrink
 - **THEN** each request and reply refers to a registered wire DTO, and each
   request accepted by the Lead skill can be constructed from that schema
 
+#### Scenario: Empty control requests reject undeclared fields
+
+- **WHEN** a client calls `producers.status`, `automations.pause` or
+  `automations.resume`
+- **THEN** the request body is the published empty request DTO and unknown
+  fields are rejected
+- **AND** malformed Lead request bodies are authorized before the HTTP adapter
+  returns its body error
+
 ### Requirement: gRPC coverage is explicit and shrink-ratcheted
 
 Every implemented gRPC capability SHALL have a proto message and handler

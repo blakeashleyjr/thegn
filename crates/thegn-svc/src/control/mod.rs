@@ -88,7 +88,8 @@ pub use thegn_core::control_dto::{
     WorktreeInfo, WorktreeRemoveReply, WorktreeRemoveReq, WorktreeRenameReq,
 };
 pub use thegn_core::control_dto::{
-    CiRunsQuery, CiRunsReply, GitFileStatus, GitStatusReply, PrStatusReply, PrStatusRow,
+    CiRunsQuery, CiRunsReply, EmptyRequest, GitFileStatus, GitStatusReply, PrStatusReply,
+    PrStatusRow,
     ProfileEnvReply, ProfileServerEnv,
 };
 pub use thegn_core::control_dto::{

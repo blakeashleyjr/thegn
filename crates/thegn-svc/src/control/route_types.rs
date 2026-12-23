@@ -182,7 +182,7 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
     ("tools.run", "ToolRunRequest", "SessionInfo"),
     // Lead, automation, approval and worker DTOs (THE-3976).
     ("overview.get", "OverviewRequest", "OverviewReply"),
-    ("producers.status", "AutomationsPauseRequest", "ProducersStatusReply"),
+    ("producers.status", "EmptyRequest", "ProducersStatusReply"),
     (
         "notifications.list",
         "NotificationsListRequest",
@@ -214,8 +214,8 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
     ("approvals.resolve", "ApprovalResolve", "ApprovalResolvedReply"),
     ("merge.drain", "MergeDrainRequest", "MergeDrainReply"),
     // Automation kill switch (THE-2197): no arguments.
-    ("automations.pause", "AutomationsPauseRequest", "AutomationsPauseReply"),
-    ("automations.resume", "AutomationsPauseRequest", "AutomationsPauseReply"),
+    ("automations.pause", "EmptyRequest", "AutomationsPauseReply"),
+    ("automations.resume", "EmptyRequest", "AutomationsPauseReply"),
     // b155 Lead spine.
     ("approvals.redeem", "ApprovalRedeem", "ApprovalAnswerReply"),
     ("approvals.answer", "ApprovalAnswer", "ApprovalAnswerReply"),
