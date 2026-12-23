@@ -1619,9 +1619,9 @@ pub(crate) async fn open_plain(
                 supersede,
             )?;
             for old in &admission.superseded {
-                eprintln!(
+                thegn_core::msg::warn(&format!(
                     "superseded dispatch {old}; its worker session (if any) was not stopped (`session close` it yourself)"
-                );
+                ));
             }
             Some((db, admission.id))
         }
