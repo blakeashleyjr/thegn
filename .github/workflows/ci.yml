@@ -78,9 +78,13 @@ on:
         default: false
 permissions:
   contents: read
+# Only pull_request runs share a per-ref group and cancel superseded pushes.
+# schedule and workflow_dispatch runs get a per-run group, so the 05:17 nightly
+# never cancels (or queues behind) the extras=true Darwin candidate dispatch
+# that release admission requires. THE-4125.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }} # yamllint disable-line rule:line-length
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 # Runner selection. This expression constrains this workflow only. GitHub
 # runner-group access must also limit who can target registered runners. The
 # setup script currently refuses registration because that server-side policy
