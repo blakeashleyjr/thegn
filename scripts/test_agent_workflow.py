@@ -89,7 +89,6 @@ class AgentWorkflowTests(unittest.TestCase):
                     )
                     self.assertNotIn("Handoffs: .thegn/pipeline", out.getvalue())
 
-
     def test_task_progress_counts_indented_checkboxes(self):
         # Regression: nested `  - [ ]` subtasks were skipped, so a change with
         # unticked subtasks counted as complete.
@@ -250,7 +249,6 @@ class DeliveryLedgerLayoutTest(unittest.TestCase):
                     {"schema_version": 1, "projects": [], "entries": [{"change": "../x"}]},
                     {"scope": "Synthetic.", "issues": []},
                 )
-
 
 
 if __name__ == "__main__":

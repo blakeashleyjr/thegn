@@ -4922,6 +4922,7 @@ exclude = []        # path-safe skill names to withhold, e.g. ["mq"]
 # sorts THE-N values numerically. Registry JSON renders with two-space indent,
 # preserving object member order and ending in one newline.
 [merge.strategies]
+# Illustrative registry path and fields for JSON array-union configuration.
 "registry/index.json" = { strategy = "json-array-union", array_path = "entries", identity_key = "id", sort_key = "id" }
 "CHANGELOG.md" = "union"
 

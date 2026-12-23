@@ -971,5 +971,4 @@ mod tests {
             "- [x] Parent\n    - [X] Child\n* [x] Star"
         )));
     }
-
 }

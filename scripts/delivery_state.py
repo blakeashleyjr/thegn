@@ -62,7 +62,7 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def load_json(path: Path) -> Any:
     try:
-        return json.loads(path.read_text(), object_pairs_hook=_unique_object)
+        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
     except (OSError, json.JSONDecodeError, DuplicateKey) as error:
         raise ValueError(f"{path}: invalid JSON: {error}") from error
 
@@ -78,10 +78,14 @@ def _load_rows(directory: Path, key: str) -> list[dict[str, Any]]:
     for path in sorted(directory.iterdir()):
         if path.suffix != ".json" or not path.is_file():
             raise ValueError(f"{path}: unexpected file in delivery directory")
-        row = load_json(path)
+        try:
+            text = path.read_text(encoding="utf-8")
+            row = json.loads(text, object_pairs_hook=_unique_object)
+        except (OSError, json.JSONDecodeError, DuplicateKey) as error:
+            raise ValueError(f"{path}: invalid JSON: {error}") from error
         if not isinstance(row, dict) or row.get(key) != path.stem:
             raise ValueError(f"{path}: {key} must equal the file name {path.stem!r}")
-        if path.read_text() != render_json(row):
+        if text != render_json(row):
             raise ValueError(
                 f"{path}: not canonical JSON (2-space indent, UTF-8, trailing newline)"
             )
@@ -126,7 +130,8 @@ def write_ledgers(root: Path, index: dict[str, Any], issues: dict[str, Any]) -> 
                 "projects": index["projects"],
                 "issue_scope": issues["scope"],
             }
-        )
+        ),
+        encoding="utf-8",
     )
     written: set[Path] = set()
     for rows, key, directory, pattern in (
@@ -141,7 +146,7 @@ def write_ledgers(root: Path, index: dict[str, Any], issues: dict[str, Any]) -> 
             if target in written or target.exists():
                 raise ValueError(f"duplicate delivery row {name!r}")
             written.add(target)
-            target.write_text(render_json(row))
+            target.write_text(render_json(row), encoding="utf-8")
 
 
 def _kind(value: Any) -> str:
