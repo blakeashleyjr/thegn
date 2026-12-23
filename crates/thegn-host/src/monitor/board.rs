@@ -6,7 +6,7 @@ use crate::{
     compositor::Rect,
     sections::{self, Section},
 };
-use thegn_metrics::collect::{CollectorId, CollectorSet};
+use thegn_metrics::collect::CollectorSet;
 
 use super::layout::{self, Node, PanelId, PanelSpec, Placed, Solution, Variant, VariantKind};
 use super::tabs::overview::{OverviewModel, OverviewView};
@@ -29,8 +29,9 @@ pub(super) trait TabView {
 }
 
 /// The full-area section-stack view used by tabs without a board view: Processes,
-/// Notifications, and GPU when no engine device is present. Its demand includes
-/// every non-visible-only collector so F7 history keeps filling.
+/// Notifications, and GPU when no engine device is present. Its demand is
+/// exactly the collectors `MonitorHistory::ingest_frame` reads, so history keeps
+/// filling without a full collector sweep.
 pub(super) struct SectionStackTab;
 
 pub(super) enum ActiveView<'a> {
@@ -148,10 +149,8 @@ impl TabView for SectionStackTab {
 
     fn demand(&self, _panel: PanelId) -> CollectorSet {
         let mut demand = CollectorSet::empty();
-        for id in CollectorId::ALL {
-            if !id.visible_only() {
-                demand.insert(id);
-            }
+        for id in super::history::FRAME_COLLECTORS {
+            demand.insert(id);
         }
         demand
     }

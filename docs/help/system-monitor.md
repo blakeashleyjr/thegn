@@ -99,7 +99,8 @@ That makes a paused monitor cheaper than a live one.
 On the Overview, CPU, Memory, Thermal, Network, Disk, Power and Containers tabs,
 and on the GPU tab when an amdgpu device is present, the sampler reads only what
 the panels on screen need. The other tabs, and the GPU tab on other hardware
-(where it keeps the NVML-backed sections), still read every collector.
+(where it keeps the NVML-backed sections), read only load, pressure and CPU
+time, which feed the monitor history.
 When paused or covered, the monitor's detailed sampler parks; nothing runs once
 the monitor is closed.
 

@@ -143,7 +143,7 @@ fn a_single_panel_never_focuses_or_zooms_and_escape_closes() {
 }
 
 #[test]
-fn demand_unions_placed_panels_and_section_stack_demands_every_collector() {
+fn demand_unions_placed_panels_and_section_stack_demands_only_history_collectors() {
     let view = ThreePanels;
     let board = Board::default();
     let demand = board.demand(&view, area(), 750);
@@ -154,15 +154,14 @@ fn demand_unions_placed_panels_and_section_stack_demands_every_collector() {
     assert!(!demand.collectors.contains(CollectorId::Psi));
 
     let section_stack = board.demand(&SectionStackTab, area(), 500);
-    assert_eq!(
-        section_stack.collectors.len(),
-        CollectorId::ALL
-            .iter()
-            .filter(|id| !id.visible_only())
-            .count()
-    );
+    assert_eq!(section_stack.base_ms, 500);
+    assert_eq!(section_stack.collectors.len(), 3);
     for id in CollectorId::ALL {
-        assert_eq!(section_stack.collectors.contains(id), !id.visible_only());
+        let expected = matches!(
+            id,
+            CollectorId::Loadavg | CollectorId::Psi | CollectorId::CpuStat
+        );
+        assert_eq!(section_stack.collectors.contains(id), expected, "{id:?}");
     }
 }
 

@@ -13,6 +13,13 @@ use crate::telemetry::Metric;
 pub(crate) const FAMILY_MASTHEAD: u8 = 1;
 pub(crate) const FAMILY_PSI: u8 = 2;
 pub(crate) const FAMILY_CPU_STAT: u8 = 3;
+/// Collectors `MonitorHistory::ingest_frame` reads. Tabs that paint nothing from
+/// the frame demand exactly these; extend it when ingesting another collector.
+pub(crate) const FRAME_COLLECTORS: [CollectorId; 3] = [
+    CollectorId::Loadavg,
+    CollectorId::Psi,
+    CollectorId::CpuStat,
+];
 const TOTAL_INSTANCE: u16 = u16::MAX;
 const CORE_ID_WORDS: usize = (u16::MAX as usize + 1).div_ceil(64);
 
