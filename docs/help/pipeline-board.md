@@ -209,6 +209,12 @@ changes between claim and launch, launch is refused and the row is marked
 `failed` for retry. Changes to the `[sandbox]` policy in that window do not
 refuse launch; the daemon applies the policy it resolves at launch.
 
+`[pipeline.transport_retry]` is off by default and inert even when enabled.
+The daemon has no trusted typed exit category yet, so it never relaunches a
+worker: every nonzero exit is parked `waiting_human` as an unknown worker exit
+category.
+`thegn config validate` and `thegn doctor lead` warn when it is enabled.
+
 Daemon exit handling, retry parking/publication, and reaping apply checked
 transitions. Retry parking and settling require the current `running` or
 `spawning` state; publication requires a current `spawning` reservation. A stale
@@ -224,6 +230,16 @@ the issue before its first roster row exists or when aliases are ambiguous.
 Linked worktrees share repository authority and distinct repositories do not.
 During upgrade, acquisition fails closed while a live legacy-key lease remains;
 existing dispatch rows retain their prior lease binding.
+
+A daemon restart, upgrade, crash or reboot ends the workers that daemon was
+hosting. The hosting daemon records its epoch with each run publication,
+including `session open --track`. The next daemon records those rows as
+exited, with the note `daemon restarted; worker lost`, and the reaper then
+closes each one, parks it or leaves it for your decision, based on its
+committed handoff and report. Rows launched before upgrading to a version that
+records the hosting daemon stay open for you to reconcile. A live daemon keeps
+its workers protected while its process is alive, even if its heartbeat is
+stale.
 
 If the daemon reaper parked an interrupted worker in `waiting_human`,
 `thegn dispatch reap --apply` closes that row as failed only after the daemon
