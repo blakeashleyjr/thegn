@@ -1,8 +1,21 @@
-Verdict: implementation-ready
+Verdict: partial
 
-Fix pass, test-only change in `crates/thegn-core/src/db_tests.rs`:
-- Added helper `count_commits` (commit_hook counter, same pattern as `resolve_orphan_attention_prepares_one_update`).
-- `ack_attention_many_acks_and_retires_every_target_in_one_commit`: seeds a notification and a live session hand for three worktrees, acks two, asserts exactly one commit, two acks, one unread (`/wt/c`) and only hand `sc` left.
-- `mark_notifications_read_many_marks_only_the_given_ids_in_one_commit`: seeds three rows, dismisses two, asserts one commit and that the remaining unread id is the third.
+## Changed
+- `nix/thegn-web.nix` (new): stdenv derivation running `gui/web/build.sh` (vendored via `importCargoLock` on `gui/Cargo.lock`, `cargoRoot = "gui"`, `WASM_BINDGEN` set to the nix CLI, binaryen for wasm-opt); installs `dist/*` to `$out`.
+- `nix/gui-source.nix`: new `withWeb ? false` argument keeps `gui/web` in the filtered source (existing GUI build unchanged).
+- `flake.nix`: `thegnWeb` binding (wasm-bindgen from `pkgs.wasm-bindgen-cli_0_2_130 or pkgs.wasm-bindgen-cli`), passed to the server image; `packages.thegn-web` (Linux).
+- `nix/thegn-server-image.nix`: takes `thegnWeb`; entrypoint exports `THEGN_SERVE_BROWSER_BUNDLE_DIR` defaulting to it (operator env still wins). No Rust change was needed: the env overlay already exists (`config.rs:6858`).
+- `docs/help/native-client.md`: one note about the image.
+- `gui/web/tests/serve-smoke.mjs` (new): Playwright load check against a served URL.
 
-Unsure points: `conn_mut` is `pub(crate)` and db_tests is in-crate; the `hand(session, path, body, since)` helper signature was read at db_tests.rs:6942. Not compiled or run, per lane rules. The ratchet script was not run.
+## Tests
+None runnable. `serve-smoke.mjs` proves only: page loads, title, canvas appears, no `#status.error`, no page errors.
+
+## Unsure (nothing was evaluated or built)
+- `flake.nix`: whether nixpkgs has `wasm-bindgen-cli_0_2_130`; otherwise the unpinned `wasm-bindgen-cli` is used and build.sh fails on a version mismatch. A true pin may need `buildWasmBindgenCli` with hashes, which I cannot compute here.
+- `nix/thegn-web.nix`: `cargoSetupHook` with `cargoRoot = "gui"` and a build run from `gui/`; `rustToolchain` (default profile) as the cargo/rustc supplier; offline build of the `cdylib` with the vendored deps; `build.sh` writing `gui/web/dist` inside the unpacked source.
+- The lint ratchets script was not run (the sandbox refused the compound command). Run it.
+
+## Not done
+- Acceptance "smoke test runs in CI": no CI workflow wiring, and no pair/attach/type/reconnect scenario (needs a live daemon). tasks.md 7.1 and 7.3 are NOT ticked (no evidence available).
+- Pairing from the `/pair` link and `https://<server>/` loading are unverified.

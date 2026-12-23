@@ -1,8 +1,9 @@
-test(core): make the attention batch tests detect per-row commits
+feat(nix): ship the browser client bundle in the server image
 
-Seed live session hands for every worktree and assert only the targeted ones
-are cleared. Install a commit hook and assert one commit per batch. The
-notification batch test now dismisses two of three rows and checks the
-remaining unread id.
+Add nix/thegn-web.nix and a `thegn-web` flake output that builds the wasm
+bundle with gui/web/build.sh and a pinned wasm-bindgen CLI. The server image
+now contains it and its entrypoint defaults THEGN_SERVE_BROWSER_BUNDLE_DIR to
+it, so `/` serves the client with no manual build. Add a Playwright serve
+smoke script and a help note.
 
-Refs: THE-3816
+Refs: THE-3984

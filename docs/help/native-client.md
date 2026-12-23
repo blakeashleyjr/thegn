@@ -65,6 +65,9 @@ the resulting `gui/web/dist` directory in your config:
 browser_bundle_dir = "/absolute/path/to/thegn/gui/web/dist"
 ```
 
+The server container image already ships the bundle (`nix build .#thegn-web`)
+and defaults `THEGN_SERVE_BROWSER_BUNDLE_DIR` to it, so no manual build is needed there.
+
 Start `thegn serve` on the machine with the daemon and open
 `http://127.0.0.1:5380/#pair=CODE`, replacing `CODE` with the still-unredeemed
 read-only code printed by `thegn serve`. The page and API share the same origin,

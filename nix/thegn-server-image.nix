@@ -7,6 +7,8 @@
   pkgs,
   thegn,
   thegnMusl,
+  # The browser client bundle (nix/thegn-web.nix), served at `/`.
+  thegnWeb,
   version,
 }: let
   uid = "1000";
@@ -57,6 +59,9 @@
     export XDG_STATE_HOME=/data
     export XDG_RUNTIME_DIR="$runtime_dir"
     export THEGN_BRIDGE_BINARY=/bin/thegn-musl
+    # Default `serve.browser_bundle_dir` to the bundle in this image; an
+    # operator-set THEGN_SERVE_BROWSER_BUNDLE_DIR still wins.
+    export THEGN_SERVE_BROWSER_BUNDLE_DIR="''${THEGN_SERVE_BROWSER_BUNDLE_DIR:-${thegnWeb}}"
     exec ${pkgs.tini}/bin/tini -- ${pkgs.su-exec}/bin/su-exec ${uid}:${gid} \
       ${thegn}/bin/thegn serve --no-pair-url "$@"
   '';
