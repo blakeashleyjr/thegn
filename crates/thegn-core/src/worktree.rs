@@ -85,7 +85,7 @@ fn destructive_policy() -> crate::git_run::GitPolicy {
     }
 }
 
-fn acquire_mutation_lock(root: &Path) -> std::io::Result<util::GitLock> {
+pub(crate) fn acquire_mutation_lock(root: &Path) -> std::io::Result<util::GitLock> {
     util::try_lock_git_mutations_within(root, worktree_mutation_lock_wait())
 }
 
@@ -692,8 +692,10 @@ pub fn branch_exists_checked(root: &Path, branch: &str) -> Result<bool, String> 
     }
 }
 
-/// Prune stale worktree registrations using bounded Git execution.
+/// Prune stale worktree registrations using bounded Git execution. Another
+/// instance's registrations are kept even when their folder is missing.
 pub fn prune_registrations(root: &Path) -> Result<(), String> {
+    let _foreign = crate::worktree_owner::ForeignRegistrations::protect(root)?;
     git_destructive(root, &["worktree", "prune"]).map_err(|error| error.to_string())
 }
 
@@ -1464,6 +1466,19 @@ pub fn add_checked_with_state(
                 }
             };
             let admin_dir = identity.admin_dir().as_path().to_path_buf();
+            // Still under the mutation lock: no other thegn removes this
+            // checkout before it carries its owner.
+            if let Err(error) = crate::worktree_owner::stamp_admin_dir(
+                &admin_dir,
+                &crate::worktree_owner::InstanceOwner::current(),
+            ) {
+                msg::warn(&format!(
+                    "could not record this instance as the owner of {}: {error}; \
+                     run `thegn wt claim {}`",
+                    path.display(),
+                    path.display()
+                ));
+            }
             let generation = identity.generation();
             let target = match util::git_cmd(path)
                 .args(["rev-parse", "--verify", "HEAD^{commit}"])
@@ -1867,6 +1882,14 @@ fn remove_detailed_inner(
             util::git_common_dir(root).join("thegn-git.lock").display()
         )
     })?;
+    // Checked under the lock, for every caller: neither the checkout nor the
+    // branch of another instance's worktree is ever deleted from here.
+    if let Some(reason) = crate::worktree_owner::refusal(root, &path) {
+        return Err(format!(
+            "refusing to remove worktree at {}: {reason}",
+            path.display()
+        ));
+    }
     let path_s = path.as_os_str();
     let mut failure = None;
     let mut removed = true;
@@ -2002,15 +2025,23 @@ fn worktree_paths_equal(left: &Path, right: &Path) -> bool {
 }
 
 /// Why `worktree` (of the repository at `root`) must not be removed, checked
-/// before anything is stopped or closed (THE-2736): the primary checkout and a
-/// linked worktree locked with `git worktree lock` are refused with a plain
-/// reason. Reads the `.git` file and Git's `locked` marker only, no
+/// before anything is stopped or closed (THE-2736): the primary checkout, a
+/// worktree owned by another thegn instance and a linked worktree locked with
+/// `git worktree lock` are refused with a plain reason. Reads the `.git` file,
+/// the owner marker and Git's `locked` marker only, no
 /// subprocess. `None` means removal may go ahead; an unreadable `.git` is left
 /// to the later steps, which fail closed on their own.
 pub fn removal_refusal(root: &Path, worktree: &Path) -> Option<String> {
     if worktree_paths_equal(root, worktree) {
         return Some(format!(
             "{} is the repository's main checkout; it cannot be removed. Nothing was closed",
+            worktree.display()
+        ));
+    }
+    if let Some(reason) = crate::worktree_owner::refusal(root, worktree) {
+        return Some(format!(
+            "{} is {reason}; remove it from that instance, or run `thegn wt claim {}` to take it over. Nothing was closed",
+            worktree.display(),
             worktree.display()
         ));
     }

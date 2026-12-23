@@ -68,6 +68,7 @@ repo_scan_depth = 5
 # Base ref for new worktrees: "auto" = current branch, else the repo default.
 base_branch = "auto"
 window_margin = 0
+# The dev instance (THEGN_CHANNEL=dev) defaults to "tgd/".
 branch_prefix = "tg/"
 # Optional sidebar folder for headlessly created worktrees (`wt new`).
 # An explicit `wt new --folder` takes precedence; omit this to leave them unfiled.

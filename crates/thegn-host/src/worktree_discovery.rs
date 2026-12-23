@@ -304,6 +304,25 @@ fn add_missing(
                     .is_ok_and(|canonical| claimed_canonical.contains(&canonical)))
         })
         .collect();
+    // Another instance's worktree is its own to list: adopting it here would
+    // give two registries a claim on one checkout.
+    let viewer = thegn_core::worktree_owner::InstanceOwner::current();
+    let candidates: Vec<WorktreeEntry> = candidates
+        .into_iter()
+        .filter(|entry| {
+            let path = Path::new(&entry.path);
+            let refusal = thegn_core::worktree_owner::ownership_for(root, path, &viewer).refusal();
+            if let Some(reason) = &refusal {
+                tracing::info!(
+                    target: "thegn::worktree",
+                    path = %path.display(),
+                    %reason,
+                    "not adopting a worktree of another thegn instance"
+                );
+            }
+            refusal.is_none()
+        })
+        .collect();
     // Suppression keys need each candidate's git admin identity: resolve them
     // per repository in one batch, before the transaction, rather than one
     // `git worktree list` pair per candidate inside it.
@@ -618,6 +637,39 @@ mod tests {
         })
         .unwrap();
         assert!(db.worktrees().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_worktree_owned_by_another_instance_is_not_adopted() {
+        let state = thegn_core::testenv::IsolatedState::new();
+        let (_temp, root, worktree) = fixture();
+        let admin = root.join(".git/worktrees/feature");
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .unwrap();
+        let db = db_for(&state, &root);
+        let discover = |owner: &thegn_core::worktree_owner::InstanceOwner| {
+            thegn_core::worktree_owner::stamp_admin_dir(&admin, owner).unwrap();
+            discover_with(&db, &mut HashMap::new(), &mut HashMap::new(), |_| {
+                Some(vec![entry(&worktree, Some("feature"))])
+            })
+            .unwrap();
+            db.worktrees().unwrap().len()
+        };
+        assert_eq!(
+            discover(&thegn_core::worktree_owner::InstanceOwner {
+                label: "dev".into(),
+                state_dir: "/elsewhere".into(),
+            }),
+            0
+        );
+        assert_eq!(
+            discover(&thegn_core::worktree_owner::InstanceOwner::current()),
+            1
+        );
     }
 
     #[test]

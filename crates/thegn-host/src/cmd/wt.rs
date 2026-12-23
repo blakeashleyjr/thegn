@@ -195,6 +195,13 @@ pub enum Action {
         /// Worktree path (a linked worktree of a registered repo).
         path: String,
     },
+    /// Record this thegn instance as the owner of its worktrees, so another
+    /// instance on the same repo never prunes or adopts them. Without a path:
+    /// every local worktree in this instance's database that has no owner yet.
+    Claim {
+        /// Worktree paths to take over, even from another instance.
+        paths: Vec<String>,
+    },
 }
 
 pub fn run(cfg: &Config, action: Action) -> Result<()> {
@@ -299,6 +306,7 @@ pub fn run_with_config(cfg: &Config, action: Action, config_path: &std::path::Pa
         Action::Clean(a) => super::disk::clean(cfg, a.worktree, a.all, a.force),
         Action::Prune(a) => super::wt_prune::run(cfg, a),
         Action::Reopen { path } => reopen(&path),
+        Action::Claim { paths } => claim(&paths),
     }
 }
 
@@ -958,11 +966,87 @@ pub(crate) fn clear_folder_if_registered(db: &Db, worktree_path: &str) -> Result
     Ok(true)
 }
 
+fn claim(paths: &[String]) -> Result<()> {
+    let owner = thegn_core::worktree_owner::InstanceOwner::current();
+    if !paths.is_empty() {
+        for path in paths {
+            let path = std::fs::canonicalize(path).with_context(|| format!("worktree {path}"))?;
+            let root = thegn_core::repo::main_worktree(&path)
+                .ok_or_else(|| anyhow::anyhow!("not a git worktree: {}", path.display()))?;
+            thegn_core::worktree_owner::claim(&root, &path, &owner, true)
+                .map_err(|reason| crate::public_refusal(msg::terminal_safe(&reason)))?;
+            outln!("claimed {}", path.display());
+        }
+        return Ok(());
+    }
+    let report = claim_registered(&Db::open()?, &owner)?;
+    for (path, reason) in &report.kept {
+        msg::warn(&format!("kept {path}: {reason}"));
+    }
+    outln!(
+        "Claimed {} worktrees for {owner}; {} already owned, {} kept",
+        report.stamped,
+        report.already_ours,
+        report.kept.len()
+    );
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct ClaimReport {
+    stamped: usize,
+    already_ours: usize,
+    /// Path and reason of each row left alone.
+    kept: Vec<(String, String)>,
+}
+
+/// Stamp every local worktree row of `db` that has no owner yet. One row that
+/// cannot be stamped never stops the rest.
+fn claim_registered(
+    db: &Db,
+    owner: &thegn_core::worktree_owner::InstanceOwner,
+) -> Result<ClaimReport> {
+    use thegn_core::worktree_owner::Claim;
+    let mut report = ClaimReport::default();
+    for row in db.worktrees()? {
+        let remote =
+            thegn_core::remote::GitLoc::from_db(&row.worktree, Some(&row.location)).is_remote();
+        if remote || row.repo_root.is_empty() || row.worktree == row.repo_root {
+            continue;
+        }
+        match thegn_core::worktree_owner::claim(
+            std::path::Path::new(&row.repo_root),
+            std::path::Path::new(&row.worktree),
+            owner,
+            false,
+        ) {
+            Ok(Claim::Stamped) => report.stamped += 1,
+            Ok(Claim::AlreadyOurs) => report.already_ours += 1,
+            Ok(Claim::Refused(reason)) | Err(reason) => report.kept.push((row.worktree, reason)),
+        }
+    }
+    Ok(report)
+}
+
+/// Say who owns a worktree of another thegn instance, before anything else
+/// about it is reported or asked.
+fn refuse_foreign(root: &std::path::Path, path: &std::path::Path) -> Result<()> {
+    let Some(reason) = thegn_core::worktree_owner::refusal(root, path) else {
+        return Ok(());
+    };
+    let path = path.display().to_string();
+    let path = msg::terminal_safe(&path);
+    Err(crate::public_refusal(format!(
+        "{path} is {reason}. Use that instance, or run `thegn wt claim {path}` to take it over."
+    )))
+}
+
 fn reopen(path: &str) -> Result<()> {
     let path = std::fs::canonicalize(path)?;
     let root = thegn_core::repo::main_worktree(&path)
         .ok_or_else(|| anyhow::anyhow!("not a git worktree: {}", path.display()))?;
     anyhow::ensure!(root != path, "the main checkout is never closed");
+    refuse_foreign(&root, &path)?;
     let db = Db::open()?;
     anyhow::ensure!(
         db.is_known_repo(&root.to_string_lossy())?,
@@ -1878,6 +1962,11 @@ pub(super) fn rm_with(
     let target_path = std::fs::canonicalize(target)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| target.to_string());
+    // This instance's database need not list another instance's worktree.
+    let named = std::path::Path::new(&target_path);
+    if named.is_absolute() {
+        refuse_foreign(named, named)?;
+    }
     let path_match = find_registered_path_match(&rows, target, &target_path);
     // Observe live branches. A repo root git cannot read (stale rows whose repo
     // is gone) must not sink the whole command: its rows become `Unavailable`
@@ -2075,6 +2164,7 @@ pub(super) fn rm_with(
     if root_s == path {
         anyhow::bail!("refusing to remove the main worktree: {path}");
     }
+    refuse_foreign(&root, std::path::Path::new(&path))?;
     if !yes {
         let prompted_binding = if discard_sandbox {
             let binding = match crate::provider_git::bound_offline(cfg, &path) {
@@ -4188,6 +4278,71 @@ mod folder_tests {
             db.worktree_record("/repo/wt").unwrap().unwrap().folder_id,
             None
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test drives Git synchronously; no event loop runs here"
+    )]
+    fn claim_stamps_legacy_rows_and_leaves_other_instances_alone() {
+        use super::claim_registered;
+        use thegn_core::worktree_owner::{self as owner, InstanceOwner, Ownership};
+        let state = crate::testenv::IsolatedState::new();
+        let base = state.root().canonicalize().unwrap();
+        let repo = base.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = thegn_core::util::git_cmd(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "t@example.invalid"]);
+        git(&["config", "user.name", "t"]);
+        git(&["commit", "--allow-empty", "-q", "-m", "init"]);
+        // Plain Git worktrees: what a thegn without owner markers left behind.
+        let db = Db::open_memory().unwrap();
+        let mut paths = Vec::new();
+        for name in ["legacy", "foreign", "gone"] {
+            let path = base.join(name);
+            let text = path.to_str().unwrap().to_owned();
+            if name != "gone" {
+                git(&["worktree", "add", "-q", "-b", name, &text]);
+            }
+            db.put_worktree(name, repo.to_str().unwrap(), &text, name, None, None)
+                .unwrap();
+            paths.push(path);
+        }
+        let ours = InstanceOwner::current();
+        let other = InstanceOwner {
+            label: "dev".into(),
+            state_dir: "/elsewhere".into(),
+        };
+        owner::claim(&repo, &paths[1], &other, false).unwrap();
+
+        let report = claim_registered(&db, &ours).unwrap();
+        assert_eq!((report.stamped, report.already_ours), (1, 0));
+        assert_eq!(report.kept.len(), 2, "{report:?}");
+        assert!(
+            report
+                .kept
+                .iter()
+                .any(|(_, why)| why.contains("owned by dev"))
+        );
+        assert_eq!(owner::ownership(&repo, &paths[0]), Ownership::Ours);
+        assert_eq!(owner::ownership(&repo, &paths[1]), Ownership::Other(other));
+
+        let again = claim_registered(&db, &ours).unwrap();
+        assert_eq!((again.stamped, again.already_ours), (0, 1));
+    }
+
+    #[test]
+    fn claim_parses_with_and_without_paths() {
+        assert!(parse(&["thegn", "wt", "claim"]).is_ok());
+        assert!(parse(&["thegn", "wt", "claim", "/x", "/y"]).is_ok());
     }
 
     #[test]

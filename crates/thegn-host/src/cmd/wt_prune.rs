@@ -864,7 +864,9 @@ fn prune_worktrees(
     let mut seen = std::collections::HashSet::new();
     for (path, branch) in listed {
         let branch = branch.unwrap_or_default();
-        if path.as_str() == root_s || !is_managed(&path, &branch) {
+        if path.as_str() == root_s
+            || !(is_managed(&path, &branch) || super::list::is_ours(root, &path))
+        {
             continue;
         }
         seen.insert(path.clone());
@@ -1083,6 +1085,11 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
             continue;
         }
         if !args.merged && args.merged_into.is_none() {
+            continue;
+        }
+        if let Some(reason) = thegn_core::worktree_owner::refusal(&root, Path::new(&worktree.path))
+        {
+            skipped.push((worktree.path, reason));
             continue;
         }
         let gathered = gather_candidate(Path::new(&worktree.path), || {

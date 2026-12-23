@@ -132,7 +132,8 @@ fi
 contains "$(<"$tmp/daemon.err")" 'is missing'
 
 mkdir -p "$tmp/h2/.config/thegn"
-printf '%s\n' '[serve]' 'bind = "127.0.0.1:5380"' '[ui]' 'x = 1' >"$tmp/h2/.config/thegn/config.toml"
+printf '%s\n' 'worktrees_dir = "~/.thegn/worktrees"' 'branch_prefix = "tg/"' 'picker = "auto"' \
+  '[serve]' 'bind = "127.0.0.1:5380"' '[ui]' 'x = 1' >"$tmp/h2/.config/thegn/config.toml"
 cp "$tmp/h2/.config/thegn/config.toml" "$tmp/h2-stable.copy"
 STUB_OUT="$tmp/h2.stub.env" HOME="$tmp/h2" PATH="$tmp/bin:$PATH" \
   THEGN_DEVEL_BIN="$tmp/stub/thegn" XDG_RUNTIME_DIR="$tmp/h2-run" "$launcher"
@@ -143,6 +144,10 @@ contains "$(<"$h2_cfg")" 'bind = "127.0.0.1:5381"'
 contains "$(<"$h2_cfg")" '[model_proxy]'
 contains "$(<"$h2_cfg")" 'listen = "127.0.0.1:8384"'
 contains "$(<"$h2_cfg")" 'x = 1'
+contains "$(<"$h2_cfg")" 'picker = "auto"'
+if grep -Eq '^(worktrees_dir|branch_prefix)' "$h2_cfg"; then
+  fail "seed carried over stable's worktree store or branch prefix"
+fi
 cmp "$tmp/h2/.config/thegn/config.toml" "$tmp/h2-stable.copy"
 
 printf '%s\n' '# mine' >>"$h2_cfg"

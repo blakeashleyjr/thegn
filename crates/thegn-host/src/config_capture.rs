@@ -154,6 +154,8 @@ pub(crate) enum CaptureFailure {
     /// tests; production composes hosts from the migrated store (`Hosts`).
     #[cfg_attr(not(test), allow(dead_code))]
     State(crate::state_host_capture::StateHostReadError),
+    /// `worktrees_dir` is the other installed instance's worktree store.
+    WorktreeStore(String),
 }
 
 /// Why the strict host-definition layer could not be captured from the
@@ -240,6 +242,7 @@ impl std::fmt::Display for CaptureFailure {
                 return write!(f, "configuration admission failed: {error}");
             }
             Self::State(_) => "configuration host-state capture failed",
+            Self::WorktreeStore(reason) => return write!(f, "configuration refused: {reason}"),
         })
     }
 }
@@ -266,6 +269,8 @@ impl std::fmt::Debug for CapturedSource {
 
 pub(crate) struct ConfigCaptureSeed {
     defaults: Config,
+    home: PathBuf,
+    state_home: PathBuf,
     paths: PathExpansionContext,
     #[cfg_attr(not(test), allow(dead_code))]
     app_root: PathBuf,
@@ -581,6 +586,7 @@ impl ConfigCaptureSeed {
         // later receives FrozenEnv and can therefore never consult ambient
         // process state a second time.
         let env_profile = env.raw("THEGN_PROFILE");
+        let channel = env.raw("THEGN_CHANNEL");
         drop(thegn_core::config::env_overlay(&env));
         if let Some(error) = env.error.get() {
             return Err(error);
@@ -701,6 +707,7 @@ impl ConfigCaptureSeed {
             .to_str()
             .ok_or(CaptureInputError::InvalidUtf8)?
             .to_owned();
+        thegn_core::instance::apply_channel_defaults(&mut defaults, channel.as_deref());
 
         let mut frozen_values = env.values.into_inner();
         if cli.profile.is_some() || env_profile.is_some() || profile_name != "default" {
@@ -712,6 +719,8 @@ impl ConfigCaptureSeed {
 
         Ok(Self {
             defaults,
+            state_home: selected_state_home,
+            home: home.clone(),
             paths: PathExpansionContext::from_home(home.clone()),
             app_root: resolved_profile.root,
             profile_name,
@@ -771,6 +780,34 @@ impl ConfigCaptureSeed {
                 },
             ))
         })
+    }
+
+    /// Refuse a config whose worktrees would land in the other installed
+    /// instance's store. Only the dev instance reads stable's config file, and
+    /// an unreadable one falls back to stable's default store: the owner
+    /// markers still protect the worktrees themselves.
+    fn refuse_shared_worktree_store(
+        &self,
+        reader: &dyn ConfigSourceReader,
+        cfg: &Config,
+    ) -> Result<(), CaptureFailure> {
+        let stable = thegn_core::instance::is_dev_state(&self.home, &self.state_home)
+            .then(|| thegn_core::instance::layout_path("stable_config"))
+            .flatten()
+            .map(|dir| self.home.join(dir).join("config.toml"))
+            .and_then(|path| {
+                reader
+                    .read_bounded(&path, thegn_core::config_budget::MAX_SOURCE_BYTES)
+                    .ok()?
+            })
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        thegn_core::instance::refuse_shared_store(
+            &self.home,
+            &self.state_home,
+            &cfg.worktrees_dir,
+            stable.as_deref(),
+        )
+        .map_err(CaptureFailure::WorktreeStore)
     }
 
     /// Two-stage admission over ONE read of each config source:
@@ -857,6 +894,7 @@ impl ConfigCaptureSeed {
                 CaptureInputError::UncapturedEnvironmentKey,
             ));
         }
+        self.refuse_shared_worktree_store(reader, layers.config())?;
         // Canonicalize configured workspace bindings on this capture worker,
         // after pure core admission and before the generation is published.
         layers.capture_workspace_repo_identities();

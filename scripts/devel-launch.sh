@@ -123,6 +123,13 @@ dev_ports() {
     close("cat >&2")
   }
   {
+    # The worktree store and branch prefix of stable must not carry over: the dev
+    # instance keeps its own worktrees and refuses to share the store.
+    if (!in_table && $0 ~ /^[ \t]*(worktrees_dir|branch_prefix)[ \t]*=/) {
+      print "# stable only: " $0
+      next
+    }
+    if ($0 ~ /^[ \t]*\[/) in_table = 1
     if ($0 ~ /^[ \t]*model_proxy[ \t]*[.=]/) model_proxy_key = 1
     if ($0 ~ /^[ \t]*serve[ \t]*[.=]/) serve_key = 1
 
