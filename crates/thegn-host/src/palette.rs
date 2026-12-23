@@ -262,11 +262,14 @@ impl Palette {
         if let Some(item) = selected_item {
             let exact = self.matches.iter().position(|candidate| {
                 let candidate = &self.items[*candidate];
+                // When both rows carry an identity it is authoritative: two
+                // rows can share key and label (the same setting name in two
+                // config sections) and only the identity tells them apart.
                 candidate.key == item.key
-                    && (matches!(
-                        (&candidate.identity, &item.identity),
-                        (Some(left), Some(right)) if left == right
-                    ) || candidate.label == item.label)
+                    && match (&candidate.identity, &item.identity) {
+                        (Some(left), Some(right)) => left == right,
+                        _ => candidate.label == item.label,
+                    }
             });
             let same_key = self
                 .matches
@@ -1003,7 +1006,11 @@ fn config_reference_settings(body: &str) -> Vec<(String, String)> {
         let candidate = line.strip_prefix('#').unwrap_or(line).trim();
         if let Some((key, _)) = candidate.split_once('=') {
             let key = key.trim();
-            if !key.is_empty()
+            // Config keys are snake_case. Requiring a lowercase first letter
+            // drops commented prose and placeholders that merely contain `=`
+            // (`# Y=yazi, Lg=lazygit`, `# 0 = no age bound`,
+            // `#     THEGN_PICKER=fzf`, `# FOO = "bar"`).
+            if key.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
                 && key
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
@@ -2049,6 +2056,75 @@ mod tests {
     }
 
     #[test]
+    fn same_key_and_label_rows_restore_selection_by_identity() {
+        // The same setting name documented in two config sections shares the
+        // `help:config-reference` key and its label; only identity differs.
+        let row = |section: &str| {
+            PaletteItem::new("help:config-reference", "enabled")
+                .with_identity(format!("setting:{section}:enabled"))
+                .with_source(thegn_core::palette_search::Source::Settings)
+        };
+        let rows = vec![row("[merge_queue]"), row("[pr_queue]")];
+        let mut palette = Palette::new(rows.clone());
+        palette.move_down();
+        assert_eq!(
+            palette
+                .selected_item()
+                .and_then(|item| item.identity.as_deref()),
+            Some("setting:[pr_queue]:enabled")
+        );
+        palette.replace_items(rows);
+        assert_eq!(
+            palette
+                .selected_item()
+                .and_then(|item| item.identity.as_deref()),
+            Some("setting:[pr_queue]:enabled")
+        );
+    }
+
+    #[test]
+    fn config_reference_settings_skip_commented_prose_and_placeholders() {
+        let body = "\
+## `[ui]`
+
+```toml
+# Labels (Y=yazi, Lg=lazygit) render in any font.
+# Y=yazi, Lg=lazygit, Ed=editor, D=diff) that render in any font
+#     THEGN_PICKER=fzf        THEGN_SANDBOX_BACKEND=docker
+#                      0 = no age bound). A new commit invalidates
+# Empty  = thegn's built-in default
+# FOO = \"bar\"
+# sidebar_width = 32
+language = \"auto\"
+```
+";
+        assert_eq!(
+            config_reference_settings(body),
+            vec![
+                ("[ui]".to_string(), "sidebar_width".to_string()),
+                ("[ui]".to_string(), "language".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn generated_settings_rows_are_snake_case_config_keys() {
+        let mut rows = Vec::new();
+        append_help_topics(&mut rows, &thegn_core::config::Config::default());
+        let bogus: Vec<&str> = rows
+            .iter()
+            .filter(|row| {
+                row.identity.as_deref().is_some_and(|identity| {
+                    identity.starts_with("setting:") && identity != "setting:config-reference"
+                })
+            })
+            .map(|row| row.label.as_str())
+            .filter(|label| !label.as_bytes().first().is_some_and(u8::is_ascii_lowercase))
+            .collect();
+        assert!(bogus.is_empty(), "prose parsed as settings: {bogus:?}");
+    }
+
+    #[test]
     fn navigation_clamps_and_tracks_selection() {
         let mut p = Palette::new(items());
         assert_eq!(
@@ -2610,11 +2686,20 @@ mod tests {
     fn recent_files_are_capped_to_ten() {
         let db = thegn_core::db::Db::open_memory().unwrap();
         for index in 0..25 {
-            crate::client_prefs::update(|prefs| prefs.palette.bump(&format!("open-file:src/f{index}.rs:1"), thegn_core::util::now()));
+            crate::client_prefs::update(|prefs| {
+                prefs.palette.bump(
+                    &format!("open-file:src/f{index}.rs:1"),
+                    thegn_core::util::now(),
+                )
+            });
         }
         // The heaviest-used file must survive the cap.
         for _ in 0..3 {
-            crate::client_prefs::update(|prefs| prefs.palette.bump("open-file:src/f24.rs:1", thegn_core::util::now()));
+            crate::client_prefs::update(|prefs| {
+                prefs
+                    .palette
+                    .bump("open-file:src/f24.rs:1", thegn_core::util::now())
+            });
         }
         let items = build_palette(
             &crate::session::Session::default(),
@@ -2636,10 +2721,19 @@ mod tests {
         let db = thegn_core::db::Db::open_memory().unwrap();
         for line in 1..=10 {
             for _ in 0..3 {
-                crate::client_prefs::update(|prefs| prefs.palette.bump(&format!("open-file:src/lib.rs:{line}"), thegn_core::util::now()));
+                crate::client_prefs::update(|prefs| {
+                    prefs.palette.bump(
+                        &format!("open-file:src/lib.rs:{line}"),
+                        thegn_core::util::now(),
+                    )
+                });
             }
         }
-        crate::client_prefs::update(|prefs| prefs.palette.bump("open-file:src/main.rs:1", thegn_core::util::now()));
+        crate::client_prefs::update(|prefs| {
+            prefs
+                .palette
+                .bump("open-file:src/main.rs:1", thegn_core::util::now())
+        });
 
         let items = build_palette(
             &crate::session::Session::default(),
