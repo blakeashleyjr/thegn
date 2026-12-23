@@ -250,15 +250,27 @@ fn explain_text(
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .and_then(|path| thegn_core::repo::main_worktree(&path));
-    let mut origin = config_resolve::explain(
+    let approvals = repo_root
+        .as_ref()
+        .and_then(|root| {
+            use thegn_core::store::RepoTrustStore;
+            thegn_core::db::Db::open()
+                .ok()
+                .and_then(|db| db.repo_trust_approved(&root.to_string_lossy()).ok())
+        })
+        .map(config_resolve::Approvals::from_canonical)
+        .unwrap_or_else(config_resolve::Approvals::deny_all);
+    let mut origin = config_resolve::explain_loaded(
         &ProcessEnv,
         &[],
         Some(path),
         key,
         repo_root.as_deref(),
+        cfg,
+        &approvals,
     )
     .map_err(|error| anyhow::anyhow!("config explain: {error}"))?;
-    if cfg.value_at(&origin.key).is_none() {
+    if !origin.found {
         anyhow::bail!("unknown config key: {key}");
     }
     // Every value this verb prints (effective, each trace layer, the workspace
@@ -270,10 +282,16 @@ fn explain_text(
         .as_ref()
         .and_then(|root| cfg.workspace_overlay_refusal(root));
     if json {
+        let mut cascade_value = cfg.value_at(key).unwrap_or(serde_json::Value::Null);
+        thegn_core::redact::redact_config_value(key, &mut cascade_value);
         let mut obj = serde_json::json!({
             "key": origin.key,
             "value": origin.value,
             "origin": origin.origin.as_str(),
+            "cascade_value": cascade_value,
+            "trace": origin.trace.iter().map(|(layer, value)| serde_json::json!({
+                "layer": layer.as_str(), "value": value
+            })).collect::<Vec<_>>(),
         });
         if let Some(refusal) = &refused {
             obj["workspace_refused"] = serde_json::json!(refusal.to_string());
@@ -287,10 +305,12 @@ fn explain_text(
         return Ok(thegn_core::pipeline_report::json_terminal_safe(&pretty).into_owned());
     }
     let mut output = String::new();
-    output.push_str(&format!("{} = {}\n", origin.key, origin.value));
+    use thegn_core::pipeline_report::json_terminal_safe;
+    let safe_value = json_terminal_safe(&origin.value.to_string());
+    output.push_str(&format!("{} = {}\n", origin.key, safe_value));
     output.push_str(&format!("  set by: {}\n", origin.origin.as_str()));
     for (layer, val) in &origin.trace {
-        output.push_str(&format!("    {}: {val}\n", layer.as_str()));
+        output.push_str(&format!("    {}: {}\n", layer.as_str(), json_terminal_safe(&val.to_string())));
     }
     if let Some(refusal) = &refused {
         output.push_str(&format!("  REFUSED {refusal}\n"));
@@ -422,22 +442,9 @@ fn redact_toml_value(value: &mut toml_edit::Value, masked: bool, path: &mut Vec<
 ///
 /// A sensitive PARENT segment counts too (`api_keys.0`, `issue_accounts.0.token`
 /// style paths): indexing into a secret container must not unmask it.
-fn redact_at(key: &str, value: serde_json::Value) -> serde_json::Value {
-    let segments: Vec<&str> = key.split('.').collect();
-    let last = sensitive_segment(key).unwrap_or_else(|| segments.last().copied().unwrap_or(key));
-    let mut wrapped = serde_json::json!({ last: value });
-    if sensitive_segment(key).is_some() {
-        thegn_core::redact::redact_json(&mut wrapped);
-    } else {
-        thegn_core::redact::redact_json_at(
-            &segments[..segments.len().saturating_sub(1)],
-            &mut wrapped,
-        );
-    }
-    wrapped
-        .get_mut(last)
-        .map(serde_json::Value::take)
-        .unwrap_or(serde_json::Value::Null)
+fn redact_at(key: &str, mut value: serde_json::Value) -> serde_json::Value {
+    thegn_core::redact::redact_config_value(key, &mut value);
+    value
 }
 
 /// The first segment of a dotted key that names a secret, if any.
@@ -463,10 +470,6 @@ fn shown_value(key: &str, value: &str) -> String {
     } else {
         value.to_string()
     }
-}
-
-fn redact_origin(origin: &mut thegn_core::config_resolve::KeyOrigin) {
-    thegn_core::redact::redact_config_origin(origin);
 }
 
 fn get(cfg: &Config, key: &str, json: bool, path: &Path) -> Result<()> {
@@ -1163,7 +1166,7 @@ mod tests {
         let slug = thegn_core::config::workspace_slug(&repo);
         let mut cfg = Config::default();
         cfg.workspace.insert(
-            slug.clone(),
+            slug,
             WorkspaceConfig {
                 // A trusted overlay must bind its checkout by absolute path.
                 repo_path: Some(repo.to_string_lossy().into_owned()),
@@ -1404,7 +1407,7 @@ binary_cache_key = "cache.example.test-1:PUBLICKEY"
                 raw.contains("CANARY-LINEAR-KEY") || raw.contains("CANARY-MP-KEY-1"),
                 "{key}: precondition"
             );
-            redact_origin(&mut origin);
+            thegn_core::redact::redact_config_origin(&mut origin);
             let shown = format!("{} {:?}", origin.value, origin.trace);
             assert_clean(&format!("explain {key}"), &shown);
         }
@@ -1588,7 +1591,7 @@ env = { KHAL_AUTH = "cal-env-sentinel-5e8" }
                 raw.contains(CALENDAR_SENTINELS[0]) || raw.contains(CALENDAR_SENTINELS[2]),
                 "{key}: expected raw sentinel precondition"
             );
-            redact_origin(&mut origin);
+            thegn_core::redact::redact_config_origin(&mut origin);
             assert_calendar_output_clean(key, &format!("{} {:?}", origin.value, origin.trace));
         }
     }

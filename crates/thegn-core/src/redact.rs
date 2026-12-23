@@ -113,7 +113,8 @@ pub fn redact_config_origin(origin: &mut crate::config_resolve::KeyOrigin) {
     }
 }
 
-fn redact_config_value(key: &str, value: &mut Value) {
+/// Redact a value using its dotted config path.
+pub fn redact_config_value(key: &str, value: &mut Value) {
     let segments: Vec<&str> = key.split('.').collect();
     let leaf = segments.last().copied().unwrap_or(key);
     let sensitive_key = segments

@@ -1,31 +1,28 @@
 Verdict: partial
 
-Changed files:
+## Changes
 
-- `crates/thegn-core/src/config_resolve.rs`: Added optional repository context to `explain`; the core trace now includes effective workspace queue and sandbox mount values and the clamped repo sandbox value.
-- `crates/thegn-core/src/redact.rs`: Added `redact_config_origin` for the effective value and every trace value.
-- `crates/thegn-host/src/cmd/config.rs`: Removed the CLI-only workspace patch and now calls the core resolver and redactor. The JSON and text output use the resolved origin.
-- `crates/thegn-host/src/cmd/mcp.rs`: Added startup repository context to `explain_config` and replaced its local redaction code with the core helper.
-- `openspec/specs/sandbox/spec.md`: Documented the matching CLI and MCP workspace trace behavior.
-- `test/ignored-result-ratchet.txt`: Removed the now-stale `config.rs` entry after removing the old best-effort cleanup test that was its only match.
+- `crates/thegn-core/src/config_resolve.rs`: added `found` to `KeyOrigin`, added resolver entry points for explicit repository approvals and already-admitted config, and extended repo explanation for sandbox, CI, merge, git, and notification values. Mount paths are normalized before comparison.
+- `crates/thegn-core/src/redact.rs`: made the dotted-path value redactor public so host `config get` uses the canonical implementation.
+- `crates/thegn-host/src/build_cache.rs`: passed `None` for the optional repository context to the cache doctor provenance lookup, preserving global provenance.
+- `crates/thegn-host/src/cmd/config.rs`: use admitted config and persisted approvals, validate resolved key existence including JSON null, expose redacted trace and `cascade_value` in JSON, terminal-sanitize effective and trace values, remove the dead redaction wrapper, and reuse the core path redactor.
+- `crates/thegn-host/src/cmd/mcp.rs`: resolve the startup worktree once and use admitted config in the production explain closure; terminal-sanitize effective and trace values; import the new loaded resolver in the test module.
+- `openspec/specs/sandbox/spec.md`: document the JSON trace fields and preserved `cascade_value`.
+- `.lane/commit-msg.txt`: replaced the deleted original message with a fix-up message.
 
-Tests added:
+## Tests
 
-- `explain_reports_workspace_override_in_value_and_trace`: proves core `explain` returns the override and a `Workspace` trace entry.
-- `config_explain_reports_workspace_override`: proves the CLI explanation prints the override and `workspace` trace.
-- `mcp_explain_config_reports_workspace_override`: proves MCP explanation prints the same override and trace.
+- Updated `mcp_explain_config_reports_workspace_override` to call `explain_key_loaded`, covering the resolver path used by the production closure and asserting the Workspace value and trace label.
+- No tests were run, as required by the lane constraints. The requested runtime override, symlink binding, approval transition, fail-closed refusal, additional repository families, and hostile granted repo string regressions are not all covered yet.
 
-Verification:
+## Uncertainty and limits
 
-- No compile or test command was run, as required by the lane instructions.
-- `git diff --check` passed.
-- The requested ratchet script ran, but reported existing repository-wide failures, including `tracked files match committed ignore rules (THE-718 claim is unavailable)`, ignored-result violations in unrelated files, and numerous stale ratchet entries. It also identified the `config.rs` ignored-result entry made stale by this change; that entry was removed. No ratchet allowlist was widened.
+- `crates/thegn-core/src/config_resolve.rs`: the repo provenance logic is not fully layer-faithful for every sandbox field. In particular, repo sandbox trace attribution still needs dedicated coverage for profile-only changes and clamp outcomes; the workspace-refusal policy is not carried as a structured field in `KeyOrigin`.
+- `crates/thegn-core/src/config_resolve.rs`: only representative supported repository families are resolved. Other repo-scoped families may still report the preference value as effective.
+- `crates/thegn-host/src/cmd/mcp.rs`: the modified MCP test exercises the loaded resolver helper and not the complete router closure wiring with a startup checkout fixture.
+- No compiler or test run was allowed, so compilation is unverified. I checked changed resolver call sites and inspected the referenced APIs, but cannot claim a build result.
 
-Uncertainty:
+## Deliberately not completed
 
-- Compilation remains unverified because builds and tests are forbidden for this lane. I checked the signatures and visibility of the new resolver calls, `Config::repo_sandbox`, workspace overlay application, and `repo::main_worktree` against their definitions.
-
-Deliberately not done:
-
-- Did not repair unrelated ratchet failures because they are outside THE-3985 scope.
-- Did not change user help text because its existing explanation already says it names the winning layer, which now includes `Workspace`.
+- The full requested regression matrix and all remaining repo-scoped families were not implemented in this pass; doing so needs further static changes and coverage.
+- The ratchet command completed and printed pre-existing repository-wide errors, including ignored-result violations and stale ratchet entries across unrelated files. I did not edit those unrelated files or widen ratchet allowlists.

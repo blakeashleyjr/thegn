@@ -2420,6 +2420,8 @@ pub struct KeyOrigin {
     pub key: String,
     /// Effective value (JSON), or `null` if the key path doesn't resolve.
     pub value: serde_json::Value,
+    /// Whether the dotted key resolves to a value (a JSON `null` still counts).
+    pub found: bool,
     /// The most-specific layer that set the effective value.
     pub origin: TrustLevel,
     /// The value at each layer (label, json) for a full trace.
@@ -2437,7 +2439,7 @@ pub(crate) fn dotted_to_pointer(key: &str) -> String {
     p
 }
 
-/// The five layers `explain` replays, read, validated and serialized once.
+/// Preference layers `explain` replays, read, validated and serialized once.
 pub struct ExplainLayers {
     stages: [(TrustLevel, serde_json::Value); 5],
     config: Config,
@@ -2446,7 +2448,7 @@ pub struct ExplainLayers {
 }
 
 impl ExplainLayers {
-    /// The same answer `explain` gives for `key`.
+    /// The preference-only answer for `key`; repository layers are not applied.
     pub fn origin(&self, key: &str) -> KeyOrigin {
         let ptr = dotted_to_pointer(key);
         let stages = self
@@ -2475,6 +2477,10 @@ impl ExplainLayers {
         KeyOrigin {
             key: key.to_string(),
             value,
+            found: self
+                .stages
+                .last()
+                .is_some_and(|(_, config)| config.pointer(&ptr).is_some()),
             origin,
             trace: stages,
         }
@@ -2482,6 +2488,16 @@ impl ExplainLayers {
 
     /// Explain a key with its repository-specific workspace and repo overlays.
     pub fn origin_for_repo(&self, key: &str, repo_root: Option<&Path>) -> KeyOrigin {
+        self.origin_for_repo_with_approvals(key, repo_root, &Approvals::deny_all())
+    }
+
+    /// Explain a repository key using the host's persisted repo approvals.
+    pub fn origin_for_repo_with_approvals(
+        &self,
+        key: &str,
+        repo_root: Option<&Path>,
+        approvals: &Approvals,
+    ) -> KeyOrigin {
         let mut origin = self.origin(key);
         let Some(repo_root) = repo_root else {
             return origin;
@@ -2496,6 +2512,11 @@ impl ExplainLayers {
                 if !overlay.pr_queue.is_empty() {
                     workspace_config.pr_queue = self.config.repo_pr_queue(repo_root);
                 }
+                if !overlay.ci.is_empty() {
+                    workspace_config.ci = self.config.repo_ci(repo_root);
+                }
+                workspace_config.merge = self.config.repo_merge(repo_root);
+                workspace_config.git = self.config.repo_git(repo_root);
                 workspace_config
                     .sandbox
                     .mounts
@@ -2513,12 +2534,56 @@ impl ExplainLayers {
             .cloned()
             .unwrap_or(serde_json::Value::Null);
         if selected_overlay && before != after {
+            origin.found = workspace_value.pointer(&pointer).is_some();
             origin.value = after.clone();
             origin.origin = TrustLevel::Workspace;
             origin.trace.push((TrustLevel::Workspace, after));
         }
-        if key.starts_with("sandbox.") {
-            let repo_sandbox = self.config.repo_sandbox(repo_root);
+        if key == "sandbox" || key.starts_with("sandbox.") {
+            if let Some(mounts) = workspace_value
+                .pointer_mut("/sandbox/mounts")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for mount in mounts {
+                    if let Some(raw) = mount.as_str() {
+                        let expanded = match raw.split_once(':') {
+                            Some((host, options)) => format!(
+                                "{}:{options}",
+                                crate::util::expand_tilde(host)
+                            ),
+                            None => crate::util::expand_tilde(raw),
+                        };
+                        *mount = serde_json::Value::String(expanded);
+                    }
+                }
+            }
+            if let Some(current) = origin.value.as_str() {
+                let expanded = match current.split_once(':') {
+                    Some((host, options)) => format!("{}:{options}", crate::util::expand_tilde(host)),
+                    None => crate::util::expand_tilde(current),
+                };
+                if key.starts_with("sandbox.mounts.") {
+                    origin.value = serde_json::Value::String(expanded);
+                }
+            }
+            let profile_sandbox = self.config.active_profile().map(|profile| {
+                let mut sandbox = self.config.sandbox.clone();
+                profile.sandbox.clone().apply(&mut sandbox);
+                sandbox
+            });
+            if let Some(profile_sandbox) = profile_sandbox {
+                let mut profile_value = workspace_value.clone();
+                if let Some(sandbox) = profile_value.get_mut("sandbox") {
+                    *sandbox = serde_json::to_value(profile_sandbox).unwrap_or_default();
+                }
+                let profile_key = profile_value.pointer(&pointer).cloned().unwrap_or(serde_json::Value::Null);
+                if profile_key != origin.value && !key.starts_with("sandbox.mounts.") {
+                    origin.value = profile_key.clone();
+                    origin.origin = TrustLevel::Profile;
+                    origin.trace.push((TrustLevel::Profile, profile_key));
+                }
+            }
+            let repo_sandbox = resolve_repo_sandbox(&self.config, repo_root, approvals).sandbox;
             if let Some(sandbox) = workspace_value.get_mut("sandbox") {
                 *sandbox = serde_json::to_value(repo_sandbox).unwrap_or_default();
             }
@@ -2526,10 +2591,35 @@ impl ExplainLayers {
                 .pointer(&pointer)
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
-            if repo_value != origin.value {
+            let has_repo_sandbox = crate::config::load_repo_overlay(repo_root)
+                .is_some_and(|overlay| !overlay.sandbox.is_empty());
+            if repo_value != origin.value && has_repo_sandbox {
+                origin.found = workspace_value.pointer(&pointer).is_some();
                 origin.value = repo_value.clone();
                 origin.origin = TrustLevel::Repo;
                 origin.trace.push((TrustLevel::Repo, repo_value));
+            }
+        } else if key.starts_with("notifications.") {
+            let effective = self.config.effective_notifications(Some(repo_root));
+            let mut effective_value = serde_json::to_value(&self.config).unwrap_or_default();
+            effective_value["notifications"] = serde_json::to_value(effective).unwrap_or_default();
+            let value = effective_value.pointer(&pointer).cloned().unwrap_or(serde_json::Value::Null);
+            if value != origin.value {
+                origin.found = effective_value.pointer(&pointer).is_some();
+                origin.value = value.clone();
+                origin.origin = TrustLevel::Repo;
+                origin.trace.push((TrustLevel::Repo, value));
+            }
+        } else if key.starts_with("ci.") {
+            let effective = self.config.repo_ci(repo_root);
+            let mut effective_value = serde_json::to_value(&self.config).unwrap_or_default();
+            effective_value["ci"] = serde_json::to_value(effective).unwrap_or_default();
+            let value = effective_value.pointer(&pointer).cloned().unwrap_or(serde_json::Value::Null);
+            if value != origin.value {
+                origin.found = effective_value.pointer(&pointer).is_some();
+                origin.value = value.clone();
+                origin.origin = TrustLevel::Workspace;
+                origin.trace.push((TrustLevel::Workspace, value));
             }
         }
         origin
@@ -2656,6 +2746,36 @@ pub fn explain(
     repo_root: Option<&Path>,
 ) -> Result<KeyOrigin, String> {
     Ok(explain_layers(env, cli_overrides, path)?.origin_for_repo(key, repo_root))
+}
+
+/// Explain a key with an explicit repository approval set.
+pub fn explain_with_approvals(
+    env: &dyn EnvSource,
+    cli_overrides: &[String],
+    path: Option<std::path::PathBuf>,
+    key: &str,
+    repo_root: Option<&Path>,
+    approvals: &Approvals,
+) -> Result<KeyOrigin, String> {
+    Ok(explain_layers(env, cli_overrides, path)?
+        .origin_for_repo_with_approvals(key, repo_root, approvals))
+}
+
+/// Explain from an already admitted effective config, preserving launch
+/// overrides and the host-captured workspace binding identities.
+pub fn explain_loaded(
+    env: &dyn EnvSource,
+    cli_overrides: &[String],
+    path: Option<std::path::PathBuf>,
+    key: &str,
+    repo_root: Option<&Path>,
+    config: &Config,
+    approvals: &Approvals,
+) -> Result<KeyOrigin, String> {
+    let mut layers = explain_layers(env, cli_overrides, path)?;
+    layers.config = config.clone();
+    layers.stages[4].1 = serde_json::to_value(config).unwrap_or_default();
+    Ok(layers.origin_for_repo_with_approvals(key, repo_root, approvals))
 }
 
 impl TrustLevel {

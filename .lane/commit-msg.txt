@@ -1,6 +1,6 @@
-fix(config): explain repository-specific config layers
+fix(config): repair config explanation follow-up findings
 
-Resolve workspace and repo values in core explanations and share config-origin
-redaction between CLI and MCP so both surfaces report the same effective value.
+Use admitted config and explicit approvals for explanation, preserve trace output,
+share path redaction, and fix stale resolver and test references.
 
 Refs: THE-3985
