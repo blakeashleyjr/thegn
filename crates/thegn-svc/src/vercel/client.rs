@@ -496,8 +496,7 @@ impl VercelClient {
             return Err(anyhow!("{PROVIDER}: get network policy: sandbox {name} not found"));
         };
         let v = response_json(resp, PROVIDER, p.op).await?;
-        parse_observed_policy(&v)
-            .map_err(|e| anyhow!("{PROVIDER}: {}: {e}", p.op))
+        parse_observed_policy(&v).map_err(|e| anyhow!("{PROVIDER}: {}: {e}", p.op))
     }
 
     pub async fn list_page(

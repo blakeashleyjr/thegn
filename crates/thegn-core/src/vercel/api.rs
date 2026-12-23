@@ -792,11 +792,13 @@ mod tests {
             .unwrap(),
             Some(ObservedPolicy::DenyAll)
         );
-        assert!(parse_observed_policy(&json!({
-            "sandbox": {"networkPolicy": {"mode": "deny-all"}},
-            "session": {"networkPolicy": {"mode": "allow-all"}}
-        }))
-        .is_err());
+        assert!(
+            parse_observed_policy(&json!({
+                "sandbox": {"networkPolicy": {"mode": "deny-all"}},
+                "session": {"networkPolicy": {"mode": "allow-all"}}
+            }))
+            .is_err()
+        );
     }
 
     #[test]
@@ -807,10 +809,12 @@ mod tests {
                 allowed_domains: None,
             })
         );
-        assert!(parse_observed_policy(&json!({
-            "networkPolicy": {"mode": "weird"}
-        }))
-        .is_err());
+        assert!(
+            parse_observed_policy(&json!({
+                "networkPolicy": {"mode": "weird"}
+            }))
+            .is_err()
+        );
         assert_eq!(parse_observed_policy(&json!({"name": "demo"})).unwrap(), None);
     }
 
