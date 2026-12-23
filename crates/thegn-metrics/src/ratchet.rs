@@ -463,9 +463,10 @@ pub fn state_env_test_body<'a>(key: &str, body: &'a str) -> Option<&'a str> {
 /// Whether code directly mutates a home/state environment variable.
 /// `body` is expected to have passed through [`code_only`].
 pub fn sets_state_env_directly(body: &str) -> bool {
-    const KEYS: [&str; 7] = [
+    const KEYS: [&str; 8] = [
         "HOME",
         "XDG_STATE_HOME",
+        "THEGN_STATE_DIR",
         "XDG_CONFIG_HOME",
         "USERPROFILE",
         "LOCALAPPDATA",

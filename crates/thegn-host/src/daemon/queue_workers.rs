@@ -94,9 +94,11 @@ pub(crate) struct WorkerCtx {
 }
 
 impl WorkerCtx {
+    /// A snapshot of the service's *current* configuration (the boot snapshot
+    /// until a reload, the reloaded one after); build one per pass.
     pub(crate) fn of(svc: &DaemonService) -> Self {
         Self {
-            cfg: svc.config.clone(),
+            cfg: super::view_config::current(svc),
             events: svc.events.clone(),
             shutdown: svc.shutdown.clone(),
         }
@@ -142,7 +144,7 @@ pub(crate) fn run(ctx: &WorkerCtx, job: Job, any_path: &Path) -> Finished {
 fn drive(ctx: &WorkerCtx, any_path: &Path) -> Finished {
     let plan = match crate::handlers::merge_queue::plan_drive(&ctx.cfg, any_path) {
         Ok(plan) => plan,
-        Err(refusal) => return Finished::Refused(refusal),
+        Err(refusal) => return Finished::Refused(refusal.into()),
     };
     let _slot = match merge_drain::claim_repo(&plan.root) {
         Ok(slot) => slot,

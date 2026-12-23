@@ -275,6 +275,8 @@ pub(crate) fn is_removed_root(registered: &std::collections::HashSet<String>, ke
 /// `orphan_events` decides what happens to audit events whose queue row was
 /// already gone before this call (see `OrphanEvents`).
 fn retire_worktree_rows(db: &Db, wt: &str, orphan_events: OrphanEvents) -> Result<()> {
+    // Deliberately unfiltered, unlike the bulk clears: a removed worktree's
+    // pending approval request has no gate left to decide, so it retires too.
     db.conn().execute(
         "UPDATE notifications SET read=1 WHERE worktree_path=?1 AND read=0",
         params![wt],
