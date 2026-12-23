@@ -914,6 +914,14 @@ pub const AGENT_EXEC_CONFIG: &[(&str, &[AgentExecConfigEntry])] = &[
                 kind: AgentExecConfigKind::Directory,
                 placeholder: None,
             },
+            // Codex sources these snapshot scripts before the commands it runs,
+            // so the writable runtime carve must be pinned back read-only (the
+            // same rule as Claude's `shell-snapshots`).
+            AgentExecConfigEntry {
+                path: "shell_snapshots",
+                kind: AgentExecConfigKind::Directory,
+                placeholder: None,
+            },
         ],
     ),
 ];
@@ -1119,16 +1127,20 @@ pub fn agent_exec_config_mounts(provider_id: &str, dir: &Path) -> Vec<Mount> {
 /// sandboxed agent may write (THE-2695): the provider's runtime state plus its
 /// login file `auth_marker`, which the agent refreshes in place. Everything
 /// else in the dir (settings, hooks, plugins, skills, installed binaries)
-/// stays read-only. An unknown provider gets only its login file.
+/// stays read-only. An unknown provider gets only its login file. An entry the
+/// provider also lists as executable config (the snapshot dirs the host agent
+/// sources) is never returned: a writable carve first would win over its
+/// read-only pin in every first-destination-wins mount assembler.
 pub fn agent_runtime_state_paths(provider_id: &str, auth_marker: &str, dir: &Path) -> Vec<PathBuf> {
     let names: &[&str] = match provider_id {
         "claude" => CLAUDE_RUNTIME_STATE,
         "codex" => CODEX_RUNTIME_STATE,
         _ => &[],
     };
+    let exec = agent_exec_config_entries(provider_id);
     let mut paths: Vec<PathBuf> = Vec::new();
     for name in names.iter().copied().chain(std::iter::once(auth_marker)) {
-        if name.is_empty() {
+        if name.is_empty() || exec.iter().any(|entry| entry.path == name) {
             continue;
         }
         let path = dir.join(name);
@@ -3483,6 +3495,103 @@ mod tests {
         assert!(pinned.contains(&dir.path().join("hooks")));
         assert!(unpinnable.contains(&dir.path().join("settings.link.json")));
         assert!(!pinned.contains(&dir.path().join("settings.link.json")));
+    }
+
+    #[test]
+    fn codex_shell_snapshots_carve_is_pinned_read_only() {
+        // Codex sources `shell_snapshots/*.sh` before each command it runs on
+        // the host. The directory is executable config, so the runtime-state
+        // carve must not list it (a writable mount first would win over the
+        // pin) and the exec-config pin must be read-only.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("shell_snapshots")).unwrap();
+        std::fs::create_dir(dir.path().join("sessions")).unwrap();
+        let snapshots = dir.path().join("shell_snapshots");
+        let runtime = agent_runtime_state_paths("codex", "auth.json", dir.path());
+        assert!(!runtime.contains(&snapshots), "{runtime:?}");
+        assert!(runtime.contains(&dir.path().join("sessions")), "{runtime:?}");
+        let (pinned, _) = agent_exec_config_paths("codex", dir.path());
+        assert!(pinned.contains(&snapshots), "{pinned:?}");
+        let pins: Vec<Mount> = agent_exec_config_mounts("codex", dir.path())
+            .into_iter()
+            .filter(|m| Path::new(&m.host) == snapshots)
+            .collect();
+        assert_eq!(pins.len(), 1);
+        assert!(pins[0].ro);
+    }
+
+    #[test]
+    fn default_carveouts_keep_snapshot_dirs_read_only_beside_writable_state() {
+        // Final default plan for both providers: each snapshot dir appears once,
+        // read-only, while another runtime-state entry stays writable.
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("tg-snapcfg-{}", crate::util::now()));
+        let claude = base.join("claude");
+        let codex = base.join("codex");
+        for (dir, snap, state) in [
+            (&claude, "shell-snapshots", "todos"),
+            (&codex, "shell_snapshots", "sessions"),
+        ] {
+            std::fs::create_dir_all(dir.join(snap)).unwrap();
+            std::fs::create_dir_all(dir.join(state)).unwrap();
+        }
+        let prev_claude = std::env::var("CLAUDE_CONFIG_DIR").ok(); // best-effort: test: the saved env value may legitimately be unset
+        let prev_codex = std::env::var("CODEX_HOME").ok(); // best-effort: test: the saved env value may legitimately be unset
+        // SAFETY: single-threaded test; both variables are read only by
+        // `account::effective_config_dir`, reached via `default_writable_carveouts`.
+        unsafe {
+            std::env::set_var("CLAUDE_CONFIG_DIR", &claude);
+            std::env::set_var("CODEX_HOME", &codex);
+        }
+        let plan = default_writable_carveouts(SandboxProfile::Hardened);
+        unsafe {
+            match prev_claude {
+                Some(v) => std::env::set_var("CLAUDE_CONFIG_DIR", v),
+                None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
+            }
+            match prev_codex {
+                Some(v) => std::env::set_var("CODEX_HOME", v),
+                None => std::env::remove_var("CODEX_HOME"),
+            }
+        }
+        std::fs::remove_dir_all(&base).ok(); // best-effort: test cleanup: scratch removal must never fail the test
+
+        for (dir, snap, state) in [
+            (&claude, "shell-snapshots", "todos"),
+            (&codex, "shell_snapshots", "sessions"),
+        ] {
+            let snap = dir.join(snap).to_string_lossy().into_owned();
+            let state = dir.join(state).to_string_lossy().into_owned();
+            let on_snap: Vec<&Mount> = plan.iter().filter(|m| m.dest == snap).collect();
+            assert_eq!(on_snap.len(), 1, "{snap}: {on_snap:?}");
+            assert!(on_snap[0].ro, "{snap} must be read-only");
+            assert!(
+                plan.iter().any(|m| m.dest == state && !m.ro),
+                "{state} must stay writable"
+            );
+        }
+    }
+
+    #[test]
+    fn every_snapshot_runtime_carve_has_a_read_only_pin() {
+        // Snapshot dirs hold scripts the host agent sources; any provider that
+        // carves one writable must also list it as executable config.
+        for (provider, names) in [
+            ("claude", CLAUDE_RUNTIME_STATE),
+            ("codex", CODEX_RUNTIME_STATE),
+        ] {
+            for name in names.iter().filter(|name| name.contains("snapshot")) {
+                assert!(
+                    agent_exec_config_entries(provider)
+                        .iter()
+                        .any(|entry| entry.path == *name
+                            && entry.kind == AgentExecConfigKind::Directory),
+                    "{provider}: {name} is carved writable but never pinned read-only"
+                );
+            }
+        }
     }
 
     #[test]

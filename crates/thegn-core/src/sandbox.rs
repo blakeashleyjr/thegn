@@ -5503,10 +5503,16 @@ fn systemd_mount_props_with_carveouts(
         }
         // $HOME is otherwise read-only; carve the same narrow writable state
         // dirs as bwrap. Sealed profiles omit these because HOME is a tmpfs.
+        // A read-only carve member (an executable-config pin) must stay
+        // read-only: emitted as `ReadOnlyPaths=`, never reopened writable.
         for cv in carveouts {
+            let name = if cv.ro {
+                "ReadOnlyPaths"
+            } else {
+                "ReadWritePaths"
+            };
             props.push(crate::sandbox_mounts::systemd_path_property(
-                "ReadWritePaths",
-                &cv.dest,
+                name, &cv.dest,
             )?);
         }
     }

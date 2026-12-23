@@ -2336,6 +2336,46 @@ fn systemd_readonly_pin_overrides_nested_writable_agent_config_carve() {
 }
 
 #[test]
+fn systemd_carveout_snapshot_pin_stays_read_only_beside_writable_state() {
+    let mut s = spec(Backend::Systemd);
+    s.read_only_root = true;
+    s.mounts.clear();
+    let carveouts = [
+        Mount {
+            host: "/home/user/.codex/shell_snapshots".into(),
+            dest: "/home/user/.codex/shell_snapshots".into(),
+            ro: true,
+            cache: false,
+        },
+        Mount {
+            host: "/home/user/.codex/sessions".into(),
+            dest: "/home/user/.codex/sessions".into(),
+            ro: false,
+            cache: false,
+        },
+    ];
+    let props = systemd_mount_props_with_carveouts(&s, &carveouts).unwrap();
+    assert!(
+        props
+            .iter()
+            .any(|p| p == "ReadOnlyPaths=/home/user/.codex/shell_snapshots"),
+        "{props:?}"
+    );
+    assert!(
+        !props
+            .iter()
+            .any(|p| p == "ReadWritePaths=/home/user/.codex/shell_snapshots"),
+        "{props:?}"
+    );
+    assert!(
+        props
+            .iter()
+            .any(|p| p == "ReadWritePaths=/home/user/.codex/sessions"),
+        "{props:?}"
+    );
+}
+
+#[test]
 fn bwrap_and_oci_keep_agent_exec_config_pins_after_writable_parent() {
     let config_dir = "/home/user/.claude";
     let settings = format!("{config_dir}/settings.json");

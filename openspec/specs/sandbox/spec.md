@@ -994,6 +994,16 @@ launch proceeds. Remote placements SHALL NOT create local placeholders.
   remains untouched, and a later launch can retry creation if the destination
   is absent
 
+#### Scenario: Shell snapshot directories are never writable
+
+- **WHEN** a sandbox is composed for a Claude (`shell-snapshots`) or Codex
+  (`shell_snapshots`) config home, whether inherited, thegn-managed, or lowered
+  for systemd
+- **THEN** the snapshot directory is not part of the writable runtime-state
+  carve, exactly one read-only mount covers it after any writable config-home
+  parent, and systemd emits `ReadOnlyPaths=` for it, while other runtime-state
+  entries such as `sessions` or `todos` stay writable
+
 ### Requirement: Host CPU ceilings use bounded systemd quotas
 
 Linux automatic aggregate CPU ceilings SHALL count online processors first,
