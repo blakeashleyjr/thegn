@@ -7,6 +7,10 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Model proxy returns the upstream 4xx and message when every lane rejects a request, and a 503 listing each lane's reason with `Retry-After` otherwise; malformed JSON is rejected with 400.
+
 ## [0.1.0-alpha.183] — 2026-12-19
 
 ### Fixed
