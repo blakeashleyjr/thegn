@@ -184,11 +184,21 @@ reconcile that changes the advertised tool set, the proxy MUST emit
 - **THEN** the same profile remains authorized and `mcp_proxy.profile_env`
   returns its updated membership and resolved env
 
+#### Scenario: An undeclared Lead profile names no other profile
+
+- **WHEN** the Lead requests its `[lead] mcp_profile` via
+  `mcp_proxy.profile_env` and the profile is not declared in
+  `[mcp_proxy.profiles]`
+- **THEN** the request is refused without enumerating other declared profiles,
+  while an admin caller keeps the full diagnostic
+
 #### Scenario: Failed config admission refuses profile env
 
 - **WHEN** the config reload for `mcp_proxy.profile_env` fails
 - **THEN** the request is refused and does not answer from the daemon's boot
-  snapshot or a retained display-only generation
+  snapshot or a retained display-only generation, and operator admission
+  diagnostics (including source paths) are disclosed only to admin callers
+  and never to a confined Lead
 
 ### Requirement: The proxy holds upstream credentials; agents never see them
 
