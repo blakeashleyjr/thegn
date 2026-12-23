@@ -2858,12 +2858,17 @@ fn replacement_requires_preview_then_explicit_apply_confirmation() {
         Some(Overlay::Search(s)) => s.mode == crate::surfaces::search::Mode::Confirm,
         _ => false,
     };
-    a.set_key_repeat(true);
-    let fx = feed(&mut a, &chord(Key::Enter, Mods::NONE));
+    let fx = a.update(UiEvent::KeyRepeat(chord(Key::Enter, Mods::NONE)));
     assert!(nets(&fx).is_empty() && confirming(&a), "{fx:?}");
+    // Nor does a held Escape withdraw it; a fresh one does.
+    a.update(UiEvent::KeyRepeat(chord(Key::Escape, Mods::NONE)));
+    assert!(confirming(&a));
+    feed(&mut a, &chord(Key::Escape, Mods::NONE));
+    assert!(!confirming(&a));
+    feed(&mut a, &chord(Key::Enter, Mods::NONE));
+    assert!(confirming(&a));
     feed(&mut a, &chord(Key::Right, Mods::NONE));
-    a.set_key_repeat(true);
-    let fx = feed(&mut a, &chord(Key::Enter, Mods::NONE));
+    let fx = a.update(UiEvent::KeyRepeat(chord(Key::Enter, Mods::NONE)));
     assert!(nets(&fx).is_empty() && confirming(&a), "{fx:?}");
     let fx = feed(&mut a, &chord(Key::Enter, Mods::NONE));
     assert!(nets(&fx).iter().any(|cmd| matches!(cmd, NetCmd::SearchReplace { body, .. } if body.plan_id.as_deref() == Some("guarded-plan"))));

@@ -253,8 +253,10 @@ The graphical client SHALL deliver a held key's autorepeats like any other
 press, so terminal panes and text fields receive every one. An autorepeat MUST
 NOT answer a question that a single press answers: the pairing question, a
 dialog's button, toggle or choice, a Connections access control, a pull request
-link, or the replacement confirmation. The question SHALL stay open, unchanged, until a
-fresh press answers it.
+link, or the replacement confirmation.
+An autorepeat of Escape MUST NOT cancel a dialog, the pairing question, a pending
+access-control confirmation or the replacement confirmation.
+The question SHALL stay open, unchanged, until a fresh press answers it.
 
 #### Scenario: A key held over a terminal pane
 
@@ -267,6 +269,12 @@ fresh press answers it.
 - **THEN** the first press shows the confirmation and its autorepeats neither
   apply nor withdraw it
 - **AND** a second, separate press of Enter applies it once
+
+#### Scenario: Escape held over a question
+
+- **WHEN** an autorepeat of Escape reaches a pending confirmation
+- **THEN** the confirmation stays open
+- **AND** a fresh press of Escape cancels it
 
 ### Requirement: The graphical client supports editor input modes
 

@@ -1154,8 +1154,7 @@ fn a_link_whose_text_is_not_its_address_needs_a_second_activation_and_shows_the_
         "the first activation only shows where it goes"
     );
     assert!(said(&a, "https://example.com/docs"));
-    a.set_key_repeat(true);
-    let fx = feed(&mut a, &chord(Key::Enter, Mods::NONE));
+    let fx = a.update(UiEvent::KeyRepeat(chord(Key::Enter, Mods::NONE)));
     assert!(opened(&fx).is_empty(), "holding Enter is not a second one");
     let fx = feed(&mut a, &chord(Key::Enter, Mods::NONE));
     assert_eq!(opened(&fx), ["https://example.com/docs"]);

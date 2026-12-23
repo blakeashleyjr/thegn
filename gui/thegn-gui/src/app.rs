@@ -106,6 +106,9 @@ pub enum UiEvent {
     TouchDevice(bool),
     /// A key press.
     Key(KeyInput),
+    /// A held key's autorepeat. Handled as a press, except that it never
+    /// answers a question a single press is for.
+    KeyRepeat(KeyInput),
     /// Committed IME text.
     Ime(String),
     /// The IME's composition changed; empty `text` ends it. `cursor` is a
@@ -643,9 +646,6 @@ pub struct App {
     pointer: (f32, f32),
     cursor: CursorKind,
     mods: Mods,
-    /// The next key event is an autorepeat (set by the shell, consumed by
-    /// `on_key`).
-    key_repeat: bool,
     input: input::InputState,
     damage: Damage,
     urgent: bool,
@@ -844,7 +844,6 @@ impl App {
             pointer: (-1.0, -1.0),
             cursor: CursorKind::Default,
             mods: Mods::NONE,
-            key_repeat: false,
             input: input::InputState::default(),
             damage: Damage {
                 full: true,
@@ -1642,7 +1641,8 @@ impl App {
                     self.damage.chrome = true;
                 }
             }
-            UiEvent::Key(k) => self.on_key(k, &mut fx),
+            UiEvent::Key(k) => self.on_key(k, false, &mut fx),
+            UiEvent::KeyRepeat(k) => self.on_key(k, true, &mut fx),
             UiEvent::Ime(text) => self.on_ime_commit(text, &mut fx),
             UiEvent::ImePreedit { text, cursor } => self.on_preedit(text, cursor),
             UiEvent::PointerMoved { x, y } => self.on_move(x, y, &mut fx),
@@ -1780,12 +1780,6 @@ impl App {
     /// Track modifiers (the shell reports changes).
     pub fn set_mods(&mut self, mods: Mods) {
         self.mods = mods;
-    }
-
-    /// Mark the next key event as a held key's autorepeat (the shell reports
-    /// it).
-    pub fn set_key_repeat(&mut self, repeat: bool) {
-        self.key_repeat = repeat;
     }
 
     fn collect_output(&mut self, now: Instant) {

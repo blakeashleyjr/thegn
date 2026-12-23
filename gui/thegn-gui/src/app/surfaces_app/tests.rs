@@ -42,6 +42,14 @@ fn key(a: &mut App, k: Key, mods: Mods) -> Vec<Effect> {
     }))
 }
 
+fn held(a: &mut App, k: Key) -> Vec<Effect> {
+    a.update(UiEvent::KeyRepeat(KeyInput {
+        key: Some(k),
+        text: None,
+        mods: Mods::NONE,
+    }))
+}
+
 fn nets(fx: &[Effect]) -> Vec<&NetCmd> {
     fx.iter()
         .filter_map(|e| match e {
@@ -138,13 +146,20 @@ fn a_held_enter_does_not_confirm_an_access_control() {
 
     // Still held: the question neither applies nor goes away.
     for _ in 0..3 {
-        a.set_key_repeat(true);
-        let fx = key(&mut a, Key::Enter, Mods::NONE);
+        let fx = held(&mut a, Key::Enter);
         assert!(connection_acts(&fx).is_empty(), "{fx:?}");
         assert!(asking(&a));
     }
 
-    // Pressed again: applied once.
+    // A held Escape does not withdraw it either; a fresh one does.
+    held(&mut a, Key::Escape);
+    assert!(asking(&a));
+    key(&mut a, Key::Escape, Mods::NONE);
+    assert!(matches!(a.overlay(), Some(Overlay::Bindings(_))));
+    assert!(!asking(&a));
+
+    // Asked again, then pressed again: applied once.
+    key(&mut a, Key::Enter, Mods::NONE);
     let fx = key(&mut a, Key::Enter, Mods::NONE);
     assert_eq!(connection_acts(&fx).len(), 1, "{fx:?}");
 }
@@ -157,13 +172,26 @@ fn a_held_enter_does_not_press_a_dialog_button() {
     let dialog = a.dialog.as_ref().expect("confirmation dialog");
     assert_eq!(dialog.focus, super::super::dialog::Focus::Button(1));
 
-    a.set_key_repeat(true);
-    let fx = key(&mut a, Key::Enter, Mods::NONE);
+    let fx = held(&mut a, Key::Enter);
     assert!(nets(&fx).is_empty(), "{fx:?}");
     assert!(a.dialog.is_some(), "the question is still open");
 
     let fx = key(&mut a, Key::Enter, Mods::NONE);
     assert!(!nets(&fx).is_empty(), "a fresh press answers it");
+}
+
+#[test]
+fn a_held_escape_does_not_cancel_a_dialog() {
+    let mut a = app();
+    act(&mut a, UiAction::GitPush);
+    assert!(a.dialog.is_some());
+
+    held(&mut a, Key::Escape);
+    assert!(a.dialog.is_some(), "the question is still open");
+
+    let fx = key(&mut a, Key::Escape, Mods::NONE);
+    assert!(a.dialog.is_none(), "a fresh press cancels it");
+    assert!(nets(&fx).is_empty(), "{fx:?}");
 }
 
 #[test]

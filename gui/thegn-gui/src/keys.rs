@@ -510,6 +510,27 @@ impl ChordGate {
         ready
     }
 
+    /// The app event for a press the gate just released.
+    fn released_event(&self, key: KeyInput) -> UiEvent {
+        if self.released_repeat {
+            UiEvent::KeyRepeat(key)
+        } else {
+            UiEvent::Key(key)
+        }
+    }
+
+    /// [`ChordGate::flush`], as the app event.
+    pub fn flush_event(&mut self) -> Option<UiEvent> {
+        let key = self.flush()?;
+        Some(self.released_event(key))
+    }
+
+    /// [`ChordGate::on_modifiers`], as the app event.
+    pub fn modifiers_event(&mut self, m: Mods) -> Option<UiEvent> {
+        let key = self.on_modifiers(m)?;
+        Some(self.released_event(key))
+    }
+
     /// Release the pending key press, if any.
     pub fn flush(&mut self) -> Option<KeyInput> {
         let fact = self.pending.take()?;
@@ -532,21 +553,60 @@ impl ChordGate {
     }
 }
 
-/// Feed a winit key event through `gate`. Autorepeats pass through like any
-/// press; [`ChordGate::released_repeat`] marks them, and the app decides where
-/// they are ignored.
-pub fn gate_key(gate: &mut ChordGate, ev: &KeyEvent) -> Option<KeyInput> {
-    let physical = match ev.physical_key {
+/// What the gate reads from one platform key event.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyParts<'a> {
+    /// The layout's key.
+    pub logical: &'a Key,
+    /// Where on the keyboard it is.
+    pub location: KeyLocation,
+    /// The text the layout committed.
+    pub text: Option<&'a str>,
+    /// The physical key.
+    pub physical: PhysicalKey,
+    /// Pressed or released.
+    pub state: ElementState,
+    /// The platform's autorepeat of a held key.
+    pub repeat: bool,
+}
+
+/// A platform key event. winit's [`KeyEvent`] has private fields and cannot be
+/// built outside winit, so [`gate_key`] reads it through this.
+pub trait PlatformKey {
+    /// The event's parts.
+    fn parts(&self) -> KeyParts<'_>;
+}
+
+impl PlatformKey for KeyEvent {
+    fn parts(&self) -> KeyParts<'_> {
+        KeyParts {
+            logical: &self.logical_key,
+            location: self.location,
+            text: self.text.as_deref(),
+            physical: self.physical_key,
+            state: self.state,
+            repeat: self.repeat,
+        }
+    }
+}
+
+/// Feed a platform key event through `gate`; returns the app event for the
+/// press it released. Autorepeats pass through like any press, as
+/// [`UiEvent::KeyRepeat`]: the app decides where they are ignored.
+pub fn gate_key(gate: &mut ChordGate, ev: &impl PlatformKey) -> Option<UiEvent> {
+    let ev = ev.parts();
+    let physical = match ev.physical {
         PhysicalKey::Code(c) => Some(c),
         PhysicalKey::Unidentified(_) => None,
     };
-    let fact = key_fact(&ev.logical_key, ev.location, ev.text.as_deref(), physical);
-    gate.on_key_event(
+    let fact = key_fact(ev.logical, ev.location, ev.text, physical);
+    let key = gate.on_key_event(
         fact,
-        modifier_key(&ev.logical_key, ev.location),
+        modifier_key(ev.logical, ev.location),
         ev.state == ElementState::Pressed,
         ev.repeat,
-    )
+    )?;
+    Some(gate.released_event(key))
 }
 
 /// Normalize the parts of a winit key event used by the chord gate.
