@@ -95,7 +95,9 @@ impl Toasts {
     /// refusal is recomputed on every queue pass and worktree switch; only
     /// the first sighting toasts. Returns `true` when this call showed it, so
     /// the caller can still put the full text in the status line either way.
-    /// [`Self::forget_notices`] re-arms every notice after a config reload.
+    /// The notice is remembered for the session, so an unchanged reload never
+    /// re-arms it; the persistent inbox row (not the toast) is the durable
+    /// record and is re-filed if a fixed diagnostic comes back.
     pub fn notice_once(&mut self, message: impl Into<String>, now: Instant, ttl: Duration) -> bool {
         use std::hash::{Hash, Hasher};
         let message = message.into();
@@ -111,12 +113,6 @@ impl Toasts {
         self.notices.push_back(key);
         self.push(INFO, message, now, ttl);
         true
-    }
-
-    /// The configuration changed: a diagnostic that is still present after
-    /// the reload is shown once more.
-    pub fn forget_notices(&mut self) {
-        self.notices.clear();
     }
 
     /// Drop every toast whose deadline has passed. Returns `true` when the
@@ -254,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn config_notice_toasts_once_until_the_config_reloads() {
+    fn config_notice_toasts_once_even_after_the_toast_expires() {
         let mut t = Toasts::default();
         let now = base();
         let ttl = Duration::from_secs(8);
@@ -267,10 +263,10 @@ mod tests {
         assert_eq!(t.lines().len(), 1, "one toast, not a stack of repeats");
         // A different diagnostic is its own notice.
         assert!(t.notice_once("pipeline stage \"b\" is not the first stage", now, ttl));
-        // A config reload re-arms a diagnostic that is still present.
-        t.forget_notices();
-        assert!(t.notice_once(refusal, now, ttl));
-        assert!(!t.notice_once(refusal, now, ttl));
+        // The toast expires, the diagnostic persists: still no second toast.
+        assert!(t.prune(now + Duration::from_secs(60)));
+        assert!(t.lines().is_empty());
+        assert!(!t.notice_once(refusal, now + Duration::from_secs(61), ttl));
     }
 
     #[test]

@@ -31,7 +31,10 @@ pub enum Action {
     /// file, preserving comments/formatting. The write counterpart to `get`.
     Set { key: String, value: String },
     /// Strictly validate the config file and active overlays; non-zero exit on
-    /// any problem.
+    /// any problem. `config doctor` is the same check: it lists every
+    /// outstanding warning (retired sections, pipeline/preset edges, refused
+    /// repo overlays) with the file that raised it.
+    #[command(visible_alias = "doctor")]
     Validate {
         /// Validate the repo-local overlay for this repository instead of the
         /// repository containing the current directory.

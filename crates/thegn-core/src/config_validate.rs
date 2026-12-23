@@ -2600,6 +2600,22 @@ fn check_enum(obj: &SchemaObject, marker: &serde_json::Value, raw: &str) -> Resu
 /// validation stays quiet about them so the two messages don't double up.
 pub(crate) const LEGACY_KEYS: &[&str] = &["llm_proxy", "observe"];
 
+/// The retired top-level sections present in one config source, as the
+/// warnings `config validate`/`config doctor` list for that file (THE-4024).
+/// Per source and per call: unlike the loader's once-per-process notice, a
+/// section added later, or kept in another layer, is reported again.
+#[must_use]
+pub fn retired_section_warnings(body: &str) -> Vec<String> {
+    let Ok(raw) = toml::from_str::<toml::Value>(body) else {
+        return Vec::new();
+    };
+    LEGACY_KEYS
+        .iter()
+        .filter(|key| raw.get(**key).is_some())
+        .map(|key| format!("[{key}] is no longer supported and is ignored"))
+        .collect()
+}
+
 /// The closest known key by edit distance, when it is close enough to be a
 /// plausible typo (≤ 2 edits, or a case/underscore/hyphen variant).
 fn nearest_key<'a>(unknown: &str, known: impl Iterator<Item = &'a str>) -> Option<&'a str> {

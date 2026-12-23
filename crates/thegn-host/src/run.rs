@@ -17007,9 +17007,6 @@ async fn event_loop<T: Terminal>(
                     // Unconditional: the keymap carries the whole config
                     // (`keymap.config()`), so it must follow every reload.
                     keymap = rebuild_keymap(&new_cfg, &session);
-                    // THE-4024: a configuration diagnostic that survives the
-                    // reload is shown once more under the new config.
-                    toasts.forget_notices();
                     // Sidebar, bars/stats/usage/accent, weather, calendar,
                     // refresh cadences, notifications, panel, help, media and
                     // automation hooks (handlers/config_reload.rs), gated on

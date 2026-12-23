@@ -231,7 +231,8 @@ pub(crate) fn spawn_drive(tx: &PrqTx, waker: &TerminalWaker, cfg: Config, any_pa
 
 /// Ensures an off-loop refresh pass always ends with a pass-ending message,
 /// even when its worker unwinds first: the loop's one-pass-at-a-time latch
-/// (`prq_inflight`) is cleared only by [`PrqMsg::Done`] or [`PrqMsg::Failed`],
+/// (`prq_inflight`) is cleared only by [`PrqMsg::Done`], [`PrqMsg::Failed`] or
+/// [`PrqMsg::ConfigRefused`],
 /// so a panicking pass would otherwise wedge the ticker, `D` and the palette
 /// refresh for the rest of the session. Mirrors the merge queue's guard.
 struct PassTerminalGuard<'a> {
@@ -344,12 +345,12 @@ pub(crate) fn drive_blocking(
         // refused trusted overlay is reported; a queue the repo turned off is
         // a quiet no-op. Neither talks to the forge or dispatches an agent.
         if let Some(refusal) = cfg.workspace_overlay_refusal(&root) {
-            send(PrqMsg::ConfigRefused(format!(
-                "{}: {refusal}",
-                root.display()
-            )));
+            send(PrqMsg::ConfigRefused(
+                crate::handlers::merge_queue::record_overlay_refusal(&root, &refusal),
+            ));
             return;
         }
+        crate::handlers::merge_queue::clear_overlay_refusal(&root);
         // Repo-resolved inside the blocking task: the loop must not pay for the
         // git call that derives the workspace slug.
         let pq = cfg.repo_pr_queue(&root);
@@ -1103,10 +1104,9 @@ pub(crate) fn drain_msgs(
                 *ctx.want_model_refresh = true;
             }
             PrqMsg::ConfigRefused(m) => {
-                let text = crate::handlers::merge_queue::config_notice_text("PR queue", &m);
-                ctx.model.status = text.clone();
+                ctx.model.status = m.clone();
                 ctx.toasts
-                    .notice_once(text, now, std::time::Duration::from_secs(10));
+                    .notice_once(m, now, std::time::Duration::from_secs(10));
                 *ctx.want_model_refresh = true;
             }
         }
@@ -1728,6 +1728,54 @@ mod tests {
         assert!(
             matches!(&sent[0], PrqMsg::ConfigRefused(m) if m.contains("refused") && m.contains("`ACME`")),
             "refusal must be reported, not a drive pass"
+        );
+    }
+
+    #[test]
+    fn both_queues_report_one_shared_overlay_diagnostic_across_ten_passes() {
+        use thegn_core::store::NotificationStore as _;
+        let (_state, repo) = refused_acme();
+        let mut cfg = Config::default();
+        cfg.pr_queue.enabled = true;
+        cfg.workspace.insert("acme".into(), Default::default());
+        cfg.workspace.insert("ACME".into(), Default::default());
+        let mut texts = std::collections::BTreeSet::new();
+        for _ in 0..10 {
+            let sent = std::cell::RefCell::new(Vec::new());
+            drive_blocking(&cfg, &repo, DriveMode::Ui, |m| sent.borrow_mut().push(m));
+            for msg in sent.into_inner() {
+                if let PrqMsg::ConfigRefused(text) = msg {
+                    texts.insert(text);
+                }
+            }
+            match crate::handlers::merge_queue::plan_drive(&cfg, &repo) {
+                Err(crate::handlers::merge_queue::PlanRefusal::Config(text)) => {
+                    texts.insert(text);
+                }
+                _ => panic!("the merge queue must refuse the same overlay"),
+            }
+        }
+        // One identity for both queues: the toast cache keys on this text.
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        let text = texts.into_iter().next().unwrap();
+        assert!(text.contains("thegn config doctor"), "{text}");
+        // One inbox row, however many passes ran.
+        let db = thegn_core::db::Db::open().unwrap();
+        let rows: Vec<_> = db
+            .get_unread_notifications()
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.source_ref.starts_with("config-overlay:"))
+            .collect();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].message, text);
+        // A clean overlay resolves the row.
+        crate::handlers::merge_queue::clear_overlay_refusal(&repo);
+        assert!(
+            db.get_unread_notifications()
+                .unwrap()
+                .iter()
+                .all(|n| !n.source_ref.starts_with("config-overlay:"))
         );
     }
 

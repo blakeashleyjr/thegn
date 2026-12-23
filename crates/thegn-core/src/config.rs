@@ -67,24 +67,6 @@ pub fn config_warn(msg: &str) {
     crate::config_diagnostics::warn(msg);
 }
 
-pub use crate::config_diagnostics::install_ledger as install_warning_ledger;
-
-/// Ties the [`config_warn`] calls made while it is alive to one configuration
-/// file and its content, so they are deduplicated per file change rather than
-/// per process (THE-4024). Drop it to end the scope.
-pub struct WarningScope {
-    _guard: crate::config_diagnostics::SourceGuard,
-}
-
-/// Open a [`WarningScope`] for warnings derived from the file at `path` whose
-/// current text is `content` (soft post-load checks such as pipeline and
-/// preset warnings, which run outside `Config::load`).
-pub fn warning_scope(path: &Path, content: &str) -> WarningScope {
-    WarningScope {
-        _guard: crate::config_diagnostics::source(("post-load", path), content),
-    }
-}
-
 /// Validate a chrono strftime format string.
 ///
 /// `DateTime::format()` is **lazy**: it hands back a `DelayedFormat` that only
@@ -7236,7 +7218,15 @@ impl Config {
             if let Ok(raw) = toml::from_str::<toml::Value>(&normalized.body) {
                 for key in crate::config_validate::LEGACY_KEYS {
                     if raw.get(key).is_some() {
-                        config_warn(&format!("[{key}] is no longer supported and is ignored"));
+                        // THE-4024: a static fact about the file, not worth a
+                        // line on every CLI invocation. `thegn config doctor`
+                        // lists it per file until the section is removed;
+                        // `THEGN_LOG=debug` shows it here.
+                        tracing::debug!(
+                            target: "thegn::config",
+                            "[{key}] is no longer supported and is ignored \
+                             (`thegn config doctor` lists it)"
+                        );
                     }
                 }
             }
