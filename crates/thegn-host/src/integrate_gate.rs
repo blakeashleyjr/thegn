@@ -262,8 +262,6 @@ fn probe(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args([
             "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
             "gc.auto=0",
             "-c",
             "maintenance.auto=false",
@@ -316,9 +314,15 @@ fn verify_no_workspace_inputs_with(
 
 /// A pinned OID must mean its original object, not a mutable replacement ref.
 /// Keep this consistent for probes, preparation and fresh-index materialization.
+/// THE-225: the gate checkout is host-automatic Git in a candidate-derived
+/// worktree, so it never runs repository hooks (`worktree add` and
+/// `checkout` would otherwise fire `post-checkout` on the host, unsealed,
+/// and a relative `core.hooksPath` resolves inside the candidate tree).
 fn gate_git(root: &Path) -> std::process::Command {
     let mut command = util::git_cmd(root);
-    command.env("GIT_NO_REPLACE_OBJECTS", "1");
+    command
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .args(thegn_core::git_run::HOST_MUTATION_FENCE);
     command
 }
 
@@ -365,8 +369,9 @@ fn admit_config(bytes: &[u8]) -> Result<()> {
                 "sparse Git configuration is unsupported for gates"
             );
         }
-        // Gate materialization preserves operator-authorized Git filters, like
-        // configured setup/hooks. Cleanup's stricter no-filter policy is separate.
+        // Materialization preserves operator-authorized Git filters and
+        // configured setup/gate commands. Gate-owned Git still suppresses hooks
+        // through gate_git; cleanup's stricter no-filter policy is separate.
     }
     Ok(())
 }
@@ -917,7 +922,7 @@ impl Workspace {
                 ensure!(
                     gate_git_ok(
                         &wt,
-                        &["-c", "core.hooksPath=/dev/null", "clean", "-ffdx", "-q"]
+                        &["clean", "-ffdx", "-q"]
                     ),
                     "gate cleanup of untracked files failed; existing path retained"
                 );
