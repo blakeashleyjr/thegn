@@ -426,18 +426,12 @@ pub(crate) fn exec_command_noshell(
             .map(|value| value.as_ptr())
             .chain(std::iter::once(std::ptr::null()))
             .collect();
-        let has_separator = program.as_bytes().contains(&b'/');
-        let path = environment
-            .get(std::ffi::OsStr::new("PATH"))
-            .cloned()
-            .unwrap_or_default();
-        let candidates: Vec<std::path::PathBuf> = if has_separator {
-            vec![program.into()]
-        } else {
-            std::env::split_paths(&path)
-                .map(|dir| dir.join(program))
-                .collect()
-        };
+        let candidates = noshell_candidates(
+            program,
+            environment
+                .get(std::ffi::OsStr::new("PATH"))
+                .map(std::ffi::OsString::as_os_str),
+        );
         let mut last_error = None;
         for candidate in candidates {
             let Ok(candidate) = CString::new(candidate.as_os_str().as_bytes()) else {
@@ -448,7 +442,9 @@ pub(crate) fn exec_command_noshell(
             let result = unsafe { libc::execve(candidate.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
             if result == -1 {
                 let error = std::io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::ENOENT) {
+                // Like execvp: a missing entry or a PATH element that is not a
+                // directory means "not here", not a launch failure to report.
+                if !matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) {
                     last_error = Some(error);
                 }
             }
@@ -495,6 +491,76 @@ pub(crate) fn exec_command_noshell(
             );
         }
         exec_command(command, fallback_code)
+    }
+}
+
+/// The files `exec_command_noshell` tries, in order, for `program` under the
+/// child's `PATH`. An empty program names nothing. An unset `PATH` searches
+/// glibc's `execvp` default (`/bin:/usr/bin`) rather than splitting an empty
+/// string, which would name `./program` in the current directory.
+#[cfg(unix)]
+fn noshell_candidates(
+    program: &std::ffi::OsStr,
+    path: Option<&std::ffi::OsStr>,
+) -> Vec<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    if program.is_empty() {
+        return Vec::new();
+    }
+    if program.as_bytes().contains(&b'/') {
+        return vec![program.into()];
+    }
+    std::env::split_paths(path.unwrap_or(std::ffi::OsStr::new("/bin:/usr/bin")))
+        .map(|dir| dir.join(program))
+        .collect()
+}
+
+#[cfg(all(test, unix))]
+mod noshell_tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    #[test]
+    fn unset_path_never_searches_the_current_directory() {
+        let candidates = noshell_candidates(OsStr::new("tool"), None);
+        assert_eq!(
+            candidates,
+            [PathBuf::from("/bin/tool"), PathBuf::from("/usr/bin/tool")]
+        );
+        assert!(candidates.iter().all(|candidate| candidate.is_absolute()));
+    }
+
+    #[test]
+    fn empty_program_names_no_candidate() {
+        assert!(noshell_candidates(OsStr::new(""), Some(OsStr::new("/usr/bin"))).is_empty());
+    }
+
+    #[test]
+    fn explicit_path_and_search_path_are_kept() {
+        assert_eq!(
+            noshell_candidates(OsStr::new("./tool"), None),
+            [PathBuf::from("./tool")]
+        );
+        assert_eq!(
+            noshell_candidates(OsStr::new("tool"), Some(OsStr::new("/a:/b"))),
+            [PathBuf::from("/a/tool"), PathBuf::from("/b/tool")]
+        );
+    }
+
+    #[test]
+    fn a_path_entry_that_is_a_file_reports_not_found() {
+        // Every candidate fails with ENOTDIR, so nothing is executed.
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("not-a-directory");
+        std::fs::write(&file, b"").unwrap();
+        let mut command = std::process::Command::new("thegn-missing-tool");
+        command.env("PATH", &file);
+        let error = exec_command_noshell(command, 1).unwrap_err();
+        let io = error
+            .downcast_ref::<std::io::Error>()
+            .expect("launch failure is an io error");
+        assert_eq!(io.kind(), std::io::ErrorKind::NotFound, "{io}");
     }
 }
 
