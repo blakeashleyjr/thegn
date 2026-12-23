@@ -1,7 +1,7 @@
 //! `thegn api` — the capability catalog as a generic client.
 //!
 //! - `list` — every catalog row: id, required scope, surfaces, summary. What
-//!   you see is what every door (HTTP, gRPC, CLI, MCP, plugin `host.call`)
+//!   you see is what every door (HTTP, CLI, MCP, plugin `host.call`)
 //!   projects, because they all read `thegn_core::capability::CATALOG`.
 //! - `schema` — the committed control wire schema (`docs/api/control-v1.json`,
 //!   pinned by `thegn-svc`'s snapshot test): types + `(cap, method, path)`
@@ -96,7 +96,6 @@ pub(crate) fn surface_ledgers() -> Vec<thegn_core::capability::SurfaceLedger> {
             Surface::Http,
             &thegn_svc::control::routes::implemented_caps(),
         ),
-        ledger(Surface::Grpc, thegn_svc::control::grpc::GRPC_CAPS),
         ledger(Surface::Cli, &super::session::cli_control_caps()),
         ledger(Surface::Mcp, thegn_core::mcp::state::MCP_STATE_CAPS),
         ledger(Surface::Plugin, &plugin_impl),

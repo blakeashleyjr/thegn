@@ -1,8 +1,11 @@
-test(core): make the attention batch tests detect per-row commits
+refactor(control): retire the gRPC transport
 
-Seed live session hands for every worktree and assert only the targeted ones
-are cleared. Install a commit hook and assert one commit per batch. The
-notification batch test now dismisses two of three rows and checks the
-remaining unread id.
+Delete the tonic/prost gRPC adapter (grpc.rs, control.proto, build.rs), the
+`control-grpc` feature, `Surface::Grpc` and its coverage column, and
+`docs/api/grpc.md`. HTTP over the Unix socket, TCP and Iroh is the one
+network transport. The relay test now exercises HTTP over Iroh instead of
+`grpc_me`. Surface bits are renumbered (Http=1, Cli=2, Mcp=4, Plugin=8).
+The doctor transport JSON drops its `grpc` key. Docs, ratchets and openspec
+no longer describe gRPC as co-equal.
 
-Refs: THE-3816
+Refs: THE-3967

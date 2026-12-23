@@ -19,8 +19,6 @@
 #   plugin  — NONE. `host.call` dispatches every non-streaming catalog row
 #             generically off the `API_CALLS` spine, so the plugin surface
 #             carries no excuse at all.
-#   grpc    — the control.proto mirror lags HTTP: each row is a proto message +
-#             handler addition, no new logic.
 #   mcp     — session detach has no MCP-owned client id; clearing a whole
 #             repository merge queue stays an operator recovery action.
 #   http    — the CLI-first operator families (`secret.*`, `project.*`,
@@ -28,40 +26,22 @@
 #             local custody today; a remote-operator route is future work.
 
 merge.clear	mcp	Clearing a repository merge queue is an operator recovery action
-project.assign	grpc	control-API route deferred; CLI-only for now
 project.assign	http	control-API route deferred; CLI-only for now
-program.assign	grpc	control-API route deferred; CLI-only for now
 program.assign	http	control-API route deferred; CLI-only for now
-project.create	grpc	control-API route deferred; CLI-only for now
 project.create	http	control-API route deferred; CLI-only for now
-program.create	grpc	control-API route deferred; CLI-only for now
 program.create	http	control-API route deferred; CLI-only for now
-project.list	grpc	control-API route deferred; CLI-only for now
 project.list	http	control-API route deferred; CLI-only for now
-program.list	grpc	control-API route deferred; CLI-only for now
 program.list	http	control-API route deferred; CLI-only for now
-project.new_feature	grpc	control-API route deferred; CLI-only for now
 project.new_feature	http	control-API route deferred; CLI-only for now
-program.new_feature	grpc	control-API route deferred; CLI-only for now
 program.new_feature	http	control-API route deferred; CLI-only for now
-project.rename	grpc	control-API route deferred; CLI-only for now
 project.rename	http	control-API route deferred; CLI-only for now
-program.rename	grpc	control-API route deferred; CLI-only for now
 program.rename	http	control-API route deferred; CLI-only for now
-project.rm	grpc	control-API route deferred; CLI-only for now
 project.rm	http	control-API route deferred; CLI-only for now
-program.rm	grpc	control-API route deferred; CLI-only for now
 program.rm	http	control-API route deferred; CLI-only for now
-secret.audit	grpc	control-API route deferred; CLI-only for now
 secret.audit	http	control-API route deferred; CLI-only for now
-secret.list	grpc	control-API route deferred; CLI-only for now
 secret.list	http	control-API route deferred; CLI-only for now
-secret.migrate	grpc	control-API route deferred; CLI-only for now
 secret.migrate	http	control-API route deferred; CLI-only for now
-secret.rm	grpc	control-API route deferred; CLI-only for now
 secret.rm	http	control-API route deferred; CLI-only for now
-secret.set	grpc	control-API route deferred; CLI-only for now
 secret.set	http	control-API route deferred; CLI-only for now
-secret.ssh.rotate	grpc	control-API route deferred; CLI-only for now
 secret.ssh.rotate	http	control-API route deferred; CLI-only for now
 sessions.detach	mcp	MCP owns no client id; detaching could interrupt another attached client

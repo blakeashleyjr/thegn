@@ -1626,26 +1626,12 @@ fn with_browser_bundle(app: axum::Router, bundle: Option<PathBuf>) -> axum::Rout
             app.fallback_service(tower::service_fn(move |request: axum::extract::Request| {
                 let dir = dir.clone();
                 async move {
-                    if request
-                        .headers()
-                        .get(axum::http::header::CONTENT_TYPE)
-                        .and_then(|value| value.to_str().ok())
-                        .is_some_and(|value| value.starts_with("application/grpc"))
-                    {
-                        let (parts, body) = tonic::Status::unimplemented("")
-                            .into_http::<axum::body::Body>()
-                            .into_parts();
-                        Ok::<_, std::convert::Infallible>(axum::response::Response::from_parts(
-                            parts, body,
-                        ))
-                    } else {
-                        use tower::ServiceExt as _;
+                    use tower::ServiceExt as _;
 
-                        tower_http::services::ServeDir::new(dir)
-                            .oneshot(request)
-                            .await
-                            .map(|response| response.map(axum::body::Body::new))
-                    }
+                    tower_http::services::ServeDir::new(dir)
+                        .oneshot(request)
+                        .await
+                        .map(|response| response.map(axum::body::Body::new))
                 }
             }))
         }
@@ -1693,7 +1679,7 @@ pub(crate) fn run_blocking(cfg: &Config, socket_override: Option<PathBuf>) -> Re
 }
 
 /// Entry point for `thegn serve` (foreground): the daemon runtime + a TCP
-/// listener (HTTP/WS + gRPC, bearer-token auth) + a printed pairing URL.
+/// listener (HTTP/WS, bearer-token auth) + a printed pairing URL.
 pub(crate) fn serve_blocking(cfg: &Config, opts: ServeOpts) -> Result<()> {
     let rt = daemon_runtime()?;
     let result = rt.block_on(run(cfg, None, Some(opts)));
@@ -2205,30 +2191,13 @@ async fn run(
             device_token_idle_secs: device_token_secs(cfg).0,
             device_token_max_secs: device_token_secs(cfg).1,
         };
-        let local_grpc = thegn_svc::control::grpc::GrpcControl {
-            api: svc.clone(),
-            store: db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
-            shutdown: shutdown.clone(),
-            local_admin: cfg.serve.local_admin,
-            daemon_euid: thegn_svc::ipc::effective_uid(),
-            lead_listener: false,
-            lead_token_ttl_secs: lead_token_ttl_secs(cfg),
-            server_label: format!("{} thegn {}", hostname(), env!("CARGO_PKG_VERSION")),
-        };
-        let app = thegn_svc::control::http::router(state)
-            .merge(scope_router(
-                scope_key(),
-                crate::channel_state::current().as_str(),
-            ))
-            .merge(
-                tonic::service::Routes::new(thegn_svc::control::grpc::ControlServer::new(
-                    local_grpc,
-                ))
-                .into_axum_router(),
-            );
+        let app = thegn_svc::control::http::router(state).merge(scope_router(
+            scope_key(),
+            crate::channel_state::current().as_str(),
+        ));
         let app = thegn_svc::control::http::normalize_assembled_router(app);
 
-        // Serve mode: one policy-controlled TCP listener for HTTP/WS/SSE + gRPC,
+        // Serve mode: one policy-controlled TCP listener for HTTP/WS/SSE,
         // with bearer tokens REQUIRED (never local_admin on TCP). Native transport
         // is plaintext: direct mode is loopback-only; declared TLS termination and
         // tunnel modes also keep the backend loopback and advertise their actual
@@ -2290,20 +2259,7 @@ async fn run(
             };
             #[cfg(feature = "iroh")]
             let direct_state = tcp_state.clone();
-            let grpc = thegn_svc::control::grpc::GrpcControl {
-                api: svc.clone(),
-                store: db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
-                shutdown: shutdown.clone(),
-                local_admin: false,
-                daemon_euid: None,
-                lead_listener: false,
-                lead_token_ttl_secs: lead_token_ttl_secs(cfg),
-                server_label: format!("{} thegn {}", hostname(), env!("CARGO_PKG_VERSION")),
-            };
-            let tcp_app = thegn_svc::control::http::router(tcp_state).merge(
-                tonic::service::Routes::new(thegn_svc::control::grpc::ControlServer::new(grpc))
-                    .into_axum_router(),
-            );
+            let tcp_app = thegn_svc::control::http::router(tcp_state);
             let tcp_app = with_browser_bundle(tcp_app, browser_bundle_dir);
             let tcp_app = thegn_svc::control::http::normalize_assembled_router(tcp_app);
             let tcp_app = thegn_svc::control::http::apply_host_policy(tcp_app, tcp_host_policy);
@@ -2441,13 +2397,12 @@ async fn run(
 
             let advertised = transport.advertised_origin(actual.port());
             thegn_core::outln!(
-                "thegn control backend listening on {actual} (HTTP/WS + gRPC; scoped tokens required)"
+                "thegn control backend listening on {actual} (HTTP/WS; scoped tokens required)"
             );
             thegn_core::outln!(
-                "remote transport: {} · advertised {advertised} · WebSocket {} · gRPC {}",
+                "remote transport: {} · advertised {advertised} · WebSocket {}",
                 transport.exposure.as_str(),
                 transport.websocket_scheme(),
-                transport.grpc_scheme(),
             );
             if transport.exposure == thegn_core::config::ServeExposure::UnsafePlaintext {
                 thegn_core::outln!(
@@ -3265,7 +3220,7 @@ mod tests {
 
         let bundle = tempfile::tempdir().unwrap();
         std::fs::write(bundle.path().join("index.html"), "browser bundle").unwrap();
-        let app = axum::Router::new().merge(tonic::service::Routes::default().into_axum_router());
+        let app = axum::Router::new();
         let app = super::with_browser_bundle(app, Some(bundle.path().to_path_buf()));
         let app = thegn_svc::control::http::normalize_assembled_router(app);
 
@@ -3281,7 +3236,6 @@ mod tests {
         assert_eq!(bytes.as_ref(), b"browser bundle");
 
         let unknown = app
-            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/v1/not-a-route")
@@ -3296,25 +3250,6 @@ mod tests {
             .unwrap();
         let error: thegn_svc::control::ErrorBody = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(error.code, thegn_svc::control::ControlErrorCode::NotFound);
-
-        let grpc = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/unimplemented")
-                    .header("content-type", "application/grpc")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(grpc.status(), StatusCode::OK);
-        assert!(
-            grpc.headers()
-                .get("content-type")
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value.starts_with("application/grpc"))
-        );
     }
 
     #[test]
@@ -3715,10 +3650,22 @@ mod tests {
             None => app,
         };
         if legacy {
-            app.merge(tonic::service::Routes::default().into_axum_router())
+            legacy_grpc_fallback(app)
         } else {
             app
         }
+    }
+
+    /// What a pre-route daemon (built with tonic's gRPC fallback) answers for an
+    /// unknown path: HTTP 200 with an empty, non-JSON body rather than a 404.
+    #[cfg(unix)]
+    fn legacy_grpc_fallback(app: axum::Router) -> axum::Router {
+        app.fallback(|| async {
+            (
+                [(axum::http::header::CONTENT_TYPE, "application/grpc")],
+                "",
+            )
+        })
     }
 
     #[cfg(unix)]
@@ -3881,7 +3828,7 @@ mod tests {
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
 
-        // The real Unix app merges the HTTP router with tonic's router. Its
+        // An older Unix app merged the HTTP router with tonic's router. Its
         // fallback returns HTTP 200 with an empty gRPC response for an
         // unknown path, so an older daemon reports a protocol parse error,
         // not an HTTP 404.
@@ -3889,8 +3836,7 @@ mod tests {
         let legacy_listener = thegn_svc::ipc::IpcListener::Unix(
             tokio::net::UnixListener::bind(&legacy_socket).unwrap(),
         );
-        let legacy_app =
-            axum::Router::new().merge(tonic::service::Routes::default().into_axum_router());
+        let legacy_app = legacy_grpc_fallback(axum::Router::new());
         let legacy_server = tokio::spawn(async move {
             axum::serve(
                 legacy_listener,

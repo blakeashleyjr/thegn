@@ -1,5 +1,5 @@
 //! The control API's axum HTTP + WebSocket/SSE surface — a thin adapter over
-//! [`ControlApi`] (the same seam the gRPC surface and the CLI client use).
+//! [`ControlApi`] (the same seam the CLI client uses).
 //!
 //! Auth: every handler resolves the caller's [`AuthCtx`] and checks
 //! [`required_scope`] through one helper (`authed`) *before* touching the
@@ -294,10 +294,10 @@ pub fn router(state: ControlState) -> Router {
 
 /// Add HTTP rejection normalization around a fully assembled daemon router.
 ///
-/// The host adds Tonic routes and may add a browser bundle after `router`,
-/// which replaces the control router's fallback. Wrapping the assembled
-/// router keeps unknown HTTP paths in the control error envelope while
-/// leaving successful Tonic fallback responses and browser assets intact.
+/// The host may add a browser bundle after `router`, which replaces the
+/// control router's fallback. Wrapping the assembled router keeps unknown
+/// HTTP paths in the control error envelope while leaving browser assets
+/// intact.
 pub fn normalize_assembled_router(router: Router) -> Router {
     router.layer(axum::middleware::from_fn(normalize_http_rejection))
 }
@@ -306,24 +306,7 @@ pub fn normalize_assembled_router(router: Router) -> Router {
 /// handler errors. Axum's extractors and router fallback otherwise return
 /// plain text, which leaves HTTP clients without a machine-readable code.
 async fn normalize_http_rejection(request: Request, next: Next) -> Response {
-    let request_is_grpc = request
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("application/grpc"));
     let response = next.run(request).await;
-    let response_is_grpc = response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("application/grpc"));
-    if response_is_grpc && !request_is_grpc {
-        return error_json(
-            StatusCode::NOT_FOUND,
-            ControlErrorCode::NotFound,
-            "unknown route",
-        );
-    }
     if response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -356,7 +339,7 @@ async fn normalize_http_rejection(request: Request, next: Next) -> Response {
     error_json(status, code, message)
 }
 
-/// Apply the required TCP Host policy after all HTTP and gRPC routes have been
+/// Apply the required TCP Host policy after all HTTP routes have been
 /// merged. Keeping this as an explicit outer wrapper prevents newly merged
 /// services from escaping the rebinding check.
 pub fn apply_host_policy(router: Router, policy: HostPolicy) -> Router {

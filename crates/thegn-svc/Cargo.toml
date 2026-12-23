@@ -11,41 +11,10 @@ description = "thegn native service layer: git/GitHub/ssh behind traits with CLI
 [lints]
 workspace = true
 [features]
-# The control-plane gRPC surface (tonic server + generated proto bindings).
-# The HTTP+WS surface is always built.
-#
-# NOT optional in the shipped binary, despite being a Cargo feature.
-# `thegn-host` always enables it (see its dependency line), because
-# `daemon/mod.rs` unconditionally constructs `control::grpc::GrpcControl` and
-# serves it alongside HTTP+WS, and `cmd/api.rs` registers `Surface::Grpc` in
-# the capability ledger. Neither is `#[cfg]`-guarded, so a host build without
-# this feature does not compile. `tonic`/`prost` are therefore in every build
-# of `thegn`.
-#
-# The feature is real only for a direct consumer of `thegn-svc` that is not
-# `thegn-host` — today, nobody. Making it genuinely optional means gating the
-# host's daemon/ledger code too and deciding whether external tooling may lose
-# the gRPC surface; that is THE-679 option 1, deliberately not taken.
-#
-# The lesson for THE-672 (feature-gating `iroh`): a Cargo feature is only
-# optional if EVERY first-party consumer's code is cfg-guarded behind it.
-# Declaring the feature is the easy half.
-control-grpc = ["dep:tonic", "dep:prost", "dep:tonic-prost"]
 # Optional call-home transport; release and Nix builds enable it through the host feature (THE-672).
 iroh = ["dep:iroh"]
 # Hermetic Managed Agents API fake for downstream integration tests.
 test-support = []
-
-[package.metadata.cargo-machete]
-# prost and tonic-prost are referenced only by the GENERATED proto bindings
-# (`include_proto!` expands to `::prost::…` and `::tonic_prost::…` under the
-# control-grpc feature), which machete's source scan can't see.
-ignored = ["prost", "tonic-prost"]
-
-[build-dependencies]
-# Proto codegen for `control-grpc` (build.rs no-ops without the feature).
-tonic-prost-build.workspace = true
-protox.workspace = true
 
 [dependencies]
 thegn-core.workspace = true
@@ -113,9 +82,6 @@ zeroize = "1"
 # thegn-host's pin, already in the workspace lock.
 flate2 = "1"
 getrandom = "0.4"
-tonic = { workspace = true, optional = true }
-prost = { workspace = true, optional = true }
-tonic-prost = { workspace = true, optional = true }
 # In-process control dispatch (`control::http::dispatch_local`): the push
 # command inbox runs an admitted envelope through the SAME axum router the
 # control API serves, via `ServiceExt::oneshot` — one capability dispatch, never

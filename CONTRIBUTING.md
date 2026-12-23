@@ -263,7 +263,7 @@ which also holds the hardware and accounts checklist. THE-791 (owner decision
   hm_module_drift disposition   (rendered or OMITTED)
   marked_definition_count_is_pinned  (each new config_enum!)
   capability::CATALOG row + required_scope + cli_control_caps()  (every control/daemon op)
-  real Surface values: Http | Grpc | Cli | Mcp | Plugin
+  real Surface values: Http | Cli | Mcp | Plugin
   help claim and prose in the same lane as a new ACTION_SPECS id
   ```
 

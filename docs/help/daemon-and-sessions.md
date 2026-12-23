@@ -129,7 +129,7 @@ confirms; run status again. A finish taking over 2 seconds reports truncated
 with `recording finalization timed out; writer may still be flushing`. If the
 writer completes late while the session lives, status is updated with the real
 result. With neither flag the command reports status. The control verb is
-`sessions.record` (HTTP/gRPC/CLI only — never MCP or plugins, so an agent
+`sessions.record` (HTTP/CLI only — never MCP or plugins, so an agent
 can't silently bug another session), and it needs a **write**-scoped token.
 
 Recordings are terminal output and can contain whatever secrets a tool printed,
@@ -454,7 +454,7 @@ thegn events tail --session "$SESSION" --signal-lag --json
 vocabulary: `activity`, `lease`, `pairing`, `sessions`, and `exit`.
 Pane `snapshot` and `delta` frames belong only to an authenticated session
 attach and are rejected as observer filters. `hello` is the mandatory first
-frame on WebSocket, SSE, gRPC, and CLI subscriptions rather than a filter;
+frame on WebSocket, SSE, and CLI subscriptions rather than a filter;
 `lagged` is controlled by `--signal-lag`. That flag makes
 dropped frames visible as a `lagged` frame with a count; without it, legacy
 consumers retain silent skip behavior. JSON output is NDJSON, one canonical
@@ -500,7 +500,7 @@ on a private interface.
 an ordinary token) and its state; `--json` also reports the device policy and
 the peer a device token is bound to. `thegn pair revoke
 <id>` revokes one, closes WebSocket event and attach streams with a policy
-close within five seconds, terminates SSE and gRPC event/attach streams, and
+close within five seconds, terminates SSE event streams, and
 rejects attach input as soon as revocation is observed. Expiry has the same
 stream termination behavior.
 What a paired phone can and cannot do is in [[device-pairing-security]].
@@ -542,7 +542,7 @@ and sanitises for the session's current mode; see the control API spec.
 > CLI flag) is deliberately supplied.
 
 TLS termination owns the public certificate and must proxy HTTP, WebSocket,
-SSE, and gRPC to the same loopback backend. Tunnel mode advertises the endpoint
+and SSE to the same loopback backend. Tunnel mode advertises the endpoint
 the client sees at its end of the encrypted tunnel. `thegn doctor` reports the
 resolved state and advertised schemes. Encryption never replaces scoped bearer
 authorization.

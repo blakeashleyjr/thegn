@@ -17,7 +17,7 @@ Every external door projects `thegn_core::capability::CATALOG`
    from the table) **plus its `API_CALLS` row** (`cap`, method, path —
    `api_calls_mirror_routes` fails without it; with it, `thegn api call`
    and the CLI surface (`cli_control_caps()` derives from the table) work
-   with zero client code), a gRPC method + `GRPC_CAPS` entry, the MCP tool
+   with zero client code), the MCP tool
    - `MCP_STATE_CAPS`. **Plugins need no per-verb code** — a non-streaming row
      listing `Surface::Plugin` is dispatched generically off the `API_CALLS`
      spine (`plugin_host_call_caps()` is derived from the catalog). Anything you
