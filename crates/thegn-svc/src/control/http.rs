@@ -1071,8 +1071,8 @@ pub(super) async fn authenticate(
                 // slides: the store stays locked for this whole closure.
                 Ok(
                     auth::verify_detailed_with_lifetime(&*store, &token, now).and_then(
-                        |(ctx, lifetime)| {
-                            let ctx = ctx.on_listener(lead_listener);
+                        |(mut ctx, lifetime)| {
+                            let mut ctx = ctx.on_listener(lead_listener);
                             if ctx.lead_confined && lead_token_ttl_secs > 0 {
                                 auth::slide_lead_expiry_from(
                                     &*store,
@@ -1106,6 +1106,23 @@ pub(super) async fn authenticate(
                                     device_token_idle_secs,
                                     device_token_max_secs,
                                 );
+                            }
+                            if let Some(device) = &mut ctx.device
+                                && !device.policy.workspaces.is_empty()
+                            {
+                                match store.worktree_repo_roots() {
+                                    Ok(rows) => {
+                                        thegn_core::device_policy::admit_workspace_worktrees(
+                                            &mut device.policy,
+                                            rows.iter().map(|(worktree, root)| {
+                                                (worktree.as_str(), root.as_str())
+                                            }),
+                                        );
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(%error, "device workspace registry lookup failed");
+                                    }
+                                }
                             }
                             Ok(ctx)
                         },
@@ -2205,6 +2222,7 @@ pub(super) async fn me(State(state): State<ControlState>, headers: HeaderMap) ->
                         "kind": row.device_kind,
                         "capabilities": &device.policy.capabilities,
                         "worktrees": &device.policy.worktrees,
+                        "workspaces": &device.policy.workspaces,
                         "max_input_bytes": device.policy.max_input_bytes,
                         "input_agent_panes_only": device.policy.input_agent_panes_only,
                     },

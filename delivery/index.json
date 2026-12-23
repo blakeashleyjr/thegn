@@ -1957,6 +1957,18 @@
       "summary": "Return the bound device policy summary from /v1/me while leaving ordinary replies unchanged; remote verification remains open."
     },
     {
+      "change": "device-policy-workspaces",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4214",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Allow device policies to include registered worktrees by exact workspace root."
+    },
+    {
       "change": "device-session-target-fence",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
