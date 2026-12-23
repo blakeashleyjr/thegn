@@ -120,9 +120,11 @@ pub enum Action {
         /// account.
         #[arg(long, requires = "track")]
         account: Option<String>,
-        /// Abandon this issue's active dispatch row (even a live one) and
-        /// start the new run in the same transaction. The old worker session
-        /// is not stopped. Needs `--track`.
+        /// Abandon this issue's active dispatch row (any active status,
+        /// queued, spawning, running, waiting or PR open, not only a live
+        /// worker) and start the new run in the same transaction. The old
+        /// worker session is not stopped, and a row bound to a Lead lease is
+        /// refused. Needs `--track`.
         #[arg(long, requires = "track")]
         supersede: bool,
         /// Block until the agent exits, then print its output tail.

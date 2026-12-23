@@ -941,6 +941,38 @@ impl Db {
         Ok(intent)
     }
 
+    /// The active row on `issue_id` bound to a Lead lease, as `(id, lease)`.
+    /// Such a row is never superseded, so refusals name it.
+    pub fn lead_bound_active_dispatch(&self, issue_id: &str) -> Result<Option<(i64, String)>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT id, issue_id, lead_lease FROM agent_dispatches \
+             WHERE lead_lease IS NOT NULL AND status IN (?1, ?2, ?3, ?4, ?5) ORDER BY id",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![
+                AgentDispatchStatus::Queued.as_str(),
+                AgentDispatchStatus::Spawning.as_str(),
+                AgentDispatchStatus::Running.as_str(),
+                AgentDispatchStatus::WaitingHuman.as_str(),
+                AgentDispatchStatus::PrOpen.as_str(),
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )?;
+        for row in rows {
+            let (id, issue, lease) = row?;
+            if crate::pipeline_identity::same_issue(&issue, issue_id) {
+                return Ok(Some((id, lease)));
+            }
+        }
+        Ok(None)
+    }
+
     /// Insert a plain dispatch only when no active row blocks the issue.
     /// The issue check, insert and supersede writes share one write transaction
     /// so concurrent tracked-session publishers cannot both claim the same issue.

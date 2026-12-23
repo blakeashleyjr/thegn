@@ -171,12 +171,15 @@ fn integration_issue_id(label: &str) -> String {
 
 /// Fail closed when `issue_id` already has an active row, or when the active
 /// roster exceeds `limit` rows so a duplicate cannot be ruled out.
-fn refuse_active_issue(
-    db: &Db,
-    issue_id: &str,
-    limit: usize,
-    supersede_live: bool,
-) -> Result<()> {
+fn refuse_active_issue(db: &Db, issue_id: &str, limit: usize, supersede_live: bool) -> Result<()> {
+    // A row bound to a Lead lease is never superseded, exited or not.
+    if let Some((id, lease)) = db.lead_bound_active_dispatch(issue_id)? {
+        let message = format!(
+            "issue {issue_id} already has an active dispatch row {id} bound to Lead lease {lease}; a row bound to a Lead lease cannot be superseded, so release the lease or close it with `thegn dispatch set-status {id} abandoned --why '<reason>'`"
+        );
+        return Err(anyhow::Error::new(ActiveDispatchDuplicate(message.clone()))
+            .context(crate::PublicRefusal(message)));
+    }
     const ACTIVE: [AgentDispatchStatus; 5] = [
         AgentDispatchStatus::Queued,
         AgentDispatchStatus::Spawning,
@@ -195,7 +198,7 @@ fn refuse_active_issue(
                     && (row.exit_code.is_some() || row.exited_at_ms.is_some())))
     }) {
         let message = format!(
-            "issue {issue_id} already has an active dispatch row {id} ({status}) whose worker has not been seen to exit; re-run with --supersede to abandon row {id} and start a new run, or close it with `thegn dispatch set-status {id} abandoned --why '<reason>'`",
+            "issue {issue_id} already has an active dispatch row {id} ({status}) whose worker has not been seen to exit; re-run with `thegn agent run --supersede` to abandon row {id} and start a new run, or close it with `thegn dispatch set-status {id} abandoned --why '<reason>'`",
             id = row.id,
             status = row.status.as_str(),
         );
@@ -1006,17 +1009,53 @@ mod tests {
         .expect("park row");
         super::refuse_duplicate_track(&db, "linear:THE-4048", path)
             .expect("an exited parked row must not block");
-        let admission = super::insert_and_start_superseding(
+        // No `--supersede`: the exited parked row alone must not block.
+        let new = insert_and_start(&db, "linear:THE-4048", path, "coder", "session-2")
+            .expect("rerun admitted without --supersede");
+        assert_ne!(new, old);
+        let old_row = db.get_dispatch(old).expect("read").expect("exists");
+        assert_eq!(old_row.status, AgentDispatchStatus::Abandoned);
+    }
+
+    #[test]
+    fn supersede_against_a_lead_bound_row_names_the_lease() {
+        let state = crate::testenv::IsolatedState::new();
+        let (_repo_dir, worktree) = git_repo();
+        let db = db(&state);
+        let path = worktree.to_str().expect("utf8 worktree");
+        db.acquire_pipeline_lease("lease-9", "lead-a", 300)
+            .expect("lease query")
+            .expect("lease acquired");
+        let old = db
+            .put_dispatch_with_parent_check_led(
+                thegn_core::issue::NewDispatch::new("linear:THE-4050", path, "coder"),
+                thegn_core::db::LeadProof::Lease {
+                    name: "lease-9",
+                    owner: "lead-a",
+                },
+            )
+            .expect("lease-bound row");
+        let error = super::insert_and_start_superseding(
             &db,
-            "linear:THE-4048",
+            "linear:THE-4050",
             path,
             "coder",
             "session-2",
         )
-        .expect("rerun admitted");
-        assert_eq!(admission.superseded, vec![old]);
-        let old_row = db.get_dispatch(old).expect("read").expect("exists");
-        assert_eq!(old_row.status, AgentDispatchStatus::Abandoned);
+        .expect_err("a lease-bound row cannot be superseded");
+        assert!(
+            error
+                .downcast_ref::<super::ActiveDispatchDuplicate>()
+                .is_some(),
+            "{error:#}"
+        );
+        let shown = crate::user_error_message(&error);
+        assert!(shown.contains("lease-9"), "{shown}");
+        assert!(shown.contains(&format!("row {old}")), "{shown}");
+        assert_eq!(
+            db.get_dispatch(old).expect("read").expect("exists").status,
+            AgentDispatchStatus::Queued
+        );
     }
 
     #[test]
