@@ -15,7 +15,9 @@
 //! Unlike `thegn merge land`, this neither requires `[merge_queue] enabled`
 //! nor uses the queue to select work; it shares the fold/gate/CAS core
 //! (`crate::integrate::attempt_land`) and records its final landed projection
-//! so the normal sweep lifecycle can collect the worktree.
+//! so the normal sweep lifecycle can collect the worktree. A linked worktree
+//! with no registry row (a plain `git worktree add`) lands the same way but
+//! records no landed row.
 
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -293,9 +295,10 @@ fn land_branch_pinned_with_options(
 
 /// Find the existing registry spelling for a worktree by canonical filesystem
 /// identity. The registry may intentionally retain a symlinked `worktrees_dir`
-/// spelling, while Git reports the real path. Fail before the fold when there
-/// is no unique row: an unresolved alias cannot safely be used for bookkeeping.
-fn land_worktree_key(db: &Db, root: &Path, wt: &Path) -> Result<PathBuf> {
+/// spelling, while Git reports the real path. Several rows are ambiguous and
+/// cannot safely be used for bookkeeping. With no row, the caller lands under
+/// the canonical path and skips row bookkeeping.
+fn land_worktree_key(db: &Db, root: &Path, wt: &Path) -> Result<Option<PathBuf>> {
     let requested = wt
         .canonicalize()
         .context("resolving land worktree filesystem identity")?;
@@ -313,11 +316,8 @@ fn land_worktree_key(db: &Db, root: &Path, wt: &Path) -> Result<PathBuf> {
         .take(2)
         .collect::<Vec<_>>();
     match matches.as_slice() {
-        [key] => Ok(key.clone()),
-        [] => bail!(
-            "could not find a worktree registry row for {}",
-            wt.display()
-        ),
+        [key] => Ok(Some(key.clone())),
+        [] => Ok(None),
         _ => bail!(
             "worktree path {} matches multiple registry rows",
             wt.display()
@@ -365,10 +365,13 @@ pub fn run(
     // through the git fold and the post-land write. A controller can migrate
     // either before this preflight or after the operation, never in between.
     let db = open_land_db(operation)?;
-    let wt = if non_root {
-        land_worktree_key(db.db(), &root, &requested)?
+    let (wt, unregistered) = if non_root {
+        match land_worktree_key(db.db(), &root, &requested)? {
+            Some(key) => (key, false),
+            None => (requested_canonical.clone(), true),
+        }
     } else {
-        root.clone()
+        (root.clone(), false)
     };
     if let Some(msg) = crate::merge_ops::remote_target_guard(db.db(), &root)? {
         anyhow::bail!("{msg}");
@@ -391,7 +394,7 @@ pub fn run(
     // Capture the registry/queue identity before any fold, gate, or CAS work.
     // A later reassignment must degrade bookkeeping rather than overwrite the
     // new owner. Root lands intentionally do not observe or write a row.
-    let observed = if non_root {
+    let observed = if non_root && !unregistered {
         Some(
             db.db()
                 .observe_merge_outcome(&wt.to_string_lossy())
@@ -442,7 +445,7 @@ pub fn run(
     // landed, so report an explicit degraded result rather than returning an
     // ambiguous non-zero status that encourages a destructive retry.
     let file_landed = |branch: &str| -> Option<String> {
-        if !lifecycle_required {
+        if !lifecycle_required || unregistered {
             return None;
         }
         crate::merge_lifecycle::apply_landed_in_place_checked(
@@ -480,11 +483,18 @@ pub fn run(
         } => {
             // Persist first. If this post-CAS write is degraded, do not run the
             // row-dependent lifecycle filing against an untrusted observation.
-            let degraded = record_landed(&commit).or_else(|| file_landed(&branch));
+            let degraded = if unregistered {
+                None
+            } else {
+                record_landed(&commit).or_else(|| file_landed(&branch))
+            };
             outln!(
                 "✓ landed {branch} → {target} @ {}",
                 &commit[..commit.len().min(12)]
             );
+            if unregistered {
+                outln!("{}", unregistered_land_note(&wt));
+            }
             if mq.gate_on
                 && !mq.gate_command.trim().is_empty()
                 && !integrate::gate_isolated(mq.gate_sandbox)
@@ -504,8 +514,15 @@ pub fn run(
         AttemptOutcome::UpToDate { commit } => {
             // UpToDate has the same verified commit identity and must repair
             // the missing-row case without refreshing an existing landed row.
-            let degraded = record_landed(&commit).or_else(|| file_landed(&branch));
+            let degraded = if unregistered {
+                None
+            } else {
+                record_landed(&commit).or_else(|| file_landed(&branch))
+            };
             outln!("{branch} already in {target}.");
+            if unregistered {
+                outln!("{}", unregistered_land_note(&wt));
+            }
             if let Some(detail) = degraded {
                 thegn_core::msg::warn(&format!("{branch} is up to date, but {detail}"));
                 outln!("! {detail}");
@@ -614,6 +631,16 @@ fn record_manual_landed_row(
     )
     .err()
     .map(|error| format!("landed-row bookkeeping unavailable: {error}"))
+}
+
+/// The line `thegn land` prints after landing a linked worktree with no
+/// registry row (a plain `git worktree add` checkout): the fold ran, but there
+/// is no row to record the landed projection or file into Merged.
+fn unregistered_land_note(worktree: &Path) -> String {
+    format!(
+        "note: {} is not registered; landed row not recorded",
+        crate::merge_sweep::safe_display(&worktree.to_string_lossy())
+    )
 }
 
 /// Print the pre-land pull and decide how to land. `None` = not a provider
@@ -1806,7 +1833,9 @@ mod worktree_key_tests {
         db.put_worktree("repo-feature", &root_key, &alias_key, "feature", None, None)
             .unwrap();
 
-        let key = super::land_worktree_key(&db, &repo, &resolved).unwrap();
+        let key = super::land_worktree_key(&db, &repo, &resolved)
+            .unwrap()
+            .expect("registered key");
         assert_eq!(key.to_string_lossy(), alias_key);
         assert_eq!(key.canonicalize().unwrap(), wt.canonicalize().unwrap());
 
@@ -1852,6 +1881,65 @@ mod worktree_key_tests {
             rows[0].folder_id,
             Some(merged_folder.folder_id),
             "sidebar filing updates the existing registry row"
+        );
+    }
+
+    #[test]
+    fn land_worktree_key_without_a_row_is_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let wt = temp.path().join("wt");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::create_dir(&wt).unwrap();
+        let db = Db::open_memory().unwrap();
+
+        assert!(super::land_worktree_key(&db, &repo, &wt)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn land_worktree_key_refuses_several_matching_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let wt = temp.path().join("wt");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::create_dir(&wt).unwrap();
+        let db = Db::open_memory().unwrap();
+        let root_key = repo.to_string_lossy().into_owned();
+        db.put_workspace(&root_key, "repo", "repo").unwrap();
+        db.put_worktree(
+            "repo-feature",
+            &root_key,
+            &wt.to_string_lossy(),
+            "feature",
+            None,
+            None,
+        )
+        .unwrap();
+        let lexical_alias = repo.join("..").join("wt");
+        db.put_worktree(
+            "repo-feature-alias",
+            &root_key,
+            &lexical_alias.to_string_lossy(),
+            "feature",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let error = super::land_worktree_key(&db, &repo, &wt).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("matches multiple registry rows"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn unregistered_land_note_names_the_path() {
+        assert_eq!(
+            super::unregistered_land_note(Path::new("/x/wt")),
+            "note: /x/wt is not registered; landed row not recorded"
         );
     }
 }

@@ -741,3 +741,38 @@ fn manual_land_still_lands_when_the_repo_queue_is_disabled() {
     ));
     assert_ne!(git(&f.repo, &["rev-parse", "main"]), target_before);
 }
+
+#[test]
+fn cli_land_lands_an_unregistered_linked_worktree_without_a_row() {
+    let f = Fixture::new();
+    if !f.supported_or_refused() {
+        return;
+    }
+    git(&f.unqueued, &["add", "-A"]);
+    git(&f.unqueued, &["commit", "-q", "-m", "unregistered change"]);
+    assert!(f.db.worktrees().unwrap().is_empty());
+    let target_before = git(&f.repo, &["rev-parse", "main"]);
+    crate::cmd::land::run(
+        &f.config,
+        Some(f.unqueued.to_string_lossy().into_owned()),
+        false,
+        false,
+    )
+    .expect("an unregistered linked worktree lands");
+    assert_ne!(git(&f.repo, &["rev-parse", "main"]), target_before);
+    let unregistered_head = git(&f.unqueued, &["rev-parse", "HEAD"]);
+    assert!(
+        git(&f.repo, &["merge-base", "--is-ancestor", &unregistered_head, "main"]).is_empty(),
+        "landed worktree HEAD must be an ancestor of main"
+    );
+    let unq = f.unqueued.to_string_lossy();
+    assert!(
+        f.db
+            .list_merge_queue()
+            .unwrap()
+            .iter()
+            .all(|row| row.worktree != unq),
+        "no landed row is recorded for an unregistered worktree"
+    );
+    assert!(f.db.worktrees().unwrap().is_empty(), "land must not register the worktree");
+}
