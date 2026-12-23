@@ -377,6 +377,7 @@ fn security_e2e_secret_sentinel_catalogue_is_absent_from_diagnostic_artifacts() 
         panic_line: event.clone(),
         backtrace: "synthetic test backtrace".into(),
         ring_tail: Vec::new(),
+        contained: false,
     };
     let crash_path = crash_dir.join("security-e2e.txt");
     fs::write(&crash_path, report.render()).expect("write redacted crash report");

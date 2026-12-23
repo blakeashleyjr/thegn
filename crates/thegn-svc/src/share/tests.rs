@@ -3781,6 +3781,7 @@ fn share_secret_never_reaches_a_rendered_crash_report() {
         panic_line: format!("thread 'main' panicked at share: {error:?} BORE_SECRET={canary}"),
         backtrace: "0: share_frame".into(),
         ring_tail,
+        contained: false,
     };
     let rendered = report.render();
 

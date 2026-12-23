@@ -115,9 +115,10 @@ impl AppSlot {
 impl Drop for AppSlot {
     fn drop(&mut self) {
         if let SlotState::Running(tile) = &mut self.state
-            && let Err(_panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                tile.shutdown();
-            }))
+            && let Err(_panic) =
+                thegn_core::log_trace::contain_panic(std::panic::AssertUnwindSafe(|| {
+                    tile.shutdown();
+                }))
         {
             tracing::warn!(
                 target: "thegn::apps",

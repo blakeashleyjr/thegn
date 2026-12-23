@@ -413,6 +413,8 @@ static CRASH_NOTICE: OnceLock<Mutex<File>> = OnceLock::new();
 thread_local! {
     /// Prevent a panic inside a hook operation from recursively repeating it.
     static IN_PANIC_HOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Nesting depth of [`contain_panic`] on this thread.
+    static CONTAIN_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Register the host's idempotent, non-panicking terminal-restore callback,
@@ -457,6 +459,30 @@ pub fn run_panic_restore_once() {
     restore();
 }
 
+/// Run `f`, catching a panic like `std::panic::catch_unwind`, for a UI-thread
+/// recovery site that keeps the process (and the terminal) running. While a
+/// panic is contained the panic hook still writes a crash report (tagged
+/// `contained: true`) and logs it, but does NOT restore the terminal, does NOT
+/// latch the restore-once guard, and does NOT print the crash notice.
+pub fn contain_panic<F, R>(f: F) -> std::thread::Result<R>
+where
+    F: FnOnce() -> R + std::panic::UnwindSafe,
+{
+    struct Depth;
+    impl Drop for Depth {
+        fn drop(&mut self) {
+            CONTAIN_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+    CONTAIN_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+    let _depth = Depth;
+    std::panic::catch_unwind(f)
+}
+
+fn panic_is_contained() -> bool {
+    CONTAIN_DEPTH.with(|d| d.get() > 0)
+}
+
 fn restore_owner_is_another_thread() -> bool {
     PANIC_RESTORE
         .get()
@@ -487,7 +513,9 @@ fn emit_crash_notice(s: &str) {
 /// sanitized crash report, log the panic line when a tracing sink is available,
 /// and print a sanitized notice through a fallible writer. Potentially panicking
 /// stages are contained and the default hook is not delegated to because it
-/// could print the original payload. Idempotent: a second call is a no-op.
+/// could print the original payload. Panics inside [`contain_panic`] skip the
+/// terminal restore and the crash notice, but are still reported. Idempotent:
+/// a second call is a no-op.
 pub fn install_panic_hook() {
     if HOOK_INSTALLED.swap(true, Ordering::SeqCst) {
         return;
@@ -498,16 +526,19 @@ pub fn install_panic_hook() {
             return;
         }
         let _hook_guard = PanicHookGuard;
+        let contained = panic_is_contained();
         let worker_panic = restore_owner_is_another_thread();
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_panic_restore_once();
-        }));
+        if !contained {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_panic_restore_once();
+            }));
+        }
         let line = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::log_redact::redact_text(&panic_line(info))
         }))
         .unwrap_or_else(|_| "thegn panicked".to_string());
         let path = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let path = diagnostics::report_panic(&line);
+            let path = diagnostics::report_panic(&line, contained);
             // Keep panic events visible to existing log guards. The hook guard
             // makes a subscriber panic re-entry a no-op; catch_unwind contains it.
             tracing::error!(target: "thegn::panic", "{line}");
@@ -515,7 +546,7 @@ pub fn install_panic_hook() {
         }))
         .ok()
         .flatten();
-        if worker_panic {
+        if worker_panic || contained {
             return;
         }
         match path {
@@ -2078,6 +2109,28 @@ mod tests {
         assert!(line.contains("healthy=true"), "{line}");
     }
 
+    #[test]
+    fn contain_panic_depth_unwinds_on_panic_and_nests() {
+        assert!(!panic_is_contained());
+        let ok = contain_panic(|| {
+            assert!(panic_is_contained());
+            let inner: std::thread::Result<()> = contain_panic(|| {
+                assert!(panic_is_contained());
+                std::panic::resume_unwind(Box::new("inner"));
+            });
+            assert!(inner.is_err());
+            assert!(panic_is_contained());
+            7
+        });
+        assert_eq!(ok.unwrap(), 7);
+        assert!(!panic_is_contained());
+        let err: std::thread::Result<()> = contain_panic(|| {
+            std::panic::resume_unwind(Box::new("outer"));
+        });
+        assert!(err.is_err());
+        assert!(!panic_is_contained());
+    }
+
     fn run_install_child(case: &str, dir: &Path) -> Output {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
@@ -2117,6 +2170,7 @@ mod tests {
             "restore",
             "poison",
             "panic",
+            "contained",
         ] {
             let dir = tmp(&format!("child-{case}"));
             let output = run_install_child(case, &dir);
@@ -2146,6 +2200,13 @@ mod tests {
             } else if case == "bad-file" {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 assert!(stderr.contains("could not open log file"), "{stderr}");
+            } else if case == "contained" {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let (before, after) = stderr
+                    .split_once("CONTAINED-DONE")
+                    .unwrap_or_else(|| panic!("marker missing: {stderr}"));
+                assert!(!before.contains("thegn crashed"), "{stderr}");
+                assert!(after.contains("thegn crashed"), "{stderr}");
             } else if case == "panic" {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 assert!(
@@ -2371,6 +2432,40 @@ mod tests {
                 .join();
                 assert_eq!(sink.write(b"x").unwrap_err().kind(), io::ErrorKind::Other);
                 assert_eq!(sink.flush().unwrap_err().kind(), io::ErrorKind::Other);
+            }
+            "contained" => {
+                install(
+                    Role::Host,
+                    &LogConfig {
+                        file: true,
+                        dir: dir.to_string_lossy().into_owned(),
+                        ..LogConfig::default()
+                    },
+                );
+                let restored = Arc::new(AtomicUsize::new(0));
+                let restored_in_hook = restored.clone();
+                register_panic_restore(move || {
+                    restored_in_hook.fetch_add(1, AtomicOrdering::SeqCst);
+                });
+                install_panic_hook();
+                let result: std::thread::Result<()> = contain_panic(|| {
+                    panic!("contained TOKEN=panic-secret-sentinel");
+                });
+                assert!(result.is_err());
+                assert_eq!(restored.load(AtomicOrdering::SeqCst), 0);
+                assert!(!RESTORE_DONE.load(AtomicOrdering::SeqCst));
+                let reports = diagnostics::list_reports();
+                assert_eq!(reports.len(), 1, "{reports:?}");
+                let report = std::fs::read_to_string(&reports[0]).unwrap();
+                assert!(report.contains("contained: true"), "{report}");
+                assert!(!report.contains("panic-secret-sentinel"), "{report}");
+                eprintln!("CONTAINED-DONE");
+                let real = std::panic::catch_unwind(|| {
+                    panic!("real");
+                });
+                assert!(real.is_err());
+                assert_eq!(restored.load(AtomicOrdering::SeqCst), 1);
+                assert!(RESTORE_DONE.load(AtomicOrdering::SeqCst));
             }
             "panic" => {
                 install(

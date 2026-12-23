@@ -116,7 +116,7 @@ fn lock(state: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
 /// Run a fallback, containing a panic in it.
 fn run_fallback(fallback: Option<Fallback>, ctx: &JobCtx) {
     if let Some(fb) = fallback
-        && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fb(ctx))).is_err()
+        && thegn_core::log_trace::contain_panic(std::panic::AssertUnwindSafe(|| fb(ctx))).is_err()
     {
         tracing::warn!(target: "thegn::preview", "preview fallback panicked");
     }
