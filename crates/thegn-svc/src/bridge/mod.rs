@@ -52,7 +52,7 @@ const MAX_CANCELLABLE_READ_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_BATCH_CMDS: usize = 5;
 /// Worst-case JSON size of one shrunk exec result: base64 stdout, stderr whose
 /// every byte JSON-escapes to `\u00XX` (six bytes), and the fixed field envelope.
-const WORST_RESULT_WIRE_BYTES: usize = ((MAX_CAPTURE_BYTES + 2) / 3) * 4
+const WORST_RESULT_WIRE_BYTES: usize = MAX_CAPTURE_BYTES.div_ceil(3) * 4
     + 6 * MAX_CAPTURE_BYTES
     + 256;
 /// Largest frame the host accepts from an env agent, derived from its output
@@ -3913,7 +3913,7 @@ mod tests {
             request_rx
                 .try_recv()
                 .unwrap()
-                .unwrap()["ok"]
+                .unwrap()
                 .as_str()
                 .unwrap()
                 .len(),
