@@ -2524,6 +2524,18 @@
       "summary": "The native GUI Iroh transport (caller-persisted peer identity, static stream classes, timed-out upgrade and deadline regressions) and the shared v1/v2 invitation parser are implemented; the direct and relay integration runs, RT-5 session integration and central verification remain pending."
     },
     {
+      "change": "gui-gpu-device-loss",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4424",
+          "project": "Host Lifecycle & Reliability"
+        }
+      ],
+      "summary": "Record wgpu errors without aborting and recover desktop rendering from device loss on the existing window."
+    },
+    {
       "change": "harden-git-control-pins",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

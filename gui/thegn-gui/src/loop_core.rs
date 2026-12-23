@@ -40,6 +40,9 @@ pub enum PresentFailure {
     Occluded,
     /// The device ran out of memory. Not recoverable by waiting.
     OutOfMemory,
+    /// The GPU device is gone (driver reset, GPU removed, `device.destroy()`);
+    /// the device, surface and every GPU resource must be recreated.
+    DeviceLost,
     /// No texture, reason not reported (the renderer's `acquire` collapses
     /// every failure to `None`): treated as a transient timeout.
     Unavailable,
@@ -68,6 +71,8 @@ pub enum FailureAction {
     WaitVisible,
     /// Give up: the process cannot continue.
     Exit,
+    /// Drop the device and recreate it (see [`LoopCore::take_rebuild`]).
+    Rebuild,
 }
 
 /// The policy table for [`PresentFailure`].
@@ -81,6 +86,7 @@ pub fn failure_action(f: PresentFailure) -> FailureAction {
         }
         PresentFailure::Occluded => FailureAction::WaitVisible,
         PresentFailure::OutOfMemory => FailureAction::Exit,
+        PresentFailure::DeviceLost => FailureAction::Rebuild,
     }
 }
 
@@ -216,6 +222,8 @@ pub struct LoopCore {
     retry: Retry,
     deferral_streak: u32,
     fatal: Option<String>,
+    rebuild: bool,
+    notice: Option<String>,
 }
 
 impl LoopCore {
@@ -249,6 +257,16 @@ impl LoopCore {
     /// A fatal condition the shell must exit on (and report), once.
     pub fn take_fatal(&mut self) -> Option<String> {
         self.fatal.take()
+    }
+
+    /// Whether the shell must recreate the graphics device and resources.
+    pub fn take_rebuild(&mut self) -> bool {
+        std::mem::take(&mut self.rebuild)
+    }
+
+    /// Take a one-time notice for the user.
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
     }
 
     /// Pane output arrived (paced and coalesced, not immediate).
@@ -448,10 +466,15 @@ impl LoopCore {
         p
     }
 
-    /// Book a failed present: keep the damage, mark the scene current (the
-    /// retry only presents), and arm the backoff.
+    /// Book a failed present, keeping its damage for a retry or rebuild.
     fn present_failed(&mut self, f: PresentFailure, now: Instant) {
         self.counters.present_failures += 1;
+        if failure_action(f) == FailureAction::Rebuild {
+            self.rebuild = true;
+            self.retry.scene_current = false;
+            self.urgency_input = false;
+            return;
+        }
         self.retry.scene_current = true;
         self.retry.failures += 1;
         // A failed frame is no longer input-urgent: whatever is drawn next
@@ -468,7 +491,14 @@ impl LoopCore {
             FailureAction::WaitVisible => {}
         }
         if self.retry.failures > MAX_RETRIES {
-            self.retry.stalled = true;
+            if !self.retry.stalled {
+                self.notice = Some(format!(
+                    "the window stopped drawing: the GPU failed to present {} times ({f:?}); \
+                     move, resize or refocus the window to retry",
+                    self.retry.failures
+                ));
+                self.retry.stalled = true;
+            }
             log::error!(
                 "present failed {} times in a row ({f:?}); waiting for a window event",
                 self.retry.failures
@@ -698,6 +728,9 @@ mod tests {
             gaps[2..].iter().all(|g| *g == Duration::from_secs(1)),
             "{gaps:?}"
         );
+        let notice = c.take_notice().expect("stall notice");
+        assert!(notice.contains("stopped drawing"));
+        assert_eq!(c.take_notice(), None, "reported once");
         // A window event lifts the stall and the frame goes out.
         m.fail = None;
         c.geometry();
@@ -705,6 +738,30 @@ mod tests {
         c.frame(end, &mut m);
         assert_eq!(c.counters().presents, 1);
         assert!(!c.pending());
+    }
+
+    #[test]
+    fn device_loss_requests_a_rebuild_not_a_stall() {
+        let mut c = core();
+        let mut m = Mock {
+            fail: Some(PresentFailure::DeviceLost),
+            ..Mock::default()
+        };
+        let now = Instant::now();
+        c.input([1]);
+        drive(&mut c, &mut m, now, Duration::from_secs(60));
+        assert!(c.take_rebuild());
+        assert!(!c.take_rebuild());
+        assert_eq!(c.take_notice(), None);
+
+        c.resume();
+        c.geometry();
+        m.fail = None;
+        let next = now + Duration::from_secs(60);
+        assert_eq!(c.schedule(next), Pace::Now);
+        c.frame(next, &mut m);
+        assert_eq!(c.counters().presents, 1);
+        assert!(m.full >= 1, "the scene must be rebuilt for the new device");
     }
 
     #[test]
@@ -790,6 +847,7 @@ mod tests {
         );
         assert_eq!(failure_action(Occluded), FailureAction::WaitVisible);
         assert_eq!(failure_action(OutOfMemory), FailureAction::Exit);
+        assert_eq!(failure_action(DeviceLost), FailureAction::Rebuild);
         assert_eq!(retry_delay(1, Timeout), Duration::from_millis(16));
         assert_eq!(
             retry_delay(1, Occluded),

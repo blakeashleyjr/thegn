@@ -395,6 +395,12 @@ impl Painter for FramePainter<'_> {
 
     fn present_outcome(&mut self) -> PresentOutcome {
         let g = &mut *self.gfx;
+        if g.gpu.health.is_lost() {
+            return PresentOutcome::Failed(PresentFailure::DeviceLost);
+        }
+        if g.gpu.health.take_oom() {
+            return PresentOutcome::Failed(PresentFailure::OutOfMemory);
+        }
         let start = g.frame_start.take().unwrap_or_else(Instant::now);
         let size = g.surface.size();
         let prep = g.renderer.prepare(&g.gpu, &mut g.scene, &mut g.atlas, size);
@@ -907,19 +913,88 @@ impl Shell {
             self.a11y_native = Some(crate::a11y::native::NativeA11y::new(adapter));
             window.set_visible(true);
         }
+        let gfx = self.build_gfx(window, event_loop)?;
+        self.install_gpu_waker(&gfx);
+        self.gfx_ready(gfx);
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn build_gfx(
+        &self,
+        window: Arc<Window>,
+        event_loop: &ActiveEventLoop,
+    ) -> Result<Gfx, Box<dyn std::error::Error>> {
         let instance = Gpu::instance_for_display(event_loop.owned_display_handle());
         let surface = thegn_gfx::create_surface(&instance, window.clone())?;
         let gpu = pollster::block_on(Gpu::new(instance, Some(&surface), self.gpu_options()))?;
         log::info!("adapter: {}", gpu.describe());
-        let gfx = finish_gfx(
+        Ok(finish_gfx(
             window,
             gpu,
             surface,
             self.core.pacer.mode(),
             &self.app.theme,
-        )?;
-        self.gfx_ready(gfx);
-        Ok(())
+        )?)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn install_gpu_waker(&self, gfx: &Gfx) {
+        let waker = self.waker.clone();
+        gfx.gpu.health.set_waker(Box::new(move || waker.wake()));
+    }
+
+    fn recover_gpu(&mut self, event_loop: &ActiveEventLoop) {
+        let lost = self.gfx.as_ref().is_some_and(|g| g.gpu.health.is_lost());
+        if !(self.core.take_rebuild() || lost) {
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::web::fatal("the GPU device was lost; reload the page");
+            event_loop.exit();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(old) = self.gfx.take() else {
+                return;
+            };
+            let reason = old
+                .gpu
+                .health
+                .lost_reason()
+                .unwrap_or_else(|| "device loss requested".into());
+            log::warn!("GPU device lost ({reason}); recreating the renderer");
+            let Gfx {
+                window,
+                text,
+                cast_recorder,
+                recording_notice,
+                ..
+            } = old;
+            match self.build_gfx(window, event_loop) {
+                Ok(mut new) => {
+                    new.text = text;
+                    new.cast_recorder = cast_recorder;
+                    if new.cast_recorder.is_some() {
+                        new.view.set_recording_capture(true);
+                    }
+                    new.recording_notice = recording_notice;
+                    self.install_gpu_waker(&new);
+                    self.gfx_ready(new);
+                    self.core.resume();
+                    self.core.geometry();
+                    self.update(
+                        UiEvent::Notice("the GPU was reset; the renderer was recreated".into()),
+                        event_loop,
+                    );
+                }
+                Err(error) => {
+                    log::error!("GPU recovery failed: {error}");
+                    event_loop.exit();
+                }
+            }
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -2474,6 +2549,9 @@ impl ApplicationHandler<UserEvent> for Shell {
                     event_loop.exit();
                     return;
                 }
+                if let Some(notice) = self.core.take_notice() {
+                    self.update(UiEvent::Notice(notice), event_loop);
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 if take_setup_marker_after_present(
                     &mut self.setup_marker_pending,
@@ -2528,6 +2606,7 @@ impl ApplicationHandler<UserEvent> for Shell {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.flush_key(event_loop);
+        self.recover_gpu(event_loop);
         if self.gfx.is_none() {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;

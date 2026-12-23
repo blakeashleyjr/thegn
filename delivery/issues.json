@@ -2798,6 +2798,13 @@
       "changes": [
         "usage-tracking-opt-in-default"
       ]
+    },
+    {
+      "issue": "THE-4424",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [
+        "gui-gpu-device-loss"
+      ]
     }
   ]
 }
