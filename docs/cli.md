@@ -42,10 +42,8 @@ Noun-verb namespaces mirror the domain model (repo → workspace → worktree):
 writable per-issue handoff directory. It matches the path from
 `just agent-context THE-123` and does not open the state database.
 
-The gRPC control service also exposes `AgentSessions`, `SessionsRecord` and
-`WorktreesCreate`; their capability ids and request/response details are in the
-[gRPC method reference](api/grpc.md). Launch presets stay CLI-only because
-their configuration and environment resolve in the local compositor.
+Launch presets stay CLI-only because their configuration and environment
+resolve in the local compositor.
 
 ### Channels
 
@@ -287,8 +285,8 @@ Inspect it with `thegn sandbox profile show`; change it with
 confirmation prompt; a failed sandbox pull still refuses removal and keeps the
 sandbox and worktree row. `--discard-sandbox` permits losing unpulled or
 uncommitted sandbox work and prompts with the sandbox name unless paired with
-`--yes`. Deprecated `--force` aliases `--yes --discard-sandbox` and warns on
-stderr. The combined flags keep the legacy forced-removal behavior for
+`--yes`. Deprecated `--force` aliases `--yes --discard-sandbox --discard-changes`
+and warns on stderr. The combined flags keep the legacy forced-removal behavior for
 blocking hooks and offline remote branch resolution. A provider-confirmed
 not-found sandbox is reported as already gone and does not block removal. Git
 removes the worktree before the command cleans every DB row, including tab
@@ -533,6 +531,7 @@ only with `--brief-file`. `--agent` selects a configured agent/tool or a bare
 harness id; `--backend <name>` pins a backend and `--env <name>` persists the
 worktree's environment pin, the same pin changed by `env set`. `--track <issue>` records the run in the dispatch roster;
 `--account <name>` qualifies that identity and requires `--track`.
+`--supersede` abandons the issue's active row, even a live one, and requires `--track`.
 `--wait` waits for completion (default timeout 3600 seconds); an explicit
 `--timeout <secs>` requires `--wait` and changes that limit. `--pull` fetches provider sandbox commits after exit, and
 `--keep-running` leaves supported machines running; both require `--wait`.

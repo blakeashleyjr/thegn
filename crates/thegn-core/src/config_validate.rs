@@ -186,8 +186,6 @@ const SECURITY_RELEVANT_ROOTS: &[&str] = &[
     "usage",
     "voice",
     "workers",
-    "workflow",
-    "workflows",
     "watch",
     "weather",
     "workspace",
@@ -497,6 +495,14 @@ pub fn validate_diagnostics_with_policy(
             diagnostics.push(ValidationDiagnostic {
                 severity: ValidationSeverity::Warning,
                 message: message.to_string(),
+            });
+        }
+        if let Some(message) =
+            crate::config_pipeline::transport_retry_inert_warning(&cfg.pipeline.transport_retry)
+        {
+            diagnostics.push(ValidationDiagnostic {
+                severity: ValidationSeverity::Warning,
+                message,
             });
         }
         diagnostics.extend(
@@ -1424,9 +1430,6 @@ pub(crate) fn typed_semantic_errors_with_paths(
     // concurrency, `next` targets and cycles). Structure only — thegn
     // validates the org chart it will never execute.
     batch!(crate::config_pipeline::validate_pipeline(cfg));
-    // Named workflow charts share the config admission boundary with legacy
-    // pipeline stages; the synthesized pipeline chart is marked internal.
-    batch!(crate::config_workflow::validate_workflows(cfg));
     // Compatibility validation entry point; completion policy is generated
     // by the host at runtime and is not inferred from configurable task text.
     batch!(crate::config_pipeline::validate_stage_contracts(cfg));
@@ -2600,6 +2603,22 @@ fn check_enum(obj: &SchemaObject, marker: &serde_json::Value, raw: &str) -> Resu
 /// validation stays quiet about them so the two messages don't double up.
 pub(crate) const LEGACY_KEYS: &[&str] = &["llm_proxy", "observe"];
 
+/// The retired top-level sections present in one config source, as the
+/// warnings `config validate`/`config doctor` list for that file (THE-4024).
+/// Per source and per call: unlike the loader's once-per-process notice, a
+/// section added later, or kept in another layer, is reported again.
+#[must_use]
+pub fn retired_section_warnings(body: &str) -> Vec<String> {
+    let Ok(raw) = toml::from_str::<toml::Value>(body) else {
+        return Vec::new();
+    };
+    LEGACY_KEYS
+        .iter()
+        .filter(|key| raw.get(**key).is_some())
+        .map(|key| format!("[{key}] is no longer supported and is ignored"))
+        .collect()
+}
+
 /// The closest known key by edit distance, when it is close enough to be a
 /// plausible typo (≤ 2 edits, or a case/underscore/hyphen variant).
 fn nearest_key<'a>(unknown: &str, known: impl Iterator<Item = &'a str>) -> Option<&'a str> {
@@ -2929,6 +2948,20 @@ mod tests {
                     && error.contains("unknown key")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn enabled_transport_retry_warns_that_it_is_inert() {
+        let has_warning = |body: &str| {
+            validate_diagnostics_with_policy(body, UnknownKeys::RejectSecurityRelevant)
+                .iter()
+                .any(|diagnostic| {
+                    diagnostic.severity == ValidationSeverity::Warning
+                        && diagnostic.message.contains("LD-38")
+                })
+        };
+        assert!(has_warning("[pipeline.transport_retry]\nenabled = true\n"));
+        assert!(!has_warning(""));
     }
 
     #[test]
@@ -3475,9 +3508,11 @@ mod tests {
         // - OpenAI Agents worker network mode.
         // 130 -> 131 (THE-3700): `[sidebar] inactive_workspaces` folds
         // inactive workspace rows to the main worktree.
+        // 131 -> 132 (THE-4108): `[serve.iroh] listen` (ServeIrohListen) -
+        // which Iroh listener serve starts.
         assert_eq!(
             defs.len(),
-            131,
+            132,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );
@@ -3521,6 +3556,7 @@ mod tests {
         has("ui.sidebar_detail_when", "DetailWhen");
         has("sidebar.emphasize", "SidebarEmphasis");
         has("sidebar.inactive_workspaces", "InactiveWorkspaces");
+        has("serve.iroh.listen", "ServeIrohListen");
         has("sandbox.git.mode", "SandboxGitMode");
         has("sandbox.git.transport", "GitTransport");
         has("sandbox.git.credential", "GitCredential");

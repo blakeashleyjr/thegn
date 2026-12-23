@@ -32,7 +32,7 @@ push the requested status, project, and text query filters to Linear. When no
 status is specified, listings SHALL include backlog, todo, and in-progress
 issues and exclude done and canceled issues. The `open` status alias SHALL
 mean those same three active statuses. Unknown status names SHALL return an
-invalid argument error on the HTTP and gRPC control surfaces.
+invalid argument error on the HTTP control surface.
 Linear issue searches SHALL apply the configured team pin to every provider
 page.
 
@@ -90,7 +90,7 @@ has at least one of the requested label names.
 
 #### Scenario: An unknown control API status is rejected
 
-- **WHEN** an HTTP or gRPC caller supplies a status name the control surface
+- **WHEN** an HTTP caller supplies a status name the control surface
   does not recognize
 - **THEN** the request returns an invalid argument error without listing
   issues

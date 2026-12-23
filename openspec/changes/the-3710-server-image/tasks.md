@@ -2,6 +2,7 @@
 
 - [x] Add the versioned server OCI archive derivation and Linux plus Mac flake outputs.
 - [x] Add the supervised entrypoint, host serve-option forwarding, and image smoke coverage.
+- [ ] Use a fixed runtime directory, clear stale control sockets, and provide the admin wrapper.
 - [x] Document the server image package and artifact publication workflow.
 - [x] Build and retain an image artifact from the admitted release commit.
 - [x] Add artifact-verified, host-parameterized publication with a tagged dry run.

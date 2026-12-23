@@ -1206,10 +1206,16 @@ mod tests {
             BTreeSet::from([SeedPhase::Explicit])
         );
         for (_, skill) in registry.iter() {
-            assert_eq!(
-                skill.harnesses,
-                BTreeSet::from(["claude".into(), "codex".into(), "pi".into()])
-            );
+            let expected_harnesses = if skill.name == "lead" {
+                BTreeSet::from(["claude".to_string()])
+            } else {
+                BTreeSet::from([
+                    "claude".to_string(),
+                    "codex".to_string(),
+                    "pi".to_string(),
+                ])
+            };
+            assert_eq!(skill.harnesses, expected_harnesses);
             if skill.name != "lead" {
                 assert_eq!(
                     skill.when,

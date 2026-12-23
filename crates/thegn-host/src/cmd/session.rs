@@ -979,6 +979,7 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
                         bind,
                         adopt,
                         track: tracked_issue.as_deref(),
+                        supersede: false,
                         permissions,
                         widen_permissions,
                     },
@@ -1399,6 +1400,9 @@ pub(crate) struct PlainOpen<'a> {
     pub adopt: bool,
     /// `--track <issue>`: write a dispatch row for the opened session.
     pub track: Option<&'a str>,
+    /// `agent run --supersede`: abandon the issue's active row (even a live
+    /// one) when reserving the tracked row.
+    pub supersede: bool,
     pub permissions: Vec<String>,
     pub widen_permissions: bool,
 }
@@ -1547,6 +1551,7 @@ pub(crate) async fn open_plain(
         bind,
         adopt,
         track,
+        supersede,
         permissions,
         widen_permissions,
     } = open;
@@ -1560,7 +1565,7 @@ pub(crate) async fn open_plain(
     // read and rendered), so the private-/tmp warning sees what the
     // agent will see (THE-1979).
     crate::cmd::session_tmp_warn::warn_if_private_tmp(cfg, &wt, &launch_prompt);
-    let spec = OpenSpec {
+    let mut spec = OpenSpec {
         automation_origin: None,
         secret_env_file_path: None,
         program: None,
@@ -1606,11 +1611,31 @@ pub(crate) async fn open_plain(
     let tracked = match track {
         Some(track_issue) => {
             let db = Db::open()?;
-            let row_id = crate::cmd::session_track::reserve_track(&db, track_issue, &wt, &agent)?;
-            Some((db, row_id))
+            let admission = crate::cmd::session_track::reserve_track(
+                &db,
+                track_issue,
+                &wt,
+                &agent,
+                supersede,
+            )?;
+            for old in &admission.superseded {
+                thegn_core::msg::warn(&format!(
+                    "superseded dispatch {old}; its worker session (if any) was not stopped (`session close` it yourself)"
+                ));
+            }
+            Some((db, admission.id))
         }
         None => None,
     };
+    if let Some((_, row_id)) = &tracked {
+        // The daemon owns the session and must publish its epoch in the same
+        // write as the session binding. The CLI's follow-up only advances the
+        // already-bound reservation to running.
+        spec.env.push((
+            thegn_core::issue::DISPATCH_ROW_ENV.to_owned(),
+            row_id.to_string(),
+        ));
+    }
     let info = match client.open(&spec).await {
         Ok(info) => info,
         Err(error) => {
@@ -3441,7 +3466,7 @@ pub(crate) fn snapshot_text(rows: u16, cols: u16, ansi: &[u8]) -> String {
     use crate::emulator::PaneEmulator;
     let mut emu = crate::emulator::AlacrittyEmulator::new(rows.max(1), cols.max(1), 0);
     emu.advance(ansi);
-    crate::copymode::extract(&emu, &crate::copymode::whole(&emu))
+    crate::copymode::screen_rows(&emu)
 }
 
 fn session_target(flag: Option<String>, pos: Option<String>) -> Result<String> {
@@ -6515,6 +6540,7 @@ mod hunt2_host_36_tests {
                 bind: false,
                 adopt: false,
                 track: Some("linear:THE-77"),
+                supersede: false,
                 permissions: Vec::new(),
                 widen_permissions: false,
             },
