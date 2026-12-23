@@ -543,9 +543,11 @@ remove`, `post_destroy`, and DB cleanup. `--yes` skips only the confirmation
 prompt. A failed Git or provider file pull still keeps the sandbox and row; use
 `--discard-sandbox` to explicitly accept losing unpulled commits or uncommitted
 changes. Without `--yes`, that option prompts with the sandbox name and what
-will be lost. Deprecated `--force` aliases `--yes --discard-sandbox` and warns
-on stderr. The combined flags retain the legacy hook-veto override and offline
-remote branch resolution. Repo hooks are still warn-only.
+will be lost. Local uncommitted and untracked files are kept; Git refuses
+removal unless `--discard-changes` is passed. Deprecated `--force` aliases
+`--yes --discard-sandbox --discard-changes` and warns on stderr. The combined
+flags retain the legacy hook-veto override and offline remote branch resolution.
+Repo hooks are still warn-only.
 `<target>` is a path or a branch; a short name such as `fix-parser` also matches the
 branch `<branch_prefix>fix-parser` (for example `tg/fix-parser`) when no branch is literally
 that name, and several matches are refused as ambiguous. In ordinary mode, a local

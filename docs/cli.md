@@ -285,8 +285,8 @@ Inspect it with `thegn sandbox profile show`; change it with
 confirmation prompt; a failed sandbox pull still refuses removal and keeps the
 sandbox and worktree row. `--discard-sandbox` permits losing unpulled or
 uncommitted sandbox work and prompts with the sandbox name unless paired with
-`--yes`. Deprecated `--force` aliases `--yes --discard-sandbox` and warns on
-stderr. The combined flags keep the legacy forced-removal behavior for
+`--yes`. Deprecated `--force` aliases `--yes --discard-sandbox --discard-changes`
+and warns on stderr. The combined flags keep the legacy forced-removal behavior for
 blocking hooks and offline remote branch resolution. A provider-confirmed
 not-found sandbox is reported as already gone and does not block removal. Git
 removes the worktree before the command cleans every DB row, including tab
