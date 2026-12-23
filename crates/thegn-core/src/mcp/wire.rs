@@ -1033,8 +1033,29 @@ pub fn apply_all_pi(
 pub const SANDBOX_COMMAND: &str = "/bin/sh";
 
 /// The resolver script behind [`SANDBOX_COMMAND`] (`sh -c <script> thegn <args>`).
-pub const SANDBOX_RESOLVER: &str = "t=$(command -v thegn 2>/dev/null); \
-     [ -n \"$t\" ] || t=$(ls -d /var/tmp/thegn-bridge/*/thegn 2>/dev/null | head -n 1); \
+///
+/// `/var/tmp` is world-writable, so the bridge fallback trusts a candidate
+/// only when the bridge root and digest directory are owned by the running
+/// user, private (no group/other permissions), and not symlinks, and the
+/// binary is a regular, non-symlinked, executable file owned by the running
+/// user and not group/world-writable — matching the bridge installer's 0700
+/// directories and 0755 executable. The selected candidate is revalidated
+/// before exec. Another local user's planted
+/// `/var/tmp/thegn-bridge/<x>/thegn` is skipped, never executed.
+pub const SANDBOX_RESOLVER: &str = "r=/var/tmp/thegn-bridge; \
+     t=$(command -v thegn 2>/dev/null); b=; \
+     okdir() { m=$(command ls -ld -- \"$1\" 2>/dev/null) || return 1; m=${m%% *}; \
+     case \"$m\" in d[r-][w-]x------*) return 0;; esac; return 1; }; \
+     okexe() { m=$(command ls -ld -- \"$1\" 2>/dev/null) || return 1; m=${m%% *}; \
+     case \"$m\" in -[r-][w-]x[r-]-[-x][r-]-[-x]*) return 0;; esac; return 1; }; \
+     okbridge() { [ ! -L \"$r\" ] && [ -O \"$r\" ] && okdir \"$r\" || return 1; \
+     [ ! -L \"$1\" ] && [ -O \"$1\" ] && okdir \"$1\" || return 1; \
+     [ ! -L \"$2\" ] && [ -f \"$2\" ] && [ -O \"$2\" ] && [ -x \"$2\" ] \
+     && okexe \"$2\" || return 1; }; \
+     if [ -z \"$t\" ] && [ ! -L \"$r\" ] && [ -O \"$r\" ] && okdir \"$r\"; then \
+     for c in \"$r\"/*/thegn; do d=${c%/thegn}; \
+     if okbridge \"$d\" \"$c\"; then t=$c; b=1; break; fi; done; fi; \
+     if [ -n \"$b\" ]; then d=${t%/thegn}; okbridge \"$d\" \"$t\" || t=; fi; \
      [ -n \"$t\" ] || { echo 'thegn: no thegn binary in this environment' >&2; exit 127; }; \
      exec \"$t\" \"$@\"";
 

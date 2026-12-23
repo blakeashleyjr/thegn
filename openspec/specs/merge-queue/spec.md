@@ -1497,7 +1497,12 @@ non-interactive start with no recorded answer MUST leave the hooks untouched.
 A guard hook of ours already installed MAY keep being refreshed.
 When a foreign hook occupies the installation slot and `.thegn-orig` already
 preserves a different foreign hook, startup MUST preserve both files and skip
-installation. `thegn doctor` MUST report this collision and explain that the
+installation. The installer MUST NOT write through, create, or change the
+permissions of a symlink target: it MUST atomically replace a symlinked slot or
+`.thegn-orig` with a regular executable staged inside the hooks directory,
+setting permissions before replacement, and MUST preserve a foreign hook
+displaced from a symlink slot byte-for-byte as a regular executable backup.
+`thegn doctor` MUST report this collision and explain that the
 owner can combine both hooks' behavior into one executable before restarting.
 
 #### Scenario: First interactive start in a repo
@@ -1518,3 +1523,13 @@ owner can combine both hooks' behavior into one executable before restarting.
 - **THEN** startup leaves both hooks untouched and skips guard installation
 - **AND** `thegn doctor` reports the collision and explains how to preserve
   both hooks' behavior before restarting
+
+#### Scenario: A symlinked hook slot or backup is handled safely
+
+- **WHEN** `pre-merge-commit` links to a user script or to `.thegn-orig`, or
+  `.thegn-orig` is a symlink (including a dangling one)
+- **THEN** startup preserves any displaced foreign hook as a regular executable
+  backup and atomically replaces the link without creating, overwriting, or
+  changing permissions on its target
+- **AND** a `.thegn-orig` link to a different foreign hook still leaves both
+  hooks untouched and skips installation
