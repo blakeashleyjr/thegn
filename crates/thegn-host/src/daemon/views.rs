@@ -905,6 +905,7 @@ impl ViewHub {
 
     /// Store observations only when no invalidation arrived during their Git
     /// read, and return the observations that remain current.
+    #[cfg(test)]
     pub(crate) fn store_glyph_facts_if_current<'a>(
         &self,
         fresh: impl IntoIterator<Item = (String, u64, GlyphFacts)>,
@@ -2254,7 +2255,7 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
             Some(facts) => {
                 git_facts.insert(row.worktree.clone(), facts);
             }
-            None => missing.push((row.clone(), svc.views.glyph_generation(&row.worktree))),
+            None => missing.push(row.clone()),
         }
     }
     svc.views
@@ -2274,7 +2275,7 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
         .collect::<std::collections::HashSet<_>>();
     let claimed = missing
         .into_iter()
-        .filter(|(row, _)| svc.views.claim_glyph_read(&row.worktree))
+        .filter(|row| svc.views.claim_glyph_read(&row.worktree))
         .collect::<Vec<_>>();
     let claimed = glyph_read_order(claimed, &focused_roots, &session_paths);
     if !claimed.is_empty() {
@@ -2477,11 +2478,12 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
 const GLYPH_READ_WORKERS: usize = 4;
 
 fn glyph_read_order(
-    mut rows: Vec<(thegn_core::models::WorktreeRow, u64)>,
+    mut rows: Vec<thegn_core::models::WorktreeRow>,
     focused_roots: &std::collections::HashSet<String>,
     session_paths: &std::collections::HashSet<String>,
-) -> Vec<(thegn_core::models::WorktreeRow, u64)> {
-    rows.sort_by_key(|(row, _)| {
+) -> Vec<thegn_core::models::WorktreeRow> {
+    // Subscribed panel roots are the active-workspace proxy; session worktrees follow.
+    rows.sort_by_cached_key(|row| {
         let priority = if focused_roots.contains(&row.repo_root) {
             0
         } else if session_paths.contains(&row.worktree) {
@@ -2517,14 +2519,16 @@ pub(crate) async fn read_glyphs_in_background(
         let git = git.clone();
         handles.push(tokio::task::spawn_blocking(move || loop {
             let next = queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
-            let Some((row, generation)) = next else { break };
+            let Some(row) = next else { break };
+            let generation = hub.glyph_generation(&row.worktree);
             let mut guard = GlyphReadGuard::new(hub.clone(), row.worktree.clone(), generation);
             let facts = read_one_glyph(&*git, &row);
-            if hub.finish_glyph_read(&row.worktree, generation, Some(facts)) {
-                guard.disarm();
+            let accepted = hub.finish_glyph_read(&row.worktree, generation, Some(facts));
+            guard.disarm();
+            if accepted {
                 hub.poke(&TopicId::Sidebar);
             } else {
-                guard.disarm();
+                hub.poke(&TopicId::Sidebar);
             }
         }));
     }

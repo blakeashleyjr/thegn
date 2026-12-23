@@ -465,13 +465,10 @@ async fn an_idle_subscribed_daemon_makes_zero_git_calls() {
     recv_frames(&mut sub, 2).await; // sidebar + worktrees
     sub.control.subscribe(std::slice::from_ref(&wt0));
     recv_frames(&mut sub, 1).await;
-    // Let the git panel's first build (which clears its worktree's facts and
-    // pokes the sidebar, by design) and the sidebar rebuild it asks for finish.
-    // The sidebar's pacing floor between two builds is 2s, and that rebuild
-    // waits it out on the real clock, so settle for longer than the floor: a
-    // rebuild still pending when the clock is paused would fire on the first
-    // advance and count as an idle git call.
-    tokio::time::sleep(Duration::from_millis(2600)).await;
+    // Let the git panel build, its sidebar rebuild, and the follow-up rebuild
+    // from landed glyph reads finish. Each sidebar build is paced by 2s, so
+    // settle for more than two pacing floors before pausing the clock.
+    tokio::time::sleep(Duration::from_millis(4600)).await;
     let baseline: Vec<usize> = paths.iter().map(|p| recording.glyph_reads_of(p)).collect();
     assert!(
         baseline.iter().all(|reads| *reads >= 1),
@@ -675,17 +672,13 @@ async fn cold_glyph_reads_run_bounded_parallel() {
     let sleepy = Arc::new(SleepyGit::new());
     let queue = (0..200)
         .map(|n| {
-            (
-                glyph_row(format!("/example/worktree-{n}"), "/example/repo".into(), n),
-                0,
-            )
+            glyph_row(format!("/example/worktree-{n}"), "/example/repo".into(), n)
         })
         .collect();
     let started = std::time::Instant::now();
     super::read_glyphs_in_background(hub.clone(), sleepy.clone(), queue, 4).await;
-    assert!(started.elapsed() < Duration::from_millis(4000));
+    assert!(started.elapsed() < Duration::from_millis(3500));
     assert_eq!(sleepy.maximum.load(Ordering::SeqCst), 4);
-    assert!(sleepy.maximum.load(Ordering::SeqCst) <= 4);
     assert_eq!(sleepy.starts.lock().unwrap().len(), 200);
     for n in 0..200 {
         assert!(hub.glyph_facts(&format!("/example/worktree-{n}")).is_some());
@@ -697,7 +690,7 @@ fn glyph_read_order_prioritizes_focused_workspace_then_sessions() {
     let rows = (0..12)
         .map(|n| {
             let root = if n < 4 { "/example/focused" } else { "/example/repo" };
-            (glyph_row(format!("/example/worktree-{n}"), root.into(), n), 0)
+            glyph_row(format!("/example/worktree-{n}"), root.into(), n)
         })
         .collect();
     let focused = ["/example/focused".to_string()].into_iter().collect();
@@ -722,6 +715,24 @@ fn glyph_read_order_prioritizes_focused_workspace_then_sessions() {
             "/example/worktree-7"
         ]
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invalidated_claim_reads_with_the_current_generation_when_dequeued() {
+    let builder = Arc::new(Ticking {
+        builds: AtomicUsize::new(0),
+        refresh: None,
+    });
+    let hub = hub(&builder);
+    let row = glyph_row("/example/worktree".into(), "/example/repo".into(), 0);
+    assert!(hub.claim_glyph_read(&row.worktree));
+    hub.register_paths(&[("wt-id".into(), row.worktree.clone())]);
+    hub.poke(&TopicId::Panel(row.worktree.clone()));
+    let sleepy = Arc::new(SleepyGit::new());
+
+    super::read_glyphs_in_background(hub.clone(), sleepy, vec![row.clone()], 1).await;
+
+    assert!(hub.glyph_facts(&row.worktree).is_some());
 }
 
 #[test]
@@ -805,8 +816,12 @@ async fn a_cold_sidebar_publishes_before_its_git_reads_finish() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(paths.iter().all(|path| svc.views.glyph_facts(path).is_some()));
-    let later = next_sidebar(&mut sub).await;
-    assert!(later.worktrees.iter().all(|row| !row.git_pending));
+    loop {
+        let later = next_sidebar(&mut sub).await;
+        if later.worktrees.iter().all(|row| !row.git_pending) {
+            break;
+        }
+    }
 }
 
 fn fake_checkout(root: &std::path::Path, name: &str) -> String {
