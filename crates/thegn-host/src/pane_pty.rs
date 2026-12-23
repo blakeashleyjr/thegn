@@ -682,19 +682,20 @@ pub(crate) fn open_pty(
     if argv.is_empty() {
         return Err(anyhow::anyhow!("cannot open a PTY with an empty argv"));
     }
-    let mut launch_env = thegn_core::util::host_base_env();
+    let mut inherited = thegn_core::util::host_base_env();
     // Match the existing CommandBuilder environment layering exactly.
     // Terminal defaults, unless the caller (or base env) already set them.
-    launch_env.push(("TERM".to_owned(), "xterm-256color".to_owned()));
+    inherited.push(("TERM".to_owned(), "xterm-256color".to_owned()));
     // The emulator parses 24-bit SGR; advertise it so apps (btop, modern
     // CLIs) pick truecolor instead of degraded 256-color ramps.
-    launch_env.push(("COLORTERM".to_owned(), "truecolor".to_owned()));
-    launch_env.extend(pane_env_overlay(env));
-    if is_direct_local_shell(&argv) {
-        apply_instance_env(&mut launch_env);
-    }
+    inherited.push(("COLORTERM".to_owned(), "truecolor".to_owned()));
+    // Every instance routing variable is stripped from the inherited and the
+    // caller's environment, then this daemon's own instance is installed and a
+    // local shell is rewritten to restore it after its rc files.
     let (argv, launch_env) =
-        pin_outer_launcher(argv, launch_env, std::env::var_os("PATH").as_deref())
+        crate::cmd::instance::pane_launch(argv, inherited, &pane_env_overlay(env));
+    let (argv, launch_env) =
+        pin_outer_launcher(&argv, launch_env, std::env::var_os("PATH").as_deref())
             .map_err(anyhow::Error::new)?;
     let scope_probe_key = argv
         .iter()
@@ -874,20 +875,6 @@ fn is_direct_local_shell(argv: &[String]) -> bool {
 /// control variables as a fresh owner decision.
 fn is_sandbox_control_env(key: &str) -> bool {
     key.starts_with("THEGN_SANDBOX_")
-}
-
-/// Export exactly this instance's environment to a local shell pane and arm a
-/// once-per-shell re-assert (bash `PROMPT_COMMAND`) for values rc files reset.
-fn apply_instance_env(launch_env: &mut Vec<(String, String)>) {
-    let exports = thegn_core::instance::pane_instance_exports(|key| std::env::var(key).ok());
-    let snippet = thegn_core::instance::reassert_snippet(&exports);
-    launch_env.retain(|(key, _)| !exports.iter().any(|(set, _)| set == key));
-    launch_env.extend(exports);
-    launch_env.push((thegn_core::instance::REASSERT_VAR.to_owned(), snippet));
-    launch_env.push((
-        "PROMPT_COMMAND".to_owned(),
-        format!("eval \"${}\"", thegn_core::instance::REASSERT_VAR),
-    ));
 }
 
 fn pane_env_overlay(env: &[(String, String)]) -> Vec<(String, String)> {

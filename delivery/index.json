@@ -3891,6 +3891,10 @@
         {
           "issue": "THE-2977",
           "project": "Agent & Workflow Platform"
+        },
+        {
+          "issue": "THE-4033",
+          "project": "Agent & Workflow Platform"
         }
       ],
       "summary": "Select stable or dev installations before startup and run commands with isolated paths, credentials and native argv."
