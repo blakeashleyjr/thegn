@@ -1040,8 +1040,11 @@ pub struct Capture {
     pub total: u64,
     /// Some bytes were dropped (Head, Tail trimming, aggregate fit) or the HeadOrFail cap was exceeded.
     pub truncated: bool,
-    /// The pipe reached EOF (false: a reader failed, it was closed by us after reader_grace,
-    /// a holder escaped the group, or Null).
+    /// A pipe read returned an error. This is distinct from `eof == false`, which can also mean
+    /// reader grace elapsed or a detached descendant still held the pipe.
+    pub read_error: bool,
+    /// The pipe reached EOF (false: it failed to read, was closed after reader_grace, was held by
+    /// a detached descendant, or was Null). Use `read_error` to identify an actual read failure.
     pub eof: bool,
 }
 
@@ -1131,8 +1134,16 @@ impl Run {
             (End::TimedOut, _) => Some(ProcError::TimedOut),
             (End::Cancelled, _) => Some(ProcError::Cancelled),
             (End::OutputLimit(which), _) => Some(ProcError::OutputLimit(*which)),
-            (End::LeaderExited, Leader::Reaped(status)) if status.success() => None,
-            (End::LeaderExited, Leader::Reaped(status)) => Some(ProcError::NonZero(*status)),
+            (End::LeaderExited, Leader::Reaped(status)) if !status.success() => {
+                Some(ProcError::NonZero(*status))
+            }
+            (End::LeaderExited, Leader::Reaped(_)) if self.stdout.read_error => {
+                Some(ProcError::Read { which: Which::Stdout })
+            }
+            (End::LeaderExited, Leader::Reaped(_)) if self.stderr.read_error => {
+                Some(ProcError::Read { which: Which::Stderr })
+            }
+            (End::LeaderExited, Leader::Reaped(_)) => None,
             (End::LeaderExited, Leader::ReapFailed(error)) => Some(ProcError::Reap {
                 message: error.to_string(),
             }),

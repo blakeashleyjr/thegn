@@ -979,6 +979,7 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
                         bind,
                         adopt,
                         track: tracked_issue.as_deref(),
+                        supersede: false,
                         permissions,
                         widen_permissions,
                     },
@@ -1399,6 +1400,9 @@ pub(crate) struct PlainOpen<'a> {
     pub adopt: bool,
     /// `--track <issue>`: write a dispatch row for the opened session.
     pub track: Option<&'a str>,
+    /// `agent run --supersede`: abandon the issue's active row (even a live
+    /// one) when reserving the tracked row.
+    pub supersede: bool,
     pub permissions: Vec<String>,
     pub widen_permissions: bool,
 }
@@ -1536,7 +1540,7 @@ pub(crate) async fn open_plain(
     client: &ControlClient,
     open: PlainOpen<'_>,
 ) -> Result<(thegn_svc::control::SessionInfo, Option<i64>)> {
-    let (spec, wt, agent, track) = plain_open_spec(cfg, open)?;
+    let (mut spec, wt, agent, track, supersede) = plain_open_spec(cfg, open)?;
     // Claim the issue before spawning. The database transaction makes a
     // concurrent same-issue launch observe this reservation and refuse. Keep
     // this connection through the open, publication and any compensation so a
@@ -1544,11 +1548,31 @@ pub(crate) async fn open_plain(
     let tracked = match track {
         Some(track_issue) => {
             let db = Db::open()?;
-            let row_id = crate::cmd::session_track::reserve_track(&db, track_issue, &wt, &agent)?;
-            Some((db, row_id))
+            let admission = crate::cmd::session_track::reserve_track(
+                &db,
+                track_issue,
+                &wt,
+                &agent,
+                supersede,
+            )?;
+            for old in &admission.superseded {
+                thegn_core::msg::warn(&format!(
+                    "superseded dispatch {old}; its worker session (if any) was not stopped (`session close` it yourself)"
+                ));
+            }
+            Some((db, admission.id))
         }
         None => None,
     };
+    if let Some((_, row_id)) = &tracked {
+        // The daemon owns the session and must publish its epoch in the same
+        // write as the session binding. The CLI's follow-up only advances the
+        // already-bound reservation to running.
+        spec.env.push((
+            thegn_core::issue::DISPATCH_ROW_ENV.to_owned(),
+            row_id.to_string(),
+        ));
+    }
     let info = match client.open(&spec).await {
         Ok(info) => info,
         Err(error) => {
@@ -1603,6 +1627,7 @@ fn plain_open_spec<'a>(
     String,
     String,
     Option<&'a str>,
+    bool,
 )> {
     use thegn_svc::control::{AgentLaunch, OpenSpec};
     let PlainOpen {
@@ -1615,6 +1640,7 @@ fn plain_open_spec<'a>(
         bind,
         adopt,
         track,
+        supersede,
         permissions,
         widen_permissions,
     } = open;
@@ -1667,7 +1693,7 @@ fn plain_open_spec<'a>(
         already_capped: false,
         pane_request_id: None,
     };
-    Ok((spec, wt, agent, track))
+    Ok((spec, wt, agent, track, supersede))
 }
 
 /// The `session open` refusals that are answerable before `connect` — both are
@@ -6544,6 +6570,7 @@ mod hunt2_host_36_tests {
                 bind: false,
                 adopt: false,
                 track: Some("linear:THE-77"),
+                supersede: false,
                 permissions: Vec::new(),
                 widen_permissions: false,
             },

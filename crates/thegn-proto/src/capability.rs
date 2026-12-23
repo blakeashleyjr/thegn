@@ -1,9 +1,9 @@
 //! The host capability catalog: the ONE list every external surface projects.
 //!
 //! thegn is driven from outside through several doors — the control API
-//! (HTTP/WS, gRPC), the CLI's control verbs, the MCP server, and plugin
+//! (HTTP/WS), the CLI's control verbs, the MCP server, and plugin
 //! `host.call`s. Each door used to keep its own verb list, and they drifted
-//! (gRPC lagged HTTP; `Verb::ListWorktrees` existed with no route). The
+//! (the retired gRPC mirror lagged HTTP; `Verb::ListWorktrees` existed with no route). The
 //! catalog is the fix: one row per [`Verb`], naming the stable external id,
 //! the surfaces the capability is (or must be) exposed on, and a one-line
 //! summary. Per-surface coverage tests in `thegn-svc`/`thegn-host` assert
@@ -25,8 +25,6 @@ use crate::control::{Scope, Verb, required_scope};
 pub enum Surface {
     /// The control HTTP/WS/SSE API (`thegn-svc::control::http`).
     Http,
-    /// The gRPC mirror (`thegn-svc::control::grpc`, feature `control-grpc`).
-    Grpc,
     /// `thegn` CLI control verbs (`thegn session …`, `thegn open`, …).
     Cli,
     /// `thegn mcp serve` tools.
@@ -38,7 +36,6 @@ pub enum Surface {
 impl Surface {
     pub const ALL: &'static [Surface] = &[
         Surface::Http,
-        Surface::Grpc,
         Surface::Cli,
         Surface::Mcp,
         Surface::Plugin,
@@ -47,7 +44,6 @@ impl Surface {
     pub fn as_str(self) -> &'static str {
         match self {
             Surface::Http => "http",
-            Surface::Grpc => "grpc",
             Surface::Cli => "cli",
             Surface::Mcp => "mcp",
             Surface::Plugin => "plugin",
@@ -57,10 +53,9 @@ impl Surface {
     const fn bit(self) -> u8 {
         match self {
             Surface::Http => 1,
-            Surface::Grpc => 2,
-            Surface::Cli => 4,
-            Surface::Mcp => 8,
-            Surface::Plugin => 16,
+            Surface::Cli => 2,
+            Surface::Mcp => 4,
+            Surface::Plugin => 8,
         }
     }
 }
@@ -72,11 +67,11 @@ pub struct SurfaceSet(u8);
 impl SurfaceSet {
     pub const NONE: SurfaceSet = SurfaceSet(0);
     /// Every surface — the default for a plain read/write capability.
-    pub const ALL: SurfaceSet = SurfaceSet(1 | 2 | 4 | 8 | 16);
+    pub const ALL: SurfaceSet = SurfaceSet(1 | 2 | 4 | 8);
     /// The operator surfaces: control API + CLI, never MCP or plugins.
-    pub const OPERATOR: SurfaceSet = SurfaceSet(1 | 2 | 4);
+    pub const OPERATOR: SurfaceSet = SurfaceSet(1 | 2);
     /// Streaming capabilities: request/response doors (MCP, plugin) can't carry them.
-    pub const STREAMING: SurfaceSet = SurfaceSet(1 | 2 | 4);
+    pub const STREAMING: SurfaceSet = SurfaceSet(1 | 2);
 
     pub const fn of(surfaces: &[Surface]) -> SurfaceSet {
         let mut bits = 0u8;
@@ -210,7 +205,7 @@ pub const CATALOG: &[HostCapability] = &[
     cap(
         "sessions.search",
         Verb::SearchSessions,
-        SurfaceSet::of(&[Surface::Http, Surface::Grpc, Surface::Cli, Surface::Mcp]),
+        SurfaceSet::of(&[Surface::Http, Surface::Cli, Surface::Mcp]),
         "Search retained terminal output (MCP requires [mcp] terminal_search = true)",
     ),
     cap(
@@ -751,7 +746,7 @@ pub const CATALOG: &[HostCapability] = &[
     cap(
         "events.subscribe",
         Verb::Events,
-        SurfaceSet::of(&[Surface::Http, Surface::Grpc, Surface::Cli, Surface::Plugin]),
+        SurfaceSet::of(&[Surface::Http, Surface::Cli, Surface::Plugin]),
         "The live event feed",
     ),
     // The view stream: named, revisioned topics a frontend draws chrome from.
@@ -817,13 +812,13 @@ pub const CATALOG: &[HostCapability] = &[
     cap(
         "mcp_proxy.status",
         Verb::McpProxyStatus,
-        SurfaceSet::of(&[Surface::Http, Surface::Grpc, Surface::Cli]),
+        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
         "mcp-proxy hub state: per-upstream instances, breaker + health, exposed tool counts, withheld reasons",
     ),
     cap(
         "mcp_proxy.reload",
         Verb::McpProxyReload,
-        SurfaceSet::of(&[Surface::Http, Surface::Grpc, Surface::Cli]),
+        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
         "Re-read config and reconcile the mcp-proxy hub's upstreams (start/stop/restart/refilter)",
     ),
     cap(
@@ -1136,13 +1131,7 @@ pub const CATALOG: &[HostCapability] = &[
     cap(
         "worktrees.create",
         Verb::WorktreeCreate,
-        SurfaceSet::of(&[
-            Surface::Http,
-            Surface::Grpc,
-            Surface::Cli,
-            Surface::Plugin,
-            Surface::Mcp,
-        ]),
+        SurfaceSet::of(&[Surface::Http, Surface::Cli, Surface::Plugin, Surface::Mcp]),
         "Create a worktree, optionally from an issue (branch from its hint, link it)",
     ),
     cap(
@@ -1157,7 +1146,7 @@ pub const CATALOG: &[HostCapability] = &[
     // call`) and nothing else, by policy rather than as `SURFACE_GAPS` excuses:
     // they are interactive-frontend operations (a remote push, forgetting a
     // project, reordering a sidebar) that an MCP tool or plugin has no business
-    // driving, and gRPC mirrors only the headless verbs.
+    // driving.
     cap(
         "git.sync",
         Verb::GitSync,
@@ -1402,16 +1391,14 @@ pub const CATALOG: &[HostCapability] = &[
 ///
 /// The remaining debt, by surface: the **plugin** surface has none (`host.call`
 /// dispatches every non-streaming row generically); **MCP** retains only unsafe
-/// or inapplicable actions; **gRPC** owes the mirror for rows HTTP already
-/// serves; and
+/// or inapplicable actions; and
 /// **HTTP** owes control routes for the CLI-first operator families
 /// (`secret.*`, `project.*`)
 /// — those run against local custody today, so the CLI implements them directly.
 pub const SURFACE_GAPS: &[(&str, Surface, &str)] = &[
-    // -- gRPC: the mirror lags HTTP; each is a proto + handler addition -------
     // -- secrets: CLI-implemented locally; control-API routes deferred ---------
     // The `secret.*` verbs run against local custody (keyring / config file), so
-    // the CLI implements them directly; an HTTP/gRPC route for a remote operator
+    // the CLI implements them directly; an HTTP route for a remote operator
     // is future work. They are NEVER on MCP/plugins (OPERATOR surface set).
     (
         "secret.set",
@@ -1419,18 +1406,8 @@ pub const SURFACE_GAPS: &[(&str, Surface, &str)] = &[
         "control-API route deferred; CLI-only for now",
     ),
     (
-        "secret.set",
-        Surface::Grpc,
-        "control-API route deferred; CLI-only for now",
-    ),
-    (
         "secret.rm",
         Surface::Http,
-        "control-API route deferred; CLI-only for now",
-    ),
-    (
-        "secret.rm",
-        Surface::Grpc,
         "control-API route deferred; CLI-only for now",
     ),
     (
@@ -1439,18 +1416,8 @@ pub const SURFACE_GAPS: &[(&str, Surface, &str)] = &[
         "control-API route deferred; CLI-only for now",
     ),
     (
-        "secret.list",
-        Surface::Grpc,
-        "control-API route deferred; CLI-only for now",
-    ),
-    (
         "secret.migrate",
         Surface::Http,
-        "control-API route deferred; CLI-only for now",
-    ),
-    (
-        "secret.migrate",
-        Surface::Grpc,
         "control-API route deferred; CLI-only for now",
     ),
     (
@@ -1459,31 +1426,16 @@ pub const SURFACE_GAPS: &[(&str, Surface, &str)] = &[
         "control-API route deferred; CLI-only for now",
     ),
     (
-        "secret.audit",
-        Surface::Grpc,
-        "control-API route deferred; CLI-only for now",
-    ),
-    (
         "secret.ssh.rotate",
         Surface::Http,
-        "control-API route deferred; CLI-only for now",
-    ),
-    (
-        "secret.ssh.rotate",
-        Surface::Grpc,
         "control-API route deferred; CLI-only for now",
     ),
     // -- programs (THE-33): CLI-implemented locally; control-API routes deferred.
     // The verbs run against the local per-profile DB + git, so the CLI covers
-    // them directly; HTTP/gRPC routes for a remote operator are future work.
+    // them directly; HTTP routes for a remote operator are future work.
     (
         "program.list",
         Surface::Http,
-        "control-API route deferred; CLI-only for now",
-    ),
-    (
-        "program.list",
-        Surface::Grpc,
         "control-API route deferred; CLI-only for now",
     ),
     (
@@ -1492,18 +1444,8 @@ pub const SURFACE_GAPS: &[(&str, Surface, &str)] = &[
         "control-API route deferred; CLI-only for now",
     ),
     (
-        "project.list",
-        Surface::Grpc,
-        "control-API route deferred; CLI-only for now",
-    ),
-    (
         "program.create",
         Surface::Http,
-        "control-API route deferred; CLI-only for now",
-    ),
-    (
-        "program.create",
-        Surface::Grpc,
         "control-API route deferred; CLI-only for now",
     ),
     (
@@ -1512,18 +1454,8 @@ pub const SURFACE_GAPS: &[(&str, Surface, &str)] = &[
         "control-API route deferred; CLI-only for now",
     ),
     (
-        "project.create",
-        Surface::Grpc,
-        "control-API route deferred; CLI-only for now",
-    ),
-    (
         "program.rename",
         Surface::Http,
-        "control-API route deferred; CLI-only for now",
-    ),
-    (
-        "program.rename",
-        Surface::Grpc,
         "control-API route deferred; CLI-only for now",
     ),
     (
@@ -1532,18 +1464,8 @@ pub const SURFACE_GAPS: &[(&str, Surface, &str)] = &[
         "control-API route deferred; CLI-only for now",
     ),
     (
-        "project.rename",
-        Surface::Grpc,
-        "control-API route deferred; CLI-only for now",
-    ),
-    (
         "program.rm",
         Surface::Http,
-        "control-API route deferred; CLI-only for now",
-    ),
-    (
-        "program.rm",
-        Surface::Grpc,
         "control-API route deferred; CLI-only for now",
     ),
     (
@@ -1552,18 +1474,8 @@ pub const SURFACE_GAPS: &[(&str, Surface, &str)] = &[
         "control-API route deferred; CLI-only for now",
     ),
     (
-        "project.rm",
-        Surface::Grpc,
-        "control-API route deferred; CLI-only for now",
-    ),
-    (
         "program.assign",
         Surface::Http,
-        "control-API route deferred; CLI-only for now",
-    ),
-    (
-        "program.assign",
-        Surface::Grpc,
         "control-API route deferred; CLI-only for now",
     ),
     (
@@ -1572,28 +1484,13 @@ pub const SURFACE_GAPS: &[(&str, Surface, &str)] = &[
         "control-API route deferred; CLI-only for now",
     ),
     (
-        "project.assign",
-        Surface::Grpc,
-        "control-API route deferred; CLI-only for now",
-    ),
-    (
         "program.new_feature",
         Surface::Http,
         "control-API route deferred; CLI-only for now",
     ),
     (
-        "program.new_feature",
-        Surface::Grpc,
-        "control-API route deferred; CLI-only for now",
-    ),
-    (
         "project.new_feature",
         Surface::Http,
-        "control-API route deferred; CLI-only for now",
-    ),
-    (
-        "project.new_feature",
-        Surface::Grpc,
         "control-API route deferred; CLI-only for now",
     ),
     // -- MCP: only actions with no useful agent-call contract stay excused.
@@ -1725,73 +1622,6 @@ pub const GAP_DISPOSITIONS: &[(&str, Surface, GapDisposition)] = &[
         "project.new_feature",
         Surface::Http,
         GapDisposition::Deferred { review: "THE-201" },
-    ),
-    // -- grpc: dispositions follow the corresponding SURFACE_GAPS rows --
-    ("secret.set", Surface::Grpc, GapDisposition::Unsafe),
-    ("secret.rm", Surface::Grpc, GapDisposition::Unsafe),
-    ("secret.list", Surface::Grpc, GapDisposition::Unsafe),
-    ("secret.migrate", Surface::Grpc, GapDisposition::Unsafe),
-    ("secret.audit", Surface::Grpc, GapDisposition::Unsafe),
-    ("secret.ssh.rotate", Surface::Grpc, GapDisposition::Unsafe),
-    (
-        "program.list",
-        Surface::Grpc,
-        GapDisposition::Deferred { review: "THE-204" },
-    ),
-    (
-        "project.list",
-        Surface::Grpc,
-        GapDisposition::Deferred { review: "THE-204" },
-    ),
-    (
-        "program.create",
-        Surface::Grpc,
-        GapDisposition::Deferred { review: "THE-204" },
-    ),
-    (
-        "project.create",
-        Surface::Grpc,
-        GapDisposition::Deferred { review: "THE-204" },
-    ),
-    (
-        "program.rename",
-        Surface::Grpc,
-        GapDisposition::Deferred { review: "THE-204" },
-    ),
-    (
-        "project.rename",
-        Surface::Grpc,
-        GapDisposition::Deferred { review: "THE-204" },
-    ),
-    (
-        "program.rm",
-        Surface::Grpc,
-        GapDisposition::Deferred { review: "THE-204" },
-    ),
-    (
-        "project.rm",
-        Surface::Grpc,
-        GapDisposition::Deferred { review: "THE-204" },
-    ),
-    (
-        "program.assign",
-        Surface::Grpc,
-        GapDisposition::Deferred { review: "THE-204" },
-    ),
-    (
-        "project.assign",
-        Surface::Grpc,
-        GapDisposition::Deferred { review: "THE-204" },
-    ),
-    (
-        "program.new_feature",
-        Surface::Grpc,
-        GapDisposition::Deferred { review: "THE-204" },
-    ),
-    (
-        "project.new_feature",
-        Surface::Grpc,
-        GapDisposition::Deferred { review: "THE-204" },
     ),
     // -- mcp: dispositions follow the corresponding SURFACE_GAPS rows --
     ("sessions.detach", Surface::Mcp, GapDisposition::Unsafe),
@@ -2378,7 +2208,7 @@ mod tests {
             assert_eq!(scope_of(approval), Scope::Write);
             for surface in approval.surfaces.iter() {
                 assert!(
-                    matches!(surface, Surface::Http | Surface::Grpc | Surface::Cli),
+                    matches!(surface, Surface::Http | Surface::Cli),
                     "workers.approve has non-operator surface {}",
                     surface.as_str()
                 );
@@ -2422,7 +2252,7 @@ mod tests {
         assert_eq!(s.names(), ["http", "plugin"]);
         assert_eq!(SurfaceSet::NONE.names(), Vec::<&str>::new());
         assert_eq!(SurfaceSet::ALL.iter().count(), Surface::ALL.len());
-        assert_eq!(serde_json::to_string(&Surface::Grpc).unwrap(), "\"grpc\"");
+        assert_eq!(serde_json::to_string(&Surface::Mcp).unwrap(), "\"mcp\"");
         assert_eq!(format!("{}", CapId("a.b")), "a.b");
         assert_eq!(SurfaceSet::default(), SurfaceSet::NONE);
     }
@@ -2462,11 +2292,10 @@ mod tests {
 
     #[test]
     fn required_for_excludes_gaps() {
-        // The rows gRPC mirrors are required of it; the ones it still owes
-        // (the CLI-first operator families) are excused.
-        let grpc: Vec<&str> = required_for(Surface::Grpc).map(|c| c.id.0).collect();
-        assert!(grpc.contains(&"sessions.list"));
-        assert!(grpc.contains(&"merge.list"), "gRPC now mirrors merge.list");
+        // Excused rows (the CLI-first operator families) are not required.
+        let http: Vec<&str> = required_for(Surface::Http).map(|c| c.id.0).collect();
+        assert!(http.contains(&"sessions.list"));
+        assert!(!http.contains(&"secret.set"), "secret.set is an HTTP gap");
         let mcp: Vec<&str> = required_for(Surface::Mcp).map(|c| c.id.0).collect();
         assert!(mcp.contains(&"sessions.list"));
         assert!(mcp.contains(&"git.status"), "git.status is mirrored on MCP");
@@ -2642,7 +2471,6 @@ mod tests {
             let c = lookup(id).unwrap();
             assert!(c.surfaces.contains(Surface::Http), "{id} on http");
             assert!(c.surfaces.contains(Surface::Cli), "{id} on cli");
-            assert!(!c.surfaces.contains(Surface::Grpc), "{id} off grpc");
             assert!(!c.surfaces.contains(Surface::Mcp), "{id} off mcp");
             assert!(!c.surfaces.contains(Surface::Plugin), "{id} off plugin");
             // …and none of these is a SURFACE_GAPS excuse on any surface.
@@ -2657,10 +2485,9 @@ mod tests {
         let doctor = lookup("doctor.bundle").unwrap();
         assert_eq!(doctor.surfaces, SurfaceSet::of(&[Surface::Cli]));
         assert!(!is_gap("doctor.bundle", Surface::Http));
-        assert!(!is_gap("doctor.bundle", Surface::Grpc));
         let preset = lookup("launch.preset").unwrap();
         assert_eq!(preset.surfaces, SurfaceSet::of(&[Surface::Cli]));
-        for surface in [Surface::Http, Surface::Grpc, Surface::Mcp] {
+        for surface in [Surface::Http, Surface::Mcp] {
             assert!(!is_gap("launch.preset", surface));
         }
         for id in ["search.query", "search.replace"] {
@@ -2669,7 +2496,7 @@ mod tests {
                 SurfaceSet::of(&[Surface::Http, Surface::Cli]),
                 "{id}"
             );
-            for surface in [Surface::Grpc, Surface::Mcp, Surface::Plugin] {
+            for surface in [Surface::Mcp, Surface::Plugin] {
                 assert!(!is_gap(id, surface), "{id}/{}", surface.as_str());
             }
         }
@@ -2701,7 +2528,7 @@ mod tests {
             crate::control::Scope::Exec
         );
         for id in ["launch.catalog", "launch.open"] {
-            for surface in [Surface::Grpc, Surface::Mcp, Surface::Plugin] {
+            for surface in [Surface::Mcp, Surface::Plugin] {
                 assert!(!is_gap(id, surface), "{id}/{}", surface.as_str());
             }
         }
@@ -2718,7 +2545,7 @@ mod tests {
             "model_proxy.start",
             "model_proxy.stop",
         ];
-        for surface in [Surface::Http, Surface::Grpc, Surface::Mcp, Surface::Plugin] {
+        for surface in [Surface::Http, Surface::Mcp, Surface::Plugin] {
             let routed: Vec<_> = required_for(surface)
                 .filter(|capability| cli_only.contains(&capability.id.0))
                 .map(|capability| capability.id.0)
@@ -2732,7 +2559,7 @@ mod tests {
         for id in cli_only {
             let capability = lookup(id).unwrap();
             assert_eq!(capability.surfaces, SurfaceSet::of(&[Surface::Cli]), "{id}");
-            for surface in [Surface::Http, Surface::Grpc, Surface::Mcp, Surface::Plugin] {
+            for surface in [Surface::Http, Surface::Mcp, Surface::Plugin] {
                 assert!(
                     !capability.surfaces.contains(surface),
                     "{id} on {}",
@@ -2753,13 +2580,7 @@ mod tests {
         let create = lookup("worktrees.create").unwrap();
         assert_eq!(
             create.surfaces,
-            SurfaceSet::of(&[
-                Surface::Http,
-                Surface::Grpc,
-                Surface::Cli,
-                Surface::Plugin,
-                Surface::Mcp
-            ])
+            SurfaceSet::of(&[Surface::Http, Surface::Cli, Surface::Plugin, Surface::Mcp])
         );
         assert!(create.surfaces.contains(Surface::Mcp));
         assert!(!is_gap("worktrees.create", Surface::Mcp));

@@ -493,3 +493,42 @@ async fn a_reload_re_points_a_subscribed_metrics_topic() {
     assert_eq!(apply(&svc, Arc::new(Config::default())), [TopicId::Metrics]);
     assert!(next_metrics(&mut sub).await.targets.is_empty());
 }
+
+// --- the daemon schedulers (THE-4109) ---------------------------------------------
+
+#[test]
+fn scheduler_changes_flags_merge_queue_and_automations() {
+    let base = Config::default();
+    assert_eq!(scheduler_changes(&base, &base), SchedulerChanges::default());
+
+    let mut merge = base.clone();
+    merge.merge_queue.on_landed = thegn_core::config::OnLanded::Off;
+    assert_eq!(
+        scheduler_changes(&base, &merge),
+        SchedulerChanges {
+            any: true,
+            automations: false,
+        }
+    );
+
+    let mut rules = base.clone();
+    rules
+        .automations
+        .rules
+        .push(thegn_core::config_automations::AutomationRuleConfig::default());
+    let changes = scheduler_changes(&base, &rules);
+    assert!(changes.any && changes.automations);
+}
+
+#[test]
+fn only_follow_schedulers_marks_a_service() {
+    let state = IsolatedState::new();
+    let svc = service(&state, Config::default());
+    assert!(
+        !follows_schedulers(&svc),
+        "the UI-hosted service never follows"
+    );
+    follow_schedulers(&svc);
+    assert!(follows_schedulers(&svc));
+    assert!(is_watching(&svc.daemon_id));
+}

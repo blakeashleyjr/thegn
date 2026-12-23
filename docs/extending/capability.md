@@ -17,7 +17,7 @@ Every external door projects `thegn_core::capability::CATALOG`
    from the table) **plus its `API_CALLS` row** (`cap`, method, path —
    `api_calls_mirror_routes` fails without it; with it, `thegn api call`
    and the CLI surface (`cli_control_caps()` derives from the table) work
-   with zero client code), a gRPC method + `GRPC_CAPS` entry, the MCP tool
+   with zero client code), the MCP tool
    - `MCP_STATE_CAPS`. **Plugins need no per-verb code** — a non-streaming row
      listing `Surface::Plugin` is dispatched generically off the `API_CALLS`
      spine (`plugin_host_call_caps()` is derived from the catalog). Anything you
@@ -51,6 +51,6 @@ control_schema`). Changes are additive within `/v1` unless an accepted
    `gui/thegn-gui/src/net/`.
 
 **Gates:** `every_verb_has_exactly_one_row`, `admin_caps_never_reach_mcp_or_plugin`,
-`gaps_are_real_and_unique`, the five per-surface `coverage_problems`
+`gaps_are_real_and_unique`, the four per-surface `coverage_problems`
 tests (missing route, stale gap, unknown id all fail),
 `api_calls_mirror_routes`, and the `control_schema` snapshot.

@@ -11,6 +11,8 @@ All notable changes to **thegn** are documented here. The format follows
 
 - `agent run --wait --track` now rebinds its dispatch row to the quota-retry session, so `agent result --row`, `dispatch wait --row` and the JSON `dispatch_run.session` follow the session that actually ran.
 
+- The server image now takes ownership of a fresh, root-owned `/data` volume before it drops to uid 1000, so a first `fly deploy` onto a new volume can write its state.
+
 ## [0.1.0-alpha.183] — 2026-12-19
 
 ### Fixed

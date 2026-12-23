@@ -106,14 +106,20 @@ const fn from_u8(v: u8) -> Channel {
     }
 }
 
-/// The channel this build defaults to when nothing overrides it: `Dev` iff the
-/// `dev` Cargo feature is compiled in, else `Stable`.
-pub const fn default_channel() -> Channel {
-    if cfg!(feature = "dev") {
+/// The channel a build defaults to when nothing overrides it: `Dev` iff
+/// `dev_feature` (the `dev` Cargo feature) is set, else `Stable`.
+const fn default_channel_for(dev_feature: bool) -> Channel {
+    if dev_feature {
         Channel::Dev
     } else {
         Channel::Stable
     }
+}
+
+/// The channel this build defaults to when nothing overrides it: `Dev` iff the
+/// `dev` Cargo feature is compiled in, else `Stable`.
+pub const fn default_channel() -> Channel {
+    default_channel_for(cfg!(feature = "dev"))
 }
 
 /// Resolve the channel from an environment source, falling back to
@@ -204,6 +210,17 @@ mod tests {
 
         assert!(cfg.clamp_to_channel(channel).is_empty());
         assert!(cfg.replay.enabled);
+    }
+
+    #[test]
+    fn default_channel_for_selects_dev_only_with_the_feature() {
+        assert_eq!(default_channel_for(true), Channel::Dev);
+        assert_eq!(default_channel_for(false), Channel::Stable);
+    }
+
+    #[test]
+    fn default_channel_follows_the_dev_feature() {
+        assert_eq!(default_channel(), default_channel_for(cfg!(feature = "dev")));
     }
 
     #[test]
