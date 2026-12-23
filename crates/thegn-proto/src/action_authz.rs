@@ -120,13 +120,25 @@ pub fn action_requirements(id: &str) -> Result<ActionRequirements, ActionAuthzEr
     })
 }
 
-/// The resource an invocation acts on, for the audit record: the worktree,
-/// else the path (a repo or project root), else the session. Empty when the
+/// The resource an invocation acts on, for the audit record. It follows the
+/// field precedence the dispatcher uses: `merge-drain` prefers `args.worktree`
+/// and `zone-assign` prefers `args.repo`, then the outer path; every other
+/// action takes the worktree, else the path, else the session. Empty when the
 /// request names none.
 pub fn invoke_resource(req: &ActionInvokeReq) -> &str {
-    [&req.worktree, &req.path, &req.session]
+    let arg = |key: &str| req.args.get(key).and_then(|v| v.as_str());
+    let preferred = match req.id.as_str() {
+        "merge-drain" => arg("worktree"),
+        "zone-assign" => arg("repo"),
+        _ => None,
+    };
+    let outer = match req.id.as_str() {
+        "zone-assign" => [&req.path, &req.worktree, &req.session],
+        _ => [&req.worktree, &req.path, &req.session],
+    };
+    preferred
         .into_iter()
-        .filter_map(|field| field.as_deref())
+        .chain(outer.into_iter().filter_map(|field| field.as_deref()))
         .find(|value| !value.is_empty())
         .unwrap_or("")
 }
@@ -236,5 +248,48 @@ mod tests {
         assert_eq!(invoke_resource(&req(None, Some("/p"), Some("s"))), "/p");
         assert_eq!(invoke_resource(&req(Some(""), None, Some("s"))), "s");
         assert_eq!(invoke_resource(&req(None, None, None)), "");
+    }
+
+    #[test]
+    fn merge_drain_and_zone_assign_audit_the_target_dispatch_acts_on() {
+        let req = |id: &str, worktree: Option<&str>, path: Option<&str>, args: serde_json::Value| {
+            ActionInvokeReq {
+                id: id.into(),
+                worktree: worktree.map(Into::into),
+                session: None,
+                path: path.map(Into::into),
+                args,
+            }
+        };
+        let drain_args = serde_json::json!({ "worktree": "/b" });
+        assert_eq!(
+            invoke_resource(&req("merge-drain", None, None, drain_args.clone())),
+            "/b"
+        );
+        assert_eq!(
+            invoke_resource(&req("merge-drain", Some("/a"), None, drain_args)),
+            "/b"
+        );
+        assert_eq!(
+            invoke_resource(&req("merge-drain", Some("/a"), None, serde_json::Value::Null)),
+            "/a"
+        );
+        let zone_args = serde_json::json!({ "repo": "/r" });
+        assert_eq!(
+            invoke_resource(&req("zone-assign", None, None, zone_args.clone())),
+            "/r"
+        );
+        assert_eq!(
+            invoke_resource(&req("zone-assign", Some("/w"), Some("/p"), zone_args)),
+            "/r"
+        );
+        assert_eq!(
+            invoke_resource(&req("zone-assign", Some("/w"), Some("/p"), serde_json::Value::Null)),
+            "/p"
+        );
+        assert_eq!(
+            invoke_resource(&req("zone-assign", Some("/w"), None, serde_json::Value::Null)),
+            "/w"
+        );
     }
 }

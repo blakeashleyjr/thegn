@@ -693,12 +693,11 @@ mod tests {
             invokable >= IMPLEMENTED_FLOOR,
             "{invokable} invokable actions, floor {IMPLEMENTED_FLOOR}"
         );
-        let missing: Vec<&str> = actions
+        let mut missing_sorted: Vec<&str> = actions
             .iter()
             .filter(|a| matches!(a.route, ActionRouteKind::CatalogMissing))
             .map(|a| a.id.as_str())
             .collect();
-        let mut missing_sorted = missing.clone();
         missing_sorted.sort_unstable();
         assert_eq!(missing_sorted, CATALOG_MISSING);
         let targets: std::collections::HashSet<_> = CATALOG_MISSING

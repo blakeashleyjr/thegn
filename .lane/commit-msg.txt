@@ -1,8 +1,9 @@
-test(core): make the attention batch tests detect per-row commits
+fix(actions): audit the target merge-drain and zone-assign act on
 
-Seed live session hands for every worktree and assert only the targeted ones
-are cleared. Install a commit hook and assert one commit per batch. The
-notification batch test now dismisses two of three rows and checks the
-remaining unread id.
+invoke_resource now follows the dispatcher's field precedence for the two
+newly invokable verbs (args.worktree for merge-drain; args.repo, then path,
+then worktree for zone-assign), so the mapped audit record names the real
+target. Restore the git.sync row in action-routes.md that the formatter
+truncated.
 
-Refs: THE-3816
+Refs: THE-3243

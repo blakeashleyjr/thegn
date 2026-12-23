@@ -1,8 +1,14 @@
 Verdict: implementation-ready
 
-Fix pass, test-only change in `crates/thegn-core/src/db_tests.rs`:
-- Added helper `count_commits` (commit_hook counter, same pattern as `resolve_orphan_attention_prepares_one_update`).
-- `ack_attention_many_acks_and_retires_every_target_in_one_commit`: seeds a notification and a live session hand for three worktrees, acks two, asserts exactly one commit, two acks, one unread (`/wt/c`) and only hand `sc` left.
-- `mark_notifications_read_many_marks_only_the_given_ids_in_one_commit`: seeds three rows, dismisses two, asserts one commit and that the remaining unread id is the third.
+## Fix pass changes
 
-Unsure points: `conn_mut` is `pub(crate)` and db_tests is in-crate; the `hand(session, path, body, since)` helper signature was read at db_tests.rs:6942. Not compiled or run, per lane rules. The ratchet script was not run.
+- `crates/thegn-proto/src/action_authz.rs`: `invoke_resource` is now action-aware. `merge-drain` prefers `args.worktree`, then outer worktree/path/session. `zone-assign` prefers `args.repo`, then outer path, worktree, session. All other actions are unchanged. This matches the dispatch arms in `native_actions.rs`.
+- Test added: `merge_drain_and_zone_assign_audit_the_target_dispatch_acts_on` covers args-only, conflicting (args vs outer) and fallback targets for both verbs. The existing resource-order test still covers other ids.
+- `openspec/changes/add-native-client/action-routes.md:481`: restored the full `git.sync` row (backing with Push, Pull and Fetch, and the `git-push`, `git-pull`, `git-fetch` unblocks). The alternatives are written as prose so no `\|` remains in the table cell.
+- `crates/thegn-host/src/daemon/native_actions.rs` (nit): collect directly into `missing_sorted` and sort in place. `missing` had no other users.
+
+## Unsure / not checked
+
+- Could not run the ratchet script or any build (sandbox refused compound commands). Please run it.
+- `invoke_resource` uses `req.args.get(key).and_then(|v| v.as_str())`. `args` is a `serde_json::Value`, so `get` on a non-object returns `None`. The closure borrows `req`, and the returned `&str` lives as long as `req`; I believe lifetime elision is fine.
+- The restored markdown row is not column-padded; the formatter may re-pad it.
