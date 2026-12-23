@@ -29,10 +29,8 @@ pub fn palette_with_catalog(
     accent: &str,
     focus: &str,
 ) -> Palette {
-    let mut palette = crate::theme::PRESETS
-        .iter()
-        .find(|name| crate::theme_identity::matches(name, preset_name))
-        .and_then(|name| preset(name))
+    let mut palette = crate::theme_identity::builtin_named(preset_name)
+        .and_then(preset)
         .or_else(|| {
             crate::theme_identity::ThemeCatalog::new(user_themes)
                 .resolve_user(preset_name)
