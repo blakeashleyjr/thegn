@@ -551,6 +551,21 @@
           shellcheck.enable = true;
           yamllint.enable = true;
 
+          # Lane scratch must never be committed (THE-4278). `/.lane/` is in
+          # .gitignore, but ignore rules do not cover force-added or already-tracked
+          # paths. HUNT2-sec-core-6 re-added scratch that way (a9ac64d9a4,
+          # c9190eac84). `just ratchets` runs the same script because the fold path
+          # runs no git hooks.
+          no-lane-scratch = {
+            enable = true;
+            name = "no tracked .lane/ scratch";
+            entry = "scripts/check-no-lane-scratch.sh";
+            language = "system";
+            pass_filenames = false;
+            always_run = true;
+            stages = ["pre-commit" "pre-merge-commit"];
+          };
+
           # ── Tiered gates ────────────────────────────────────────────────────
           # pre-commit stays CHEAP (formatting + shell/yaml lint) so commits are
           # near-instant. The correctness gates — clippy, the full test suite, and
