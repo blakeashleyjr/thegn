@@ -163,6 +163,14 @@ pub(crate) fn provision_managed(
         )
     })?;
     let name = auto_host_name(&template.size, nonce);
+    // A long `size` makes the generated name an invalid provider name. Say so
+    // here: later steps would misreport it as a missing token or managed key.
+    thegn_svc::vps::registry::checked_name(&name).map_err(|error| {
+        anyhow!(
+            "autoscale lane {}: engine host name {name} is not a valid provider name ({error}); use a shorter size",
+            template.lane_key()
+        )
+    })?;
     let pc = lane_provider_config(template);
     let provider = crate::provider_factory::vps_provider_for(&pc, &name)
         .ok_or_else(|| anyhow!("no API token / managed key for {}", template.provider))?;
@@ -893,6 +901,23 @@ mod tests {
         };
         let err = provision_managed(&cfg, &db, &t).unwrap_err();
         assert!(err.to_string().contains("not a sizable VPS kind"), "{err}");
+    }
+
+    #[test]
+    fn provision_reports_an_overlong_size_as_an_invalid_name() {
+        let _state = crate::testenv::IsolatedState::new();
+        let cfg = Config::default();
+        let db = Db::open_memory().unwrap();
+        // "tg-auto-" + 40 + "-" + 16 hex = 65 bytes, past the 63-byte limit.
+        let t = ManagedTemplate {
+            provider: "hetzner".into(),
+            size: "x".repeat(40),
+            ..Default::default()
+        };
+        let err = format!("{:#}", provision_managed(&cfg, &db, &t).unwrap_err());
+        assert!(err.contains("not a valid provider name"), "{err}");
+        assert!(!err.contains("API token"), "{err}");
+        assert!(db.live_compute_meters().unwrap().is_empty());
     }
 
     #[test]
