@@ -29,9 +29,13 @@
 //!
 //! # Gating
 //!
-//! Nothing runs until a config-driven topic is first built, which needs a
-//! subscriber ([`ensure_watching`] is called from those builders only). With no
-//! subscriber there is no thread, no watcher and no file read. Once started the
+//! For the in-process (UI-hosted) service nothing runs until a config-driven
+//! topic is first built, which needs a subscriber ([`ensure_watching`] is called
+//! from those builders only). With no subscriber there is no thread, no watcher
+//! and no file read. The daemon body is the exception: it starts the watcher at
+//! boot through [`follow_schedulers`] (THE-4109), so the maintenance sweep, the
+//! `schedule_due` producer, the headless producers and the automation runtime
+//! follow a reload; a reload also re-arms them. Once started the
 //! thread blocks on its channel: no timer and no polling, so it costs nothing
 //! while the file is quiet. It ends when the service is dropped (checked on the
 //! next event). Limits: it reloads what the *service's process* captured at
@@ -61,6 +65,66 @@ static LIVE: LazyLock<Mutex<HashMap<String, Arc<Config>>>> =
 
 /// Services whose watcher has been started (at most once each).
 static WATCHING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Daemon ids whose daemon body armed the schedulers (THE-4109). The
+/// UI-hosted in-process service is never in it, so its reload re-arms nothing
+/// (the UI reinstalls its own automation runtime).
+static SCHEDULERS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Mark `svc` as owning the daemon schedulers and start its config watcher, so
+/// a file edit reaches them with no subscriber (THE-4109).
+pub(crate) fn follow_schedulers(svc: &Arc<DaemonService>) {
+    SCHEDULERS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(svc.daemon_id.clone());
+    ensure_watching(svc);
+}
+
+fn follows_schedulers(svc: &DaemonService) -> bool {
+    SCHEDULERS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&svc.daemon_id)
+}
+
+/// What a reload changes for the daemon schedulers.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct SchedulerChanges {
+    /// Any configuration section differs.
+    pub any: bool,
+    /// The automation runtime's inputs differ (rules, Lead, notification routes).
+    pub automations: bool,
+}
+
+/// Which scheduler inputs differ between two configurations. Pure.
+pub(crate) fn scheduler_changes(old: &Config, new: &Config) -> SchedulerChanges {
+    SchedulerChanges {
+        any: differs(old, new),
+        automations: old.effective_automations() != new.effective_automations()
+            || crate::lead::enabled(old) != crate::lead::enabled(new)
+            || differs(&old.notifications, &new.notifications),
+    }
+}
+
+/// Re-arm the daemon schedulers after a reload. `apply` has already stored
+/// `next`, which the producers read through [`current`].
+fn reconfigure_schedulers(previous: &Config, next: &Arc<Config>) {
+    let changes = scheduler_changes(previous, next);
+    if !changes.any {
+        return;
+    }
+    if changes.automations {
+        crate::automation_runtime::install(next);
+    }
+    crate::automation_schedule::reconfigure(Arc::clone(next));
+    crate::daemon::producers::rearm();
+    tracing::info!(
+        target: "thegn::daemon",
+        automations = changes.automations,
+        "config reload re-armed the daemon schedulers"
+    );
+}
 
 /// The configuration the view producers of `svc` read right now.
 pub(crate) fn current(svc: &DaemonService) -> Arc<Config> {
@@ -191,7 +255,10 @@ pub(crate) fn apply(svc: &DaemonService, next: Arc<Config>) -> Vec<TopicId> {
     let changed = changed_topics(&previous, &next);
     LIVE.lock()
         .unwrap_or_else(|p| p.into_inner())
-        .insert(svc.daemon_id.clone(), next);
+        .insert(svc.daemon_id.clone(), Arc::clone(&next));
+    if follows_schedulers(svc) {
+        reconfigure_schedulers(&previous, &next);
+    }
     for topic in &changed {
         svc.views.poke(topic);
     }
@@ -231,7 +298,7 @@ pub(crate) fn ensure_watching(svc: &Arc<DaemonService>) {
         tracing::warn!(
             target: "thegn::views",
             %error,
-            "config watcher thread not started; weather and metrics follow a restart, not a reload"
+            "config watcher thread not started; config edits take effect on restart"
         );
     }
 }
