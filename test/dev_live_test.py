@@ -345,5 +345,19 @@ class DevLiveTests(unittest.TestCase):
                 live.main([], home=home)
 
 
+class JustfileLintTests(unittest.TestCase):
+    def test_no_recipe_sets_the_dev_channel_without_a_config_dir(self):
+        recipe, bodies = None, {}
+        for line in (ROOT / "justfile").read_text().splitlines():
+            if line and not line[0].isspace() and not line.startswith("#"):
+                recipe = line.split(":")[0].split()[0] if ":" in line else None
+                bodies[recipe] = ""
+            elif recipe and line.startswith((" ", "\t")):
+                bodies[recipe] += line + "\n"
+        for name, body in bodies.items():
+            if "THEGN_CHANNEL=dev" in body:
+                self.assertIn("THEGN_CONFIG_DIR", body, f"just {name} sets THEGN_CHANNEL=dev without THEGN_CONFIG_DIR")
+
+
 if __name__ == "__main__":
     unittest.main()

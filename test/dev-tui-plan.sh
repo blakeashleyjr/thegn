@@ -54,7 +54,7 @@ inline_plan="$(just --dry-run start term 2>&1)"
   echo "start-term's ghostty child must record its generation via inst_record" >&2
   exit 1
 }
-for recipe in start-dev start-mq; do
+for recipe in start-mq; do
   r_plan="$(just --dry-run "$recipe" dev 2>&1)"
   # shellcheck disable=SC2016 # literal match
   [[ $r_plan == *'inst_restart "$pidfile" $$'* && $r_plan != *'kill "$(cat'* && $r_plan != *pkill* ]] || {

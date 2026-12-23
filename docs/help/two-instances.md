@@ -22,7 +22,7 @@ can be rebuilt and restarted freely without touching the stable one.
 
 Each instance has its own daemon, database, worktrees and config.
 
-`just start` and `just start-dev` remain throwaway instances with their own state but the shared config.
+`just start` remains a throwaway instance with their own state but the shared config.
 
 ## Set it up
 

@@ -1517,45 +1517,10 @@ start name="dev": build
 # Alias for `start`.
 attach: start
 
-# Like `start`, but every invocation spins up a FRESH, randomly-named sandbox
-# ($HOME/.thegn-clean-<rand>/{state,run}) so it never touches the daily DB or
-# any other `just start`/install instance. Nothing is reattached (unique name),
-# so you always get a clean db + work area. Ephemeral by design — the dirs are
-# left on disk for post-mortem; sweep them with `just install-clean-sweep`.
-# Do not override XDG_RUNTIME_DIR: masks and the control-socket guard key off the env runtime dir.
-install-clean: build
-    #!/usr/bin/env bash
-    set -euo pipefail
-    rand="$(od -An -N6 -tx1 /dev/urandom | tr -d ' ')"
-    root="$HOME/.thegn-clean-$rand"; state="$root/state"; run="$root/run"
-    mkdir -p "$state" "$run"
-    echo "install-clean: fresh sandbox at $root (XDG_STATE_HOME=$state)" >&2
-    exec env \
-      "THEGN_ALACRITTY_CONFIG=$PWD/config/alacritty.toml" \
-      "XDG_STATE_HOME=$state" \
-      "THEGN_NO_MIGRATE=1" \
-      "{{bin}}"
-
-# Remove every ephemeral `just install-clean` sandbox ($HOME/.thegn-clean-*).
-install-clean-sweep:
-    rm -rf "$HOME"/.thegn-clean-*; echo "swept $HOME/.thegn-clean-*"
-
 # Install the latest published release (or `just clean-install-check --tag TAG`)
 # into clean podman containers (ubuntu, debian, fedora, musl) and smoke-test it.
 clean-install-check *args:
     bash test/clean-install-check.sh {{args}}
-
-# Like `start`, but in the dev release channel (experimental subsystems enabled)
-# via the runtime override — no separate binary needed. `just start-dev name=x`.
-# Do not override XDG_RUNTIME_DIR: masks and the control-socket guard key off the env runtime dir.
-start-dev name="dev": build
-    state="$HOME/.thegn-{{name}}/state"; run="$HOME/.thegn-{{name}}/run"; pidfile="$run/thegn.pid"; mkdir -p "$state" "$run"; \
-      . "$PWD/test/lib/instance.sh"; INST_STATE="$state" inst_restart "$pidfile" $$ || exit 1; exec env \
-      "THEGN_ALACRITTY_CONFIG=$PWD/config/alacritty.toml" \
-      "XDG_STATE_HOME=$state" \
-      "THEGN_NO_MIGRATE=1" \
-      "THEGN_CHANNEL=dev" \
-      "{{bin}}"
 
 # Start the DEV instance with the DEBUG build (`just live` uses a release build). The first launch seeds ~/.config/thegn-dev from the stable config (ports shifted, secrets not copied). See `thegn help two-instances`.
 devel: build

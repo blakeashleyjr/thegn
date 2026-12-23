@@ -308,7 +308,7 @@ def binary_version(ctx: Ctx, binary: Path) -> str | None:
     """`thegn 0.1.0-alpha.100` -> `0.1.0-alpha.100`; None when absent or not runnable."""
     if not binary.is_file():
         return None
-    env = dict(ctx.environ, THEGN_NO_MIGRATE="1")
+    env = dict(scrubbed_base(ctx), THEGN_NO_MIGRATE="1")
     try:
         result = ctx.run([str(binary), "--version"], text=True, env=env, timeout=30)
     except (OSError, subprocess.SubprocessError):
@@ -460,15 +460,40 @@ def publish_cache_entry(
 
 
 # ---------------------------------------------------------------- restart
+SCRUB_KEEP = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR", "DISPLAY",
+              "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE", "DBUS_SESSION_BUS_ADDRESS",
+              "SSH_AUTH_SOCK")
+
+
+def scrubbed_base(ctx: Ctx) -> dict:
+    """The caller's env cut down to PATH, HOME and display vars: no THEGN_* or XDG_STATE_HOME leaks through."""
+    return {k: v for k, v in ctx.environ.items() if k in SCRUB_KEEP}
+
+
+def resolver_env(ctx: Ctx, binary: Path, name: str, base: dict) -> dict | None:
+    """`thegn instance env <name> --json` applied over `base`; None when the resolver cannot answer."""
+    try:
+        result = ctx.run([str(binary), "instance", "env", name, "--json"], text=True, env=base, timeout=20)
+        data = json.loads(result.stdout or "")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if result.returncode != 0 or not isinstance(data, dict) or not isinstance(data.get("set"), dict):
+        return None
+    # The resolver redacts secret-looking values; never hand a placeholder to a child.
+    return {**base, **{k: v for k, v in data["set"].items() if v != "[REDACTED]"}}
+
+
 def instance(ctx: Ctx, name: str) -> dict:
     """Binary, state dir and the environment `thegn daemon stop` / the launcher need, for one instance."""
-    base = {k: v for k, v in ctx.environ.items() if k not in dev_live.PANE_VARS}
+    # The env comes from the resolver on a scrubbed base, never from the caller's env, so a command
+    # run from a dev pane cannot hand stable the dev config, state or channel.
+    base = scrubbed_base(ctx)
     if name == "dev":
         paths = dev_live.dev_paths(ctx.home)
-        env = dev_live.dev_env(ctx.environ, paths, "info", 20, 5)
+        env = resolver_env(ctx, paths["bin"], name, base) or dev_live.dev_env(base, paths, "info", 20, 5)
         return {"name": name, "binary": paths["bin"], "state": paths["state"], "env": env, "unset_ok": False}
-    base.pop("XDG_STATE_HOME", None)
-    return {"name": name, "binary": ctx.stable_bin, "state": ctx.stable_state, "env": base, "unset_ok": True}
+    env = resolver_env(ctx, ctx.stable_bin, name, base) or base
+    return {"name": name, "binary": ctx.stable_bin, "state": ctx.stable_state, "env": env, "unset_ok": True}
 
 
 def instance_procs_of(ctx: Ctx, inst: dict):
@@ -491,8 +516,9 @@ def in_own_pane(ctx: Ctx, inst: dict) -> bool:
     """True when this command runs inside a pane of the instance about to be restarted."""
     if not ctx.environ.get("THEGN_SESSION_ID"):
         return False
-    state = ctx.environ.get("XDG_STATE_HOME")
-    return Path(state) == inst["state"] if state else inst["unset_ok"]
+    # THEGN_INSTANCE wins when a launcher exports it; otherwise only dev panes carry the dev channel.
+    pane = ctx.environ.get("THEGN_INSTANCE") or ("dev" if ctx.environ.get("THEGN_CHANNEL") == "dev" else "stable")
+    return pane == inst["name"]
 
 
 def count_panes(ctx: Ctx, inst: dict) -> int | None:
