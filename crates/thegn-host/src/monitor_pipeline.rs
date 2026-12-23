@@ -30,7 +30,7 @@ pub(crate) const UNSTAGED: &str = "unstaged";
 pub(crate) struct PipelineRow {
     /// Roster row id — the board's identity for a row (never its index).
     pub id: i64,
-    /// The stage this row is filed under; [`UNSTAGED`] for a `NULL` stage.
+    /// The stage this row is filed under; `UNSTAGED` for a `NULL` stage.
     pub stage: String,
     /// True on the first row of a stage group — the builder draws a group
     /// heading above it.
@@ -87,7 +87,7 @@ pub(crate) struct DispatchRoster {
     pub lanes: Vec<crate::sidebar_pipeline::Lane>,
     /// True when active rows or finished history were cut at the display caps.
     pub truncated: bool,
-    /// Stage names in configured order. Empty ⇒ [`ordered_rows`] falls back to
+    /// Stage names in configured order. Empty ⇒ `ordered_rows` falls back to
     /// alphabetical stage names.
     pub stage_order: Vec<String>,
     /// `Some` when the latest sample FAILED and `rows` is the last known-good
@@ -113,7 +113,7 @@ pub(crate) struct RosterSample {
     pub result: Result<DispatchRoster, String>,
 }
 
-/// What [`RosterFence::accept`] decided.
+/// What `RosterFence::accept` decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Accepted {
     /// The model roster changed: repaint and refresh the board.
@@ -228,19 +228,19 @@ impl DispatchRoster {
 /// blank stages are skipped by `Pipeline::stage_names`, so a half-written
 /// entry never opens a phantom column. An empty `[[pipeline.stages]]` yields an
 /// empty order and the board falls back to alphabetical stage names (see
-/// [`ordered_rows`]) — stable, just not the org chart's.
+/// `ordered_rows`) — stable, just not the org chart's.
 pub(crate) fn stage_order(cfg: &thegn_core::config::Config) -> Vec<String> {
     cfg.pipeline.stage_names()
 }
 
-/// The stage sequence both surfaces order by — [`ordered_rows`]' row groups and
+/// The stage sequence both surfaces order by — `ordered_rows`' row groups and
 /// the board's COLUMNS — so the two can never disagree about precedence.
 ///
 /// 1. Stages named in `stage_order`, in that order (the org chart), skipping
 ///    blank names and duplicates.
 /// 2. Stages `present` on the roster but absent from the config, by name — a
 ///    stage renamed in config must not make its live rows vanish.
-/// 3. [`UNSTAGED`] last, when present.
+/// 3. `UNSTAGED` last, when present.
 ///
 /// `keep_empty` is the one difference between the two callers: the row fold
 /// skips a configured stage with no rows (there is nothing to list), while the
@@ -281,7 +281,7 @@ pub(crate) fn stage_sequence(
 /// 1. Stages named in `stage_order`, in that order (the org chart).
 /// 2. Stages present on the roster but absent from the config, by name — a
 ///    stage renamed in config must not make its live rows vanish.
-/// 3. `NULL`-stage rows last, under [`UNSTAGED`].
+/// 3. `NULL`-stage rows last, under `UNSTAGED`.
 ///
 /// Within a stage: root rows oldest-first by `dispatched_at_ms` (the order they
 /// were dispatched reads as the order work started), each followed immediately
@@ -618,7 +618,7 @@ fn roster_dirty() -> &'static std::sync::atomic::AtomicBool {
     &F
 }
 
-/// Mark the roster stale (see [`roster_dirty`]).
+/// Mark the roster stale (see `roster_dirty`).
 pub(crate) fn mark_roster_dirty() {
     roster_dirty().store(true, std::sync::atomic::Ordering::Relaxed);
 }
