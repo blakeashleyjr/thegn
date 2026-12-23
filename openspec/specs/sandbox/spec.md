@@ -1900,14 +1900,17 @@ token, validates it off-loop, and on submit writes the env + stores the secret;
 and a System-tab `Environments` panel section listing every configured `[env.*]`
 with a token-status glyph and row actions to bind the env to the current
 worktree, test it, remove it, and open the wizard. Off-loop validation MUST feed
-back over the refresh channel and pulse the waker (no idle polling).
+back over the refresh channel and pulse the waker (no idle polling). On submit
+the wizard SHALL write only the fields the selected kind shows, dropping
+values entered under another kind.
 
 #### Scenario: Creating an env from the wizard binds it to a worktree
 
 - **WHEN** the user opens the Add-environment wizard, picks a cloud kind, pastes
   a token, and submits with bind-to-current-worktree
-- **THEN** the env is written, the token stored, and the current worktree is
-  bound to that env
+- **THEN** the env is written with only the fields the selected kind shows
+  (hidden fields from another kind are not written), the token stored, and the
+  current worktree is bound to that env
 
 #### Scenario: The wizard writes the env off the event loop
 
