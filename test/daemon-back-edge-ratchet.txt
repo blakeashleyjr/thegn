@@ -1,0 +1,95 @@
+# THE RULE: daemon/ (the headless service) must not name host modules outside daemon/.
+# Shared helpers move to thegn-core or thegn-svc (or a new daemon/support). Frontend
+# callbacks are passed in as closures or trait objects. This is the sibling of
+# test/daemon-import-ratchet.txt, which covers the opposite direction.
+#
+# The pattern is file-level. A file stays pinned while any non-comment line matches.
+# The list only shrinks.
+#
+# SEED (2026-12-23, THE-4433): 60 files.
+# After the in-scope THE-4433 work: 60 files. No files cleared; all planned cuts
+# require edits outside the issue's stated Scope.
+#
+# WHAT REMAINS, ranked by crate::<module> hit count in the seed:
+# 89 crate::testenv
+# 62 crate::platform
+# 35 crate::cmd
+# 27 crate::pane_pty
+# 26 crate::agent_run
+# 21 crate::merge_ops
+# 19 crate::handlers
+# 15 crate::hydrate
+# 14 crate::panel
+# 14 crate::config_source
+# 14 crate::ci_refresh
+# 13 crate::agent
+# 12 crate::share
+# 12 crate::automation_runtime
+# 11 crate::gitmut
+# The next targets are platform::qos (moving it into a platform crate or thegn-core
+# trips the platform-cfg ratchets), testenv (tests only) and perf::measure.
+#
+# BLIND SPOTS: (a) super::super::… chains in daemon/<subdir>/ that climb out of
+# daemon/, and top-level super:: in daemon/mod.rs, are not matched. Today every such
+# hit sits inside mod tests. (b) Hits inside an inline #[cfg(test)] mod tests count.
+
+crates/thegn-host/src/daemon/agent_error_cache.rs
+crates/thegn-host/src/daemon/agent_open.rs
+crates/thegn-host/src/daemon/approval_effects.rs
+crates/thegn-host/src/daemon/calendar_api.rs
+crates/thegn-host/src/daemon/client.rs
+crates/thegn-host/src/daemon/control_publish.rs
+crates/thegn-host/src/daemon/fork.rs
+crates/thegn-host/src/daemon/git_facts_watch.rs
+crates/thegn-host/src/daemon/git_facts_watch_tests.rs
+crates/thegn-host/src/daemon/in_process.rs
+crates/thegn-host/src/daemon/info_rows.rs
+crates/thegn-host/src/daemon/launch_catalog.rs
+crates/thegn-host/src/daemon/lead_caps/automations.rs
+crates/thegn-host/src/daemon/lead_caps/halt.rs
+crates/thegn-host/src/daemon/lead_caps/listener.rs
+crates/thegn-host/src/daemon/lead_caps/merge_drain.rs
+crates/thegn-host/src/daemon/lead_caps/notifications.rs
+crates/thegn-host/src/daemon/lead_caps/overview.rs
+crates/thegn-host/src/daemon/lead_caps/proxy_env.rs
+crates/thegn-host/src/daemon/mod.rs
+crates/thegn-host/src/daemon/native_actions.rs
+crates/thegn-host/src/daemon/native_connections.rs
+crates/thegn-host/src/daemon/native_connections_tests.rs
+crates/thegn-host/src/daemon/native_rows.rs
+crates/thegn-host/src/daemon/pipeline_reaper.rs
+crates/thegn-host/src/daemon/pipeline_retry.rs
+crates/thegn-host/src/daemon/plugins_status.rs
+crates/thegn-host/src/daemon/pr_queue_rows.rs
+crates/thegn-host/src/daemon/producers/inbox.rs
+crates/thegn-host/src/daemon/producers/mod.rs
+crates/thegn-host/src/daemon/producers/pr.rs
+crates/thegn-host/src/daemon/producers/queues.rs
+crates/thegn-host/src/daemon/producers/tracker.rs
+crates/thegn-host/src/daemon/pty_diagnostics.rs
+crates/thegn-host/src/daemon/queue_workers.rs
+crates/thegn-host/src/daemon/queue_workers_tests.rs
+crates/thegn-host/src/daemon/record.rs
+crates/thegn-host/src/daemon/search_rows.rs
+crates/thegn-host/src/daemon/seatbelt_log.rs
+crates/thegn-host/src/daemon/service.rs
+crates/thegn-host/src/daemon/session.rs
+crates/thegn-host/src/daemon/share_service.rs
+crates/thegn-host/src/daemon/share_service_tests.rs
+crates/thegn-host/src/daemon/stage_executor.rs
+crates/thegn-host/src/daemon/stage_land.rs
+crates/thegn-host/src/daemon/tui_seed.rs
+crates/thegn-host/src/daemon/view_calendar.rs
+crates/thegn-host/src/daemon/view_config.rs
+crates/thegn-host/src/daemon/view_config_tests.rs
+crates/thegn-host/src/daemon/view_db_watch.rs
+crates/thegn-host/src/daemon/view_metrics.rs
+crates/thegn-host/src/daemon/view_pipeline.rs
+crates/thegn-host/src/daemon/view_plugins.rs
+crates/thegn-host/src/daemon/view_review.rs
+crates/thegn-host/src/daemon/view_shares.rs
+crates/thegn-host/src/daemon/view_usage.rs
+crates/thegn-host/src/daemon/view_usage_tests.rs
+crates/thegn-host/src/daemon/view_weather.rs
+crates/thegn-host/src/daemon/views.rs
+crates/thegn-host/src/daemon/views_refresh_tests.rs
