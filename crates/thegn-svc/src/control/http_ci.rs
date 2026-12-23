@@ -8,17 +8,11 @@ use axum::{
     extract::{Query, State},
     response::{IntoResponse, Response},
 };
-use serde::Deserialize;
 use thegn_core::control::Verb;
 
 use super::http::{ControlState, RequestAuth, authed_target};
 
-#[derive(Debug, Default, Deserialize)]
-pub(super) struct CiRunsQuery {
-    #[serde(default)]
-    pub worktree: String,
-    pub limit: Option<usize>,
-}
+pub(super) use thegn_core::control_dto::CiRunsQuery;
 
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct CiLogsQuery {

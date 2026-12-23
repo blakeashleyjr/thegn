@@ -833,6 +833,13 @@ The number of inline shapes in `ROUTE_TYPES` SHALL be pinned and may only shrink
 - **WHEN** a control wire type changes shape without the snapshot being regenerated
 - **THEN** the snapshot test fails naming the drift
 
+#### Scenario: Lead and worker capabilities publish typed schemas
+
+- **WHEN** an orchestrator reads the control schema for Lead, approval,
+  automation or worker capabilities
+- **THEN** each request and reply refers to a registered wire DTO, and each
+  request accepted by the Lead skill can be constructed from that schema
+
 ### Requirement: gRPC coverage is explicit and shrink-ratcheted
 
 Every implemented gRPC capability SHALL have a proto message and handler

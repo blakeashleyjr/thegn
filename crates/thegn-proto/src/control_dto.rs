@@ -138,6 +138,100 @@ pub struct CiControlCaps {
     pub cancel: bool,
 }
 
+/// One changed file in a worktree's git status response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GitFileStatus {
+    pub path: String,
+    /// Porcelain-style two-letter code.
+    pub code: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub blob: String,
+}
+
+/// Reply from `git.status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GitStatusReply {
+    pub files: Vec<GitFileStatus>,
+}
+
+/// One worktree's cached PR facts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PrStatusRow {
+    pub worktree: String,
+    pub branch: String,
+    pub number: u64,
+    pub title: String,
+    pub state: String,
+    pub url: String,
+    #[serde(default)]
+    pub is_draft: bool,
+    pub fetched_at: i64,
+}
+
+/// Reply from `pr.status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PrStatusReply {
+    pub prs: Vec<PrStatusRow>,
+}
+
+/// Cached CI run history projected through the control plane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CiRunsReply {
+    pub worktree: String,
+    pub runs: serde_json::Value,
+    #[serde(default)]
+    pub discarded_rows: usize,
+    pub source: String,
+    pub fetched_at: i64,
+    #[serde(default)]
+    pub caps: CiControlCaps,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_reason: Option<String>,
+}
+
+/// Query parameters for `ci.runs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CiRunsQuery {
+    #[serde(default)]
+    pub worktree: String,
+    pub limit: Option<usize>,
+}
+
+/// One server's slot in an MCP profile reply.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileServerEnv {
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl std::fmt::Debug for ProfileServerEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProfileServerEnv")
+            .field("env_keys", &self.env.keys().collect::<Vec<_>>())
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
+/// Resolved environment for every server in an MCP proxy profile.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileEnvReply {
+    #[serde(default)]
+    pub servers: std::collections::BTreeMap<String, ProfileServerEnv>,
+}
+
+impl std::fmt::Debug for ProfileEnvReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProfileEnvReply")
+            .field("servers", &self.servers)
+            .finish()
+    }
+}
+
 /// Options shared by the daemon's bounded workspace text search routes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]

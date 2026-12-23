@@ -1634,6 +1634,36 @@ pub(super) fn rig(local_admin: bool) -> Rig {
     rig_with(FakeApi::default(), local_admin)
 }
 
+#[tokio::test]
+async fn malformed_body_is_rejected_after_auth() {
+    let r = rig(false);
+    let unauthenticated = Request::builder()
+        .method("POST")
+        .uri("/v1/automations/runs")
+        .header("content-type", "application/json")
+        .body(Body::from("[]"))
+        .unwrap();
+    let response = router(r.state.clone())
+        .oneshot(unauthenticated)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let read = token(&r, "read");
+    let malformed = Request::builder()
+        .method("POST")
+        .uri("/v1/automations/runs")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {read}"))
+        .body(Body::from(r#"{"limit":"x"}"#))
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(malformed).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["code"], "bad_request");
+}
+
 fn state_with(
     api: Arc<FakeApi>,
     store: Arc<Mutex<dyn thegn_core::store::ControlStore + Send>>,

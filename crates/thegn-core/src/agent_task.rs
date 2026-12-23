@@ -31,7 +31,7 @@ use std::fmt;
 /// `as_str` is the durable wire id: the config key, the `THEGN_TASK_KIND`
 /// value, and (via `rename_all`) the id stored in a typed PR-queue admission
 /// refusal. Renaming a variant is therefore a wire-format break.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskKind {
     /// A merge-queue branch that conflicts textually with the target.

@@ -23,23 +23,6 @@ use thegn_svc::control::{ControlApi, ControlError};
 /// The note in every reply about a headless Lead turn (no cancel hook).
 pub(crate) const HEADLESS_NOTE: &str = "a headless Lead turn, if one is running, may still finish (bounded by its timeout; its spawns are refused while paused)";
 
-/// The reply of `automations.halt`.
-#[derive(Debug, PartialEq, Eq, serde::Serialize)]
-struct HaltReply {
-    paused: bool,
-    /// Session ids killed, sorted.
-    killed: Vec<String>,
-    /// In-flight executor validations cancelled.
-    validations_cancelled: usize,
-    /// Sessions skipped because of `keep_sessions`.
-    kept_sessions: bool,
-    headless_lead_turn: &'static str,
-    /// The dispatch roster could not be read, so live automation lanes with
-    /// no in-memory origin may have been missed. Omitted when false.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    lanes_unreadable: bool,
-}
-
 /// One live session as the kill switch sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LiveSession {
@@ -145,12 +128,12 @@ pub(crate) async fn halt(svc: &DaemonService, req: serde_json::Value) -> JsonRes
         "automations halted"
     );
     paused?;
-    encode(&HaltReply {
+    encode(&thegn_core::automation_control::HaltReply {
         paused: true,
         killed,
         validations_cancelled,
         kept_sessions: keep_sessions,
-        headless_lead_turn: HEADLESS_NOTE,
+        headless_lead_turn: HEADLESS_NOTE.to_string(),
         lanes_unreadable,
     })
 }

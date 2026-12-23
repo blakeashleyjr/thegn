@@ -80,7 +80,7 @@ pub(crate) async fn list(svc: &DaemonService, req: serde_json::Value) -> JsonRes
             Ok((approvals, pending))
         })
         .await?;
-    encode(&json!({ "approvals": approvals, "pending": pending }))
+    encode(&approval_request::ApprovalsListReply { approvals, pending })
 }
 
 /// Answer `approvals.request`: record (once) an `agent_attention` row asking a
@@ -101,7 +101,10 @@ pub(crate) async fn request(svc: &DaemonService, req: serde_json::Value) -> Json
         super::feed::notification(&svc.events, id);
     }
     after_request(svc, &request, requested).await;
-    encode(&json!({ "requested": requested, "notification_id": id }))
+    encode(&approval_request::ApprovalsRequestReply {
+        requested,
+        notification_id: id,
+    })
 }
 
 /// A full (SHA-1 or SHA-256) hex commit id, never an abbreviation.
@@ -315,7 +318,7 @@ pub(crate) async fn resolve(svc: &DaemonService, req: serde_json::Value) -> Json
     // b155: the decision is recorded; its effect (arm, start, kick) runs off
     // the request path.
     crate::daemon::approval_effects::spawn_on_resolved(request);
-    encode(&json!({ "resolved": true }))
+    encode(&approval_request::ApprovalResolvedReply { resolved: true })
 }
 
 /// Answer one pending approval by its notification id. The service adapter
@@ -343,11 +346,11 @@ pub(crate) async fn answer(
         "approval answered from device"
     );
     crate::daemon::approval_effects::spawn_on_resolved(request.clone());
-    encode(&json!({
-        "resolved": true,
-        "issue_id": request.issue_id,
-        "stage": request.stage
-    }))
+    encode(&approval_request::ApprovalAnswerReply {
+        resolved: true,
+        issue_id: request.issue_id,
+        stage: request.stage,
+    })
 }
 
 fn answer_in(
