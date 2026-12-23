@@ -19,9 +19,11 @@
 //! The TOML understood is deliberately tiny (booleans, a theme name, a font
 //! size and a latency word at the top level and a `[keybinds]` table of
 //! `"action-id" = "chord"`): no dependency, and a typo is reported, never
-//! silently ignored.
+//! silently ignored. The one list-valued key is `pinned_worktrees`, a one-line
+//! array of quoted paths.
 
 use thegn_gfx::LatencyMode;
+use thegn_ui_core::prefs::{MAX_KEY_LEN, MAX_KEYS};
 
 use crate::actions::OverrideError;
 use crate::app::App;
@@ -64,6 +66,9 @@ pub struct ClientConfig {
     pub mode_keybinds: Vec<(String, String, String)>,
     /// Named registers ([`crate::registers`]): text the user copied into one.
     pub registers: crate::registers::Registers,
+    /// Worktree paths pinned to the top of their project, in pin order (this
+    /// seat only; the daemon has no pins).
+    pub pinned_worktrees: Vec<String>,
     /// Themes made in the theme builder, offered beside the presets and
     /// selectable by name through `theme`.
     pub themes: Vec<CustomTheme>,
@@ -118,6 +123,27 @@ fn check_theme(name: &str, customs: &[CustomTheme]) -> Result<String, String> {
 /// One role's colour from a saved theme: a quoted `#rrggbb`.
 fn saved_color(value: &str) -> Option<thegn_gfx::Rgba> {
     crate::theme::parse_hex(unquote(value.trim()))
+}
+
+/// Pinned paths: none empty or longer than a prefs key, at most `MAX_KEYS`,
+/// duplicates dropped (the first copy keeps its place).
+fn check_pins(pins: Vec<String>) -> Result<Vec<String>, String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for pin in pins {
+        if pin.is_empty() || pin.len() > MAX_KEY_LEN {
+            return Err(format!(
+                "a pinned path is empty or longer than {MAX_KEY_LEN} bytes"
+            ));
+        }
+        if seen.insert(pin.clone()) {
+            out.push(pin);
+        }
+    }
+    if out.len() > MAX_KEYS {
+        return Err(format!("more than {MAX_KEYS} pinned worktrees"));
+    }
+    Ok(out)
 }
 
 fn check_font(px: f32) -> Result<f32, String> {
@@ -320,6 +346,11 @@ impl ClientConfig {
                     )
                 }
                 "latency" => cfg.latency = Some(check_latency(text()?).map_err(|e| at(&e))?),
+                "pinned_worktrees" => {
+                    let pins = serde_json::from_str(value)
+                        .map_err(|_| at("pinned_worktrees must be a list of quoted paths"))?;
+                    cfg.pinned_worktrees = check_pins(pins).map_err(|e| at(&e))?;
+                }
                 other => return Err(at(&format!("unknown key `{other}`"))),
             }
         }
@@ -373,6 +404,12 @@ impl ClientConfig {
                 "setup_complete" => cfg.setup_complete = flag("setup_complete")?,
                 "setup_started" => cfg.setup_started = flag("setup_started")?,
                 "setup_run_complete" => cfg.setup_run_complete = flag("setup_run_complete")?,
+                "pinned_worktrees" => {
+                    let pins: Vec<String> = serde_json::from_value(v.clone())
+                        .map_err(|_| "pinned_worktrees: expected a list of strings")?;
+                    cfg.pinned_worktrees =
+                        check_pins(pins).map_err(|e| format!("pinned_worktrees: {e}"))?;
+                }
                 "keybinds" => {
                     let m = v.as_object().ok_or("keybinds: expected an object")?;
                     for (id, chord) in m {
@@ -516,6 +553,12 @@ impl ClientConfig {
         if self.setup_run_complete {
             o.insert("setup_run_complete".into(), true.into());
         }
+        if !self.pinned_worktrees.is_empty() {
+            o.insert(
+                "pinned_worktrees".into(),
+                self.pinned_worktrees.clone().into(),
+            );
+        }
         serde_json::Value::Object(o).to_string()
     }
 
@@ -583,6 +626,13 @@ impl ClientConfig {
             "setup_run_complete",
             self.setup_run_complete.to_string(),
             self.setup_run_complete,
+        ));
+        // A JSON array of strings on one line is also a TOML array.
+        wanted.push((
+            "pinned_worktrees",
+            serde_json::to_string(&self.pinned_worktrees)
+                .expect("string serialization cannot fail"),
+            !self.pinned_worktrees.is_empty(),
         ));
         self.patch_keys(src, wanted, true, preserve)
     }
@@ -840,6 +890,11 @@ impl ClientConfig {
             .extend(over.mode_keybinds.iter().cloned());
         self.registers
             .extend(over.registers.iter().map(|(n, t)| (*n, t.clone())));
+        for pin in &over.pinned_worktrees {
+            if !self.pinned_worktrees.contains(pin) {
+                self.pinned_worktrees.push(pin.clone());
+            }
+        }
         for theme in &over.themes {
             self.themes.retain(|t| t.name != theme.name);
             self.themes.push(theme.clone());
@@ -1514,6 +1569,7 @@ x = \"Ctrl y\"
             setup_complete: true,
             setup_started: true,
             setup_run_complete: true,
+            pinned_worktrees: vec!["/w/a".into()],
         };
         assert_eq!(ClientConfig::from_json(&c.to_json()).unwrap(), c);
         assert_eq!(
@@ -1522,6 +1578,44 @@ x = \"Ctrl y\"
         );
         assert!(ClientConfig::from_json(r#"{"theme":"nope"}"#).is_err());
         assert!(ClientConfig::from_json(r#"{"font_px":"big"}"#).is_err());
+    }
+
+    #[test]
+    fn pinned_worktrees_survive_a_toml_and_a_json_round_trip() {
+        let cfg = ClientConfig {
+            pinned_worktrees: vec![
+                "/w/a #1".into(),
+                "/w/say \"hi\"".into(),
+                "/w/caf\u{e9} b".into(),
+            ],
+            ..ClientConfig::default()
+        };
+        let saved = cfg.patch_toml("");
+        assert_eq!(ClientConfig::parse_toml(&saved).unwrap(), cfg);
+        assert_eq!(ClientConfig::from_json(&cfg.to_json()).unwrap(), cfg);
+        // Unpinning everything rewrites the key the file already has.
+        let cleared = ClientConfig::default().patch_toml(&saved);
+        assert!(
+            ClientConfig::parse_toml(&cleared)
+                .unwrap()
+                .pinned_worktrees
+                .is_empty(),
+            "{cleared}"
+        );
+    }
+
+    #[test]
+    fn bad_pinned_worktrees_are_refused() {
+        for src in [
+            r#"pinned_worktrees = "x""#,
+            "pinned_worktrees = [1]",
+            r#"pinned_worktrees = [""]"#,
+        ] {
+            assert!(ClientConfig::parse_toml(src).is_err(), "{src}");
+        }
+        assert!(ClientConfig::from_json(r#"{"pinned_worktrees":"x"}"#).is_err());
+        let c = ClientConfig::parse_toml(r#"pinned_worktrees = ["/a", "/b", "/a"]"#).unwrap();
+        assert_eq!(c.pinned_worktrees, ["/a", "/b"]);
     }
 
     #[test]
@@ -1625,6 +1719,7 @@ x = \"Ctrl y\"
             setup_complete: false,
             setup_started: false,
             setup_run_complete: false,
+            pinned_worktrees: Vec::new(),
         };
         let problems = cfg.apply(&mut app, &mut gate);
         assert!(

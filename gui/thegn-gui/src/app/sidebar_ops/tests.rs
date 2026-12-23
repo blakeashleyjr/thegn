@@ -9,8 +9,8 @@ use crate::sidebar_state::Tier;
 use crate::theme::Theme;
 use thegn_term::input::Mods;
 
-fn base(features: DaemonFeatures, detail: bool) -> App {
-    let mut a = App::new(Theme::default(), true);
+fn base(features: DaemonFeatures, detail: bool, demo_mode: bool) -> App {
+    let mut a = App::new(Theme::default(), demo_mode);
     a.update(UiEvent::Resized {
         width: 1600,
         height: 1000,
@@ -26,30 +26,32 @@ fn base(features: DaemonFeatures, detail: bool) -> App {
     a
 }
 
+fn sidebar_features() -> DaemonFeatures {
+    DaemonFeatures {
+        views_v1: true,
+        observer_readonly: true,
+        sidebar_v1: true,
+        ..Default::default()
+    }
+}
+
 /// A daemon that offers the sidebar topic and verbs (what the demo advertises).
 fn app() -> App {
-    base(
-        DaemonFeatures {
-            views_v1: true,
-            observer_readonly: true,
-            sidebar_v1: true,
-            ..Default::default()
-        },
-        true,
-    )
+    base(sidebar_features(), true, true)
+}
+
+fn old_features() -> DaemonFeatures {
+    DaemonFeatures {
+        views_v1: true,
+        observer_readonly: true,
+        sidebar_v1: false,
+        ..Default::default()
+    }
 }
 
 /// A daemon that has `worktrees.create` and `folders.assign` and nothing more.
 fn old_app() -> App {
-    base(
-        DaemonFeatures {
-            views_v1: true,
-            observer_readonly: true,
-            sidebar_v1: false,
-            ..Default::default()
-        },
-        false,
-    )
+    base(old_features(), false, true)
 }
 
 fn key(c: char) -> UiEvent {
@@ -342,7 +344,6 @@ fn a_daemon_without_the_verbs_is_told_which_one_is_missing_and_gets_no_request()
     for (action, verb) in [
         (UiAction::CloseWorktree, "worktrees.remove"),
         (UiAction::RenameItem, "worktrees.rename"),
-        (UiAction::TogglePin, "sidebar.pin"),
         (UiAction::MoveItemUp, "sidebar.reorder"),
         (UiAction::NewProject, "workspaces.add"),
         (UiAction::DeleteProject, "workspaces.remove"),
@@ -365,6 +366,12 @@ fn a_daemon_without_the_verbs_is_told_which_one_is_missing_and_gets_no_request()
     a.update(named(Key::Escape));
     a.update(UiEvent::Action(UiAction::MoveWorktreeToFolder));
     assert!(a.dialog.is_some());
+    // Pinning needs nothing from the daemon.
+    let mut a = base(old_features(), false, false);
+    select(&mut a, "merry-stream");
+    let fx = a.update(UiEvent::Action(UiAction::TogglePin));
+    assert!(op(&fx).is_none());
+    assert!(badges(&a, "merry-stream").pinned);
 }
 
 #[test]
@@ -565,6 +572,37 @@ fn pin_and_the_step_keys_send_the_requests_they_mean() {
         (None, None),
         "up from the top of a folder leaves it, to the end of the loose list"
     );
+}
+
+#[test]
+fn a_live_daemon_pins_as_a_seat_preference_without_a_request() {
+    fn saved(fx: &[Effect]) -> Vec<Vec<String>> {
+        fx.iter()
+            .filter_map(|e| match e {
+                Effect::PersistConfig { cfg, .. } => Some(cfg.pinned_worktrees.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+    // No detail: every worktree is loose and unpinned, so the order is by branch.
+    let mut a = base(sidebar_features(), false, false);
+    select(&mut a, "quiet-river");
+    assert!(!badges(&a, "quiet-river").pinned);
+    assert!(row_of(&a, "merry-stream") < row_of(&a, "quiet-river"));
+    let fx = a.update(key('p'));
+    assert!(!fx.iter().any(|e| matches!(e, Effect::Net(_))));
+    assert_eq!(saved(&fx), [vec![path(&a, "quiet-river")]]);
+    assert!(badges(&a, "quiet-river").pinned);
+    // Home stays first; the pinned worktree moves ahead of the unpinned one.
+    assert!(row_of(&a, "thegn/main") < row_of(&a, "quiet-river"));
+    assert!(row_of(&a, "quiet-river") < row_of(&a, "merry-stream"));
+    let notice = a.notice.clone().unwrap_or_default();
+    assert!(notice.starts_with("pinned "), "{notice}");
+
+    let fx = a.update(key('p'));
+    assert!(!fx.iter().any(|e| matches!(e, Effect::Net(_))));
+    assert_eq!(saved(&fx), [Vec::<String>::new()]);
+    assert!(!badges(&a, "quiet-river").pinned);
 }
 
 #[test]

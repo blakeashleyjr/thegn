@@ -594,11 +594,14 @@ decisions; painting is `view/surface.rs` and `view/toasts.rs`).
   (`SidebarDetail`: per-worktree dirty / ahead / behind, PR, CI, tier, pin,
   folder in manual order, plus folders and template names), a `base` and
   `template` on `worktrees.create`, and `POST /v1/sidebar/ops` carrying
-  `remove_worktree`, `rename`, `pin`, `move`, `add_project` and `remove_project`
+  `remove_worktree`, `rename`, `move`, `add_project` and `remove_project`
   (`net/sidebar.rs` has the exact bodies). Without the feature an action says
   which verb it needs and sends nothing, the row menu shows the entry disabled
   with its reason, and the sidebar notes that badges are not available.
   `--demo` plays a daemon that has all of it.
+- **Pins** are this seat's own: `pinned_worktrees` in `gui.toml` (or
+  `localStorage`), never sent to the daemon.
+  They work on any daemon.
 
 ## TUI mode
 
