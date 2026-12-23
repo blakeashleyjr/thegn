@@ -57,6 +57,26 @@ This spelling gives orchestrators an explicit run tool alongside the existing
 an explicit `exec_env` must be configured and owner-allowlisted; otherwise an
 unbound worktree is pinned to `pipeline` when that environment exists.
 
+### Requirement: Lead MCP tool discovery follows confinement
+
+A Lead-token MCP server SHALL list only capabilities whose row in the Lead
+confinement table is `Allow` or `AllowIf`. Calls to hidden daemon-backed tools
+with a granted scope SHALL still reach the daemon so it can return the policy
+refusal reason.
+
+#### Scenario: Refused capabilities are absent from the Lead tool list
+
+- **WHEN** a Lead token with `read,write` scopes requests `tools/list`
+- **THEN** `sessions_split`, `sessions_fork` and `agents_run` are absent, while
+  `sessions_input` is present when session input was enabled
+
+#### Scenario: Calls to hidden tools retain the daemon refusal
+
+- **WHEN** a Lead token calls a hidden daemon-backed capability with a granted
+  scope
+- **THEN** the call reaches the daemon's confinement policy instead of failing
+  with a missing-scope hint
+
 #### Scenario: A write-scoped MCP caller dispatches a configured worker
 
 - **WHEN** a caller with write scope supplies a configured agent, an existing
