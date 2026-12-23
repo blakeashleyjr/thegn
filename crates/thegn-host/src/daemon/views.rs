@@ -2135,12 +2135,82 @@ impl TopicBuilder for ServiceBuilder {
                 }
                 TopicId::Lead => {
                     let cfg = super::view_config::current(&svc);
-                    fitted(thegn_core::view::LeadStatusView {
+                    let now_ms = thegn_core::util::now_ms();
+                    let now_secs = now_ms / 1000;
+                    let ttl_secs = cfg.lead.as_ref().map_or(0, |lead| lead.token_ttl_secs);
+                    let limits = thegn_core::automation_budget::Budgets::from_config(
+                        &cfg.effective_automations(),
+                    );
+                    let approval_ttl_secs = cfg.pipeline.supervisor.approval_ttl_secs;
+                    let fetched = svc
+                        .with_db(move |db| {
+                            let paused = thegn_core::automation_control::paused_strict(db)
+                                .map_err(|error| format!("{error:#}"));
+                            let usage = db
+                                .automation_budget_usage(now_ms)
+                                .map_err(|error| format!("{error:#}"));
+                            let pending = super::lead_caps::approvals::pending_with_ttl(
+                                db,
+                                now_ms,
+                                approval_ttl_secs,
+                                99,
+                                None,
+                            )
+                            .map_err(|error| format!("{error:#}"));
+                            let runs = db
+                                .lead_automation_runs(20, now_secs)
+                                .map_err(|error| format!("{error:#}"));
+                            Ok((paused, usage, pending, runs))
+                        })
+                        .await;
+                    let (paused, usage, pending, runs) = match fetched {
+                        Ok(facts) => facts,
+                        Err(error) => {
+                            let error = format!("{error}");
+                            (
+                                Err(error.clone()),
+                                Err(error.clone()),
+                                Err(error.clone()),
+                                Err(error),
+                            )
+                        }
+                    };
+                    let tab_sessions = svc
+                        .sessions
+                        .lock()
+                        .await
+                        .values()
+                        .filter(|entry| entry.lead_opener.is_some())
+                        .count()
+                        .min(u32::MAX as usize) as u32;
+                    let run_bound_secs = (cfg
+                        .effective_automations()
+                        .action_timeout_secs
+                        .min(i64::MAX as u64) as i64)
+                        .saturating_add(thegn_core::lead_bar::HEADLESS_GRACE_SECS);
+                    let headless_running = runs.as_ref().is_ok_and(|rows| {
+                        thegn_core::lead_bar::in_flight_until(rows, run_bound_secs, now_secs)
+                            .is_some_and(|until| until > now_secs)
+                    });
+                    fitted(thegn_core::lead_bar::status_view(thegn_core::lead_bar::LeadFacts {
                         configured: crate::lead::enabled(&cfg),
-                        state: "not_started".to_string(),
-                        token_ttl_secs: cfg.lead.as_ref().map_or(0, |lead| lead.token_ttl_secs),
-                        ..Default::default()
-                    })
+                        login: cfg.lead.as_ref().is_some_and(|lead| lead.account.is_some()),
+                        listener: crate::lead::enabled(&cfg),
+                        paused,
+                        limits,
+                        automation_lanes: usage
+                            .as_ref()
+                            .map(|usage| usage.active_lanes)
+                            .map_err(|error| error.clone()),
+                        usage,
+                        pending,
+                        runs,
+                        tab_sessions,
+                        headless_running,
+                        run_bound_secs,
+                        token_ttl_secs: ttl_secs,
+                        now_secs,
+                    }))
                 }
                 TopicId::Plugins => super::view_plugins::build(&svc).await,
                 TopicId::Panel(path) => build_panel(&svc, path, PanelSection::Git).await,

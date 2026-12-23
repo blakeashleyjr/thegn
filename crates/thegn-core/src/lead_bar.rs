@@ -149,6 +149,8 @@ pub struct LeadLocal {
 
 pub struct LeadFacts {
     pub configured: bool,
+    pub login: bool,
+    pub listener: bool,
     pub paused: Result<bool, String>,
     pub limits: Budgets,
     pub usage: Result<BudgetUsage, String>,
@@ -162,8 +164,8 @@ pub struct LeadFacts {
     pub now_secs: i64,
 }
 
-pub fn in_flight_until(runs: &[AutomationRunRow], bound_secs: i64) -> Option<i64> {
-    runs.iter().filter(|run| is_lead_run(run) && run.action_cap == "lead.wake"
+pub fn in_flight_until(runs: &[AutomationRunRow], bound_secs: i64, now_secs: i64) -> Option<i64> {
+    runs.iter().filter(|run| run.started_at <= now_secs && is_lead_run(run) && run.action_cap == "lead.wake"
         && run.outcome == "started" && run.finished_at.is_none())
         .filter_map(|run| run.started_at.checked_add(bound_secs)).max()
 }
@@ -180,12 +182,13 @@ pub fn status_view(facts: LeadFacts) -> crate::view::LeadStatusView {
         (Ok(runs), Ok(pending)) => last_action(runs, pending).map_or((None, None), |(s, at)| (Some(s), Some(at))),
         _ => (None, None),
     };
-    let in_flight_until = result_value(&facts.runs).and_then(|runs| in_flight_until(runs, facts.run_bound_secs));
+    let in_flight_until = result_value(&facts.runs)
+        .and_then(|runs| in_flight_until(runs, facts.run_bound_secs, facts.now_secs));
     let error = [facts.paused.as_ref().err(), facts.usage.as_ref().err(), facts.pending.as_ref().err(), facts.runs.as_ref().err(), facts.automation_lanes.as_ref().err()]
         .into_iter().flatten().cloned().collect::<Vec<_>>();
     let state = if approvals.is_some_and(|n| n > 0) { LeadState::WaitingOnYou }
         else { match &facts.paused { Ok(true) => LeadState::Paused, Ok(false) if facts.headless_running || in_flight_until.is_some_and(|until| until > facts.now_secs) => LeadState::Working, Ok(false) => LeadState::NotStarted, Err(_) => LeadState::Unknown } };
-    LeadStatusView { configured: facts.configured, state: state.token().into(), paused: result_value(&facts.paused).copied(), tab_sessions: facts.tab_sessions,
+    LeadStatusView { configured: facts.configured, login: facts.login, listener: facts.listener, state: state.token().into(), paused: result_value(&facts.paused).copied(), tab_sessions: facts.tab_sessions,
         headless_running: facts.headless_running, in_flight_until, approvals, first_request, lanes,
         automation_lanes: result_value(&facts.automation_lanes).copied(), spawns, last, last_at,
         error: (!error.is_empty()).then(|| crate::info_model::clean(&error.join("; "), ERROR_MAX_CHARS)),
@@ -293,7 +296,7 @@ pub fn summarize(inputs: LeadInputs) -> LeadBar {
 
 fn headless_in_flight_from_result(runs: &Result<Vec<AutomationRunRow>, String>, now_secs: i64, bound_secs: i64) -> bool {
     runs.as_ref()
-        .map(|runs| in_flight_until(runs, bound_secs).is_some_and(|until| until > now_secs))
+        .map(|runs| in_flight_until(runs, bound_secs, now_secs).is_some_and(|until| until > now_secs))
         .unwrap_or(false)
 }
 
@@ -477,6 +480,40 @@ mod tests {
         };
         assert_eq!(bar_from_view(Some(&view), &local, started_at).state, LeadState::Working);
         assert_eq!(bar_from_view(Some(&view), &local, started_at + bound_secs).state, LeadState::NotStarted);
+    }
+
+    #[test]
+    fn status_view_bounds_an_unfinished_wake_by_configured_timeout_and_grace() {
+        let started_at = 1_000;
+        let timeout_secs = 30;
+        let bound_secs = timeout_secs + HEADLESS_GRACE_SECS;
+        let facts = |now_secs| LeadFacts {
+            configured: true,
+            login: false,
+            listener: true,
+            paused: Ok(false),
+            limits: Budgets {
+                max_concurrent_lanes: 2,
+                max_spawns_per_day: 24,
+            },
+            usage: Ok(BudgetUsage::default()),
+            pending: Ok(Vec::new()),
+            runs: Ok(vec![run("lead:wake", "lead.wake", "started", started_at, None)]),
+            automation_lanes: Ok(0),
+            tab_sessions: 0,
+            headless_running: false,
+            run_bound_secs: timeout_secs + HEADLESS_GRACE_SECS,
+            token_ttl_secs: 300,
+            now_secs,
+        };
+        assert_eq!(
+            LeadState::from_token(&status_view(facts(started_at + bound_secs - 1)).state),
+            LeadState::Working
+        );
+        assert_eq!(
+            LeadState::from_token(&status_view(facts(started_at + bound_secs)).state),
+            LeadState::NotStarted
+        );
     }
 
     #[test]

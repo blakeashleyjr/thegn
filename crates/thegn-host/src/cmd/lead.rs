@@ -818,6 +818,17 @@ mod tests {
     }
 
     #[test]
+    fn status_json_success_lead_has_the_dto_keys() {
+        let mut v = view();
+        v.lead = Ok(thegn_core::view::LeadStatusView::default());
+        let lead = status_json(&v)["lead"].as_object().unwrap().clone();
+        let dto = serde_json::to_value(thegn_core::view::LeadStatusView::default()).unwrap();
+        let dto_keys: std::collections::BTreeSet<_> = dto.as_object().unwrap().keys().collect();
+        let json_keys: std::collections::BTreeSet<_> = lead.keys().collect();
+        assert_eq!(json_keys, dto_keys);
+    }
+
+    #[test]
     fn status_formatting_shows_the_lead_line() {
         let mut v = view();
         v.lead = Ok(thegn_core::view::LeadStatusView {

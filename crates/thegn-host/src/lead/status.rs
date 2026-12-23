@@ -2,13 +2,7 @@
 
 use std::sync::{Mutex, OnceLock};
 
-use thegn_core::lead_bar::{LeadBar, LeadInputs, LeadLocal};
-use thegn_core::store::AutomationStore;
-
-const PENDING_FETCH: usize = 99;
-/// Lead runs only (THE-3389): other rules' runs must not push an in-flight
-/// `lead.wake` or the last Lead action out of the window.
-const RUNS_FETCH: usize = 20;
+use thegn_core::lead_bar::LeadLocal;
 
 fn failure_cell() -> &'static Mutex<Option<String>> {
     static CELL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
@@ -56,30 +50,6 @@ pub(crate) fn gather_local(
     })
 }
 
-/// Compatibility gather retained for the existing module tests and callers
-/// while daemon publication is wired up.
-pub(crate) fn gather(
-    cfg: &thegn_core::config::Config,
-    db: &thegn_core::db::Db,
-    session: &crate::session::Session,
-    now_ms: i64,
-) -> Option<LeadBar> {
-    let local = gather_local(cfg, session)?;
-    let limits = thegn_core::automation_budget::Budgets::from_config(&cfg.effective_automations());
-    let paused = thegn_core::automation_control::paused_strict(db).map_err(|e| format!("{e:#}"));
-    let usage = db.automation_budget_usage(now_ms).map_err(|e| format!("{e:#}"));
-    let pending = crate::daemon::lead_caps::approvals::pending_with_ttl(
-        db, now_ms, cfg.pipeline.supervisor.approval_ttl_secs, PENDING_FETCH, None,
-    ).map_err(|e| format!("{e:#}"));
-    let runs = db.lead_automation_runs(RUNS_FETCH, now_ms / 1000).map_err(|e| format!("{e:#}"));
-    Some(thegn_core::lead_bar::summarize(LeadInputs {
-        started: local.started, tabs: local.tabs, launch_error: local.launch_error, paused, limits,
-        usage, pending, runs, output_age_secs: local.output_age_secs,
-        quiet_grace_secs: local.quiet_grace_secs, now_secs: now_ms / 1000,
-        run_bound_secs: thegn_core::lead_bar::HEADLESS_FLIGHT_SECS,
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,150 +65,6 @@ mod tests {
             lead: Some(thegn_core::config_lead::LeadConfig::default()),
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn gather_is_absent_without_lead_config() {
-        let _guard = test_guard();
-        assert!(
-            gather_local(
-                &thegn_core::config::Config::default(),
-                &crate::session::Session::default(),
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn gather_reports_not_started_and_default_budget() {
-        let _guard = test_guard();
-        let db = thegn_core::db::Db::open_memory().unwrap();
-        let bar = gather(
-            &configured(),
-            &db,
-            &crate::session::Session::default(),
-            1_000,
-        )
-        .unwrap();
-        assert_eq!(bar.state, thegn_core::lead_bar::LeadState::NotStarted);
-        assert_eq!(bar.approvals, Some(0));
-    }
-
-    /// THE-4040: a bulk clear leaves the footer's approval count at 1.
-    #[test]
-    fn gather_counts_a_pending_approval_after_a_bulk_clear() {
-        use thegn_core::store::NotificationStore;
-        let _guard = test_guard();
-        let db = thegn_core::db::Db::open_memory().unwrap();
-        let source =
-            thegn_core::approval_request::source_ref("linear:THE-1", "land", &"a".repeat(40));
-        db.put_notification("agent_attention", &source, "approve?", "/wt")
-            .unwrap();
-        db.mark_all_notifications_read().unwrap();
-        db.mark_notifications_read_scoped(&[], &["/other".to_string()])
-            .unwrap();
-        let bar = gather(
-            &configured(),
-            &db,
-            &crate::session::Session::default(),
-            1_000,
-        )
-        .unwrap();
-        assert_eq!(bar.approvals, Some(1));
-    }
-
-    #[test]
-    fn gather_reports_paused() {
-        let _guard = test_guard();
-        let db = thegn_core::db::Db::open_memory().unwrap();
-        thegn_core::automation_control::set_paused(&db, true).unwrap();
-        let bar = gather(&configured(), &db, &crate::session::Session::default(), 1_000).unwrap();
-        assert_eq!(bar.state, thegn_core::lead_bar::LeadState::Paused);
-    }
-
-    /// THE-3389: a headless `lead.wake` still in flight stays "working" (and
-    /// keeps the last-action line) after more than `RUNS_FETCH` newer
-    /// non-Lead runs.
-    #[test]
-    fn gather_keeps_in_flight_lead_wake_behind_other_runs() {
-        let _guard = test_guard();
-        let db = thegn_core::db::Db::open_memory().unwrap();
-        let now_secs = 10_000;
-        let run = |rule_id: &str, cap: &str, started_at: i64| thegn_core::store::NewAutomationRun {
-            rule_id: rule_id.into(),
-            event_id: format!("ev-{started_at}"),
-            event_key: format!("key-{started_at}"),
-            trigger_kind: "event".into(),
-            event_summary: String::new(),
-            action_cap: cap.into(),
-            action_summary: String::new(),
-            started_at,
-            autonomy: None,
-        };
-        db.start_automation_run(&run("wake-lead", "lead.wake", now_secs - 3_600))
-            .unwrap();
-        for i in 0..(RUNS_FETCH as i64 + 5) {
-            let id = db
-                .start_automation_run(&run("spawner", "agents.run", now_secs - 1_000 + i))
-                .unwrap();
-            db.finish_automation_run(id, "succeeded", None, None, now_secs - 900 + i)
-                .unwrap();
-        }
-        let bar = gather(
-            &configured(),
-            &db,
-            &crate::session::Session::default(),
-            now_secs * 1000,
-        )
-        .unwrap();
-        assert_eq!(bar.state, thegn_core::lead_bar::LeadState::Working);
-        let last = bar.last.expect("last action survives");
-        assert!(last.contains("lead.wake"), "{last}");
-    }
-
-    /// Newer skipped Lead rows do not consume the history window or hide the
-    /// last action, and the independent unfinished-wake lookup keeps state
-    /// working.
-    #[test]
-    fn gather_filters_newer_skipped_lead_rows_before_limit() {
-        let _guard = test_guard();
-        let db = thegn_core::db::Db::open_memory().unwrap();
-        let now_secs = 10_000;
-        let run = |rule_id: &str, cap: &str, started_at: i64| thegn_core::store::NewAutomationRun {
-            rule_id: rule_id.into(),
-            event_id: format!("ev-{started_at}"),
-            event_key: format!("key-{started_at}"),
-            trigger_kind: "event".into(),
-            event_summary: String::new(),
-            action_cap: cap.into(),
-            action_summary: String::new(),
-            started_at,
-            autonomy: None,
-        };
-        // The in-flight wake is older than the last finished action.
-        db.start_automation_run(&run("wake-lead", "lead.wake", now_secs - 5_000))
-            .unwrap();
-        let last = db
-            .start_automation_run(&run("lead:older", "sessions.open", now_secs - 4_000))
-            .unwrap();
-        db.finish_automation_run(last, "succeeded", None, None, now_secs - 3_900)
-            .unwrap();
-        for i in 0..(RUNS_FETCH as i64 + 5) {
-            let id = db
-                .start_automation_run(&run("lead:skip", "sessions.open", now_secs - 1_000 + i))
-                .unwrap();
-            db.finish_automation_run(id, "skipped", None, None, now_secs - 900 + i)
-                .unwrap();
-        }
-        let bar = gather(
-            &configured(),
-            &db,
-            &crate::session::Session::default(),
-            now_secs * 1000,
-        )
-        .unwrap();
-        assert_eq!(bar.state, thegn_core::lead_bar::LeadState::Working);
-        assert_eq!(bar.last.as_deref(), Some("older sessions.open succeeded"));
     }
 
     #[test]

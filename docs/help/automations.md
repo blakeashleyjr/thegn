@@ -337,8 +337,9 @@ are operator-only (admin scope, never over MCP).
 
 `thegn lead status [--json]` prints Lead status, the flag, budget usage,
 pending approvals and live automation lanes. Lead status comes from the daemon
-view topic; the other automation sections continue to answer with the daemon
-down.
+view topic; unfinished headless turns are shown as working for the configured
+automation action timeout plus 60 seconds. The other automation sections
+continue to answer with the daemon down.
 The `thegn lead` operator commands are available on the dev channel; stable
 installs refuse them with guidance to use a dev build.
 

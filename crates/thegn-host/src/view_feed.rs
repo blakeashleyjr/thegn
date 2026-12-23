@@ -97,7 +97,6 @@ pub(crate) fn channel(topic: &TopicId) -> Channel {
         // overlay read the same data and no narrower channel covers the panel.
         // The topic changes once per poll interval, so the cost is nil.
         TopicId::Usage => Channel::Chrome,
-        TopicId::Lead => Channel::Chrome,
         _ => Channel::Chrome,
     }
 }
