@@ -2763,6 +2763,13 @@
       "changes": [
         "gui-client-iroh-transport"
       ]
+    },
+    {
+      "issue": "THE-3970",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "gui-client-iroh-transport"
+      ]
     }
   ]
 }

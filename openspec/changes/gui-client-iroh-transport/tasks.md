@@ -1,4 +1,4 @@
-# RT-46 · THE-3728
+# RT-46 · THE-3728 · THE-3970
 
 - [x] Add the `iroh` feature and `platform::IrohTransport` to `thegn-client`,
       reusing the native transport's HTTP framing and WebSocket wrapper.
@@ -18,4 +18,9 @@
       -10; C7 dynamic focus and budget policy remains out of scope.
 - [x] Regress request deadline cleanup, stale connection replacement, and a
       timed-out WebSocket upgrade that must redial.
+- [x] Move invitation parsing (v1/v2, relay URLs, compact and base64url QR
+      text) into `thegn-client` and delete the mobile spike's copy (THE-3970).
+- [ ] Verify `attach_integration` and `views_integration` pass over direct and
+      relay-only Iroh (`--features iroh-test-relay`); implemented, awaiting
+      central run.
 - [ ] Central verification: `just check-wasm` and the full gate.

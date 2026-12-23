@@ -30,6 +30,10 @@ workspace = true
 # only: the dependency is target-gated, so enabling it on wasm32 links nothing.
 # It also gates `invitation` (v1/v2 invitation parsing), which needs `url`.
 iroh = ["dep:iroh", "dep:url", "thegn-svc/iroh"]
+# Test-only: lets `IrohTransport::trust_test_relay` accept the self-signed
+# certificate of an in-process relay (`iroh::test_utils::run_relay_server`).
+# Never enable it in a shipped build; the default TLS verification is untouched.
+iroh-test-relay = ["iroh", "iroh/test-utils"]
 
 [dependencies]
 thegn-proto.workspace = true
