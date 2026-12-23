@@ -56,6 +56,8 @@ class MacHostRecipeTests(unittest.TestCase):
         self.assertEqual(env["HOME"], "/Users/build-host-1")
         self.assertEqual(env["XDG_STATE_HOME"], "/Users/build-host-1/.thegn-serve/state")
         self.assertEqual(env["THEGN_CONFIG_DIR"], "/Users/build-host-1/.thegn-serve/config")
+        self.assertEqual(env["THEGN_DIR"], "/Users/build-host-1/.thegn-serve/home")
+        self.assertEqual(env["XDG_RUNTIME_DIR"], "/Users/build-host-1/.thegn-serve/runtime")
         self.assertEqual(plist["WorkingDirectory"], env["XDG_STATE_HOME"])
         self.assertEqual(
             plist["StandardOutPath"], "/Users/build-host-1/Library/Logs/thegn-serve/serve.out.log"
@@ -72,7 +74,14 @@ class MacHostRecipeTests(unittest.TestCase):
     def test_tailnet_bind_needs_an_explicit_plaintext_opt_in(self):
         with self.assertRaises(self.render.RecipeError):
             self.plist(bind="100.101.102.103:5380")
-        plist = self.plist(bind="100.101.102.103:5380", allow_tailnet_plaintext=True)
+        with self.assertRaises(self.render.RecipeError):
+            self.plist(bind="100.101.102.103:5380", allow_tailnet_plaintext=True)
+        plist = self.render.render_plist(
+            self.template, binary="/opt/homebrew/bin/thegn", home="/Users/build-host-1",
+            bind="100.101.102.103:5380", allow_tailnet_plaintext=True,
+            local_tailnet_addresses={"100.101.102.103"},
+        )
+        plist = plistlib.loads(plist.encode("utf-8"))
         self.assertEqual(
             plist["ProgramArguments"][3:],
             ["--bind", "100.101.102.103:5380", "--unsafe-allow-plaintext-non-loopback"],
@@ -85,6 +94,14 @@ class MacHostRecipeTests(unittest.TestCase):
         self.assertEqual(plist["EnvironmentVariables"]["HOME"], "/Users/a&b")
         with self.assertRaises(self.render.RecipeError):
             self.plist(binary="thegn")
+
+    def test_bind_requires_core_socket_address_syntax_and_local_tailnet_membership(self):
+        for bind in ("localhost:5380", "::1:5380", "[127.0.0.1]:5380", "127.0.0.1:５３８０",
+                     "[fe80::1%en0]:5380", "127.0.0.01:5380"):
+            with self.subTest(bind=bind), self.assertRaises(self.render.RecipeError):
+                self.render.bind_scope(bind)
+        with self.assertRaises(self.render.RecipeError):
+            self.render.serve_extra_args("100.70.1.2:5380", True, {"100.70.1.3"})
 
     def test_template_has_no_unrendered_markers_after_render(self):
         rendered = self.render.render_plist(
@@ -122,6 +139,16 @@ class MacHostRecipeTests(unittest.TestCase):
         install = (RECIPE / "install.sh").read_text(encoding="utf-8")
         self.assertIn("| security -i", install)
         self.assertNotRegex(install, r"security add-generic-password[^\n]*-w \"?\$key")
+        self.assertNotIn("add-generic-password -U", install)
+        self.assertIn("another installer created the login Keychain item", install)
+
+    def test_install_fails_closed_and_upgrade_tracks_explicit_bind_and_account(self):
+        install = (RECIPE / "install.sh").read_text(encoding="utf-8")
+        self.assertIn("login Keychain lookup failed or was ambiguous", install)
+        self.assertIn("config selects a different key source", install)
+        self.assertIn("if [ \"$bind_explicit\" = false ]", install)
+        self.assertIn("if [ \"$account_explicit\" = false ]", install)
+        self.assertIn("install -m 0600 \"$rendered_config\"", install)
 
 
 if __name__ == "__main__":

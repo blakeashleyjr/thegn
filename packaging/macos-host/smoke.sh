@@ -43,6 +43,8 @@ binary="$(plist_value ProgramArguments:0)"
 bind="$(plist_value ProgramArguments:4)"
 state_dir="$(plist_value EnvironmentVariables:XDG_STATE_HOME)"
 config_dir="$(plist_value EnvironmentVariables:THEGN_CONFIG_DIR)"
+app_dir="$(plist_value EnvironmentVariables:THEGN_DIR)"
+runtime_dir="$(plist_value EnvironmentVariables:XDG_RUNTIME_DIR)"
 log_dir="$(dirname "$(plist_value StandardErrorPath)")"
 pass "plist starts at login and keeps the server alive"
 
@@ -108,7 +110,8 @@ security find-generic-password -s "$keychain_service" -a "$account" \
 # `secret seal` reads the key through the same keychain: source as the agent and
 # opens every existing sealed entry, so it fails if the Keychain key is
 # unavailable, denied or not the key the store was sealed with.
-HOME="$HOME" XDG_STATE_HOME="$state_dir" THEGN_CONFIG_DIR="$config_dir" \
+HOME="$HOME" XDG_STATE_HOME="$state_dir" THEGN_CONFIG_DIR="$config_dir" THEGN_DIR="$app_dir" \
+  XDG_RUNTIME_DIR="$runtime_dir" \
   "$binary" secret seal >/dev/null || fail "the sealed store did not unlock with the login Keychain key"
 if grep -q "key source is unavailable\|sealing is unavailable" "$log_dir/serve.err.log" 2>/dev/null; then
   echo "warning: $log_dir/serve.err.log reports an unavailable seal key at some earlier start" >&2

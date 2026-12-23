@@ -16,9 +16,11 @@ server: it adds nothing to the serve contract and passes the same options the se
 - **Agent:** `~/Library/LaunchAgents/com.github.blakeashleyjr.thegn-serve.plist`, loaded into the
   user's `gui/<uid>` domain. `RunAtLoad` starts it at login. `KeepAlive` restarts it after any exit,
   with `ThrottleInterval` (10 s) between restarts. `Umask` 077 keeps new files owner-only.
-- **State:** `~/.thegn-serve/state` (`XDG_STATE_HOME`) and `~/.thegn-serve/config`
-  (`THEGN_CONFIG_DIR`), both mode 0700. These are kept apart from an interactive thegn on the same
-  account. The short paths also keep Unix socket paths under the macOS length limit.
+- **Instance paths:** `~/.thegn-serve/state` (`XDG_STATE_HOME`), `~/.thegn-serve/config`
+  (`THEGN_CONFIG_DIR`), `~/.thegn-serve/home` (`THEGN_DIR`) and `~/.thegn-serve/runtime`
+  (`XDG_RUNTIME_DIR`), all mode 0700. These are kept apart from an interactive thegn on the same
+  account. The short paths also keep Unix socket paths under the macOS length limit. Pairing
+  commands use these same environment values.
 - **Logs:** `~/Library/Logs/thegn-serve/serve.out.log` and `serve.err.log`.
 - **Health bind:** `127.0.0.1:5380` by default. `render.py` accepts only loopback, or a tailnet
   address (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) when `--allow-tailnet-plaintext` is given. LAN
@@ -70,15 +72,16 @@ bootstraps, enables and starts the agent. Options:
 - `--bind HOST:PORT`: a loopback address, or a tailnet address with `--allow-tailnet-plaintext`.
 - `--keychain-account NAME`: the Keychain account. The default is `$USER`.
 
-Pair a client from the Mac with `thegn pair new`, using the same `THEGN_CONFIG_DIR` and
-`XDG_STATE_HOME` as the agent.
+Pair a client from the Mac with `thegn pair new`, using the same `THEGN_CONFIG_DIR`,
+`XDG_STATE_HOME` and `THEGN_DIR` as the agent.
 
 ### Reaching it from the tailnet
 
 The preferred setup keeps the backend on loopback and lets Tailscale terminate TLS:
 `tailscale serve --bg --https=443 http://127.0.0.1:5380`. Then set `[serve] topology = "tunnel"`
 and `advertise_host = "<mac>.<tailnet>.ts.net"` in the agent's config. The alternative binds the
-tailnet address directly (`--bind 100.x.y.z:5380 --allow-tailnet-plaintext`). That relies on the
+verified local Tailscale address directly (`--bind 100.x.y.z:5380 --allow-tailnet-plaintext`). The
+renderer checks `ifconfig` for local interface membership. That relies on the
 tailnet's WireGuard encryption, and the recipe passes `--unsafe-allow-plaintext-non-loopback` to
 `thegn serve` for it.
 
@@ -94,6 +97,9 @@ bash packaging/macos-host/smoke.sh
 re-bootstraps the agent: `launchctl bootout` sends SIGTERM and waits up to `ExitTimeOut` (30 s), then
 the new binary starts. If only the binary behind a stable path changed,
 `launchctl kickstart -k gui/$(id -u)/com.github.blakeashleyjr.thegn-serve` restarts it in place.
+When changing the bind, pass `--allow-tailnet-plaintext` again to retain direct tailnet mode.
+Until RT-48 is complete, schedule upgrades and the restart check only when no thegn agents are
+running. The restart check terminates the launchd server briefly.
 
 ## Verify
 

@@ -15,6 +15,7 @@ import argparse
 import ipaddress
 import plistlib
 import re
+import subprocess
 import sys
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -36,22 +37,39 @@ class RecipeError(ValueError):
 
 
 def split_bind(bind: str) -> tuple[str, int]:
-    host, sep, port = bind.rpartition(":")
-    if not sep or not host or not port.isdigit():
-        raise RecipeError(f"bind must be HOST:PORT, got {bind!r}")
-    if host.startswith("[") and host.endswith("]"):
-        host = host[1:-1]
+    if not bind.isascii() or any(ch.isspace() for ch in bind):
+        raise RecipeError(f"bind must be a numeric socket address, got {bind!r}")
+    if bind.startswith("["):
+        host, sep, port = bind[1:].partition("]:")
+        if not sep or ":" not in host:
+            raise RecipeError(f"IPv6 bind must use [ADDRESS]:PORT, got {bind!r}")
+        try:
+            address = ipaddress.IPv6Address(host)
+        except ValueError as error:
+            raise RecipeError(f"bind must use a numeric IPv6 address, got {host!r}") from error
+        if "%" in host or str(address) != host.lower():
+            raise RecipeError(f"bind IPv6 address must be canonical and unscoped, got {host!r}")
+    else:
+        host, sep, port = bind.rpartition(":")
+        if not sep or not host or ":" in host:
+            raise RecipeError(f"IPv4 bind must use ADDRESS:PORT, got {bind!r}")
+        try:
+            address = ipaddress.IPv4Address(host)
+        except ValueError as error:
+            raise RecipeError(f"bind must use a numeric IPv4 address, got {host!r}") from error
+        if str(address) != host:
+            raise RecipeError(f"bind IPv4 address must be canonical, got {host!r}")
+    if not port or not port.isascii() or not port.isdecimal():
+        raise RecipeError(f"bind port must be ASCII decimal, got {port!r}")
     number = int(port)
     if not 0 < number < 65536:
         raise RecipeError(f"bind port must be 1-65535, got {port}")
     return host, number
 
 
-def bind_scope(bind: str) -> str:
+def bind_scope(bind: str, local_tailnet_addresses: set[str] | None = None) -> str:
     """Classify a bind as `loopback` or `tailnet`; refuse anything else."""
     host, _ = split_bind(bind)
-    if host == "localhost":
-        return "loopback"
     try:
         address = ipaddress.ip_address(host)
     except ValueError as error:
@@ -66,10 +84,14 @@ def bind_scope(bind: str) -> str:
     )
 
 
-def serve_extra_args(bind: str, allow_tailnet_plaintext: bool) -> list[str]:
-    scope = bind_scope(bind)
+def serve_extra_args(bind: str, allow_tailnet_plaintext: bool,
+                     local_tailnet_addresses: set[str] | None = None) -> list[str]:
+    scope = bind_scope(bind, local_tailnet_addresses)
     if scope == "loopback":
         return []
+    host, _ = split_bind(bind)
+    if local_tailnet_addresses is None or host not in local_tailnet_addresses:
+        raise RecipeError(f"bind {bind} is not verified as a local Tailscale address")
     if not allow_tailnet_plaintext:
         raise RecipeError(
             f"bind {bind} is a tailnet address; pass --allow-tailnet-plaintext to rely on "
@@ -86,6 +108,24 @@ def require_absolute(name: str, value: str) -> str:
     return value.rstrip("/") or "/"
 
 
+def detected_tailnet_addresses() -> set[str]:
+    try:
+        interfaces = subprocess.run(["/sbin/ifconfig", "-a"], check=True,
+                                    capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RecipeError("cannot verify local Tailscale addresses with ifconfig") from error
+    found = set(re.findall(r"\binet6? ([0-9a-fA-F:.]+)", interfaces))
+    addresses = set()
+    for value in found:
+        try:
+            address = ipaddress.ip_address(value)
+        except ValueError:
+            continue
+        if any(address in network for network in TAILNET_NETWORKS):
+            addresses.add(str(address))
+    return addresses
+
+
 def render_plist(
     template: str,
     *,
@@ -94,10 +134,13 @@ def render_plist(
     bind: str = DEFAULT_BIND,
     state_dir: str | None = None,
     config_dir: str | None = None,
+    app_dir: str | None = None,
+    runtime_dir: str | None = None,
     log_dir: str | None = None,
     path: str = DEFAULT_PATH,
     label: str = LABEL,
     allow_tailnet_plaintext: bool = False,
+    local_tailnet_addresses: set[str] | None = None,
 ) -> str:
     home = require_absolute("home", home)
     values = {
@@ -107,10 +150,12 @@ def render_plist(
         "HOME": home,
         "STATE_DIR": require_absolute("state dir", state_dir or f"{home}/.thegn-serve/state"),
         "CONFIG_DIR": require_absolute("config dir", config_dir or f"{home}/.thegn-serve/config"),
+        "APP_DIR": require_absolute("app dir", app_dir or f"{home}/.thegn-serve/home"),
+        "RUNTIME_DIR": require_absolute("runtime dir", runtime_dir or f"{home}/.thegn-serve/runtime"),
         "LOG_DIR": require_absolute("log dir", log_dir or f"{home}/Library/Logs/thegn-serve"),
         "PATH": path,
     }
-    extra = serve_extra_args(bind, allow_tailnet_plaintext)
+    extra = serve_extra_args(bind, allow_tailnet_plaintext, local_tailnet_addresses)
     rendered = template.replace(
         "@EXTRA_ARGS@",
         "".join(f"\n    <string>{escape(arg)}</string>" for arg in extra),
@@ -124,8 +169,11 @@ def render_plist(
     return rendered
 
 
-def render_config(*, keychain_account: str, bind: str = DEFAULT_BIND) -> str:
-    bind_scope(bind)
+def render_config(*, keychain_account: str, bind: str = DEFAULT_BIND,
+                  local_tailnet_addresses: set[str] | None = None) -> str:
+    scope = bind_scope(bind)
+    if scope == "tailnet" and split_bind(bind)[0] not in (local_tailnet_addresses or set()):
+        raise RecipeError(f"bind {bind} is not verified as a local Tailscale address")
     account = keychain_account.strip()
     if not account or any(ch in account for ch in "\"\\\n"):
         raise RecipeError("keychain account must be a non-empty single-line name without quotes")
@@ -149,6 +197,8 @@ def main(argv: list[str] | None = None) -> int:
     plist.add_argument("--bind", default=DEFAULT_BIND)
     plist.add_argument("--state-dir")
     plist.add_argument("--config-dir")
+    plist.add_argument("--app-dir")
+    plist.add_argument("--runtime-dir")
     plist.add_argument("--log-dir")
     plist.add_argument("--path", default=DEFAULT_PATH)
     plist.add_argument("--label", default=LABEL)
@@ -158,6 +208,10 @@ def main(argv: list[str] | None = None) -> int:
     config.add_argument("--bind", default=DEFAULT_BIND)
     args = parser.parse_args(argv)
     try:
+        bind = args.bind
+        local_tailnet_addresses = None
+        if bind_scope(bind) == "tailnet":
+            local_tailnet_addresses = detected_tailnet_addresses()
         if args.command == "plist":
             output = render_plist(
                 TEMPLATE.read_text(encoding="utf-8"),
@@ -166,13 +220,17 @@ def main(argv: list[str] | None = None) -> int:
                 bind=args.bind,
                 state_dir=args.state_dir,
                 config_dir=args.config_dir,
+                app_dir=args.app_dir,
+                runtime_dir=args.runtime_dir,
                 log_dir=args.log_dir,
                 path=args.path,
                 label=args.label,
                 allow_tailnet_plaintext=args.allow_tailnet_plaintext,
+                local_tailnet_addresses=local_tailnet_addresses,
             )
         else:
-            output = render_config(keychain_account=args.keychain_account, bind=args.bind)
+            output = render_config(keychain_account=args.keychain_account, bind=args.bind,
+                                   local_tailnet_addresses=local_tailnet_addresses)
     except RecipeError as error:
         print(f"render.py: {error}", file=sys.stderr)
         return 2
