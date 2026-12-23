@@ -148,15 +148,40 @@ fn surface_json(ledger: &thegn_core::capability::SurfaceLedger) -> serde_json::V
     })
 }
 
+fn ratchet_count(contents: &str) -> usize {
+    contents
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+}
+
+fn dogfooding_ratchet_counts() -> serde_json::Value {
+    serde_json::json!({
+        "api-bypass": ratchet_count(include_str!("../../../../test/api-bypass-ratchet.txt")),
+        "frontend-db": ratchet_count(include_str!("../../../../test/frontend-db-ratchet.txt")),
+        "frontend-git": ratchet_count(include_str!("../../../../test/frontend-git-ratchet.txt")),
+        "cli-direct-connect": ratchet_count(include_str!(
+            "../../../../test/cli-direct-connect-ratchet.txt"
+        )),
+        "gui-direct-io": ratchet_count(include_str!("../../../../test/gui-direct-io-ratchet.txt")),
+        "gui-route-literal": ratchet_count(include_str!(
+            "../../../../test/gui-route-literal-ratchet.txt"
+        )),
+    })
+}
+
 pub(crate) fn coverage_json(report: &CoverageReport) -> serde_json::Value {
     serde_json::json!({
         "revision": &report.revision,
         "schema_version": report.schema_version,
         "surfaces": report.surfaces.iter().map(surface_json).collect::<Vec<_>>(),
+        "dogfooding_ratchets": dogfooding_ratchet_counts(),
     })
 }
 
-/// Render the human document from the same snapshot used by [`coverage_json`].
+/// Render the human document from the same snapshot used by `coverage_json`.
 pub(crate) fn coverage_text(report: &CoverageReport) -> String {
     use std::fmt::Write as _;
 
@@ -642,6 +667,54 @@ mod tests {
         );
         assert_eq!(gap("secret.set")["disposition"], "unsafe");
         assert!(gap("secret.set")["review"].is_null());
+    }
+
+    #[test]
+    fn coverage_json_reports_dogfooding_ratchet_counts() {
+        let json = coverage_json(&coverage_report());
+        let counts = json["dogfooding_ratchets"]
+            .as_object()
+            .expect("dogfooding ratchet counts");
+        for (name, contents) in [
+            (
+                "api-bypass",
+                include_str!("../../../../test/api-bypass-ratchet.txt"),
+            ),
+            (
+                "frontend-db",
+                include_str!("../../../../test/frontend-db-ratchet.txt"),
+            ),
+            (
+                "frontend-git",
+                include_str!("../../../../test/frontend-git-ratchet.txt"),
+            ),
+            (
+                "cli-direct-connect",
+                include_str!("../../../../test/cli-direct-connect-ratchet.txt"),
+            ),
+            (
+                "gui-direct-io",
+                include_str!("../../../../test/gui-direct-io-ratchet.txt"),
+            ),
+            (
+                "gui-route-literal",
+                include_str!("../../../../test/gui-route-literal-ratchet.txt"),
+            ),
+        ] {
+            let expected = contents
+                .lines()
+                .map(str::trim_end)
+                .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+                .collect::<std::collections::HashSet<_>>()
+                .len() as u64;
+            assert_eq!(counts[name].as_u64(), Some(expected), "count for {name}");
+        }
+    }
+
+    #[test]
+    fn ratchet_count_ignores_comments_blanks_and_duplicate_entries() {
+        let contents = "# header\n\n path/a  \npath/b\npath/a\t\n  # comment\n";
+        assert_eq!(ratchet_count(contents), 2);
     }
 
     #[test]

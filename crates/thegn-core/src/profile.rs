@@ -543,6 +543,11 @@ fn reroot_with_provisioning(cli_profile: Option<&str>, provision: bool) -> Resul
             unsafe {
                 std::env::set_var("THEGN_DIR", &root);
                 std::env::set_var("XDG_STATE_HOME", &state);
+                // An instance-owned state root outranks XDG_STATE_HOME, so a
+                // selected instance's profile state must move it too (THE-4034).
+                if std::env::var_os(util::THEGN_STATE_DIR_ENV).is_some() {
+                    std::env::set_var(util::THEGN_STATE_DIR_ENV, &state);
+                }
                 // So Config::load_layered picks up the profile overlay and every
                 // pane/child shell knows its profile (util::HOST_ENV_ALLOW_PREFIX
                 // admits `THEGN_*`).
@@ -606,10 +611,13 @@ fn default_restore_env(
     let state_home = env(DEFAULT_STATE_HOME_ENV).filter(|prior| !prior.is_empty());
     let mut out = vec![
         ("THEGN_DIR", Some(base.into_os_string())),
-        ("XDG_STATE_HOME", state_home),
+        ("XDG_STATE_HOME", state_home.clone()),
         ("THEGN_PROFILE", None),
         (DEFAULT_STATE_HOME_ENV, None),
     ];
+    if env(util::THEGN_STATE_DIR_ENV).is_some() {
+        out.push((util::THEGN_STATE_DIR_ENV, state_home));
+    }
     let key = current_dir.join("ssh/id");
     for (var, pinned) in credential_env(current_dir, Some(&key)) {
         let Some(pinned) = pinned else { continue };
@@ -1633,6 +1641,24 @@ mod tests {
         let bare = |_: &str| None;
         let edits = default_restore_env("default", Some("work"), &root, &bare);
         assert!(edits.contains(&("XDG_STATE_HOME", None)));
+        // No instance-owned root inherited ⇒ none is invented.
+        assert!(!edits.iter().any(|(var, _)| *var == util::THEGN_STATE_DIR_ENV));
+    }
+
+    #[test]
+    fn default_from_named_pane_restores_instance_owned_state_root() {
+        let base = std::path::Path::new("/home/x/.thegn-devel/home");
+        let root = profile_root(base, "work").unwrap();
+        let mut env: std::collections::HashMap<&str, std::ffi::OsString> =
+            std::collections::HashMap::new();
+        env.insert(DEFAULT_STATE_HOME_ENV, "/home/x/.thegn-devel/state".into());
+        env.insert(util::THEGN_STATE_DIR_ENV, root.join("state").into_os_string());
+        let lookup = |var: &str| env.get(var).cloned();
+        let edits = default_restore_env("default", Some("work"), &root, &lookup);
+        assert!(edits.contains(&(
+            util::THEGN_STATE_DIR_ENV,
+            Some("/home/x/.thegn-devel/state".into())
+        )));
     }
 
     #[test]

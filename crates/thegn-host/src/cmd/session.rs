@@ -640,8 +640,14 @@ pub(crate) fn env_control_addr(get: &dyn Fn(&str) -> Option<String>) -> Option<C
 
 /// Explicit scoped peer selected for this compositor process. The credential
 /// remains in memory and is never added to child pane arguments or env.
+///
+/// This is the one remote selection the compositor resolved at startup
+/// (`--connect`, `THEGN_CONNECT`, or the `THEGN_CONTROL_ADDR` alias; see
+/// `control_handle::install_connect_selection`), the same one its view stream
+/// uses. A process that installed none reads the alias from the environment.
 pub(crate) fn selected_control_addr() -> Option<ControlAddr> {
-    env_control_addr(&|key| std::env::var(key).ok())
+    crate::control_handle::installed_connect_selection()
+        .unwrap_or_else(|| env_control_addr(&|key| std::env::var(key).ok()))
 }
 
 /// Run a session verb. Exit-code semantics: daemon absent ⇒ 1 with the clear

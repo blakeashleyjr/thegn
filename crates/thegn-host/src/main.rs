@@ -69,6 +69,8 @@ mod gate_capture;
 mod gate_sandbox;
 mod heavy_slot;
 #[cfg(test)]
+mod session_structural_ratchet_tests;
+#[cfg(test)]
 mod tmp_root_ratchet_tests;
 // THE-505 process-source capture, wired through `config_startup`.
 mod config_capture;
@@ -375,8 +377,8 @@ mod theme_rename;
 mod theme_store;
 mod toast;
 mod toolchain_ui;
-mod update_notice;
 mod ui_waker;
+mod update_notice;
 mod usage_budget;
 mod vercel_bridge;
 mod vercel_login;
@@ -435,8 +437,10 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "NAME")]
     pub profile: Option<String>,
 
-    /// Connect the interactive TUI to a remote daemon at this origin.
-    #[arg(long, global = true, value_name = "ORIGIN")]
+    /// Connect the interactive TUI to a remote daemon: an origin
+    /// (`https://host`, `host:port`, token from `THEGN_CONNECT_TOKEN`) or a
+    /// saved direct peer (`peer:NAME`). Falls back to `THEGN_CONNECT`.
+    #[arg(long, global = true, value_name = "ORIGIN|peer:NAME")]
     pub connect: Option<String>,
 
     /// A non-interactive subcommand. With none, launch the compositor.
@@ -827,6 +831,9 @@ pub enum Command {
         /// Remove registry rows proven stale after showing the dry-run plan by default.
         #[arg(long)]
         fix: bool,
+        /// Repair the detected terminal's Ctrl+Shift+C copy binding after confirmation.
+        #[arg(long)]
+        fix_terminal: bool,
         /// Print the tailnet name and control URL verbatim. Doctor redacts them
         /// by default (`***redacted***`) because its output gets pasted into
         /// issues; this flag (alias `--unredacted`) opts into identifying detail.
@@ -2563,6 +2570,11 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     let admitted = admit_configuration(&cli, thegn_core::db::MigrationActor::Controller, false)?;
     // `[sandbox.git]` protects an explicit merge target (see provider_git).
     crate::provider_git::install_merge_target_lookup(admitted.config());
+    // Resolve the remote selection (`--connect`, `THEGN_CONNECT`, or the
+    // `THEGN_CONTROL_ADDR` alias) once, before the alternate screen: panes and
+    // the view stream both read this answer, and a bad origin, a missing token
+    // or an unusable `peer:NAME` profile is a plain error here.
+    crate::control_handle::install_connect_selection(cli.connect.as_deref())?;
     let result = rt.block_on(run::main(cli, admitted, admission_t0));
     // Drain queued best-effort DB writes (yank registers, panel ui_state) before
     // exit. The writer is its own std thread, so it outlives the runtime and this
@@ -3121,11 +3133,18 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             json,
             strict,
             fix,
+            fix_terminal,
             full,
             action,
         } => {
-            if fix && action.is_some() {
-                anyhow::bail!("--fix cannot be combined with a doctor subcommand");
+            if (fix || fix_terminal) && action.is_some() {
+                anyhow::bail!("doctor fix options cannot be combined with a subcommand");
+            }
+            if fix && fix_terminal {
+                anyhow::bail!("--fix and --fix-terminal cannot be combined");
+            }
+            if fix_terminal && json {
+                anyhow::bail!("--fix-terminal cannot be combined with --json");
             }
             match action {
                 Some(DoctorAction::Bundle { args }) => {
@@ -3136,6 +3155,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
                     json,
                     strict,
                     fix,
+                    fix_terminal,
                     full,
                     config_path,
                     repo_context,
