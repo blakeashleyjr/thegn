@@ -2413,12 +2413,7 @@ mod rm_tests {
         )
         .unwrap();
         (
-            state,
-            base,
-            db,
-            Config::default(),
-            worktree,
-            worktree_s,
+            state, base, db, Config::default(), worktree, worktree_s
         )
     }
 
