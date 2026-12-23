@@ -756,6 +756,10 @@ pub struct SidebarWorktreeView {
     pub dirty: u32,
     pub ahead: u32,
     pub behind: u32,
+    /// Dirty/ahead/behind are not read yet (cold cache); the zeros above mean
+    /// "unknown", not "clean". A later frame clears it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub git_pending: bool,
     pub pr: Option<SidebarPrView>,
     pub ci: Option<String>,
     /// Activity tier, omitted until the daemon has an authoritative value.
@@ -2439,6 +2443,7 @@ mod tests {
                     dirty: 2,
                     ahead: 3,
                     behind: 4,
+                    git_pending: false,
                     pr: Some(SidebarPrView {
                         number: 42,
                         state: "open".into(),

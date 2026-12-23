@@ -224,6 +224,7 @@ fn sidebar_fold_is_narrow_idempotent_and_last_good() {
             dirty: 2,
             ahead: 3,
             behind: 4,
+            git_pending: false,
             pr: Some(thegn_core::view::SidebarPrView {
                 number: 22,
                 state: "OPEN".into(),
@@ -429,6 +430,7 @@ fn sidebar_worktree(path: &str, branch: &str) -> SidebarWorktreeView {
         dirty: 0,
         ahead: 0,
         behind: 0,
+        git_pending: false,
         pr: None,
         ci: None,
         tier: None,
