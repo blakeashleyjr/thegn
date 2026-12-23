@@ -58,19 +58,87 @@ header_of() {
 }
 
 if [[ $count_mode == 1 ]]; then
-  # `<file> <count>` for every candidate file with a non-zero untagged count.
-  mapfile -t counts < <(git grep --untracked -lIE "$pat" -- "$@" | sort -u | while IFS= read -r f; do
-    RATCHET_PAT="$pat" RATCHET_TAG="${RATCHET_EXEMPT:-}" awk '
-      BEGIN { pat = ENVIRON["RATCHET_PAT"]; tag = ENVIRON["RATCHET_TAG"]; n = 0; blk = 0 }
-      /^#\[cfg\(test\)\]/ { exit }
-      /^[[:space:]]*(\/\/|#\[)/ { if (tag != "" && $0 ~ tag) blk = 1; next }
+  # Candidate files and complete declarations are scanned separately so git/awk
+  # failures cannot masquerade as an empty result during an update.
+  scan_tmp="$(mktemp)"
+  trap 'rm -f "$scan_tmp"' EXIT
+  set +e
+  git grep --untracked -lIE 'const[[:space:]]+' -- "$@" >"$scan_tmp"
+  grep_status=$?
+  set -e
+  if ((grep_status > 1)); then
+    echo "ERROR: ratchet($name): git grep failed while finding const declarations" >&2
+    exit 1
+  fi
+  mapfile -t candidates < <(sort -u "$scan_tmp")
+  counts=()
+  for f in "${candidates[@]}"; do
+    if ! result="$(RATCHET_PAT="$pat" RATCHET_TAG="${RATCHET_EXEMPT:-}" awk '
+      function finish() {
+        if (decl == "") return
+        rest = decl
+        sub(/^[^;]*;/, "", rest)
+        one = decl
+        sub(/;.*/, ";", one)
+        if (one ~ pat && !test_scope) {
+          if (!(tag != "" && (tagged || one ~ tag))) n++
+        }
+        decl = ""
+        tagged = 0
+        if (match(rest, /const[[:space:]]+/)) {
+          decl = substr(rest, RSTART)
+          tagged = (tag != "" && decl ~ tag)
+          if (decl ~ /;/) finish()
+        }
+      }
+      BEGIN { pat = ENVIRON["RATCHET_PAT"]; tag = ENVIRON["RATCHET_TAG"]; n = 0; blk = 0; test_scope = 0; test_depth = 0; skip_item = 0 }
       {
-        if ($0 ~ pat && !blk && !(tag != "" && $0 ~ tag)) n++
+        line = $0
+        if (test_depth > 0) {
+          opens = gsub(/\{/, "{", line); closes = gsub(/\}/, "}", line)
+          test_depth += opens - closes
+          if (test_depth <= 0) { test_depth = 0; test_scope = 0 }
+          next
+        }
+        if ($0 ~ /^[[:space:]]*#\[cfg\(test\)\]/) { skip_item = 1; next }
+        if (skip_item) {
+          if ($0 ~ /^[[:space:]]*mod[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\{/) {
+            test_depth = gsub(/\{/, "{", line) - gsub(/\}/, "}", line)
+            if (test_depth > 0) test_scope = 1
+            skip_item = 0
+            next
+          }
+          if ($0 ~ /^[[:space:]]*(\/\/|#\[)/) next
+          if ($0 ~ /^[[:space:]]*const[[:space:]]/) { skip_item = 0; next }
+          skip_item = 0
+        }
+        if (decl != "") {
+          decl = decl " " $0
+          if (tag != "" && $0 ~ tag) tagged = 1
+          if ($0 ~ /;/) finish()
+          next
+        }
+        if ($0 ~ /^[[:space:]]*(\/\/|#\[)/) {
+          if (tag != "" && $0 ~ tag) blk = 1
+          next
+        }
+        if (match($0, /const[[:space:]]+/)) {
+          decl = substr($0, RSTART)
+          tagged = blk || (tag != "" && $0 ~ tag)
+          blk = 0
+          if (decl ~ /;/) finish()
+          next
+        }
         blk = 0
       }
-      END { if (n > 0) print FILENAME " " n }
-    ' "$f"
-  done)
+      END { finish(); if (n > 0) print FILENAME " " n }
+    ' "$f")"; then
+      echo "ERROR: ratchet($name): failed scanning $f" >&2
+      exit 1
+    fi
+    [[ -n $result ]] && counts+=("$result")
+  done
+  mapfile -t counts < <(printf '%s\n' "${counts[@]}" | sort -u)
 
   declare -A pinned=()
   if [[ -f $file ]]; then

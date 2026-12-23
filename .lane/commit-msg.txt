@@ -1,8 +1,5 @@
-test(core): make the attention batch tests detect per-row commits
+fix(test): make policy constant ratchets scan complete declarations
 
-Seed live session hands for every worktree and assert only the targeted ones
-are cleared. Install a commit hook and assert one commit per batch. The
-notification batch test now dismisses two of three rows and checks the
-remaining unread id.
+Resume scanning after test-only items, capture full declarations and floor tags, preserve files on scan errors, and isolate fixture Git state. Reconcile the completed change with delivery ledgers.
 
-Refs: THE-3816
+Refs: THE-3963
