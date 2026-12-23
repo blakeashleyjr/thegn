@@ -2,7 +2,7 @@
 //! callers must run them on a bounded worker, not an event loop.
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     num::NonZeroU64,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -420,19 +420,24 @@ impl Queue {
         let now = sql_int((self.clock)())?;
         let accepted: Option<(String,String)> = tx.query_row("SELECT fingerprint,receipt FROM job_attempt WHERE run_id=?1 AND epoch=?2 AND worker_id=?3 AND pool_id=?4 AND state='committed'", params![attempt.run_id,epoch,attempt.worker_id,attempt.pool_id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
         if let Some((old_fp, old_receipt)) = accepted {
-            let stored_artifacts: HashSet<(String, String)> = {
+            if old_fp != fingerprint || old_receipt != receipt {
+                return Err(QueueError::Conflict);
+            }
+            // Names are unique per run (primary key), so a name→digest map
+            // compares the sets without cloning every requested pair.
+            let stored_artifacts: HashMap<String, String> = {
                 let mut stmt =
                     tx.prepare("SELECT name,digest FROM job_artifact WHERE run_id=?1")?;
                 stmt.query_map([attempt.run_id.as_str()], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })?
-                .collect::<Result<HashSet<_>, _>>()?
+                .collect::<Result<HashMap<_, _>, _>>()?
             };
             let same_artifacts = stored_artifacts.len() == artifacts.len()
-                && artifacts.iter().all(|(name, digest)| {
-                    stored_artifacts.contains(&(name.clone(), digest.clone()))
-                });
-            if old_fp != fingerprint || old_receipt != receipt || !same_artifacts {
+                && artifacts
+                    .iter()
+                    .all(|(name, digest)| stored_artifacts.get(name) == Some(digest));
+            if !same_artifacts {
                 return Err(QueueError::Conflict);
             }
             tx.commit()?;
@@ -442,14 +447,18 @@ impl Queue {
         if !live {
             return Err(QueueError::Fenced);
         }
-        for (name, digest) in artifacts {
-            let inserted = tx.execute(
+        {
+            // Compile the insert once for the whole manifest rather than once
+            // per artifact.
+            let mut insert = tx.prepare(
                 "INSERT INTO job_artifact(run_id,epoch,name,digest) VALUES(?1,?2,?3,?4) \
                  ON CONFLICT(run_id,name) DO NOTHING",
-                params![attempt.run_id, epoch, name, digest],
             )?;
-            if inserted == 0 {
-                return Err(QueueError::Conflict);
+            for (name, digest) in artifacts {
+                let inserted = insert.execute(params![attempt.run_id, epoch, name, digest])?;
+                if inserted == 0 {
+                    return Err(QueueError::Conflict);
+                }
             }
         }
         tx.execute("UPDATE job_attempt SET state='committed',fingerprint=?3,receipt=?4 WHERE run_id=?1 AND epoch=?2", params![attempt.run_id,epoch,fingerprint,receipt])?;
@@ -528,6 +537,78 @@ mod publish_tests {
             Err(QueueError::Conflict)
         ));
         assert_eq!(queue.history("run").unwrap()[0].state, "leased");
+    }
+
+    /// The manifest insert reuses one prepared statement; a collision on a
+    /// later artifact must still roll back the earlier ones.
+    #[test]
+    fn publish_rolls_back_whole_manifest_on_late_name_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue::open_with_clock(dir.path().join("queue.db"), || 10).unwrap();
+        queue.admit("run", "submit", "digest", 1_000).unwrap();
+        let attempt = queue.claim("run", "pool", "worker", 100).unwrap();
+        queue
+            .conn
+            .execute(
+                "INSERT INTO job_artifact(run_id,epoch,name,digest) VALUES('run',?1,'c','sha256:old')",
+                [sql_int(attempt.epoch).unwrap()],
+            )
+            .unwrap();
+        let artifacts: Vec<(String, String)> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|name| (name.to_string(), format!("sha256:{name}")))
+            .collect();
+
+        assert!(matches!(
+            queue.publish(&attempt, "fingerprint", "receipt", &artifacts),
+            Err(QueueError::Conflict)
+        ));
+        assert_eq!(
+            queue.artifacts("run").unwrap(),
+            vec![("c".to_string(), "sha256:old".to_string())]
+        );
+        assert_eq!(queue.history("run").unwrap()[0].state, "leased");
+    }
+
+    /// Replay compares the manifest as a name→digest set: order is ignored,
+    /// while a changed digest, a missing or an extra name is a conflict.
+    #[test]
+    fn publish_replay_compares_manifest_as_name_digest_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue::open_with_clock(dir.path().join("queue.db"), || 10).unwrap();
+        queue.admit("run", "submit", "digest", 1_000).unwrap();
+        let attempt = queue.claim("run", "pool", "worker", 100).unwrap();
+        let artifacts: Vec<(String, String)> = (0..64)
+            .map(|i| (format!("out/{i}.bin"), format!("sha256:{i}")))
+            .collect();
+        assert!(matches!(
+            queue.publish(&attempt, "fp", "receipt", &artifacts),
+            Ok(CommitOutcome::Published(_))
+        ));
+
+        let mut reversed = artifacts.clone();
+        reversed.reverse();
+        assert!(matches!(
+            queue.publish(&attempt, "fp", "receipt", &reversed),
+            Ok(CommitOutcome::Replay(receipt)) if receipt == "receipt"
+        ));
+
+        let mut changed = artifacts.clone();
+        changed[40].1 = "sha256:other".into();
+        let missing = artifacts[1..].to_vec();
+        let mut extra = artifacts.clone();
+        extra.push(("out/extra.bin".into(), "sha256:extra".into()));
+        for manifest in [&changed, &missing, &extra] {
+            assert!(matches!(
+                queue.publish(&attempt, "fp", "receipt", manifest),
+                Err(QueueError::Conflict)
+            ));
+        }
+        assert!(matches!(
+            queue.publish(&attempt, "other-fp", "receipt", &artifacts),
+            Err(QueueError::Conflict)
+        ));
+        assert_eq!(queue.artifacts("run").unwrap().len(), 64);
     }
 
     #[test]
