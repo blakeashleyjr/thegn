@@ -8,3 +8,9 @@
 - [x] Update CLI and hook documentation.
 - [ ] Add and run public entry-point subprocess coverage for routing, launch
       failures, and schema mismatch.
+- [ ] Add root marker, mixed-pair, UUID, legacy adoption, profile and socket
+      identity coverage; keep refusal paths free of DB and crash-report writes.
+- [ ] Exercise doctor coherence output for agreeing and refused roots without
+      opening an incoherent database.
+- [ ] Verify selector re-exec and isolated smoke entry points with explicit
+      instance identity and platform-correct roots.

@@ -43,9 +43,18 @@ pub fn selected_instance(
         return InstanceKind::parse(value);
     }
     let binary = std::fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
+    if binary.starts_with("/nix/store")
+        && binary.file_name().is_some_and(|name| name == "thegn")
+    {
+        return Ok(InstanceKind::Stable);
+    }
     let file_name = binary
         .file_name()
         .ok_or_else(|| format!("cannot determine thegn instance for {}", binary.display()))?;
+    let mut stable_candidates = vec![
+        home.join(".nix-profile/bin").join(file_name),
+        PathBuf::from("/nix/var/nix/profiles/default/bin").join(file_name),
+    ];
     for (kind, layout_key) in [
         (InstanceKind::Dev, "dev_binary"),
         (InstanceKind::Stable, "stable_binary"),
@@ -53,9 +62,14 @@ pub fn selected_instance(
         let Some(relative) = layout_path(layout_key) else {
             continue;
         };
-        let expected = home.join(relative).with_file_name(file_name);
-        let expected = std::fs::canonicalize(&expected).unwrap_or(expected);
-        if binary == expected {
+        let mut candidates = vec![home.join(relative).with_file_name(file_name)];
+        if kind == InstanceKind::Stable {
+            candidates.append(&mut stable_candidates);
+        }
+        if candidates.into_iter().any(|candidate| {
+            let expected = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+            binary == expected
+        }) {
             return Ok(kind);
         }
     }
@@ -81,9 +95,13 @@ impl InstanceMarker {
         if fields.next().is_some() || root_id.is_empty() {
             return Err("malformed instance marker".to_owned());
         }
-        if !root_id
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        let bytes = root_id.as_bytes();
+        if bytes.len() != 36
+            || ![8, 13, 18, 23].into_iter().all(|index| bytes[index] == b'-')
+            || bytes
+                .iter()
+                .enumerate()
+                .any(|(index, byte)| ![8, 13, 18, 23].contains(&index) && !byte.is_ascii_hexdigit())
         {
             return Err("malformed instance marker root id".to_owned());
         }
@@ -106,7 +124,7 @@ pub fn root_id(kind: InstanceKind, roots: [&Path; 3]) -> String {
     digest.update(kind.as_str().as_bytes());
     for root in roots {
         digest.update([0]);
-        digest.update(root.as_os_str().to_string_lossy().as_bytes());
+        digest.update(root.as_os_str().as_encoded_bytes());
     }
     let bytes = digest.finalize();
     let hex = bytes
@@ -145,23 +163,39 @@ pub fn check_root_markers(
 ) -> Result<InstanceMarker, String> {
     let labels = ["state", "config", "THEGN_DIR"];
     let mut parsed: [Option<InstanceMarker>; 3] = [None, None, None];
+    let mut invalid = [false; 3];
     for (index, value) in markers.into_iter().enumerate() {
         if let Some(value) = value {
-            parsed[index] = Some(InstanceMarker::parse(value).map_err(|error| {
-                format!(
-                    "{} root {} has invalid marker ({error})",
-                    labels[index],
-                    roots[index].display()
-                )
-            })?);
-        } else if roots[index] != defaults[index] {
-            return Err(format!(
-                "{} root {} has no instance marker and is not the {} layout default; set THEGN_INSTANCE and use matching roots",
-                labels[index],
-                roots[index].display(),
-                selected.as_str()
-            ));
+            match InstanceMarker::parse(value) {
+                Ok(marker) => parsed[index] = Some(marker),
+                Err(_) => invalid[index] = true,
+            }
         }
+    }
+    if invalid.iter().any(|is_invalid| *is_invalid) {
+        let summary = labels
+            .iter()
+            .enumerate()
+            .map(|(index, label)| {
+                let value = if invalid[index] {
+                    "invalid"
+                } else if let Some(marker) = parsed[index].as_ref() {
+                    return format!(
+                        "{label} root {} marker {}",
+                        roots[index].display(),
+                        marker.render().trim()
+                    );
+                } else {
+                    "missing"
+                };
+                format!("{label} root {} marker {value}", roots[index].display())
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!(
+            "instance roots disagree for selected {}: {summary}; repair malformed markers without copying unvalidated marker contents, then select the owning instance with --instance or THEGN_INSTANCE",
+            selected.as_str()
+        ));
     }
     let marker = parsed
         .iter()
@@ -172,7 +206,27 @@ pub fn check_root_markers(
             kind: selected,
             root_id: format!("legacy-{}", selected.as_str()),
         });
-    for (index, current) in parsed.iter().enumerate() {
+    if parsed.iter().any(Option::is_none)
+        && roots.iter().zip(defaults).any(|(root, default)| root != default)
+    {
+        let summary = labels
+            .iter()
+            .enumerate()
+            .map(|(index, label)| {
+                let value = parsed[index]
+                    .as_ref()
+                    .map(|marker| marker.render().trim().to_owned())
+                    .unwrap_or_else(|| "missing".to_owned());
+                format!("{label} root {} marker {value}", roots[index].display())
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!(
+            "instance roots disagree: {summary}; legacy adoption requires all roots to match the selected {} layout; restore the matching roots or set THEGN_INSTANCE and use that instance's roots",
+            selected.as_str()
+        ));
+    }
+    for current in &parsed {
         if let Some(current) = current
             && current != &marker
         {
@@ -432,6 +486,23 @@ mod tests {
             selected_instance(None, None, &dev_binary, &home).unwrap(),
             InstanceKind::Dev
         );
+        let stable_binary = home.join(".local/lib/thegn/thegn");
+        assert_eq!(
+            selected_instance(None, None, &stable_binary, &home).unwrap(),
+            InstanceKind::Stable
+        );
+        let home_manager_binary = home.join(".nix-profile/bin/thegn");
+        assert_eq!(
+            selected_instance(None, None, &home_manager_binary, &home).unwrap(),
+            InstanceKind::Stable
+        );
+        if !cfg!(windows) {
+            let nix_run_binary = fixture_path("/nix/store/example-thegn/bin/thegn");
+            assert_eq!(
+                selected_instance(None, None, &nix_run_binary, &home).unwrap(),
+                InstanceKind::Stable
+            );
+        }
     }
 
     #[test]
@@ -454,7 +525,7 @@ mod tests {
         .is_ok());
         for pair in [[0, 1], [0, 2], [1, 2]] {
             let mut markers = [Some(stable), Some(stable), Some(stable)];
-            markers[pair[1]] = Some(dev);
+            markers[pair[0]] = Some(dev);
             let error = check_root_markers(
                 InstanceKind::Stable,
                 [&roots[0], &roots[1], &roots[2]],
@@ -465,6 +536,55 @@ mod tests {
             .unwrap_err();
             assert!(error.contains("roots disagree"), "{error}");
         }
+    }
+
+    #[test]
+    fn marker_parser_requires_a_uuid_and_legacy_adoption_requires_all_defaults() {
+        assert!(InstanceMarker::parse("stable -").is_err());
+        assert!(InstanceMarker::parse("stable 00000000000050008000000000000001").is_err());
+        let roots = [
+            fixture_path("/defaults/state"),
+            fixture_path("/defaults/config"),
+            fixture_path("/defaults/home"),
+        ];
+        let stable = "stable 00000000-0000-5000-8000-000000000001";
+        let marker = check_root_markers(
+            InstanceKind::Stable,
+            [&roots[0], &roots[1], &roots[2]],
+            [&roots[0], &roots[1], &roots[2]],
+            [None, None, None],
+            None,
+        )
+        .unwrap();
+        assert_eq!(marker.kind, InstanceKind::Stable);
+        assert_eq!(marker.root_id, "legacy-stable");
+        let wrong_kind = check_root_markers(
+            InstanceKind::Dev,
+            [&roots[0], &roots[1], &roots[2]],
+            [&roots[0], &roots[1], &roots[2]],
+            [Some(stable), Some(stable), Some(stable)],
+            None,
+        )
+        .unwrap_err();
+        assert!(wrong_kind.contains("selected dev"), "{wrong_kind}");
+        assert!(check_root_markers(
+            InstanceKind::Stable,
+            [&roots[0], &roots[1], &roots[2]],
+            [&roots[0], &roots[1], &roots[2]],
+            [Some(stable), None, Some(stable)],
+            None,
+        )
+        .is_ok());
+        let custom = fixture_path("/custom/config");
+        let error = check_root_markers(
+            InstanceKind::Stable,
+            [&roots[0], &custom, &roots[2]],
+            [&roots[0], &roots[1], &roots[2]],
+            [Some(stable), None, Some(stable)],
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("legacy adoption requires all roots"), "{error}");
     }
 
     #[test]

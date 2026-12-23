@@ -3891,9 +3891,13 @@
         {
           "issue": "THE-2977",
           "project": "Agent & Workflow Platform"
+        },
+        {
+          "issue": "THE-4032",
+          "project": "Agent & Workflow Platform"
         }
       ],
-      "summary": "Select stable or dev installations before startup and run commands with isolated paths, credentials and native argv."
+      "summary": "Select stable or dev installations before startup and enforce instance root, profile, and control-socket coherence."
     },
     {
       "change": "select-sprites-api-generation",

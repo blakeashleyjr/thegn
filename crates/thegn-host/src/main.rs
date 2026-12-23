@@ -1326,6 +1326,12 @@ fn user_error_message(error: &anyhow::Error) -> String {
     if let Some(refusal) = error.downcast_ref::<PublicRefusal>() {
         return refusal.to_string();
     }
+    if let Some(refusal) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<PublicRefusal>())
+    {
+        return refusal.to_string();
+    }
     if crate::cmd::session::is_public_request_error(error) {
         return error.to_string();
     }
@@ -2383,6 +2389,9 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
         None => command_intent::classify(cli.command.as_ref()),
     } == command_intent::CommandIntent::StateReadOnly;
     *error_policy = startup_error_policy(is_stdio_bridge, read_only_state_command);
+    // Establish ownership of the un-rerooted instance roots before the brand
+    // migration can rename or create anything in an ambient state directory.
+    check_instance_coherence(true)?;
     if !is_stdio_bridge && !read_only_state_command {
         report_migration(&thegn_core::migrate_brand::run_startup_migration());
     }
@@ -2401,15 +2410,17 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     }
     .map_err(|error| anyhow::anyhow!("profile selection refused: {error}"))?;
 
-    check_instance_coherence()?;
-    cmd::creds::install_credential_audit_sink();
-
+    check_instance_coherence(read_only_state_command)?;
     if std::env::var_os("THEGN_INSTANCE_SELECTED").as_deref() == Some(std::ffi::OsStr::new("1")) {
         let observed = match thegn_core::db::Db::open_read_only_current()? {
             Some(db) => Some(db.schema_version()?),
             None => None,
         };
         cmd::instance::refuse_schema_mismatch(observed, thegn_core::db::SCHEMA_VERSION)?;
+    }
+
+    if !read_only_state_command {
+        cmd::creds::install_credential_audit_sink();
     }
 
     // Test-only: a deliberate panic to exercise the crash-report writer end to
@@ -2583,12 +2594,20 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     result
 }
 
-fn check_instance_coherence() -> anyhow::Result<()> {
+fn check_instance_coherence(
+    read_only: bool,
+) -> anyhow::Result<thegn_core::instance::InstanceMarker> {
     let home = thegn_core::util::home();
     let binary = std::env::current_exe()?;
+    let selected_env = match std::env::var_os("THEGN_INSTANCE") {
+        Some(value) => Some(value.into_string().map_err(|_| {
+            instance_refusal("THEGN_INSTANCE is not valid UTF-8; set it to stable or dev".into())
+        })?),
+        None => None,
+    };
     let selected = thegn_core::instance::selected_instance(
         None,
-        std::env::var("THEGN_INSTANCE").ok().as_deref(),
+        selected_env.as_deref(),
         &binary,
         &home,
     )
@@ -2597,14 +2616,16 @@ fn check_instance_coherence() -> anyhow::Result<()> {
     let config = thegn_core::util::thegn_config_dir();
     let app_home = thegn_core::util::thegn_dir();
     let roots = [state.as_path(), config.as_path(), app_home.as_path()];
-    let defaults = match selected {
+    let mut defaults = match selected {
         thegn_core::instance::InstanceKind::Stable => [
-            home.join(thegn_core::instance::layout_path("stable_state").ok_or_else(|| {
-                anyhow::anyhow!("missing stable_state in instance-layout.txt")
-            })?),
-            home.join(thegn_core::instance::layout_path("stable_config").ok_or_else(|| {
-                anyhow::anyhow!("missing stable_config in instance-layout.txt")
-            })?),
+            thegn_core::util::xdg_state_home_for(
+                thegn_core::sandbox_backend::host_os(),
+                &|_| None,
+            ),
+            thegn_core::util::thegn_config_dir_for(
+                thegn_core::sandbox_backend::host_os(),
+                &|_| None,
+            ),
             home.join(".thegn"),
         ],
         thegn_core::instance::InstanceKind::Dev => [
@@ -2619,23 +2640,52 @@ fn check_instance_coherence() -> anyhow::Result<()> {
             })?),
         ],
     };
+    let profile = thegn_core::profile::active();
+    if !profile.is_default() {
+        let profile_root = profile.root.clone();
+        defaults = [
+            profile_root.join("state"),
+            defaults[1].clone(),
+            profile_root.clone(),
+        ];
+        defaults[1] = config.clone();
+    }
     let marker_paths = [
         state.join("thegn/instance"),
         config.join("instance"),
         app_home.join("instance"),
     ];
     let mut marker_text: [Option<String>; 3] = [None, None, None];
+    let mut marker_io_error = [false; 3];
     for (index, path) in marker_paths.iter().enumerate() {
-        marker_text[index] = match std::fs::read_to_string(path) {
-            Ok(value) => Some(value),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(instance_refusal(format!(
-                    "cannot read instance marker {}: {error}",
-                    path.display()
-                )));
+        marker_text[index] = match read_instance_marker(path) {
+            Ok(value) => value,
+            Err(_) => {
+                marker_io_error[index] = true;
+                Some(String::new())
             }
         };
+    }
+    if marker_io_error.iter().any(|failed| *failed) {
+        let summary = ["state", "config", "THEGN_DIR"]
+            .iter()
+            .enumerate()
+            .map(|(index, label)| {
+                let state = if marker_io_error[index] {
+                    "unreadable"
+                } else if marker_text[index].is_some() {
+                    "present"
+                } else {
+                    "missing"
+                };
+                format!("{label} root {} marker {state}", roots[index].display())
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(instance_refusal(format!(
+            "instance roots disagree for selected {}: {summary}; repair marker permissions and retry with matching roots",
+            selected.as_str()
+        )));
     }
     let marker = thegn_core::instance::check_root_markers(
         selected,
@@ -2646,7 +2696,8 @@ fn check_instance_coherence() -> anyhow::Result<()> {
             marker_text[1].as_deref(),
             marker_text[2].as_deref(),
         ],
-        None,
+        socket_instance_for_state(std::env::var_os("THEGN_CONTROL_SOCKET"), &state, selected)
+            .as_deref(),
     )
     .map_err(instance_refusal)?;
     let rendered = if marker.root_id.starts_with("legacy-") {
@@ -2662,22 +2713,21 @@ fn check_instance_coherence() -> anyhow::Result<()> {
         marker.render()
     };
     for path in marker_paths {
+        if read_only {
+            continue;
+        }
         let parent = path
             .parent()
             .ok_or_else(|| anyhow::anyhow!("invalid instance marker path"))?;
         std::fs::create_dir_all(parent)?;
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(mut file) => {
-                use std::io::Write as _;
-                file.write_all(rendered.as_bytes())?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let current = std::fs::read_to_string(&path)?;
-                if current != rendered {
+        match read_instance_marker(&path) {
+            Ok(Some(current)) => {
+                let expected = thegn_core::instance::InstanceMarker::parse(&rendered)
+                    .map_err(instance_refusal)?;
+                if !matches!(
+                    thegn_core::instance::InstanceMarker::parse(&current),
+                    Ok(value) if value == expected
+                ) {
                     return Err(instance_refusal(format!(
                         "instance roots disagree: root {} has marker {}; expected {}. Fix the instance selection or restore matching roots",
                         path.display(),
@@ -2686,14 +2736,128 @@ fn check_instance_coherence() -> anyhow::Result<()> {
                     )));
                 }
             }
-            Err(error) => return Err(error.into()),
+            Ok(None) => {
+                publish_instance_marker(&path, rendered.as_bytes())?;
+            }
+            Err(_) => {
+                return Err(instance_refusal(format!(
+                    "cannot safely read instance marker {}; verify it is a small regular file with owner access",
+                    path.display()
+                )));
+            }
         }
     }
-    Ok(())
+    Ok(marker)
+}
+
+pub(crate) fn instance_coherence_status() -> String {
+    match check_instance_coherence(true) {
+        Ok(marker) => format!("{} ({})", marker.kind.as_str(), marker.root_id),
+        Err(error) => format!("refused: {}", user_error_message(&error)),
+    }
 }
 
 fn instance_refusal(message: String) -> anyhow::Error {
     anyhow::Error::new(cmd::Retryable(anyhow::Error::new(PublicRefusal(message))))
+}
+
+fn socket_instance_for_state(
+    socket: Option<std::ffi::OsString>,
+    state: &std::path::Path,
+    selected: thegn_core::instance::InstanceKind,
+) -> Option<String> {
+    let socket = socket?;
+    if socket.is_empty() {
+        return None;
+    }
+    let Ok(socket_text) = socket.into_string() else {
+        return Some("unknown (non-UTF-8 socket path)".to_owned());
+    };
+    let socket_path = std::path::Path::new(&socket_text);
+    let endpoint = thegn_core::config_daemon::state_endpoint_key(state);
+    let known = socket_path == state.join("run/daemon.sock")
+        || socket_text.contains(&endpoint);
+    if !known {
+        return Some("unknown (unverifiable socket path)".to_owned());
+    }
+    Some(selected.as_str().to_owned())
+}
+
+fn publish_instance_marker(path: &std::path::Path, contents: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    static TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("invalid instance marker path"))?;
+    std::fs::create_dir_all(parent)?;
+    let temp = parent.join(format!(
+        ".instance-{}-{}-tmp",
+        std::process::id(),
+        TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    drop(file);
+    match std::fs::hard_link(&temp, path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            return Err(error.into());
+        }
+    }
+    let _ = std::fs::remove_file(temp);
+    let observed = read_instance_marker(path)
+        .map_err(|_| {
+            instance_refusal(format!(
+                "cannot safely read instance marker {}",
+                path.display()
+            ))
+        })?
+        .ok_or_else(|| instance_refusal(format!("instance marker {} disappeared during publication", path.display())))?;
+    let expected = std::str::from_utf8(contents)
+        .map_err(|_| anyhow::anyhow!("instance marker contents are not UTF-8"))?;
+    if !matches!(
+        (thegn_core::instance::InstanceMarker::parse(&observed), thegn_core::instance::InstanceMarker::parse(expected)),
+        (Ok(observed), Ok(expected)) if observed == expected
+    ) {
+        return Err(instance_refusal(format!(
+            "instance roots disagree: root {} has a marker that does not match the selected instance; restore matching roots or set THEGN_INSTANCE to the owning instance",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn read_instance_marker(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    use std::io::Read as _;
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !metadata.file_type().is_file() || metadata.len() > 256 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "instance marker is not a bounded regular file",
+        ));
+    }
+    let mut file = std::fs::File::open(path)?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(257).read_to_end(&mut bytes)?;
+    if bytes.len() > 256 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "instance marker exceeds its size limit",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "marker is not UTF-8"))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

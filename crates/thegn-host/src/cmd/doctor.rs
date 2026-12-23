@@ -4103,71 +4103,7 @@ fn instance_json(cfg: &Config) -> serde_json::Value {
 }
 
 fn instance_coherence_status() -> String {
-    let home = thegn_core::util::home();
-    let binary = match std::env::current_exe() {
-        Ok(binary) => binary,
-        Err(error) => return format!("unavailable: current binary path: {error}"),
-    };
-    let selected = match thegn_core::instance::selected_instance(
-        None,
-        std::env::var("THEGN_INSTANCE").ok().as_deref(),
-        &binary,
-        &home,
-    ) {
-        Ok(selected) => selected,
-        Err(error) => return format!("refused: {error}"),
-    };
-    let state = thegn_core::util::xdg_state_home();
-    let config = thegn_core::util::thegn_config_dir();
-    let app_home = thegn_core::util::thegn_dir();
-    let roots = [state.as_path(), config.as_path(), app_home.as_path()];
-    let defaults = match selected {
-        thegn_core::instance::InstanceKind::Stable => [
-            home.join(
-                thegn_core::instance::layout_path("stable_state")
-                    .unwrap_or(std::path::Path::new(".local/state")),
-            ),
-            home.join(
-                thegn_core::instance::layout_path("stable_config")
-                    .unwrap_or(std::path::Path::new(".config/thegn")),
-            ),
-            home.join(".thegn"),
-        ],
-        thegn_core::instance::InstanceKind::Dev => [
-            home.join(
-                thegn_core::instance::layout_path("dev_state")
-                    .unwrap_or(std::path::Path::new(".thegn-devel/state")),
-            ),
-            home.join(
-                thegn_core::instance::layout_path("dev_config")
-                    .unwrap_or(std::path::Path::new(".config/thegn-dev")),
-            ),
-            home.join(
-                thegn_core::instance::layout_path("dev_home")
-                    .unwrap_or(std::path::Path::new(".thegn-devel/home")),
-            ),
-        ],
-    };
-    let marker_paths = [
-        state.join("thegn/instance"),
-        config.join("instance"),
-        app_home.join("instance"),
-    ];
-    let markers = marker_paths.map(|path| std::fs::read_to_string(path).ok());
-    match thegn_core::instance::check_root_markers(
-        selected,
-        roots,
-        [&defaults[0], &defaults[1], &defaults[2]],
-        [
-            markers[0].as_deref(),
-            markers[1].as_deref(),
-            markers[2].as_deref(),
-        ],
-        None,
-    ) {
-        Ok(marker) => format!("{} ({})", marker.kind.as_str(), marker.root_id),
-        Err(error) => format!("refused: {error}"),
-    }
+    crate::instance_coherence_status()
 }
 
 /// Report thegn's own identity: version, channel, build, OS, the daemon's

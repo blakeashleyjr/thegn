@@ -19,6 +19,11 @@ At startup, the binary SHALL resolve its instance from the explicit selector,
 instance and root identity markers to the state, config, and app-home roots,
 and refuse a mismatch before opening the database. An unmarked legacy root may
 be adopted only when all roots match that instance's managed layout defaults.
+The startup check SHALL also validate a configured control socket against the
+selected state endpoint and SHALL refuse unverifiable socket identities. Named
+profiles SHALL inherit the validated instance base while using their derived
+profile state and app-home roots. Doctor SHALL inspect this same contract
+without opening an incoherent instance database.
 
 #### Scenario: Stable command from a dev shell
 
@@ -76,3 +81,23 @@ issues.list` with dev overrides in its environment
 - **WHEN** `thegn doctor` runs
 - **THEN** it reports whether the state, config, and app-home instance markers
   agree and includes the selected instance and root identity
+
+#### Scenario: Foreign control socket is refused
+
+- **WHEN** a dev process inherits a stable or unverifiable control socket
+- **THEN** startup refuses before database access and names the selected state
+  endpoint and the socket fix
+
+#### Scenario: Named profile retains its instance identity
+
+- **WHEN** a new or existing named profile starts from coherent instance base
+  roots
+- **THEN** its derived state and app-home roots are checked against the
+  selected instance marker while the shared config root keeps that identity
+
+#### Scenario: Legacy adoption requires coherent managed roots
+
+- **WHEN** some markers are missing from roots that do not all match the
+  selected instance's managed layout
+- **THEN** startup refuses and reports every root and marker state without
+  creating any marker
