@@ -396,3 +396,15 @@ navigation and Enter.
 - **WHEN** a custom command is configured with `j`, `k`, or `q` in either case
 - **THEN** its hotkey is omitted and the command remains reachable by selection
   and Enter
+
+#### Scenario: The owl's first splash frame has open eyes
+
+- **WHEN** the splash owl is sampled for the first time
+- **THEN** its eyes are open, because the blink window closes each cycle instead of opening it
+- **AND** an idle splash never holds the eyes shut
+
+#### Scenario: A blink schedules no wake
+
+- **WHEN** the owl blinks
+- **THEN** the blink only changes the frame drawn on a wake that already happens
+- **AND** it never schedules a wake of its own

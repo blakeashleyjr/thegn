@@ -885,6 +885,19 @@ pub fn upsert_issue_account(
     project_key: &str,
 ) -> Result<()> {
     upsert_named_array_entry(config_path, "issues.issue_accounts", name, |t| {
+        // A provider change must not inherit the old provider's fields.
+        if t.get("provider").and_then(|v| v.as_str()) != Some(provider) {
+            for k in [
+                "token",
+                "team_id",
+                "workspace_slug",
+                "base_url",
+                "email",
+                "project_key",
+            ] {
+                t.remove(k);
+            }
+        }
         t.insert("provider", value(provider));
         put_str_ref(t, "token", token_ref);
         put_str_ref(t, "team_id", team_id);
@@ -1089,6 +1102,11 @@ pub fn upsert_forge(
     token_ref: &str,
 ) -> Result<()> {
     upsert_named_array_entry(config_path, "forges", name, |t| {
+        // A kind change must not inherit the old kind's host or token.
+        if t.get("kind").and_then(|v| v.as_str()) != Some(kind) {
+            t.remove("host");
+            t.remove("token");
+        }
         t.insert("kind", value(kind));
         put_str_ref(t, "host", host);
         put_str_ref(t, "token", token_ref);
@@ -1823,6 +1841,45 @@ mod tests {
         assert_eq!(f["name"].as_str(), Some("ghe"));
         assert_eq!(f["kind"].as_str(), Some("ghe"));
         assert_eq!(f["host"].as_str(), Some("git.corp.example"));
+    }
+
+    #[test]
+    fn upsert_forge_kind_change_drops_stale_host_and_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("forges.toml");
+        upsert_forge(&p, "corp", "ghe", "git.corp.example", "env:GHE").unwrap();
+        upsert_forge(&p, "corp", "github", "", "").unwrap();
+        let doc = std::fs::read_to_string(&p)
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        let f = doc["forges"].as_array_of_tables().unwrap().get(0).unwrap();
+        assert_eq!(f["kind"].as_str(), Some("github"));
+        assert!(f.get("host").is_none());
+        assert!(f.get("token").is_none());
+    }
+
+    #[test]
+    fn upsert_issue_account_provider_change_drops_stale_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("accts.toml");
+        upsert_issue_account(&p, "w", "jira", "env:J", "", "", "https://j.example", "a@b.c", "P")
+            .unwrap();
+        upsert_issue_account(&p, "w", "linear", "", "TEAM", "", "", "", "").unwrap();
+        let doc = std::fs::read_to_string(&p)
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        let a = doc["issues"]["issue_accounts"]
+            .as_array_of_tables()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(a["provider"].as_str(), Some("linear"));
+        assert_eq!(a["team_id"].as_str(), Some("TEAM"));
+        for k in ["token", "base_url", "email", "project_key"] {
+            assert!(a.get(k).is_none(), "{k} kept");
+        }
     }
 
     #[test]

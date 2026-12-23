@@ -301,3 +301,10 @@ deadlines SHALL record global failure evidence.
 - **WHEN** the native GitHub client transport fails or the request deadline expires
 - **THEN** shared connectivity records failure evidence and the operation remains Offline
 - **AND** fallback is not attempted as though the native implementation were absent
+
+#### Scenario: The onboarding wizard writes only fields the forge kind uses
+
+- **WHEN** the wizard adds a `github` forge
+- **THEN** its host and token are written empty
+- **AND** an existing entry of the same name that changes kind loses its previous host and token
+
