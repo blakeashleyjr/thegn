@@ -197,9 +197,16 @@ regenerate. A commented-out table such as `# [env.<name>]` lives in the fragment
 of the active table above it, so find it with `rg` rather than by file name.
 
 The merge queue can regenerate the example when it is the only conflict. Only
-your own user config may set this (a repo overlay cannot run commands):
+your own user config may set this (a repo overlay cannot run commands). The
+block must be bound to your main checkout with an absolute `repo_path`; an
+unbound block is refused, which turns the queue and auto-landing off. If you
+already have a bound `[project.thegn]` block, add only the `merge_queue` table
+to it:
 
 ```toml
+[project.thegn]
+repo_path = "/absolute/path/to/thegn"  # your main checkout, not a linked worktree
+
 [project.thegn.merge_queue]
 regenerate_paths = ["config/config.toml.example"]
 regenerate_command = "python3 scripts/gen_config_example.py"
