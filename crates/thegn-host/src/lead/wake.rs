@@ -9,40 +9,107 @@
 //!   process argv carries a Lead MCP config under the Lead control dir) gets
 //!   the envelope as one bracketed paste plus Enter;
 //! - otherwise one bounded headless turn runs under the very same bwrap plan
-//!   as a tab (`lead::launch::headless_spec`), single-flight, and its
-//!   `lead:wake/0` token is revoked once it ends, whatever the outcome.
+//!   as a tab (`lead::launch::headless_spec`), single-flight across processes
+//!   (a lease in the state database), and its own `lead:wake/<run_id>` token is
+//!   revoked once it ends, whatever the outcome.
 //!
 //! Fails closed: no `[lead]`, no bwrap, or no unix bounded runner means no
 //! turn, never a host shell.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Context, bail};
 use thegn_core::automation::{AutomationEvent, PlannedAction};
 use thegn_core::config::Config;
+use thegn_core::db::Db;
 
 /// The refusal when a headless turn is already in flight. Recorded on the
 /// run row, so a fast schedule shows its skipped ticks.
 pub(crate) const ALREADY_RUNNING: &str = "a headless Lead turn is already running";
 
-/// At most one headless Lead turn at a time (process-wide).
-static HEADLESS_RUNNING: AtomicBool = AtomicBool::new(false);
+/// The timeout of a turn whose action configures none (`timeout_secs = 0`).
+const DEFAULT_TURN_SECS: u64 = 6 * 3_600;
+/// How much longer than its turn the lease lives: building the launch, then
+/// killing and reaping the process group after the timeout.
+const LEASE_GRACE_SECS: u64 = 60;
 
-/// Holds the single-flight slot; released on drop.
-struct Flight(&'static AtomicBool);
-
-impl Flight {
-    fn acquire(slot: &'static AtomicBool) -> anyhow::Result<Self> {
-        slot.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Self(slot))
-            .map_err(|_| anyhow::anyhow!(ALREADY_RUNNING))
+/// The enforced turn timeout: the lease and the bounded runner must agree on
+/// it, so 0 ("none") is resolved once, here.
+fn turn_secs(timeout_secs: u64) -> u64 {
+    if timeout_secs == 0 {
+        DEFAULT_TURN_SECS
+    } else {
+        timeout_secs
     }
 }
 
-impl Drop for Flight {
+fn lease_ttl_ms(turn_secs: u64) -> i64 {
+    i64::try_from(
+        turn_secs
+            .saturating_add(LEASE_GRACE_SECS)
+            .saturating_mul(1_000),
+    )
+    .unwrap_or(i64::MAX)
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| thegn_core::time_policy::saturating_i64(d.as_millis()))
+        .unwrap_or(0)
+}
+
+/// A caller id no other turn of any process has: the pid, the clock and a
+/// per-process counter. Never all digits, so it cannot parse as a tab index.
+fn new_caller() -> String {
+    static TURNS: AtomicU64 = AtomicU64::new(0);
+    crate::lead::mcp::wake_caller(&format!(
+        "t{:x}-{:x}-{:x}",
+        std::process::id(),
+        now_ms(),
+        TURNS.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// Holds the single-flight lease in the state database, so at most one
+/// headless Lead turn runs across the TUI, CLI and daemon. Released on drop;
+/// a crashed process's lease expires instead. Blocking database I/O: acquire
+/// and drop it off the async executor.
+struct Flight<F: Fn() -> anyhow::Result<Db>> {
+    open: F,
+    caller: String,
+}
+
+impl<F: Fn() -> anyhow::Result<Db>> Flight<F> {
+    fn acquire(open: F, caller: String, now_ms: i64, turn_secs: u64) -> anyhow::Result<Self> {
+        let acquired = open()
+            .and_then(|db| {
+                db.try_acquire_lead_turn(
+                    &caller,
+                    i64::from(std::process::id()),
+                    now_ms,
+                    lease_ttl_ms(turn_secs),
+                )
+            })
+            .context("taking the headless Lead turn lease")?;
+        if !acquired {
+            bail!(ALREADY_RUNNING);
+        }
+        Ok(Self { open, caller })
+    }
+}
+
+impl<F: Fn() -> anyhow::Result<Db>> Drop for Flight<F> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        if let Err(error) = (self.open)().and_then(|db| db.release_lead_turn(&self.caller)) {
+            tracing::warn!(
+                target: "thegn::automation",
+                caller = %self.caller,
+                error = %format!("{error:#}"),
+                "the headless Lead turn lease was not released; it blocks new turns until it expires"
+            );
+        }
     }
 }
 
@@ -100,7 +167,7 @@ pub(crate) async fn wake_escalation(
     let notes = lead.notes_dir_resolved();
     let prompt = escalation_prompt(row, issue_id, stage, reason_token)?;
     let paused = tokio::task::spawn_blocking(|| {
-        thegn_core::db::Db::open()
+        Db::open()
             .map(|db| thegn_core::automation_control::paused_fail_closed(&db))
             // Fail closed: an unreadable pause flag reads as paused.
             .unwrap_or(true)
@@ -192,18 +259,20 @@ async fn deliver(
     if let Some(why) = crate::agent_run::headless_unsupported() {
         bail!(why);
     }
-    let flight = Flight::acquire(&HEADLESS_RUNNING)?;
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(cancel.clone());
     tokio::task::spawn_blocking(move || {
-        let _flight = flight;
+        let turn_secs = turn_secs(timeout_secs);
+        let caller = new_caller();
+        // Declared first, so it is released last: after the token is revoked.
+        let _flight = Flight::acquire(Db::open, caller.clone(), now_ms(), turn_secs)?;
         let turn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            headless_turn(&cfg, &text, timeout_secs, &cancel)
+            headless_turn(&cfg, &text, &caller, turn_secs, &cancel)
         }))
         .unwrap_or_else(|_| Err(anyhow::anyhow!("the headless Lead turn panicked")));
         // Whatever happened (a refused launch may already have minted), the
         // turn's token dies with it.
-        let revoked = crate::lead::mcp::revoke_lead_caller(crate::lead::launch::HEADLESS_CALLER);
+        let revoked = crate::lead::mcp::revoke_wake_token(&caller);
         match (turn, revoked) {
             (Ok(()), Ok(_)) => Ok(()),
             (Err(error), Ok(_)) => Err(error),
@@ -269,10 +338,11 @@ fn wake_text(
 fn headless_turn(
     cfg: &Config,
     text: &str,
+    caller: &str,
     timeout_secs: u64,
     cancel: &AtomicBool,
 ) -> anyhow::Result<()> {
-    let launch = crate::lead::launch::headless_spec(cfg, text)?;
+    let launch = crate::lead::launch::headless_spec(cfg, text, caller)?;
     let mut cmd = cmd_from(&launch.spec)?;
     let result = crate::agent_run::run_command_bounded(&mut cmd, timeout_secs, cancel);
     drop(launch);
@@ -329,15 +399,46 @@ mod tests {
     }
 
     #[test]
-    fn single_flight_refuses_a_second_turn_until_the_first_ends() {
-        static SLOT: AtomicBool = AtomicBool::new(false);
-        let first = Flight::acquire(&SLOT).unwrap();
-        let err = Flight::acquire(&SLOT).err().expect("second refused");
+    fn single_flight_refuses_another_process_until_the_first_turn_ends() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("thegn.db");
+        // A fresh connection per call, as each process has: nothing is shared
+        // in memory between the two flights.
+        let open = || Db::open_at(&path);
+        let first = Flight::acquire(open, new_caller(), 1_000, 900).unwrap();
+        let err = Flight::acquire(open, new_caller(), 2_000, 900)
+            .err()
+            .expect("second refused");
         assert_eq!(err.to_string(), ALREADY_RUNNING);
         drop(first);
-        let again = Flight::acquire(&SLOT).expect("released on drop");
-        drop(again);
-        assert!(!SLOT.load(Ordering::Acquire));
+        Flight::acquire(open, new_caller(), 3_000, 900).expect("released on drop");
+    }
+
+    #[test]
+    fn the_lease_outlives_its_turn_timeout_then_expires() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("thegn.db");
+        let open = || Db::open_at(&path);
+        // A crashed holder: its drop never runs.
+        std::mem::forget(Flight::acquire(open, new_caller(), 0, 900).unwrap());
+        let expiry = lease_ttl_ms(900);
+        assert!(expiry > 900_000, "never frees before the turn times out");
+        assert!(Flight::acquire(open, new_caller(), expiry - 1, 900).is_err());
+        assert!(Flight::acquire(open, new_caller(), expiry, 900).is_ok());
+    }
+
+    #[test]
+    fn an_unset_timeout_still_bounds_the_lease() {
+        assert_eq!(turn_secs(0), DEFAULT_TURN_SECS);
+        assert_eq!(turn_secs(30), 30);
+        assert_eq!(lease_ttl_ms(u64::MAX), i64::MAX);
+    }
+
+    #[test]
+    fn every_turn_gets_its_own_caller() {
+        let (a, b) = (new_caller(), new_caller());
+        assert_ne!(a, b);
+        assert!(a.starts_with("lead:wake/t"), "{a}");
     }
 
     #[test]
@@ -352,7 +453,7 @@ mod tests {
         let spec = crate::agent::LaunchSpec {
             argv: vec!["bwrap".into(), "--".into(), "true".into()],
             cwd: Some(std::path::PathBuf::from("/notes")),
-            env: vec![("THEGN_CALLER".into(), "lead:wake/0".into())],
+            env: vec![("THEGN_CALLER".into(), "lead:wake/t1".into())],
             secret_env_file: None,
             backend: "bwrap".into(),
             warnings: Vec::new(),
@@ -367,7 +468,7 @@ mod tests {
         let envs: Vec<_> = cmd.get_envs().collect();
         assert!(
             envs.iter()
-                .any(|(k, v)| *k == "THEGN_CALLER" && *v == Some("lead:wake/0".as_ref()))
+                .any(|(k, v)| *k == "THEGN_CALLER" && *v == Some("lead:wake/t1".as_ref()))
         );
         for var in thegn_core::util::GIT_ENV_VARS {
             assert!(

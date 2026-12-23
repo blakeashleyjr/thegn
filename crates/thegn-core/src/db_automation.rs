@@ -16,6 +16,9 @@ const MAX_RETENTION_PER_RULE: usize = 10_000;
 /// A started run older than this is presumed orphaned by a crash and no
 /// longer blocks its rule (`automation_run_in_flight`).
 const IN_FLIGHT_WINDOW_SECS: i64 = 6 * 3_600;
+/// The `producer_leases` slot of the headless Lead turn. Not a
+/// `ProducerKind`, so every producer listing skips the row.
+const LEAD_TURN_SLOT: &str = "lead_turn";
 
 impl AutomationStore for Db {
     fn automation_state(&self, rule_id: &str) -> Result<Option<AutomationStateRow>> {
@@ -473,6 +476,50 @@ struct RuleLedgers {
 }
 
 impl Db {
+    /// Take the single headless Lead turn slot for `caller` (that turn's own
+    /// `lead:wake/<run_id>` label) until `now_ms + ttl_ms`. One atomic
+    /// statement, so it is exclusive across every process sharing this
+    /// database. `Ok(false)` while another turn's lease is live; a crashed
+    /// holder's slot frees at its expiry. There is no renewal: the caller
+    /// passes a TTL covering the whole turn.
+    pub fn try_acquire_lead_turn(
+        &self,
+        caller: &str,
+        pid: i64,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<bool> {
+        let changed = self.conn().execute(
+            "INSERT INTO producer_leases \
+               (producer, holder, holder_pid, acquired_at_ms, expires_at_ms) \
+             VALUES (?1,?2,?3,?4,?5) \
+             ON CONFLICT(producer) DO UPDATE SET \
+               holder=excluded.holder, \
+               holder_pid=excluded.holder_pid, \
+               acquired_at_ms=excluded.acquired_at_ms, \
+               expires_at_ms=excluded.expires_at_ms \
+             WHERE producer_leases.expires_at_ms <= excluded.acquired_at_ms",
+            params![
+                LEAD_TURN_SLOT,
+                caller,
+                pid,
+                now_ms,
+                now_ms.saturating_add(ttl_ms.max(0)),
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Free the headless Lead turn slot if `caller` still holds it. `Ok(false)`
+    /// when it does not (its lease expired and a later turn took the slot).
+    pub fn release_lead_turn(&self, caller: &str) -> Result<bool> {
+        let changed = self.conn().execute(
+            "DELETE FROM producer_leases WHERE producer=?1 AND holder=?2",
+            params![LEAD_TURN_SLOT, caller],
+        )?;
+        Ok(changed == 1)
+    }
+
     /// One rule's ledger row. The outer `Result` is a database failure; the
     /// inner one is a row that exists but cannot be decoded (a column of the
     /// wrong type, or JSON that does not parse), which is that rule's problem
@@ -1801,6 +1848,61 @@ mod tests {
         db.start_automation_run(&run("r", "e3", now - 6 * 3_600 + 1))
             .unwrap();
         assert!(db.automation_run_in_flight("r", now).unwrap());
+    }
+
+    #[test]
+    fn lead_turn_lease_is_exclusive_across_connections_until_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn.db");
+        let first = Db::open_at(&path).unwrap();
+        let second = Db::open_at(&path).unwrap();
+        assert!(
+            first
+                .try_acquire_lead_turn("lead:wake/a", 1, 1_000, 60_000)
+                .unwrap()
+        );
+        assert!(
+            !second
+                .try_acquire_lead_turn("lead:wake/b", 2, 2_000, 60_000)
+                .unwrap()
+        );
+        assert!(
+            !second.release_lead_turn("lead:wake/b").unwrap(),
+            "a refused turn must not free the holder's slot"
+        );
+        assert!(
+            second.producer_leases().unwrap().is_empty(),
+            "the slot is not a headless producer"
+        );
+        assert!(first.release_lead_turn("lead:wake/a").unwrap());
+        assert!(
+            second
+                .try_acquire_lead_turn("lead:wake/b", 2, 3_000, 60_000)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn lead_turn_lease_expires_and_a_late_release_spares_the_successor() {
+        let db = Db::open_memory().unwrap();
+        assert!(
+            db.try_acquire_lead_turn("lead:wake/a", 1, 1_000, 60_000)
+                .unwrap()
+        );
+        assert!(
+            !db.try_acquire_lead_turn("lead:wake/b", 2, 60_999, 60_000)
+                .unwrap()
+        );
+        assert!(
+            db.try_acquire_lead_turn("lead:wake/b", 2, 61_000, 60_000)
+                .unwrap()
+        );
+        assert!(!db.release_lead_turn("lead:wake/a").unwrap());
+        assert!(
+            !db.try_acquire_lead_turn("lead:wake/c", 3, 62_000, 60_000)
+                .unwrap(),
+            "the successor still holds the slot"
+        );
     }
 
     #[test]

@@ -176,13 +176,19 @@ fn revoke_lead_pairings(store: &dyn ControlStore, now: i64, label: &str) -> Resu
     revoke_pairings_where(store, now, |l| l == label)
 }
 
-/// Revoke every live token labelled `caller` (the headless `lead:wake/0`
-/// turn, once it ends). TEMPORARY b153 lane 6 wrapper: lane 9's
-/// `revoke_tab_token` supersedes it; the primary repoints the one call in
-/// `lead::wake` and drops this at merge.
-pub(crate) fn revoke_lead_caller(caller: &str) -> Result<usize> {
+/// The caller id (and pairing label) of one headless turn:
+/// `lead:wake/<run_id>`. Minting revokes the label's older pairing, so a label
+/// shared between turns would let one turn cut off another's token.
+pub(crate) fn wake_caller(run_id: &str) -> String {
+    format!("lead:wake/{run_id}")
+}
+
+/// Revoke the token of the ended headless turn `caller` and remove its
+/// `mcp-<label>.json` (the label is never reused, so nothing would overwrite
+/// the file). No other turn or tab is touched.
+pub(crate) fn revoke_wake_token(caller: &str) -> Result<usize> {
     let db = thegn_core::db::Db::open()?;
-    revoke_lead_pairings(&db, now_ms(), caller)
+    revoke_launch_token_in(&db, &thegn_core::util::xdg_state_home(), now_ms(), caller)
 }
 
 /// Revoke every live Lead token, whatever its tab. Returns how many were
@@ -1164,6 +1170,45 @@ mod tests {
         assert!(ctl.join(mcp_file_name("lead:lead/0")).exists());
         assert!(!ctl.join(mcp_file_name("lead:lead/1")).exists());
         assert!(ctl.join(mcp_file_name("lead:lead/2")).exists());
+    }
+
+    #[test]
+    fn overlapping_headless_turns_keep_their_tokens_until_each_ends() {
+        let state = tempfile::tempdir().unwrap();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let dir = control_dir_in(state.path()).unwrap();
+        let ro = ScopeSet::of(&[Scope::Read]);
+        let start = |run_id: &str, now: i64| {
+            let caller = wake_caller(run_id);
+            let minted = mint_lead_token(&db, ro, now, &caller, 0).unwrap();
+            dir.write_owner_only_atomic(&mcp_file_name(&caller), b"{}")
+                .unwrap();
+            (caller, minted.pairing_id)
+        };
+        let live = |(caller, pairing_id): &(String, String)| {
+            let row = db.pairing_by_id(pairing_id).unwrap().unwrap();
+            let file = state
+                .path()
+                .join(CONTROL_DIR_REL)
+                .join(mcp_file_name(caller));
+            assert_eq!(row.revoked_at.is_none(), file.exists(), "{caller}");
+            row.revoked_at.is_none()
+        };
+        let first = start("a", 1);
+        let second = start("b", 2);
+        assert!(live(&first), "the second mint must not revoke the first");
+        assert!(live(&second));
+        assert_eq!(
+            revoke_launch_token_in(&db, state.path(), 3, &first.0).unwrap(),
+            1
+        );
+        assert!(!live(&first));
+        assert!(live(&second), "the first turn's end spares the second");
+        assert_eq!(
+            revoke_launch_token_in(&db, state.path(), 4, &second.0).unwrap(),
+            1
+        );
+        assert!(!live(&second));
     }
 
     #[test]

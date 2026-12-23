@@ -145,6 +145,28 @@ tools SHALL be stopped.
 - **THEN** it recovers those facts and preserves origins that cannot be
   resolved
 
+### Requirement: Headless Lead turns are single-flight across processes
+
+At most one headless Lead turn SHALL run at a time across every process sharing
+the state database, enforced by a lease in that database. A turn that cannot
+take the lease SHALL be refused and recorded on its run. The lease SHALL be
+released when the turn ends and SHALL expire shortly after the turn timeout, so
+a crashed process cannot block later turns indefinitely. Each turn SHALL mint
+its token under its own `lead:wake/<run_id>` label, unique to that turn, and
+its end SHALL revoke only that label.
+
+#### Scenario: Another process already runs a turn
+
+- **WHEN** the daemon wakes the Lead while a TUI process's headless turn holds
+  the lease
+- **THEN** the daemon's turn is refused as already running and the first turn's
+  token stays valid
+
+#### Scenario: The holder crashes
+
+- **WHEN** a process dies without releasing the lease
+- **THEN** a later turn is admitted once the lease expires
+
 ### Requirement: Spawn budgets and approvals are atomic
 
 Distinct approval decisions competing for one remaining automation spawn slot
