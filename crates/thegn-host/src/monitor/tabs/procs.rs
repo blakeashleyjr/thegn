@@ -126,6 +126,46 @@ pub(in crate::monitor) enum TreePlan {
     ContainsThegn,
 }
 
+/// Status text shared by every refusal to signal thegn.
+pub(in crate::monitor) const THEGN_REFUSAL: &str =
+    "the tree contains thegn itself; not signalled";
+
+/// Pids of this process's parent chain, as far as the sampled family reaches.
+/// Cycle-safe: stops on the first repeated pid.
+fn thegn_ancestors(
+    family: &[FamilyEntry],
+    self_parent_pid: Option<u32>,
+) -> std::collections::BTreeSet<u32> {
+    let mut ancestors = std::collections::BTreeSet::new();
+    let mut ancestor = self_parent_pid;
+    while let Some(pid) = ancestor {
+        if !ancestors.insert(pid) {
+            break;
+        }
+        ancestor = family
+            .iter()
+            .find(|entry| entry.pid == pid)
+            .and_then(|entry| entry.ppid);
+    }
+    ancestors
+}
+
+/// True when signalling `pid` would hit thegn: its own UI process, the pane
+/// daemon, or an ancestor of this process (whose death would take thegn down).
+pub(in crate::monitor) fn is_thegn_target(
+    family: &[FamilyEntry],
+    pid: u32,
+    owner: thegn_metrics::ProcOwner,
+    self_pid: u32,
+    self_parent_pid: Option<u32>,
+) -> bool {
+    matches!(
+        owner,
+        thegn_metrics::ProcOwner::ThegnSelf | thegn_metrics::ProcOwner::ThegnDaemon
+    ) || pid == self_pid
+        || thegn_ancestors(family, self_parent_pid).contains(&pid)
+}
+
 pub(in crate::monitor) fn term_tree_targets(
     family: &[FamilyEntry],
     root: (u32, u64),
@@ -147,17 +187,7 @@ pub(in crate::monitor) fn term_tree_targets(
     queue.push_back((root_entry, 0_usize));
     let mut truncated = false;
     let mut excluded = 0;
-    let mut ancestors = std::collections::BTreeSet::new();
-    let mut ancestor = self_parent_pid;
-    while let Some(pid) = ancestor {
-        if !ancestors.insert(pid) {
-            break;
-        }
-        ancestor = family
-            .iter()
-            .find(|entry| entry.pid == pid)
-            .and_then(|entry| entry.ppid);
-    }
+    let ancestors = thegn_ancestors(family, self_parent_pid);
     let mut contains_thegn = root_entry.pid == self_pid || ancestors.contains(&root_entry.pid);
     while let Some((parent, depth)) = queue.pop_front() {
         if !visited.insert(parent.pid) {
@@ -845,6 +875,28 @@ impl MonitorOverlay {
         };
     }
 
+    /// Refuse a single-process signal aimed at thegn. Returns true (and sets
+    /// the status) when refused.
+    fn refuse_thegn_signal(
+        &mut self,
+        pid: u32,
+        owner: thegn_metrics::ProcOwner,
+        label: &str,
+    ) -> bool {
+        if is_thegn_target(
+            &self.proc_family,
+            pid,
+            owner,
+            std::process::id(),
+            crate::platform::parent_pid(),
+        ) {
+            self.confirm = None;
+            self.status = Some(format!("{label}: {THEGN_REFUSAL}"));
+            return true;
+        }
+        false
+    }
+
     /// Open a signal confirmation for the selected process. A second signal on
     /// a just-TERMed pid escalates to KILL where that signal is available.
     pub(in crate::monitor) fn begin_signal(&mut self) -> MonitorOutcome {
@@ -857,13 +909,7 @@ impl MonitorOverlay {
         else {
             return MonitorOutcome::Pending;
         };
-        let stage = if self.last_termed == Some((pid, start_time))
-            && !crate::platform::ProcSignal::Terminate.needs_confirm()
-        {
-            crate::platform::ProcSignal::Kill
-        } else {
-            crate::platform::ProcSignal::Terminate
-        };
+        let owner_raw = owner;
         let owner = procs_view::owner_label(owner);
         let owner = if owner.is_empty() {
             String::new()
@@ -871,6 +917,16 @@ impl MonitorOverlay {
             format!(" ({owner})")
         };
         let label = format!("pid {pid} {name}{owner}");
+        if self.refuse_thegn_signal(pid, owner_raw, &label) {
+            return MonitorOutcome::Pending;
+        }
+        let stage = if self.last_termed == Some((pid, start_time))
+            && !crate::platform::ProcSignal::Terminate.needs_confirm()
+        {
+            crate::platform::ProcSignal::Kill
+        } else {
+            crate::platform::ProcSignal::Terminate
+        };
         self.confirm = Some(Confirm::Signal {
             pid,
             start_time,
@@ -891,17 +947,22 @@ impl MonitorOverlay {
         else {
             return MonitorOutcome::Pending;
         };
+        let owner_raw = owner;
         let owner = procs_view::owner_label(owner);
         let owner = if owner.is_empty() {
             String::new()
         } else {
             format!(" ({owner})")
         };
+        let label = format!("pid {pid} {name}{owner}");
+        if self.refuse_thegn_signal(pid, owner_raw, &label) {
+            return MonitorOutcome::Pending;
+        }
         self.confirm = Some(Confirm::SignalMenu {
             pid,
             start_time,
             start_ticks,
-            label: format!("pid {pid} {name}{owner}"),
+            label,
             cursor: 0,
         });
         self.status = None;
@@ -916,6 +977,21 @@ impl MonitorOverlay {
         label: &str,
         stage: crate::platform::ProcSignal,
     ) {
+        let owner = self
+            .proc_rows
+            .iter()
+            .find(|row| (row.pid, row.start_time) == (pid, start.secs))
+            .map(|row| row.owner)
+            .or_else(|| {
+                self.proc_family
+                    .iter()
+                    .find(|entry| (entry.pid, entry.start.secs) == (pid, start.secs))
+                    .map(|entry| entry.owner)
+            })
+            .unwrap_or_default();
+        if self.refuse_thegn_signal(pid, owner, label) {
+            return;
+        }
         let name = format!("SIG{}", stage.label());
         match deliver_signal(pid, start, stage) {
             Ok(()) => {

@@ -554,3 +554,83 @@ fn term_tree_missing_root_reports_that_the_sample_changed() {
         status.contains("process changed or left the sampled list; select it again")
     }));
 }
+
+fn assert_refusal(overlay: &MonitorOverlay) {
+    assert!(overlay.confirm.is_none());
+    assert!(
+        overlay
+            .status
+            .as_deref()
+            .is_some_and(|s| s.contains("the tree contains thegn itself; not signalled"))
+    );
+}
+
+#[test]
+fn menu_signal_refuses_thegn_daemon_row() {
+    let mut overlay = make_overlay();
+    overlay.proc_rows[0].owner = thegn_metrics::ProcOwner::ThegnDaemon;
+    key(&mut overlay, KeyCode::Char('X'));
+    assert_refusal(&overlay);
+    key(&mut overlay, KeyCode::Char('t'));
+    assert!(super::test_signal_records().is_empty());
+}
+
+#[test]
+fn x_refuses_thegn_daemon_and_self_rows() {
+    for owner in [
+        thegn_metrics::ProcOwner::ThegnDaemon,
+        thegn_metrics::ProcOwner::ThegnSelf,
+    ] {
+        let mut overlay = make_overlay();
+        overlay.proc_rows[0].owner = owner;
+        key(&mut overlay, KeyCode::Char('x'));
+        assert_refusal(&overlay);
+        key(&mut overlay, KeyCode::Char('y'));
+        assert!(super::test_signal_records().is_empty());
+    }
+}
+
+#[test]
+fn perform_signal_refuses_self_pid_even_for_other_owner() {
+    let mut overlay = make_overlay();
+    overlay.perform_signal(
+        std::process::id(),
+        crate::platform::ProcStart {
+            secs: 17,
+            ticks: Some(170),
+        },
+        "self",
+        crate::platform::ProcSignal::menu()[0],
+    );
+    assert!(super::test_signal_records().is_empty());
+    assert!(
+        overlay
+            .status
+            .as_deref()
+            .is_some_and(|s| s.contains("not signalled"))
+    );
+}
+
+#[test]
+fn is_thegn_target_covers_owner_self_pid_and_ancestors() {
+    let family = [family_entry(10, Some(1), 1), family_entry(20, Some(10), 2)];
+    let other = thegn_metrics::ProcOwner::Other;
+    for pid in [20, 10, 999] {
+        assert!(super::is_thegn_target(&family, pid, other, 999, Some(20)));
+    }
+    assert!(!super::is_thegn_target(&family, 30, other, 999, Some(20)));
+    assert!(super::is_thegn_target(
+        &family,
+        30,
+        thegn_metrics::ProcOwner::ThegnDaemon,
+        999,
+        Some(20)
+    ));
+    assert!(!super::is_thegn_target(
+        &family,
+        30,
+        thegn_metrics::ProcOwner::Pane(1),
+        999,
+        Some(20)
+    ));
+}

@@ -1552,7 +1552,8 @@ impl MonitorOverlay {
                             }
                             tabs::procs::TreePlan::ContainsThegn => {
                                 self.status = Some(format!(
-                                    "{label}: the tree contains thegn itself; not signalled"
+                                    "{label}: {}",
+                                    tabs::procs::THEGN_REFUSAL
                                 ));
                             }
                             tabs::procs::TreePlan::Ready {
