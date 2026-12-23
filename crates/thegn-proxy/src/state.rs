@@ -12,8 +12,8 @@ use crate::shared::SharedDb;
 use crate::upstream::Upstreams;
 
 /// Upstream timeout policy: TCP connect is capped at 10s; buffered calls must
-/// receive headers within `relay.first_byte`, each body chunk within
-/// `relay.idle`, and finish within 300s total. Streams share `relay.first_byte`
+/// receive each body chunk within `relay.idle` and finish, headers included,
+/// within 300s total. Streams share `relay.first_byte`
 /// across opening headers and first usable output, then use `relay.idle` between
 /// chunks and terminate after `stream_total` even while data continues.
 #[derive(Debug, Clone, Copy)]

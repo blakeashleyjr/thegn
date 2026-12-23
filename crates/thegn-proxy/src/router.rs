@@ -65,7 +65,6 @@ fn dispatch_timeout_reason(error: &anyhow::Error) -> Option<&'static str> {
     error
         .downcast_ref::<DispatchTimeout>()
         .map(|timeout| match timeout {
-            DispatchTimeout::FirstByte => "first_byte_timeout",
             DispatchTimeout::Idle => "idle_timeout",
         })
 }
@@ -438,7 +437,6 @@ async fn try_chain(
                 backend,
                 backend_body,
                 DispatchDeadlines {
-                    first_byte: state.config.relay.first_byte,
                     idle: state.config.relay.idle,
                 },
             ),
@@ -654,10 +652,7 @@ async fn try_stream_chain(
                     &state.client,
                     backend,
                     backend_body,
-                    DispatchDeadlines {
-                        first_byte: cfg.first_byte,
-                        idle: cfg.idle,
-                    },
+                    DispatchDeadlines { idle: cfg.idle },
                 ),
             )
             .await;
@@ -1522,6 +1517,31 @@ mod tests {
         tokio::spawn(async move {
             let (_socket, _) = listener.accept().await.unwrap();
             tokio::time::sleep(delay).await;
+        });
+        format!("http://{addr}")
+    }
+
+    /// Reads one request, then sends the whole response only after `delay`, the
+    /// way a non-streaming upstream answers once generation has finished.
+    async fn delayed_completion_server(delay: Duration, body: &'static [u8]) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = tokio::io::AsyncReadExt::read_buf(&mut socket, &mut request)
+                    .await
+                    .unwrap();
+                assert_ne!(read, 0, "client closed before sending its headers");
+            }
+            tokio::time::sleep(delay).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
         });
         format!("http://{addr}")
     }
@@ -2560,6 +2580,79 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(180));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn nonstreaming_completion_slower_than_first_byte_budget_is_served() {
+        let mut slow = lane("slow", "", None);
+        slow.base_url = delayed_completion_server(
+            Duration::from_secs(60),
+            br#"{"choices":[{"message":{"content":"ok"}}]}"#,
+        )
+        .await;
+        let route = route_with(vec![slow.clone()], RoutingStrategy::Sequential);
+        let state = proxy_state(crate::relay::RelayConfig {
+            first_byte: Duration::from_secs(45),
+            idle: Duration::from_secs(120),
+            heartbeat: Duration::from_secs(10),
+        });
+        let started = tokio::time::Instant::now();
+
+        let result = route_nonstreaming(
+            &state,
+            &Identity::global(),
+            "openai",
+            &route,
+            br#"{"model":"m","messages":[]}"#,
+            false,
+        )
+        .await;
+
+        let metrics = state.metrics.render();
+        assert_eq!(result.served_by, slow.identity(), "{metrics}");
+        assert!(started.elapsed() >= Duration::from_secs(60));
+        assert!(!metrics.contains("first_byte_timeout"), "{metrics}");
+        assert!(!metrics.contains("total_timeout"), "{metrics}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn anthropic_stream_slower_than_first_byte_budget_is_served() {
+        let mut slow = lane("anthropic-slow", "", None);
+        slow.wire = crate::model::Wire::Anthropic;
+        slow.base_url = delayed_completion_server(
+            Duration::from_secs(60),
+            br#"{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"model":"m","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        )
+        .await;
+        let ident = slow.identity();
+        let route = streaming_route(slow);
+        let state = proxy_state(crate::relay::RelayConfig {
+            first_byte: Duration::from_secs(45),
+            idle: Duration::from_secs(120),
+            heartbeat: Duration::from_secs(10),
+        });
+        let started = tokio::time::Instant::now();
+
+        let outcome = route_streaming(
+            state.clone(),
+            Identity::global(),
+            Surface::OpenAi,
+            &route,
+            "m",
+            br#"{"model":"m","stream":true}"#,
+            false,
+        )
+        .await;
+
+        let metrics = state.metrics.render();
+        assert!(matches!(outcome, StreamOutcome::Body(_)), "{metrics}");
+        assert!(started.elapsed() >= Duration::from_secs(60));
+        assert!(
+            metrics.contains(&format!(
+                "model_proxy_backend_attempts_total{{backend=\"{ident}\",outcome=\"ok\"}} 1"
+            )),
+            "{metrics}"
+        );
+    }
+
     #[tokio::test]
     async fn buffered_total_deadline_falls_through_and_releases_permit() {
         let stalled_url = stalled_header_server(Duration::from_millis(500)).await;
@@ -2567,6 +2660,11 @@ mod tests {
         let mut stalled = lane("stalled", "", None);
         stalled.base_url = stalled_url;
         stalled.inflight_cap = 1;
+        stalled.rate = RatePolicy {
+            rpm: 60.0,
+            burst: 1.0,
+        };
+        let stalled_rate = stalled.rate;
         let stalled_identity = stalled.identity();
         let mut success = lane("success", "", None);
         success.base_url = success_url;
@@ -2594,6 +2692,12 @@ mod tests {
         assert_eq!(result.served_by, success.identity());
         assert!(started.elapsed() < Duration::from_millis(300));
         assert_eq!(state.inflight.get(&stalled_identity), 0);
+        assert!(
+            !state
+                .limiter
+                .try_acquire(&stalled_identity, stalled_rate, Instant::now()),
+            "a dispatched attempt keeps its rate token when it times out"
+        );
         assert!(state.metrics.render().contains("reason=\"total_timeout\""));
     }
 
@@ -2662,47 +2766,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn buffered_first_byte_and_idle_deadlines_fall_through() {
-        let fallback_url = completion_server().await;
-        let mut first = lane("first-byte", "", None);
-        first.base_url = stalled_header_server(Duration::from_secs(1)).await;
-        first.rate = RatePolicy {
-            rpm: 60.0,
-            burst: 1.0,
-        };
-        let first_rate = first.rate;
-        let first_id = first.identity();
-        let mut fallback = lane("first-byte-fallback", "", None);
-        fallback.base_url = fallback_url.clone();
-        let state = proxy_state(crate::relay::RelayConfig {
-            first_byte: Duration::from_millis(50),
-            idle: Duration::from_millis(300),
-            heartbeat: Duration::from_millis(10),
-        });
-        let route = route_with(vec![first, fallback.clone()], RoutingStrategy::Sequential);
-        let result = route_nonstreaming(
-            &state,
-            &Identity::global(),
-            "openai",
-            &route,
-            br#"{"model":"m","messages":[]}"#,
-            false,
-        )
-        .await;
-        assert_eq!(result.served_by, fallback.identity());
-        assert_eq!(state.inflight.get(&first_id), 0);
-        assert!(
-            !state
-                .limiter
-                .try_acquire(&first_id, first_rate, Instant::now())
-        );
-        assert!(
-            state
-                .metrics
-                .render()
-                .contains("reason=\"first_byte_timeout\"")
-        );
-
+    async fn buffered_idle_deadline_falls_through() {
         let mut idle = lane("idle", "", None);
         idle.base_url = buffered_idle_server(Duration::from_secs(1)).await;
         let idle_id = idle.identity();
@@ -2957,16 +3021,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anthropic_stream_fallback_obeys_buffered_first_byte_deadline() {
+    async fn anthropic_stream_fallback_obeys_buffered_total_deadline() {
         let mut backend = lane("anthropic-stalled", "", None);
         backend.wire = crate::model::Wire::Anthropic;
         backend.base_url = stalled_header_server(Duration::from_secs(1)).await;
         let route = streaming_route(backend);
-        let state = proxy_state(crate::relay::RelayConfig {
-            first_byte: Duration::from_millis(50),
-            idle: Duration::from_millis(200),
-            heartbeat: Duration::from_millis(10),
-        });
+        let state = proxy_state_with_deadlines(
+            crate::relay::RelayConfig {
+                first_byte: Duration::from_secs(45),
+                idle: Duration::from_millis(200),
+                heartbeat: Duration::from_millis(10),
+            },
+            crate::state::UpstreamDeadlines {
+                buffered_total: Duration::from_millis(50),
+                ..Default::default()
+            },
+        );
         let start = tokio::time::Instant::now();
         let outcome = route_streaming(
             state.clone(),
@@ -2980,12 +3050,7 @@ mod tests {
         .await;
         assert!(matches!(outcome, StreamOutcome::Failed));
         assert!(start.elapsed() < Duration::from_millis(250));
-        assert!(
-            state
-                .metrics
-                .render()
-                .contains("reason=\"first_byte_timeout\"")
-        );
+        assert!(state.metrics.render().contains("reason=\"total_timeout\""));
     }
 
     #[tokio::test]

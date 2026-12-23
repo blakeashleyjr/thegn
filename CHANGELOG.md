@@ -7,6 +7,10 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Model proxy no longer abandons non-streaming completions that take longer than the 45 s first-byte timeout.
+
 ## [0.1.0-alpha.183] — 2026-12-19
 
 ### Fixed

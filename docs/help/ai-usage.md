@@ -288,12 +288,13 @@ suppressed-event count. A process-wide limit allows 20 flags per minute, and
 the next delivered flag reports how many were suppressed.
 
 Upstream calls have a 10-second connection limit. Buffered calls must receive
-headers within `[model_proxy] first_byte_timeout_secs` (45 seconds by default),
-receive each body chunk within `idle_timeout_secs` (120 seconds by default),
-and finish within 300 seconds total. Streams share the first-byte limit across
-opening headers and the first usable output, then use the idle limit between
-chunks; they end after one hour even while data continues. A timed-out attempt
-can fall through to the next upstream lane.
+each body chunk within `[model_proxy] idle_timeout_secs` (120 seconds by
+default) and finish, headers included, within 300 seconds total. Streams use
+`[model_proxy] first_byte_timeout_secs` (45 seconds by default) across opening
+headers and the first usable output, then use the idle limit between chunks;
+they end after one hour even while data continues. A streaming request sent to
+an Anthropic-kind upstream is fetched as a buffered call, so it follows the
+buffered limits. A timed-out attempt can fall through to the next upstream lane.
 
 ### Metered AI spend in the fleet meter
 

@@ -23,22 +23,21 @@ use crate::shared::now_unix;
 
 /// Anthropic API version pinned for the `/v1/messages` surface.
 const ANTHROPIC_VERSION: &str = "2023-06-01";
-/// Phase budgets for buffered dispatch. The router owns the overall deadline.
+/// Phase budgets for buffered dispatch. Headers have no budget of their own: a
+/// non-streaming upstream sends them only after generation, so the router's
+/// total deadline bounds that wait.
 #[derive(Clone, Copy)]
 pub struct DispatchDeadlines {
-    pub first_byte: std::time::Duration,
     pub idle: std::time::Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DispatchTimeout {
-    FirstByte,
     Idle,
 }
 impl std::fmt::Display for DispatchTimeout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::FirstByte => "first-byte timeout",
             Self::Idle => "idle timeout",
         })
     }
@@ -258,10 +257,7 @@ impl ModelUpstream for OpenAiCompatUpstream {
                 "OpenAI-compatible",
             )?;
             let req = openai_compat_request(client, backend, url.as_str(), body);
-            let resp = tokio::time::timeout(deadlines.first_byte, req.send())
-                .await
-                .map_err(|_| anyhow::Error::new(DispatchTimeout::FirstByte))?
-                .with_context(|| format!("POST {url}"))?;
+            let resp = req.send().await.with_context(|| format!("POST {url}"))?;
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
             let (bytes, body_read_error) = read_buffered_body(
@@ -330,9 +326,9 @@ impl ModelUpstream for AzureOpenAiUpstream {
                 &backend.api_version,
             )?;
             let request = azure_openai_request(client, backend, url.as_str(), body)?;
-            let resp = tokio::time::timeout(deadlines.first_byte, request.send())
+            let resp = request
+                .send()
                 .await
-                .map_err(|_| anyhow::Error::new(DispatchTimeout::FirstByte))?
                 .with_context(|| format!("POST {url}"))?;
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
@@ -519,10 +515,7 @@ impl ModelUpstream for AnthropicUpstream {
                 .header("x-api-key", &backend.api_key)
                 .header("anthropic-version", ANTHROPIC_VERSION)
                 .body(serde_json::to_vec(&anthropic_body)?);
-            let resp = tokio::time::timeout(deadlines.first_byte, req.send())
-                .await
-                .map_err(|_| anyhow::Error::new(DispatchTimeout::FirstByte))?
-                .with_context(|| format!("POST {url}"))?;
+            let resp = req.send().await.with_context(|| format!("POST {url}"))?;
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
             let (raw, body_read_error) = read_buffered_body(
@@ -699,7 +692,6 @@ mod tests {
                 &anthropic_backend("minimax", format!("http://{addr}")),
                 Bytes::from_static(request),
                 DispatchDeadlines {
-                    first_byte: std::time::Duration::from_secs(2),
                     idle: std::time::Duration::from_secs(2),
                 },
             )
@@ -744,7 +736,6 @@ mod tests {
                 &anthropic_backend("minimax", format!("http://{addr}")),
                 Bytes::from_static(request),
                 DispatchDeadlines {
-                    first_byte: std::time::Duration::from_secs(2),
                     idle: std::time::Duration::from_secs(2),
                 },
             )
@@ -813,7 +804,6 @@ mod tests {
                 &anthropic_backend("anthropic", format!("http://{addr}")),
                 Bytes::from_static(body),
                 DispatchDeadlines {
-                    first_byte: std::time::Duration::from_secs(2),
                     idle: std::time::Duration::from_secs(2),
                 },
             )
@@ -955,7 +945,6 @@ mod tests {
                 &backend,
                 Bytes::from_static(b"{}"),
                 DispatchDeadlines {
-                    first_byte: std::time::Duration::from_secs(2),
                     idle: std::time::Duration::from_secs(2),
                 },
             )
@@ -1108,7 +1097,6 @@ mod tests {
 
     fn quick_deadlines() -> DispatchDeadlines {
         DispatchDeadlines {
-            first_byte: std::time::Duration::from_secs(5),
             idle: std::time::Duration::from_secs(5),
         }
     }
@@ -1128,7 +1116,6 @@ mod tests {
                     &backend,
                     Bytes::from_static(br#"{"model":"m","messages":[]}"#),
                     DispatchDeadlines {
-                        first_byte: std::time::Duration::from_secs(2),
                         idle: std::time::Duration::from_millis(50),
                     },
                 ),
@@ -1160,7 +1147,6 @@ mod tests {
                     &backend,
                     Bytes::from_static(br#"{\"model\":\"m\",\"messages\":[]}"#),
                     DispatchDeadlines {
-                        first_byte: std::time::Duration::from_secs(2),
                         idle: std::time::Duration::from_millis(50),
                     },
                 ),
