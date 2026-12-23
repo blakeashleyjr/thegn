@@ -153,6 +153,28 @@ or absolute filesystem paths.
 - **THEN** the daemon logs the cause with a request ID and includes that ID in
   the response so the caller can show it to the user
 
+### Requirement: Agent launch values never become vendor CLI options
+
+A daemon agent launch SHALL keep caller-supplied values from being read as
+options by the agent CLI. A resume session id that starts with `-` MUST be
+refused, as a fork session id already is. A prompt that starts with `-` and is
+transported as an argument SHALL be passed with one leading space, so the CLI
+reads it as the task text rather than a flag; shell quoting alone stops shell
+injection, not option injection. A prompt transported in a `{prompt_file}` file
+SHALL keep its exact bytes.
+
+#### Scenario: A flag-shaped resume id is refused
+
+- **WHEN** an agent launch asks to resume `--dangerously-bypass-approvals-and-sandbox`
+- **THEN** resolution fails with an invalid resume session id error and no
+  command is rendered
+
+#### Scenario: A flag-shaped prompt stays a prompt
+
+- **WHEN** an agent launch's prompt is `--dangerously-skip-permissions`
+- **THEN** the rendered command carries it as the single quoted word
+  `' --dangerously-skip-permissions'` and never as a bare flag
+
 ### Requirement: Expired daemon registry rows are swept in bounded batches
 
 Daemon startup SHALL purge up to 256 rows per state-scope alias whose heartbeat
