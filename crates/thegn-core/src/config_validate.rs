@@ -497,6 +497,14 @@ pub fn validate_diagnostics_with_policy(
                 message: message.to_string(),
             });
         }
+        if let Some(message) =
+            crate::config_pipeline::transport_retry_inert_warning(&cfg.pipeline.transport_retry)
+        {
+            diagnostics.push(ValidationDiagnostic {
+                severity: ValidationSeverity::Warning,
+                message,
+            });
+        }
         diagnostics.extend(
             crate::config_calendar::display_warnings(&cfg.calendar)
                 .into_iter()
@@ -2940,6 +2948,20 @@ mod tests {
                     && error.contains("unknown key")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn enabled_transport_retry_warns_that_it_is_inert() {
+        let has_warning = |body: &str| {
+            validate_diagnostics_with_policy(body, UnknownKeys::RejectSecurityRelevant)
+                .iter()
+                .any(|diagnostic| {
+                    diagnostic.severity == ValidationSeverity::Warning
+                        && diagnostic.message.contains("LD-38")
+                })
+        };
+        assert!(has_warning("[pipeline.transport_retry]\nenabled = true\n"));
+        assert!(!has_warning(""));
     }
 
     #[test]

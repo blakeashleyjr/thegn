@@ -209,6 +209,12 @@ changes between claim and launch, launch is refused and the row is marked
 `failed` for retry. Changes to the `[sandbox]` policy in that window do not
 refuse launch; the daemon applies the policy it resolves at launch.
 
+`[pipeline.transport_retry]` is off by default and inert even when enabled.
+The daemon has no trusted typed exit category yet, so it never relaunches a
+worker: every nonzero exit is parked `waiting_human` as an unknown worker exit
+category.
+`thegn config validate` and `thegn doctor lead` warn when it is enabled.
+
 Daemon exit handling, retry parking/publication, and reaping apply checked
 transitions. Retry parking and settling require the current `running` or
 `spawning` state; publication requires a current `spawning` reservation. A stale
