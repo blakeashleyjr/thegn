@@ -94,41 +94,30 @@ impl EnvGuard {
     /// Set environment values that may contain non-UTF-8 bytes, snapshotting
     /// prior values for restore on drop. Use for path-resolution regressions.
     pub fn set_os(vars: &[(&str, &std::ffi::OsStr)]) -> Self {
-        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _ambient_roots = ambient_state_roots();
-        let mut restore = Vec::new();
-        for (key, value) in vars {
-            restore.push(((*key).to_string(), std::env::var_os(key)));
-            // SAFETY: this guard holds ENV_LOCK for its whole lifetime, so no
-            // other ENV_LOCK-respecting test reads/writes the environment concurrently.
-            unsafe { std::env::set_var(*key, *value) };
-        }
-        Self {
-            _lock: lock,
-            restore,
-        }
+        let ops: Vec<_> = vars
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), Some((*value).to_os_string())))
+            .collect();
+        Self::mutate_locked(move || ops)
     }
 
     /// Put `bin_dir` first on PATH while holding the environment lock before
     /// reading the inherited PATH. `vars` are changed under the same guard.
     pub fn prepend_path_and_set(bin_dir: &Path, vars: &[(&str, &str)]) -> Self {
-        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _ambient_roots = ambient_state_roots();
-        let old_path = std::env::var_os("PATH").unwrap_or_default();
-        let path = format!("{}:{}", bin_dir.display(), old_path.to_string_lossy());
-        let mut restore = Vec::with_capacity(vars.len() + 1);
-        restore.push(("PATH".to_string(), std::env::var_os("PATH")));
-        // SAFETY: ENV_LOCK serializes all test environment mutations.
-        unsafe { std::env::set_var("PATH", path) };
-        for (key, value) in vars {
-            restore.push(((*key).to_string(), std::env::var_os(key)));
-            // SAFETY: ENV_LOCK serializes all test environment mutations.
-            unsafe { std::env::set_var(key, value) };
-        }
-        Self {
-            _lock: lock,
-            restore,
-        }
+        let bin_dir = bin_dir.to_path_buf();
+        let vars: Vec<_> = vars
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), Some(std::ffi::OsString::from(*value))))
+            .collect();
+        Self::mutate_locked(move || {
+            let inherited = std::env::var_os("PATH").unwrap_or_default();
+            let mut ops = vec![(
+                "PATH".to_string(),
+                Some(prepended_path(bin_dir, &inherited)),
+            )];
+            ops.extend(vars);
+            ops
+        })
     }
 
     /// Remove each `key` from the environment, snapshotting prior values for
@@ -166,11 +155,10 @@ impl EnvGuard {
         Self::mutate_locked(move || {
             path_read_hook();
             let inherited = std::env::var_os("PATH").unwrap_or_default();
-            let path = std::env::join_paths(
-                std::iter::once(bin_dir).chain(std::env::split_paths(&inherited)),
-            )
-            .expect("fake gh bin dir is a valid PATH entry");
-            vec![("PATH".to_string(), Some(path))]
+            vec![(
+                "PATH".to_string(),
+                Some(prepended_path(bin_dir, &inherited)),
+            )]
         })
     }
 
@@ -214,6 +202,20 @@ impl EnvGuard {
         }
         guard
     }
+}
+
+/// `dir` followed by the entries of `inherited`, joined with the platform's
+/// separator so non-UTF-8 entries survive. An empty inherited PATH adds no
+/// entry: `split_paths("")` yields one empty path, which a shell reads as the
+/// current directory.
+#[cfg(any(test, feature = "test-utils"))]
+fn prepended_path(dir: PathBuf, inherited: &std::ffi::OsStr) -> std::ffi::OsString {
+    let rest = (!inherited.is_empty())
+        .then(|| std::env::split_paths(inherited))
+        .into_iter()
+        .flatten();
+    std::env::join_paths(std::iter::once(dir).chain(rest))
+        .expect("prepended bin dir is a valid PATH entry")
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -742,6 +744,63 @@ mod tests {
         assert!(result.is_err(), "a NUL in a value must make set_var panic");
         let _lock = super::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(std::env::var_os(KEY), None);
+    }
+
+    #[test]
+    fn set_os_restores_earlier_vars_when_a_later_set_panics() {
+        const KEY: &str = "THEGN_TESTENV_SET_OS_PANIC_RESTORE";
+        let result = std::panic::catch_unwind(|| {
+            super::EnvGuard::set_os(&[
+                (KEY, OsStr::new("leaked")),
+                ("THEGN_TESTENV_SET_OS_BAD_VALUE", OsStr::new("nul\0byte")),
+            ])
+        });
+        assert!(result.is_err(), "a NUL in a value must make set_var panic");
+        let _lock = super::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(std::env::var_os(KEY), None);
+    }
+
+    #[test]
+    fn prepend_path_and_set_restores_path_when_a_later_set_panics() {
+        let bin = tempfile::tempdir().unwrap();
+        let path_before = {
+            let _lock = super::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            std::env::var_os("PATH")
+        };
+        let result = std::panic::catch_unwind(|| {
+            super::EnvGuard::prepend_path_and_set(
+                bin.path(),
+                &[("THEGN_TESTENV_PREPEND_BAD_VALUE", "nul\0byte")],
+            )
+        });
+        assert!(result.is_err(), "a NUL in a value must make set_var panic");
+        let _lock = super::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(std::env::var_os("PATH"), path_before);
+    }
+
+    #[test]
+    fn prepended_path_adds_no_empty_entry_for_an_empty_inherited_path() {
+        let dir = PathBuf::from("fixture-bin");
+        assert_eq!(
+            super::prepended_path(dir.clone(), OsStr::new("")),
+            dir.as_os_str()
+        );
+        let joined = super::prepended_path(dir.clone(), &std::env::join_paths(["a", "b"]).unwrap());
+        assert_eq!(
+            std::env::split_paths(&joined).collect::<Vec<_>>(),
+            [dir, PathBuf::from("a"), PathBuf::from("b")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepend_path_and_set_prepends_a_non_utf8_bin_dir_losslessly() {
+        use std::os::unix::ffi::OsStrExt;
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join(OsStr::from_bytes(b"bin-\xff"));
+        let _env = super::EnvGuard::prepend_path_and_set(&bin, &[]);
+        let path = std::env::var_os("PATH").unwrap();
+        assert_eq!(std::env::split_paths(&path).next(), Some(bin));
     }
 
     #[cfg(unix)]

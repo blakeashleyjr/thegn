@@ -1156,6 +1156,54 @@ fn signal_confirms_then_surfaces_failure_never_swallows_it() {
 }
 
 #[test]
+fn modifier_chords_are_never_read_as_letters_by_the_sub_modes() {
+    let screen = Rect::full(120, 40);
+    // A pid that cannot exist, as in the test above: were a signal ever sent,
+    // it fails with ESRCH and nothing real is touched.
+    let bogus = 2_000_000_000u32;
+    let model = model_with_procs(vec![proc(bogus, None, "ghost", 5.0, 1)]);
+    let hist = history(120, NOW_MS);
+    let mut ov = open_tab(MonitorTab::Procs, &model, &hist, screen);
+
+    // Ctrl-C in the signal menu is "get me out", not the menu's `c`
+    // (SIGCONT, which needs no confirmation and used to be sent at once).
+    ov.begin_signal_menu();
+    assert_eq!(
+        ov.handle_key(&KeyCode::Char('c'), Modifiers::CTRL),
+        MonitorOutcome::Close
+    );
+    assert_eq!(ov.status, None, "no signal may have been attempted");
+
+    // Ctrl-Y never confirms a pending signal.
+    ov.confirm = None;
+    ch(&mut ov, 'x');
+    assert!(matches!(ov.confirm, Some(super::Confirm::Signal { .. })));
+    assert_eq!(
+        ov.handle_key(&KeyCode::Char('y'), Modifiers::CTRL),
+        MonitorOutcome::Pending
+    );
+    assert!(
+        matches!(ov.confirm, Some(super::Confirm::Signal { .. })),
+        "the prompt must still stand"
+    );
+    assert_eq!(ov.status, None, "no signal may have been attempted");
+    ch(&mut ov, 'n');
+
+    // A filter does not type a Ctrl chord's letter; Alt chords go back to the
+    // compositor as they do outside the filter.
+    ch(&mut ov, '/');
+    assert!(ov.filtering);
+    ch(&mut ov, 'g');
+    ov.handle_key(&KeyCode::Char('w'), Modifiers::CTRL);
+    assert_eq!(
+        ov.handle_key(&KeyCode::Char('p'), Modifiers::ALT),
+        MonitorOutcome::Passthrough
+    );
+    assert_eq!(ov.filter, "g");
+    assert!(ov.filtering);
+}
+
+#[test]
 fn disk_clean_confirms_and_queues_an_off_loop_action() {
     let screen = Rect::full(120, 40);
     let mut model = model_with(full_snap());
@@ -1641,6 +1689,35 @@ fn home_and_end_move_the_cursor_on_a_list_tab() {
         ov.row_y[0],
         "Home should rest at the first row"
     );
+}
+
+#[test]
+fn home_and_end_scroll_the_viewport_on_an_empty_list_tab() {
+    // A list tab with no rows has no cursor, so `j`/`k`/PgUp/PgDn scroll the
+    // viewport directly (see `nav`). Home/End must do the same: they used to
+    // move a cursor that does not exist and leave the viewport where it was.
+    // A very short box, and a filter that matches nothing but still lists its
+    // ignored terms, so the row-less stack overflows the viewport.
+    let screen = Rect::full(80, 6);
+    let model = model_with_procs(vec![proc(101, None, "bash", 0.0, 1)]);
+    let hist = history(120, NOW_MS);
+    let mut ov = open_tab(MonitorTab::Procs, &model, &hist, screen);
+    ov.filter = "nomatch thr>abc user:".into();
+    ov.sync(&model, &hist, screen);
+    assert_eq!(ov.row_len(), 0, "the filter should leave no rows");
+    let max = ov.scroll_max();
+    assert!(
+        max > 0,
+        "the empty list's stack should overflow this screen: {} rows in {}",
+        sections::stack_height(&ov.body),
+        ov.body_rows
+    );
+    key(&mut ov, KeyCode::Home);
+    ov.sync(&model, &hist, screen);
+    assert_eq!(ov.scroll(), 0, "Home must reach the top of the stack");
+    key(&mut ov, KeyCode::End);
+    ov.sync(&model, &hist, screen);
+    assert_eq!(ov.scroll(), max, "End must reach the bottom of the stack");
 }
 
 #[test]

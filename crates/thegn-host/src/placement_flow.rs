@@ -19,7 +19,9 @@ use std::collections::BTreeSet;
 
 use thegn_core::capacity::{HostCapacity, HostOwnership, HostSpec, MeasuredLoad};
 use thegn_core::config::{Config, EnvConfig, PlacementMode};
-use thegn_core::config_placement::{OnExhaustion, ResolvedPlacement, resolve_placement};
+use thegn_core::config_placement::{
+    OnExhaustion, PlacementModePref, ResolvedPlacement, resolve_placement,
+};
 use thegn_core::db::Db;
 use thegn_core::db_compute::{ComputeVerdict, check_compute_budget};
 use thegn_core::host::{HostFailure, HostId, HostStep};
@@ -808,13 +810,14 @@ pub(crate) fn place(
                         );
                         let hosts =
                             with_fresh_host(build_snapshot(cfg, &db, &resolved, false), fresh);
+                        let provisioned_mode = provisioned_tenancy_mode(resolved.mode);
                         if let Some(placed) = try_reserve(
                             &db,
                             &hosts,
                             &binding.id,
                             worktree,
                             &zone,
-                            TenancyMode::Packed,
+                            provisioned_mode,
                             &resolved,
                         ) {
                             if placed != binding.id {
@@ -829,7 +832,7 @@ pub(crate) fn place(
                             record_event(
                                 &db,
                                 worktree,
-                                mode_tag(TenancyMode::Packed),
+                                mode_tag(provisioned_mode),
                                 binding.id.as_str(),
                                 &trace,
                             );
@@ -895,6 +898,17 @@ pub(crate) fn place(
             thegn_core::msg::warn("placement: lost every reservation race; falling back");
             Ok(None)
         }
+    }
+}
+
+/// The tenancy mode a freshly provisioned host is reserved with: a clamped
+/// `dedicated` request keeps its exclusivity (the guarded insert refuses later
+/// packed tenants only when the persisted mode is `dedicated`); `auto` and
+/// `packed` provision a packed host.
+fn provisioned_tenancy_mode(mode: PlacementModePref) -> TenancyMode {
+    match mode {
+        PlacementModePref::Dedicated => TenancyMode::Dedicated,
+        PlacementModePref::Auto | PlacementModePref::Packed => TenancyMode::Packed,
     }
 }
 
@@ -1653,6 +1667,33 @@ mod tests {
                 &resolved,
             ),
             Some(binding.id.clone())
+        );
+    }
+
+    #[test]
+    fn a_provisioned_dedicated_host_refuses_a_later_packed_tenant() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let resolved = resolve_placement(&Config::default(), None, None);
+        let host = HostId::named("build-host-1");
+        let hosts = vec![managed_snapshot(host.clone())];
+        let mode = provisioned_tenancy_mode(PlacementModePref::Dedicated);
+        assert_eq!(mode, TenancyMode::Dedicated);
+        assert_eq!(
+            try_reserve(&db, &hosts, &host, "/wt/a", "", mode, &resolved),
+            Some(host.clone())
+        );
+        assert_eq!(
+            try_reserve(
+                &db,
+                &hosts,
+                &host,
+                "/wt/b",
+                "",
+                provisioned_tenancy_mode(PlacementModePref::Auto),
+                &resolved,
+            ),
+            None
         );
     }
 

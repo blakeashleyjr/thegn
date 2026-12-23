@@ -138,26 +138,36 @@ impl Grants {
 /// Values can come from the network (MCP tool names, tailnet tags), so this
 /// is a bottom-up table in O(pattern × value) time and O(value) memory — a
 /// backtracking matcher goes exponential on patterns with several wildcards.
+/// The literal prefix before the first `*` and the literal suffix after the
+/// last `*` are compared directly, so a mismatch at either end never builds
+/// the table, and only the wildcard middle reaches it.
 pub fn glob_match(pattern: &str, value: &str) -> bool {
-    let first_wildcard = pattern.as_bytes().iter().position(|byte| *byte == b'*');
-    let Some(prefix_len) = first_wildcard else {
-        return pattern == value;
+    let (p, v) = (pattern.as_bytes(), value.as_bytes());
+    let Some(prefix_len) = p.iter().position(|byte| *byte == b'*') else {
+        return p == v;
     };
-    if !value
-        .as_bytes()
-        .starts_with(&pattern.as_bytes()[..prefix_len])
+    // `rposition` finds a `*` whenever `position` did.
+    let suffix_len = p.len() - 1 - p.iter().rposition(|byte| *byte == b'*').unwrap_or(0);
+    // Both ends are literal, so they consume disjoint bytes of the value.
+    if v.len() < prefix_len + suffix_len
+        || !v.starts_with(&p[..prefix_len])
+        || !v.ends_with(&p[p.len() - suffix_len..])
     {
         return false;
     }
+    let (p, v) = (
+        &p[prefix_len..p.len() - suffix_len],
+        &v[prefix_len..v.len() - suffix_len],
+    );
 
-    let (p, v) = (pattern.as_bytes(), value.as_bytes());
     // `row(i)[j]` = whether `p[i..]` matches `v[j..]`. Row `i` reads rows
-    // `i + 1` and `i + 2` (`**` consumes two pattern bytes) and itself.
+    // `i + 1` and `i + 2` (`**` consumes two pattern bytes) and itself. The
+    // three rows rotate, so the table allocates three rows in total.
     let mut next2 = vec![false; v.len() + 1];
     let mut next1 = vec![false; v.len() + 1];
+    let mut cur = vec![false; v.len() + 1];
     next1[v.len()] = true; // empty pattern matches only the empty value
     for i in (0..p.len()).rev() {
-        let mut cur = vec![false; v.len() + 1];
         for j in (0..=v.len()).rev() {
             let more = j < v.len();
             cur[j] = if p[i..].starts_with(b"**") {
@@ -170,7 +180,9 @@ pub fn glob_match(pattern: &str, value: &str) -> bool {
                 more && v[j] == p[i] && next1[j + 1]
             };
         }
-        next2 = std::mem::replace(&mut next1, cur);
+        // next2 <- next1 <- cur; the old next2 is fully rewritten next row.
+        std::mem::swap(&mut next2, &mut next1);
+        std::mem::swap(&mut next1, &mut cur);
     }
     next1[0]
 }
@@ -217,6 +229,32 @@ mod tests {
             assert!(!glob_match("b", &value));
             assert!(!glob_match("expected-prefix/**", &value));
         });
+    }
+
+    #[test]
+    fn glob_rejects_literal_suffix_mismatches_quickly() {
+        // The mirror of the prefix fast path: a pattern ending in a literal
+        // must not walk the whole table for a long value that cannot end
+        // with it (this took ~9s in the debug test profile before).
+        run_with_timeout(std::time::Duration::from_secs(5), || {
+            let value = "a".repeat(16 * 1024 * 1024);
+            assert!(!glob_match("**/expected-suffix", &value));
+            assert!(!glob_match("*expected-suffix", &value));
+            assert!(!glob_match("a*a*expected-suffix", &value));
+        });
+    }
+
+    #[test]
+    fn glob_literal_ends_do_not_overlap() {
+        // Prefix and suffix are literal, so they cannot share value bytes.
+        assert!(!glob_match("ab*ba", "aba"));
+        assert!(glob_match("ab*ba", "abba"));
+        assert!(glob_match("a*a", "aa"));
+        assert!(!glob_match("a*a", "a"));
+        assert!(glob_match("a**", "a"));
+        assert!(glob_match("**a", "a"));
+        assert!(!glob_match("a/*/b", "a/b"));
+        assert!(glob_match("a/*/b", "a//b"));
     }
 
     fn run_with_timeout<T: Send + 'static>(

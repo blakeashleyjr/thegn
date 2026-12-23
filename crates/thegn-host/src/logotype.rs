@@ -253,19 +253,28 @@ pub struct SplashHint {
 /// [`SPLASH_HINT_ROWS`]. `nav-up`/`nav-down` collapse into one row when they
 /// share a modifier, which is the default (`Alt Up` / `Alt Down`).
 pub fn splash_hints(cfg: &thegn_core::config::Config) -> Vec<SplashHint> {
-    use crate::keymap::chord_hint_for;
+    splash_hints_with_layers(&cfg.effective_keybinds(None, None))
+}
+
+/// [`splash_hints`] against already-resolved keybind layers. The event loop
+/// rebuilds the hints every iteration, so it passes the keymap's cached layers
+/// (the ones actually bound) instead of re-cloning every keybind table once
+/// per hinted action.
+pub(crate) fn splash_hints_with_layers(
+    layers: &[thegn_core::config::KeybindConfig],
+) -> Vec<SplashHint> {
+    let bound = |id: &str| {
+        crate::keymap::chord_hint_for_mode_with_layers(id, crate::keymap::Mode::Normal, layers)
+    };
     let mut out = Vec::new();
-    if let Some(chord) = chord_hint_for(cfg, "palette") {
+    if let Some(chord) = bound("palette") {
         out.push(SplashHint {
             chord,
             label: "command palette",
             short: "palette",
         });
     }
-    let nav = match (
-        chord_hint_for(cfg, "nav-up"),
-        chord_hint_for(cfg, "nav-down"),
-    ) {
+    let nav = match (bound("nav-up"), bound("nav-down")) {
         (Some(up), Some(down)) => Some(merge_arrow_pair(&up, &down)),
         (Some(c), None) | (None, Some(c)) => Some(c),
         (None, None) => None,
@@ -277,7 +286,7 @@ pub fn splash_hints(cfg: &thegn_core::config::Config) -> Vec<SplashHint> {
             short: "worktree",
         });
     }
-    if let Some(chord) = chord_hint_for(cfg, "toggle-key-lock") {
+    if let Some(chord) = bound("toggle-key-lock") {
         out.push(SplashHint {
             chord,
             label: "lock keys to pane",
@@ -700,6 +709,27 @@ mod tests {
         let rebound = splash_hints(&cfg);
         assert_eq!(rebound[0].chord, "Super-k");
         assert_eq!(rebound[2].chord, "Ctrl-Alt-l");
+    }
+
+    /// The loop's per-iteration path reads the keymap's cached layers rather
+    /// than recloning the config's keybind tables per hinted action. It must
+    /// agree with the config path and follow a layer the keymap actually
+    /// binds (a workspace/repo overlay sits after the flat `[keybinds]`).
+    #[test]
+    fn splash_hints_with_layers_matches_config_path_and_follows_overlays() {
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.keybinds
+            .insert("palette".to_string(), "Super k".to_string());
+        let layers = cfg.effective_keybinds(None, None);
+        assert_eq!(splash_hints_with_layers(&layers), splash_hints(&cfg));
+
+        let mut overlay = thegn_core::config::KeybindConfig::default();
+        overlay.insert("toggle-key-lock".to_string(), "Ctrl Alt l".to_string());
+        let mut bound = layers.clone();
+        bound.push(overlay);
+        let hints = splash_hints_with_layers(&bound);
+        assert_eq!(hints[0].chord, "Super-k");
+        assert_eq!(hints[2].chord, "Ctrl-Alt-l", "the bound overlay wins");
     }
 
     /// An asymmetric nav rebind can't produce a nonsense merged chord.

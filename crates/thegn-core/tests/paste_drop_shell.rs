@@ -41,8 +41,13 @@ fn remote_script_writes_stdin_and_prints_the_path() {
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
     let path = dir.join("img-1-ab.png");
+    let stdout = &output.stdout;
+    assert!(
+        stdout.len() >= 2 && stdout[0] == 0 && stdout[stdout.len() - 1] == 0,
+        "path must be NUL-framed: {stdout:?}"
+    );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
+        String::from_utf8_lossy(&stdout[1..stdout.len() - 1]),
         path.to_str().unwrap()
     );
     assert_eq!(std::fs::read(&path).unwrap(), b"png");

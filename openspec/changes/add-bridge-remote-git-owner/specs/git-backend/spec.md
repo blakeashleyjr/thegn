@@ -19,6 +19,11 @@ SHALL compare the identity captured from the acquired lock handle against the
 current lock path without following symlinks. Release and bridge disconnect SHALL
 drop the lock.
 
+Bridge disconnect SHALL NOT wait for an owner acquisition that is still
+inspecting Git or waiting for a contended mutation lock. The acquisition SHALL
+observe the disconnect, stop waiting, and install no owner; a lock it obtains
+concurrently with the disconnect SHALL be dropped rather than installed.
+
 The serialized capability SHALL be a 64-character hexadecimal token.
 Deserialization SHALL apply the same validation as token construction and
 normalize accepted tokens to lowercase before they are used as owner keys.
@@ -48,6 +53,13 @@ normalize accepted tokens to lowercase before they are used as owner keys.
 - **WHEN** the bridge connection ends while holding an owner
 - **THEN** its owner record and advisory lock are released for a later bridge
   connection
+
+#### Scenario: Disconnect during a contended acquire
+
+- **WHEN** the bridge connection ends while an owner acquisition is waiting for
+  a busy repository's mutation lock
+- **THEN** connection teardown proceeds without waiting out the lock budget,
+  and the abandoned acquisition ends without installing an owner
 
 #### Scenario: Capability tokens are validated when received
 

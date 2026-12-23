@@ -108,7 +108,7 @@ impl Default for ActivityConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            cpu_percent: 3.0,
+            cpu_percent: DEFAULT_CPU_PERCENT,
             runaway_core_fraction: 0.9,
             runaway_secs: 3600.0,
             quiet_grace_secs: 8.0,
@@ -127,12 +127,20 @@ impl Default for ActivityConfig {
 /// indistinguishable from having no state machine at all.
 const MIN_SECS: f64 = 0.1;
 
+/// The default `cpu_percent`, and what a NaN one falls back to.
+const DEFAULT_CPU_PERCENT: f64 = 3.0;
+
 impl ActivityConfig {
     /// CPU time per wall-second that counts as busy, in the jiffy units the scan
     /// reports (`CLK_TCK` = 100, so 1% of a core = 1 jiffy/s). Clamped to a sane
     /// band: `0` would make *any* sample busy forever, and a value over 100%
-    /// per core would need every core pinned to register.
+    /// per core would need every core pinned to register. A NaN (`cpu_percent
+    /// = nan` loads with a warning) falls back to the default: `f64::clamp`
+    /// passes NaN through, and no CPU delta ever compares `>=` a NaN threshold.
     pub fn active_jiffies_per_sec(&self) -> f64 {
+        if self.cpu_percent.is_nan() {
+            return DEFAULT_CPU_PERCENT;
+        }
         self.cpu_percent.clamp(0.1, 100.0)
     }
 
@@ -215,6 +223,29 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(hot.active_jiffies_per_sec(), 100.0);
+    }
+
+    #[test]
+    fn a_nan_cpu_threshold_falls_back_to_the_default() {
+        // `cpu_percent = nan` is admitted with a warning. A NaN threshold would
+        // make every `delta >= threshold` comparison false: no worktree could
+        // ever read as busy from CPU.
+        let nan = ActivityConfig {
+            cpu_percent: f64::NAN,
+            ..Default::default()
+        };
+        assert_eq!(nan.active_jiffies_per_sec(), 3.0);
+        // The infinities still clamp to the band's ends.
+        let inf = ActivityConfig {
+            cpu_percent: f64::INFINITY,
+            ..Default::default()
+        };
+        assert_eq!(inf.active_jiffies_per_sec(), 100.0);
+        let neg_inf = ActivityConfig {
+            cpu_percent: f64::NEG_INFINITY,
+            ..Default::default()
+        };
+        assert_eq!(neg_inf.active_jiffies_per_sec(), 0.1);
     }
 
     #[test]

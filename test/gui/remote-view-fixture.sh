@@ -52,15 +52,11 @@ exec > >(tee "$out/acceptance.log") 2>&1
 
 # The fixture runs from a disposable HOME and XDG profile. In particular, the
 # client gets a separate, empty state directory from the daemon.
-while IFS= read -r var; do unset "$var"; done < <(compgen -e | grep '^THEGN_' || true)
-while IFS= read -r var; do unset "$var"; done < <(compgen -e | grep -E '^(GIT_|KUBECONFIG$|NETRC$|CURL_HOME$|AWS_|AZURE_|GOOGLE_|GCP_|GH_|GITHUB_|GITLAB_|GLAB_|BITBUCKET_|DOCKER_)' || true)
-while IFS= read -r var; do
-  case "$var" in
-  *_TOKEN | *_SECRET | *_PASSWORD | *_PASS | *_CREDENTIAL | *_CREDENTIALS | *_API_KEY | *_ACCESS_KEY | *_PRIVATE_KEY | *_AUTH)
-    unset "$var"
-    ;;
-  esac
-done < <(compgen -e)
+# shellcheck source=test/lib/env_scrub.sh disable=SC1091
+. "$root/test/lib/env_scrub.sh"
+env_scrub_matching '^THEGN_' || exit 1
+env_scrub_matching '^(GIT_|KUBECONFIG$|NETRC$|CURL_HOME$|AWS_|AZURE_|GOOGLE_|GCP_|GH_|GITHUB_|GITLAB_|GLAB_|BITBUCKET_|DOCKER_)' || exit 1
+env_scrub_matching '_(TOKEN|SECRET|PASSWORD|PASS|CREDENTIAL|CREDENTIALS|API_KEY|ACCESS_KEY|PRIVATE_KEY|AUTH)$' || exit 1
 unset SSH_AUTH_SOCK GPG_AGENT_INFO HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
 export GIT_CONFIG_NOSYSTEM=1
 export GIT_CONFIG_GLOBAL=/dev/null

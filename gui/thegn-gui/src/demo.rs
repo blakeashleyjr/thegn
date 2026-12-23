@@ -681,9 +681,19 @@ struct Demo {
     side: RefCell<sidebar::State>,
     /// Demo notification view.
     notifications: RefCell<crate::net::views::NotificationsData>,
+    /// Account bindings and access controls persist across demo requests.
+    bindings: RefCell<HashMap<String, thegn_proto::control_dto::BindingsReply>>,
 }
 
 impl Demo {
+    fn bindings_snapshot(&self, worktree: String) -> thegn_proto::control_dto::BindingsReply {
+        self.bindings
+            .borrow_mut()
+            .entry(worktree.clone())
+            .or_insert_with(|| bindings::snapshot(worktree))
+            .clone()
+    }
+
     /// Publish the worktree list and the sidebar detail, as the daemon's
     /// `worktrees` and `sidebar` topics.
     fn publish_sidebar(&self) {
@@ -868,6 +878,7 @@ impl Demo {
                         url: Some("https://demo.example.test/preview".into()),
                         expires_at_ms: None,
                         worktree: format!("{HOME}/thegn/merry-stream"),
+                        ..Default::default()
                     },
                     thegn_proto::view::ShareViewItem {
                         kind: "forward".into(),
@@ -875,6 +886,7 @@ impl Demo {
                         url: None,
                         expires_at_ms: None,
                         worktree: format!("{HOME}/thegn/quiet-river"),
+                        ..Default::default()
                     },
                 ],
                 truncated: false,
@@ -978,6 +990,7 @@ pub async fn run(mut cmds: mpsc::UnboundedReceiver<NetCmd>, sink: NetSink) {
         git: RefCell::new(git::GitModel::default()),
         side: RefCell::new(sidebar::State::new()),
         notifications: RefCell::new(notifications::initial()),
+        bindings: RefCell::new(HashMap::new()),
     });
     sink.send(NetEvent::Conn(ConnState::Demo));
     // The demo behaves like a daemon that serves the view stream and enforces
@@ -1206,9 +1219,9 @@ pub async fn run(mut cmds: mpsc::UnboundedReceiver<NetCmd>, sink: NetSink) {
                 }
                 sink.send(NetEvent::ReviewData { req, surface, result: Ok(value) });
             }
-            NetCmd::BindingsList { worktree, req } => sink.send(NetEvent::BindingsList { req, result: Ok(bindings::snapshot(worktree)) }),
+            NetCmd::BindingsList { worktree, req } => sink.send(NetEvent::BindingsList { req, result: Ok(demo.bindings_snapshot(worktree)) }),
             NetCmd::BindingsSet { body, req } => {
-                let mut state = bindings::snapshot(body.worktree.clone());
+                let mut state = demo.bindings_snapshot(body.worktree.clone());
                 match body.kind {
                     thegn_proto::control_dto::BindingKind::Account => {
                         if let (Some(provider), Some(name)) = (body.provider.as_deref(), body.name.as_deref())
@@ -1217,7 +1230,14 @@ pub async fn run(mut cmds: mpsc::UnboundedReceiver<NetCmd>, sink: NetSink) {
                     thegn_proto::control_dto::BindingKind::Bundle => state.bundles.active = body.name.clone(),
                     thegn_proto::control_dto::BindingKind::Identity => state.identities.active = body.name.clone(),
                 }
+                state.connections = bindings::connections(&state.accounts);
+                demo.bindings.borrow_mut().insert(body.worktree.clone(), state.clone());
                 sink.send(NetEvent::BindingsSet { req, result: Ok(state) });
+            }
+            NetCmd::ConnectionAct { body, req } => {
+                let state = bindings::apply(demo.bindings_snapshot(body.worktree.clone()), &body);
+                demo.bindings.borrow_mut().insert(body.worktree.clone(), state.clone());
+                sink.send(NetEvent::ConnectionAct { req, result: Ok(state) });
             }
             NetCmd::ReviewLogs { req, .. } => sink.send(NetEvent::ReviewData { req, surface: crate::net::ReviewSurface::CheckLogs, result: Ok(serde_json::json!({"logs":[{"text":"running demo check\nstep 1: ok\nstep 2: passed"}]})) }),
             NetCmd::SearchQuery { body, generation } => {

@@ -15,7 +15,6 @@ use termwiz::terminal::TerminalWaker;
 use thegn_core::store::{NotificationStore, WorkspaceStore, WorktreeAuxStore};
 use tokio::sync::mpsc as tokio_mpsc;
 
-use crate::actions::open_url_detached;
 use crate::chrome::FrameModel;
 use crate::hydrate::active_tab_path;
 
@@ -91,6 +90,7 @@ pub(crate) struct TrackerCtx<'a> {
     // Worktree-creation plumbing (branch-from-issue / agent dispatch).
     pub create_gen: &'a mut u64,
     pub create_tx: &'a tokio_mpsc::UnboundedSender<crate::wizard::CreateEvent>,
+    #[allow(dead_code)]
     pub inflight: &'a mut crate::handlers::creating::InFlight,
     pub wizard_ui: &'a mut Option<crate::wizard::NewWorktreeWizard>,
     pub pending_issue_starts: &'a mut std::collections::HashMap<u64, PendingIssueStart>,
@@ -325,7 +325,9 @@ fn active_repo_root(session: &crate::session::Session) -> Option<PathBuf> {
         session
             .worktrees
             .iter()
-            .find(|group| group.kind == crate::session::GroupKind::Home)
+            .find(|group| {
+                group.kind == crate::session::GroupKind::Home && !group.path.is_empty()
+            })
             .map(|group| PathBuf::from(&group.path))
     })
 }
@@ -333,6 +335,11 @@ fn active_repo_root(session: &crate::session::Session) -> Option<PathBuf> {
 pub(crate) fn resolve_issue_branch_root(candidate: &Path) -> Result<PathBuf, String> {
     thegn_core::repo::main_worktree(candidate)
         .ok_or_else(|| "branch-from-issue: repository root could not be resolved".to_string())
+}
+
+fn resolve_issue_start_root(candidate: &Path) -> Result<PathBuf, String> {
+    thegn_core::repo::main_worktree(candidate)
+        .ok_or_else(|| "start-from-issue: repository root could not be resolved".to_string())
 }
 
 fn send_dispatch_failure_alert(
@@ -964,11 +971,17 @@ pub(crate) fn branch_from_issue(ctx: &mut TrackerCtx) {
 }
 
 /// A path candidate for Start. Git validation runs on the worktree worker.
+/// The workspace root comes first, as for `b`: the active group may be a
+/// linked branch checkout, and creating from it would register the new
+/// worktree against that checkout instead of the workspace.
 fn active_repo_candidate(session: &crate::session::Session) -> Option<PathBuf> {
-    session
-        .active_group()
-        .filter(|g| !g.path.is_empty())
-        .map(|g| PathBuf::from(&g.path))
+    active_repo_root(session)
+        .or_else(|| {
+            session
+                .active_group()
+                .filter(|g| !g.path.is_empty())
+                .map(|g| PathBuf::from(&g.path))
+        })
         .or_else(|| std::env::current_dir().ok())
 }
 
@@ -1243,8 +1256,8 @@ pub(crate) fn start_issue(ctx: &mut TrackerCtx) -> Option<crate::sidebar::RowTar
             agent,
             agent_missing,
         } => {
-            let root = match start_root(ctx) {
-                Ok(root) => root,
+            let candidate = match start_root(ctx) {
+                Ok(candidate) => candidate,
                 Err(error) => {
                     ctx.model.status = error;
                     return None;
@@ -1261,35 +1274,36 @@ pub(crate) fn start_issue(ctx: &mut TrackerCtx) -> Option<crate::sidebar::RowTar
                 url: subject.url.clone(),
             });
             let agent_name = agent.clone();
-            crate::run::begin_worktree_preset(
-                root,
-                crate::keymap::NameSpec::Fixed(tail),
-                None,
-                agent,
-                None,
-                ctx.cfg,
-                ctx.create_gen,
-                ctx.create_tx,
-                ctx.waker,
-                ctx.inflight,
-                ctx.wizard_ui,
-                ctx.model,
-            );
-            ctx.pending_issue_starts.insert(
-                *ctx.create_gen,
-                PendingIssueStart {
-                    issue_id: subject.issue_id,
-                    issue_ref: subject.issue_ref,
-                    agent: seed,
-                },
-            );
-            ctx.model.status = match (agent_name, agent_missing) {
+            let status = match (agent_name, agent_missing) {
                 (Some(agent), _) => format!("Starting {number} with {agent}…"),
                 (None, true) => {
                     format!("Starting {number} without an agent (none configured)…")
                 }
                 (None, false) => format!("Starting {number}…"),
             };
+            let pending = PendingIssueStart {
+                issue_id: subject.issue_id,
+                issue_ref: subject.issue_ref,
+                agent: seed,
+            };
+            let tx = ctx.refresh_tx.clone();
+            let waker = ctx.waker.clone();
+            ctx.model.status = format!("Resolving repository for {number}…");
+            tokio::task::spawn_blocking(move || {
+                let result = resolve_issue_start_root(&candidate);
+                if let Err(error) = tx.send(crate::hydrate::RefreshKind::IssueStartRootResolved {
+                    tail,
+                    agent,
+                    pending,
+                    status,
+                    result,
+                }) {
+                    tracing::debug!(%error, "failed to send start-from-issue root");
+                }
+                if let Err(error) = waker.wake() {
+                    tracing::debug!(%error, "failed to wake after start-from-issue root");
+                }
+            });
             None
         }
     }
@@ -1361,10 +1375,13 @@ pub(crate) fn issues_key(key: char, ctx: &mut TrackerCtx) -> bool {
         }
         'o' => {
             if let Some(issue) = cursor_issue(ctx) {
-                ctx.model.status =
-                    crate::actions::open_status(open_url_detached(&issue.url), || {
-                        format!("Opened {} in browser", issue.number)
-                    });
+                crate::actions::spawn_open_url(
+                    issue.url.clone(),
+                    String::new(),
+                    format!("Opened {} in browser", issue.number),
+                    ctx.refresh_tx,
+                    ctx.waker,
+                );
             }
             true
         }
@@ -1668,6 +1685,7 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
                 return;
             }
             let dispatch_id: Option<i64>;
+            let link_inserted: bool;
             {
                 // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
                 dispatch_id = db
@@ -1677,7 +1695,16 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
                         &agent_name,
                     ))
                     .ok();
-                let _ = db.link_issue(&wt_str, &issue_id); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+                // Insert only when absent so a pre-existing (possibly
+                // account-scoped) association is never overwritten or
+                // withdrawn by a rolled-back dispatch.
+                link_inserted = match db.link_issue_if_absent(&wt_str, &issue_id) {
+                    Ok(inserted) => inserted,
+                    Err(error) => {
+                        tracing::warn!(target: "thegn::db", %error, "could not link a dispatched worktree to its issue");
+                        false
+                    }
+                };
                 if let Err(report) = crate::worktree_lifecycle::schedule_post_create(
                     &cfg2,
                     &root,
@@ -1687,14 +1714,18 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
                     Some(&db),
                     None,
                 ) {
-                    let message = crate::worktree_lifecycle::create_failure_with_rollback(
-                        format!("agent dispatch post_create: {}", report.message()),
-                        &cfg2,
-                        &root,
-                        &path,
-                        &branch,
-                    );
-                    let _ = db.del_worktree(&wt_str);
+                    let primary = format!("agent dispatch post_create: {}", report.message());
+                    let rollback = FailedDispatchRollback {
+                        cfg: &cfg2,
+                        root: &root,
+                        path: &path,
+                        branch: &branch,
+                        db: &db,
+                        dispatch_id,
+                        issue_id: &issue_id,
+                        link_inserted,
+                    };
+                    let message = reconcile_failed_dispatch(&rollback, &primary);
                     fail(&message);
                     return;
                 }
@@ -1731,6 +1762,98 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
             let _ = wk2.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         });
         ctx.model.status = format!("Dispatching agent to {}…", issue.number);
+    }
+}
+
+/// The inputs a failed pre-launch dispatch rollback reconciles against.
+struct FailedDispatchRollback<'a> {
+    cfg: &'a thegn_core::config::Config,
+    root: &'a Path,
+    path: &'a Path,
+    branch: &'a str,
+    db: &'a thegn_core::db::Db,
+    dispatch_id: Option<i64>,
+    issue_id: &'a str,
+    link_inserted: bool,
+}
+
+/// Roll back a failed dispatch before launch, then reconcile the rows it
+/// wrote. Registry and link cleanup runs only when the checkout was actually
+/// removed; the queued roster row is retired either way because no worker will
+/// ever launch for it.
+fn reconcile_failed_dispatch(rollback: &FailedDispatchRollback<'_>, primary: &str) -> String {
+    match crate::worktree_lifecycle::rollback_remove(
+        rollback.cfg,
+        rollback.root,
+        rollback.path,
+        rollback.branch,
+    ) {
+        Ok(()) => {
+            let worktree = rollback.path.to_string_lossy();
+            if let Err(error) = rollback.db.del_worktree(worktree.as_ref()) {
+                tracing::warn!(target: "thegn::db", %error, "could not remove a rolled-back agent dispatch worktree");
+            }
+            retire_rolled_back_dispatch(
+                rollback.db,
+                rollback.dispatch_id,
+                worktree.as_ref(),
+                rollback.issue_id,
+                rollback.link_inserted,
+            );
+            primary.to_string()
+        }
+        Err(cleanup) => {
+            retire_dispatch_after_rollback(rollback.db, rollback.dispatch_id);
+            format!("{primary}; rollback failed: {cleanup}")
+        }
+    }
+}
+
+/// Retire a still-`queued` dispatch only while it is still queued, preserving
+/// a concurrent verdict such as `Abandoned`.
+fn retire_dispatch_after_rollback(db: &thegn_core::db::Db, dispatch_id: Option<i64>) {
+    let Some(id) = dispatch_id else {
+        return;
+    };
+    match db.compare_and_set_dispatch_status(
+        id,
+        thegn_core::issue::AgentDispatchStatus::Queued,
+        thegn_core::issue::AgentDispatchStatus::Failed,
+        None,
+    ) {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::debug!(target: "thegn::db", dispatch_id = id, "rolled-back dispatch already advanced; status preserved");
+        }
+        Err(error) => {
+            tracing::warn!(target: "thegn::db", %error, dispatch_id = id, "could not retire a rolled-back agent dispatch");
+        }
+    }
+}
+
+/// Undo the roster and link rows a dispatch wrote before its checkout was
+/// rolled back. A still-`queued` row would hold an active roster slot for a
+/// worktree that no longer exists, and a newly inserted link would badge a
+/// deleted path. Existing or concurrently replaced links are preserved.
+fn retire_rolled_back_dispatch(
+    db: &thegn_core::db::Db,
+    dispatch_id: Option<i64>,
+    worktree: &str,
+    issue_id: &str,
+    link_inserted: bool,
+) {
+    retire_dispatch_after_rollback(db, dispatch_id);
+    if !link_inserted {
+        return;
+    }
+    match db.unlink_issue_ref_if_matches(worktree, issue_id, None) {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::debug!(target: "thegn::db", "rolled-back issue link changed; preserved");
+        }
+        Err(error) => {
+            tracing::warn!(target: "thegn::db", %error, "could not unlink a rolled-back agent dispatch");
+        }
     }
 }
 

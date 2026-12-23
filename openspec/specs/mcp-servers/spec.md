@@ -17,15 +17,23 @@ settings can consume.
 
 #### Scenario: A declared server appears in the settings block
 
-- **WHEN** a `[mcp_servers.<name>]` is configured and the settings block is built
+- **WHEN** a `[mcp_servers.<name>]` is configured with a launch command and the
+  settings block is built
 - **THEN** the block contains an `<name>` entry with its command, args, and env
+
+#### Scenario: Arguments are never promoted to the program
+
+- **WHEN** a `[mcp_servers.<name>]` declares `args` but no `command`
+- **THEN** the settings block omits it and the proxy withholds it, rather than
+  launching its first argument as the program
 
 ### Requirement: MCP server binaries are acquired via the resolver, grant-checked
 
 thegn SHALL acquire a declared server's binary through the shared managed-tool
 resolver only when the server's declared grants permit that acquisition, and MUST
 otherwise refuse with a clear message naming the missing grant. This applies when
-a server specifies an acquisition `source` (npm / cargo / github-release). An
+a server specifies an acquisition `source` (npm or cargo; a GitHub-release
+source is not declarable for MCP servers). An
 optional `source.bin` SHALL select the installed executable; when omitted or
 blank, it defaults to the `[mcp_servers.<name>]` key. The effective value MUST
 be one filename, and installed-binary currentness checks MUST use that value.
@@ -139,13 +147,19 @@ for a given context MUST cause the server to be withheld from that context
 
 `thegn mcp preset list` SHALL enumerate presets embedded with the binary and
 `thegn mcp preset show <name>` SHALL print a vetted `[mcp_servers.<name>]`
-block — pinned acquisition `source`, least-privilege `grants`, a default
-`proxy` exposure, and a comment noting external requirements (API keys,
-container runtime). `--write` MUST append the printed block to the user config
-only after printing it; presets MUST never modify config otherwise. The
-curated set SHALL include memory-category presets, of which at least one MUST
-be fully local (no API key, no network at runtime), and presets are references
-— thegn MUST NOT bundle, vendor, or hard-depend on any preset's software.
+block — a launch command whose package spec pins an exact version (or a
+`source` acquisition pinned to an exact version), least-privilege `grants`, a
+default `proxy` exposure, and a comment noting external requirements (API keys,
+container runtime). Pinning the top-level package binds the package name and
+version; it does not claim to pin transitive dependency resolution, which
+follows the package manifest's own constraints. A preset declaring
+`scope = "workspace"` MUST provide enforced per-workspace isolation rather
+than relying only on a placeholder-expanded default. `--write` MUST append the
+printed block to the user config only after printing it; presets MUST never
+modify config otherwise. The curated set SHALL include memory-category presets,
+of which at least one MUST be fully local (no API key, no network at runtime),
+and presets are references — thegn MUST NOT bundle, vendor, or hard-depend on
+any preset's software.
 
 #### Scenario: Preset is print-first
 
@@ -211,6 +225,29 @@ SHALL return JSON-RPC `-32601`; known tools hidden by policy SHALL return
 - **WHEN** the server waits on or snapshots a session outside its resolved
   worktree
 - **THEN** the request is denied before reading session output
+
+#### Scenario: Workspace overlay clamps the MCP serve scopes
+
+- **WHEN** the global `[mcp.serve]` ceiling grants `read` and `write`, and the
+  startup worktree's trusted `[workspace.<slug>.mcp_serve]` grants only `read`
+- **THEN** `thegn mcp serve` exposes only read-scope state tools, with the
+  workspace overlay as the reported clamp
+
+#### Scenario: Workspace ceiling follows the verified checkout identity
+
+- **WHEN** a trusted workspace binding names a checkout root and the server
+  starts from a linked worktree, a checkout with a separate Git directory, or
+  an alias path to that checkout
+- **THEN** the binding still clamps the effective scopes, and a refused overlay
+  or an unverifiable checkout identity fails closed rather than retaining a
+  wider grant
+
+#### Scenario: Absent workspace scope field keeps the default grant
+
+- **WHEN** a workspace block has no `mcp_serve.scopes` field and no other level
+  configures a ceiling
+- **THEN** the effective grant remains the built-in read-only default rather
+  than being disabled by an unbound legacy block
 
 #### Scenario: State output is redacted and bounded
 

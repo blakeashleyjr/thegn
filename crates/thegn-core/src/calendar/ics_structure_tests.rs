@@ -467,7 +467,10 @@ END:VCALENDAR";
         NaiveDate::from_ymd_opt(2026, 10, 12).unwrap(),
         NaiveDate::from_ymd_opt(2026, 10, 12).unwrap(),
     );
-    assert!(events.is_empty());
+    // Admitted on its RECURRENCE-ID: the cancelled override is what keeps the
+    // master's 12 Oct occurrence out of the expansion.
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].status, EventStatus::Cancelled);
     assert_eq!(report.cancellations().len(), 1);
     assert_eq!(report.cancellations()[0].sequence, Some(4));
     assert_eq!(

@@ -222,7 +222,9 @@ pub fn build(
                 };
                 MetricRow {
                     name: pad_to(&metric_name(w), name_w),
-                    pct: format!("{:>3.0}%", w.used_percent.clamp(0.0, 100.0)),
+                    // `abs` after the clamp: a reported `-0.0` survives
+                    // `clamp` and would render as `" -0%"`.
+                    pct: format!("{:>3.0}%", w.used_percent.clamp(0.0, 100.0).abs()),
                     used_percent: w.used_percent,
                     frac: usage::used_frac(w.used_percent),
                     tone: usage::tone_at(w.used_percent, opts.warn_percent, opts.crit_percent),
@@ -294,10 +296,25 @@ fn reason_text(a: &AccountUsage) -> String {
             "session expired — open Claude in this profile to renew".into()
         }
         UsageReason::SessionExpired => "session expired".into(),
-        UsageReason::RateLimited { retry_after } => format!(
-            "rate-limited, retrying at {}",
-            retry_after.as_deref().unwrap_or("an unknown time")
-        ),
+        UsageReason::RateLimited { retry_after } => {
+            // The gather stores `Retry-After` as delta seconds (`"37"`), not a
+            // clock time, so "retrying at 37" would misread it as a time.
+            let delay = retry_after
+                .as_deref()
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .filter(|secs| *secs >= 0);
+            match delay {
+                Some(0) => "rate-limited, retry now".into(),
+                Some(secs) => format!(
+                    "rate-limited, retry after {}",
+                    usage::fmt_resets_in(Some(secs), 0).unwrap_or_default()
+                ),
+                None => format!(
+                    "rate-limited, retrying at {}",
+                    retry_after.as_deref().unwrap_or("an unknown time")
+                ),
+            }
+        }
         UsageReason::Unreachable if a.provider == "claude" => {
             "can't reach api.anthropic.com".into()
         }
@@ -914,6 +931,43 @@ mod tests {
             assert_eq!(a.tone, None);
             assert_eq!(a.peak_percent, None);
         }
+    }
+
+    #[test]
+    fn rate_limited_delta_seconds_read_as_a_wait_not_a_clock_time() {
+        // The svc stores `Retry-After: 37` as `"37"` (delta seconds). Rendering
+        // it as "retrying at 37" reads as a time of day.
+        let note = |retry_after: Option<&str>| {
+            let account = AccountUsage::unavailable("claude", "Claude", "rate limited")
+                .with_reason(
+                    UsageReason::RateLimited {
+                        retry_after: retry_after.map(str::to_string),
+                    },
+                    "rate limited",
+                );
+            note_for(&account)
+        };
+        assert_eq!(
+            note(Some("37")),
+            "unavailable: rate-limited, retry after 37s"
+        );
+        assert_eq!(
+            note(Some("3600")),
+            "unavailable: rate-limited, retry after 1h 0m"
+        );
+        assert_eq!(note(Some("0")), "unavailable: rate-limited, retry now");
+        assert_eq!(
+            note(None),
+            "unavailable: rate-limited, retrying at an unknown time"
+        );
+    }
+
+    #[test]
+    fn negative_zero_percent_renders_without_a_sign() {
+        // `-0.0` survives `clamp(0.0, 100.0)`; formatted as-is it reads " -0%".
+        let a = acct("a", "a", vec![win("5h", -0.0, Some(300))]);
+        let v = build(&[a], &BTreeMap::new(), &opts(0));
+        assert_eq!(v.accounts[0].rows[0].pct, "  0%");
     }
 
     // --- summary ----------------------------------------------------------------
