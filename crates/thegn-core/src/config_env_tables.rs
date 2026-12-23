@@ -455,6 +455,12 @@ pub struct EnvProviderConfig {
     pub team_id: String,
     /// Vercel only: the project id (`prj_…`). Not secrets.
     pub project_id: String,
+    /// Fly only: the organization slug apps are created in. Empty ⇒ `personal`.
+    pub org: String,
+    /// Fly only: the GraphQL endpoint used for IP allocation. Empty ⇒
+    /// `https://api.fly.io/graphql`. Receives the Fly API token, so it must use
+    /// https (plain http only for a loopback host).
+    pub graphql_url: String,
     /// Vercel and Sprites: which model credential reaches the sandbox; default
     /// none. `upload` copies the claude/codex login into the sandbox's tmpfs;
     /// `proxy`/`inject` are refused. Only the user's own config table may set it.
@@ -556,6 +562,8 @@ impl EnvProviderConfig {
             && self.hibernate_idle_secs == 0
             && self.team_id.is_empty()
             && self.project_id.is_empty()
+            && self.org.is_empty()
+            && self.graphql_url.is_empty()
             && self.model_credentials == ModelCredentials::None
             && !self.model_credentials_explicit
             && self.interactive_host_suffixes.is_empty()
@@ -1528,6 +1536,17 @@ mod tests {
             ..Default::default()
         };
         assert!(!e.is_default(), "connect = ssh must not be default");
+    }
+
+    #[test]
+    fn fly_fields_participate_in_is_default() {
+        let mut e = EnvProviderConfig::default();
+        e.org = "acme".into();
+        assert!(!e.is_default(), "org must not be default");
+
+        let mut e = EnvProviderConfig::default();
+        e.graphql_url = "https://gql.example.test/graphql".into();
+        assert!(!e.is_default(), "graphql_url must not be default");
     }
 
     #[test]
