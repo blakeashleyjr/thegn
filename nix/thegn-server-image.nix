@@ -13,10 +13,22 @@
 }: let
   uid = "1000";
   gid = "1000";
+  runtimeDir = "/run/user/${uid}";
 
   bridgeAlias = pkgs.runCommand "thegn-server-bridge-alias" {} ''
     mkdir -p $out/bin
     ln -s ${thegnMusl}/bin/thegn $out/bin/thegn-musl
+  '';
+
+  adminWrapper = pkgs.writeShellScriptBin "thegn-admin" ''
+    # Run admin verbs as the server user against the serve daemon's state and socket.
+    if [ "$(${pkgs.coreutils}/bin/id -u)" = ${uid} ]; then
+      exec ${pkgs.coreutils}/bin/env HOME=/data XDG_STATE_HOME=/data \
+        XDG_RUNTIME_DIR=${runtimeDir} ${thegn}/bin/thegn "$@"
+    fi
+    exec ${pkgs.su-exec}/bin/su-exec ${uid}:${gid} ${pkgs.coreutils}/bin/env \
+      HOME=/data XDG_STATE_HOME=/data XDG_RUNTIME_DIR=${runtimeDir} \
+      ${thegn}/bin/thegn "$@"
   '';
 
   runtimeEnv = pkgs.buildEnv {
@@ -24,6 +36,7 @@
     paths = [
       thegn
       bridgeAlias
+      adminWrapper
       pkgs.git
       pkgs.gh
       pkgs.openssh
@@ -52,12 +65,18 @@
   entrypoint = pkgs.writeShellScript "thegn-server-entrypoint" ''
     set -eu
     mkdir -p /data
-    runtime_dir="$(mktemp -d /tmp/thegn-runtime.XXXXXXXX)"
+    runtime_dir=${runtimeDir}
+    mkdir -p "$runtime_dir"
     chown ${uid}:${gid} "$runtime_dir"
     chmod 0700 "$runtime_dir"
+    for sock in "$runtime_dir"/thegn/*/daemon.sock; do
+      [ -S "$sock" ] || continue
+      rm -f -- "$sock"
+    done
     export HOME=/data
     export XDG_STATE_HOME=/data
     export XDG_RUNTIME_DIR="$runtime_dir"
+    export THEGN_ADMIN_WRAPPER=/bin/thegn-admin
     export THEGN_BRIDGE_BINARY=/bin/thegn-musl
     # The bundle in this image is only a fallback: `thegn serve` uses it when
     # `serve.browser_bundle_dir` (config or THEGN_SERVE_BROWSER_BUNDLE_DIR) is
@@ -78,6 +97,7 @@ in
     ];
     fakeRootCommands = ''
       mkdir -p ./data ./tmp
+      mkdir -p ./run/user
       chmod 1777 ./tmp
       chown ${uid}:${gid} ./data
     '';
@@ -87,6 +107,7 @@ in
       Env = [
         "HOME=/data"
         "USER=thegn"
+        "THEGN_ADMIN_WRAPPER=/bin/thegn-admin"
         "PATH=/bin:/usr/bin"
         "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
       ];

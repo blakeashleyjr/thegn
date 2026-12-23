@@ -6,12 +6,13 @@ version="$(cd "$root" && python3 -c 'import pathlib, tomllib; print(tomllib.load
 image="thegn-server:$version"
 container="thegn-server-smoke-$$"
 failure_container="thegn-server-failure-$$"
+second_container="thegn-server-second-$$"
 data="$(mktemp -d)"
 logs="$(mktemp)"
 image_loaded=false
 
 cleanup() {
-  podman rm -f "$container" "$failure_container" >/dev/null 2>&1 || true
+  podman rm -f "$container" "$failure_container" "$second_container" >/dev/null 2>&1 || true
   if [ "$image_loaded" = true ]; then
     podman run --rm --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 \
       --entrypoint /bin/sh --mount "type=bind,src=$data,dst=/data" "$image" \
@@ -29,27 +30,28 @@ podman run --detach --name "$container" \
   --userns=keep-id:uid=1000,gid=1000 \
   --mount "type=bind,src=$data,dst=/data" "$image" --bind 127.0.0.1:0 >/dev/null
 
-ready=false
-for _ in $(seq 1 30); do
-  podman logs "$container" >"$logs" 2>&1 || true
-  if grep -q 'thegn control backend listening on' "$logs"; then
-    ready=true
-    break
-  fi
-  state="$(podman inspect --format '{{.State.Status}}' "$container")"
-  if [ "$state" != running ]; then
-    cat "$logs" >&2
-    echo "server image exited before printing its endpoint" >&2
-    exit 1
-  fi
-  sleep 1
-done
-
-if [ "$ready" != true ]; then
+wait_ready() {
+  target="$1"
+  timeout_message="$2"
+  previous="${3:-0}"
+  for _ in $(seq 1 30); do
+    podman logs "$target" >"$logs" 2>&1 || true
+    count="$(grep -c 'thegn control backend listening on' "$logs" || true)"
+    if [ "$count" -gt "$previous" ]; then return 0; fi
+    state="$(podman inspect --format '{{.State.Status}}' "$target")"
+    if [ "$state" != running ]; then
+      cat "$logs" >&2
+      echo "server image exited before printing its endpoint" >&2
+      exit 1
+    fi
+    sleep 1
+  done
   cat "$logs" >&2
-  echo "server image did not print its endpoint before the timeout" >&2
+  echo "$timeout_message" >&2
   exit 1
-fi
+}
+
+wait_ready "$container" "server image did not print its endpoint before the timeout"
 if grep -Eqi 'thegn://|pairing (url|credential)|pair-url' "$logs"; then
   echo "server image printed a startup pairing credential" >&2
   exit 1
@@ -75,7 +77,9 @@ podman exec "$container" /bin/sh -c '
         bridge="$(printf "%s\\n" "$environment" | sed -n "s/^THEGN_BRIDGE_BINARY=//p")"
         [ "$state_home" = /data ]
         [ "$bridge" = /bin/thegn-musl ]
-        [ -n "$runtime_dir" ]
+        [ "$runtime_dir" = /run/user/1000 ]
+        wrapper="$(printf "%s\\n" "$environment" | sed -n "s/^THEGN_ADMIN_WRAPPER=//p")"
+        [ "$wrapper" = /bin/thegn-admin ]
         [ "$(stat -c %a "$runtime_dir")" = 700 ]
         [ "$(stat -c %u "$runtime_dir")" = 1000 ]
         found=true
@@ -85,8 +89,27 @@ podman exec "$container" /bin/sh -c '
   [ "$found" = true ]
   [ -x /bin/thegn ]
   [ -x /bin/thegn-musl ]
+  [ -x /bin/thegn-admin ]
+  set -- /run/user/1000/thegn/*/daemon.sock
+  [ "$#" = 1 ] && [ -S "$1" ]
+  [ "$(stat -c %u "$1")" = 1000 ]
   /bin/thegn-musl --version >/dev/null
 '
+
+podman exec "$container" thegn-admin session list --json >/dev/null || {
+  echo "thegn-admin session list did not reach the serve daemon" >&2; exit 1; }
+if podman exec "$container" thegn-admin info 2>&1 | grep -q 'no daemon?'; then
+  echo "thegn-admin info did not reach the serve daemon" >&2
+  exit 1
+fi
+count="$(podman exec "$container" /bin/sh -c '
+  for command in /proc/[0-9]*/cmdline; do
+    tr "\\000" " " <"$command" 2>/dev/null || true
+    echo
+  done | grep -c -E "/thegn (serve|daemon)( |$)" || true
+')"
+[ "$count" = 1 ] || {
+  echo "admin command started another thegn daemon" >&2; exit 1; }
 
 # stop waits for the supervisor to forward SIGTERM and reap the server cleanly.
 podman stop --time 10 "$container" >/dev/null
@@ -95,6 +118,19 @@ status="$(podman wait "$container")"
   echo "server image returned $status after SIGTERM, expected 0" >&2
   exit 1
 }
+
+podman start "$container" >/dev/null
+wait_ready "$container" "server image did not print its endpoint after restart" 1
+podman kill --signal KILL "$container" >/dev/null
+podman start "$container" >/dev/null
+wait_ready "$container" "server image did not restart over a leftover control socket" 2
+podman exec "$container" thegn-admin session list --json >/dev/null || {
+  echo "thegn-admin session list did not reach the serve daemon" >&2; exit 1; }
+
+podman run --detach --name "$second_container" \
+  --userns=keep-id:uid=1000,gid=1000 \
+  --mount "type=bind,src=$data,dst=/data" "$image" --bind 127.0.0.1:0 >/dev/null
+wait_ready "$second_container" "server image did not start over existing /data"
 
 # A bad serve option reaches the supervised server command and must retain its
 # non-zero CLI exit status through tini and the entrypoint.
