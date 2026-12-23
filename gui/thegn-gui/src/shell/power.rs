@@ -78,6 +78,8 @@ mod linux {
 
     impl PowerSource for SysfsSource {
         fn on_battery(&mut self) -> Option<bool> {
+            // Any discharging system battery counts, even while another one (a
+            // dock battery) charges: erring towards a lower frame rate is cheap.
             let mut result = None;
             for entry in std::fs::read_dir(&self.root).ok()?.flatten() {
                 let supply = entry.path();
@@ -262,7 +264,18 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn sysfs_reads_system_battery_only() {
-        let base = std::env::temp_dir().join(format!("thegn-gui-power-{}", std::process::id()));
+        /// Removes the fixture tree even when an assert fails.
+        struct TempTree(std::path::PathBuf);
+        impl Drop for TempTree {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).ok();
+            }
+        }
+
+        let tree = TempTree(
+            std::env::temp_dir().join(format!("thegn-gui-power-{}", std::process::id())),
+        );
+        let base = &tree.0;
         let read = |case: &str, entry: &str, attrs: &[(&str, &str)]| {
             let root = base.join(case);
             let supply = root.join(entry);
@@ -288,6 +301,5 @@ mod tests {
             linux::SysfsSource::with_root(base.join("missing")).on_battery(),
             None
         );
-        std::fs::remove_dir_all(&base).expect("cleanup");
     }
 }
