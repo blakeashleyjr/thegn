@@ -472,7 +472,9 @@ fn proto_depends_only_on_wire_leaf_deps() {
             dep.as_str(),
             // unicode-width: `theme::agent_glyph` measures glyph cell width
             // (a pure leaf crate with no dependencies of its own).
-            "schemars" | "serde" | "serde_json" | "unicode-width"
+            // base64, url: `control_invite` QR decoding and relay-URL
+            // validation (pure Rust, wasm-clean).
+            "base64" | "schemars" | "serde" | "serde_json" | "unicode-width" | "url"
         )),
         "thegn-proto normal dependencies must stay within the wire leaf set: {deps:?}"
     );

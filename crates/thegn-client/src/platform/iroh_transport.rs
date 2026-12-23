@@ -35,7 +35,7 @@ use crate::error::ClientError;
 use crate::transport::{BoxFuture, HttpRequest, HttpResponse, Transport, WsConnection};
 
 /// The ALPN of the host's control endpoint (`thegn_svc::control::iroh`).
-pub const IROH_CONTROL_ALPN: &[u8] = b"thegn/control/v1";
+pub use thegn_proto::control_invite::CONTROL_ALPN as IROH_CONTROL_ALPN;
 
 /// The `Host` header (and WebSocket URL authority) sent over Iroh. The peer is
 /// named by its endpoint id, not a host name, so this is a fixed label.

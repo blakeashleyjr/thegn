@@ -26,7 +26,7 @@ use super::http::{ControlState, router};
 use super::promotion::IrohPromotion;
 use crate::ipc::{IpcConnectInfo, PeerIdentity};
 
-pub const CONTROL_ALPN: &[u8] = b"thegn/control/v1";
+pub use thegn_core::control_invite::CONTROL_ALPN;
 const MAX_DIRECT_CONNECTIONS: usize = 32;
 const MAX_BIDI_STREAMS: usize = 64;
 /// Live control connections one remote endpoint id may hold.
@@ -700,6 +700,15 @@ mod tests {
     use axum::serve::Listener;
     use std::future::Future;
     use tokio::io::AsyncWriteExt;
+
+    /// The listener, the daemon-side client and the invitation module name one
+    /// ALPN; a drifted copy would make every Iroh dial fail its handshake.
+    #[test]
+    fn control_alpn_constants_are_one_value() {
+        assert_eq!(CONTROL_ALPN, b"thegn/control/v1");
+        assert_eq!(CONTROL_ALPN, crate::control::client::IROH_CONTROL_ALPN);
+        assert_eq!(CONTROL_ALPN, thegn_core::control_invite::CONTROL_ALPN);
+    }
 
     /// After the accept task is gone (endpoint closed), `accept` must park
     /// rather than spin a timer: count how often the future is polled across

@@ -14,6 +14,7 @@ pub mod caps;
 pub mod control;
 pub mod control_dto;
 pub mod control_error;
+pub mod control_invite;
 pub mod control_wire;
 pub mod term_snapshot;
 pub mod termcaps;

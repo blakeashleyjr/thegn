@@ -7906,10 +7906,12 @@ dependencies = [
 name = "thegn-proto"
 version = "0.1.0-alpha.183"
 dependencies = [
+ "base64 0.23.1",
  "schemars",
  "serde",
  "serde_json",
  "unicode-width 0.2.3",
+ "url",
 ]
 
 [[package]]

@@ -98,11 +98,11 @@ The pairing code is a redeemable secret. Anyone who copies the QR image or its
 text can redeem it until it is used or expires. Keep the QR image and its text
 private, and do not paste them into chat or logs. Debug output redacts the code.
 
-<!-- proof: format and fields: source, not a test: crates/thegn-core/src/control_invite.rs Invitation;
-thegn_core::control_invite::tests::qr_text_form_round_trips (QR text round-trips, including padded base64url);
-thegn_core::control_invite::tests::debug_redacts_invitation_code (Debug hides the code while encode still carries it);
-thegn_core::control_invite::tests::generated_invitation_and_qr_text_respect_the_input_limit;
-thegn_core::control_invite::tests::v2_round_trips_relay_urls -->
+<!-- proof: format and fields: source, not a test: crates/thegn-proto/src/control_invite.rs Invitation;
+thegn_proto::control_invite::tests::qr_text_form_round_trips (QR text round-trips, including padded base64url);
+thegn_proto::control_invite::tests::debug_redacts_invitation_code (Debug hides the code while encode still carries it);
+thegn_proto::control_invite::tests::generated_invitation_and_qr_text_respect_the_input_limit;
+thegn_proto::control_invite::tests::v2_round_trips_relay_urls -->
 
 No `thegn pair` verb issues a phone pairing QR code yet. The invitation format
 above is defined, and `thegn pair direct new` writes an invitation file that
