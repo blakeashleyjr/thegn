@@ -272,10 +272,11 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
 /// Routes that sit outside the capability catalog (THE-3969): `(method, path,
 /// request, response)`. `/v1/events/sse` is a second path of the
 /// `events.subscribe` capability, so it has no `API_CALLS` row of its own.
-/// Cells follow the same rules as [`ROUTE_TYPES`]; the HTML pages and the
-/// event stream have no JSON body, so they are `—`.
+/// Cells follow the same rules as [`ROUTE_TYPES`]; the pairing HTML page and
+/// the event stream have no JSON body, so they are `—`. `/health` replies
+/// with `{"ok": true}`.
 pub static PUBLIC_ROUTES: &[(&str, &str, &str, &str)] = &[
-    ("GET", "/health", "—", "—"),
+    ("GET", "/health", "—", "{ok}"),
     ("GET", "/pair", "—", "—"),
     ("POST", "/v1/pair", "PairBody", "PairReply"),
     ("GET", "/v1/events/sse", "EventsQuery", "—"),
@@ -399,7 +400,7 @@ mod tests {
     /// Shrink-only ratchet (THE-3969): replacing an inline shape with a named
     /// wire type lowers the count, so lower this pin in the same change. A new
     /// inline string raises the count and fails the test: add a DTO instead.
-    const INLINE_SHAPE_PIN: usize = 116;
+    const INLINE_SHAPE_PIN: usize = 112;
 
     #[test]
     fn inline_shape_count_is_pinned_and_shrink_only() {

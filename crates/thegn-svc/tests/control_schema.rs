@@ -250,9 +250,9 @@ fn wire_schema() -> serde_json::Value {
     // Join each route to its request and reply types from `ROUTE_TYPES` (THE-3969):
     // a `$ref` into `types`/`definitions`, `{"inline": shape}` for an ad-hoc JSON
     // shape, or an explicit `null` when the route has no body.
-    let cell = |cell: &str| {
-        route_types::cell_schema(cell, &props, definitions_map)
-            .unwrap_or_else(|| panic!("route type `{cell}` is not in the wire schema"))
+    let cell = |text: &str| {
+        route_types::cell_schema(text, &props, definitions_map)
+            .unwrap_or_else(|| panic!("route type `{text}` is not in the wire schema"))
     };
     let routes: Vec<serde_json::Value> = routes::API_CALLS
         .iter()
@@ -285,7 +285,7 @@ fn wire_schema() -> serde_json::Value {
         "version": "1",
         "routes": routes,
         "public": public,
-        "types": serde_json::Value::Object(props.clone()),
+        "types": serde_json::Value::Object(props),
         "definitions": definitions,
     })
 }
