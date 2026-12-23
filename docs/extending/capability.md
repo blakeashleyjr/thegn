@@ -41,7 +41,7 @@ Every external door projects `thegn_core::capability::CATALOG`
    (`THEGN_UPDATE_SNAPSHOTS=1 cargo test -p thegn-svc --test
 control_schema`). Changes are additive within `/v1` unless an accepted
    compatibility decision removes an operation that never had a success path.
-6. **Scope test** in `control/tests.rs`: under-scoped calls are rejected
+6. **Scope test** in `control/tests/`: under-scoped calls are rejected
    before the API runs.
 7. **Docs**: the route table in `docs/superpowers/specs/control-api.md`.
 8. **GUI action routing**: when a GUI `UiAction` changes daemon state, map it
