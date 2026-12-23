@@ -223,11 +223,15 @@ values do not yet share this lock.
   128-bit random generation suffix, even when captures share a HEAD and second.
   A relative local `dir` resolves against `$XDG_STATE_HOME/thegn`, never the
   working directory; if `XDG_STATE_HOME` is not absolute, the host falls back
-  to `$HOME/.local/state`. Stray non-directory entries in a snapshot prefix
-  (including names that are not valid snapshot IDs) are skipped with a warning;
-  symlinked entries are refused. Before upgrading with an existing relative
-  `dir`, set it to the absolute path of the old store or move that store to the
-  new state-relative location before restarting the host. Otherwise restore
+  to `$HOME/.local/state`. Stray non-directory entries and directories whose
+  names are not valid snapshot IDs in a snapshot prefix are skipped with a
+  warning; symlinked entries are refused. A published local snapshot file
+  remains readable while its only extra link is the exact in-flight publication
+  staging alias (`.tmp-<name>-<32 lowercase hex digits>` in the same directory
+  with the same device and inode); any unrelated hard link is refused. Before
+  upgrading with an existing relative `dir`, set it to the absolute path of
+  the old store or move that store to the new state-relative location before
+  restarting the host. Otherwise restore
   looks for saved IDs under the newly resolved root.
   Snapshot authority keys are versioned and scoped to the controller database
   and canonical repository/worktree paths. Older lossy snapshot prefixes are
