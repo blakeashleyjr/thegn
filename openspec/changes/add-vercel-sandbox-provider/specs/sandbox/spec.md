@@ -53,14 +53,27 @@ Capture-mode exec MUST NOT resume a stopped sandbox; it SHALL exit 75 with
 
 When a detached stream command's log reader is lost before a command exit is
 confirmed, thegn SHALL attempt to kill the command. During Close handling, if
-the log stream is lost or ends before a command exit is confirmed after
-SIGTERM, thegn SHALL attempt SIGKILL.
+the log stream is lost, or ends without a command exit being confirmed after
+SIGTERM, thegn SHALL attempt SIGKILL. A log stream that ends cleanly and whose
+exit wait returns a confirmed status needs no SIGKILL.
 
 #### Scenario: Close races with log loss
 
 - **WHEN** Close sends SIGTERM and the log reader then reports an error or
   closes without an exit frame
 - **THEN** thegn attempts SIGKILL for the detached command
+
+#### Scenario: Clean end after Close with a confirmed exit
+
+- **WHEN** Close sends SIGTERM and the log stream then ends cleanly with an
+  exit wait that confirms a status
+- **THEN** thegn forwards that status and sends no SIGKILL
+
+#### Scenario: Clean end after Close with an unconfirmed exit
+
+- **WHEN** Close sends SIGTERM and the log stream then ends cleanly, but the
+  exit wait fails or returns no status
+- **THEN** thegn forwards the unknown-status sentinel and attempts SIGKILL
 
 ### Requirement: Caps and lifetime stop-then-delete
 
