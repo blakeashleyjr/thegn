@@ -405,28 +405,33 @@ fn usage_sections_width(
         .collect();
     if accounts.is_empty() {
         if !p.accounts.is_empty() {
+            let mut sections = vec![Section::Heading {
+                label: "all accounts hidden — press t to show".into(),
+                note: None,
+            }];
+            if !cfg.allow_network {
+                sections.push(live_consent_hint());
+            }
             return (
-                vec![Section::Heading {
-                    label: "all accounts hidden — press t to show".into(),
-                    note: None,
-                }],
+                sections,
                 Vec::new(),
             );
         }
-        return (
-            vec![Section::Heading {
-                label: if cfg.enabled {
-                    format!(
-                        "No AI accounts found. Searched: {}",
-                        cfg.profile_roots.join(", ")
-                    )
-                } else {
-                    "Usage is off ([usage] enabled)".into()
-                },
-                note: None,
-            }],
-            Vec::new(),
-        );
+        let mut sections = vec![Section::Heading {
+            label: if cfg.enabled {
+                format!(
+                    "No AI accounts found. Searched: {}",
+                    cfg.profile_roots.join(", ")
+                )
+            } else {
+                "Usage is off ([usage] enabled)".into()
+            },
+            note: None,
+        }];
+        if !cfg.allow_network {
+            sections.push(live_consent_hint());
+        }
+        return (sections, Vec::new());
     }
     let now = thegn_core::util::now();
     // Toned against the **caller's** configured thresholds, never the module
@@ -563,16 +568,8 @@ fn usage_sections_width(
             keys: Vec::new(),
         });
     }
-    let claude_accounts: Vec<_> = accounts.iter().filter(|a| a.provider == "claude").collect();
-    if !claude_accounts.is_empty()
-        && claude_accounts
-            .iter()
-            .all(|a| a.reason == UsageReason::ConsentOff)
-    {
-        secs.push(Section::Heading {
-            label: "Live fetch is off. Claude keeps no usage on disk. Press n to allow (sends your saved token to api.anthropic.com)".into(),
-            note: None,
-        });
+    if !cfg.allow_network {
+        secs.push(live_consent_hint());
     }
     secs.push(Section::Table(TableSection {
         header: Vec::new(),
@@ -583,6 +580,13 @@ fn usage_sections_width(
         secs.extend(token_sections(v));
     }
     (secs, actions)
+}
+
+fn live_consent_hint() -> Section {
+    Section::Heading {
+        label: "Live fetch is off. Press n to enable [usage] allow_network for Claude and Antigravity windows (uses saved credentials)".into(),
+        note: None,
+    }
 }
 
 fn compact_text(value: &str, max_chars: usize) -> String {
@@ -830,13 +834,14 @@ mod tests {
             ("CODEX_HOME", isolated_codex_home.to_str().unwrap()),
         ]);
         let cfg = UsageConfig {
-            enabled: true,
             allow_network: false,
             discover_profiles: true,
             profile_roots: Vec::new(),
             providers: vec!["claude".into(), "codex".into()],
             ..UsageConfig::default()
         };
+        assert!(cfg.enabled, "local quota gathering uses the default-enabled tracker");
+        assert!(cfg.statusbar, "the default usage gauge is enabled");
         let accounts = thegn_svc::usage::gather(&cfg);
         assert!(accounts.iter().any(|account| {
             account.provider == "codex"
@@ -886,7 +891,10 @@ mod tests {
 
     #[test]
     fn opening_disabled_usage_renders_off_state_without_scheduling_a_poll() {
-        let cfg = UsageConfig::default();
+        let cfg = UsageConfig {
+            enabled: false,
+            ..UsageConfig::default()
+        };
         let (overlay, schedule_poll) =
             open_usage(&[], &Default::default(), None, None, &cfg, false, 120, 40);
         assert!(!schedule_poll);
@@ -896,6 +904,28 @@ mod tests {
         assert!(matches!(
             &detail.sections[0],
             Section::Heading { label, .. } if label == "Usage is off ([usage] enabled)"
+        ));
+    }
+
+    #[test]
+    fn opening_default_usage_shows_loading_shell_and_schedules_a_poll() {
+        let (overlay, schedule_poll) = open_usage(
+            &[],
+            &Default::default(),
+            None,
+            None,
+            &UsageConfig::default(),
+            false,
+            120,
+            40,
+        );
+        assert!(schedule_poll);
+        let DetailContent::Sections(detail) = overlay.content else {
+            panic!("usage overlay should contain sections");
+        };
+        assert!(matches!(
+            &detail.sections[0],
+            Section::Heading { label, .. } if label == "⠋ gathering usage\u{2026}"
         ));
     }
 
@@ -1027,25 +1057,82 @@ mod tests {
     }
 
     #[test]
-    fn claude_consent_off_collapses_to_one_banner() {
-        let account = AccountUsage::unavailable("claude", "work", "live fetch off")
+    fn live_consent_hint_tracks_configuration_once_and_respects_hidden_accounts() {
+        let hint = "Live fetch is off. Press n to enable [usage] allow_network for Claude and Antigravity windows (uses saved credentials)";
+        let consent_off = AccountUsage::unavailable("antigravity", "personal", "live fetch off")
             .with_reason(UsageReason::ConsentOff, "live fetch off");
-        let (sections, _) = usage_sections(
+        let assert_hint = |sections: &[Section], expected| {
+            let hints: Vec<_> = sections
+                .iter()
+                .filter_map(|section| match section {
+                    Section::Heading { label, .. } if label.starts_with("Live fetch is off.") => {
+                        Some(label.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(hints.len(), expected);
+            if expected == 1 {
+                assert_eq!(hints[0], hint);
+            }
+        };
+        let (antigravity, _) = usage_sections(
             &UsagePayload {
-                accounts: vec![account],
+                accounts: vec![consent_off.clone()],
                 ..Default::default()
             },
             None,
             &cfg(),
         );
-        assert_eq!(sections.iter().filter(|s| matches!(s, Section::Heading { label, .. } if label.starts_with("Live fetch is off."))).count(), 1);
-        assert_eq!(
-            sections
-                .iter()
-                .filter(|s| matches!(s, Section::HeadingToned { label, .. } if label == "› work"))
-                .count(),
-            0
+        assert_hint(&antigravity, 1);
+
+        let local_claude = AccountUsage::ok("claude", "work", None, Vec::new());
+        let (mixed, _) = usage_sections(
+            &UsagePayload {
+                accounts: vec![local_claude, consent_off.clone()],
+                ..Default::default()
+            },
+            None,
+            &cfg(),
         );
+        assert_hint(&mixed, 1);
+
+        let codex = AccountUsage::ok("codex", "local", None, Vec::new());
+        let (codex_only, _) = usage_sections(
+            &UsagePayload {
+                accounts: vec![codex],
+                ..Default::default()
+            },
+            None,
+            &cfg(),
+        );
+        assert_hint(&codex_only, 1);
+        let (empty, _) = usage_sections(&UsagePayload::default(), None, &cfg());
+        assert_hint(&empty, 1);
+
+        let mut network_enabled = cfg();
+        network_enabled.allow_network = true;
+        let (consented, _) = usage_sections(
+            &UsagePayload {
+                accounts: vec![consent_off],
+                ..Default::default()
+            },
+            None,
+            &network_enabled,
+        );
+        assert_hint(&consented, 0);
+
+        let mut hidden = cfg();
+        hidden.hidden = vec!["personal".into()];
+        let (hidden_only, _) = usage_sections(
+            &UsagePayload {
+                accounts: vec![AccountUsage::unavailable("antigravity", "personal", "hidden")],
+                ..Default::default()
+            },
+            None,
+            &hidden,
+        );
+        assert_hint(&hidden_only, 1);
     }
 
     #[test]

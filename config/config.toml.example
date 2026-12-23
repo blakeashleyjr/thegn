@@ -5507,9 +5507,10 @@ vocabulary = []
 # a "resets in …" countdown, modeled on orca. Strictly additive — the AI-free
 # shell never depends on it. It only READS credentials the harnesses already
 # wrote locally; thegn never asks for or stores an API key.
-# Opt in to gathering usage. Off by default, including on the stable channel;
-# while off, no usage polls, transcript scans, or credential reads occur.
-enabled = false
+# Gather local usage by default. Set false to stop all usage polls, transcript
+# scans, and credential reads. Live Claude and Antigravity fetches remain off
+# until allow_network is enabled below.
+enabled = true
 # Allow live fetches for Claude and Antigravity. Claude's /api/oauth/usage is
 # undocumented, and Anthropic documents subscription OAuth for native apps;
 # enabling this sends the saved token to an unsupported third-party endpoint.

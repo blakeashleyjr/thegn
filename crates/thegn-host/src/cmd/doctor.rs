@@ -14502,10 +14502,21 @@ args = ["--verbose"]
     }
 
     #[test]
-    fn default_usage_gauge_is_disabled_without_network_consent() {
+    fn default_usage_gauge_is_local_only_without_network_consent() {
         let cfg = Config::default();
         assert_eq!(
             usage_gauge_json(&cfg),
+            serde_json::json!({
+                "enabled": true,
+                "opted_in": false,
+                "allow_network": false,
+                "readiness": "local_only",
+            })
+        );
+        let mut disabled = Config::default();
+        disabled.usage.enabled = false;
+        assert_eq!(
+            usage_gauge_json(&disabled),
             serde_json::json!({
                 "enabled": false,
                 "opted_in": false,

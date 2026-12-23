@@ -12,10 +12,11 @@ actions: [open-usage]
 thegn can track how much of each AI coding account's rate limit you have spent,
 when it resets, and warn you before you run out. It reads state the harnesses
 already wrote to disk — **thegn never asks for, stores, or transmits an API
-key.** Usage tracking is off by default, including on the stable channel. Set
-`[usage] enabled = true` to opt in; while it is off, thegn does not poll, scan
-transcripts, or read credential files. You can turn it off again with
-`[usage] enabled = false`.
+key.** Usage tracking is on by default, including on the stable channel, and
+uses local-only data until you enable live fetches. Set `[usage] enabled =
+false` to stop all usage polls, transcript scans, and credential reads. With
+`[usage] allow_network = false` (the default), Claude and Antigravity live
+windows are unavailable; the Usage overlay explains how to enable them.
 
 Three surfaces show the same data, and the same `[usage] warn_percent` /
 `crit_percent` thresholds colour all three — a window that is amber on the
