@@ -198,7 +198,35 @@ impl App {
 
     // ---- keys -------------------------------------------------------------
 
+    /// Whether an autorepeat of `k` would answer a question a single press is
+    /// for: the pairing question, a dialog's activating key, the Connections
+    /// picker's Enter (its first Enter asks, its second applies), a pull
+    /// request link's Enter (one whose text is not its address asks first), the
+    /// replacement confirmation's Enter and Space. Checked in the order
+    /// `on_key` routes keys.
+    fn repeat_answers_a_question(&self, k: &KeyInput) -> bool {
+        if self.pair.is_some() {
+            return true;
+        }
+        if let Some(d) = &self.dialog {
+            return d.activated_by(k);
+        }
+        match &self.surfaces.overlay {
+            Some(
+                crate::surfaces::Overlay::Bindings(_) | crate::surfaces::Overlay::PullRequest(_),
+            ) => k.key == Some(Key::Enter),
+            Some(crate::surfaces::Overlay::Search(s))
+                if s.mode == crate::surfaces::search::Mode::Confirm =>
+            {
+                matches!(k.key, Some(Key::Enter | Key::Char(' ')))
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn on_key(&mut self, mut k: KeyInput, fx: &mut Vec<Effect>) {
+        // Taken before anything can return, so it never marks a later key.
+        let repeat = std::mem::take(&mut self.key_repeat);
         self.mods = k.mods;
         #[cfg(target_os = "macos")]
         let option_text = !self.prefs().option_as_meta
@@ -237,6 +265,11 @@ impl App {
         // deadline but before that timer event, so expire synchronously before
         // trying either matcher.
         self.expire_input(self.now);
+        // A held key repeats: text and terminal input want that, but a question
+        // answered by one press must not be answered again by the repeat.
+        if repeat && self.repeat_answers_a_question(&k) {
+            return;
+        }
         // A pending pairing question takes every key.
         if self.pair.is_some() {
             self.pair_key(&k, fx);

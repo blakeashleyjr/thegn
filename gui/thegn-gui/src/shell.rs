@@ -1855,9 +1855,15 @@ impl Shell {
         }
     }
 
+    /// Hand the app a key press the chord gate just released.
+    fn gated_key(&mut self, k: crate::app::KeyInput, event_loop: &ActiveEventLoop) {
+        self.app.set_key_repeat(self.keys.released_repeat());
+        self.update(UiEvent::Key(k), event_loop);
+    }
+
     fn flush_key(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(k) = self.keys.flush() {
-            self.update(UiEvent::Key(k), event_loop);
+            self.gated_key(k, event_loop);
         }
     }
 
@@ -2392,7 +2398,7 @@ impl ApplicationHandler<UserEvent> for Shell {
                 let ready = self.keys.on_modifiers(keys::mods(m.state()));
                 self.app.set_mods(self.keys.mods());
                 if let Some(k) = ready {
-                    self.update(UiEvent::Key(k), event_loop);
+                    self.gated_key(k, event_loop);
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -2402,7 +2408,7 @@ impl ApplicationHandler<UserEvent> for Shell {
                     self.core.key_pressed(Instant::now());
                 }
                 if let Some(k) = keys::gate_key(&mut self.keys, &event) {
-                    self.update(UiEvent::Key(k), event_loop);
+                    self.gated_key(k, event_loop);
                 }
                 self.app.set_mods(self.keys.mods());
             }

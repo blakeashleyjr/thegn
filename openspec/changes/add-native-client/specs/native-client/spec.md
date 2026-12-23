@@ -247,6 +247,27 @@ method SHALL be delivered as committed text.
 - **THEN** the client sends one paste message and the daemon wraps the text in
   the bracketed-paste markers
 
+### Requirement: Held keys autorepeat except on confirmations
+
+The graphical client SHALL deliver a held key's autorepeats like any other
+press, so terminal panes and text fields receive every one. An autorepeat MUST
+NOT answer a question that a single press answers: the pairing question, a
+dialog's button, toggle or choice, a Connections access control, a pull request
+link, or the replacement confirmation. The question SHALL stay open, unchanged, until a
+fresh press answers it.
+
+#### Scenario: A key held over a terminal pane
+
+- **WHEN** the user holds Backspace while a terminal pane is focused
+- **THEN** the press and each autorepeat send input to the attached program
+
+#### Scenario: Enter held on a Connections access control
+
+- **WHEN** the user holds Enter on an access control
+- **THEN** the first press shows the confirmation and its autorepeats neither
+  apply nor withdraw it
+- **AND** a second, separate press of Enter applies it once
+
 ### Requirement: The graphical client supports editor input modes
 
 The graphical client SHALL support Normal, Vim normal, Vim insert and Emacs

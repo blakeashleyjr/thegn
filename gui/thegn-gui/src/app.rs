@@ -643,6 +643,9 @@ pub struct App {
     pointer: (f32, f32),
     cursor: CursorKind,
     mods: Mods,
+    /// The next key event is an autorepeat (set by the shell, consumed by
+    /// `on_key`).
+    key_repeat: bool,
     input: input::InputState,
     damage: Damage,
     urgent: bool,
@@ -841,6 +844,7 @@ impl App {
             pointer: (-1.0, -1.0),
             cursor: CursorKind::Default,
             mods: Mods::NONE,
+            key_repeat: false,
             input: input::InputState::default(),
             damage: Damage {
                 full: true,
@@ -1776,6 +1780,12 @@ impl App {
     /// Track modifiers (the shell reports changes).
     pub fn set_mods(&mut self, mods: Mods) {
         self.mods = mods;
+    }
+
+    /// Mark the next key event as a held key's autorepeat (the shell reports
+    /// it).
+    pub fn set_key_repeat(&mut self, repeat: bool) {
+        self.key_repeat = repeat;
     }
 
     fn collect_output(&mut self, now: Instant) {

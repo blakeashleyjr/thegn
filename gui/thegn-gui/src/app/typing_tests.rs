@@ -2853,7 +2853,18 @@ fn replacement_requires_preview_then_explicit_apply_confirmation() {
     };
     assert_eq!(state.mode, crate::surfaces::search::Mode::Confirm);
     assert!(!state.confirm_apply, "Cancel is the default");
+    // The Enter that asked is still held: it answers nothing, either way.
+    let confirming = |a: &App| match a.surfaces.overlay.as_ref() {
+        Some(Overlay::Search(s)) => s.mode == crate::surfaces::search::Mode::Confirm,
+        _ => false,
+    };
+    a.set_key_repeat(true);
+    let fx = feed(&mut a, &chord(Key::Enter, Mods::NONE));
+    assert!(nets(&fx).is_empty() && confirming(&a), "{fx:?}");
     feed(&mut a, &chord(Key::Right, Mods::NONE));
+    a.set_key_repeat(true);
+    let fx = feed(&mut a, &chord(Key::Enter, Mods::NONE));
+    assert!(nets(&fx).is_empty() && confirming(&a), "{fx:?}");
     let fx = feed(&mut a, &chord(Key::Enter, Mods::NONE));
     assert!(nets(&fx).iter().any(|cmd| matches!(cmd, NetCmd::SearchReplace { body, .. } if body.plan_id.as_deref() == Some("guarded-plan"))));
 }

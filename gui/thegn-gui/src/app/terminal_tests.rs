@@ -93,6 +93,25 @@ fn inputs(fx: &[Effect]) -> usize {
         .count()
 }
 
+#[test]
+fn a_held_key_repeats_into_the_focused_pane() {
+    let (mut a, _) = shell();
+    let backspace = || {
+        UiEvent::Key(KeyInput {
+            key: Some(Key::Backspace),
+            text: None,
+            mods: Mods::NONE,
+        })
+    };
+    for press in [&backspace as &dyn Fn() -> UiEvent, &|| key('j', Mods::NONE)] {
+        assert_eq!(inputs(&a.update(press())), 1);
+        for _ in 0..2 {
+            a.set_key_repeat(true);
+            assert_eq!(inputs(&a.update(press())), 1);
+        }
+    }
+}
+
 fn wrote(fx: &[Effect]) -> Option<&str> {
     fx.iter().find_map(|e| {
         if let Effect::WriteClipboard(t) = e {

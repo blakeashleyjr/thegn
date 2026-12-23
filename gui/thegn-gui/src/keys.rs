@@ -407,6 +407,10 @@ pub struct ChordGate {
     reported: Mods,
     held: Held,
     pending: Option<KeyFact>,
+    /// The pending press is an autorepeat.
+    pending_repeat: bool,
+    /// The press most recently released by `flush` was an autorepeat.
+    released_repeat: bool,
     policy: KeyPolicy,
 }
 
@@ -482,10 +486,25 @@ impl ChordGate {
         modifier: Option<ModKey>,
         pressed: bool,
     ) -> Option<KeyInput> {
+        self.on_key_event(fact, modifier, pressed, false)
+    }
+
+    /// A key event, with whether the platform reported it as an autorepeat.
+    /// Otherwise the same as [`ChordGate::on_key`].
+    pub fn on_key_event(
+        &mut self,
+        fact: KeyFact,
+        modifier: Option<ModKey>,
+        pressed: bool,
+        repeat: bool,
+    ) -> Option<KeyInput> {
         let ready = self.flush();
         match (modifier, pressed) {
             (Some(m), down) => self.held.set(m, down),
-            (None, true) => self.pending = Some(fact),
+            (None, true) => {
+                self.pending = Some(fact);
+                self.pending_repeat = repeat;
+            }
             (None, false) => {}
         }
         ready
@@ -493,8 +512,15 @@ impl ChordGate {
 
     /// Release the pending key press, if any.
     pub fn flush(&mut self) -> Option<KeyInput> {
-        let ms = self.mod_state();
-        self.pending.take().map(|f| resolve(&f, ms, self.policy))
+        let fact = self.pending.take()?;
+        self.released_repeat = std::mem::take(&mut self.pending_repeat);
+        Some(resolve(&fact, self.mod_state(), self.policy))
+    }
+
+    /// Whether the key press last released (by `on_key`, `on_modifiers` or
+    /// `flush`) was an autorepeat.
+    pub fn released_repeat(&self) -> bool {
+        self.released_repeat
     }
 
     /// Forget everything (focus lost). The policy survives.
@@ -506,20 +532,20 @@ impl ChordGate {
     }
 }
 
-/// Feed a winit key event through `gate`.
+/// Feed a winit key event through `gate`. Autorepeats pass through like any
+/// press; [`ChordGate::released_repeat`] marks them, and the app decides where
+/// they are ignored.
 pub fn gate_key(gate: &mut ChordGate, ev: &KeyEvent) -> Option<KeyInput> {
-    if ev.repeat {
-        return None;
-    }
     let physical = match ev.physical_key {
         PhysicalKey::Code(c) => Some(c),
         PhysicalKey::Unidentified(_) => None,
     };
     let fact = key_fact(&ev.logical_key, ev.location, ev.text.as_deref(), physical);
-    gate.on_key(
+    gate.on_key_event(
         fact,
         modifier_key(&ev.logical_key, ev.location),
         ev.state == ElementState::Pressed,
+        ev.repeat,
     )
 }
 
