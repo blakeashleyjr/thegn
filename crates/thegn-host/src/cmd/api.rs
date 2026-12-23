@@ -28,7 +28,7 @@ use thegn_svc::control::routes::api_call_for;
 /// The machine-readable coverage document is a local diagnostic contract,
 /// separate from the control wire schema. Increment it when its JSON shape
 /// changes incompatibly; additive keys do not bump it.
-pub(crate) const COVERAGE_SCHEMA_VERSION: u32 = 1;
+pub(crate) const COVERAGE_SCHEMA_VERSION: u32 = 2;
 
 /// The committed wire schema — embedded so `schema` needs no checkout.
 const CONTROL_SCHEMA: &str = include_str!("../../../../docs/api/control-v1.json");

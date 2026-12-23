@@ -1,58 +1,21 @@
 Verdict: partial
 
-Nothing was compiled or tested (no cargo/just allowed). The change is complete in intent but unverified.
+Fix pass for THE-3967. Nothing was built or run; the ratchet script and cargo gates were not run (the compound shell command was refused in this session).
 
-## Per-file changes
+## Changes by review item
 
-- Deleted: `crates/thegn-svc/src/control/grpc.rs`, `crates/thegn-svc/proto/.../control.proto`, `crates/thegn-svc/build.rs`, `docs/api/grpc.md`.
-- `crates/thegn-proto/src/capability.rs`: removed `Surface::Grpc`; bits renumbered Http=1, Cli=2, Mcp=4, Plugin=8; `ALL`/`OPERATOR`/`STREAMING` recomputed; grpc rows removed from `SURFACE_GAPS` and `GAP_DISPOSITIONS`; tests updated.
-- `crates/thegn-host/src/cmd/api.rs`: dropped the gRPC ledger (coverage column) and doc mention. `COVERAGE_SCHEMA_VERSION` not bumped.
-- `crates/thegn-host/src/daemon/mod.rs`: removed `GrpcControl` and tonic `Routes` merges; listening banner no longer says gRPC; tests rewritten, with a `#[cfg(unix)]` `legacy_grpc_fallback` helper emulating the old tonic fallback.
-- `crates/thegn-svc/src/control/{http,mod,routes,auth,stream_guard,open_fields}.rs`: removed the grpc module, the grpc content-type branch in `normalize_http_rejection`, and comments.
-- `crates/thegn-svc/src/control/tests.rs`: removed about 45 gRPC tests and helpers; added `route_to_host_token_is_refused_on_session_verbs` (HTTP twin).
-- `crates/thegn-core/src/config_daemon.rs`: removed `ServeTransportPolicy::grpc_scheme()`.
-- `crates/thegn-host/src/cmd/doctor.rs`: removed the `"grpc"` JSON key and its asserts.
-- `crates/thegn-host/src/main.rs`: doc text.
-- `crates/thegn-host/tests/serve_iroh_relay_process.rs`: removed `grpc_me`, `assert_grpc_refused` and `stolen_device_bearer_is_refused_on_grpc`; `bound_peer_remains_usable_over_iroh_http` now uses HTTP over Iroh.
-- `crates/thegn-host/tests/static_commands_process.rs`: coverage expects 4 surfaces.
-- Manifests: `thegn-svc` and `thegn-host` Cargo.toml (no tonic/prost/feature), root `Cargo.toml` (tonic* removed; `prost`/`protox` kept for thegn-cas and thegn-guest-proto), `justfile` (check-features).
-- Ratchets: `surface-gaps`, `control-locality`, `ignored-result`, `network-dependency`; `docs/api/surface-gaps.md`; `THIRD_PARTY_NOTICES.md`; `test/mutating-verbs.tsv`; `config/config.toml.example`.
-- Docs: `docs/help/{cli,daemon-and-sessions,merge-queue,device-pairing-security}.md`, `docs/cli.md`, `docs/extending/{control-api,capability}.md`, `DEVELOPMENT.md`, `CONTRIBUTING.md`.
-- OpenSpec: `control-plane/spec.md` (gRPC coverage requirement replaced by "The gRPC transport is retired"; other wording de-gRPC'd) and `capability-catalog/spec.md`.
+1. `crates/thegn-svc/tests/control_schema.rs`: removed the two `include_str!` proto assertions; HTTP/schema assertions and test names kept.
+2. `docs/superpowers/specs/control-api.md`: removed `grpc` from every Routes-table Surfaces cell (hand edit; column padding is now ragged, but `generated_routes_table_matches_the_committed_doc` normalizes cells). Rewrote the transport bullet, transport-mode table, revocation, pending-approval, event-filter, attach, bounds, git-commit and idempotency prose. `control-transport-security.md` and `docs/ARCHITECTURE.md` lost their gRPC/`grpcs`/`GRPC_CAPS` wording. **Still needed at the gate:** regenerate with `THEGN_UPDATE_SNAPSHOTS=1 cargo test -p thegn-svc control::route_docs` to confirm the table is byte-exact.
+3. prost: `openspec/specs/control-plane/spec.md` now states that CAS's own `prost` use is outside this retirement and needs a separate owner-approved change. **Open:** the original criterion "host builds without tonic and prost" is not met (thegn-cas requires prost). The owner must explicitly accept this correction; I did not change CAS.
+4. control-plane spec: wait now requires an explicit `condition.kind` (missing/empty/unknown rejected); split `dir` defaults to `right` only when omitted, empty/unknown rejected. No code change.
+5. Reconciled `platform-portability` (dropped `control-grpc`; the rot scenario now names `profiling`), `terminal-search`, `container-management`, `model-proxy`, `issue-tracking`, `pr-queue` and `openspec/config.yaml`.
+6. `crates/thegn-host/src/cmd/api.rs`: `COVERAGE_SCHEMA_VERSION` 1 -> 2. `static_commands_process.rs` now asserts `schema_version == 2` next to the existing four-surface-name check.
+7. `crates/thegn-host/src/daemon/mod.rs`: new test `retired_grpc_service_is_refused_on_unix_and_tcp_listeners` sends a raw `application/grpc` POST with an empty frame to `/thegn.control.v1.Control/Me` over a Unix and a TCP `axum::serve`, with and without the browser bundle, via `with_browser_bundle` + `normalize_assembled_router`. It asserts an HTTP/1.1 4xx and no `grpc-status` or `application/grpc` content type. The legacy-daemon fallback simulation is kept. The Iroh test is unchanged.
+8. **Outstanding (coordinator):** regenerate `Cargo.lock`, reconcile `test/network-dependency-ratchet.txt`, regenerate `THIRD_PARTY_NOTICES.md`, check the duplicate-crate baseline (`prettyplease`, `itertools`).
+9. **Outstanding (fold):** no OpenSpec change directory, `delivery/index.json` or `delivery/issues.json` entry for THE-3967 was created; the unverified gates above should be recorded there.
+10. Nits: `docs/extending/capability.md` now says four per-surface tests. Not done: stale "gRPC projection queued" comments in `crates/thegn-proto/src/capability.rs` and gRPC mentions in `control.rs`/`control_wire.rs` (comment-only).
 
-## Tests added and what they prove
+## Compile uncertainty
 
-- `route_to_host_token_is_refused_on_session_verbs` (`tests.rs`): a route-to-host token on `/v1/sessions/s1/split` gets 403 with no API calls.
-- `bound_peer_remains_usable_over_iroh_http` (renamed, relay test): a bound Iroh peer still gets 200 on `/v1/me` and `/v1/sessions`.
-- Existing capability tests were adjusted. `static_commands_process` asserts four surfaces.
-
-## Unsure it compiles or is correct
-
-- `Cargo.lock` is not regenerated: tonic and its transitive crates must drop out. I did not edit it.
-- `test/dup-crates-ratchet.txt` likely needs `just ratchet-update`. The prettyplease and itertools entries were tied to `tonic-prost-build`.
-- `test/network-dependency-ratchet.txt`: other tonic-only transitive deps may remain listed.
-- The lint-ratchet one-liner was NOT run (it needs awk and `/tmp` writes, which were blocked). Run it.
-- `daemon/mod.rs`: closure types in `with_browser_bundle` and the `legacy_grpc_fallback` handler types are unchecked. Possible unused-import or dead-code warnings after the removals (clippy `-D warnings`).
-- `tests.rs`: leftover helpers may now be dead code. I checked usage by `rg` only.
-- `docs/help/device-pairing-security.md`: proof markers cite `device_token_from_tcp_is_401` and two sibling tests, which exist.
-- `Surface` bit values changed. Anything persisting or snapshotting raw bits would break; I found none.
-- Doctor JSON lost its `grpc` key. Consumers of that key would break; I found none in the repo.
-
-## Deliberately not done
-
-- `COVERAGE_SCHEMA_VERSION` was not bumped.
-- The legacy-daemon tolerance in `daemon/client.rs::classify_scope_reply` is kept on purpose, so newer clients still handle older tonic-fallback daemons.
-- Remaining "gRPC" wording is comment-only in:
-  - `capability.rs`
-  - `control_wire.rs` (including the test name `grpc_style_filter_validation_...`)
-  - `control.rs`
-  - `control_audit.rs`
-  - `lead_confine.rs`
-  - `ipc.rs`
-  - `control/mod.rs`
-  - `daemon/health.rs`
-- Other openspec specs (terminal-search, model-proxy, container-management, pr-queue and others) and the historical docs (ARCHITECTURE, PORTFOLIO, remote-access-audit, runtime-workers, provider-beam, adr) still mention gRPC.
-- No openspec change delta or delivery index entry was added.
-- `CHANGELOG.md`, `Cargo.lock` and version numbers were untouched, per the brief.
-
-Skipped or unchecked: all builds, tests and ratchets, plus the comment and other-spec sweep listed above.
+- `daemon/mod.rs` new test: assumes `tokio` has `io-util`, `net` (other tests in the crate use both) and that `IpcListener`/`IpcConnectInfo` are used as in the neighbouring test. One line exceeds 100 columns; run rustfmt. POST to the bundle's `ServeDir` is assumed to return a 4xx (likely 405); if it returns something else the assertion text needs adjusting.
+- The routes table was hand-edited, not generated.

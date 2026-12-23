@@ -250,7 +250,7 @@ The externally invokable container operations SHALL be capability-catalog
 rows dispatched through the single scope policy: `containers.list` requiring
 the read scope, `containers.control` (stop/start/restart/logs) requiring the
 write scope, and `containers.prune` (gc and prune, with a dry-run parameter)
-requiring the admin scope. All surfaces (CLI, control API, gRPC, MCP,
+requiring the admin scope. All surfaces (CLI, control API, MCP,
 plugins) MUST route through `required_scope(verb)`; the ownership rule
 applies unchanged on every surface.
 

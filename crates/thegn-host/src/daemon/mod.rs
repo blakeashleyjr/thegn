@@ -3252,6 +3252,84 @@ mod tests {
         assert_eq!(error.code, thegn_svc::control::ControlErrorCode::NotFound);
     }
 
+    /// Retirement regression for THE-3967: the control service no longer
+    /// answers `POST /thegn.control.v1.Control/Me` as gRPC. Over both the Unix
+    /// and TCP listeners, with and without the browser-bundle fallback, the
+    /// request gets an ordinary HTTP error, never a gRPC success or status.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retired_grpc_service_is_refused_on_unix_and_tcp_listeners() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        const REQUEST: &[u8] = b"POST /thegn.control.v1.Control/Me HTTP/1.1\r\n\
+            Host: localhost\r\n\
+            Content-Type: application/grpc\r\n\
+            TE: trailers\r\n\
+            Content-Length: 5\r\n\
+            Connection: close\r\n\r\n\0\0\0\0\0";
+
+        fn assert_plain_http_refusal(label: &str, raw: &[u8]) {
+            let text = String::from_utf8_lossy(raw).to_ascii_lowercase();
+            let status_line = text.lines().next().unwrap_or_default().to_owned();
+            assert!(
+                status_line.starts_with("http/1.1 4"),
+                "{label}: expected an HTTP 4xx refusal, got {status_line:?}"
+            );
+            assert!(
+                !text.contains("grpc-status"),
+                "{label}: the retired service must not answer a gRPC status"
+            );
+            assert!(
+                !text.contains("content-type: application/grpc"),
+                "{label}: the retired service must not answer a gRPC frame"
+            );
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("bundle");
+        std::fs::create_dir(&bundle).unwrap();
+        std::fs::write(bundle.join("index.html"), "browser bundle").unwrap();
+
+        for (name, bundle) in [("plain", None), ("browser bundle", Some(bundle))] {
+            let app = super::with_browser_bundle(axum::Router::new(), bundle);
+            let app = thegn_svc::control::http::normalize_assembled_router(app);
+
+            let socket = temp.path().join(format!("{}.sock", name.replace(' ', "-")));
+            let unix = thegn_svc::ipc::IpcListener::Unix(
+                tokio::net::UnixListener::bind(&socket).unwrap(),
+            );
+            let unix_app = app.clone();
+            let unix_server = tokio::spawn(async move {
+                axum::serve(
+                    unix,
+                    unix_app.into_make_service_with_connect_info::<thegn_svc::ipc::IpcConnectInfo>(),
+                )
+                .await
+                .unwrap();
+            });
+            let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            stream.write_all(REQUEST).await.unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.unwrap();
+            assert_plain_http_refusal(&format!("unix/{name}"), &raw);
+            unix_server.abort();
+            assert!(unix_server.await.unwrap_err().is_cancelled());
+
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            let tcp_server = tokio::spawn(async move {
+                axum::serve(tcp, app).await.unwrap();
+            });
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(REQUEST).await.unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.unwrap();
+            assert_plain_http_refusal(&format!("tcp/{name}"), &raw);
+            tcp_server.abort();
+            assert!(tcp_server.await.unwrap_err().is_cancelled());
+        }
+    }
+
     #[test]
     fn daemon_runtime_uses_the_configured_async_worker_floor() {
         let runtime = super::daemon_runtime().expect("build daemon runtime");

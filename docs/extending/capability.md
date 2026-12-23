@@ -51,6 +51,6 @@ control_schema`). Changes are additive within `/v1` unless an accepted
    `gui/thegn-gui/src/net/`.
 
 **Gates:** `every_verb_has_exactly_one_row`, `admin_caps_never_reach_mcp_or_plugin`,
-`gaps_are_real_and_unique`, the five per-surface `coverage_problems`
+`gaps_are_real_and_unique`, the four per-surface `coverage_problems`
 tests (missing route, stale gap, unknown id all fail),
 `api_calls_mirror_routes`, and the `control_schema` snapshot.

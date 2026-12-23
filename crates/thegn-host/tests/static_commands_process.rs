@@ -122,8 +122,8 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
                 "API coverage JSON must include a non-empty revision"
             );
             assert!(
-                value["schema_version"].is_number(),
-                "API coverage JSON schema_version must be numeric"
+                value["schema_version"].as_u64() == Some(2),
+                "API coverage JSON schema_version must be 2 once the gRPC row is retired"
             );
             let rows = value["surfaces"].as_array().unwrap();
             assert_eq!(

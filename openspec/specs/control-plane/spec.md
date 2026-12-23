@@ -832,7 +832,10 @@ The control API's wire types SHALL derive a JSON schema emitted to `docs/api/con
 
 The daemon SHALL NOT serve a gRPC transport. The catalog SHALL have no gRPC
 surface, `thegn api coverage` SHALL report only the HTTP, CLI, MCP and plugin
-columns, and the build SHALL NOT depend on `tonic`. HTTP over the Unix socket,
+columns, and the build SHALL NOT depend on `tonic`. The `prost` dependency of
+the content-addressed store's own protobuf encoding is not part of this
+transport retirement; dropping it needs a separate owner-approved change.
+HTTP over the Unix socket,
 TCP or Iroh is the one network transport. Every intended catalog capability
 without a surface SHALL appear in `SURFACE_GAPS` with a specific reason and in
 the shrink-only gap ratchet; no unclassified gap is allowed.
@@ -1257,24 +1260,28 @@ busy, an output-match wait MUST consider retained scrollback at registration
 time, and no state transition may be lost between a waiter's registration and
 its first level probe.
 
-The HTTP wait verb SHALL treat an empty `condition_kind` as `exited` and
-reject any other unrecognized value as invalid. The HTTP split verb
-SHALL accept only `right` or `down` for `dir` (empty means `right`),
-require a live target session, and inherit the target's worktree, cwd, rows,
-and columns when the request leaves those fields empty or zero.
+The HTTP wait verb SHALL require an explicit `condition` object whose `kind`
+is one of `exited`, `idle`, `blocked`, `done` or `output_matches`, and SHALL
+reject a missing or unrecognized `kind` as invalid. The HTTP split verb
+SHALL accept only `right` or `down` for `dir` (an omitted `dir` means
+`right`; an empty or unknown string is rejected), require a live target
+session, and inherit the target's worktree, cwd, rows, and columns when the
+request leaves those fields empty or zero.
 
-#### Scenario: Wait defaults and rejects unknown kinds
+#### Scenario: Wait requires an explicit kind
 
-- **WHEN** a caller sends an empty `condition_kind` to wait
-- **THEN** the request waits for `exited`, while an unrecognized kind is
-  rejected as invalid
+- **WHEN** a caller sends a wait request with a missing, empty or unknown
+  `condition.kind`
+- **THEN** the request is rejected as invalid, while an explicit `exited` kind
+  waits for the session to exit
 
 #### Scenario: Split validates and inherits its live target
 
-- **WHEN** a caller splits a live session with an empty direction, cwd, and
+- **WHEN** a caller splits a live session with `dir` omitted, an empty cwd, and
   zero rows and columns
 - **THEN** the split uses `right` and inherits the target's worktree, cwd, and
-  geometry, while an invalid direction or non-live target is rejected
+  geometry, while an empty or unknown `dir` string or a non-live target is
+  rejected
 
 #### Scenario: A split stays in a remote worktree
 
