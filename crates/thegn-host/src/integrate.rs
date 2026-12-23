@@ -1685,18 +1685,35 @@ pub fn main_checkout(start: &Path) -> Option<PathBuf> {
     )
 }
 
+/// Why `root`'s effective merge-queue policy refuses queue work: a refused
+/// (ambiguous) trusted overlay, or a repo-resolved `merge_queue.enabled = false`.
+/// Used by every entry point, including the shared fold and queue-aware land
+/// paths so a failed preliminary checkout lookup cannot fail open.
+pub(crate) fn repo_queue_refusal(cfg: &thegn_core::config::Config, root: &Path) -> Option<String> {
+    if let Some(refusal) = cfg.workspace_overlay_refusal(root) {
+        return Some(format!("{}: {refusal}", root.display()));
+    }
+    (!cfg.repo_merge_queue(root).enabled).then(|| {
+        format!(
+            "Merge queue disabled for {} by its [project.*.merge_queue] block",
+            root.display()
+        )
+    })
+}
+
 /// One-shot fold of the repo containing `any_path`: resolve the main checkout +
 /// target branch, gather candidate branches, fold/gate/CAS-advance, and mirror
 /// the outcome into the queue cache. The shared entry point for both the CLI
 /// command and the in-app (off-loop) runner.
 pub fn fold_active_repo(cfg: &thegn_core::config::Config, any_path: &Path) -> Result<FoldReport> {
     let repo_root = main_checkout(any_path).context("not inside a git repository")?;
-    // THE-515: an ambiguous trusted overlay is refused HERE, in the shared
-    // entry, not only in a CLI wrapper — the in-app Integrate action is armed
-    // on the GLOBAL `enabled` flag and this fold lands even with `auto_land`
-    // off, so without this check it would fold under the weaker global gate.
-    if let Some(refusal) = cfg.workspace_overlay_refusal(&repo_root) {
-        anyhow::bail!("{}: {refusal}", repo_root.display());
+    // THE-515 + repo enablement: refuse HERE, on the actual repository and its
+    // effective policy, before any DB access or candidate discovery. The in-app
+    // Integrate action is armed on the GLOBAL `enabled` flag and this fold lands
+    // even with `auto_land` off, so a handler-level pre-check cannot be the only
+    // gate (and must not fail open if checkout resolution transiently fails).
+    if let Some(refusal) = repo_queue_refusal(cfg, &repo_root) {
+        anyhow::bail!("{refusal}");
     }
     // Resolved here (off the loop — this runs inside spawn_fold's blocking task)
     // because the per-repo `[merge_queue]` layer needs the repo root.

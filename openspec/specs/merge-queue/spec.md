@@ -115,6 +115,26 @@ filesystem.
 - **THEN** that row is still attributed to its repo by its recorded `repo_path`
   and included in the repo's queue, instead of being silently dropped
 
+### Requirement: Effective repository queue enablement is enforced before queue work
+
+The effective `[merge_queue]` policy for a repository SHALL be the global
+`[merge_queue]` table with a matching `[workspace.<slug>] merge_queue` overlay
+applied on top. When the effective policy has `enabled = false`, queue
+assignment, draining, integration, and queue-aware landing for that repository
+SHALL be refused before any queue row is enqueued, gate runs, provider sandbox
+is pulled, target ref advances, or worktree is folded — even when the global
+`[merge_queue] enabled = true`. Manual `thegn land` SHALL remain available and
+independent of queue enablement.
+
+#### Scenario: A globally enabled queue is disabled for one repository
+
+- **WHEN** `[merge_queue] enabled = true` globally and a repository's
+  `[workspace.<slug>]` sets `merge_queue.enabled = false`
+- **THEN** `thegn merge add`, `thegn merge land`, `thegn merge drain`,
+  `thegn integrate`, and the in-app queue actions refuse before enqueueing,
+  gating, pulling a provider sandbox, or advancing the target ref, while manual
+  `thegn land` still lands the branch
+
 ### Requirement: Queue read failures hold integration during preparation
 
 When enqueue is required, integration SHALL read queue membership successfully
