@@ -1,7 +1,6 @@
-feat(claude-managed): map session statuses to worker states
+fix(claude-managed): normalize idle lifecycle from stop reason
 
-Add a tested mapping for the Managed Agents session statuses needed by the
-worker adapter, and leave unknown statuses unresolved so callers can fail
-safely.
+Keep approval and budget stops live, avoid the illegal running-to-starting
+transition for rescheduling, and leave unknown idle reasons unresolved.
 
 Refs: THE-2853
