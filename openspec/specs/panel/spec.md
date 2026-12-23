@@ -350,6 +350,20 @@ and show `1` when it has exactly one section.
 - **WHEN** the user opens the panel keys reference on a tab with zero or one section
 - **THEN** no jump row appears for zero sections and the row shows `1` for one section
 
+### Requirement: Full Keys keeps group order and resolves every row
+
+The Full Keys cheatsheet SHALL split its key groups across two columns without reordering them, so reading the left column then the right column yields the groups in their declared order. Pressing `↵` on a row in either column SHALL resolve that row's binding, not only rows in the left column.
+
+#### Scenario: Groups spill into the right column
+
+- **WHEN** the groups `a`, `b` and `c` do not fit in one column and `b` is long
+- **THEN** the left column holds `a` and the right column holds `b` then `c`, never `a, c | b`
+
+#### Scenario: Enter on a right-column key
+
+- **WHEN** the cursor is on a key that renders in the right column and the user presses `↵`
+- **THEN** the panel shows where that key is bound
+
 ### Requirement: Issues aggregate across multiple trackers
 
 The panel SHALL aggregate issues from all active tracker providers (the `IssueRouter` fans out and concatenates), and a failing provider MUST contribute an empty result rather than breaking the others.
@@ -368,6 +382,16 @@ When the loaded issues span more than one team key (`THE` in `THE-12`), the Issu
 
 - **WHEN** the tracker returns issues from teams `THE` and another team, with more `THE` issues and no linked issue
 - **THEN** the Issues section lists only the `THE` issues and labels the scope `[team THE]`
+
+#### Scenario: Filters hide every loaded issue
+
+- **WHEN** the tracker returned issues but the team or project filter leaves none visible
+- **THEN** the Issues section says no issues match the current filters, not that there are no open issues, in every list width
+
+#### Scenario: Tracker is genuinely empty
+
+- **WHEN** the tracker loaded successfully and returned no issues
+- **THEN** the Issues section says there are no open issues
 
 #### Scenario: Enter opens the fetched issue
 
