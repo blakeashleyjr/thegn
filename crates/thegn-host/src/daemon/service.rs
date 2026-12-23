@@ -543,6 +543,16 @@ pub(crate) struct DaemonService {
 }
 
 impl DaemonService {
+    /// The epoch this service writes on the dispatch runs it hosts: its
+    /// per-boot random id (THE-4042). `None` for an in-process host, which has
+    /// no registry row, so a daemon could not tell its live runs from orphans.
+    pub(crate) fn dispatch_epoch(&self) -> Option<&str> {
+        (!self
+            .daemon_id
+            .starts_with(super::in_process::IN_PROCESS_ID_PREFIX))
+        .then_some(self.daemon_id.as_str())
+    }
+
     fn layout_error(error: LayoutError) -> ControlError {
         match error {
             LayoutError::Invalid(reason) => ControlError::InvalidArgument(reason),
@@ -3433,22 +3443,29 @@ impl DaemonService {
                 };
                 if let Some(row) = row {
                     let sid = id.clone();
+                    let epoch = self.dispatch_epoch().map(str::to_owned);
                     let (bind_result, row_kind) = match self
-                        .with_db(move |db| match db.bind_dispatch_session(row, &sid) {
-                            // The row kind is immaterial for a successful bind.
-                            Ok(true) => Ok((Ok(false), BoundRowKind::Unknown)),
-                            Ok(false) => match db.get_dispatch(row) {
-                                Ok(stored) => {
-                                    let kind = classify_bound_row(Ok(stored));
-                                    let no_longer_launchable =
-                                        matches!(kind, BoundRowKind::Stage | BoundRowKind::Missing);
-                                    Ok((Ok(no_longer_launchable), kind))
+                        .with_db(move |db| {
+                            match db.bind_dispatch_session_in_epoch(row, &sid, epoch.as_deref()) {
+                                // The row kind is immaterial for a successful bind.
+                                Ok(true) => Ok((Ok(false), BoundRowKind::Unknown)),
+                                Ok(false) => match db.get_dispatch(row) {
+                                    Ok(stored) => {
+                                        let kind = classify_bound_row(Ok(stored));
+                                        let no_longer_launchable = matches!(
+                                            kind,
+                                            BoundRowKind::Stage | BoundRowKind::Missing
+                                        );
+                                        Ok((Ok(no_longer_launchable), kind))
+                                    }
+                                    Err(error) => {
+                                        Ok((Err(error.to_string()), BoundRowKind::Unknown))
+                                    }
+                                },
+                                Err(error) => {
+                                    let kind = classify_bound_row(db.get_dispatch(row));
+                                    Ok((Err(error.to_string()), kind))
                                 }
-                                Err(error) => Ok((Err(error.to_string()), BoundRowKind::Unknown)),
-                            },
-                            Err(error) => {
-                                let kind = classify_bound_row(db.get_dispatch(row));
-                                Ok((Err(error.to_string()), kind))
                             }
                         })
                         .await
@@ -12513,6 +12530,15 @@ esac
         })
         .await;
         assert_eq!(sessions.len(), 1, "only the original worker remains live");
+        let epoch = svc
+            .with_db(move |db| db.dispatch_daemon_epoch(row))
+            .await
+            .expect("read the recorded epoch");
+        assert_eq!(
+            epoch.as_deref(),
+            Some(svc.daemon_id.as_str()),
+            "the hosting daemon signs the run it binds (THE-4042)"
+        );
         assert_eq!(sessions[0].id, first.id);
         svc.kill(&first.id).await.expect("stop first worker");
     }

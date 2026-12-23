@@ -2006,6 +2006,10 @@ async fn run(
         if let Err(error) = db.resolve_orphan_attention(|_| false) {
             tracing::warn!(target: "thegn::daemon", %error, "attention backlog sweep failed");
         }
+        // Same empty map: stamp the dispatch runs a previous daemon hosted, so
+        // the stage executor's start-up reconcile below does not read their
+        // dead workers as live (THE-4042).
+        pipeline_reaper::reconcile_epochs(&db, &daemon_id, &[]);
     }
 
     let (events, _) = broadcast::channel::<Arc<EventFrame>>(1024);

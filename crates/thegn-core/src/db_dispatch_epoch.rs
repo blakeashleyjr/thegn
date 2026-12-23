@@ -1,0 +1,355 @@
+//! Daemon epochs on the dispatch roster (THE-4042).
+//!
+//! A daemon session dies with the daemon process that owns its PTY, but only
+//! that process can record the worker's exit. A crash, upgrade or reboot
+//! therefore used to leave every running row without an exit stamp, and a
+//! missing stamp reads as "live". Each daemon mints an epoch at start and
+//! writes it on the runs it hosts, so a later daemon can tell a run whose
+//! owner is gone from one it knows nothing about.
+
+use crate::db::Db;
+use crate::issue::{AgentDispatchStatus, DispatchRunRef};
+use crate::pipeline_reap::{EpochVerdict, classify_epoch};
+use crate::util;
+use anyhow::Result;
+use std::collections::HashSet;
+
+/// The note written on a slot-holding row whose worker died with its daemon.
+pub const DAEMON_RESTART_NOTE: &str = "daemon restarted; worker lost";
+
+/// What one [`Db::reconcile_dispatch_epochs`] pass changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EpochReconcile {
+    /// Rows hosted by the calling daemon that had no epoch and now carry its own.
+    pub claimed: Vec<i64>,
+    /// Rows stamped exited because the daemon that hosted them is gone.
+    pub orphaned: Vec<i64>,
+}
+
+impl Db {
+    /// The daemon epoch recorded on a row's current run, if any.
+    pub fn dispatch_daemon_epoch(&self, id: i64) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension as _;
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT daemon_epoch FROM agent_dispatches WHERE id=?1",
+                [id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Reconcile every active, unexited run with the daemon that hosts it.
+    ///
+    /// `own_epoch` is the calling daemon's epoch, `live_epochs` the epochs of
+    /// other daemons known to be running on this database, and `live_sessions`
+    /// the caller's own live sessions. A run published by another process (the
+    /// CLI's `--track`) has no epoch until this pass claims it for the daemon
+    /// that holds its session. A run whose epoch belongs to a daemon that is
+    /// gone gets an exit stamp without a code: the worker's exit was never
+    /// observed.
+    ///
+    /// Every write is a compare-and-set on the run, its status and the epoch
+    /// that was read, so a relaunch or a supervisor verdict that lands in
+    /// between wins. A parked row (`waiting_human`, `pr_open`) keeps its note,
+    /// because that note is the reason it is parked.
+    pub fn reconcile_dispatch_epochs(
+        &self,
+        own_epoch: &str,
+        live_epochs: &HashSet<String>,
+        live_sessions: &HashSet<String>,
+    ) -> Result<EpochReconcile> {
+        let mut outcome = EpochReconcile::default();
+        if own_epoch.is_empty() {
+            return Ok(outcome);
+        }
+        for (run, status, epoch) in self.unexited_epoch_runs()? {
+            let verdict = classify_epoch(
+                epoch.as_deref(),
+                own_epoch,
+                live_epochs,
+                live_sessions.contains(&run.session_id),
+            );
+            match verdict {
+                EpochVerdict::Claim => {
+                    let changed = self.conn().execute(
+                        "UPDATE agent_dispatches SET daemon_epoch=?1 \
+                         WHERE id=?2 AND session_id=?3 AND run_gen=?4 AND daemon_epoch IS NULL",
+                        rusqlite::params![own_epoch, run.id, run.session_id, run.run_gen],
+                    )?;
+                    if changed != 0 {
+                        outcome.claimed.push(run.id);
+                    }
+                }
+                EpochVerdict::Orphaned => {
+                    if self.stamp_orphaned_run(&run, status, epoch.as_deref())? {
+                        outcome.orphaned.push(run.id);
+                    }
+                }
+                EpochVerdict::Keep => {}
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Active runs with a session and no exit stamp. Cloud workers are left
+    /// out: their provider, not a local daemon, owns their liveness.
+    fn unexited_epoch_runs(
+        &self,
+    ) -> Result<Vec<(DispatchRunRef, AgentDispatchStatus, Option<String>)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, issue_id, session_id, run_gen, status, daemon_epoch \
+             FROM agent_dispatches \
+             WHERE status IN (?1, ?2, ?3, ?4, ?5) \
+               AND COALESCE(session_id,'') <> '' \
+               AND exit_code IS NULL AND exited_at_ms IS NULL \
+               AND COALESCE(task_kind,'') <> 'cloud_worker' \
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map(
+            [
+                AgentDispatchStatus::Queued.as_str(),
+                AgentDispatchStatus::Spawning.as_str(),
+                AgentDispatchStatus::Running.as_str(),
+                AgentDispatchStatus::WaitingHuman.as_str(),
+                AgentDispatchStatus::PrOpen.as_str(),
+            ],
+            |row| {
+                Ok((
+                    DispatchRunRef {
+                        id: row.get(0)?,
+                        issue_id: row.get(1)?,
+                        session_id: row.get(2)?,
+                        run_gen: row.get(3)?,
+                    },
+                    AgentDispatchStatus::parse(&row.get::<_, String>(4)?),
+                    row.get(5)?,
+                ))
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn stamp_orphaned_run(
+        &self,
+        run: &DispatchRunRef,
+        status: AgentDispatchStatus,
+        epoch: Option<&str>,
+    ) -> Result<bool> {
+        let note = status.holds_slot().then_some(DAEMON_RESTART_NOTE);
+        let now = util::now_ms();
+        let tx = self.conn().unchecked_transaction()?;
+        let changed = tx.execute(
+            "UPDATE agent_dispatches \
+             SET exited_at_ms=?1, exit_code=NULL, note=COALESCE(?2, note) \
+             WHERE id=?3 AND session_id=?4 AND run_gen=?5 AND status=?6 \
+               AND daemon_epoch IS ?7 \
+               AND exit_code IS NULL AND exited_at_ms IS NULL",
+            rusqlite::params![
+                now,
+                note,
+                run.id,
+                run.session_id,
+                run.run_gen,
+                status.as_str(),
+                epoch
+            ],
+        )?;
+        if changed != 0
+            && let Some(note) = note
+        {
+            tx.execute(
+                "INSERT INTO agent_dispatch_notes (dispatch_id, created_at_ms, text) VALUES (?1, ?2, ?3)",
+                rusqlite::params![run.id, now, note],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed != 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::issue::NewDispatch;
+    use crate::pipeline_run::{RowLiveness, row_liveness};
+    use crate::store::NotificationStore as _;
+    use AgentDispatchStatus as S;
+
+    fn set(items: &[&str]) -> HashSet<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    /// A row whose session `session` was bound by the daemon `epoch`.
+    fn hosted(db: &Db, session: &str, epoch: Option<&str>, status: S) -> i64 {
+        let issue = format!("linear:{session}");
+        let id = db
+            .put_agent_dispatch(NewDispatch::new(&issue, "/wt/a", "worker"))
+            .unwrap();
+        assert!(
+            db.bind_dispatch_session_in_epoch(id, session, epoch)
+                .unwrap()
+        );
+        db.update_dispatch_status(id, status).unwrap();
+        id
+    }
+
+    #[test]
+    fn an_absent_session_of_a_gone_daemon_is_stamped_exited() {
+        let db = Db::open_memory().unwrap();
+        let id = hosted(&db, "s1", Some("old"), S::Running);
+        let before = db.get_dispatch(id).unwrap().unwrap();
+        assert_eq!(row_liveness(&before, 1), RowLiveness::Live);
+
+        let out = db
+            .reconcile_dispatch_epochs("new", &set(&[]), &set(&[]))
+            .unwrap();
+        assert_eq!(out.orphaned, vec![id]);
+        let row = db.get_dispatch(id).unwrap().unwrap();
+        assert_eq!(row.exit_code, None);
+        assert!(row.exited_at_ms.is_some());
+        assert_eq!(row.status, S::Running, "the classifier closes it, not us");
+        assert_eq!(row.note.as_deref(), Some(DAEMON_RESTART_NOTE));
+        assert_eq!(db.dispatch_notes(id, None, 0).unwrap().len(), 1);
+        assert!(matches!(
+            row_liveness(&row, i64::MAX),
+            RowLiveness::ExitedUnverified {
+                exit_code: None,
+                ..
+            }
+        ));
+
+        let again = db
+            .reconcile_dispatch_epochs("new", &set(&[]), &set(&[]))
+            .unwrap();
+        assert_eq!(again, EpochReconcile::default(), "stamped once");
+    }
+
+    #[test]
+    fn a_live_session_with_a_foreign_epoch_is_untouched() {
+        let db = Db::open_memory().unwrap();
+        let id = hosted(&db, "s1", Some("old"), S::Running);
+        let out = db
+            .reconcile_dispatch_epochs("new", &set(&[]), &set(&["s1"]))
+            .unwrap();
+        assert_eq!(out, EpochReconcile::default());
+        let row = db.get_dispatch(id).unwrap().unwrap();
+        assert_eq!((row.exit_code, row.exited_at_ms), (None, None));
+        assert_eq!(row.note, None);
+        assert_eq!(
+            db.dispatch_daemon_epoch(id).unwrap().as_deref(),
+            Some("old")
+        );
+    }
+
+    #[test]
+    fn own_live_sibling_and_unknown_epochs_are_never_orphaned() {
+        let db = Db::open_memory().unwrap();
+        let own = hosted(&db, "s-own", Some("new"), S::Running);
+        let sibling = hosted(&db, "s-sibling", Some("other"), S::Running);
+        let unknown = hosted(&db, "s-unknown", None, S::Running);
+        let out = db
+            .reconcile_dispatch_epochs("new", &set(&["other"]), &set(&[]))
+            .unwrap();
+        assert_eq!(out, EpochReconcile::default());
+        for id in [own, sibling, unknown] {
+            assert_eq!(db.get_dispatch(id).unwrap().unwrap().exited_at_ms, None);
+        }
+    }
+
+    #[test]
+    fn an_unclaimed_run_is_claimed_by_the_daemon_that_holds_its_session() {
+        let db = Db::open_memory().unwrap();
+        let id = hosted(&db, "s1", None, S::Running);
+        let out = db
+            .reconcile_dispatch_epochs("first", &set(&[]), &set(&["s1"]))
+            .unwrap();
+        assert_eq!(out.claimed, vec![id]);
+        let out = db
+            .reconcile_dispatch_epochs("second", &set(&[]), &set(&[]))
+            .unwrap();
+        assert_eq!(out.orphaned, vec![id]);
+    }
+
+    #[test]
+    fn a_parked_orphan_keeps_the_note_that_says_why_it_is_parked() {
+        let db = Db::open_memory().unwrap();
+        let id = hosted(&db, "s1", Some("old"), S::WaitingHuman);
+        db.stamp_dispatch_note(id, "needs a decision").unwrap();
+        let out = db
+            .reconcile_dispatch_epochs("new", &set(&[]), &set(&[]))
+            .unwrap();
+        assert_eq!(out.orphaned, vec![id]);
+        let row = db.get_dispatch(id).unwrap().unwrap();
+        assert!(row.exited_at_ms.is_some());
+        assert_eq!(row.note.as_deref(), Some("needs a decision"));
+    }
+
+    #[test]
+    fn terminal_and_already_exited_rows_are_not_candidates() {
+        let db = Db::open_memory().unwrap();
+        let done = hosted(&db, "s-done", Some("old"), S::Done);
+        let exited = hosted(&db, "s-exited", Some("old"), S::Running);
+        let run = db.dispatch_run_ref(exited).unwrap().unwrap();
+        db.stamp_dispatch_exit(&run, Some(3)).unwrap();
+        let out = db
+            .reconcile_dispatch_epochs("new", &set(&[]), &set(&[]))
+            .unwrap();
+        assert_eq!(out, EpochReconcile::default());
+        assert_eq!(db.get_dispatch(done).unwrap().unwrap().exited_at_ms, None);
+        assert_eq!(
+            db.get_dispatch(exited).unwrap().unwrap().exit_code,
+            Some(3),
+            "the observed code survives"
+        );
+    }
+
+    #[test]
+    fn a_run_republished_after_the_read_is_not_stamped() {
+        let db = Db::open_memory().unwrap();
+        let id = hosted(&db, "s1", Some("old"), S::Running);
+        let stale = db.dispatch_run_ref(id).unwrap().unwrap();
+        db.update_dispatch_status(id, S::Spawning).unwrap();
+        assert!(
+            db.compare_and_set_dispatch_retry_run_in_epoch(
+                id,
+                S::Spawning,
+                "s2",
+                "a.md",
+                Some("new"),
+            )
+            .unwrap()
+        );
+        assert!(
+            !db.stamp_orphaned_run(&stale, S::Running, Some("old"))
+                .unwrap()
+        );
+        assert_eq!(db.get_dispatch(id).unwrap().unwrap().exited_at_ms, None);
+        assert_eq!(
+            db.dispatch_daemon_epoch(id).unwrap().as_deref(),
+            Some("new")
+        );
+    }
+
+    #[test]
+    fn publication_keeps_the_epoch_of_the_same_session_only() {
+        let db = Db::open_memory().unwrap();
+        // The daemon binds a stage launch; the CLI then publishes the session.
+        let same = hosted(&db, "s1", Some("d1"), S::Spawning);
+        db.publish_dispatch_run(same, "s1", "a.md").unwrap();
+        assert_eq!(
+            db.dispatch_daemon_epoch(same).unwrap().as_deref(),
+            Some("d1")
+        );
+        // Another session's host is unknown until a daemon claims it.
+        let other = hosted(&db, "s2", Some("d1"), S::Spawning);
+        db.publish_dispatch_run(other, "s3", "a.md").unwrap();
+        assert_eq!(db.dispatch_daemon_epoch(other).unwrap(), None);
+        let stamped = hosted(&db, "s4", Some("d1"), S::Running);
+        db.stamp_dispatch_run(stamped, "s5", "a.md").unwrap();
+        assert_eq!(db.dispatch_daemon_epoch(stamped).unwrap(), None);
+    }
+}

@@ -225,6 +225,13 @@ Linked worktrees share repository authority and distinct repositories do not.
 During upgrade, acquisition fails closed while a live legacy-key lease remains;
 existing dispatch rows retain their prior lease binding.
 
+A daemon restart, upgrade, crash or reboot ends the workers that daemon was
+hosting. The next daemon records those rows as exited, with the note
+`daemon restarted; worker lost`, and the reaper then closes each one, parks it
+or leaves it for your decision, based on its committed handoff and report. Rows launched before upgrading to a
+version that records the hosting daemon stay open for you to reconcile, and so
+can a `session open --track` row if the daemon dies within minutes of its launch.
+
 If the daemon reaper parked an interrupted worker in `waiting_human`,
 `thegn dispatch reap --apply` closes that row as failed only after the daemon
 confirms its recorded session is gone. It uses the latest dispatch note as the
