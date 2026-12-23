@@ -68,6 +68,24 @@ pub fn proxy_emit_block() -> Value {
 
 // ── status ──────────────────────────────────────────────────────────────────
 
+fn upstream_status_json(r: &crate::mcp_proxy::hub::UpstreamReport) -> Value {
+    json!({
+        "name": r.name,
+        "scope": r.scope,
+        "partition_key": r.partition_key,
+        "running": r.running,
+        "breaker": r.breaker,
+        "health_age_ms": r.health_age_ms,
+        "exposed_tools": r.exposed.len(),
+        "hidden_tools": r.hidden.len(),
+        "invalid_tools": r.invalid,
+        "collision_tools": r.collisions,
+        "exposed": r.exposed,
+        "withheld_reason": r.withheld_reason,
+        "error": r.error,
+    })
+}
+
 /// Probe the configured upstreams live (spawn, handshake, filter) and report
 /// per-upstream state. A live probe — like doctor — so counts are real.
 pub fn status(cfg: &Config, as_json: bool) -> Result<()> {
@@ -84,24 +102,7 @@ pub fn status(cfg: &Config, as_json: bool) -> Result<()> {
     let reports = hub.reports(now);
 
     if as_json {
-        let ups: Vec<Value> = reports
-            .iter()
-            .map(|r| {
-                json!({
-                    "name": r.name,
-                    "scope": r.scope,
-                    "partition_key": r.partition_key,
-                    "running": r.running,
-                    "breaker": r.breaker,
-                    "health_age_ms": r.health_age_ms,
-                    "exposed_tools": r.exposed.len(),
-                    "hidden_tools": r.hidden.len(),
-                    "exposed": r.exposed,
-                    "withheld_reason": r.withheld_reason,
-                    "error": r.error,
-                })
-            })
-            .collect();
+        let ups: Vec<Value> = reports.iter().map(upstream_status_json).collect();
         outln!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -136,10 +137,12 @@ pub fn status(cfg: &Config, as_json: bool) -> Result<()> {
         }
         if r.withheld_reason.is_none() && r.error.is_none() {
             outln!(
-                "  exposed: {} ({}) | hidden: {}",
+                "  exposed: {} ({}) | hidden: {} | invalid: {} | collisions: {}",
                 r.exposed.len(),
                 r.exposed.join(", "),
-                r.hidden.len()
+                r.hidden.len(),
+                r.invalid,
+                r.collisions
             );
         }
     }
@@ -2083,5 +2086,28 @@ mod wire_tests {
         let hermes = adapter("hermes").unwrap();
         assert!(wire_file(hermes, &path, "/bin/thegn", false).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), user);
+    }
+
+    #[test]
+    fn status_json_reports_dropped_tool_counts() {
+        let report = crate::mcp_proxy::hub::UpstreamReport {
+            name: "a".into(),
+            scope: "global".into(),
+            partition_key: Some("global".into()),
+            running: true,
+            breaker: "closed".into(),
+            health_age_ms: None,
+            exposed: vec!["ok".into()],
+            hidden: vec!["hidden".into()],
+            invalid: 2,
+            collisions: 1,
+            withheld_reason: None,
+            error: None,
+        };
+        let row = upstream_status_json(&report);
+        assert_eq!(row["exposed_tools"], 1);
+        assert_eq!(row["hidden_tools"], 1);
+        assert_eq!(row["invalid_tools"], 2);
+        assert_eq!(row["collision_tools"], 1);
     }
 }
