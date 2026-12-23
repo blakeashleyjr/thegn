@@ -1069,8 +1069,10 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
     // Only the cheap global `enabled` flag is read on the loop; the repo-scoped
     // resolution happens inside the spawn_blocking closures below, because
     // deriving the workspace slug shells out to git (see `repo::repo_name`) and
-    // the loop must never block on I/O.
-    let mq = ctx.cfg.clone();
+    // the loop must never block on I/O. Only the arms that hand the config to
+    // a worker clone it once: a refused Land, Retry, and the empty or
+    // first-press ClearLanded path no longer copy the whole `Config`. Drain
+    // still clones before `dispatch_drain` rejects an already-running fold.
     let note = NoteWire {
         drive_tx: ctx.drive_tx.clone(),
         refresh_tx: ctx.refresh_tx.clone(),
@@ -1078,11 +1080,13 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
     };
     match action {
         MqAction::AddCurrent => {
+            let mq = ctx.cfg.clone();
             let wt = ctx.active_wt.clone();
             ctx.model.status = "Merge queue: queueing current worktree…".into();
             tokio::task::spawn_blocking(move || note.send(add_worktree(&mq, &wt)));
         }
         MqAction::AddAll => {
+            let mq = ctx.cfg.clone();
             let wt = ctx.active_wt.clone();
             ctx.model.status = "Merge queue: queueing all eligible branches…".into();
             tokio::task::spawn_blocking(move || note.send(add_all(&mq, &wt)));
@@ -1093,7 +1097,7 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
             };
             // Optimistic: drop the row now; the refresh confirms.
             ctx.model.panel.merge_queue.retain(|r| r.worktree != wt);
-            let mq = mq.clone();
+            let mq = ctx.cfg.clone();
             tokio::task::spawn_blocking(move || {
                 // Dequeue + un-file, so removing from the queue also pulls the
                 // worktree out of its "Merging"/"Needs attention" folder.
@@ -1261,7 +1265,7 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
                 ctx.toasts,
                 ctx.drive_tx,
                 ctx.waker,
-                mq,
+                ctx.cfg.clone(),
                 ctx.active_wt.clone(),
             );
         }
@@ -1306,8 +1310,9 @@ pub(crate) fn sidebar_action(action: SidebarMq, ctx: MqKeyCtx) {
     // Only the cheap global `enabled` flag is read on the loop; the repo-scoped
     // resolution happens inside the spawn_blocking closures below, because
     // deriving the workspace slug shells out to git (see `repo::repo_name`) and
-    // the loop must never block on I/O.
-    let mq = ctx.cfg.clone();
+    // the loop must never block on I/O. Each arm that hands the config to a
+    // worker clones it once; a refused Land clones none. Drain still clones
+    // before `dispatch_drain` rejects an already-running fold.
     let note = NoteWire {
         drive_tx: ctx.drive_tx.clone(),
         refresh_tx: ctx.refresh_tx.clone(),
@@ -1316,16 +1321,19 @@ pub(crate) fn sidebar_action(action: SidebarMq, ctx: MqKeyCtx) {
     let wt = ctx.active_wt.clone();
     match action {
         SidebarMq::Add => {
+            let mq = ctx.cfg.clone();
             ctx.model.status = "Merge queue: queueing worktree…".into();
             tokio::task::spawn_blocking(move || note.send(add_worktree(&mq, &wt)));
         }
         SidebarMq::AddAll => {
+            let mq = ctx.cfg.clone();
             ctx.model.status = "Merge queue: queueing all eligible branches…".into();
             tokio::task::spawn_blocking(move || note.send(add_all(&mq, &wt)));
         }
         SidebarMq::Retry => {
             // enqueue is an upsert that resets the row to `queued`, so requeuing a
             // present row is exactly the add path.
+            let mq = ctx.cfg.clone();
             ctx.model.status = "Merge queue: requeueing…".into();
             tokio::task::spawn_blocking(move || note.send(add_worktree(&mq, &wt)));
         }
@@ -1333,7 +1341,7 @@ pub(crate) fn sidebar_action(action: SidebarMq, ctx: MqKeyCtx) {
             let wt_s = wt.to_string_lossy().to_string();
             // Optimistic: drop the row now; the refresh confirms.
             ctx.model.panel.merge_queue.retain(|r| r.worktree != wt_s);
-            let mq = mq.clone();
+            let mq = ctx.cfg.clone();
             tokio::task::spawn_blocking(move || {
                 // Dequeue + un-file: leaving the queue also leaves the folder.
                 note.send(match Db::open() {
@@ -1368,7 +1376,7 @@ pub(crate) fn sidebar_action(action: SidebarMq, ctx: MqKeyCtx) {
         }
         SidebarMq::Clear => {
             ctx.model.status = "Merge queue: clearing…".into();
-            let mq = mq.clone();
+            let mq = ctx.cfg.clone();
             tokio::task::spawn_blocking(move || note.send(clear_repo_note(&wt, &mq)));
         }
         SidebarMq::Drain => {
@@ -1378,7 +1386,7 @@ pub(crate) fn sidebar_action(action: SidebarMq, ctx: MqKeyCtx) {
                 ctx.toasts,
                 ctx.drive_tx,
                 ctx.waker,
-                mq,
+                ctx.cfg.clone(),
                 wt,
             );
         }
@@ -1964,6 +1972,154 @@ mod tests {
                 .unwrap()
                 .map(|(json, _)| json),
             Some("{\"cached\":true}".into())
+        );
+    }
+
+    fn source_arm<'a>(source: &'a str, marker: &str, next_prefix: &str) -> &'a str {
+        let start = source.find(marker).expect("source arm start");
+        let rest = &source[start + marker.len()..];
+        let end = rest.find(next_prefix).unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    #[test]
+    fn key_actions_clone_config_only_on_worker_handoff_paths() {
+        let source = include_str!("merge_queue.rs");
+        let section_start = source
+            .find("pub(crate) fn section_key(")
+            .expect("section_key");
+        let section_rest = &source[section_start..];
+        let section_end = section_rest
+            .find("pub enum SidebarMq")
+            .expect("section_key end");
+        let section = &section_rest[..section_end];
+        let (section_prefix, _) = section
+            .split_once("match action {")
+            .expect("section_key action match");
+        assert!(
+            !section_prefix.contains("ctx.cfg.clone()"),
+            "section_key must not clone Config before selecting an action arm"
+        );
+
+        let section_retry = source_arm(
+            section,
+            "        MqAction::Retry => {",
+            "\n        MqAction::",
+        );
+        assert!(
+            !section_retry.contains("ctx.cfg.clone()"),
+            "panel Retry must not copy Config"
+        );
+
+        let section_land = source_arm(
+            section,
+            "        MqAction::Land => {",
+            "\n        MqAction::",
+        );
+        let land_armed = section_land
+            .find("*ctx.fold_inflight = true;")
+            .expect("Land arms the fold after checking it");
+        let land_clone = section_land
+            .find("ctx.cfg.clone()")
+            .expect("Land clones Config for its worker");
+        assert!(
+            land_clone > land_armed,
+            "Land must clone Config only after the fold gate accepts"
+        );
+        assert_eq!(section_land.matches("ctx.cfg.clone()").count(), 1);
+
+        let clear_landed = source_arm(
+            section,
+            "        MqAction::ClearLanded => {",
+            "\n        MqAction::",
+        );
+        let clear_gate = clear_landed
+            .find("if let Err(prompt) = clear_gate(")
+            .expect("ClearLanded two-press gate");
+        let clear_clone = clear_landed
+            .find("ctx.cfg.clone()")
+            .expect("ClearLanded clones Config for its worker");
+        assert!(
+            clear_clone > clear_gate,
+            "ClearLanded must clone Config only after clear_gate accepts"
+        );
+        assert_eq!(clear_landed.matches("ctx.cfg.clone()").count(), 1);
+
+        let section_remove = source_arm(
+            section,
+            "        MqAction::Remove => {",
+            "\n        MqAction::",
+        );
+        assert_eq!(
+            section_remove.matches("ctx.cfg.clone()").count(),
+            1,
+            "accepted panel Remove copies Config once"
+        );
+
+        let sidebar_start = source
+            .find("pub(crate) fn sidebar_action(")
+            .expect("sidebar_action");
+        let sidebar_rest = &source[sidebar_start..];
+        let sidebar_end = sidebar_rest
+            .find("fn clear_repo_note(")
+            .expect("sidebar_action end");
+        let sidebar = &sidebar_rest[..sidebar_end];
+        let (sidebar_prefix, _) = sidebar
+            .split_once("match action {")
+            .expect("sidebar_action action match");
+        assert!(
+            !sidebar_prefix.contains("ctx.cfg.clone()"),
+            "sidebar_action must not clone Config before selecting an action arm"
+        );
+
+        let sidebar_land = source_arm(
+            sidebar,
+            "        SidebarMq::Land => {",
+            "\n        SidebarMq::",
+        );
+        let sidebar_armed = sidebar_land
+            .find("*ctx.fold_inflight = true;")
+            .expect("sidebar Land arms the fold after checking it");
+        let sidebar_clone = sidebar_land
+            .find("ctx.cfg.clone()")
+            .expect("sidebar Land clones Config for its worker");
+        assert!(
+            sidebar_clone > sidebar_armed,
+            "sidebar Land must clone Config only after the fold gate accepts"
+        );
+        assert_eq!(sidebar_land.matches("ctx.cfg.clone()").count(), 1);
+
+        let sidebar_retry = source_arm(
+            sidebar,
+            "        SidebarMq::Retry => {",
+            "\n        SidebarMq::",
+        );
+        assert_eq!(
+            sidebar_retry.matches("ctx.cfg.clone()").count(),
+            1,
+            "accepted sidebar Retry copies Config once"
+        );
+
+        let sidebar_remove = source_arm(
+            sidebar,
+            "        SidebarMq::Remove => {",
+            "\n        SidebarMq::",
+        );
+        assert_eq!(
+            sidebar_remove.matches("ctx.cfg.clone()").count(),
+            1,
+            "accepted sidebar Remove copies Config once"
+        );
+
+        let sidebar_clear = source_arm(
+            sidebar,
+            "        SidebarMq::Clear => {",
+            "\n        SidebarMq::",
+        );
+        assert_eq!(
+            sidebar_clear.matches("ctx.cfg.clone()").count(),
+            1,
+            "accepted sidebar Clear copies Config once"
         );
     }
 
