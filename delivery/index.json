@@ -2448,6 +2448,18 @@
       "summary": "Refuse devcontainer binds of container-engine sockets and thegn control/state directories outside generic mount approval."
     },
     {
+      "change": "gate-host-cross-typecheck",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-4084",
+          "project": "Cross-Platform Support & Verification"
+        }
+      ],
+      "summary": "Typecheck thegn-host for macOS and Windows in the release gate; the on-Mac planted-error proof remains."
+    },
+    {
       "change": "gate-proxy-fidelity-policy",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

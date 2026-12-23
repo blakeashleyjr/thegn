@@ -285,7 +285,7 @@ class ReleaseGateInvocationTests(unittest.TestCase):
                 "import json, os, pathlib, subprocess, sys\n"
                 "args = sys.argv[1:]\n"
                 "with open(os.environ['COMMAND_LOG'], 'a') as log: log.write(json.dumps(['just', *args]) + '\\n')\n"
-                "if args and args[0] in ('_test-shell', 'smoke'):\n"
+                "if args and args[0] in ('check-host-cross', '_test-shell', 'smoke'):\n"
                 "    raise SystemExit(1 if os.environ.get('FAIL_AT') == args[0] else 0)\n"
                 "raise SystemExit(subprocess.call([os.environ['REAL_JUST'], '--justfile', 'justfile', *args]))\n",
             )
@@ -370,6 +370,7 @@ class ReleaseGateInvocationTests(unittest.TestCase):
         )
         self.assertIn(["--features", "iroh"], map(release_options, release_clippy))
         self.assertIn(["--no-default-features"], map(release_options, release_clippy))
+        self.assertIn(["just", "check-host-cross"], commands)
         self.assertIn(["just", "_test-shell"], commands)
         self.assertIn(["just", "smoke"], commands)
         self.assertIn(["just", "release-gate"], commands)
@@ -401,10 +402,150 @@ class ReleaseGateInvocationTests(unittest.TestCase):
 
     def test_failures_in_each_release_leg_block_both_entrypoints(self):
         for entrypoint in ("integration-check", "release-gate"):
-            for failing_leg in ("clippy", "_test-shell", "smoke", "docker"):
+            for failing_leg in ("clippy", "check-host-cross", "_test-shell", "smoke", "docker"):
                 with self.subTest(entrypoint=entrypoint, failing_leg=failing_leg):
                     result, _ = self._run_gate(entrypoint, fail=failing_leg)
                     self.assertNotEqual(result.returncode, 0, result.stderr)
+
+
+@unittest.skipUnless(shutil.which("just"), "just is required to exercise the recipes")
+class CheckHostCrossTests(unittest.TestCase):
+    NATIVE_CHECK = ["cargo", "check", "--locked", "-p", "thegn-host", "--all-targets"]
+    WINDOWS_CHECK = [*NATIVE_CHECK, "--target", "x86_64-pc-windows-gnu"]
+
+    def _run(self, recipe, *, system, mingw=False, covered=None, strict=False, fail_target=None, rust_std=()):
+        with tempfile.TemporaryDirectory() as temp_root:
+            root = Path(temp_root)
+            checkout = root / "checkout"
+            stubs = root / "stubs"
+            checkout.mkdir()
+            stubs.mkdir()
+            (checkout / "justfile").symlink_to(REPO_ROOT / "justfile")
+            log = root / "commands.jsonl"
+            for triple in rust_std:
+                (root / "sysroot" / "lib" / "rustlib" / triple).mkdir(parents=True)
+
+            logger = (
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "name = os.path.basename(sys.argv[0])\n"
+                "with open(os.environ['COMMAND_LOG'], 'a') as log: log.write(json.dumps([name, *sys.argv[1:]]) + '\\n')\n"
+                "target = sys.argv[sys.argv.index('--target') + 1] if '--target' in sys.argv else 'native'\n"
+                "raise SystemExit(name == 'cargo' and target == os.environ['FAIL_TARGET'])\n"
+            )
+            scripts = {
+                "cargo": logger,
+                # Nested recipes (check-wasm, check-android) are not under test.
+                "just": logger,
+                "uname": f"#!/bin/sh\nprintf '{system}\\n'\n",
+                "rustc": f"#!/bin/sh\nprintf '%s\\n' '{root / 'sysroot'}'\n",
+            }
+            for name, contents in scripts.items():
+                (stubs / name).write_text(contents)
+                (stubs / name).chmod(0o755)
+
+            # The suite runs inside `nix develop`, which exports the mingw cc.
+            env = {
+                key: value
+                for key, value in os.environ.items()
+                if key != "CC_x86_64_pc_windows_gnu" and not key.startswith("THEGN_CROSS_")
+            }
+            env.update(
+                COMMAND_LOG=str(log),
+                FAIL_TARGET=fail_target or "",
+                PATH=f"{stubs}{os.pathsep}{env.get('PATH', '')}",
+            )
+            if mingw:
+                env["CC_x86_64_pc_windows_gnu"] = "/bin/true"
+            if covered is not None:
+                env["THEGN_CROSS_COVERED_ELSEWHERE"] = covered
+            if strict:
+                env["THEGN_CROSS_STRICT"] = "1"
+            result = subprocess.run(
+                [shutil.which("just"), "--justfile", "justfile", recipe],
+                cwd=checkout,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            commands = (
+                [json.loads(line) for line in log.read_text().splitlines()]
+                if log.exists()
+                else []
+            )
+            return result, commands
+
+    def test_linux_without_darwin_coverage_fails(self):
+        result, commands = self._run("check-host-cross", system="Linux", mingw=True)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FAIL — thegn-host was not typechecked for:", result.stderr)
+        self.assertIn("aarch64-apple-darwin", result.stderr)
+        self.assertEqual(commands, [self.WINDOWS_CHECK])
+
+    def test_linux_with_darwin_covered_elsewhere_passes(self):
+        result, commands = self._run(
+            "check-host-cross", system="Linux", mingw=True, covered="aarch64-apple-darwin"
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("aarch64-apple-darwin covered elsewhere", result.stderr)
+        self.assertEqual(commands, [self.WINDOWS_CHECK])
+
+    def test_darwin_without_mingw_fails(self):
+        result, commands = self._run("check-host-cross", system="Darwin")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("CC_x86_64_pc_windows_gnu", result.stderr)
+        self.assertEqual(commands, [self.NATIVE_CHECK])
+
+    def test_darwin_with_windows_covered_elsewhere_passes(self):
+        result, commands = self._run(
+            "check-host-cross", system="Darwin", covered="x86_64-pc-windows-gnu"
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(commands, [self.NATIVE_CHECK])
+
+    def test_darwin_with_mingw_checks_both(self):
+        result, commands = self._run("check-host-cross", system="Darwin", mingw=True)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(commands, [self.NATIVE_CHECK, self.WINDOWS_CHECK])
+
+    def test_a_type_error_on_either_target_fails(self):
+        for target in ("native", "x86_64-pc-windows-gnu"):
+            with self.subTest(target=target):
+                result, _ = self._run(
+                    "check-host-cross", system="Darwin", mingw=True, fail_target=target
+                )
+                self.assertNotEqual(result.returncode, 0)
+
+    def test_check_cross_gaps_fail_only_in_strict_mode(self):
+        darwin, windows = "aarch64-apple-darwin", "x86_64-pc-windows-gnu"
+        for gap, rust_std, mingw in (
+            ("no mingw cc", (darwin, windows), False),
+            ("no windows rust-std", (darwin,), True),
+            ("no darwin rust-std", (windows,), True),
+        ):
+            for strict in (False, True):
+                with self.subTest(gap=gap, strict=strict):
+                    result, _ = self._run(
+                        "check-cross", system="Linux", mingw=mingw, strict=strict, rust_std=rust_std
+                    )
+                    self.assertEqual(result.returncode != 0, strict, result.stderr)
+
+    def test_ci_covers_each_target_some_job_declares_covered_elsewhere(self):
+        workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertIn("run: nix develop --command just check-host-cross", workflow)
+        self.assertIn('THEGN_CROSS_STRICT: "1"', workflow)
+        linux, macos = (
+            workflow.split(f"\n  {job}:\n", 1)[1].split("\n  sandbox-e2e:\n", 1)[0].split("\n  windows:\n", 1)[0]
+            for job in ("release-smoke-linux", "macos")
+        )
+        self.assertIn("THEGN_CROSS_COVERED_ELSEWHERE: aarch64-apple-darwin\n", linux)
+        self.assertIn("THEGN_CROSS_COVERED_ELSEWHERE: x86_64-pc-windows-gnu\n", macos)
 
 
 if __name__ == "__main__":

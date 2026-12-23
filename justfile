@@ -130,8 +130,9 @@ quick pkg="":
 # macOS coverage is every crate that builds WITHOUT a darwin cross C toolchain
 # (there isn't one here): the C-free leaves plus tg-kit. The C-dependent
 # `thegn-core`/`-svc`/`-host` use ring or bundled sqlite, and `thegn-jobs` /
-# `thegn-lease` also bundle sqlite. The opt-in `macos` CI job covers the host;
-# see the on-device checklist in CONTRIBUTING for what CI cannot prove.
+# `thegn-lease` also bundle sqlite. `check-host-cross` (part of `release-gate`)
+# covers the host on a Mac; see the on-device checklist in CONTRIBUTING for what
+# a typecheck cannot prove.
 #
 # Windows checks the WHOLE workspace (the native-Windows port): windows-gnu
 # shares `cfg(windows)` with -msvc, so this catches any newly ungated unix API
@@ -142,12 +143,19 @@ quick pkg="":
 # graphical and Android clients (`check-wasm`, `check-android`).
 #
 # EACH LEG SKIPS LOUDLY when its toolchain is absent rather than failing, so the
-# recipe (and therefore `just ci`) is runnable on a Mac, where there is no mingw
-# cross-cc. On CI every leg is present, so nothing is silently skipped there.
+# recipe (and therefore `just ci`) is runnable in a shell without the cross
+# toolchains. THEGN_CROSS_STRICT=1 turns a skipped or partial macOS/Windows leg
+# into a failure; CI sets it, so nothing is silently skipped there.
 check-cross:
     #!/usr/bin/env bash
     set -euo pipefail
     rustlib="$(rustc --print sysroot)/lib/rustlib"
+    strict_fail() {
+      if [ "${THEGN_CROSS_STRICT:-}" = 1 ]; then
+        echo "check-cross: FAIL — THEGN_CROSS_STRICT=1 does not allow that gap." >&2
+        exit 1
+      fi
+    }
     # The C-dep-free leaves: no build script compiles C for the target, so these
     # typecheck against any target with rust-std, no cross cc required. In
     # particular, -jobs and -lease are omitted because rusqlite bundles sqlite.
@@ -163,19 +171,23 @@ check-cross:
     else
       echo "check-cross: SKIP aarch64-apple-darwin — no rust-std for that target." >&2
       echo "  Use 'nix develop' — the flake toolchain declares it." >&2
+      strict_fail
     fi
     if [ ! -d "$rustlib/x86_64-pc-windows-gnu" ]; then
       echo "check-cross: SKIP x86_64-pc-windows-gnu — no rust-std for that target." >&2
       echo "  Use 'nix develop' — the flake toolchain declares it." >&2
+      strict_fail
     elif [ -n "${CC_x86_64_pc_windows_gnu:-}" ]; then
       cargo check --workspace --target x86_64-pc-windows-gnu
     else
-      # No mingw-w64 cross cc — expected off Linux, where flake.nix gates it.
+      # No mingw-w64 cross cc — expected outside the default dev shell (the lean
+      # `.#ci` shell and a bare rustup toolchain have none).
       # Partial cover beats none: the leaves still typecheck, so a Windows break
       # in the per-OS media/metrics code stays visible from a Mac. Say plainly
       # what is NOT covered rather than reporting a silent pass.
       echo "check-cross: x86_64-pc-windows-gnu — no mingw-w64 cross cc; checking leaves only." >&2
       echo "  NOT covered: thegn-core, thegn-svc, thegn-host (need a cross cc)." >&2
+      strict_fail
       for crate in $leaves; do
         cargo check -p "$crate" --target x86_64-pc-windows-gnu
       done
@@ -185,6 +197,40 @@ check-cross:
     just check-wasm
     # The Android leg: the crates the Android client links (see `check-android`).
     just check-android
+
+# Typecheck thegn-host (and through it -core/-svc) for macOS and Windows, so a
+# cfg(target_os = "macos") or cfg(windows) arm cannot land uncompiled (THE-4084;
+# the alpha.179 FromRawFd break). Part of `release-gate`. A target this host has
+# no toolchain for FAILS; a caller that checks it in another job names it in
+# THEGN_CROSS_COVERED_ELSEWHERE (space-separated target triples).
+#
+# The darwin leg is the native check on an Apple-silicon Mac: ring and bundled
+# sqlite need an Apple SDK, so Linux cannot run it. It passes no `--target`,
+# which would only build a second target directory.
+check-host-cross:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    covered=" ${THEGN_CROSS_COVERED_ELSEWHERE:-} "
+    missing=()
+    if [ "$(uname -s)" = Darwin ]; then
+      cargo check --locked -p thegn-host --all-targets
+    elif [[ "$covered" == *" aarch64-apple-darwin "* ]]; then
+      echo "check-host-cross: aarch64-apple-darwin covered elsewhere (THEGN_CROSS_COVERED_ELSEWHERE)." >&2
+    else
+      missing+=("aarch64-apple-darwin: no darwin cross C toolchain on $(uname -s); run the gate on the Mac")
+    fi
+    if [ -n "${CC_x86_64_pc_windows_gnu:-}" ]; then
+      cargo check --locked -p thegn-host --all-targets --target x86_64-pc-windows-gnu
+    elif [[ "$covered" == *" x86_64-pc-windows-gnu "* ]]; then
+      echo "check-host-cross: x86_64-pc-windows-gnu covered elsewhere (THEGN_CROSS_COVERED_ELSEWHERE)." >&2
+    else
+      missing+=("x86_64-pc-windows-gnu: CC_x86_64_pc_windows_gnu is unset; run inside 'nix develop'")
+    fi
+    if [ "${#missing[@]}" -gt 0 ]; then
+      echo "check-host-cross: FAIL — thegn-host was not typechecked for:" >&2
+      printf '  %s\n' "${missing[@]}" >&2
+      exit 1
+    fi
 
 # Typecheck the crates the Android client links for aarch64-linux-android
 # (THE-3212). Check only: no NDK, because thegn-client's WebSocket is TLS-free
@@ -769,6 +815,7 @@ release-gate *args:
     cargo clippy --locked -p thegn-host --no-default-features --features iroh --all-targets -- -D warnings
     cargo clippy --locked -p thegn-host --features iroh --all-targets -- -D warnings
     cargo clippy --locked -p thegn-host --no-default-features --all-targets -- -D warnings
+    just check-host-cross
     just _test-shell
     just smoke
     just release-smoke "$candidate"

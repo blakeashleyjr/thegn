@@ -7,6 +7,14 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The release gate now typechecks `thegn-host` for both macOS and Windows, and fails when it cannot check one of them.
+
+### Fixed
+
+- The Windows build compiles again. A command that leaves a background process holding its input open no longer blocks thegn until that process exits.
+
 ## [0.1.0-alpha.183] — 2026-12-19
 
 ### Fixed
