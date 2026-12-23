@@ -19,6 +19,7 @@
 
 use anyhow::Result;
 use clap::Subcommand;
+use std::path::Path;
 use thegn_core::config::Config;
 use thegn_core::keymap::{self, Collision};
 use thegn_core::outln;
@@ -61,7 +62,7 @@ pub fn run_with_context(
     }
 }
 
-pub fn run_cli(cfg: &Config, action: &Action, cwd: Option<&std::path::Path>) -> Result<()> {
+pub fn run_cli(cfg: &Config, action: &Action, cwd: Option<&Path>) -> Result<()> {
     let repo_root = cwd.and_then(thegn_core::repo::toplevel);
     let root = repo_root.as_deref();
     let slug = root.and_then(|path| {

@@ -841,7 +841,7 @@ pub enum Command {
         full: bool,
         /// A doctor sub-verb (e.g. `bundle`). With none, print the report.
         #[command(subcommand)]
-        action: Option<DoctorAction>,
+        action: Option<cmd::doctor::Action>,
     },
     /// Inspect or tidy the state database and its recovery copies.
     Db {
@@ -1067,18 +1067,6 @@ pub enum Command {
         /// Command to run (empty ⇒ a login shell).
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
-    },
-}
-
-/// Sub-verbs of `thegn doctor`. `bundle` lives here (not under a top-level
-/// `thegn debug`, which is the BugStalker debugger namespace).
-#[derive(Subcommand, Clone)]
-pub enum DoctorAction {
-    /// Write a redacted debug support bundle (doctor JSON, redacted config,
-    /// bounded log tails, crash reports) as one tar.gz, printing a manifest.
-    Bundle {
-        #[command(flatten)]
-        args: cmd::bundle::BundleArgs,
     },
 }
 
@@ -3179,19 +3167,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Api { action } => cmd::api::run(&cfg, action),
         Command::Notify { action } => cmd::notify::run(action),
         Command::Logs { action } => cmd::logs::run(&cfg, action),
-        Command::Keys { action } => {
-            let repo_root = repo_context.as_deref().and_then(thegn_core::repo::toplevel);
-            let root = repo_root.as_deref();
-            let slug = root.and_then(|path| {
-                let db = thegn_core::db::Db::open_read_only_current()
-                    .ok()
-                    .flatten()?;
-                thegn_core::store::WorkspaceStore::repo_slug_lookup(&db, &path.to_string_lossy())
-                    .ok()
-                    .flatten()
-            });
-            cmd::keys::run_with_context(&cfg, &action, root, slug.as_deref())
-        }
+        Command::Keys { action } => cmd::keys::run_cli(&cfg, &action, repo_context.as_deref()),
         Command::Db { action } => cmd::db::run(action),
         Command::Doctor {
             json,
@@ -3200,33 +3176,18 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             fix_terminal,
             full,
             action,
-        } => {
-            if (fix || fix_terminal) && action.is_some() {
-                anyhow::bail!("doctor fix options cannot be combined with a subcommand");
-            }
-            if fix && fix_terminal {
-                anyhow::bail!("--fix and --fix-terminal cannot be combined");
-            }
-            if fix_terminal && json {
-                anyhow::bail!("--fix-terminal cannot be combined with --json");
-            }
-            match action {
-                Some(DoctorAction::Bundle { args }) => {
-                    cmd::bundle::run(&cfg, args, config_path, repo_context.clone())
-                }
-                None => cmd::doctor::run(
-                    &cfg,
-                    json,
-                    strict,
-                    fix,
-                    fix_terminal,
-                    full,
-                    config_path,
-                    repo_context,
-                    &cli.overrides,
-                ),
-            }
-        }
+        } => cmd::doctor::run_cli(
+            &cfg,
+            json,
+            strict,
+            fix,
+            fix_terminal,
+            full,
+            action,
+            config_path,
+            repo_context,
+            &cli.overrides,
+        ),
         // Dispatched before run_subcommand (it falls through to the TUI);
         // unreachable here, kept for match exhaustiveness.
         Command::Setup => Ok(()),
@@ -3275,12 +3236,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Views { action } => cmd::views::run(&cfg, action),
         Command::Attach { session } => cmd::attach::run(&cfg, session),
         Command::Pair { action } => cmd::pair::run(&cfg, action),
-        Command::Daemon { socket, action } => match action {
-            // `thegn daemon stop` (and any future daemon verb) drives the
-            // control socket; bare `thegn daemon [--socket]` runs the daemon.
-            Some(action) => cmd::daemon::run(&cfg, action),
-            None => daemon::run_blocking(&cfg, socket),
-        },
+        Command::Daemon { socket, action } => cmd::daemon::run_or_serve(&cfg, socket, action),
         Command::Bridge => {
             // The resident agent: framed protocol over stdio until EOF. stdout is
             // the protocol channel — nothing else may write to it.
