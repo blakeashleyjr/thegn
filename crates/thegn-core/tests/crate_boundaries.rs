@@ -226,6 +226,53 @@ fn gui_crates_depend_only_on_frontend_crates() {
 }
 
 #[test]
+fn gui_workspace_version_matches_root() {
+    let root = workspace_root();
+    let root_manifest: toml::Value =
+        toml::from_str(&std::fs::read_to_string(root.join("Cargo.toml")).unwrap()).unwrap();
+    let gui_manifest: toml::Value =
+        toml::from_str(&std::fs::read_to_string(root.join("gui/Cargo.toml")).unwrap()).unwrap();
+    assert_eq!(
+        gui_manifest["workspace"]["package"]["version"],
+        root_manifest["workspace"]["package"]["version"],
+        "owner decision 9: bump the GUI and root workspace versions together"
+    );
+}
+
+#[test]
+fn root_lock_has_no_gpu_or_windowing_crates() {
+    let lock = std::fs::read_to_string(workspace_root().join("Cargo.lock")).unwrap();
+    for forbidden in ["name = \"wgpu\"", "name = \"winit\"", "name = \"cosmic-text\""] {
+        assert!(
+            !lock.lines().any(|line| line == forbidden),
+            "{forbidden} belongs in gui/Cargo.lock only"
+        );
+    }
+    assert!(
+        !lock.lines().any(|line| line.starts_with("name = \"wgpu-")),
+        "wgpu helper crates belong in gui/Cargo.lock only"
+    );
+}
+
+#[test]
+fn gui_patch_mirrors_root_alacritty_patch() {
+    let root = workspace_root();
+    let root_manifest: toml::Value =
+        toml::from_str(&std::fs::read_to_string(root.join("Cargo.toml")).unwrap()).unwrap();
+    let gui_manifest: toml::Value =
+        toml::from_str(&std::fs::read_to_string(root.join("gui/Cargo.toml")).unwrap()).unwrap();
+    assert_eq!(
+        root_manifest["patch"]["crates-io"]["alacritty_terminal"]["path"].as_str(),
+        Some("vendor/alacritty_terminal")
+    );
+    assert_eq!(
+        gui_manifest["patch"]["crates-io"]["alacritty_terminal"]["path"].as_str(),
+        Some("../vendor/alacritty_terminal"),
+        "a root [patch] does not reach gui/"
+    );
+}
+
+#[test]
 fn substrates_are_only_used_by_their_owners() {
     let members = members();
     let mut problems = Vec::new();

@@ -1,8 +1,6 @@
-test(core): make the attention batch tests detect per-row commits
+fix(gui): guard workspace version and lockfile parity
 
-Seed live session hands for every worktree and assert only the targeted ones
-are cleared. Install a commit hook and assert one commit per batch. The
-notification batch test now dismisses two of three rows and checks the
-remaining unread id.
+Align the GUI workspace and its lock entries with the root alpha.183 version,
+add version/root-lock/patch boundary tests, and check GUI lock freshness from lint.
 
-Refs: THE-3816
+Refs: THE-3230

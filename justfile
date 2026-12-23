@@ -1100,6 +1100,8 @@ lint: ratchets perf-selftest check-wasm-test
     # disables treefmt's cache, formats in place, then exits nonzero on any change.
     treefmt --ci
     cargo clippy --workspace --all-targets -- -D warnings
+    # GUI lockfile freshness (its own workspace; never compiled here).
+    just gui-lock-check
     # Every tracked shell script, not a hand-kept list — the list had drifted to
     # 9 of 20 files, silently excluding the user-facing setup-macos.sh and all
     # of scripts/ci/. `git ls-files` keeps new scripts covered by default.
@@ -2227,7 +2229,8 @@ remote-parity *args:
 remote-daily *args:
     bash test/remote-daily.sh "$@"
 
-# ---- gui/ (the GPU client; its own cargo workspace, not part of `just ci`) ----
+# ---- gui/ (the GPU client; its own workspace, not compiled by `just ci`) ----
+# Only `gui-lock-check` runs from `just lint`.
 # See gui/TESTING.md. These compile a wgpu/winit/cosmic-text graph: on the build
 # box (`target/tools/bx run 'just gui-test'`), not on a busy laptop.
 
@@ -2236,6 +2239,11 @@ remote-daily *args:
 # without an adapter (see gui-gpu-test).
 gui-test *args:
     cd gui && cargo test --workspace {{args}}
+
+# Fail when gui/Cargo.lock is stale against gui/ or its shared path crates.
+# Fix: `cd gui && cargo update --workspace`.
+gui-lock-check:
+    cargo metadata --locked --manifest-path gui/Cargo.toml --format-version 1 >/dev/null
 
 # Only the pixel goldens (app + renderer), compare mode. A mismatch writes
 # <name>.actual.png and <name>.diff.png beside the golden; every run copies the

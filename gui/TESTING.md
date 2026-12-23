@@ -8,6 +8,8 @@ busy laptop:
 target/tools/bx sync                                   # ship the tree
 target/tools/bx run 'cd gui && CARGO_BUILD_JOBS=8 cargo test'     # the lot
 target/tools/bx run 'just gui-test'                    # same, as a recipe
+just gui-lock-check                                    # fails if manifests/path crates changed without a lock update
+cd gui && cargo update --workspace                    # refresh the GUI lock after a dependency change
 ```
 
 The GUI is its own cargo workspace (`gui/`), outside `just ci`. The recipes

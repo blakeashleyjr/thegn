@@ -5,6 +5,9 @@ A separate cargo workspace (excluded from the root one, with its own
 TUI's build or `just ci`. Spec: `openspec/changes/add-native-client/design.md`,
 "The UI layer" and "Performance contract".
 
+Its workspace version follows the root workspace version; `just lint` checks
+that `gui/Cargo.lock` resolves cleanly with `just gui-lock-check`.
+
 | crate       | what                                                                                                                                                                                                                                                                                                                                                                                        |
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `thegn-gfx` | renderer library: device/surface/offscreen setup, glyph atlas (grows, then evicts), four WGSL pipelines (free + 16-byte cell instances), retained `Scene`, `TextSystem` (cosmic-text), terminal `GridRenderer` (procedural box drawing, attributes, highlights, row ring), animation clock, frame pacing policy, frame-stats recorder, optional software renderer. No windowing dependency. |
