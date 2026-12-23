@@ -922,3 +922,38 @@ async fn a_usage_gather_reaches_the_loop_through_the_stream() {
     feed.set_wanted(Vec::new());
     assert!(matches!(feed.link, Link::Idle));
 }
+
+#[test]
+fn a_remote_client_lists_projects_from_the_stream_alone() {
+    let streamed = SidebarView {
+        worktrees: vec![
+            sidebar_worktree("/repo/a", "a"),
+            sidebar_worktree("/repo/b", "b"),
+        ],
+        ..SidebarView::default()
+    };
+    // A local client keeps the project list its own hydration built.
+    let mut local = crate::chrome::FrameModel::default();
+    assert!(apply_sidebar_tree_inputs(&mut local, &streamed));
+    assert!(local.sidebar_workspaces.is_empty());
+
+    let _remote = crate::remote_mode::set_for_test();
+    let mut model = crate::chrome::FrameModel::default();
+    assert!(apply_sidebar_tree_inputs(&mut model, &streamed));
+    assert_eq!(
+        model.sidebar_workspaces,
+        vec![("app".into(), "repo".into(), "repo".into(), "/repo".into())],
+        "one project for its two worktrees"
+    );
+    assert!(
+        !apply_sidebar_tree_inputs(&mut model, &streamed),
+        "the same body again is no change"
+    );
+}
+
+#[test]
+fn only_a_remote_client_asks_the_server_for_its_name() {
+    assert!(!wanted_topics(&bare_cfg()).contains(&TopicId::Status));
+    let _remote = crate::remote_mode::set_for_test();
+    assert!(wanted_topics(&bare_cfg()).contains(&TopicId::Status));
+}

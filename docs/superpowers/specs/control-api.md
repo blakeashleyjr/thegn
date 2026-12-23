@@ -1160,7 +1160,9 @@ These are current contracts; changing them needs an explicit owner decision:
   scope.
 - User-level view topics such as `usage` and `weather` are marked in the view
   catalog and are denied to remote tokens by default: a pairing's topic
-  allowlist starts empty and is widened only by `thegn pair new --allow-topic`.
+  allowlist starts empty and is widened only by `thegn pair new --allow-topic`
+  or by `--preset tui`, which grants every fixed user-level topic with the
+  scopes `read,write,git,exec` for a terminal UI client.
   Local (unix-socket) callers read every user-level topic. This does not add a
   separate `user` scope; a `read` token alone never reaches them.
 - `write` effectively implies admin access through the local unix socket when

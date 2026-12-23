@@ -897,10 +897,15 @@ pub(crate) fn load_or_seed_session(
 
 /// Startup variant that keeps the DB opened for session restoration, allowing
 /// the first-frame model to reuse the same migrated connection.
+///
+/// A remote client has no local session: it starts empty and opens nothing.
 pub(crate) fn load_or_seed_session_with_db(
     cwd: &std::path::Path,
     cfg: &thegn_core::config::Config,
 ) -> (crate::session::Session, bool, Option<thegn_core::db::Db>) {
+    if crate::remote_mode::active() {
+        return (crate::session::Session::default(), false, None);
+    }
     let _span = tracing::info_span!("load_or_seed_session").entered();
     use crate::session::{GroupKind, Session, WorktreeGroup};
 
@@ -5335,6 +5340,25 @@ fn classify_db_open_error(error: &anyhow::Error) -> StateDbAvailability {
     }
 }
 
+/// The one door to a local model build. Every refresh of the terminal UI goes
+/// through here, so a remote client, whose model comes from the server's view
+/// stream, builds none: no database, no git, no glyph scan. Arguments are those
+/// of [`spawn_model_hydration`].
+pub(crate) fn request_model_refresh(
+    tx: tokio_mpsc::UnboundedSender<(u64, FrameModel)>,
+    generation: u64,
+    session: crate::session::Session,
+    waker: Option<std::sync::Arc<dyn thegn_ui_core::Waker>>,
+    hints: HydrateHints,
+    heal_gate: Option<std::sync::Arc<crate::startup_heal::HealGate>>,
+) {
+    if crate::remote_mode::active() {
+        tracing::trace!(target: "thegn::remote", generation, "model refresh skipped in remote mode");
+        return;
+    }
+    spawn_model_hydration(tx, generation, session, waker, hints, heal_gate);
+}
+
 /// `gen` tags the result so the event loop can drop models that were spawned
 /// before a workspace/worktree switch but land after it (spawn_blocking tasks
 /// complete out of order; a stale model would resurrect the old sidebar).
@@ -5501,6 +5525,9 @@ pub(crate) fn spawn_panel_prefetch(
     mut hints: HydrateHints,
     waker: Option<std::sync::Arc<dyn thegn_ui_core::Waker>>,
 ) -> crate::sched::Admission {
+    if crate::remote_mode::active() {
+        return crate::sched::Admission::Unavailable;
+    }
     if hints.scope.active_wt_tag.is_empty() {
         hints.scope.active_wt_tag = thegn_core::log_trace::wt_slug(&cwd);
     }
@@ -5599,6 +5626,9 @@ pub(crate) fn spawn_pr_cache_refresh_with_generation(
     waker: Option<TerminalWaker>,
     generation: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
 ) {
+    if crate::remote_mode::active() {
+        return;
+    }
     // Takes the worktree path, NOT the Session: the refreshers only ever read
     // the active tab's path, and a by-value Session is a String-heavy deep
     // clone on the loop thread at every call site (4× per worktree switch).
@@ -7100,6 +7130,9 @@ pub(crate) fn spawn_my_work_refresh(
     all: bool,
     waker: Option<TerminalWaker>,
 ) {
+    if crate::remote_mode::active() {
+        return;
+    }
     crate::sched::spawn_bg_replaceable(move || {
         use thegn_core::work::{ALL_SCOPE, WorkGroup, WorkKind, WorkRow};
 
@@ -7529,7 +7562,7 @@ pub(crate) fn toggle_system_scope(
     expanded: bool,
 ) -> String {
     let all = crate::panel::scope::toggle_system_all();
-    spawn_model_hydration(
+    request_model_refresh(
         tx.clone(),
         generation,
         session.clone_for_hydrate(),
@@ -7569,7 +7602,7 @@ pub(crate) fn toggle_across_scope(
     expanded: bool,
 ) -> String {
     let all = crate::panel::scope::toggle_across_all();
-    spawn_model_hydration(
+    request_model_refresh(
         tx.clone(),
         generation,
         session.clone(),
@@ -7599,7 +7632,7 @@ pub(crate) fn toggle_merge_scope(
     expanded: bool,
 ) -> String {
     let all = crate::panel::scope::toggle_merge_all();
-    spawn_model_hydration(
+    request_model_refresh(
         tx.clone(),
         generation,
         session.clone(),
@@ -7632,6 +7665,9 @@ pub(crate) fn retarget_diff_watcher(
     refresh_tx: &tokio_mpsc::UnboundedSender<RefreshKind>,
     waker: &TerminalWaker,
 ) {
+    if crate::remote_mode::active() {
+        return; // the active worktree is on the server
+    }
     let cwd = active_tab_path(session);
     if !cwd.is_dir() {
         return;

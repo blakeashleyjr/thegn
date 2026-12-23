@@ -1,0 +1,12 @@
+# Zones of the terminal UI that a client of a remote server (`thegn --connect`)
+# cannot draw yet. They show "not available on a remote server yet (THE-xxxx)"
+# instead, because their content is still built from the local database, git or
+# local processes (`Source::Seat` in crates/thegn-host/src/element/mod.rs).
+#
+# SHRINK-ONLY. Enforced by `remote_zones_ratchet_matches_seat_zones` in
+# crates/thegn-host/src/remote_mode_tests.rs. When a zone starts drawing from
+# the server's view stream, make it `Source::Stream` and delete its line here.
+# Never add a line: a new zone must stream its content or be client-local.
+
+Center
+Panel

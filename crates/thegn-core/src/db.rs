@@ -1942,6 +1942,7 @@ fn add_open_context(error: anyhow::Error, path: &Path) -> anyhow::Error {
 impl Db {
     #[track_caller]
     pub fn open() -> Result<Db> {
+        crate::db_open_stats::note_attempt(std::panic::Location::caller());
         // Timed for the loop-thread open counter (THE-179). Only opens on the
         // render/input thread are recorded — those are the ones that can freeze
         // a frame, since SQLite's `busy_timeout` here is 5 SECONDS. Off the loop
@@ -2029,16 +2030,19 @@ impl Db {
     /// (dir creation + on-disk connection + migration) without mutating the
     /// process-global `XDG_STATE_HOME`. Used by tests and by host integration
     /// tests across the workspace, hence `pub`.
+    #[track_caller]
     pub fn open_at(path: &std::path::Path) -> Result<Db> {
         Self::open_at_with_busy_timeout(path, std::time::Duration::from_millis(5000))
     }
 
     /// Open a file-backed database with a caller-bounded SQLite busy timeout.
     /// This is used by deadline-sensitive background work such as lease renewal.
+    #[track_caller]
     pub fn open_at_with_busy_timeout(
         path: &std::path::Path,
         busy_timeout: std::time::Duration,
     ) -> Result<Db> {
+        crate::db_open_stats::note_attempt(std::panic::Location::caller());
         refuse_real_state_write(path);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|error| add_open_context(error.into(), path))?;
@@ -2158,7 +2162,9 @@ impl Db {
     /// Unlike [`Self::open_read_only_at`], this may use existing WAL/SHM
     /// sidecars so a real migration preflight sees the latest target rows. It
     /// still performs no schema initialization, migration, or startup prune.
+    #[track_caller]
     pub fn open_read_only_wal_at(path: &std::path::Path) -> Result<Option<Db>> {
+        crate::db_open_stats::note_attempt(std::panic::Location::caller());
         if !Self::read_only_file_exists(path)? {
             return Ok(None);
         }
@@ -2189,7 +2195,9 @@ impl Db {
     /// whose dry-run contract is strictly read-only. An absent file is
     /// represented as `None` so callers can inspect an empty, not-yet-created
     /// target without manufacturing a database.
+    #[track_caller]
     pub fn open_read_only_at(path: &std::path::Path) -> Result<Option<Db>> {
+        crate::db_open_stats::note_attempt(std::panic::Location::caller());
         if !Self::read_only_file_exists(path)? {
             return Ok(None);
         }
@@ -2274,12 +2282,14 @@ impl Db {
     }
 
     /// Read-only counterpart to [`Db::open`] for dry-run command paths.
+    #[track_caller]
     pub fn open_read_only() -> Result<Option<Db>> {
         Self::open_read_only_at(&db_path())
     }
 
     /// Read the current state DB without creating, migrating, pruning, or
     /// changing its journal mode.
+    #[track_caller]
     pub fn open_read_only_current() -> Result<Option<Db>> {
         Self::open_read_only_current_at(&db_path())
     }

@@ -386,6 +386,7 @@ pub mod reflog;
 pub mod registers;
 pub mod release_bump;
 pub mod remote;
+pub mod remote_tripwire;
 pub mod remote_tune;
 pub mod repo;
 pub mod repo_map;

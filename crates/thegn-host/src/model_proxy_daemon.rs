@@ -1136,6 +1136,9 @@ fn supervisor_wait(step: SupervisorStep, failures: u32) -> Option<Duration> {
 /// once. Safe to call again on every successful config reload; the supervisor
 /// applies changes off the UI loop and restarts crashes on a backoff schedule.
 pub fn spawn_supervisor(cfg: &Config) {
+    if crate::remote_mode::active() {
+        return;
+    }
     DESIRED.publish(&cfg.model_proxy);
     if !cfg.model_proxy.enabled
         || SUPERVISOR_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst)

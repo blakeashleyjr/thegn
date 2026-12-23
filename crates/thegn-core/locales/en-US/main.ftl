@@ -278,3 +278,4 @@ calendar-weekday-thu-two = Th
 calendar-weekday-fri-two = Fr
 calendar-weekday-sat-two = Sa
 calendar-weekday-sun-two = Su
+remote-gap = not available on a remote server yet ({ $issue })

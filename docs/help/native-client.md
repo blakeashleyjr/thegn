@@ -63,9 +63,20 @@ profile, not from `THEGN_CONNECT_TOKEN`. A profile whose token reference is an
 protected file. `peer:` needs a build with the Iroh transport. If the remote
 service is too old to offer the views the UI needs (`views.v1`,
 `sidebar.v1`), the status bar names the missing feature and the thegn version
-the server needs. Mint a token with the scopes needed by the UI, for
-example `thegn pair new --scope read,write`, and revoke it with
-`thegn pair revoke ID` when it is no longer needed.
+the server needs. On the server, `thegn pair new --preset tui` mints a code
+with what the UI needs: the scopes `read,write,git,exec` and every user-level
+topic, never `admin`. `--preset` sets the scopes itself, so it refuses
+`--scope`; add a calendar month with `--allow-topic calendar:2026-03`. Revoke
+the token with `thegn pair revoke ID` when it is no longer needed.
+
+A connected UI is a client only. It does not open the state database on your
+machine, run git there, or poll pull requests and CI. The sidebar and the bars
+show the server; a project appears once it has a worktree. The panel and the
+center are "not available on a remote server yet" and say so, and so does any
+action that needs a local session. The keyboard reaches help, focus, the sidebar
+and quitting; mouse and paste are ignored. Your layout is saved for each server
+in `$XDG_STATE_HOME/thegn/clients/`, under the id the server reports. A
+restarted server reports a new id, so its layout starts from the defaults again.
 
 ## Pair a browser
 

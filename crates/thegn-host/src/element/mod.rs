@@ -90,6 +90,8 @@ pub enum Zone {
     Tabbar,
     /// The right-aligned pin chips in the tab strip.
     Pins,
+    /// The panes (or the splash) between the tab strip and the statusbar.
+    Center,
     Sidebar,
     Panel,
     /// A floating overlay (`layer.rs`); out of scope for migration, present for
@@ -97,7 +99,42 @@ pub enum Zone {
     Layer,
 }
 
+/// Where a zone's content comes from when this UI is attached to a remote
+/// server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// Drawn from the server's view stream.
+    Stream,
+    /// Belongs to this client alone; there is nothing to stream.
+    Local,
+    /// Still built from this machine's database, git or processes, so a remote
+    /// client shows a placeholder instead.
+    Seat,
+}
+
 impl Zone {
+    /// Every zone, for checks that must not miss a new one.
+    pub const ALL: [Zone; 8] = [
+        Zone::Masthead,
+        Zone::Statusbar,
+        Zone::Tabbar,
+        Zone::Pins,
+        Zone::Center,
+        Zone::Sidebar,
+        Zone::Panel,
+        Zone::Layer,
+    ];
+
+    /// This zone's [`Source`] on a remote server. Moving a zone from `Seat` to
+    /// `Stream` deletes its line from `test/remote-zones-ratchet.txt`.
+    pub fn remote_source(self) -> Source {
+        match self {
+            Zone::Masthead | Zone::Statusbar | Zone::Sidebar => Source::Stream,
+            Zone::Tabbar | Zone::Pins | Zone::Layer => Source::Local,
+            Zone::Center | Zone::Panel => Source::Seat,
+        }
+    }
+
     /// The help context key for this zone — the same string
     /// [`crate::help::context::zone_key`] resolves a focus zone to, so an
     /// element's zone and its documentation page share one vocabulary. The
@@ -107,7 +144,7 @@ impl Zone {
         match self {
             Zone::Masthead => "zone:masthead",
             Zone::Statusbar => "zone:statusbar",
-            Zone::Tabbar | Zone::Pins | Zone::Layer => "zone:center",
+            Zone::Tabbar | Zone::Pins | Zone::Center | Zone::Layer => "zone:center",
             Zone::Sidebar => "zone:sidebar",
             Zone::Panel => "zone:panel",
         }

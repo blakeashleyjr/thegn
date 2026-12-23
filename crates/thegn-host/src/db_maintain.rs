@@ -133,6 +133,9 @@ pub(crate) fn install_notice(
 
 /// Arm maintenance; the first pass waits [`FIRST_PASS_DELAY`] from here.
 pub(crate) fn arm_after_first_frame() {
+    if crate::remote_mode::active() {
+        return;
+    }
     STATE.arm(mono_now_ms());
 }
 

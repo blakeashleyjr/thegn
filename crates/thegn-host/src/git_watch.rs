@@ -563,6 +563,9 @@ pub(crate) fn spawn_main_checkout_heal(
     refresh_tx: tokio_mpsc::UnboundedSender<RefreshKind>,
     waker: TerminalWaker,
 ) {
+    if crate::remote_mode::active() {
+        return;
+    }
     tokio::task::spawn_blocking(move || {
         // off-loop: inside spawn_blocking
         let Some(common_parent) = thegn_core::util::git_out_path(

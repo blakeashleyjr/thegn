@@ -485,7 +485,8 @@ machine (or another window) can attach.
 
 1. `thegn serve` starts the listener — `127.0.0.1:5380` by default.
 2. `thegn pair new --scope read,write` mints a **single-use** pairing URL.
-   The code is printed **once**; only its hash is stored.
+   The code is printed **once**; only its hash is stored. Use
+   `--preset tui` instead of `--scope` for a terminal UI client.
 3. The client redeems the URL for a token.
 
 When `[serve] health_bind` is set, `thegn serve` opens a second,

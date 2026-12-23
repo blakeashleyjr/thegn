@@ -39,7 +39,7 @@ use crate::handlers::provision::{
 };
 use crate::hydrate::{
     RefreshKind, active_tab_path, build_initial_model, neighbor_worktree_paths,
-    retarget_diff_watcher, spawn_model_hydration, spawn_panel_prefetch, spawn_pr_cache_refresh,
+    request_model_refresh, retarget_diff_watcher, spawn_panel_prefetch, spawn_pr_cache_refresh,
 };
 use crate::hydrate_schedule::{RefreshGeneration, ScheduleOwner};
 use crate::input::key_bytes;
@@ -1010,7 +1010,9 @@ pub async fn main(
     // join it just before the loop, so it is still published before any pane
     // can launch without sitting serially on the launch→first-frame path.
     let control_publish_task = tokio::task::spawn_blocking(move || {
-        crate::daemon::control_publish::publish_for_config(&daemon_cfg);
+        if !crate::remote_mode::active() {
+            crate::daemon::control_publish::publish_for_config(&daemon_cfg);
+        }
     });
     let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
     let session_t0 = std::time::Instant::now();
@@ -1026,7 +1028,8 @@ pub async fn main(
         tokio_mpsc::unbounded_channel::<Vec<crate::session::WorktreeGroup>>();
     crate::update_notice::spawn(
         cfg.update
-            .check_enabled(crate::channel_state::current() == thegn_core::channel::Channel::Dev),
+            .check_enabled(crate::channel_state::current() == thegn_core::channel::Channel::Dev)
+            && !crate::remote_mode::active(),
         refresh_tx.clone(),
         waker.clone(),
     );
@@ -1085,21 +1088,24 @@ pub async fn main(
     // framework's shim. See `thegn_core::merge_guard`.
     // Off-loop: `git_common_dir` stats/reads `.git` and `install` rewrites hook
     // files — blocking fs I/O that nothing in the first frame depends on.
-    if cfg.git.merge_guard {
+    let local = !crate::remote_mode::active();
+    if local && cfg.git.merge_guard {
         let guard_cwd = cwd.clone();
         tokio::task::spawn_blocking(move || install_merge_guard_if_consented(&guard_cwd));
     }
     // Reconcile configured skills into persisted local worktrees. The adapter
     // immediately hands the bounded filesystem work to a Background thread;
     // this call never blocks the compositor loop.
-    crate::skill_seed::seed_persisted_worktrees(&cfg);
+    if local {
+        crate::skill_seed::seed_persisted_worktrees(&cfg);
+    }
     // Embedded host nix cache: when any env opts into `[env.<name>.provider]
     // host_cache`, serve the host /nix/store on an ephemeral loopback port for the
     // whole session. Each provider worktree's reverse tunnel then forwards a fixed
     // sandbox port to this one (see connect_worktree_bridge). Held for main's
     // lifetime; the bound port is threaded into the bridge connect.
     let host_cache_port = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0));
-    if cfg.env.values().any(|e| e.provider.host_cache) {
+    if local && cfg.env.values().any(|e| e.provider.host_cache) {
         let published_port = std::sync::Arc::clone(&host_cache_port);
         tokio::spawn(async move {
             match crate::nixcache::serve(([127, 0, 0, 1], 0).into()).await {
@@ -1192,7 +1198,7 @@ pub async fn main(
     model.weather_cfg = cfg.weather.clone();
     let (model_tx, model_rx) = tokio_mpsc::unbounded_channel::<(u64, FrameModel)>();
     let hydration_t0 = std::time::Instant::now();
-    spawn_model_hydration(
+    request_model_refresh(
         model_tx.clone(),
         0,
         session.clone_for_hydrate(),
@@ -1425,13 +1431,15 @@ pub async fn main(
     // THE-661: a bounded atomic count, not an unbounded channel of batches.
     let sandbox_event_counter =
         std::sync::Arc::new(crate::sandbox_events::SandboxEventCounter::default());
-    crate::sandbox_gc_gate::with_startup_sandbox_events(&cfg, || {
-        crate::sandbox_events::spawn(
-            &cfg.sandbox,
-            std::sync::Arc::clone(&sandbox_event_counter),
-            waker.clone(),
-        );
-    });
+    if local {
+        crate::sandbox_gc_gate::with_startup_sandbox_events(&cfg, || {
+            crate::sandbox_events::spawn(
+                &cfg.sandbox,
+                std::sync::Arc::clone(&sandbox_event_counter),
+                waker.clone(),
+            );
+        });
+    }
     // Taken in the event loop below (audit run.rs:825): a container event was
     // written to the DB, so mark the audit panel dirty.
 
@@ -3350,7 +3358,7 @@ fn open_panel_section(
     panel_ui.scroll = 0;
     persist_panel_state(panel_ui);
     *hydration_gen += 1;
-    spawn_model_hydration(
+    request_model_refresh(
         model_tx.clone(),
         *hydration_gen,
         session.clone_for_hydrate(),
@@ -3419,7 +3427,7 @@ fn cycle_panel_width(
     panel_ui.scroll = 0;
     persist_panel_state(panel_ui);
     *hydration_gen += 1;
-    spawn_model_hydration(
+    request_model_refresh(
         model_tx.clone(),
         *hydration_gen,
         session.clone_for_hydrate(),
@@ -9655,7 +9663,7 @@ async fn event_loop<T: Terminal>(
     // exit best-effort-deactivates and kills every resident session.
     let (plugin_tx, mut plugin_rx) = crate::plugins::plugin_channel();
     let mut plugins_state = crate::handlers::plugins::PluginsState::new(current_config.clone());
-    if current_config.daemon.enabled {
+    if current_config.daemon.enabled && !crate::remote_mode::active() {
         crate::plugin_stats::install_status_writer(
             thegn_core::util::xdg_state_home().join("thegn"),
         );
@@ -10848,6 +10856,7 @@ async fn event_loop<T: Terminal>(
         let mut to_launch: Vec<thegn_core::config::Pin> =
             crate::pins::PinSupervisor::eager_pins(&current_config, ws.as_deref())
                 .into_iter()
+                .filter(|_| !crate::remote_mode::active())
                 .cloned()
                 .collect();
         if let Some(db) = startup_db.as_ref()
@@ -11260,6 +11269,9 @@ async fn event_loop<T: Terminal>(
             let identity_tx = group_identity_tx.clone();
             let identity_waker = waker.clone();
             tokio::task::spawn_blocking(move || {
+                if crate::remote_mode::active() {
+                    return;
+                }
                 let Ok(db) = thegn_core::db::Db::open() else {
                     return;
                 };
@@ -11302,6 +11314,9 @@ async fn event_loop<T: Terminal>(
                 let gc_refresh_tx = refresh_tx.clone();
                 let gc_waker = waker.clone();
                 tokio::task::spawn_blocking(move || {
+                    if crate::remote_mode::active() {
+                        return;
+                    }
                     let Ok(db) = thegn_core::db::Db::open() else {
                         return;
                     };
@@ -11373,7 +11388,7 @@ async fn event_loop<T: Terminal>(
                 thegn_core::thread_name::try_spawn_named("thegn-crashscan", move || {
                     crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
                     let reports = thegn_core::diagnostics::unacknowledged_reports();
-                    if reports.is_empty() {
+                    if reports.is_empty() || crate::remote_mode::active() {
                         return;
                     }
                     let Ok(db) = thegn_core::db::Db::open() else {
@@ -11394,7 +11409,7 @@ async fn event_loop<T: Terminal>(
             // successful composed-frame write, not when bytes enter its queue.
             crate::db_maintain::arm_after_first_frame();
             tokio::task::spawn_blocking(thegn_core::diff_highlight::warm);
-            if plugins_host.is_none() {
+            if plugins_host.is_none() && !crate::remote_mode::active() {
                 let config_dir = thegn_core::config::Config::path()
                     .parent()
                     .map(std::path::Path::to_path_buf)
@@ -11413,6 +11428,7 @@ async fn event_loop<T: Terminal>(
             dirty = true;
             let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
             if keymap.config().drawer.prewarm
+                && !crate::remote_mode::active()
                 && let Some(dir) = active_cwd(&session)
             {
                 drawer_runtime.prewarm_files_with_identity(
@@ -11586,7 +11602,9 @@ async fn event_loop<T: Terminal>(
         // dir: every terminal resolves to the same cwd, so a terminal→terminal
         // switch was invisible here and the env chips stayed stale.
         let current_key = crate::hydrate::active_slice_key(&session);
-        if last_active_worktree.as_deref() != Some(current_key.as_path()) {
+        if !crate::remote_mode::active()
+            && last_active_worktree.as_deref() != Some(current_key.as_path())
+        {
             if crate::chrome::cancel_tab_lift_on_transition(&mut tab_lift, &mut model.status) {
                 tab_lift_discard_until_release = mouse_left_down;
                 dirty = true;
@@ -16002,13 +16020,15 @@ async fn event_loop<T: Terminal>(
             // until a roster row exists, which nothing would ever discover
             // otherwise), then on every roster change, then on cadence while
             // the board is being watched.
-            if crate::monitor_pipeline::sample_demand(
-                dispatch_sampled_at.is_some(),
-                roster_stale,
-                board_live,
-                panel_pipeline_live,
-                due,
-            ) {
+            if !crate::remote_mode::active()
+                && crate::monitor_pipeline::sample_demand(
+                    dispatch_sampled_at.is_some(),
+                    roster_stale,
+                    board_live,
+                    panel_pipeline_live,
+                    due,
+                )
+            {
                 // At most one read in flight; a dirty signal during one is
                 // remembered and re-issued when it lands.
                 if let Some(generation) = roster_fence.request(roster_stale) {
@@ -16075,6 +16095,18 @@ async fn event_loop<T: Terminal>(
         // recompose.
         {
             let applied = view_feed.apply_pending(&mut model);
+            // A remote client's saved layout arrives once its server has
+            // named itself; apply it as the launch would have.
+            if let Some(prefs) = crate::client_prefs::take_reloaded() {
+                sb.load(&prefs.sidebar);
+                want_sidebar = sb.mode != crate::layout::SidebarMode::Hidden;
+                sidebar_cols = sb.effective_cols(cols);
+                crate::panel_util::restore_panel_state(&prefs.panel, &mut panel_ui);
+                chrome = recompute_chrome!();
+                sb.rebuild(&mut model, &session);
+                need_relayout = true;
+                dirty = true;
+            }
             if applied != crate::view_feed::Applied::default() {
                 loop_perf.tick(crate::perf::WakeSource::Refresh);
                 bars_dirty |= applied.bars;
@@ -16719,7 +16751,7 @@ async fn event_loop<T: Terminal>(
                     // Fresh worktree + agent pane: re-hydrate so the sidebar
                     // and panel reflect it immediately.
                     hydration_gen = hydration_gen.wrapping_add(1);
-                    spawn_model_hydration(
+                    request_model_refresh(
                         model_tx.clone(),
                         hydration_gen,
                         session.clone_for_hydrate(),
@@ -18050,7 +18082,7 @@ async fn event_loop<T: Terminal>(
                 &current_config,
             );
             hydration_gen += 1;
-            spawn_model_hydration(
+            request_model_refresh(
                 model_tx.clone(),
                 hydration_gen,
                 session.clone_for_hydrate(),
@@ -18058,7 +18090,7 @@ async fn event_loop<T: Terminal>(
                 crate::hydrate::HydrateHints {
                     open: panel_ui.open,
                     expanded: panel_ui.width.is_expanded(),
-                    // Snapshot the TUI toggles on the loop; `spawn_model_hydration`
+                    // Snapshot the TUI toggles on the loop; `request_model_refresh`
                     // fills the empty active-worktree tag from the active tab.
                     scope: crate::panel::scope::PanelScope::current(String::new()),
                     profile: current_config.profile.clone(),
@@ -20549,6 +20581,11 @@ async fn event_loop<T: Terminal>(
                 residue_deadline_duration = None;
                 let wheel_event = m.mouse_buttons.contains(MouseButtons::VERT_WHEEL);
                 plugins_state.user_input();
+                if crate::remote_mode::active() {
+                    // Every click target acts on a local session or opens a
+                    // detail view of this machine; the keyboard is gated.
+                    continue;
+                }
                 let dispatch = crate::apps::dispatch_app_tab_input(
                     &app_host,
                     &mut last_mouse_at,
@@ -22781,6 +22818,9 @@ async fn event_loop<T: Terminal>(
                 crate::perf_timing::observe_input(&mut input_at, std::time::Instant::now());
                 loop_perf.input_event();
                 let k = normalize_key(k);
+                if crate::remote_mode::active() && crate::remote_mode::clamp_focus(&mut focus) {
+                    dirty = true;
+                }
                 if matches!(k.key, KeyCode::Escape) && tab_lift.take().is_some() {
                     tab_lift_discard_until_release = mouse_left_down;
                     crate::chrome::clear_tab_drag_hint(&mut model.status);
@@ -22845,6 +22885,9 @@ async fn event_loop<T: Terminal>(
                             focus.zone = crate::focus::Zone::Panel;
                         }
                         crate::help::HelpOutcome::Pending => {}
+                    }
+                    if crate::remote_mode::active() {
+                        crate::remote_mode::clamp_focus(&mut focus);
                     }
                     dirty = true;
                     continue;
@@ -24988,7 +25031,7 @@ async fn event_loop<T: Terminal>(
                                     &waker,
                                 );
                                 hydration_gen += 1;
-                                crate::hydrate::spawn_model_hydration(
+                                crate::hydrate::request_model_refresh(
                                     model_tx.clone(),
                                     hydration_gen,
                                     session.clone_for_hydrate(),
@@ -25017,7 +25060,7 @@ async fn event_loop<T: Terminal>(
                                     &waker,
                                 );
                                 hydration_gen += 1;
-                                crate::hydrate::spawn_model_hydration(
+                                crate::hydrate::request_model_refresh(
                                     model_tx.clone(),
                                     hydration_gen,
                                     session.clone_for_hydrate(),
@@ -26714,7 +26757,7 @@ async fn event_loop<T: Terminal>(
                                     });
                                     panel_ui.open = crate::panel::Section::Issues;
                                     hydration_gen += 1;
-                                    spawn_model_hydration(
+                                    request_model_refresh(
                                         model_tx.clone(),
                                         hydration_gen,
                                         session.clone_for_hydrate(),
@@ -27080,10 +27123,19 @@ async fn event_loop<T: Terminal>(
                     && !k.modifiers.contains(Modifiers::CTRL)
                     && !k.modifiers.contains(Modifiers::ALT)
                 {
-                    dispatch_sidebar_outcome!(
-                        sb.handle_key(&k.key, k.modifiers, &mut model, &session),
-                        &mut forced_palette_action
-                    )
+                    let outcome = if crate::remote_mode::active() {
+                        let key_ok = crate::remote_mode::sidebar_key_allowed(&k.key, sb.filtering);
+                        let admitted = key_ok
+                            .then(|| sb.handle_key(&k.key, k.modifiers, &mut model, &session))
+                            .and_then(crate::remote_mode::admit_sidebar_outcome);
+                        admitted.unwrap_or_else(|| {
+                            model.status = crate::remote_mode::blocked_status();
+                            SidebarOutcome::Redraw
+                        })
+                    } else {
+                        sb.handle_key(&k.key, k.modifiers, &mut model, &session)
+                    };
+                    dispatch_sidebar_outcome!(outcome, &mut forced_palette_action)
                 }
                 // Panel zone: Tab/Shift+Tab cycle panel tabs (Git → Work → System).
                 if forced_palette_action.is_none()
@@ -28075,7 +28127,7 @@ async fn event_loop<T: Terminal>(
                                                         }
                                                     });
                                                     hydration_gen += 1;
-                                                    crate::hydrate::spawn_model_hydration(
+                                                    crate::hydrate::request_model_refresh(
                                                         model_tx.clone(),
                                                         hydration_gen,
                                                         session.clone_for_hydrate(),
@@ -30582,6 +30634,13 @@ async fn event_loop<T: Terminal>(
                                 NavMove::PrevWorktree => Action::PrevWorktree,
                                 NavMove::NextWorktree => Action::NextWorktree,
                             };
+                        }
+                        if crate::remote_mode::active()
+                            && !crate::remote_mode::action_allowed(&action)
+                        {
+                            model.status = crate::remote_mode::blocked_status();
+                            dirty = true;
+                            continue;
                         }
                         if !model.state_db.mutations_allowed()
                             && !action_allowed_during_schema_refusal(&action)
@@ -34610,6 +34669,9 @@ async fn event_loop<T: Terminal>(
                 residue_deadline = None;
                 residue_deadline_duration = None;
                 plugins_state.user_input();
+                if crate::remote_mode::active() {
+                    continue; // no pane to paste into
+                }
                 crate::perf_timing::observe_input(&mut input_at, std::time::Instant::now());
                 loop_perf.input_event();
                 if let Some(builder) = theme_builder.as_mut() {
@@ -35469,6 +35531,18 @@ mod startup_deferred_work_tests {
                 "startup work escaped successful write gate: {work}"
             );
         }
+    }
+
+    #[test]
+    fn model_refresh_goes_through_the_router() {
+        // `request_model_refresh` is where a remote client stops building a
+        // local model, so a direct spawn here would bypass remote mode. The
+        // needle is split so this test does not find itself.
+        let needle = concat!("spawn_model_", "hydration(");
+        assert!(
+            !include_str!("run.rs").contains(needle),
+            "call crate::hydrate::request_model_refresh instead of {needle}…)"
+        );
     }
 
     #[test]
