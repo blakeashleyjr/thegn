@@ -140,6 +140,9 @@ enum PasteSource {
     Clipboard,
     /// A middle click: PRIMARY, or the clipboard when there is none.
     Primary,
+    /// The most recent copy-on-select value, which may still be queued for
+    /// the system PRIMARY provider.
+    PrimarySelection(String),
 }
 
 /// Read `source` on a blocking thread and hand the text back to the loop for
@@ -153,9 +156,10 @@ fn spawn_text_paste(
 ) {
     tokio::task::spawn_blocking(move || {
         let _admission = admission;
-        let text = match source {
+        let text = match &source {
             PasteSource::Clipboard => crate::clipboard::paste(),
             PasteSource::Primary => crate::clipboard::paste_primary(),
+            PasteSource::PrimarySelection(text) => Some(text.clone()),
         };
         if let Err(error) = tx.send((pane, source, text)) {
             tracing::debug!(%error, "text paste receiver is gone");
@@ -172,6 +176,29 @@ fn is_middle_press(buttons: &termwiz::input::MouseButtons) -> bool {
     use termwiz::input::MouseButtons;
     buttons.contains(MouseButtons::MIDDLE | MouseButtons::PRESS)
         && !buttons.intersects(MouseButtons::VERT_WHEEL | MouseButtons::HORZ_WHEEL)
+}
+
+fn selection_occludes_corner(
+    mouse_sel: Option<(u32, crate::copymode::Selection)>,
+    selecting: bool,
+    held_sel: Option<(u32, crate::copymode::Selection)>,
+) -> bool {
+    mouse_sel.is_some() && (selecting || held_sel.is_none())
+}
+
+fn multi_release_moved(press: (usize, usize), release: (usize, usize)) -> bool {
+    press != release
+}
+
+fn middle_click_source(
+    pane: u32,
+    selected_text: Option<&(u32, String)>,
+    copy_on_select: bool,
+) -> PasteSource {
+    selected_text
+        .filter(|(selected_pane, _)| copy_on_select && *selected_pane == pane)
+        .map(|(_, text)| PasteSource::PrimarySelection(text.clone()))
+        .unwrap_or(PasteSource::Primary)
 }
 
 struct ClipboardPasteAdmissionGuard;
@@ -11473,7 +11500,7 @@ async fn event_loop<T: Terminal>(
             && !crate::preview_retry::corner_occluded(
                 !crate::caret::no_popup_covers(),
                 app_host.active_tile_mut().is_some(),
-                mouse_sel.is_some(),
+                selection_occludes_corner(mouse_sel, mouse_selecting, held_sel),
                 replay.is_some(),
             );
         pending_corner_oob.retry_typed(corner_visible, |kind, bytes| {
@@ -19340,9 +19367,12 @@ async fn event_loop<T: Terminal>(
             let app_tile_active = app_host.active_tile_mut().is_some();
             // Output renumbers grid lines: move a held highlight along with its
             // text, or drop it once that text is gone.
-            if follow_held_selection(&mut mouse_sel, &mut held_sel, |id| {
-                panes.table.get(&id).map(|p| p.emulator())
-            }) {
+            if follow_held_selection(
+                &mut mouse_sel,
+                &mut held_sel,
+                &mut mouse_selection_text,
+                |id| panes.table.get(&id).map(|p| p.emulator()),
+            ) {
                 dirty = true;
             }
             // FAST PATH: a pure selection-drag move only changes the highlighted
@@ -20354,7 +20384,7 @@ async fn event_loop<T: Terminal>(
                         app_tile_active,
                         // A held highlight lasts until the next key; it must
                         // not blank the video that long.
-                        mouse_sel.is_some() && (mouse_selecting || held_sel.is_none()),
+                        selection_occludes_corner(mouse_sel, mouse_selecting, held_sel),
                         replay.is_some(),
                     );
                 if occluded_now && !corner_occluded {
@@ -20698,6 +20728,7 @@ async fn event_loop<T: Terminal>(
                     mouse_left_down = false;
                     mouse_selecting = false;
                     mouse_sel = None;
+                    held_sel = None;
                 }
                 if host_drag_active && matches!(&pre, &crate::handlers::overlay::MousePre::Consumed)
                 {
@@ -21364,6 +21395,16 @@ async fn event_loop<T: Terminal>(
                     if covered {
                         continue;
                     }
+                    let pending_selection = middle_click_source(
+                        id,
+                        mouse_selection_text.as_ref(),
+                        keymap.config().clipboard.copy_on_select,
+                    );
+                    let _ = dismiss_mouse_selection(
+                        &mut mouse_sel,
+                        &mut held_sel,
+                        &mut mouse_selection_text,
+                    );
                     crate::handlers::overlay::focus_mouse_pane(
                         id,
                         drawer,
@@ -21373,7 +21414,7 @@ async fn event_loop<T: Terminal>(
                     if try_admit_clipboard_paste(&CLIPBOARD_PASTE_ADMITTED) {
                         spawn_text_paste(
                             id,
-                            PasteSource::Primary,
+                            pending_selection,
                             ClipboardPasteAdmissionGuard,
                             paste_text_tx.clone(),
                             waker.clone(),
@@ -21711,11 +21752,14 @@ async fn event_loop<T: Terminal>(
                         center_dormant = false;
                         need_relayout = true;
                     }
-                    mouse_sel = None;
+                    let _ = dismiss_mouse_selection(
+                        &mut mouse_sel,
+                        &mut held_sel,
+                        &mut mouse_selection_text,
+                    );
                     mouse_freeze = None;
                     mouse_press = None;
                     mouse_drag_started = false;
-                    mouse_selection_text = None;
                     search_walk = None;
                     if let Some((id, content)) = hit_pane {
                         // Interacting with the terminal clears selections
@@ -22792,9 +22836,14 @@ async fn event_loop<T: Terminal>(
                             })
                             .unwrap_or(0);
                         if mouse_multi {
-                            if let Some(grown) = panes.table.get_mut(id).and_then(|p| {
-                                crate::copymode::extend_multi(p.emulator_mut(), row, col)
-                            }) {
+                            let moved = mouse_press.is_some_and(|(_, press_y, press_x, ..)| {
+                                multi_release_moved((press_y, press_x), (my, mx))
+                            });
+                            if moved
+                                && let Some(grown) = panes.table.get_mut(id).and_then(|p| {
+                                    crate::copymode::extend_multi(p.emulator_mut(), row, col)
+                                })
+                            {
                                 *sel = grown;
                             }
                         } else {
@@ -22837,7 +22886,8 @@ async fn event_loop<T: Terminal>(
                             held = crate::copymode::hold_released(p.emulator_mut(), sel, &text)
                                 .map(|sel| (*id, sel));
                             // The copy key reuses exactly this text.
-                            mouse_selection_text = Some((*id, text.clone()));
+                            mouse_selection_text =
+                                held.map(|_| (*id, text.clone()));
                             if keymap.config().clipboard.copy_on_select {
                                 // OSC52 reaches the outer terminal (and over
                                 // SSH); the native tool hits the local
@@ -23699,11 +23749,15 @@ async fn event_loop<T: Terminal>(
                 // The action is resolved later by the keymap (and may be
                 // rebound), while every other key still clears the highlight
                 // immediately as before.
-                let cleared_mouse_sel = take_mouse_selection_for_dispatch(&mut mouse_sel);
+                let saved_mouse_selection_text = mouse_selection_text.take();
+                let cleared_mouse_sel = dismiss_mouse_selection(
+                    &mut mouse_sel,
+                    &mut held_sel,
+                    &mut mouse_selection_text,
+                );
                 // A released mouse selection is copied from its frozen text
                 // exactly once on the next CopyPane dispatch. Any other key
                 // retires that cached selection as the normal highlight clears.
-                let saved_mouse_selection_text = mouse_selection_text.take();
                 if cleared_mouse_sel.is_some() {
                     dirty = true;
                 }
@@ -35091,6 +35145,7 @@ fn copy_pane_text(
 fn follow_held_selection<'a>(
     mouse_sel: &mut Option<(u32, crate::copymode::Selection)>,
     held: &mut Option<(u32, crate::copymode::Selection)>,
+    text: &mut Option<(u32, String)>,
     emulator: impl FnOnce(u32) -> Option<&'a dyn crate::emulator::PaneEmulator>,
 ) -> bool {
     let Some((id, sel)) = *held else {
@@ -35098,20 +35153,34 @@ fn follow_held_selection<'a>(
     };
     if *mouse_sel != *held {
         *held = None;
+        *text = None;
         return false;
     }
+    let Some((_, selected_text)) = text.as_ref().filter(|(text_id, _)| *text_id == id)
+    else {
+        // A multi-click selection is live in the emulator before release and
+        // has no cached copy text yet; it is moved with output by Alacritty.
+        return false;
+    };
     let now = emulator(id)
-        .and_then(|emu| crate::copymode::follow_held(emu, &sel))
+        .and_then(|emu| crate::copymode::follow_held(emu, &sel, selected_text))
         .map(|sel| (id, sel));
     let changed = now != *held;
     *mouse_sel = now;
     *held = now;
+    if now.is_none() {
+        *text = None;
+    }
     changed
 }
 
-fn take_mouse_selection_for_dispatch(
+fn dismiss_mouse_selection(
     mouse_sel: &mut Option<(u32, crate::copymode::Selection)>,
+    held_sel: &mut Option<(u32, crate::copymode::Selection)>,
+    text: &mut Option<(u32, String)>,
 ) -> Option<(u32, crate::copymode::Selection)> {
+    *held_sel = None;
+    *text = None;
     mouse_sel.take()
 }
 
@@ -35272,7 +35341,13 @@ mod copy_pane_selection_tests {
                     cursor: (0, 12),
                 },
             ));
-            let cleared_mouse_sel = super::take_mouse_selection_for_dispatch(&mut mouse_sel);
+            let mut held_sel = mouse_sel;
+            let mut cached_text = None;
+            let cleared_mouse_sel = super::dismiss_mouse_selection(
+                &mut mouse_sel,
+                &mut held_sel,
+                &mut cached_text,
+            );
             assert!(mouse_sel.is_none());
 
             let mut keymap = keymap::default_keymap();
@@ -35319,25 +35394,20 @@ mod held_selection_tests {
         let text = freeze.extract(&drag);
         let mut mouse_sel = hold_released(&mut e, &drag, &text).map(|sel| (7, sel));
         let mut held = mouse_sel;
+        let mut cached_text = Some((7, text));
         assert_eq!(mouse_sel, Some((7, drag)));
 
         // Nothing happened: no repaint. Output: the highlight moves along.
-        assert!(!follow_held_selection(&mut mouse_sel, &mut held, |_| emu(
-            &e
-        )));
+        assert!(!follow_held_selection(&mut mouse_sel, &mut held, &mut cached_text, |_| emu(&e)));
         e.advance(b"\r\nmore\r\noutput");
-        assert!(follow_held_selection(&mut mouse_sel, &mut held, |_| emu(
-            &e
-        )));
+        assert!(follow_held_selection(&mut mouse_sel, &mut held, &mut cached_text, |_| emu(&e)));
         let (_, moved) = mouse_sel.expect("still highlighted");
         assert_eq!(moved.anchor, (-2, 0));
         assert_eq!(extract(&e, &moved), "selected");
 
         // The next key takes it, and following cannot bring it back.
-        assert!(take_mouse_selection_for_dispatch(&mut mouse_sel).is_some());
-        assert!(!follow_held_selection(&mut mouse_sel, &mut held, |_| emu(
-            &e
-        )));
+        assert!(dismiss_mouse_selection(&mut mouse_sel, &mut held, &mut cached_text).is_some());
+        assert!(!follow_held_selection(&mut mouse_sel, &mut held, &mut cached_text, |_| emu(&e)));
         assert_eq!((mouse_sel, held), (None, None));
 
         // The loop's release arm keeps what `hold_released` returned.
@@ -35358,10 +35428,37 @@ mod held_selection_tests {
         let mut held = Some((7, Selection::new((0, 0))));
         let mark = Some((7, Selection::new((2, 4))));
         let mut mouse_sel = mark;
-        assert!(!follow_held_selection(&mut mouse_sel, &mut held, |_| emu(
-            &e
-        )));
+        let mut cached_text = Some((7, "selected".to_string()));
+        assert!(!follow_held_selection(&mut mouse_sel, &mut held, &mut cached_text, |_| emu(&e)));
         assert_eq!((mouse_sel, held), (mark, None));
+    }
+
+    #[test]
+    fn evicted_held_text_retires_the_cached_copy_text() {
+        let mut e = AlacrittyEmulator::new(3, 20, 1);
+        e.advance(b"alpha\r\nbeta\r\ngamma");
+        mark_press(&mut e, 0, 0);
+        let sel = Selection { anchor: (0, 0), cursor: (0, 4) };
+        let held_sel = hold_released(&mut e, &sel, "alpha").expect("held highlight");
+        let mut mouse_sel = Some((7, held_sel));
+        let mut held = mouse_sel;
+        let mut text = Some((7, "alpha".to_string()));
+        e.advance(b"\r\none\r\ntwo\r\nthree");
+        assert!(follow_held_selection(&mut mouse_sel, &mut held, &mut text, |_| emu(&e)));
+        assert_eq!((mouse_sel, held, text), (None, None, None));
+        assert!(!copy_pane_text(&e, 7, mouse_sel).contains("alpha"));
+    }
+
+    #[test]
+    fn stationary_multi_click_keeps_the_range_that_output_moved() {
+        let mut e = AlacrittyEmulator::new(3, 20, 1);
+        e.advance(b"alpha beta\r\nsecond\r\nthird");
+        let initial = crate::copymode::select_multi(&mut e, 2, 0, 2, " \t").expect("word");
+        e.advance(b"\r\nnew output");
+        let moved = crate::copymode::Selection::from(e.selection_range().expect("moved range"));
+        assert_ne!(moved, initial);
+        assert!(!multi_release_moved((0, 2), (0, 2)));
+        assert_eq!(extract(&e, &moved), "alpha");
     }
 
     #[test]
@@ -35379,6 +35476,36 @@ mod held_selection_tests {
         ] {
             assert!(!pastes(button));
         }
+    }
+
+    #[test]
+    fn middle_click_uses_a_pending_selection_write_before_system_primary() {
+        let selected = (7, "new selection".to_string());
+        assert_eq!(
+            middle_click_source(7, Some(&selected), true),
+            PasteSource::PrimarySelection("new selection".to_string())
+        );
+        assert_eq!(middle_click_source(7, Some(&selected), false), PasteSource::Primary);
+        assert_eq!(middle_click_source(8, Some(&selected), true), PasteSource::Primary);
+    }
+
+    #[test]
+    fn dismissing_for_a_middle_click_clears_the_highlight_and_cached_text() {
+        let mut mouse_sel = Some((7, Selection::new((0, 0))));
+        let mut held_sel = mouse_sel;
+        let mut text = Some((7, "selected".to_string()));
+        assert_eq!(
+            dismiss_mouse_selection(&mut mouse_sel, &mut held_sel, &mut text),
+            Some((7, Selection::new((0, 0))))
+        );
+        assert_eq!((mouse_sel, held_sel, text), (None, None, None));
+    }
+
+    #[test]
+    fn a_released_highlight_does_not_occlude_corner_graphics_on_retry() {
+        let selection = Some((7, Selection::new((0, 0))));
+        assert!(selection_occludes_corner(selection, true, selection));
+        assert!(!selection_occludes_corner(selection, false, selection));
     }
 
     #[test]

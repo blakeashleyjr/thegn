@@ -373,11 +373,12 @@ pub fn hold_released(emu: &mut dyn PaneEmulator, sel: &Selection, text: &str) ->
 /// Where the held selection `sel` is now, or `None` once any of it is gone:
 /// its text was erased, or its first line scrolled out of history (the
 /// emulator then reports only the part that is left).
-pub fn follow_held(emu: &dyn PaneEmulator, sel: &Selection) -> Option<Selection> {
+pub fn follow_held(emu: &dyn PaneEmulator, sel: &Selection, text: &str) -> Option<Selection> {
     let (sr, sc, er, ec) = sel.bounds();
     let now = Selection::from(emu.selection_range()?);
     let (nsr, nsc, ner, nec) = now.bounds();
-    (ner - nsr == er - sr && (nsc, nec) == (sc, ec)).then_some(now)
+    (ner - nsr == er - sr && (nsc, nec) == (sc, ec) && extract(emu, &now) == text)
+        .then_some(now)
 }
 
 /// Standard base64 (with padding) — a tiny encoder so we don't pull a dep just
@@ -755,14 +756,14 @@ mod tests {
         assert_eq!(extract(&e, &held), "alpha");
 
         e.advance(b"\r\ntwo");
-        let moved = follow_held(&e, &held).expect("still in history");
+        let moved = follow_held(&e, &held, "alpha").expect("still in history");
         assert_eq!(extract(&e, &moved), "alpha");
         // Scrolling the view does not move it.
         e.scroll_up(2);
-        assert_eq!(follow_held(&e, &moved), Some(moved));
+        assert_eq!(follow_held(&e, &moved, "alpha"), Some(moved));
         // The history holds two lines, so a third pushes the text out.
         e.advance(b"\r\nthree");
-        assert_eq!(follow_held(&e, &moved), None);
+        assert_eq!(follow_held(&e, &moved, "alpha"), None);
     }
 
     #[test]
@@ -776,9 +777,9 @@ mod tests {
         };
         let held = hold_released(&mut e, &sel, "alpha\nbeta").unwrap();
         e.advance(b"\r\none");
-        let held = follow_held(&e, &held).expect("both lines remain");
+        let held = follow_held(&e, &held, "alpha\nbeta").expect("both lines remain");
         e.advance(b"\r\ntwo");
-        assert_eq!(follow_held(&e, &held), None);
+        assert_eq!(follow_held(&e, &held, "alpha\nbeta"), None);
     }
 
     #[test]
@@ -788,6 +789,17 @@ mod tests {
         // Overwritten in place, and erased: neither shows what was copied.
         assert_eq!(hold_first_row(&mut e, b"\rOTHER"), None);
         assert_eq!(hold_first_row(&mut e, b"\x1b[2J"), None);
+    }
+
+    #[test]
+    fn a_held_selection_is_dropped_when_output_rewrites_it_after_release() {
+        let mut e = AlacrittyEmulator::new(3, 20, 0);
+        e.advance(b"alpha");
+        mark_press(&mut e, 0, 0);
+        let sel = Selection { anchor: (0, 0), cursor: (0, 4) };
+        let held = hold_released(&mut e, &sel, "alpha").expect("released highlight");
+        e.advance(b"\rOTHER");
+        assert_eq!(follow_held(&e, &held, "alpha"), None);
     }
 
     #[test]

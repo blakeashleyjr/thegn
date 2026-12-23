@@ -49,7 +49,7 @@ never moves the viewport. Once a press becomes a drag, the pane's visible cells
 freeze until release, so streaming output and full-screen redraws cannot change
 the text being selected. PTY output continues in the background, and the live
 pane appears again after release. Dragging past the top or bottom edge ends the
-freeze and resumes live autoscroll. A quick press and release within one cell
+freeze and resumes live autoscroll. A quick single click within one cell
 per direction focuses the pane without selecting or copying. Use `PageDown` or
 `Shift-PageDown` to scroll toward the live tail.
 
@@ -72,8 +72,8 @@ The panel's Logs `y` and `Y` use the same system-clipboard and OSC 52 paths, as 
 Selections are anchored to their **content**, not the screen: scroll the
 viewport and the highlight stays on the lines you picked.
 
-> A pane running a mouse-aware app (htop, lazygit) gets your drags
-> and clicks forwarded to it instead. Hold `Shift` to bypass the app and select
+> A pane running a mouse-aware app (htop, lazygit) gets left-button presses and
+> drags forwarded to it instead. Hold `Shift` to bypass the app and select
 > host-side — the convention every terminal uses.
 
 ## Scrollback
