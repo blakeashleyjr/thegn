@@ -3727,6 +3727,32 @@ fn open_on_disk() {
 }
 
 #[test]
+fn db_open_follows_thegn_state_dir_over_xdg_state_home() {
+    // Two distinct roots: XDG names the "stable" root (the isolated state home)
+    // while the instance-owned THEGN_STATE_DIR names the "dev" root.
+    let dev = tempfile::tempdir().unwrap();
+    let dev_root = dev.path().join("dev-state");
+    let dev_str = dev_root.to_str().unwrap().to_owned();
+    let state = crate::testenv::IsolatedState::with_env(&[(
+        crate::util::THEGN_STATE_DIR_ENV,
+        dev_str.as_str(),
+    )]);
+    let stable_root = state.root().join("state");
+    assert_ne!(stable_root, dev_root);
+    assert_eq!(db_path(), dev_root.join("thegn/thegn.db"));
+    {
+        let db = Db::open().unwrap();
+        db.touch_repo("/r", "r").unwrap();
+        assert!(db.is_known_repo("/r").unwrap());
+    }
+    assert!(dev_root.join("thegn/thegn.db").exists());
+    assert!(
+        !stable_root.join("thegn").exists(),
+        "the stable root must not be opened or created"
+    );
+}
+
+#[test]
 fn ui_state_roundtrip_upsert_and_scope_isolation() {
     let db = db();
     // Unset reads as None.

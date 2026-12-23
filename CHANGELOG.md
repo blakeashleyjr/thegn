@@ -14,6 +14,7 @@ All notable changes to **thegn** are documented here. The format follows
 ### Fixed
 
 - The Windows build compiles again. A command that leaves a background process holding its input open no longer blocks thegn until that process exits.
+- The server image now takes ownership of a fresh, root-owned `/data` volume before it drops to uid 1000, so a first `fly deploy` onto a new volume can write its state.
 
 ## [0.1.0-alpha.183] — 2026-12-19
 

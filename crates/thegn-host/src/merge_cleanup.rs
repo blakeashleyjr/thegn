@@ -346,11 +346,12 @@ fn parse_mount_sources(
             // worktree. Recorded explicitly rather than silently skipped.
             continue;
         }
-        if source.len() % 2 != 0 {
+        let (pairs, remainder) = source.as_chunks::<2>();
+        if !remainder.is_empty() {
             return Err("mount source was not valid hex");
         }
-        let decoded = source
-            .chunks_exact(2)
+        let decoded = pairs
+            .iter()
             .map(|pair| {
                 let high = hex_digit(pair[0]).ok_or("mount source was not valid hex")?;
                 let low = hex_digit(pair[1]).ok_or("mount source was not valid hex")?;

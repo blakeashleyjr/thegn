@@ -1773,6 +1773,32 @@ fn load_or_seed_session_registers_bootstrap_workspace() {
 }
 
 #[test]
+fn load_or_seed_session_opens_instance_owned_state_dir_not_xdg() {
+    // THE-4034: with XDG at the stable root and THEGN_STATE_DIR at the dev root,
+    // startup must open (and migrate) only the dev DB.
+    let root = tempfile::tempdir().unwrap();
+    let stable = root.path().join("stable-state");
+    let dev = root.path().join("dev-state");
+    let ws_dir = root.path().join("ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let ws_str = ws_dir.to_string_lossy().into_owned();
+    let _env = crate::testenv::EnvVarGuard::set(&[
+        ("XDG_STATE_HOME", stable.to_str().unwrap()),
+        (thegn_core::util::THEGN_STATE_DIR_ENV, dev.to_str().unwrap()),
+        ("THEGN_SESSION", &ws_str),
+    ]);
+    let (_session, seeded) = load_or_seed_session(&ws_dir, &Default::default());
+
+    assert!(seeded);
+    assert!(crate::db_task::flush(std::time::Duration::from_secs(10)));
+    assert!(dev.join("thegn/thegn.db").exists());
+    assert!(
+        !stable.join("thegn").exists(),
+        "startup must not open the shell-selected XDG state root"
+    );
+}
+
+#[test]
 fn switched_profile_uses_its_own_active_workspace_after_source_selector_scrub() {
     use thegn_core::store::WorkspaceStore;
 

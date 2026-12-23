@@ -216,4 +216,4 @@ The backend schema has no `allow_metered` flag. That option belongs to
 `[workers]` cloud-worker routing and does not authorize or meter an agent
 backend. Likewise, timeout is not a configured failover trigger, and there is
 no `after_cooldown` policy switch: cooldowns follow a known account reset.
-See [[workflows-engine]] for the stage chart's current behavior and limits.
+See [[lead]] for the stage chart's current behavior and limits.

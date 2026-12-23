@@ -37,16 +37,19 @@ use thegn_core::store::WorkspaceStore;
 /// that can never be bound can never have carried a live daemon, so there is no
 /// session for the drain to connect to and kill.
 pub(crate) fn daemon_active(cfg: &thegn_core::config::Config) -> bool {
+    // An explicit scoped peer replaces local discovery/startup. Requests fail
+    // through that peer and never fall back to the local admin daemon. It is
+    // checked first: `--connect` is a request for this invocation, so panes
+    // follow it to the same peer as the view stream whatever the local
+    // `[daemon]` default says.
+    if crate::cmd::session::selected_control_addr().is_some() {
+        return true;
+    }
     if !cfg.daemon.enabled
         || std::env::var_os("THEGN_BENCH_FIRST_FRAME_EXIT").is_some()
         || std::env::var_os("THEGN_NO_DAEMON").is_some()
     {
         return false;
-    }
-    // An explicit scoped peer replaces local discovery/startup. Requests fail
-    // through that peer and never fall back to the local admin daemon.
-    if crate::cmd::session::selected_control_addr().is_some() {
-        return true;
     }
     socket_path_fits(cfg) && daemon_socket_usable(cfg)
 }
@@ -520,6 +523,25 @@ mod scoped_control_origin_tests {
                 if addr == "127.0.0.1:4242" && token == "fixture-scoped-token"
         ));
         assert!(!_state.root().join("local-daemon.sock").exists());
+    }
+
+    /// `--connect` (here via its `THEGN_CONTROL_ADDR` alias) is a request for
+    /// this invocation: panes follow the selected peer even when the local
+    /// `[daemon]` default is off, so they share it with the view stream rather
+    /// than running in-process beside a remote sidebar.
+    #[cfg(unix)]
+    #[test]
+    fn a_selected_peer_routes_panes_even_with_the_local_daemon_disabled() {
+        let _state = crate::testenv::IsolatedState::with_env_unset(
+            &[
+                ("THEGN_CONTROL_ADDR", "127.0.0.1:4242"),
+                ("THEGN_CONTROL_TOKEN", "fixture-scoped-token"),
+            ],
+            &["THEGN_NO_DAEMON", "THEGN_BENCH_FIRST_FRAME_EXIT"],
+        );
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.daemon.enabled = false;
+        assert!(daemon_active(&cfg));
     }
 }
 

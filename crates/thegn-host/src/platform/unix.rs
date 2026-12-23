@@ -124,8 +124,8 @@ pub struct TerminalRestore {
 impl TerminalRestore {
     pub fn restore(&self) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
-        // Mouse reporting off (1006/1002), autowrap back on (?7h), reset
-        // modifyOtherKeys (>4m), pop the kitty keyboard flags (<u), cursor
+        // Mouse reporting and Shift bypass off (1006/1002, >0s), autowrap back
+        // on (?7h), reset modifyOtherKeys (>4m), pop the kitty keyboard flags (<u), cursor
         // visible (?25h), leave the alternate screen (?1049l) — the same
         // teardown the normal path writes — then restore cooked mode from the
         // saved termios directly on the tty fd.
@@ -142,7 +142,7 @@ impl TerminalRestore {
         // it is defensive against an inner app that pushed flags and died
         // without popping them. Leave the bytes.
         const SEQ: &[u8] =
-            b"\x1b[?1006l\x1b[?1002l\x1b[?7h\x1b[>4m\x1b[<u\x1b[?25h\x1b[?1049l\x1b[?2004l";
+            b"\x1b[?1006l\x1b[?1002l\x1b[>0s\x1b[?7h\x1b[>4m\x1b[<u\x1b[?25h\x1b[?1049l\x1b[?2004l";
         let write_result = match nix::unistd::write(&self.tty, SEQ) {
             Ok(written) if written == SEQ.len() => Ok(()),
             Ok(_) => Err(std::io::Error::other("short terminal teardown write")),
@@ -558,6 +558,11 @@ mod terminal_teardown_tests {
         let output = bytes_receive.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(output.windows(8).any(|bytes| bytes == b"\x1b[?1049l"));
         assert!(output.windows(8).any(|bytes| bytes == b"\x1b[?2004l"));
+        assert!(
+            output
+                .windows(b"\x1b[>0s".len())
+                .any(|bytes| bytes == b"\x1b[>0s")
+        );
     }
 }
 

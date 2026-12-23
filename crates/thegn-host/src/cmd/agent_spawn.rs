@@ -40,6 +40,9 @@ pub(crate) struct RunArgs {
     pub prompt: Option<String>,
     pub vars: Vec<String>,
     pub track: Option<String>,
+    /// `--supersede`: abandon the issue's active dispatch row (even a live
+    /// one) when tracking the new run.
+    pub supersede: bool,
     pub wait: bool,
     /// `--pull`: fetch sandbox commits back after the observed exit.
     pub pull: bool,
@@ -600,7 +603,8 @@ pub(crate) fn cli_check_argv(program: &str) -> Vec<String> {
         "/bin/sh".to_string(),
         "-lc".to_string(),
         format!(
-            "command -v {} >/dev/null 2>&1",
+            "{}command -v {} >/dev/null 2>&1",
+            thegn_core::remote::REMOTE_PATH_PRELUDE,
             thegn_core::util::sh_quote(program)
         ),
     ]
@@ -979,6 +983,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         prompt,
         vars,
         track,
+        supersede,
         wait,
         pull,
         keep_running,
@@ -1159,6 +1164,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             bind: true,
             adopt: false,
             track: track.as_deref(),
+            supersede,
             permissions: Vec::new(),
             widen_permissions: false,
         },
@@ -1330,6 +1336,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                         bind: true,
                         adopt: false,
                         track: None,
+                        supersede: false,
                         permissions: Vec::new(),
                         widen_permissions: false,
                     },
@@ -2510,6 +2517,7 @@ mod tests {
                 prompt: Some("task".into()),
                 vars: Vec::new(),
                 track: Some("linear:THE-3069".into()),
+                supersede: false,
                 wait: false,
                 pull: false,
                 keep_running: false,
@@ -3171,14 +3179,19 @@ mod tests {
 
     #[test]
     fn cli_check_argv_quotes_the_program() {
+        let argv = cli_check_argv("a'b");
+        assert_eq!(argv[0], "/bin/sh");
+        assert_eq!(argv[1], "-lc");
         assert_eq!(
-            cli_check_argv("a'b"),
-            [
-                "/bin/sh".to_string(),
-                "-lc".to_string(),
-                "command -v 'a'\\''b' >/dev/null 2>&1".to_string(),
-            ]
+            argv[2],
+            format!(
+                "{}command -v 'a'\\''b' >/dev/null 2>&1",
+                thegn_core::remote::REMOTE_PATH_PRELUDE
+            )
         );
+        assert!(argv[2].starts_with(thegn_core::remote::REMOTE_PATH_PRELUDE));
+        assert!(argv[2].find(thegn_core::remote::REMOTE_PATH_PRELUDE)
+            < argv[2].find("command -v"));
     }
 
     #[test]

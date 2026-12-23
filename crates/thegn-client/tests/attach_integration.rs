@@ -27,6 +27,8 @@ mod chaos;
 #[macro_use]
 #[path = "via/mod.rs"]
 mod via;
+#[path = "conformance/mod.rs"]
+mod conformance;
 use chaos::{ChaosLink, Fault};
 use thegn_core::control_wire::EventFrame as CoreFrame;
 use thegn_core::db::Db;
