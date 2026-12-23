@@ -270,6 +270,13 @@ Reload failures are logged under `thegn::proxy`; they are not shown in the UI.
 Keeping the same `listen` address does not trigger the foreign-listener
 preflight.
 
+The proxy never changes a request's `max_tokens` or `max_completion_tokens`.
+A provider can set a limit for requests that omit one with
+`defaults = { max_tokens = 32768 }`, which suits upstreams with a small default
+output limit. The default is skipped when the caller sent either field. An
+Anthropic-wire lane still sends 32768 when an OpenAI-shaped request carries no
+limit, because Anthropic requires the field.
+
 Only metadata is ever recorded: route, backend, model, token counts (including
 prompt-cache reads/writes), cost, and timings — **never any prompt or response
 text**. Subscription/flat-rate lanes account at `$0`, so the spend figure
