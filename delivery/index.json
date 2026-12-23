@@ -4508,6 +4508,18 @@
       "summary": "Build a versioned host-neutral server OCI image with supervised startup and a host-selected registry publication target."
     },
     {
+      "change": "the-3731-aws-host-recipe",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3731",
+          "project": "Distribution & Release Readiness"
+        }
+      ],
+      "summary": "Harden the AWS EC2 host recipe; private readiness qualification and live AWS deployment remain open."
+    },
+    {
       "change": "the-527-s1-s1-version-warm-spares",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

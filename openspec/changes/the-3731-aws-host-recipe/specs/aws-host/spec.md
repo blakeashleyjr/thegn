@@ -16,8 +16,16 @@ refuse an unpinned image reference.
   instance
 - **THEN** it checks over SSM that the unit is active, `/data` is a mounted
   volume owned by uid 1000 with mode 0700, the server printed its endpoint and
-  no pairing credential, the backend listens only on loopback, the server runs
-  as uid 1000, and `thegn secret seal` succeeds with the configured key source
+  no pairing credential, the control and readiness listeners listen only on
+  loopback, `/ready` returns a ready response, and the server's configured key
+  source unlocks a sealed fixture without modifying the persistent store
+
+#### Scenario: Instance role is unavailable to a standard pane
+
+- **WHEN** a standard server-local pane attempts to reach instance metadata or
+  the service credential directory
+- **THEN** the attempt is denied while the server can still read its configured
+  seal key source
 
 #### Scenario: Unpinned image
 
@@ -37,3 +45,9 @@ snapshot taken before each upgrade.
 - **THEN** the previous image tag runs on the same volume, or on a volume
   restored from the pre-upgrade snapshot when the older release cannot use the
   newer state
+
+#### Scenario: Rerun with a replacement EBS volume
+
+- **WHEN** user data is rerun with a replacement volume ID after rollback
+- **THEN** it replaces the managed `/data` fstab entry and refuses startup
+  unless the requested volume UUID is mounted at `/data`

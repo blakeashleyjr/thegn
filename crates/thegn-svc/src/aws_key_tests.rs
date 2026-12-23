@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use super::*;
 
@@ -21,19 +23,31 @@ type Route = Box<dyn Fn(&Captured) -> (u16, String) + Send>;
 struct MockServer {
     base: String,
     requests: Arc<Mutex<Vec<Captured>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl MockServer {
     fn start(route: Route) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&requests);
-        std::thread::Builder::new()
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
             .name("thegn-awsmock".to_owned())
             .spawn(move || {
-                for stream in listener.incoming() {
-                    let Ok(mut stream) = stream else { break };
+                while !stopping.load(Ordering::Acquire) {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     let mut line = String::new();
                     if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -76,11 +90,25 @@ impl MockServer {
                 }
             })
             .unwrap();
-        Self { base, requests }
+        Self {
+            base,
+            requests,
+            stop,
+            thread: Some(thread),
+        }
     }
 
     fn requests(&self) -> Vec<Captured> {
         self.requests.lock().unwrap().clone()
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            assert!(thread.join().is_ok(), "AWS mock server thread panicked");
+        }
     }
 }
 
@@ -353,11 +381,12 @@ fn ecs_task_role_credentials_come_from_the_relative_uri() {
 }
 
 #[test]
-fn refusal_reports_the_error_type_without_credentials() {
-    let server = MockServer::start(Box::new(|_| {
+fn refusal_redacts_remote_error_types_and_credentials() {
+    let sentinel = "credential-sentinel-should-not-escape";
+    let server = MockServer::start(Box::new(move |_| {
         (
             400,
-            r#"{"__type":"com.amazonaws.kms#AccessDeniedException","message":"denied"}"#.to_owned(),
+            format!(r#"{{"__type":"{sentinel}","message":"denied"}}"#),
         )
     }));
     let env = env_from(vec![
@@ -374,9 +403,62 @@ fn refusal_reports_the_error_type_without_credentials() {
     )
     .unwrap_err();
     let message = format!("{error:#}");
-    assert!(message.contains("AccessDeniedException"), "{message}");
     assert!(message.contains("400"), "{message}");
     assert!(!message.contains(SECRET_KEY), "{message}");
+    assert!(!message.contains(sentinel), "{message}");
+}
+
+#[test]
+fn malformed_encoded_key_material_is_not_repeated_in_errors() {
+    let sentinel = "malformed-key-sentinel";
+    let server = MockServer::start(Box::new(move |_| {
+        (200, format!(r#"{{"Plaintext":"{sentinel}"}}"#))
+    }));
+    let env = env_from(vec![
+        ("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE".to_owned()),
+        ("AWS_SECRET_ACCESS_KEY", SECRET_KEY.to_owned()),
+        ("AWS_REGION", "us-east-1".to_owned()),
+        ("AWS_ENDPOINT_URL_KMS", server.base.clone()),
+    ]);
+    let error = fetch_key_with(
+        &env,
+        &unreachable_metadata(),
+        &AwsKeyRequest::KmsDecrypt(b"ciphertext".to_vec()),
+        now(),
+    )
+    .unwrap_err();
+    assert!(!format!("{error:#}").contains(sentinel));
+}
+
+#[test]
+fn token_file_rejects_content_over_the_advertised_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("token");
+    std::fs::write(&path, vec![b'x'; MAX_TOKEN_FILE_BYTES as usize + 1]).unwrap();
+    let error = read_token_file(path.to_str().unwrap()).unwrap_err();
+    assert!(error.to_string().contains("exceeds"), "{error}");
+}
+
+#[test]
+fn api_transport_error_does_not_repeat_endpoint_query_data() {
+    let sentinel = "credential-uri-sentinel";
+    let env = env_from(vec![
+        ("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE".to_owned()),
+        ("AWS_SECRET_ACCESS_KEY", SECRET_KEY.to_owned()),
+        ("AWS_REGION", "us-east-1".to_owned()),
+        (
+            "AWS_ENDPOINT_URL_KMS",
+            format!("http://127.0.0.1:9/?token={sentinel}"),
+        ),
+    ]);
+    let error = fetch_key_with(
+        &env,
+        &unreachable_metadata(),
+        &AwsKeyRequest::KmsDecrypt(b"ciphertext".to_vec()),
+        now(),
+    )
+    .unwrap_err();
+    assert!(!format!("{error:#}").contains(sentinel));
 }
 
 #[test]

@@ -75,8 +75,9 @@ impl AwsKeyRequest {
                 if let Some(text) = body.get("SecretString").and_then(|v| v.as_str()) {
                     text.as_bytes().to_vec()
                 } else if let Some(binary) = body.get("SecretBinary").and_then(|v| v.as_str()) {
-                    B64.decode(binary)
-                        .context("Secrets Manager returned malformed SecretBinary")?
+                    B64.decode(binary).map_err(|_| {
+                        anyhow::anyhow!("Secrets Manager returned malformed SecretBinary")
+                    })?
                 } else {
                     bail!("Secrets Manager returned neither SecretString nor SecretBinary");
                 }
@@ -87,7 +88,7 @@ impl AwsKeyRequest {
                     .and_then(|v| v.as_str())
                     .context("KMS Decrypt returned no Plaintext")?;
                 B64.decode(plaintext)
-                    .context("KMS Decrypt returned malformed Plaintext")?
+                    .map_err(|_| anyhow::anyhow!("KMS Decrypt returned malformed Plaintext"))?
             }
         };
         if material.iter().all(u8::is_ascii_whitespace) {
@@ -171,24 +172,21 @@ pub(crate) fn fetch_key_with(
         .header("authorization", authorization)
         .body(body)
         .send()
-        .with_context(|| format!("{} {} request failed", request.service(), request.target()))?;
+        .map_err(|_| {
+            anyhow::anyhow!("{} {} request failed", request.service(), request.target())
+        })?;
     let status = response.status();
     let bytes = read_capped(response)?;
-    let json: serde_json::Value = serde_json::from_slice(&bytes).with_context(|| {
-        format!(
+    let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
+        anyhow::anyhow!(
             "{} {} returned a non-JSON response ({status})",
             request.service(),
             request.target()
         )
     })?;
     if !status.is_success() {
-        let kind = json
-            .get("__type")
-            .and_then(|v| v.as_str())
-            .map(|t| t.rsplit('#').next().unwrap_or(t))
-            .unwrap_or("unknown error");
         bail!(
-            "{} {} refused ({status}): {kind}",
+            "{} {} refused ({status})",
             request.service(),
             request.target()
         );
@@ -267,7 +265,7 @@ fn container_credentials(
     }
     let response = request
         .send()
-        .context("container credential endpoint is unreachable")?;
+        .map_err(|_| anyhow::anyhow!("container credential endpoint is unreachable"))?;
     if !response.status().is_success() {
         bail!(
             "container credential endpoint refused ({})",
@@ -278,12 +276,15 @@ fn container_credentials(
 }
 
 fn read_token_file(path: &str) -> Result<String> {
-    let file = std::fs::File::open(path)
+    let file = thegn_core::fsperm::open_regular_file_following(std::path::Path::new(path))
         .context("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE is unreadable")?;
     let mut token = String::new();
-    file.take(MAX_TOKEN_FILE_BYTES)
+    file.take(MAX_TOKEN_FILE_BYTES + 1)
         .read_to_string(&mut token)
         .context("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE is not UTF-8")?;
+    if token.len() as u64 > MAX_TOKEN_FILE_BYTES {
+        bail!("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE exceeds {MAX_TOKEN_FILE_BYTES} bytes");
+    }
     let token = token.trim().to_owned();
     if token.is_empty() {
         bail!("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE is empty");
@@ -316,10 +317,12 @@ fn container_endpoint_allowed(url: &reqwest::Url) -> bool {
 fn credentials_from_json(bytes: &[u8], origin: &str) -> Result<Credentials> {
     let json: serde_json::Value =
         serde_json::from_slice(bytes).with_context(|| format!("{origin} returned non-JSON"))?;
-    if let Some(code) = json.get("Code").and_then(|v| v.as_str())
-        && code != "Success"
+    if json
+        .get("Code")
+        .and_then(|v| v.as_str())
+        .is_some_and(|code| code != "Success")
     {
-        bail!("{origin} reported {code}");
+        bail!("{origin} reported a credential error");
     }
     let field = |name: &str| {
         json.get(name)

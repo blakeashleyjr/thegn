@@ -15,8 +15,9 @@ IMDSv2, and SHALL NOT put key material or credentials in errors.
 - **WHEN** `key_source` names a Secrets Manager secret or a KMS ciphertext
   file and the process has AWS credentials allowed to read it
 - **THEN** startup reads the key with one signed request and sealing is
-  available; when the request is refused, sealing is unavailable with the AWS
-  error type and no credential in the message
+  available; when the request is refused, sealing is unavailable with a
+  normalized error and no key material, credentials, or credential-bearing URL
+  in the message
 
 #### Scenario: Seal key from a systemd credential
 

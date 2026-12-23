@@ -117,7 +117,7 @@ const MAX_KMS_CIPHERTEXT_BYTES: u64 = 64 * 1024;
 impl AwsKmsSealKeySource {
     fn ciphertext(&self) -> Result<Vec<u8>> {
         use std::io::Read as _;
-        let file = std::fs::File::open(&self.0)
+        let file = thegn_core::fsperm::open_regular_file_nofollow(&self.0)
             .with_context(|| format!("KMS ciphertext file {} is unreadable", self.0.display()))?;
         let mut bytes = Vec::new();
         file.take(MAX_KMS_CIPHERTEXT_BYTES + 1)
@@ -373,22 +373,22 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn systemd_credential_is_read_from_the_credentials_directory() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("thegn-seal");
         std::fs::write(&path, "systemd-fixture-key\n").unwrap();
         // systemd hands services their credentials read-only to the owner.
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        if thegn_core::fsperm::set_mode_for_test(&path, 0o400).is_err() {
+            return;
+        }
         let source = SystemdCredsSealKeySource("thegn-seal".to_string());
         assert_eq!(
             source.read_from(Some(dir.path().into())).unwrap(),
             b"systemd-fixture-key"
         );
 
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        thegn_core::fsperm::set_mode_for_test(&path, 0o644).unwrap();
         assert!(source.read_from(Some(dir.path().into())).is_err());
 
         let unset = source.read_from(None).unwrap_err().to_string();

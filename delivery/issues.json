@@ -2694,6 +2694,13 @@
       "changes": [
         "harden-remote-sprites-journey"
       ]
+    },
+    {
+      "issue": "THE-3731",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "the-3731-aws-host-recipe"
+      ]
     }
   ]
 }

@@ -10,7 +10,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-image="" region="" volume_id="" kms_key="" secret_id="" serve_args=""
+image="" region="" volume_id="" kms_key="" secret_id=""
 
 usage() {
   sed -n '2,9p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
@@ -24,7 +24,6 @@ while [ $# -gt 0 ]; do
     --volume-id) volume_id="${2:-}"; shift 2 ;;
     --kms-key) kms_key="${2:-}"; shift 2 ;;
     --secret-id) secret_id="${2:-}"; shift 2 ;;
-    --serve-args) serve_args="${2:-}"; shift 2 ;;
     -h|--help) usage ;;
     *) echo "unknown argument: $1" >&2; usage ;;
   esac
@@ -32,11 +31,9 @@ done
 
 fail() { echo "render-user-data: $*" >&2; exit 2; }
 [ -n "$image" ] || fail "--image is required (registry/repo:vX.Y.Z)"
-case "$image" in
-  *:latest|*[!A-Za-z0-9./:@_-]*) fail "--image must be a pinned release reference" ;;
-  *:v*|*@sha256:*) ;;
-  *) fail "--image must carry a release tag (:vX.Y.Z) or digest" ;;
-esac
+if [[ ! "$image" =~ ^[A-Za-z0-9._/-]+(:v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?|@sha256:[0-9a-f]{64})$ ]]; then
+  fail "--image must carry a release tag (:vX.Y.Z) or a sha256 digest"
+fi
 [[ "$region" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]] || fail "--region must be an AWS region name"
 [[ "$volume_id" =~ ^vol-[0-9a-f]{8,17}$ ]] || fail "--volume-id must be an EBS volume id"
 if [ -n "$kms_key" ] && [ -n "$secret_id" ]; then
@@ -51,7 +48,6 @@ elif [ -n "$secret_id" ]; then
 else
   fail "one of --kms-key or --secret-id is required"
 fi
-[[ "$serve_args" =~ ^[A-Za-z0-9\ ._:=/-]*$ ]] || fail "--serve-args has unexpected characters"
 # The EBS NVMe serial is the volume id without its dash.
 nvme_serial="vol${volume_id#vol-}"
 
@@ -75,37 +71,105 @@ if ! blkid "\$device" >/dev/null 2>&1; then
 fi
 uuid="\$(blkid -s UUID -o value "\$device")"
 mkdir -p /data
-grep -q "UUID=\$uuid" /etc/fstab || echo "UUID=\$uuid /data xfs defaults,nofail,x-systemd.device-timeout=60 0 2" >>/etc/fstab
+tmp_fstab="\$(mktemp /etc/fstab.thegn.XXXXXX)"
+awk -v uuid="\$uuid" 'BEGIN {OFS=" "} \$2 != "/data" {print; next} !done {print "UUID=" uuid, "/data", "xfs", "defaults,nofail,x-systemd.device-timeout=60", "0", "2"; done=1}' /etc/fstab >"\$tmp_fstab"
+if ! awk '\$2 == "/data" {found=1} END {exit !found}' /etc/fstab; then
+  echo "UUID=\$uuid /data xfs defaults,nofail,x-systemd.device-timeout=60 0 2" >>"\$tmp_fstab"
+fi
+chmod 0644 "\$tmp_fstab"
+mv "\$tmp_fstab" /etc/fstab
 systemctl daemon-reload
-mount /data || mountpoint -q /data
+mount /data 2>/dev/null || true
+mounted_uuid="\$(findmnt -nro UUID --target /data 2>/dev/null || true)"
+[ "\$mounted_uuid" = "\$uuid" ] || { echo "requested EBS volume ${volume_id} is not mounted at /data" >&2; exit 1; }
 chown 1000:1000 /data
 chmod 0700 /data
 
 # --- Seal key source -------------------------------------------------------
-install -d -m 0700 -o 1000 -g 1000 /data/.config /data/.config/thegn
+if [ -L /data/.config ] || [ -L /data/.config/thegn ]; then
+  echo "thegn config directory must not be a symlink" >&2
+  exit 1
+fi
+runuser -u 1000 -- mkdir -p /data/.config/thegn
 EOF
 
 if [ -n "$kms_key" ]; then
   cat <<EOF
 # A fresh data key encrypted under the KMS key; its plaintext never touches disk.
-if [ ! -s /data/seal.key.kms ]; then
-  umask 077
-  aws kms generate-data-key-without-plaintext --region ${region} \\
+if [ -L /data/seal.key.kms ] || { [ -e /data/seal.key.kms ] && [ ! -f /data/seal.key.kms ]; }; then
+  echo "KMS ciphertext path must be a regular non-symlink file" >&2
+  exit 1
+fi
+if [ ! -e /data/seal.key.kms ]; then
+  runuser -u 1000 -- bash -c 'set -euo pipefail; umask 077; set -o noclobber; aws kms generate-data-key-without-plaintext --region ${region} \\
     --key-id '${kms_key}' --key-spec AES_256 \\
-    --query CiphertextBlob --output text >/data/seal.key.kms.tmp
-  mv /data/seal.key.kms.tmp /data/seal.key.kms
-  chown 1000:1000 /data/seal.key.kms
+    --query CiphertextBlob --output text > /data/seal.key.kms.tmp; mv /data/seal.key.kms.tmp /data/seal.key.kms'
 fi
 EOF
 fi
 
 cat <<EOF
-config=/data/.config/thegn/config.toml
-if ! grep -q '^key_source' "\$config" 2>/dev/null; then
-  umask 077
-  printf '[secrets]\\nkey_source = "%s"\\n' '${key_source}' >>"\$config"
-  chown 1000:1000 "\$config"
-fi
+runuser -u 1000 -- env THEGN_KEY_SOURCE='${key_source}' python3 - <<'PYCONFIG'
+from pathlib import Path
+import os, re, stat, sys
+p = Path('/data/.config/thegn/config.toml')
+source = os.environ['THEGN_KEY_SOURCE']
+flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+try:
+    fd = os.open(p, flags)
+except FileNotFoundError:
+    fd = None
+if fd is None:
+    text = ''
+    original = None
+else:
+    metadata = os.fstat(fd)
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+        os.close(fd)
+        sys.exit('config path must be a single-link regular file')
+    with os.fdopen(fd, 'r') as stream:
+        text = stream.read()
+    original = (metadata.st_dev, metadata.st_ino)
+table = None
+found = None
+for line in text.splitlines():
+    stripped = line.strip()
+    if stripped.startswith('[') and stripped.endswith(']'):
+        table = stripped[1:-1].strip()
+    elif table == 'secrets' and re.match(r'^key_source\s*=', stripped):
+        found = stripped.split('=', 1)[1].strip()
+        if len(found) >= 2 and found[0] in (chr(34), chr(39)) and found[-1] == found[0]:
+            found = found[1:-1]
+if found is not None and found != source:
+    sys.exit('existing [secrets].key_source conflicts with requested source')
+if found is None:
+    lines = text.splitlines(keepends=True)
+    table_start = next((i for i, line in enumerate(lines)
+                        if re.match(r'^\s*\[secrets\]\s*(?:#.*)?$', line)), None)
+    setting = f'key_source = "{source}"\\n'
+    if table_start is None:
+        if text and not text.endswith('\\n'):
+            lines[-1] += '\\n'
+        lines.extend(['[secrets]\\n', setting])
+    else:
+        insert_at = next((i for i in range(table_start + 1, len(lines))
+                          if re.match(r'^\s*\[', lines[i])), len(lines))
+        lines.insert(insert_at, setting)
+    write_flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if original is None:
+        write_flags |= os.O_CREAT | os.O_EXCL
+    out = os.open(p, write_flags, 0o600)
+    metadata = os.fstat(out)
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or (
+        original is not None and original != (metadata.st_dev, metadata.st_ino)
+    ):
+        os.close(out)
+        sys.exit('config path changed during provisioning')
+    if original is not None:
+        os.ftruncate(out, 0)
+    with os.fdopen(out, 'w') as stream:
+        stream.writelines(lines)
+PYCONFIG
 
 # --- Registry login helper and unit ---------------------------------------
 install -d -m 0755 /usr/local/libexec
@@ -126,7 +190,6 @@ install -d -m 0700 /etc/thegn
 umask 077
 cat >/etc/thegn/server.env <<'ENV'
 THEGN_IMAGE=${image}
-THEGN_SERVE_ARGS=${serve_args}
 AWS_REGION=${region}
 ENV
 

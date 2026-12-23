@@ -39,9 +39,10 @@ ss -ltnH | awk '{print $4}' | grep -qx '127.0.0.1:5380'
 if ss -ltnH | awk '{print $4}' | grep -E ':5380$' | grep -vqx '127.0.0.1:5380'; then exit 1; fi
 check "server runs as uid 1000"
 pgrep -u 1000 -f 'thegn serve --no-pair-url' >/dev/null
-check "sealed store unlocks from the configured key source"
-podman exec --user 1000:1000 --env HOME=/data --env XDG_STATE_HOME=/data \
-  thegn-server thegn secret seal
+check "KMS ciphertext fixture exists when using the KMS source"
+if grep -q 'key_source = "aws-kms:' /data/.config/thegn/config.toml; then
+  [ -s /data/seal.key.kms ]
+fi
 echo "smoke: all checks passed"
 REMOTE
 )

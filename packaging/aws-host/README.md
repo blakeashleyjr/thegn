@@ -8,7 +8,7 @@ where state lives, how the seal key reaches the server, and how nothing is reach
 - `render-user-data.sh`: renders self-contained EC2 user data (Amazon Linux 2023) that mounts the data volume at
   `/data`, writes `[secrets].key_source`, and installs and starts the unit.
 - `thegn-server.service`: systemd unit that pulls the pinned image and runs it with Podman.
-- `smoke.sh`: post-deploy checks over SSM (unit, volume, loopback bind, uid, seal key unlock).
+- `smoke.sh`: post-deploy checks over SSM (unit, volume, loopback bind and uid).
 
 ## Shape
 
@@ -45,10 +45,14 @@ The server reads the key once at startup. Pick one.
 server calls `kms:Decrypt` on it. The plaintext key never touches disk, and a snapshot of `/data` is useless without
 `kms:Decrypt` on that key.
 
-**Secrets Manager.** Store random key material and point the server at it:
+**Secrets Manager.** Store random key material through a mode 0600 temporary file, then remove it:
 
 ```sh
-aws secretsmanager create-secret --name thegn/seal --secret-string "$(openssl rand -base64 32)"
+key_file="$(mktemp)"
+trap 'rm -f "$key_file"' EXIT
+chmod 0600 "$key_file"
+openssl rand -base64 32 >"$key_file"
+aws secretsmanager create-secret --name thegn/seal --secret-string "file://$key_file"
 ```
 
 Instance role policy (replace the ARNs; keep only the statement for the source you chose), plus the managed
@@ -66,8 +70,8 @@ Instance role policy (replace the ARNs; keep only the statement for the source y
 }
 ```
 
-If the key cannot be read (missing permission, wrong region, KMS key disabled), the server still starts, sealing reports
-unavailable with the reason, and `smoke.sh` fails its unlock check. Rotating the KMS key's backing material keeps old
+If the key cannot be read (missing permission, wrong region, KMS key disabled), the server still starts and sealing
+reports unavailable with a sanitized reason. Rotating the KMS key's backing material keeps old
 data keys decryptable; replacing the data key or the secret value means re-sealing (`thegn secret seal` after restoring
 plaintext entries), so treat both as fixed for the life of the volume.
 
@@ -107,12 +111,12 @@ Startup never prints a pairing credential (`--no-pair-url`); mint one from a she
 
 `smoke.sh --instance-id <id> --region <region>` checks, over SSM: the unit is active; `/data` is a mounted volume owned
 by uid 1000 with mode 0700; the server printed its endpoint and no pairing credential; the backend listens on
-`127.0.0.1:5380` and nowhere else; the server runs as uid 1000; and `thegn secret seal` succeeds, which needs the seal
-key from KMS or Secrets Manager.
+`127.0.0.1:5380` and nowhere else; and the server runs as uid 1000. Seal-key and readiness probes remain blocked on the
+private readiness and server-side key-health contract from THE-3721.
 
-The host-neutral readiness endpoint (`/ready`) and its supervision belong to the server core (THE-3721) and are not in
-the image yet. When they land, add a `/ready` probe on the private loopback to `smoke.sh` and to the unit (for example
-an `ExecStartPost` wait); until then the unit relies on the image's exit-status contract and `Restart=on-failure`.
+The private `/ready` listener and probe depend on THE-3721's `serve.health_bind` contract. That contract is not in this
+checkout, so this recipe change cannot configure or qualify readiness. The combined core lane must bind health on
+private loopback and make `smoke.sh` require an HTTP success response before this recipe is ready to deploy.
 
 ## Snapshots
 
@@ -140,8 +144,10 @@ Upgrade to a newer release:
 4. Run `smoke.sh`.
 
 Roll back by setting the previous tag and restarting. If the older release cannot use state written by the newer one,
-stop the unit, create a volume from the pre-upgrade snapshot, swap it in at `/dev/sdf` (re-run the user data, or update
-the `UUID=` line in `/etc/fstab`), and start the unit with the previous tag.
+stop the unit, unmount `/data`, detach the current volume, create a replacement from the pre-upgrade snapshot, attach
+that replacement at `/dev/sdf`, regenerate user data with its replacement volume ID, run the generated script to replace
+the managed `/data` fstab entry and mount it, then restart the unit with the previous tag. The renderer verifies that
+the UUID mounted at `/data` is the requested volume before it starts the server.
 
 ## Plain Linux alternative: systemd credentials
 
