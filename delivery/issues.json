@@ -2779,6 +2779,13 @@
       ]
     },
     {
+      "issue": "THE-3731",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "the-3731-aws-host-recipe"
+      ]
+    },
+    {
       "issue": "THE-3970",
       "project": "Client API & Remote Access",
       "changes": [
@@ -2786,17 +2793,17 @@
       ]
     },
     {
+      "issue": "THE-4023",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "usage-tracking-opt-in-default"
+      ]
+    },
+    {
       "issue": "THE-4033",
       "project": "Agent & Workflow Platform",
       "changes": [
         "select-installed-instance"
-      ]
-    },
-    {
-      "issue": "THE-3731",
-      "project": "Distribution & Release Readiness",
-      "changes": [
-        "the-3731-aws-host-recipe"
       ]
     }
   ]

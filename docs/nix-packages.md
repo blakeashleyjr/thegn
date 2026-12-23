@@ -42,7 +42,10 @@ The server image and its per-host recipes share one contract:
 - State lives on the volume mounted at `/data`. `HOME` and `XDG_STATE_HOME` are
   `/data`, so the state database is `/data/thegn/thegn.db`, the user config is
   `/data/.config/thegn/config.toml`, and clones and worktrees stay under
-  `/data` (set `projects_dir`, for example `/data/repos`).
+  `/data` (set `projects_dir`, for example `/data/repos`). The entrypoint chowns
+  `/data` itself (not its contents) to `1000:1000` with mode 0700 when its uid
+  is not 1000, such as on a fresh root-owned volume. A volume already owned by
+  uid 1000 keeps its existing group and mode.
 - Each start creates a fresh private `XDG_RUNTIME_DIR` with mode 0700. The server
   runs as uid 1000, and the entrypoint init (`tini`) forwards SIGTERM/SIGINT to
   `thegn serve` and preserves its exit status, so a failed server exits
