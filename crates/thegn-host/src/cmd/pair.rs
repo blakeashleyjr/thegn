@@ -54,7 +54,7 @@ pub enum PairAction {
     Revoke { id: String },
     /// Approve a parked token (the `[serve] require_approval` flow).
     Approve { id: String },
-    /// Direct-only Iroh control pairing and the reconnectable scoped profile.
+    /// Iroh control pairing over direct or relay paths and the reconnectable scoped profile.
     #[cfg(feature = "iroh")]
     Direct {
         #[command(subcommand)]
