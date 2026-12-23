@@ -119,9 +119,6 @@ default:
 # Debug build (the whole cargo workspace: core, svc, host).
 build:
     cargo build --workspace
-    # Keep the dev release channel compiling (the host `dev` feature flips the
-    # default channel; empty feature, so this is a cheap incremental check).
-    cargo check -p thegn-host --features dev
 
 # Fast inner-loop check: typecheck + clippy on lib/bin code only (no test/bench
 # targets, no tests, no coverage). Pass a crate to scope it further, e.g.

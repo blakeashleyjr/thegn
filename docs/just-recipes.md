@@ -88,7 +88,7 @@ Anything that compiles runs on the Mac (see the guard note below).
 
 | Recipe                  | Params  | Purpose                                                                                                                                         | Heavy | Status  |
 | ----------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ----- | ------- |
-| `build`                 |         | Debug build of the whole workspace, plus `cargo check -p thegn-host --features dev`.                                                            | Mac   | OK      |
+| `build`                 |         | Debug build of the whole workspace.                                                                                                             | Mac   | OK      |
 | `quick`                 | `[pkg]` | Inner loop: clippy on lib/bin only, optionally one crate.                                                                                       | Mac   | OK      |
 | `check-cross`           |         | Typecheck macOS, Windows, wasm32 and Android targets; each leg skips loudly without its toolchain.                                              | Mac   | OK      |
 | `check-wasm`            |         | Typecheck the shared client crates for wasm32-unknown-unknown (PORTABLE_CRATES list); skips loudly without the target. Called by `check-cross`. | Mac   | OK      |
