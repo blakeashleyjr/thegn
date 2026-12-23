@@ -1,6 +1,5 @@
-fix(gui): guard workspace version and lockfile parity
+fix(gui): complete workspace dependency boundary guards
 
-Align the GUI workspace and its lock entries with the root alpha.183 version,
-add version/root-lock/patch boundary tests, and check GUI lock freshness from lint.
-
+Scan root and GUI members, enforce GUI substrate ownership, and compare shared
+dependency versions across lockfiles. Clarify the root GUI lock freshness gate.
 Refs: THE-3230
