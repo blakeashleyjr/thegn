@@ -1998,7 +1998,8 @@ pub struct UsageConfig {
     pub crit_percent: f32,
     /// Scan the profile roots for additional credential homes, so several logins
     /// are tracked without configuring each one. `false` ⇒ only the harness's
-    /// own default home and explicit `[[usage.accounts]]` / `[[accounts]]`.
+    /// own default homes, explicit `[usage] codex_homes` and
+    /// `[[usage.accounts]]` / `[[accounts]]`.
     pub discover_profiles: bool,
     /// Aggregate token counts from the harnesses' local transcripts.
     ///
@@ -2024,8 +2025,8 @@ pub struct UsageConfig {
     /// level in (so both `<root>/work` and `<root>/work/.claude` are found).
     pub profile_roots: Vec<String>,
     /// Extra Codex credential homes (`CODEX_HOME` directories) to track, `~`
-    /// expanded. Added to `$CODEX_HOME` / `~/.codex`; a home with no `auth.json`
-    /// is reported as signed out.
+    /// expanded. Added to both `$CODEX_HOME` and `~/.codex` (each is tracked when
+    /// it exists); a home with no `auth.json` is reported as signed out.
     pub codex_homes: Vec<String>,
     /// Extra credential homes to track, and overrides for discovered ones.
     /// See [`crate::usage::UsageAccount`].

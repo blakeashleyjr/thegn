@@ -5602,8 +5602,8 @@ discover_profiles = true
 # child itself (an adopted CLAUDE_CONFIG_DIR) or one level in (a fake-$HOME
 # profile dir, e.g. ~/.claude-profiles/work/.claude). Absent roots are ignored.
 profile_roots = ["~/.claude-profiles"]
-# Extra Codex homes (CODEX_HOME directories) to track, in addition to $CODEX_HOME
-# and ~/.codex. A home with no auth.json shows as "signed out", not unavailable.
+# Extra Codex homes (CODEX_HOME directories) to track, in addition to both
+# $CODEX_HOME and ~/.codex (each tracked when it exists). A home with no auth.json shows as "signed out", not unavailable.
 # An explicit [[usage.accounts]] with provider = "codex" works too.
 codex_homes = []
 # Aggregate token counts from the harnesses' local transcripts. HOST-WIDE ONLY,

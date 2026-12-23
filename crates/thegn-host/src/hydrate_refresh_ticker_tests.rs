@@ -721,6 +721,11 @@ fn live_owner_reloads_every_ticker_class_through_the_event_envelope() {
     usage_scope_configs.push(("profile root", usage_scope_config.clone()));
     usage_scope_config
         .usage
+        .codex_homes
+        .push("/synthetic/codex-home".into());
+    usage_scope_configs.push(("codex home", usage_scope_config.clone()));
+    usage_scope_config
+        .usage
         .accounts
         .push(thegn_core::usage::UsageAccount {
             name: "synthetic".into(),

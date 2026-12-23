@@ -181,10 +181,17 @@ SHALL scan explicitly configured `[usage] profile_roots` and profile roots
 derived from active credential homes shaped like
 `<root>/<profile>/<provider-default-dir>`. An active credential home whose
 profile directory has the same filesystem identity as `HOME` SHALL NOT derive
-a profile root. Each directory in `[usage] codex_homes` SHALL be a Codex
-candidate home. A Codex home with no login SHALL be reported as signed out,
-naming its `CODEX_HOME`, and SHALL NOT be reported as unavailable; unavailable
-is reserved for failures to start or complete the app-server handshake.
+a profile root. Both ambient Codex homes, `$CODEX_HOME` and `~/.codex`, SHALL
+each be a candidate when they exist, independently of one another, unless an
+enabled `[[usage.accounts]]` entry names a Codex `dir`. Each directory in
+`[usage] codex_homes` SHALL also be a Codex candidate home. A Codex home with
+no login (no `auth.json`, a null account, or an authentication-required reply
+to the account or rate-limit read) and no usable local rollout SHALL be
+reported as signed out, naming its `CODEX_HOME`, regardless of the
+`allow_network` setting, and SHALL NOT be reported as unavailable. Unavailable
+is reserved for failures to start or complete the app-server handshake; a
+signed-in account that is not a ChatGPT sign-in, or a non-authentication
+failure after the handshake, SHALL be reported with its own reason.
 
 #### Scenario: The ambient credential home is enabled
 

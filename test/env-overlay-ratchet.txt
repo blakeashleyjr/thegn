@@ -36,6 +36,8 @@
 # automations.* — trusted global/profile automation policy is intentionally
 # file-scoped; exposing it through process environment would make automation
 # behavior depend on unreviewed launcher state.
+# usage.codex_homes — a list of credential-home paths: structured per-user
+# config that selects which logins are read, never an ambient launcher switch.
 # diagnostics.crash_sink — reserved provider-seam kind (Sentry-protocol crash
 # forwarding); not implemented, rejected at config-validate, so no runtime knob.
 # lifecycle.snapshot.conditional_create — nested S3 compatibility policy is a
