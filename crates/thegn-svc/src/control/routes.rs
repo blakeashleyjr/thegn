@@ -655,14 +655,14 @@ pub(super) fn durable_idempotency(capability: &str) -> bool {
     })
 }
 
-/// [`idempotent_by_key`] by verb: the transports that have no capability name
-/// at hand (gRPC) ask this way.
+/// [`idempotent_by_key`] by verb, for callers that have no capability name at
+/// hand.
 pub(crate) fn verb_idempotent_by_key(verb: thegn_core::control::Verb) -> bool {
     use std::collections::HashSet;
     use std::sync::OnceLock;
     use thegn_core::control::Verb;
-    // Keyed by `Verb`, not by its `Debug` name: this runs per gRPC call and
-    // behind every HTTP capability check, and must not format a `String` to
+    // Keyed by `Verb`, not by its `Debug` name: this runs behind every HTTP
+    // capability check, and must not format a `String` to
     // answer. The TSV names are resolved against `Verb::ALL` once.
     static BY_KEY: OnceLock<HashSet<Verb>> = OnceLock::new();
     let by_key = BY_KEY.get_or_init(|| {
@@ -1262,8 +1262,8 @@ mod tests {
     #[test]
     fn route_resolution_and_idempotency_flags_do_not_allocate_per_request() {
         use crate::bridge::test_alloc::measure;
-        // The idempotency adapter resolves every HTTP request here, and gRPC
-        // asks the verb question per call. Warm the one-time tables, then the
+        // The idempotency adapter resolves every HTTP request here, and the
+        // verb question runs per capability check. Warm the one-time tables, then the
         // steady state must be allocation-free: no `Debug`-formatted verb name
         // per lookup.
         let warm = route_row_for_request("POST", "/v1/sessions/s-1/input");

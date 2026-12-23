@@ -65,6 +65,15 @@
   entrypoint = pkgs.writeShellScript "thegn-server-entrypoint" ''
     set -eu
     mkdir -p /data
+    # A volume mounted over /data hides the image layer's chown. Hand the top
+    # directory to the service user only when its uid differs. Never recurse:
+    # existing state keeps its owners and modes.
+    if [ "$(stat -c %u /data)" != "${uid}" ]; then
+      if ! chown ${uid}:${gid} /data || ! chmod 0700 /data; then
+        echo "thegn-server: cannot hand /data to ${uid}:${gid}; fix the volume's ownership" >&2
+        exit 1
+      fi
+    fi
     runtime_dir=${runtimeDir}
     mkdir -p "$runtime_dir"
     chown ${uid}:${gid} "$runtime_dir"

@@ -53,7 +53,23 @@ SHALL run the server as uid 1000 with `/data` as
 `--no-pair-url`. Startup SHALL print its endpoint without printing a pairing
 credential. The entrypoint SHALL supervise the server, forward termination
 signals, exit successfully after graceful termination, and return a non-zero
-status when `thegn serve` exits unsuccessfully.
+status when `thegn serve` exits unsuccessfully. Before it drops privileges, the
+entrypoint SHALL give a `/data` directory whose uid is not 1000 ownership by
+`1000:1000` and mode 0700, without changing anything inside it, and SHALL exit
+non-zero with a diagnostic when it cannot.
+
+#### Scenario: Fresh root-owned volume
+
+- **WHEN** the container starts with a root-owned volume mounted at `/data`
+- **THEN** `/data` becomes owned by uid 1000 with mode 0700 and the server
+  starts and writes its state there
+
+#### Scenario: Volume already owned by the service uid
+
+- **WHEN** the container starts with `/data` owned by uid 1000 and a different
+  gid, with a mode that permits the service uid to write
+- **THEN** the entrypoint preserves `/data`'s gid and mode and the server
+  starts and writes its state there
 
 #### Scenario: Server exits
 

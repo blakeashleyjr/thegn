@@ -33,6 +33,39 @@ fn restart_daemon_skew_status_names_the_fix_and_migration_behavior() {
     );
 }
 
+#[test]
+fn a_remote_peer_without_the_view_features_is_refused_with_the_server_version() {
+    use crate::control_handle::TransportKind;
+
+    let sidebar_only_missing = Skew::Degraded {
+        missing: vec!["sidebar.v1".into()],
+    };
+    // A local daemon carries on without the sidebar stream…
+    assert_eq!(
+        feature_refusal(&sidebar_only_missing, TransportKind::LocalSocket),
+        None
+    );
+    // …but a remote peer is refused, naming the version to upgrade to.
+    let refusal = feature_refusal(&sidebar_only_missing, TransportKind::Remote)
+        .expect("a remote peer must offer every view feature");
+    assert!(refusal.contains("sidebar.v1"), "{refusal}");
+    assert!(
+        refusal.contains(crate::control_handle::VIEW_FEATURE_SERVER_VERSION),
+        "{refusal}"
+    );
+
+    let views_missing = Skew::RestartDaemon {
+        missing: vec!["views.v1".into()],
+    };
+    let local = feature_refusal(&views_missing, TransportKind::LocalSocket).unwrap();
+    assert!(local.contains("restart the daemon"), "{local}");
+    let remote = feature_refusal(&views_missing, TransportKind::Remote).unwrap();
+    assert!(!remote.contains("restart the daemon"), "{remote}");
+    assert!(remote.contains("upgrade thegn on the server"), "{remote}");
+
+    assert_eq!(feature_refusal(&Skew::Ok, TransportKind::Remote), None);
+}
+
 #[derive(Default)]
 struct Counting(AtomicUsize);
 
@@ -83,8 +116,9 @@ fn weather_cfg() -> Config {
 fn nothing_is_wanted_until_a_widget_needs_a_topic() {
     let sidebar = [TopicId::Sidebar, TopicId::Worktrees, TopicId::Sessions];
     assert_eq!(wanted_topics(&bare_cfg()), sidebar);
-    // Usage is opt-in on main, so a default config does not want it.
-    assert_eq!(wanted_topics(&Config::default()), sidebar);
+    let mut with_usage = sidebar.to_vec();
+    with_usage.push(TopicId::Usage);
+    assert_eq!(wanted_topics(&Config::default()), with_usage);
     assert_eq!(
         wanted_topics(&weather_cfg()),
         [

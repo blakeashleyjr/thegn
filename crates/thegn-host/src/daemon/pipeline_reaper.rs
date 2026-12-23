@@ -31,6 +31,14 @@
 //!   (`thegn_core::pipeline_reap`'s module doc).
 //! - **`Live` / `Closed` → untouched.**
 //!
+//! # Runs a previous daemon hosted
+//!
+//! A daemon's sessions die with it, and only that daemon could stamp their
+//! exits. Each run therefore carries its host's epoch, and `reconcile_epochs`
+//! stamps the exit of a run whose daemon is gone: once at start, before the
+//! stage executor reconciles, and again at the head of every pass here. It
+//! writes evidence only. The classification above still decides the row.
+//!
 //! # Cadence
 //!
 //! A slow timer, deliberately unlike `super::HEARTBEAT_SECS`: each pass
@@ -77,6 +85,7 @@ async fn reap_loop(svc: Arc<DaemonService>) {
         // so this needs no control round-trip to ourselves.
         let live_ids: Vec<String> = { svc.sessions.lock().await.keys().cloned().collect() };
         let db = svc.db.clone();
+        let epoch = svc.dispatch_epoch().map(str::to_owned);
         let spawning_relaunches = svc.spawning_relaunches.clone();
         let fresh = svc.clone();
         // best-effort: a failed pass is retried on the next tick; a reap that
@@ -92,12 +101,75 @@ async fn reap_loop(svc: Arc<DaemonService>) {
             // runs, after the slow running-row pass: a relaunch registered
             // during that pass must still be seen as in flight.
             let in_flight = move || in_flight_relaunches(&spawning_relaunches);
-            reap_pass_with_in_flight(&db, &live_ids, &in_flight, &fresh_live)
+            reap_pass(&db, epoch.as_deref(), &live_ids, &in_flight, &fresh_live)
         })
         .await;
         // A pass can close or park rows; the pipeline topic follows them.
         svc.views.poke(&thegn_core::view::TopicId::Pipeline);
     }
+}
+
+/// Epochs of other daemons whose registered process is still alive. A stale
+/// heartbeat can mean suspension or a database stall; startup retains expired
+/// rows while their PID is alive, so this check does not confuse that with
+/// proof that the daemon's workers have disappeared.
+fn other_live_epochs(
+    rows: &[thegn_core::store::DaemonRow],
+    own_epoch: &str,
+    _now_ms: i64,
+    pid_alive: impl Fn(i64) -> bool,
+) -> std::collections::HashSet<String> {
+    rows.iter()
+        .filter(|row| row.daemon_id != own_epoch && pid_alive(row.pid))
+        .map(|row| row.daemon_id.clone())
+        .collect()
+}
+
+/// Stamp the exit of every run whose daemon is gone, and claim the runs this
+/// daemon hosts that another process published (THE-4042). Database work and
+/// pid probes only.
+pub(super) fn reconcile_epochs(db: &thegn_core::db::Db, own_epoch: &str, live_sessions: &[String]) {
+    use thegn_core::store::ControlStore as _;
+    // Without the registry another daemon's live runs look orphaned, so a
+    // failed read skips the step until the next pass.
+    let outcome = db.daemons().and_then(|rows| {
+        let others = other_live_epochs(
+            &rows,
+            own_epoch,
+            thegn_core::util::now_ms(),
+            crate::platform::pid_alive,
+        );
+        db.reconcile_dispatch_epochs(own_epoch, &others, &live_sessions.iter().cloned().collect())
+    });
+    match outcome {
+        Ok(outcome) if !outcome.orphaned.is_empty() => {
+            tracing::warn!(
+                target: "thegn::pipeline", rows = ?outcome.orphaned,
+                "stamped runs whose daemon is gone as exited"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(target: "thegn::pipeline", %error, "daemon epoch reconcile failed");
+        }
+    }
+}
+
+/// One periodic pass: record exits only a dead daemon could have seen, then
+/// classify. An in-process host has no `epoch` and skips the first step.
+fn reap_pass(
+    db: &super::service::SharedDb,
+    epoch: Option<&str>,
+    live_ids: &[String],
+    in_flight: &dyn Fn() -> std::collections::HashSet<i64>,
+    fresh_live: &dyn Fn() -> Option<Vec<String>>,
+) {
+    if let Some(epoch) = epoch
+        && let Ok(db) = db.lock()
+    {
+        reconcile_epochs(&db, epoch, live_ids);
+    }
+    reap_pass_with_in_flight(db, live_ids, in_flight, fresh_live);
 }
 
 /// Snapshot the in-process relaunch guard set. A poisoned mutex still holds
@@ -446,6 +518,177 @@ mod tests {
         assert_eq!(status_of(&shared, newer), AgentDispatchStatus::WaitingHuman);
     }
 
+    /// Record a passing trusted gate for the worktree's current HEAD.
+    fn attest(db: &Db, id: i64, wt: &std::path::Path, log_path: &std::path::Path) {
+        let repo = std::fs::canonicalize(wt).unwrap();
+        let repo_common = thegn_core::util::git_out_allow_empty(
+            wt,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .unwrap();
+        let repo_common = std::fs::canonicalize(repo_common.trim()).unwrap();
+        let branch_ref =
+            thegn_core::util::git_out_allow_empty(wt, &["symbolic-ref", "-q", "HEAD"]).unwrap();
+        let commit_oid =
+            thegn_core::util::git_out_allow_empty(wt, &["rev-parse", "--verify", "HEAD^{commit}"])
+                .unwrap();
+        let tree_oid =
+            thegn_core::util::git_out_allow_empty(wt, &["rev-parse", "--verify", "HEAD^{tree}"])
+                .unwrap();
+        std::fs::write(log_path, "passed\n").unwrap();
+        let attestation = GateAttestation {
+            dispatch_row: id,
+            repo: repo_common.display().to_string(),
+            worktree: repo.display().to_string(),
+            branch_ref: branch_ref.trim().to_string(),
+            commit_oid: commit_oid.trim().to_string(),
+            tree_oid: tree_oid.trim().to_string(),
+            command: "just test".to_string(),
+            started_ms: 1,
+            ended_ms: 2,
+            exit: Some(0),
+            log_path: log_path.display().to_string(),
+            runner: GateRunner::LeadRunner,
+        };
+        db.record_gate_attestation(&attestation, GateOutcome::Passed, "")
+            .unwrap();
+    }
+
+    fn registry_row(id: &str, pid: i64, heartbeat_at: i64) -> thegn_core::store::DaemonRow {
+        thegn_core::store::DaemonRow {
+            daemon_id: id.into(),
+            pid,
+            scope: "/state".into(),
+            endpoint: format!("/run/{id}.sock"),
+            tcp_addr: None,
+            control_origin: None,
+            hostname: "build-host-1".into(),
+            version: "1".into(),
+            started_at: heartbeat_at,
+            heartbeat_at,
+        }
+    }
+
+    #[test]
+    fn live_process_protects_its_epoch_even_after_heartbeat_expiry() {
+        let now = 10_000_000;
+        let rows = [
+            registry_row("own", 1, now),
+            registry_row("sibling", 1, now),
+            registry_row("dead", 2, now),
+            registry_row("reused-pid", 1, 0),
+        ];
+        assert_eq!(
+            other_live_epochs(&rows, "own", now, |pid| pid == 1),
+            HashSet::from(["sibling".to_string(), "reused-pid".to_string()])
+        );
+    }
+
+    /// Two workers were running when their daemon died: one had committed its
+    /// handoff and filed a gated PASS, the other had written nothing.
+    fn two_runs_of_a_dead_daemon(dir: &std::path::Path) -> (Db, i64, i64) {
+        let db = Db::open_at(&dir.join("thegn.db")).unwrap();
+        let wt = dir.join("wt");
+        observed_worktree(&wt);
+        let mut ids = Vec::new();
+        for (issue, session) in [("linear:THE-1", "s-done"), ("linear:THE-2", "s-lost")] {
+            let id = db
+                .put_agent_dispatch(NewDispatch {
+                    issue_id: issue,
+                    worktree_path: wt.to_str().unwrap(),
+                    agent_name: "worker",
+                    stage: Some("code"),
+                    parent_id: None,
+                    session_id: None,
+                    artifact_path: None,
+                    chunk_path: None,
+                })
+                .unwrap();
+            assert!(
+                db.bind_dispatch_session_in_epoch(id, session, Some("old-daemon"))
+                    .unwrap()
+            );
+            db.update_dispatch_status(id, AgentDispatchStatus::Running)
+                .unwrap();
+            ids.push(id);
+        }
+        let (done, lost) = (ids[0], ids[1]);
+        let artifact = db
+            .get_dispatch(done)
+            .unwrap()
+            .unwrap()
+            .artifact_path
+            .unwrap();
+        std::fs::create_dir_all(wt.join(&artifact).parent().unwrap()).unwrap();
+        std::fs::write(wt.join(&artifact), "handoff").unwrap();
+        git(&wt, &["add", &artifact]);
+        git(&wt, &["commit", "-qm", "handoff"]);
+        db.set_dispatch_report(done, "PASS\ngate: just test — exit 0")
+            .unwrap();
+        attest(&db, done, &wt, &dir.join("gate.log"));
+        (db, done, lost)
+    }
+
+    #[test]
+    fn runs_of_a_dead_daemon_are_reconciled_within_one_pass_after_restart() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (db, done, lost) = two_runs_of_a_dead_daemon(dir.path());
+        // Before the restart is noticed both rows read as unknown.
+        let unknown = |db: &Db| {
+            let (plan, _, _) = crate::cmd::dispatch::reap_plan(db, Some(&[])).unwrap();
+            plan.iter()
+                .filter(|r| matches!(r.verdict, ReapVerdict::Unknown { .. }))
+                .count()
+        };
+        assert_eq!(unknown(&db), 2);
+
+        // One pass alone is enough: the boot step may have failed.
+        let shared = Arc::new(Mutex::new(db));
+        reap_pass(
+            &shared,
+            Some("new-daemon"),
+            &[],
+            &HashSet::<i64>::new,
+            &|| Some(Vec::new()),
+        );
+        assert_eq!(status_of(&shared, done), AgentDispatchStatus::Done);
+        assert_eq!(status_of(&shared, lost), AgentDispatchStatus::WaitingHuman);
+    }
+
+    #[test]
+    fn the_boot_step_gives_the_classifier_definite_verdicts() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (db, done, lost) = two_runs_of_a_dead_daemon(dir.path());
+        reconcile_epochs(&db, "new-daemon", &[]);
+        let (plan, _, _) = crate::cmd::dispatch::reap_plan(&db, Some(&[])).unwrap();
+        let verdict = |id: i64| &plan.iter().find(|r| r.id == id).unwrap().verdict;
+        assert_eq!(verdict(done), &ReapVerdict::CloseDone);
+        assert!(matches!(verdict(lost), ReapVerdict::MarkFailed { .. }));
+    }
+
+    #[test]
+    fn a_live_daemon_with_an_expired_heartbeat_keeps_its_runs() {
+        use thegn_core::store::ControlStore as _;
+        let db = Db::open_memory().unwrap();
+        let id = db
+            .put_agent_dispatch(NewDispatch::new("linear:THE-1", "/wt/a", "worker"))
+            .unwrap();
+        db.bind_dispatch_session_in_epoch(id, "s1", Some("sibling"))
+            .unwrap();
+        db.put_daemon(&registry_row(
+            "sibling",
+            i64::from(std::process::id()),
+            0,
+        ))
+        .unwrap();
+        reconcile_epochs(&db, "own", &[]);
+        assert_eq!(db.get_dispatch(id).unwrap().unwrap().exited_at_ms, None);
+        // It stops: the next pass stamps the run it left behind.
+        db.del_daemon("sibling").unwrap();
+        reconcile_epochs(&db, "own", &[]);
+        assert!(db.get_dispatch(id).unwrap().unwrap().exited_at_ms.is_some());
+    }
+
     #[test]
     fn production_pass_parks_once_and_does_not_grow_notes() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -553,39 +796,7 @@ mod tests {
         let id = row(&db, &wt, artifact);
         db.set_dispatch_report(id, "PASS\ngate: just test — exit 0")
             .unwrap();
-        let repo = std::fs::canonicalize(&wt).unwrap();
-        let repo_common = thegn_core::util::git_out_allow_empty(
-            &wt,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )
-        .unwrap();
-        let repo_common = std::fs::canonicalize(repo_common.trim()).unwrap();
-        let branch_ref =
-            thegn_core::util::git_out_allow_empty(&wt, &["symbolic-ref", "-q", "HEAD"]).unwrap();
-        let commit_oid =
-            thegn_core::util::git_out_allow_empty(&wt, &["rev-parse", "--verify", "HEAD^{commit}"])
-                .unwrap();
-        let tree_oid =
-            thegn_core::util::git_out_allow_empty(&wt, &["rev-parse", "--verify", "HEAD^{tree}"])
-                .unwrap();
-        let log_path = dir.path().join("gate.log");
-        std::fs::write(&log_path, "passed\n").unwrap();
-        let attestation = GateAttestation {
-            dispatch_row: id,
-            repo: repo_common.display().to_string(),
-            worktree: repo.display().to_string(),
-            branch_ref: branch_ref.trim().to_string(),
-            commit_oid: commit_oid.trim().to_string(),
-            tree_oid: tree_oid.trim().to_string(),
-            command: "just test".to_string(),
-            started_ms: 1,
-            ended_ms: 2,
-            exit: Some(0),
-            log_path: log_path.display().to_string(),
-            runner: GateRunner::LeadRunner,
-        };
-        db.record_gate_attestation(&attestation, GateOutcome::Passed, "")
-            .unwrap();
+        attest(&db, id, &wt, &dir.path().join("gate.log"));
         let shared = Arc::new(Mutex::new(db));
 
         reap_pass_with_in_flight(&shared, &[], &HashSet::<i64>::new, &|| Some(Vec::new()));

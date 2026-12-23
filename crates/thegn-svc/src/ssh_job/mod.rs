@@ -443,7 +443,7 @@ impl SshSelectedRunner {
             "push".to_owned(),
             "--quiet".to_owned(),
             "--no-verify".to_owned(),
-            format!("--receive-pack={}", scripts::RECEIVE_PACK),
+            format!("--receive-pack={}", scripts::receive_pack()),
             self.push_url(),
             format!("{commit}:refs/thegn/jobs/{job}"),
         ]

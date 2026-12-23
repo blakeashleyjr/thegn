@@ -30,7 +30,7 @@ context: |
   - Every backend is a provider seam (thegn_core::seam): object-safe trait,
     caps ⇔ optional ops, config `kind` implemented-or-`reserved`, Probe in
     `thegn doctor`; vendor CLIs only inside implementation files.
-  - External doors (control HTTP/gRPC, CLI verbs, MCP, plugin host calls)
+  - External doors (control HTTP, CLI verbs, MCP, plugin host calls)
     project thegn_core::capability::CATALOG; gaps are listed, shrink-only.
   - git is the source of truth for worktrees, the forge for PRs; SQLite is a
     cache + resurrection layer.
