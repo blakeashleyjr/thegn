@@ -160,11 +160,76 @@ fn redact_stderr(mut stderr: String, secrets: &[String]) -> String {
 
 /// Redact values delivered through the secret stdin payload, including short
 /// values that the general diagnostic redactor treats as too common to mask.
-fn redact_payload_stderr(mut stderr: String, secrets: &[String]) -> String {
+///
+/// Every occurrence of every value is located in the ORIGINAL text before
+/// anything is replaced, and each maximal covered run becomes one marker.
+/// Replacing value by value instead lets a short value (`DEBUG=1`) cut a
+/// longer one (`ghp_a1b2…`) into pieces that no longer match, leaving the
+/// rest of the longer secret in the diagnostic.
+///
+/// Each value is preprocessed once and matched in a single linear pass, and
+/// covered byte ranges are merged before replacing, so repetitive payloads
+/// cannot make redaction quadratic.
+fn redact_payload_stderr(stderr: String, secrets: &[String]) -> String {
+    let haystack = stderr.as_bytes();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
     for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
-        stderr = stderr.replace(secret.as_str(), "[REDACTED]");
+        let needle = secret.as_bytes();
+        // KMP prefix function: preprocess each value once so overlapping
+        // matches are found in one linear scan rather than restarting `find`.
+        let mut prefix = vec![0usize; needle.len()];
+        let mut matched = 0usize;
+        for index in 1..needle.len() {
+            while matched > 0 && needle[index] != needle[matched] {
+                matched = prefix[matched - 1];
+            }
+            if needle[index] == needle[matched] {
+                matched += 1;
+            }
+            prefix[index] = matched;
+        }
+        matched = 0;
+        for (index, &byte) in haystack.iter().enumerate() {
+            while matched > 0 && byte != needle[matched] {
+                matched = prefix[matched - 1];
+            }
+            if byte == needle[matched] {
+                matched += 1;
+            }
+            if matched == needle.len() {
+                let end = index + 1;
+                ranges.push((end - needle.len(), end));
+                // Fall back to the longest proper border so overlapping
+                // occurrences are recorded too.
+                matched = prefix[matched - 1];
+            }
+        }
     }
-    stderr
+    if ranges.is_empty() {
+        return stderr;
+    }
+    ranges.sort_unstable_by_key(|&(start, _)| start);
+    let mut redacted = String::with_capacity(stderr.len());
+    let mut cursor = 0usize;
+    let mut ranges = ranges.into_iter();
+    if let Some((mut run_start, mut run_end)) = ranges.next() {
+        for (start, end) in ranges {
+            if start <= run_end {
+                run_end = run_end.max(end);
+                continue;
+            }
+            redacted.push_str(&stderr[cursor..run_start]);
+            redacted.push_str("[REDACTED]");
+            cursor = run_end;
+            run_start = start;
+            run_end = end;
+        }
+        redacted.push_str(&stderr[cursor..run_start]);
+        redacted.push_str("[REDACTED]");
+        cursor = run_end;
+    }
+    redacted.push_str(&stderr[cursor..]);
+    redacted
 }
 
 /// Runtime backend (resolved from the config-facing [`SandboxBackend`]; this set

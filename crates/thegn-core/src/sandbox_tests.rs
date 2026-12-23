@@ -5757,6 +5757,52 @@ fn stderr_redaction_skips_short_common_values() {
     assert_eq!(stderr, "CI=1 TERM=xterm token=[REDACTED]");
 }
 
+#[test]
+fn payload_redaction_short_value_cannot_split_a_longer_secret() {
+    // A short delivered value (`DEBUG=1`) that occurs inside a longer one must
+    // not cut it into pieces the longer value no longer matches.
+    let stderr = redact_payload_stderr(
+        "error: bad token ghp_a1b2c3d4 rejected".into(),
+        &["1".into(), "ghp_a1b2c3d4".into()],
+    );
+    assert_eq!(stderr, "error: bad token [REDACTED] rejected");
+    assert!(
+        !stderr.contains("b2c3d4"),
+        "secret remainder leaked: {stderr}"
+    );
+}
+
+#[test]
+fn payload_redaction_covers_overlapping_and_repeated_values() {
+    // Two values overlapping in the text, and a value overlapping itself.
+    let stderr = redact_payload_stderr(
+        "x=abcdef y=ababa z=é".into(),
+        &["abcd".into(), "cdef".into(), "aba".into(), "é".into()],
+    );
+    assert_eq!(stderr, "x=[REDACTED] y=[REDACTED] z=[REDACTED]");
+    // Nothing to redact leaves the text untouched.
+    assert_eq!(
+        redact_payload_stderr("plain".into(), &["".into(), "zz".into()]),
+        "plain"
+    );
+}
+
+#[test]
+fn payload_redaction_bounds_work_on_repetitive_near_limit_payload() {
+    use std::time::Instant;
+
+    let secret = "a".repeat(60 * 1024);
+    let stderr = format!("head {} tail", "a".repeat(256 * 1024));
+    let started = Instant::now();
+    let redacted = redact_payload_stderr(stderr, std::slice::from_ref(&secret));
+    assert_eq!(redacted, "head [REDACTED] tail");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "repetitive near-limit redaction took {:?}",
+        started.elapsed()
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn secret_env_file_replaces_a_planted_symlink_without_touching_its_target() {
