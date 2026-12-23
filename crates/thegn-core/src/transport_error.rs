@@ -200,7 +200,9 @@ fn stderr_tail(stderr: &str) -> String {
                 if clean_chars < MAX_TAIL_CHARS {
                     clean.push(c);
                     clean_chars += 1;
-                } else {
+                } else if !c.is_whitespace() {
+                    // Trailing blanks past the cap are trimmed anyway; only
+                    // real text that would be lost is a truncation.
                     overflow = true;
                 }
             }
@@ -479,6 +481,18 @@ mod tests {
         let s = describe_exec_failure("x", Some(1), false, "warning: a\nerror: the cause\n  \n");
         assert!(s.contains("error: the cause"), "{s}");
         assert!(!s.contains("warning"), "{s}");
+    }
+
+    #[test]
+    fn stderr_tail_at_the_cap_with_trailing_blanks_is_not_truncated() {
+        // Regression: blanks past the cap set the overflow flag, so a line of
+        // exactly MAX_TAIL_CHARS visible chars plus trailing spaces lost its
+        // last char to a spurious ellipsis.
+        let line = "x".repeat(MAX_TAIL_CHARS);
+        assert_eq!(stderr_tail(&format!("{line}   \t")), line);
+        let over = stderr_tail(&format!("{line} y"));
+        assert_eq!(over.chars().count(), MAX_TAIL_CHARS);
+        assert!(over.ends_with('\u{2026}'));
     }
 
     #[test]

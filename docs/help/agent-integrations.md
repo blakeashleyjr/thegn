@@ -27,9 +27,11 @@ client; `wire` manages its lifecycle extension separately:
 - `thegn-serve` runs `thegn mcp serve`: the agent can search thegn's help
   pages, read your configuration with secrets masked, and list sessions,
   worktrees and the merge queue. Its scopes come from `[mcp.serve] scopes`
-  (read-only when unset) each time the agent starts it. With `git` scope it
-  can create worktrees; with `write` scope it can dispatch a configured agent
-  to a worktree. An explicit `env` or `exec_env` is accepted only when its
+  (read-only when unset), clamped-only by the active
+  `[profiles.<p>.mcp_serve]` and the startup worktree's trusted
+  `[workspace.<slug>.mcp_serve]` ceiling, each time the agent starts it. With
+  `git` scope it can create worktrees; with `write` scope it can dispatch a
+  configured agent to a worktree. An explicit `env` or `exec_env` is accepted only when its
   `[env.<name>]` is listed in `[mcp.serve] allowed_envs`; the default is empty.
   Searching pane output is disabled by default because it can contain private
   text. Enable `[mcp] terminal_search = true` to expose `sessions_search`;
@@ -137,7 +139,12 @@ MCP entries from carried settings for agents other than pi and seeds the
 `thegn` skill when `[skills] enabled = true`. Pi 1.8.0 and later receives both
 MCP entries in `$PI_CODING_AGENT_DIR/mcp.json` (default
 `~/.pi/agent/mcp.json`) through the in-sandbox command resolver, even when
-login sync is disabled. The resident bridge is managed by the host and does
+login sync is disabled. The resolver runs `thegn` from `PATH`, else a resident
+bridge under `/var/tmp/thegn-bridge`, and only when that directory and the
+digest directory are private (no group or world permissions), owned by the
+agent's user and not symlinks, and the binary is owned by the agent's user,
+regular, executable, not a symlink, and not group- or world-writable. The
+resident bridge is managed by the host and does
 not give an in-environment agent an authenticated control endpoint. The host remains
 the orchestrator; use host-side `thegn agent run`, pipeline dispatch, or the
 other host controls to start and track remote work. A user-owned MCP entry is

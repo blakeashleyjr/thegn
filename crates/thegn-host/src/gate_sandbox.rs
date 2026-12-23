@@ -25,7 +25,7 @@
 //!
 //! The guarded entry masks the daemon socket, state run dir, runtime dir and
 //! Lead control dir; the sealed floor hides `$HOME`. The sealed command
-//! inherits only an allowlisted env ([`scrub_sealed_env`]).
+//! inherits only an allowlisted env (`scrub_sealed_env`).
 
 use std::path::{Path, PathBuf};
 
@@ -231,7 +231,7 @@ pub(crate) fn resolve_for_gate(
     resolve_mode(repo_root, mq.gate_sandbox)
 }
 
-/// [`resolve_for_gate`] from the mode alone (the fold's `regenerate_command`
+/// `resolve_for_gate` from the mode alone (the fold's `regenerate_command`
 /// carries only the mode, not the whole `[merge_queue]`).
 pub(crate) fn resolve_mode(repo_root: &Path, mode: GateSandbox) -> Result<GateExec, String> {
     resolve_for_gate_with(
@@ -358,22 +358,32 @@ fn sealed_env_allowed(key: &str, keep: &[&str]) -> bool {
 }
 
 /// A sealed gate command's env: cleared, then only allowlisted inherited
-/// or explicitly set variables (`keep`: the spec's own env keys).
+/// or explicitly set variables (`keep`: the spec's own env keys). A variable
+/// the caller already removed from `command` stays removed.
 pub(crate) fn scrub_sealed_env(command: &mut std::process::Command, keep: &[(String, String)]) {
     let keep: Vec<&str> = keep.iter().map(|(key, _)| key.as_str()).collect();
-    let explicit: Vec<(std::ffi::OsString, std::ffi::OsString)> = command
-        .get_envs()
-        .filter_map(|(key, value)| value.map(|value| (key.to_os_string(), value.to_os_string())))
-        .collect();
+    let mut explicit: Vec<(std::ffi::OsString, std::ffi::OsString)> = Vec::new();
+    let mut removed: Vec<std::ffi::OsString> = Vec::new();
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => explicit.push((key.to_os_string(), value.to_os_string())),
+            None => removed.push(key.to_os_string()),
+        }
+    }
     command.env_clear();
     for (key, value) in std::env::vars_os().chain(explicit) {
         if key.to_str().is_some_and(|k| sealed_env_allowed(k, &keep)) {
             command.env(&key, &value);
         }
     }
+    // Apply removals after restoring so the platform's own key equality
+    // handles case-insensitive Windows environment keys.
+    for key in removed {
+        command.env_remove(key);
+    }
 }
 
-/// [`resolve_for_gate`] with the config loader and sealed resolver injected
+/// `resolve_for_gate` with the config loader and sealed resolver injected
 /// (tests prove `off` never loads config). `mode` is authoritative: a
 /// `sealed` gate stays sealed even if the reloaded config reads `off`.
 /// `require_sealed` (an unattended land approved as isolated) refuses `off`.
@@ -491,7 +501,7 @@ pub(crate) fn gate_spec(
     spec
 }
 
-/// The full argv for one sealed gate command: [`gate_spec`] through the
+/// The full argv for one sealed gate command: `gate_spec` through the
 /// guarded sandbox entry (control-dir masks, secret env-file) and the
 /// `thegn.slice` cap tagged as a gate scope. The returned env-file guard must
 /// stay alive until the child is reaped.
@@ -997,6 +1007,59 @@ mod tests {
         assert_eq!(value("THEGN_GATE").as_deref(), Some("1"));
         assert_eq!(value("CARGO_TARGET_DIR").as_deref(), Some("/t"));
         assert_eq!(value("PATH").as_deref(), Some("/bin"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only: waits on a short-lived test child, never on the event loop"
+    )]
+    fn the_sealed_env_scrub_keeps_a_removed_variable_removed() {
+        let output =
+            std::process::Command::new(std::env::current_exe().expect("test executable path"))
+                .args([
+                    "--exact",
+                    "gate_sandbox::tests::the_sealed_env_scrub_keeps_a_removed_variable_removed_child_probe",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("THEGN_SEALED_ENV_PROBE", "run")
+                .env("PATH", "/bin:/usr/bin")
+                .output()
+                .expect("start isolated sealed-env probe");
+        assert!(
+            output.status.success(),
+            "isolated sealed-env probe failed: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[test]
+    fn the_sealed_env_scrub_keeps_a_removed_variable_removed_child_probe() {
+        if std::env::var_os("THEGN_SEALED_ENV_PROBE").is_none() {
+            return;
+        }
+        // The parent always supplies an inherited allowlisted PATH; on Windows
+        // env_remove matches case-insensitively, so remove it with a different
+        // spelling to prove the scrub does too.
+        let removed_key = if cfg!(windows) { "path" } else { "PATH" };
+        let mut command = std::process::Command::new("true");
+        command.env_remove(removed_key).env("THEGN_GATE", "1");
+        scrub_sealed_env(&mut command, &[]);
+        let path = command
+            .get_envs()
+            .find(|(key, _)| {
+                if cfg!(windows) {
+                    key.to_string_lossy().eq_ignore_ascii_case("path")
+                } else {
+                    *key == std::ffi::OsStr::new("PATH")
+                }
+            })
+            .and_then(|(_, value)| value);
+        assert_eq!(path, None, "a removed variable stays removed");
+        assert!(command.get_envs().any(|(key, value)| {
+            key == std::ffi::OsStr::new("THEGN_GATE") && value == Some(std::ffi::OsStr::new("1"))
+        }));
     }
 
     #[test]

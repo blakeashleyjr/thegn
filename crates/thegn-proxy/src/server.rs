@@ -17,7 +17,7 @@ use thegn_core::proxy::route_select::{RequestFeatures, route_select};
 use thegn_core::proxy::{transform, translate};
 use thegn_core::store::ModelProxyStore;
 
-use crate::budget::{BudgetVerdict, check_budget, resolve_identity};
+use crate::budget::{BudgetVerdict, UsagePushRefusal, check_budget, resolve_identity};
 use crate::model::Route;
 use crate::router::{StreamOutcome, Surface, route_nonstreaming, route_streaming};
 use crate::shared::{now_ms, now_unix};
@@ -152,6 +152,7 @@ async fn chat_completions(
     let identity = resolve_identity(virtual_key(&headers).as_deref());
     let downgrade = match check_budget(&state.db, &state.config.budget, &identity, now_ms()) {
         BudgetVerdict::Refuse(msg) => return error_json(402, &msg, "budget_exceeded"),
+        BudgetVerdict::Unavailable(msg) => return error_json(503, &msg, "budget_unavailable"),
         BudgetVerdict::Downgrade => true,
         BudgetVerdict::Allow => false,
     };
@@ -200,6 +201,7 @@ async fn anthropic_messages(
     let identity = resolve_identity(virtual_key(&headers).as_deref());
     let downgrade = match check_budget(&state.db, &state.config.budget, &identity, now_ms()) {
         BudgetVerdict::Refuse(msg) => return anthropic_error(402, &msg),
+        BudgetVerdict::Unavailable(msg) => return anthropic_error(503, &msg),
         BudgetVerdict::Downgrade => true,
         BudgetVerdict::Allow => false,
     };
@@ -393,11 +395,22 @@ async fn resolved(State(state): State<SharedState>) -> Response {
 
 /// Receives a `[usage]` headroom snapshot from the shell (the proxy never fetches
 /// quota itself); feeds usage-aware lane ordering. The push replaces the whole
-/// snapshot, so it requires the same signed virtual key as the model endpoints:
-/// reaching the listener alone must not let a process skew lane ordering.
+/// snapshot that orders lanes for every caller, so it requires the host-only
+/// usage-push token. An inference virtual key is refused: each routed agent
+/// holds one, and none of them may steer the others' lane ordering.
 async fn push_usage(State(state): State<SharedState>, headers: HeaderMap, body: Bytes) -> Response {
-    if let Some(reason) = resolve_identity(virtual_key(&headers).as_deref()).rejected {
-        return error_json(401, &reason, "authentication_error");
+    match crate::budget::authorize_usage_push(virtual_key(&headers).as_deref()) {
+        Ok(()) => {}
+        Err(UsagePushRefusal::Unauthenticated(reason)) => {
+            return error_json(401, reason, "authentication_error");
+        }
+        Err(UsagePushRefusal::NotHost) => {
+            return error_json(
+                403,
+                "usage snapshots accept only the host usage push token",
+                "permission_error",
+            );
+        }
     }
     match serde_json::from_slice::<crate::usage_snapshot::UsagePush>(&body) {
         Ok(push) => {
@@ -433,21 +446,34 @@ struct StatsQuery {
 async fn stats(State(state): State<SharedState>, Query(q): Query<StatsQuery>) -> Response {
     let now = now_ms();
     let since_ms = now.saturating_sub(q.since_secs.unwrap_or(86_400).max(0).saturating_mul(1000));
-    let loaded = match state.db.lock() {
-        Ok(g) => g
-            .model_proxy_requests_since(since_ms, 10_000)
-            .and_then(|rows| g.model_proxy_budget_states().map(|b| (rows, b))),
-        Err(_) => Err(anyhow::anyhow!("db lock poisoned")),
+    // Fold every row in the window: a fixed row cap would silently drop the
+    // oldest requests from the totals once a busy window outgrew it. Keep the
+    // scan and rollup on a blocking worker over a peer connection so neither
+    // occupies a Tokio worker nor holds the inference write-side DB mutex.
+    let db = state.db.clone();
+    let loaded = match tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let peer = {
+            let g = db.lock().map_err(|_| anyhow::anyhow!("db lock poisoned"))?;
+            g.open_peer()?
+        };
+        let mut builder = thegn_core::proxy::stats::RollupBuilder::default();
+        peer.for_each_model_proxy_request_since(since_ms, &mut |r| builder.push(r))?;
+        let budgets = peer.model_proxy_budget_states()?;
+        Ok((builder.finish(), budgets))
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => Err(anyhow::anyhow!("stats worker failed: {error}")),
     };
     // A failed read must not masquerade as "no spend": report it.
-    let (rows, budgets) = match loaded {
+    let (rollup, budgets) = match loaded {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(target: "thegn::proxy", error = %e, "/stats read failed");
             return error_json(500, "stats unavailable", "proxy_error");
         }
     };
-    let rollup = thegn_core::proxy::stats::rollup(&rows);
     let health: Vec<Value> = state
         .health
         .status(now)
@@ -471,8 +497,9 @@ async fn stats(State(state): State<SharedState>, Query(q): Query<StatsQuery>) ->
 mod tests {
     use super::*;
     use rusqlite::Connection;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use tempfile::Builder;
     use thegn_core::config_model_proxy::{
         BudgetBreach, BudgetLimit, ModelProviderKind, ModelProxyConfig, ProviderEntry,
@@ -620,6 +647,95 @@ mod tests {
         let r = stats(State(state), Query(StatsQuery { since_secs: None })).await;
 
         assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn stats_rolls_up_every_row_in_a_window_larger_than_ten_thousand() {
+        let db = Db::open_memory().unwrap();
+        let now = crate::shared::now_ms();
+        let rows = 10_050_i64;
+        for i in 0..rows {
+            db.put_model_proxy_request(&thegn_core::store::ModelProxyRequestRow {
+                ts_ms: now - 1_000 - i,
+                route: "standard".into(),
+                backend: "openrouter".into(),
+                outcome: "ok".into(),
+                output_tokens: 2,
+                cost_usd: 0.5,
+                duration_ms: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let config = crate::config::build(&ModelProxyConfig {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let state = crate::state::AppState::new(config, Arc::new(Mutex::new(db)), now);
+
+        let r = stats(State(state), Query(StatsQuery { since_secs: None })).await;
+
+        assert_eq!(r.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let totals = &body["stats"]["totals"];
+        assert_eq!(totals["requests"], json!(rows));
+        assert_eq!(totals["output_tokens"], json!(rows * 2));
+        let spend = totals["cost_usd"].as_f64().unwrap();
+        assert!((spend - rows as f64 * 0.5).abs() < 1e-9, "{spend}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn stats_read_does_not_stall_the_runtime_while_db_is_locked() {
+        let state = bare_state();
+        state
+            .db
+            .lock()
+            .unwrap()
+            .put_model_proxy_request(&thegn_core::store::ModelProxyRequestRow {
+                ts_ms: crate::shared::now_ms(),
+                route: "standard".into(),
+                backend: "openrouter".into(),
+                outcome: "ok".into(),
+                output_tokens: 2,
+                cost_usd: 0.5,
+                duration_ms: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let auto_released = Arc::new(AtomicBool::new(false));
+        let flag = auto_released.clone();
+        let holder_db = state.db.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = holder_db.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            if release_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        });
+        locked_rx.recv().unwrap();
+
+        let stats_task = tokio::spawn(stats(
+            State(state.clone()),
+            Query(StatsQuery { since_secs: None }),
+        ));
+        // Yield so the handler polls and reaches the blocked database read.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+
+        let response = stats_task.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            !auto_released.load(Ordering::SeqCst),
+            "stats blocked the async runtime while its DB read waited"
+        );
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -886,7 +1002,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn usage_push_requires_a_valid_virtual_key() {
+    async fn usage_push_requires_the_host_usage_push_token() {
         use crate::budget::TEST_ATTRIBUTION_SECRET;
 
         let state = bare_state();
@@ -914,10 +1030,38 @@ mod tests {
             assert_eq!(state.provider_used_percent("anthropic"), None);
         }
 
-        let valid = test_key(TEST_ATTRIBUTION_SECRET, crate::shared::now_ms() + 60_000);
-        let response = push(Some(valid), 42.0).await.unwrap();
+        let foreign_host = attribution::usage_push_token(b"another-test-secret");
+        let response = push(Some(foreign_host), 99.0).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(state.provider_used_percent("anthropic"), None);
+
+        // THE-3890: a valid inference key, which every routed agent holds,
+        // must not replace the process-wide snapshot.
+        let agent = test_key(TEST_ATTRIBUTION_SECRET, crate::shared::now_ms() + 60_000);
+        let response = push(Some(agent), 99.0).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(state.provider_used_percent("anthropic"), None);
+
+        let host = attribution::usage_push_token(TEST_ATTRIBUTION_SECRET);
+        let response = push(Some(host.clone()), 42.0).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(state.provider_used_percent("anthropic"), Some(42.0));
+
+        let agent = test_key(TEST_ATTRIBUTION_SECRET, crate::shared::now_ms() + 60_000);
+        let response = push(Some(agent), 99.0).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(state.provider_used_percent("anthropic"), Some(42.0));
+
+        // The push token is not an inference credential: it is refused the
+        // way every other bad inference key is.
+        let response = client
+            .post(format!("http://{address}/v1/chat/completions"))
+            .bearer_auth(host)
+            .json(&json!({"model": "m", "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
         service.abort();
     }
 
@@ -936,10 +1080,7 @@ mod tests {
         let push = |percent: f32| {
             client
                 .post(format!("http://{address}/usage"))
-                .bearer_auth(test_key(
-                    TEST_ATTRIBUTION_SECRET,
-                    crate::shared::now_ms() + 60_000,
-                ))
+                .bearer_auth(attribution::usage_push_token(TEST_ATTRIBUTION_SECRET))
                 .json(&json!({"providers": {"anthropic": percent}}))
                 .send()
         };
@@ -954,10 +1095,7 @@ mod tests {
         }
         let overflow = client
             .post(format!("http://{address}/usage"))
-            .bearer_auth(test_key(
-                TEST_ATTRIBUTION_SECRET,
-                crate::shared::now_ms() + 60_000,
-            ))
+            .bearer_auth(attribution::usage_push_token(TEST_ATTRIBUTION_SECRET))
             .header("content-type", "application/json")
             .body(r#"{"providers":{"anthropic":1e39}}"#)
             .send()
@@ -1026,5 +1164,63 @@ mod tests {
                 current = Some(family);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn colon_ambiguous_lanes_keep_distinct_health_and_metric_identities() {
+        let state = bare_state();
+        let now = crate::shared::now_ms();
+        let first_deadline = now + 60_000;
+        let second_deadline = now + 120_000;
+        state
+            .health
+            .mark_exhausted("p:a", "b", "first", Some(first_deadline), now);
+        state
+            .health
+            .mark_exhausted("p", "a:b", "second", Some(second_deadline), now);
+
+        let response = healthz(State(state.clone())).await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let health: Value = serde_json::from_slice(&body).unwrap();
+        let backends = health["backends"].as_object().unwrap();
+        assert_eq!(backends.len(), 2);
+        let first = backends.get("p\\:a:b").expect("escaped-colon identity");
+        assert_eq!(first["reason"].as_str(), Some("first"));
+        assert_eq!(first["next_probe_ms"].as_i64(), Some(first_deadline));
+        let second = backends.get("p:a:b").expect("plain-colon identity");
+        assert_eq!(second["reason"].as_str(), Some("second"));
+        assert_eq!(second["next_probe_ms"].as_i64(), Some(second_deadline));
+
+        let response = metrics(State(state.clone())).await.into_response();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains(r#"model_proxy_backend_exhausted{backend="p\\:a:b"} 1"#));
+        assert!(text.contains(r#"model_proxy_backend_exhausted{backend="p:a:b"} 1"#));
+        assert_eq!(text.matches("model_proxy_backend_exhausted{").count(), 2);
+
+        state.health.record_success("p:a", "b");
+        let response = healthz(State(state.clone())).await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let health: Value = serde_json::from_slice(&body).unwrap();
+        let backends = health["backends"].as_object().unwrap();
+        assert_eq!(backends.len(), 1);
+        let second = backends.get("p:a:b").expect("recovered unaffected lane");
+        assert_eq!(second["next_probe_ms"].as_i64(), Some(second_deadline));
+        assert!(!backends.contains_key("p\\:a:b"));
+
+        let response = metrics(State(state)).await.into_response();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!text.contains(r#"model_proxy_backend_exhausted{backend="p\\:a:b"}"#));
+        assert!(text.contains(r#"model_proxy_backend_exhausted{backend="p:a:b"} 1"#));
+        assert_eq!(text.matches("model_proxy_backend_exhausted{").count(), 1);
     }
 }

@@ -47,15 +47,33 @@ pub trait ProjectStore {
     /// Rename a project.
     fn rename_project(&self, project_id: i64, new_name: &str) -> Result<()>;
 
+    /// Rename a project by its current name, atomically. Returns `false` when
+    /// no project currently has `name` (so a row that recycled the old id is
+    /// never touched).
+    fn rename_project_by_name(&self, name: &str, new_name: &str) -> Result<bool>;
+
     /// Delete a project. Refuses when members exist unless `force` (which first
     /// unassigns every member).
     fn delete_project(&self, project_id: i64, force: bool) -> Result<ProjectDeleteOutcome>;
+
+    /// Delete the project currently named `name` atomically. Returns `None`
+    /// when no project has that name.
+    fn delete_project_by_name(
+        &self,
+        name: &str,
+        force: bool,
+    ) -> Result<Option<ProjectDeleteOutcome>>;
 
     /// All projects with member counts, ordered by `position` then name.
     fn list_projects(&self) -> Result<Vec<ProjectRow>>;
 
     /// Assign (or, with `None`, unassign) a workspace's project (by repo path).
     fn assign_workspace_project(&self, repo_path: &str, project: Option<i64>) -> Result<()>;
+
+    /// Resolve the project named `name` and assign it to the workspace in one
+    /// statement. Returns `false` when no project currently has that name or
+    /// when the workspace row does not exist (the update requires both rows).
+    fn assign_workspace_project_by_name(&self, repo_path: &str, name: &str) -> Result<bool>;
 
     /// The project a workspace belongs to (by repo path), or `None` if
     /// unprojected.

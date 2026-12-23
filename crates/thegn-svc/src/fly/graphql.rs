@@ -12,6 +12,13 @@ use anyhow::{Result, anyhow};
 
 pub const DEFAULT_GRAPHQL_URL: &str = "https://api.fly.io/graphql";
 
+/// Whether `address` is a dotted-quad IPv4 literal (never a hostname, option
+/// text, or IPv6 address). Remote, cached, and persisted addresses are all
+/// validated through this predicate before they can reach SSH or a ledger.
+pub(crate) fn is_ipv4_literal(address: &str) -> bool {
+    address.parse::<std::net::Ipv4Addr>().is_ok()
+}
+
 /// A GraphQL request body (`{ query, variables }`).
 pub fn request(query: &str, variables: serde_json::Value) -> serde_json::Value {
     serde_json::json!({ "query": query, "variables": variables })
@@ -69,7 +76,10 @@ pub fn parse_app_ipv4(resp: &serde_json::Value) -> Result<Option<String>> {
             continue;
         };
         if kind == "v4" {
-            return Ok(Some(address.to_string()));
+            if is_ipv4_literal(address) {
+                return Ok(Some(address.to_string()));
+            }
+            malformed_row = true;
         }
     }
     if malformed_row {
@@ -97,7 +107,7 @@ pub fn parse_allocated_ipv4(resp: &serde_json::Value) -> Result<String> {
     data(resp)?
         .pointer("/allocateIpAddress/ipAddress/address")
         .and_then(|a| a.as_str())
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_ipv4_literal(s))
         .map(str::to_string)
         .ok_or_else(|| anyhow!("fly graphql: no allocated IPv4 in response"))
 }
@@ -154,6 +164,15 @@ mod tests {
             serde_json::json!({ "data": { "app": { "ipAddresses": { "nodes": [
                 { "type": "v4", "address": "" }
             ] } } } }),
+            serde_json::json!({ "data": { "app": { "ipAddresses": { "nodes": [
+                { "type": "v4", "address": "evil.example" }
+            ] } } } }),
+            serde_json::json!({ "data": { "app": { "ipAddresses": { "nodes": [
+                { "type": "v4", "address": "2a09:8280::1" }
+            ] } } } }),
+            serde_json::json!({ "data": { "app": { "ipAddresses": { "nodes": [
+                { "type": "v4", "address": "-oProxyCommand=evil" }
+            ] } } } }),
         ] {
             assert!(parse_app_ipv4(&malformed).is_err(), "{malformed}");
         }
@@ -187,5 +206,21 @@ mod tests {
         }}}});
         assert_eq!(parse_allocated_ipv4(&resp).unwrap(), "137.66.60.73");
         assert!(parse_allocated_ipv4(&serde_json::json!({"data":{}})).is_err());
+        for malformed in [
+            serde_json::json!({ "data": { "allocateIpAddress": { "ipAddress": {
+                "address": ""
+            }}} }),
+            serde_json::json!({ "data": { "allocateIpAddress": { "ipAddress": {
+                "address": "evil.example"
+            }}} }),
+            serde_json::json!({ "data": { "allocateIpAddress": { "ipAddress": {
+                "address": "2a09:8280::1"
+            }}} }),
+            serde_json::json!({ "data": { "allocateIpAddress": { "ipAddress": {
+                "address": "-oProxyCommand=evil"
+            }}} }),
+        ] {
+            assert!(parse_allocated_ipv4(&malformed).is_err(), "{malformed}");
+        }
     }
 }

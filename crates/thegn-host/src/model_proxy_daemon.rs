@@ -812,7 +812,7 @@ fn mint_attribution_key(
 }
 
 /// The `[model_proxy]` table the supervisor should apply, with a generation
-/// bumped on startup and every successful config reload.
+/// bumped on startup and on every successful config reload that changes it.
 struct DesiredCell {
     state: std::sync::Mutex<(u64, Option<ModelProxyConfig>)>,
     changed: std::sync::Condvar,
@@ -831,6 +831,12 @@ impl DesiredCell {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A reload that leaves `[model_proxy]` untouched (any unrelated config
+        // edit) must not wake the supervisor: waking skips its crash backoff
+        // and repeats the secret load, identity probe and possibly a respawn.
+        if state.1.as_ref() == Some(cfg) {
+            return state.0;
+        }
         state.0 = state.0.saturating_add(1);
         state.1 = Some(cfg.clone());
         let generation = state.0;
@@ -987,13 +993,47 @@ fn terminate_unready_spawned_child(
 }
 
 fn wait_for_proxy_exit(old_cfg: &ModelProxyConfig) -> bool {
-    for _ in 0..50 {
-        if reap_spawned_child() || matches!(probe(old_cfg), ProbeState::Down) {
+    wait_for_proxy_exit_with(
+        old_cfg,
+        host_secret,
+        reap_spawned_child,
+        probe_with,
+        Duration::from_millis(100),
+    )
+}
+
+/// Polls until the old proxy is reaped or its listener is down. The secret and
+/// listen address are loaded once, not on every poll: each load re-opens the
+/// private runtime directory and re-reads and re-validates the secret file.
+fn wait_for_proxy_exit_with(
+    old_cfg: &ModelProxyConfig,
+    mut load_secret: impl FnMut() -> Result<Vec<u8>>,
+    mut reap: impl FnMut() -> bool,
+    mut probe_addr: impl FnMut(SocketAddr, &[u8]) -> ProbeState,
+    interval: Duration,
+) -> bool {
+    // A reaped child needs no secret or network work. Retry failed secret loads
+    // on later polls, and cache the first usable probe target.
+    let mut target = None;
+    let mut exited = || {
+        if reap() {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        if target.is_none() {
+            target = listen_addr(old_cfg).ok().zip(load_secret()
+                .ok());
+        }
+        target
+            .as_ref()
+            .is_some_and(|(addr, secret)| matches!(probe_addr(*addr, secret), ProbeState::Down))
+    };
+    for _ in 0..50 {
+        if exited() {
+            return true;
+        }
+        std::thread::sleep(interval);
     }
-    reap_spawned_child() || matches!(probe(old_cfg), ProbeState::Down)
+    exited()
 }
 
 /// What a config reload does about the running proxy (THE-180).
@@ -2395,6 +2435,135 @@ mod tests {
         let cell = DesiredCell::new();
 
         assert!(!cell.wait_newer(0, Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn desired_cell_ignores_an_unchanged_republish() {
+        let cell = DesiredCell::new();
+        let cfg = ModelProxyConfig {
+            enabled: true,
+            ..ModelProxyConfig::default()
+        };
+
+        assert_eq!(cell.publish(&cfg), 1);
+        // An unrelated config reload republishes the same table: no new
+        // generation, so a supervisor waiting on generation 1 stays asleep.
+        assert_eq!(cell.publish(&cfg), 1);
+        assert!(!cell.wait_newer(1, Duration::from_millis(20)));
+        let changed = ModelProxyConfig {
+            listen: "127.0.0.1:47996".into(),
+            ..cfg
+        };
+        assert_eq!(cell.publish(&changed), 2);
+        assert!(cell.wait_newer(1, Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn wait_for_proxy_exit_loads_the_secret_once() {
+        let cfg = ModelProxyConfig {
+            enabled: true,
+            ..ModelProxyConfig::default()
+        };
+        let loads = std::cell::Cell::new(0u32);
+        let probes = std::cell::Cell::new(0u32);
+        let exited = wait_for_proxy_exit_with(
+            &cfg,
+            || {
+                loads.set(loads.get() + 1);
+                Ok(b"test-secret".to_vec())
+            },
+            || false,
+            |_addr, secret| {
+                assert_eq!(secret, b"test-secret");
+                probes.set(probes.get() + 1);
+                if probes.get() >= 5 {
+                    ProbeState::Down
+                } else {
+                    ProbeState::Owned
+                }
+            },
+            Duration::ZERO,
+        );
+
+        assert!(exited);
+        assert_eq!(probes.get(), 5);
+        assert_eq!(loads.get(), 1, "the secret is loaded once per wait");
+    }
+
+    #[test]
+    fn wait_for_proxy_exit_reaps_before_loading_or_probing() {
+        let cfg = ModelProxyConfig {
+            enabled: true,
+            ..ModelProxyConfig::default()
+        };
+        let exited = wait_for_proxy_exit_with(
+            &cfg,
+            || -> Result<Vec<u8>> { panic!("secret must not load after a successful reap") },
+            || true,
+            |_addr, _secret| panic!("probe must not run after a successful reap"),
+            Duration::ZERO,
+        );
+
+        assert!(exited);
+    }
+
+    #[test]
+    fn wait_for_proxy_exit_retries_a_failed_secret_load() {
+        let cfg = ModelProxyConfig {
+            enabled: true,
+            ..ModelProxyConfig::default()
+        };
+        let loads = std::cell::Cell::new(0u32);
+        let probes = std::cell::Cell::new(0u32);
+        let exited = wait_for_proxy_exit_with(
+            &cfg,
+            || {
+                loads.set(loads.get() + 1);
+                if loads.get() == 1 {
+                    Err(anyhow::anyhow!("secret temporarily unreadable"))
+                } else {
+                    Ok(b"test-secret".to_vec())
+                }
+            },
+            || false,
+            |_addr, secret| {
+                assert_eq!(secret, b"test-secret");
+                probes.set(probes.get() + 1);
+                ProbeState::Down
+            },
+            Duration::ZERO,
+        );
+
+        assert!(exited);
+        assert_eq!(loads.get(), 2);
+        assert_eq!(probes.get(), 1);
+    }
+
+    #[test]
+    fn wait_for_proxy_exit_without_a_secret_ends_only_on_reap() {
+        let cfg = ModelProxyConfig {
+            enabled: true,
+            ..ModelProxyConfig::default()
+        };
+        let reaps = std::cell::Cell::new(0u32);
+        let exited = wait_for_proxy_exit_with(
+            &cfg,
+            || Err(anyhow::anyhow!("no secret")),
+            || {
+                reaps.set(reaps.get() + 1);
+                reaps.get() >= 3
+            },
+            |_addr, _secret| panic!("no probe without a secret"),
+            Duration::ZERO,
+        );
+        assert!(exited);
+        assert!(!wait_for_proxy_exit_with(
+            &cfg,
+            || Err(anyhow::anyhow!("no secret")),
+            || false,
+            |_addr, _secret| panic!("no probe without a secret"),
+            Duration::ZERO,
+        ));
     }
 
     mod reload_and_disabled {

@@ -483,18 +483,28 @@ fn registered_local_worktree(open_db: &DbOpener, path: &str) -> bool {
 }
 
 /// Pure row match for [`registered_local_worktree`]: a local row whose path
-/// equals `path`, or canonicalizes to the same place.
+/// equals `path`, or canonicalizes to the same place. Exact matches are tried
+/// across every row first, so the common case (the roster stores the path the
+/// registry holds) costs no filesystem calls; only a miss pays one
+/// `canonicalize` per local row.
 fn matches_registered(
     rows: &[thegn_core::models::WorktreeRow],
     path: &str,
     canon: impl Fn(&str) -> Option<PathBuf>,
 ) -> bool {
-    let want = canon(path);
-    rows.iter().any(|r| {
+    let is_local = |r: &&thegn_core::models::WorktreeRow| {
         let loc = r.location.trim();
-        (loc.is_empty() || loc == "local")
-            && (r.worktree == path || (want.is_some() && canon(&r.worktree) == want))
-    })
+        loc.is_empty() || loc == "local"
+    };
+    if rows.iter().filter(is_local).any(|r| r.worktree == path) {
+        return true;
+    }
+    let Some(want) = canon(path) else {
+        return false;
+    };
+    rows.iter()
+        .filter(is_local)
+        .any(|r| canon(&r.worktree).as_ref() == Some(&want))
 }
 
 /// Single-flight key: one per issue, whatever the provider spelling.
@@ -2039,6 +2049,40 @@ mod tests {
         ));
     }
 
+    /// An exact registry match must not canonicalize anything: the check runs
+    /// before every executor action, and the old matcher canonicalized every
+    /// local row ahead of the match (and `path` itself) on each one.
+    #[test]
+    fn an_exact_registry_match_skips_canonicalize() {
+        fn row(worktree: &str, location: &str) -> thegn_core::models::WorktreeRow {
+            use thegn_core::store::WorkspaceStore as _;
+            let db = Db::open_memory().unwrap();
+            db.put_worktree("t", "/repo", worktree, "b", Some(location), None)
+                .unwrap();
+            db.worktrees().unwrap().remove(0)
+        }
+        let rows: Vec<_> = (0..50)
+            .map(|i| row(&format!("/repo/wt-{i}"), "local"))
+            .collect();
+        let calls = std::cell::Cell::new(0_usize);
+        let canon = |p: &str| {
+            calls.set(calls.get() + 1);
+            Some(PathBuf::from(p.trim_end_matches('/')))
+        };
+        assert!(matches_registered(&rows, "/repo/wt-49", canon));
+        assert_eq!(calls.get(), 0, "an exact match needs no filesystem calls");
+
+        // A spelling that only canonicalization resolves still matches, and
+        // a remote row never confines a local path.
+        assert!(matches_registered(&rows, "/repo/wt-7/", canon));
+        assert!(!matches_registered(
+            &[row("/remote/wt", r#"{"kind":"provider"}"#)],
+            "/remote/wt",
+            canon
+        ));
+        assert!(!matches_registered(&rows, "/elsewhere", canon));
+    }
+
     #[test]
     fn distinct_issues_keep_first_seen_order() {
         let ids = ["b", "a", "b", "c", "a"].into_iter().map(String::from);
@@ -2147,6 +2191,7 @@ mod tests {
                     worker_live: false,
                     head_sha: String::new(),
                     merged_into_target: false,
+                    merge_ancestry_unknown: false,
                     enqueued: false,
                     artifact_tracked: true,
                     worktree_unknown: false,

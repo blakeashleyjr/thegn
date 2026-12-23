@@ -1,0 +1,8 @@
+test(core): make the attention batch tests detect per-row commits
+
+Seed live session hands for every worktree and assert only the targeted ones
+are cleared. Install a commit hook and assert one commit per batch. The
+notification batch test now dismisses two of three rows and checks the
+remaining unread id.
+
+Refs: THE-3816

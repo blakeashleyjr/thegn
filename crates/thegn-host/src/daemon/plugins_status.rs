@@ -12,6 +12,17 @@ const STATUS_FRESH_MS: i64 = 30_000;
 /// Read and validate the UI's published snapshot under `state_dir`.
 /// Every failure is represented as `published: false`.
 pub(crate) fn read_status(state_dir: &Path) -> PluginsStatusReply {
+    read_status_with_segments(state_dir).0
+}
+
+/// [`read_status`], with the snapshot's status-bar segments (the `plugins`
+/// topic's source). No segments when nothing valid is published.
+pub(crate) fn read_status_with_segments(
+    state_dir: &Path,
+) -> (
+    PluginsStatusReply,
+    Vec<thegn_core::plugin_status::PluginStatusSegment>,
+) {
     let path = super::control_publish::run_dir(state_dir).join(STATUS_FILE);
     let result = (|| {
         let file = thegn_core::fsperm::open_regular_file_nofollow(&path)?;
@@ -21,16 +32,17 @@ pub(crate) fn read_status(state_dir: &Path) -> PluginsStatusReply {
         Ok::<_, std::io::Error>(bytes)
     })();
     let Ok(bytes) = result else {
-        return PluginsStatusReply::default();
+        return Default::default();
     };
     let snapshot = match thegn_core::plugin_status::decode(&bytes) {
         Ok(snapshot) => snapshot,
         Err(error) => {
             tracing::debug!(target: "thegn::plugin", %error, "invalid published plugin status snapshot");
-            return PluginsStatusReply::default();
+            return Default::default();
         }
     };
-    PluginsStatusReply {
+    let segments = snapshot.segments;
+    let reply = PluginsStatusReply {
         published: true,
         live: publisher_live(
             snapshot.pid,
@@ -42,7 +54,8 @@ pub(crate) fn read_status(state_dir: &Path) -> PluginsStatusReply {
         pid: Some(snapshot.pid),
         published_at_ms: Some(snapshot.published_at_ms),
         rows: snapshot.rows,
-    }
+    };
+    (reply, segments)
 }
 
 /// Whether the snapshot's publisher is still running. Linux process ticks are
@@ -126,6 +139,7 @@ mod tests {
                 sched_skipped: 8,
                 sched_overloaded: 9,
             }],
+            segments: Vec::new(),
         }
     }
 
