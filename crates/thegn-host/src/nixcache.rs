@@ -454,7 +454,7 @@ fn nar_stream(
     use futures::StreamExt as _;
     futures::stream::unfold(
         Some((ReaderStream::new(stdout), child, permit)),
-        |state| async move {
+        move |state| async move {
             let (mut inner, mut child, permit) = state?;
             match inner.next().await {
                 Some(item) => Some((item, Some((inner, child, permit)))),

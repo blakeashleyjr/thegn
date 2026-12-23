@@ -32,6 +32,7 @@ pub(super) fn state_glyph(s: CiState) -> Seg {
 /// never disagree. History stays reachable through the drill-in (`↵`/`v`).
 /// The event-loop dispatch (`actions::CiActionCtx`) resolves the row cursor
 /// through this same list so Enter/`o`/`r`/`c` hit the run the user sees.
+#[allow(dead_code)]
 pub(crate) fn display_runs(panel: &crate::panel::PanelData) -> Vec<&thegn_core::ci::CiRun> {
     thegn_core::ci::latest_per_workflow(&panel.ci_runs)
 }
