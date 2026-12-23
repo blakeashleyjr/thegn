@@ -1,9 +1,0 @@
-fix(core): preserve Windows path spelling when trimming directory suffixes
-
-Replace parent().join(name) in path_without_trailing_separator_or_dot with a
-filtered slice of the original path via Path::components().as_path(), so a
-drive-relative leaf such as C:other is not reparsed as a new prefix and
-verbatim paths keep their spelling. Add a Windows-gated regression comparing
-the raw path spelling.
-
-Refs: HUNT2-bug-core-51
