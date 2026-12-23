@@ -20,6 +20,13 @@ use thegn_svc::ipc::{BindOutcome, IpcConnectInfo, IpcEndpoint, IpcListener};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Via {
     Unix,
+    /// The router served over in-memory duplex streams, with no socket at all.
+    InProcess,
+    /// Loopback TCP with a bearer token (`Endpoint::Tcp`).
+    Tcp,
+    /// Loopback TCP named by a web origin (`Endpoint::Web`), as a browser
+    /// client addresses a `thegn serve` listener.
+    Web,
     #[cfg(feature = "iroh")]
     Iroh,
     /// Iroh through an in-process relay, dialed relay-only.
@@ -85,10 +92,120 @@ pub async fn serve(via: Via, state: ControlState) -> Served {
                 _dir: dir,
             }
         }
+        Via::InProcess => serve_in_process(state, dir),
+        Via::Tcp | Via::Web => serve_tcp(via, state, dir).await,
         #[cfg(feature = "iroh")]
         Via::Iroh => serve_iroh_direct(state, dir).await,
         #[cfg(feature = "iroh-test-relay")]
         Via::IrohRelay => serve_iroh_relay(state, dir).await,
+    }
+}
+
+/// Mint an admin bearer token that is not bound to a device key, as a client
+/// of a token-only (`thegn serve`) listener holds. These listeners grant no
+/// implicit admin, so every request must carry it.
+fn bearer_token(state: &ControlState) -> String {
+    use thegn_core::control::{ScopeSet, TokenKind};
+    use thegn_svc::control::auth;
+
+    let minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("admin"),
+        "conformance",
+        None,
+        None,
+        1_000,
+    );
+    state.store.lock().unwrap().put_pairing(&minted.row).unwrap();
+    minted.token
+}
+
+/// Hands each connection the client opens to `axum::serve` as a duplex stream.
+struct DuplexListener(tokio::sync::mpsc::Receiver<tokio::io::DuplexStream>);
+
+impl axum::serve::Listener for DuplexListener {
+    type Io = tokio::io::DuplexStream;
+    type Addr = ();
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.0.recv().await {
+            Some(io) => (io, ()),
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(())
+    }
+}
+
+/// The router served over in-memory streams: no socket, no port. The client
+/// is the native transport with its dial replaced by a duplex pair.
+fn serve_in_process(state: ControlState, dir: tempfile::TempDir) -> Served {
+    let token = bearer_token(&state);
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let app = router(state).into_make_service();
+    let server = tokio::spawn(async move {
+        if let Err(e) = axum::serve(DuplexListener(rx), app).await {
+            panic!("control server: {e}");
+        }
+    });
+    Served {
+        connect: Box::new(move || {
+            let tx = tx.clone();
+            let transport = thegn_client::platform::NativeTransport::new(Endpoint::Tcp {
+                addr: "localhost:8484".into(),
+                token: token.clone(),
+            })
+            .with_in_process_dialer(move || {
+                let tx = tx.clone();
+                Box::pin(async move {
+                    let (client, server) = tokio::io::duplex(64 * 1024);
+                    tx.send(server).await.map_err(|_| {
+                        thegn_client::ClientError::Connect("in-process daemon is gone".into())
+                    })?;
+                    Ok(client)
+                })
+            });
+            let transport: Arc<dyn Transport> = Arc::new(transport);
+            transport
+        }),
+        relay_accepts: None,
+        server,
+        _dir: dir,
+    }
+}
+
+/// The router on a loopback TCP listener, reached with a bearer token either
+/// as a plain `host:port` (`Via::Tcp`) or as a web origin (`Via::Web`).
+async fn serve_tcp(via: Via, state: ControlState, dir: tempfile::TempDir) -> Served {
+    let token = bearer_token(&state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(state).into_make_service();
+    let server = tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            panic!("control server: {e}");
+        }
+    });
+    Served {
+        connect: Box::new(move || {
+            let endpoint = if via == Via::Web {
+                Endpoint::Web {
+                    origin: format!("http://{addr}"),
+                    token: token.clone(),
+                }
+            } else {
+                Endpoint::Tcp {
+                    addr: addr.to_string(),
+                    token: token.clone(),
+                }
+            };
+            thegn_client::default_transport(endpoint).unwrap()
+        }),
+        relay_accepts: None,
+        server,
+        _dir: dir,
     }
 }
 
@@ -203,6 +320,19 @@ async fn serve_iroh_relay(state: ControlState, dir: tempfile::TempDir) -> Served
         server,
         _dir: dir,
     }
+}
+
+/// Every transport this build can serve: the five the conformance suite
+/// compares (in-process, unix, tcp, web origin, Iroh — the last needs
+/// `--features iroh`) plus the relay-only Iroh path with `iroh-test-relay`.
+#[allow(dead_code, unused_mut)]
+pub fn every_transport() -> Vec<Via> {
+    let mut all = vec![Via::InProcess, Via::Unix, Via::Tcp, Via::Web];
+    #[cfg(feature = "iroh")]
+    all.push(Via::Iroh);
+    #[cfg(feature = "iroh-test-relay")]
+    all.push(Via::IrohRelay);
+    all
 }
 
 /// One test per transport for each named `async fn name(via: Via)`, all with
