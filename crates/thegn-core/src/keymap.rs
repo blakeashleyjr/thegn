@@ -164,15 +164,17 @@ impl Chord {
         // A single letter + Shift → the uppercase letter (zellij convention).
         // `leader` is the host's alias for Space (any case), so both fold to
         // one canonical `Space` and `keys validate` sees them as one chord.
-        let key = if key.eq_ignore_ascii_case("leader") || key.eq_ignore_ascii_case("space") {
-            "Space".to_string()
-        } else if shift && key.chars().count() == 1 && key.chars().all(|c| c.is_ascii_alphabetic())
-        {
-            shift = false;
-            key.to_ascii_uppercase()
-        } else {
-            key.to_string()
-        };
+        // Every other named key folds to one canonical spelling (`f1` → `F1`,
+        // `esc` → `Esc`), matching the host's case-insensitive key names.
+        let key =
+            if shift && key.chars().count() == 1 && key.chars().all(|c| c.is_ascii_alphabetic()) {
+                shift = false;
+                key.to_ascii_uppercase()
+            } else if key.chars().count() == 1 {
+                key.to_string()
+            } else {
+                canonical_key_name(key).unwrap_or_else(|| key.to_string())
+            };
         // Canonical modifier order matches the existing zellij config:
         // Ctrl, Super, Alt, Shift (e.g. "Ctrl Alt s", "Super Alt Left").
         let mut out = String::new();
@@ -251,61 +253,72 @@ impl Chord {
 
 /// Key names accepted by the native host's `parse_chord` implementation.
 fn is_supported_key(key: &str) -> bool {
-    if key.chars().count() == 1 {
-        return true;
+    key.chars().count() == 1 || canonical_key_name(key).is_some()
+}
+
+/// `-` doubles as a modifier separator (`"Ctrl-Alt-x"`, `"Alt-/"`,
+/// `"Ctrl-Alt--"`) exactly as the native host's chord parser reads it: after a
+/// word character or a modifier name, when a non-space character follows. A
+/// `-` that starts a token (`"Ctrl Alt -"`) stays a literal key, so a
+/// single-chord [`Chord::to_hint`] form parses back to the same chord. Multi-key
+/// sequences containing punctuation can still lose a boundary (for example
+/// `"Alt / Ctrl x"` renders as `"Alt-/-Ctrl-x"`).
+fn normalize_dash_separators(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut word = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        let next_is_key = chars.get(i + 1).is_some_and(|n| !n.is_whitespace());
+        let separator = c == '-'
+            && i > 0
+            && next_is_key
+            && (chars[i - 1].is_ascii_alphanumeric() || is_modifier_name(&word));
+        if separator || c.is_whitespace() {
+            word.clear();
+        } else {
+            word.push(c);
+        }
+        out.push(if separator { ' ' } else { c });
     }
-    let lower = key.to_ascii_lowercase();
-    if let Some(n) = lower.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()) {
-        return (1..=12).contains(&n);
-    }
+    out
+}
+
+/// Whether `word` is a modifier token [`Chord::parse`] accepts (any case).
+fn is_modifier_name(word: &str) -> bool {
     matches!(
-        lower.as_str(),
-        "space"
-            | "leader"
-            | "enter"
-            | "return"
-            | "escape"
-            | "esc"
-            | "backspace"
-            | "bs"
-            | "tab"
-            | "left"
-            | "leftarrow"
-            | "right"
-            | "rightarrow"
-            | "up"
-            | "uparrow"
-            | "down"
-            | "downarrow"
-            | "delete"
-            | "del"
-            | "insert"
-            | "ins"
-            | "pageup"
-            | "pgup"
-            | "pagedown"
-            | "pgdn"
-            | "home"
-            | "end"
+        word.to_ascii_lowercase().as_str(),
+        "ctrl" | "control" | "alt" | "opt" | "option" | "super" | "cmd" | "mod" | "win" | "shift"
     )
 }
 
-/// `-` doubles as a modifier separator (`"Ctrl-Alt-x"`) between word
-/// characters, exactly as the native host's chord parser reads it, so a literal
-/// `-` key (`"Ctrl Alt -"`) stays a key.
-fn normalize_dash_separators(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    chars
-        .iter()
-        .enumerate()
-        .map(|(i, &c)| {
-            let separator = c == '-'
-                && i > 0
-                && chars[i - 1].is_ascii_alphanumeric()
-                && chars.get(i + 1).is_some_and(|n| n.is_ascii_alphanumeric());
-            if separator { ' ' } else { c }
-        })
-        .collect()
+/// The one canonical spelling of a multi-character key name. The host parser
+/// reads named keys case-insensitively and folds aliases (`esc`/`Escape`,
+/// `f1`/`F01`), so the registry must too, or two spellings of one key never
+/// meet in [`detect_collisions`]. `None` for a name that is not a key.
+fn canonical_key_name(key: &str) -> Option<String> {
+    let lower = key.to_ascii_lowercase();
+    if let Some(n) = lower.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()) {
+        return (1..=12).contains(&n).then(|| format!("F{n}"));
+    }
+    let name = match lower.as_str() {
+        "space" | "leader" => "Space",
+        "enter" | "return" => "Enter",
+        "escape" | "esc" => "Esc",
+        "backspace" | "bs" => "Backspace",
+        "tab" => "Tab",
+        "left" | "leftarrow" => "Left",
+        "right" | "rightarrow" => "Right",
+        "up" | "uparrow" => "Up",
+        "down" | "downarrow" => "Down",
+        "delete" | "del" => "Delete",
+        "insert" | "ins" => "Insert",
+        "pageup" | "pgup" => "PageUp",
+        "pagedown" | "pgdn" => "PageDown",
+        "home" => "Home",
+        "end" => "End",
+        _ => return None,
+    };
+    Some(name.to_string())
 }
 
 // ─── The builtin action table ───────────────────────────────────────────────
@@ -985,9 +998,16 @@ pub fn detect_collisions(actions: &[Resolved]) -> Vec<Collision> {
     }
     for a in actions {
         for c in &a.chords {
-            if RESERVED.contains(&c.to_kdl()) {
+            // A sequence whose first key is reserved (`Ctrl c Ctrl x`) steals
+            // that key too: the host's matcher holds it as a pending prefix
+            // instead of passing it to the pane.
+            let kdl = c.to_kdl();
+            if RESERVED.iter().any(|r| {
+                kdl.strip_prefix(r)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+            }) {
                 out.push(Collision::Reserved {
-                    chord: c.to_kdl().to_string(),
+                    chord: kdl.to_string(),
                     id: a.id.clone(),
                 });
             }
@@ -2222,5 +2242,113 @@ options { x true }
         assert!(out.contains(BEGIN) && out.contains(END));
         // Idempotent.
         assert_eq!(splice_managed_region(&out, &gen1), out);
+    }
+
+    /// Regression: the hint form `to_hint` produces for a punctuation key
+    /// (`Alt-/`, `Ctrl-Alt--`) did not parse back, because `-` only split
+    /// between alphanumerics — so a rebind spelled the way the host displays it
+    /// warned and kept the old binding here while the host bound the new chord.
+    #[test]
+    fn dash_after_a_modifier_separates_like_the_host_parser() {
+        assert_eq!(Chord::parse("Alt-/").unwrap().to_kdl(), "Alt /");
+        assert_eq!(Chord::parse("Ctrl-Alt-/").unwrap().to_kdl(), "Ctrl Alt /");
+        assert_eq!(Chord::parse("Ctrl-Alt--").unwrap().to_kdl(), "Ctrl Alt -");
+        assert_eq!(Chord::parse("Alt-.").unwrap().to_kdl(), "Alt .");
+        // A token-leading `-` stays a literal key.
+        assert_eq!(Chord::parse("Ctrl Alt -").unwrap().to_kdl(), "Ctrl Alt -");
+        assert_eq!(Chord::parse("-").unwrap().to_kdl(), "-");
+        // Every builtin's hint round-trips to the same chord.
+        for a in BUILTINS {
+            for c in a.chords {
+                let chord = Chord::parse(c).unwrap();
+                assert_eq!(
+                    Chord::parse_loose(&chord.to_hint()).unwrap(),
+                    chord,
+                    "{}: hint {:?} does not parse back",
+                    a.id,
+                    chord.to_hint()
+                );
+            }
+        }
+        let mut cfg = Config::default();
+        cfg.keybinds
+            .insert("toggle-sidebar".into(), "Ctrl-Alt-/".into());
+        let resolved = effective(&cfg);
+        let sidebar = resolved.iter().find(|r| r.id == "toggle-sidebar").unwrap();
+        assert_eq!(sidebar.chords[0].to_kdl(), "Ctrl Alt /");
+    }
+
+    /// Regression: named keys kept the user's spelling, so `f1` / `F01` and
+    /// `F1`, or `ctrl left` and `Ctrl Left`, were different strings and
+    /// `keys validate` missed a conflict the host (case-insensitive) has.
+    #[test]
+    fn named_keys_canonicalize_so_collisions_are_found() {
+        assert_eq!(Chord::parse("f1").unwrap().to_kdl(), "F1");
+        assert_eq!(Chord::parse("F01").unwrap().to_kdl(), "F1");
+        assert_eq!(Chord::parse("ctrl left").unwrap().to_kdl(), "Ctrl Left");
+        assert_eq!(
+            Chord::parse("ctrl LEFTARROW").unwrap().to_kdl(),
+            "Ctrl Left"
+        );
+        assert_eq!(Chord::parse("alt escape").unwrap().to_kdl(), "Alt Esc");
+        assert_eq!(Chord::parse("alt return").unwrap().to_kdl(), "Alt Enter");
+        assert_eq!(Chord::parse("pgdn").unwrap().to_kdl(), "PageDown");
+        assert_eq!(
+            Chord::parse_loose("space f12").unwrap().to_kdl(),
+            "Space F12"
+        );
+        // Single-character keys keep their case: case means Shift.
+        assert_eq!(Chord::parse("Alt W").unwrap().to_kdl(), "Alt W");
+        assert_eq!(Chord::parse("Alt w").unwrap().to_kdl(), "Alt w");
+        assert!(Chord::parse("F13").is_err());
+
+        let mut cfg = Config::default();
+        cfg.keybinds.insert("palette".into(), "f1".into());
+        cfg.keybinds
+            .insert("toggle-sidebar".into(), "ctrl left".into());
+        let cols = detect_collisions(&effective(&cfg));
+        assert!(
+            cols.contains(&Collision::Duplicate {
+                chord: "F1".into(),
+                ids: vec!["help".into(), "palette".into()],
+            }),
+            "{cols:?}"
+        );
+        assert!(
+            cols.contains(&Collision::Duplicate {
+                chord: "Ctrl Left".into(),
+                ids: vec!["toggle-sidebar".into(), "focus-left".into()],
+            }),
+            "{cols:?}"
+        );
+    }
+
+    /// Regression: a sequence starting on a reserved chord claims that chord as
+    /// a pending prefix, yet only an exact reserved chord was flagged.
+    #[test]
+    fn a_sequence_starting_on_a_reserved_chord_is_flagged() {
+        let mut cfg = Config::default();
+        cfg.keybinds
+            .insert("switch-workspace".into(), "ctrl c ctrl x".into());
+        cfg.keybinds
+            .insert("lazygit".into(), "ctrl x ctrl c".into());
+        cfg.keybinds.insert("yazi".into(), "Ctrl Alt c".into());
+        let cols = detect_collisions(&effective(&cfg));
+        assert!(
+            cols.contains(&Collision::Reserved {
+                chord: "Ctrl c Ctrl x".into(),
+                id: "switch-workspace".into(),
+            }),
+            "{cols:?}"
+        );
+        // A reserved chord later in a sequence, or a longer chord sharing its
+        // letter, steals nothing from the pane.
+        assert!(
+            !cols.iter().any(|c| matches!(
+                c,
+                Collision::Reserved { id, .. } if id == "lazygit" || id == "yazi"
+            )),
+            "{cols:?}"
+        );
     }
 }
