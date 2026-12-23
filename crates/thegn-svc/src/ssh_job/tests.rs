@@ -1167,8 +1167,7 @@ fn a_kill_without_ps_session_ids_still_stops_the_group_unix() {
         &rig.home.join(".cargo/bin/ps"),
         &format!(
             "#!/bin/sh\ncase \"$*\" in *sid*) echo \"ps: sid: keyword not found\" >&2; exit 1 ;; esac\n\
-             exec '{}' \"$@\"\n",
-            real_ps
+             exec '{real_ps}' \"$@\"\n"
         ),
     );
 
@@ -1196,8 +1195,7 @@ fn a_kill_without_ps_session_ids_still_stops_the_group_unix() {
         let pid_text = pid.to_string();
         drop(std::process::Command::new("sh")
             .args(["-c", "kill -KILL \"-$1\" 2>/dev/null || true", "t", &pid_text])
-            .status()
-            .unwrap());
+            .status());
     }
     assert!(out.ok(), "{}", out.failure());
     let pid_text = pid.to_string();
@@ -1209,7 +1207,10 @@ fn a_kill_without_ps_session_ids_still_stops_the_group_unix() {
         .success();
     assert!(!alive, "the process group {pid} is gone");
     assert!(run.join("cancelled").is_file());
-    drop(waiter.join().unwrap());
+    assert!(
+        !waiter.join().unwrap().success(),
+        "the leader was killed by a signal"
+    );
 }
 
 #[test]

@@ -223,8 +223,9 @@ exit 0
 /// equals its pid. That lets us recognize surviving children after the leader
 /// exits. Where `ps` reports session ids (Linux), a member must also match the
 /// session; BSD/macOS `ps` has no `sid` keyword, so there the match is on the
-/// group alone. Exit 0: group is gone; 3: it survived KILL; 4: identity or
-/// liveness could not be established.
+/// group alone. Without a session id, identity relies on the process group and
+/// has a pid-reuse window. Exit 0: group is gone; 3: it survived KILL; 4:
+/// identity or liveness could not be established.
 /// Arguments: project, job id.
 pub fn kill() -> String {
     format!(
@@ -250,7 +251,7 @@ case $pid in
         ;;
 esac
 [ "$pid" -gt 1 ] || exit 4
-if ps -o sid= -p $$ >/dev/null 2>&1; then cols=pgid=,sid=; has_sid=1; else cols=pgid=; has_sid=0; fi
+if [ -n "$(ps -o sid= -p $$ 2>/dev/null)" ]; then cols=pgid=,sid=; has_sid=1; else cols=pgid=; has_sid=0; fi
 members() {{
     ps_output=$(ps -eo "pid=,$cols" 2>/dev/null) || return 1
     printf '%s\n' "$ps_output" | awk -v id="$pid" -v s="$has_sid" '$2 == id && (s == 0 || $3 == id) {{ print $1 }}'
