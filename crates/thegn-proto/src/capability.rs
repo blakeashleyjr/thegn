@@ -281,6 +281,10 @@ pub const PLUGIN_EXCLUSIONS: &[(&str, &str)] = &[
         "the phone's answer to an approval: approvals stay human-answered",
     ),
     (
+        "approvals.answer",
+        "only a paired device may answer an approval",
+    ),
+    (
         "mcp_proxy.profile_env",
         "returns an MCP profile's server environment, which can carry credentials",
     ),
@@ -874,8 +878,11 @@ pub const CATALOG: &[HostCapability] = &[
     cap(
         "approvals.answer",
         Verb::ApprovalsAnswer,
-        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
         "Answer a pending approval from a paired device (device only; never MCP or plugin)",
+    )
+    .restricted(
+        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
+        "only a paired device may answer an approval",
     ),
     // b155 (6f): the operator's kill switch. Admin, HTTP + CLI only.
     cap(

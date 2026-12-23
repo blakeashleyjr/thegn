@@ -25,7 +25,7 @@ pub const fn release_stamped(build_stamp: bool, test_utils: bool) -> bool {
 /// Whether this binary may open an installed instance's state. Only approved
 /// build paths supply the release stamp; test builds always veto it.
 pub const RELEASE_STAMPED: bool = release_stamped(
-    env!("THEGN_RELEASE_STAMPED") == "1",
+    matches!(env!("THEGN_RELEASE_STAMPED").as_bytes(), b"1"),
     cfg!(any(test, feature = "test-utils")),
 );
 
@@ -709,7 +709,7 @@ mod tests {
         assert!(!release_stamped(false, false), "unstamped optimized build");
         assert!(release_stamped(true, false), "authorized release build");
         assert!(!release_stamped(true, true), "test-utils veto");
-        assert!(!RELEASE_STAMPED, "unit-test build must remain untrusted");
+        const { assert!(!RELEASE_STAMPED, "unit-test build must remain untrusted") };
     }
 
     #[test]

@@ -137,7 +137,7 @@ fn prepare_stderr_capture(log: &thegn_core::config::LogConfig) -> PathBuf {
 }
 
 /// Where an off-loop text paste reads from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum PasteSource {
     /// The `"+` register.
     Clipboard,

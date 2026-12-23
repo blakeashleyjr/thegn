@@ -1193,12 +1193,12 @@ fn maybe_start_semantic_sweep() {
 }
 
 /// A no-migration handle for one cataloged operation on an already-existing
-/// schema. The held shared lease prevents an authorized controller from
+/// schema. When present, the shared lease prevents an authorized controller from
 /// migrating the file while this operation is using the older shape.
 pub struct CompatibleDb {
     db: Db,
     operation: SchemaOperation,
-    _schema_lease: std::fs::File,
+    _schema_lease: Option<std::fs::File>,
 }
 
 impl CompatibleDb {

@@ -2362,12 +2362,10 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     // worktree add` leak `core.worktree` into the shared main `.git/config`.
     thegn_core::util::scrub_git_env();
 
-    if protected_refusal.is_some()
+    if let Some(message) = protected_refusal.as_ref()
         && std::env::var_os("COMPLETE").is_some_and(|value| !value.is_empty() && value != "0")
     {
-        if let Some(message) = protected_refusal.as_ref() {
-            return Err(anyhow::anyhow!(message.clone()));
-        }
+        return Err(anyhow::anyhow!(message.clone()));
     }
 
     // Serve a shell `<TAB>` and exit, if that is what this process is. One
@@ -2406,13 +2404,13 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     if let Some(profile_root) = thegn_core::profile::profile_root(
         &thegn_core::util::thegn_dir(),
         &profile_name,
-    ) {
-        if let Err(message) = thegn_core::instance::check_state_root(
+    )
+        && let Err(message) = thegn_core::instance::check_state_root(
             &profile_root.join("state"),
             thegn_core::instance::RELEASE_STAMPED,
-        ) {
-            protected_refusal.get_or_insert(message);
-        }
+        )
+    {
+        protected_refusal.get_or_insert(message);
     }
     if protected_refusal.is_some() {
         error_policy.record = false;

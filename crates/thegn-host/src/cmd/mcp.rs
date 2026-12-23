@@ -510,10 +510,9 @@ fn serve(
         allowed_state_caps(scope_set, allow_session_input),
         cfg.mcp.terminal_search,
     );
-    let allowed = without_local_orchestration(allowed_caps, token_addressed);
     let gate = McpGate {
         scopes: scope_set,
-        allowed: allowed.clone(),
+        allowed: without_local_orchestration(allowed_caps.clone(), token_addressed),
     };
     let worktree_scope = Some(worktree.to_string_lossy().into_owned());
     let fetch_worktree = worktree_scope.clone().unwrap_or_default();
@@ -707,14 +706,22 @@ fn with_terminal_search_opt_in(
 /// `agent.dispatch` and `agents.run` write their roster row from this MCP
 /// process, so they are neither listed nor runnable when the server reaches the
 /// daemon through a scoped control token (`THEGN_CONTROL_ADDR`, the Lead's path).
-fn state_router<'a>(
+fn without_local_orchestration(
     mut caps: Vec<&'static str>,
+    token_addressed: bool,
+) -> Vec<&'static str> {
+    if token_addressed {
+        caps.retain(|id| !matches!(*id, "agent.dispatch" | "agents.run"));
+    }
+    caps
+}
+
+fn state_router<'a>(
+    caps: Vec<&'static str>,
     token_addressed: bool,
     fetch: impl Fn(&str, &serde_json::Value) -> Result<serde_json::Value, (i32, String)> + 'a,
 ) -> thegn_core::mcp::state::StateRouter<'a> {
-    if token_addressed {
-        caps.retain(|id| *id != "agent.dispatch");
-    }
+    let caps = without_local_orchestration(caps, token_addressed);
     thegn_core::mcp::state::StateRouter::new_with_error_codes(caps, fetch)
         .with_lead_confinement(token_addressed)
 }
@@ -2354,6 +2361,7 @@ fn install(cfg: &Config, name: &str, unsafe_host_install: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::McpGate;
     use super::agents_run_worker_alias;
     use super::allowed_state_caps;
     use super::explain_key;
@@ -2367,12 +2375,15 @@ mod tests {
     use super::open_spec_from_args;
 
     use super::known_agent_worktrees_with;
+    use super::mcp_action_refusal;
     use super::notification_control_error_message;
     use super::redact_snapshot_credentials;
+    use super::retain_serving_sessions;
     use super::routed_params;
     use super::sessions_for_worktree;
     use super::state_error_message;
     use super::state_fetch_jsonrpc_error;
+    use super::views_get_refusal;
     use super::with_terminal_search_opt_in;
     use thegn_core::config::Config;
     use thegn_core::control::ScopeSet;

@@ -1,3 +1,4 @@
+#[expect(clippy::disallowed_macros, reason = "Cargo build script directives")]
 fn main() {
     // Only the release packaging and `just live` build paths set this identity.
     // An optimized build by itself is not evidence that it may open an

@@ -42,8 +42,6 @@ pub mod auth;
 pub mod client;
 #[cfg(feature = "iroh")]
 pub mod direct_peer;
-#[cfg(feature = "control-grpc")]
-pub mod grpc;
 pub mod http;
 pub mod http_ci;
 pub mod http_lead;
