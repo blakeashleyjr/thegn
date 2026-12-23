@@ -12,10 +12,20 @@
 //! resolution already runs off the render loop, so this adds no wake source.
 
 use crate::secretref::SecretRef;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, mpsc::SyncSender};
 
 static PERSISTENCE_SINK: OnceLock<SyncSender<crate::db_credentials::CredentialAuditRow>> =
     OnceLock::new();
+
+/// Set once this process has warned about a dropped audit row.
+static DROP_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// True only for the first dropped row, so a dead or full sink warns once
+/// instead of once per resolution.
+fn should_warn_drop(warned: &AtomicBool) -> bool {
+    !warned.swap(true, Ordering::Relaxed)
+}
 
 /// Install the optional bounded audit queue. Producers use `try_send`, so
 /// credential resolution never waits for SQLite or queue capacity.
@@ -113,8 +123,11 @@ impl SecretAudit {
                 sandbox: None,
                 outcome: self.outcome.as_str().into(),
             };
-            if sender.try_send(row).is_err() {
-                tracing::debug!(target: "thegn::secret::audit", "credential audit sink unavailable or full");
+            if sender.try_send(row).is_err() && should_warn_drop(&DROP_WARNED) {
+                tracing::warn!(
+                    target: "thegn::secret::audit",
+                    "credential audit sink unavailable or full; dropping audit rows (logged once)"
+                );
             }
         }
     }
@@ -133,6 +146,14 @@ mod tests {
         assert!(!SecretOutcome::Missing.ok());
         assert_eq!(SecretOutcome::Unavailable.as_str(), "unavailable");
         assert_eq!(SecretOutcome::OutcomeUnknown.as_str(), "outcome_unknown");
+    }
+
+    #[test]
+    fn drop_warning_fires_once() {
+        let warned = AtomicBool::new(false);
+        assert!(should_warn_drop(&warned));
+        assert!(!should_warn_drop(&warned));
+        assert!(!should_warn_drop(&warned));
     }
 
     #[test]

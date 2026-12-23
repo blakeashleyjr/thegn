@@ -1718,24 +1718,94 @@ fn install_credential_audit_sink() {
     if !thegn_core::secret_audit::install_persistence_sink(sender) {
         return;
     }
-    let result = std::thread::Builder::new()
-        .name("credential-audit-writer".into())
-        .spawn(move || {
-            let db = match thegn_core::db::Db::open() {
-                Ok(db) => db,
-                Err(error) => {
-                    tracing::debug!(%error, "credential audit DB unavailable");
-                    return;
-                }
-            };
-            while let Ok(row) = receiver.recv() {
-                if let Err(error) = db.record_credential_audit(&row) {
-                    tracing::warn!(%error, "could not persist credential audit row");
-                }
-            }
-        });
-    if let Err(error) = result {
+    if let Err(error) = thegn_core::thread_name::try_spawn_named("thegn-credaudit", move || {
+        crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
+        run_credential_audit_writer(receiver, thegn_core::db::Db::open)
+    }) {
         tracing::warn!(%error, "could not start credential audit writer");
+    }
+}
+
+/// Drain credential audit rows into the active profile's DB. The DB opens on
+/// the first row, so a process that resolves no secret never touches state.
+fn run_credential_audit_writer(
+    receiver: std::sync::mpsc::Receiver<thegn_core::db_credentials::CredentialAuditRow>,
+    open: impl FnOnce() -> anyhow::Result<thegn_core::db::Db>,
+) {
+    let Ok(first) = receiver.recv() else {
+        return;
+    };
+    let db = match open() {
+        Ok(db) => db,
+        Err(error) => {
+            // Returning drops the receiver, so later sends fail and the
+            // producer's once-per-process drop warning covers them.
+            tracing::warn!(%error, "credential audit DB unavailable; audit rows will be dropped");
+            return;
+        }
+    };
+    for row in std::iter::once(first).chain(receiver) {
+        if let Err(error) = db.record_credential_audit(&row) {
+            tracing::warn!(%error, "could not persist credential audit row");
+        }
+    }
+}
+
+#[cfg(test)]
+mod credential_audit_writer_tests {
+    use super::run_credential_audit_writer;
+    use std::cell::Cell;
+    use thegn_core::db_credentials::CredentialAuditRow;
+
+    fn row() -> CredentialAuditRow {
+        CredentialAuditRow {
+            at: thegn_core::util::now(),
+            actor: "provider:fixture".into(),
+            action: "resolve".into(),
+            credential_id: Some("env:FIXTURE_TOKEN".into()),
+            worktree: None,
+            sandbox: None,
+            outcome: "resolved".into(),
+        }
+    }
+
+    #[test]
+    fn credential_audit_writer_does_not_open_db_without_rows() {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        drop(sender);
+        let opened = Cell::new(false);
+        run_credential_audit_writer(receiver, || {
+            opened.set(true);
+            anyhow::bail!("must not open")
+        });
+        assert!(!opened.get());
+    }
+
+    #[test]
+    fn credential_audit_writer_stops_when_the_db_cannot_open() {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(2);
+        sender.send(row()).unwrap();
+        let opened = Cell::new(false);
+        // The sender stays alive: a failed open must return, not keep draining.
+        run_credential_audit_writer(receiver, || {
+            opened.set(true);
+            anyhow::bail!("unavailable")
+        });
+        assert!(opened.get());
+        assert!(sender.try_send(row()).is_err());
+    }
+
+    #[test]
+    fn credential_audit_writer_persists_the_first_and_later_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("thegn.db");
+        let (sender, receiver) = std::sync::mpsc::sync_channel(2);
+        sender.send(row()).unwrap();
+        sender.send(row()).unwrap();
+        drop(sender);
+        run_credential_audit_writer(receiver, || thegn_core::db::Db::open_at(&path));
+        let db = thegn_core::db::Db::open_at(&path).unwrap();
+        assert_eq!(db.credential_audit(0, 10).unwrap().len(), 2);
     }
 }
 
@@ -2438,11 +2508,15 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     }
     .map_err(|error| anyhow::anyhow!("profile selection refused: {error}"))?;
 
-    // The credential-audit writer is the first thread the host starts. It opens the DB, so it
-    // must follow every single-threaded env mutation (git scrub, completion reroot, seal-key
-    // scrub, profile reroot) and the brand migration. Moving it earlier reintroduces
-    // getenv/setenv UB and writes audit rows into the wrong profile's DB (THE-4087).
-    install_credential_audit_sink();
+    // The credential-audit writer is the first thread the host starts. It opens the DB on the
+    // first audit row, so it must follow every single-threaded env mutation (git scrub,
+    // completion reroot, seal-key scrub, profile reroot) and the brand migration. Moving it
+    // earlier reintroduces getenv/setenv UB and writes audit rows into the wrong profile's DB
+    // (THE-4087). Stdio bridges and read-only verbs must not open state read-write, so they
+    // get no writer.
+    if !is_stdio_bridge && !read_only_state_command {
+        install_credential_audit_sink();
+    }
 
     if std::env::var_os("THEGN_INSTANCE_SELECTED").as_deref() == Some(std::ffi::OsStr::new("1")) {
         let observed = match thegn_core::db::Db::open_read_only_current()? {
@@ -2673,6 +2747,12 @@ mod startup_order_tests {
         assert!(audit_sink > migration);
         assert!(audit_sink > profile_reroot);
         assert!(audit_sink < runtime);
+        assert!(
+            run_main_body[..audit_sink]
+                .trim_end()
+                .ends_with("if !is_stdio_bridge && !read_only_state_command {"),
+            "bridges and read-only verbs must not start the read-write audit writer"
+        );
     }
 }
 

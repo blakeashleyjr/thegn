@@ -7,6 +7,10 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `--profile` commands no longer open the default profile's state database for credential audit rows. Shell completion, stdio bridges, read-only verbs and commands that use no credential no longer open the state database for auditing at all.
+
 ## [0.1.0-alpha.183] — 2026-12-19
 
 ### Fixed
