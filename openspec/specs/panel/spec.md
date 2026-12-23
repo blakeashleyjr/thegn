@@ -482,6 +482,12 @@ outdated, deleted-side, and general feedback MUST remain visible in explicitly
 unanchored buckets rather than being guessed onto a line or silently dropped.
 Thread rows MUST be selectable for navigation, reply, IDE location, and agent
 handoff. Files and panel review summaries MUST expose unresolved counts.
+Git-quoted diff paths SHALL decode valid UTF-8 exactly. A pathname whose bytes
+are not valid UTF-8 MUST remain distinct from every other pathname and MUST NOT
+be coerced onto a replacement-character spelling that could name another file
+or become an actionable file path. Cached PR diffs SHALL apply the same checked
+line-number advancement as freshly parsed diffs, so malformed headers and
+counters past the `u64` limit carry no anchors rather than wrapped values.
 
 All GitHub writes MUST run off the event loop and, on completion, MUST trigger a
 PR refresh that re-hydrates the panel cache and re-fetches the open view's data
@@ -523,6 +529,16 @@ cannot present feedback that no longer matches the visible data.
 
 - **WHEN** a thread is outdated, has a deleted/missing line, names an absent path, or has no path
 - **THEN** it remains visible in an explicitly unanchored bucket and is never attached to a guessed line
+
+#### Scenario: Non-UTF-8 diff paths remain distinct
+
+- **WHEN** a PR diff contains distinct Git-quoted pathnames whose bytes are not valid UTF-8
+- **THEN** each parsed pathname remains distinct and cannot be acted on as another file's path
+
+#### Scenario: Legacy cached overflow anchors are cleared
+
+- **WHEN** a cached PR diff holds wrapped line anchors after a counter reaches the `u64` limit
+- **THEN** loading the snapshot clears those post-overflow anchors while keeping later hunks usable
 
 #### Scenario: Resolved threads stay out of the way
 
