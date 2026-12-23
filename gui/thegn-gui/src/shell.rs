@@ -538,6 +538,8 @@ pub struct Shell {
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     clip_thread: Option<clipboard::ClipThread>,
     ime: ImeState,
+    /// The title last sent to the window; `set_title` runs only when it changes.
+    window_title: TitleCache,
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     touch: crate::platform_touch::TouchRecognizer,
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
@@ -575,6 +577,27 @@ pub struct Shell {
 struct ImeState {
     allowed: bool,
     area: Option<(f32, f32, f32, f32)>,
+}
+
+/// The window title last sent to the platform. Setting a title costs a
+/// platform call (`xdg_toplevel.set_title`, an X11 property write,
+/// `document.title`), and `apply` runs on every event, so only a changed title
+/// is sent.
+#[derive(Debug, Default)]
+struct TitleCache {
+    last: Option<String>,
+}
+
+impl TitleCache {
+    /// Remember `title` and return it when it differs from the last one sent;
+    /// `None` when the window already shows it.
+    fn take_if_changed(&mut self, title: String) -> Option<&str> {
+        if self.last.as_deref() == Some(title.as_str()) {
+            return None;
+        }
+        self.last = Some(title);
+        self.last.as_deref()
+    }
 }
 
 /// Facts refresh at most this often, and only on frames that happen anyway.
@@ -795,6 +818,7 @@ impl Shell {
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
             clip_thread,
             ime: ImeState::default(),
+            window_title: TitleCache::default(),
             #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
             touch: crate::platform_touch::TouchRecognizer::default(),
             #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
@@ -1006,6 +1030,8 @@ impl Shell {
         // mobile window starts with IME disabled even when the app focus did
         // not change while its old surface was suspended.
         self.ime = ImeState::default();
+        // A new window does not carry the old window's title either.
+        self.window_title = TitleCache::default();
         self.gfx = Some(gfx);
         for ev in [
             UiEvent::ScaleFactor(scale),
@@ -1536,14 +1562,17 @@ impl Shell {
         self.apply(fx, event_loop);
     }
 
-    fn sync_window_title(&self) {
+    /// Show the focused pane's title on the window, sending it only on a change.
+    fn sync_window_title(&mut self) {
         let Some(gfx) = &self.gfx else { return };
         let title = self
             .app
             .focused()
             .map(|pane| format!("{} — thegn", pane.display_title()))
             .unwrap_or_else(|| "thegn".to_string());
-        gfx.window.set_title(&title);
+        if let Some(title) = self.window_title.take_if_changed(title) {
+            gfx.window.set_title(title);
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -2146,6 +2175,7 @@ impl ApplicationHandler<UserEvent> for Shell {
             self.app.set_mods(self.keys.mods());
             let _ = self.app.update(UiEvent::Focused(false));
             self.ime = ImeState::default();
+            self.window_title = TitleCache::default();
             self.core.pacer.set_visibility(Visibility::Hidden);
             self.window_requested = false;
             self.was_suspended = true;
@@ -3043,6 +3073,37 @@ mod setup_marker_tests {
         assert!(take_setup_marker_after_present(&mut pending, 0, 1));
         assert!(!pending, "the first successful frame consumes the marker");
         assert!(!take_setup_marker_after_present(&mut pending, 1, 1));
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod title_cache_tests {
+    use super::TitleCache;
+
+    #[test]
+    fn identical_titles_are_sent_once() {
+        let mut cache = TitleCache::default();
+        let sent = (0..100)
+            .filter(|_| cache.take_if_changed("a — thegn".into()).is_some())
+            .count();
+        assert_eq!(sent, 1, "100 events with one title make one set_title");
+    }
+
+    #[test]
+    fn a_changed_title_is_sent_and_a_return_is_sent_again() {
+        let mut cache = TitleCache::default();
+        assert_eq!(cache.take_if_changed("a".into()), Some("a"));
+        assert_eq!(cache.take_if_changed("b".into()), Some("b"));
+        assert_eq!(cache.take_if_changed("a".into()), Some("a"));
+        assert_eq!(cache.take_if_changed("a".into()), None);
+    }
+
+    #[test]
+    fn a_reset_cache_resends_the_title() {
+        let mut cache = TitleCache::default();
+        assert_eq!(cache.take_if_changed("a".into()), Some("a"));
+        cache = TitleCache::default();
+        assert_eq!(cache.take_if_changed("a".into()), Some("a"));
     }
 }
 
