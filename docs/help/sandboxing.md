@@ -488,8 +488,10 @@ Seatbelt (`/usr/bin/sandbox-exec`) on macOS. Its
   Lead its own network namespace. Outbound HTTP and HTTPS go through a host
   proxy that resolves names on the host and refuses a destination when any
   resolved address is loopback, unspecified, link-local, RFC1918, carrier-grade
-  NAT or IPv6 unique-local, including such an IPv4 address carried inside an
-  IPv6 one (IPv4-mapped, IPv4-compatible or NAT64 `64:ff9b::/96`). It connects to one of the checked addresses, so a
+  NAT, IPv6 unique-local or site-local, including such an IPv4 address carried
+  inside an IPv6 one (IPv4-mapped, IPv4-compatible, NAT64 `64:ff9b::/96` or
+  6to4 `2002::/16`). The local-use NAT64 prefix `64:ff9b:1::/48` and Teredo
+  `2001::/32` are refused outright. It connects to one of the checked addresses, so a
   second DNS lookup cannot change the destination.
   Host loopback services and abstract unix sockets, including X11, are not
   reachable. A scoped control bridge connects the Lead's loopback control
