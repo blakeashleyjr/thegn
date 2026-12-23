@@ -90,7 +90,11 @@ impl FakeApi {
     ) -> BoxFuture<'a, ControlResult<AttachReply>> {
         self.record(&format!("attach:{kind:?}"));
         if self.refuse_attach.load(std::sync::atomic::Ordering::SeqCst) {
-            return Box::pin(async { Err(crate::control::ControlError::Conflict("held elsewhere".into())) });
+            return Box::pin(async {
+                Err(crate::control::ControlError::Conflict(
+                    "held elsewhere".into(),
+                ))
+            });
         }
         Box::pin(async move {
             if self.hold_attach.load(std::sync::atomic::Ordering::Relaxed) {
@@ -203,7 +207,9 @@ impl ControlApi for FakeApi {
     ) -> BoxFuture<'a, ControlResult<crate::control::SessionFacts>> {
         self.record(&format!("session_facts:{session}"));
         let facts = self.facts.lock().unwrap().get(session).cloned();
-        Box::pin(async move { facts.ok_or_else(|| crate::control::ControlError::NotFound(session.into())) })
+        Box::pin(async move {
+            facts.ok_or_else(|| crate::control::ControlError::NotFound(session.into()))
+        })
     }
 
     fn session_model<'a>(
@@ -213,9 +219,11 @@ impl ControlApi for FakeApi {
     ) -> BoxFuture<'a, ControlResult<crate::control::SessionModel>> {
         self.record(&format!("session_model:{session}"));
         let model = self.semantic_model.lock().unwrap().clone();
-        Box::pin(
-            async move { model.ok_or(crate::control::ControlError::Unimplemented("test session model")) },
-        )
+        Box::pin(async move {
+            model.ok_or(crate::control::ControlError::Unimplemented(
+                "test session model",
+            ))
+        })
     }
 
     fn apply_layout<'a>(
@@ -436,7 +444,9 @@ impl ControlApi for FakeApi {
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
         self.overview_bodies.lock().unwrap().push(request);
         let overview = self.overview.lock().unwrap().clone();
-        Box::pin(async move { overview.ok_or(crate::control::ControlError::Unimplemented("overview.get")) })
+        Box::pin(async move {
+            overview.ok_or(crate::control::ControlError::Unimplemented("overview.get"))
+        })
     }
     fn split<'a>(
         &'a self,
@@ -623,7 +633,10 @@ impl ControlApi for FakeApi {
             }])
         })
     }
-    fn folder_assign(&self, req: crate::control::FolderAssignReq) -> BoxFuture<'_, ControlResult<()>> {
+    fn folder_assign(
+        &self,
+        req: crate::control::FolderAssignReq,
+    ) -> BoxFuture<'_, ControlResult<()>> {
         self.record(&format!("folder_assign:{}:{:?}", req.worktree, req.folder));
         Box::pin(async { Ok(()) })
     }
@@ -738,7 +751,10 @@ impl ControlApi for FakeApi {
             })
         })
     }
-    fn sidebar_reorder(&self, req: crate::control::SidebarReorderReq) -> BoxFuture<'_, ControlResult<()>> {
+    fn sidebar_reorder(
+        &self,
+        req: crate::control::SidebarReorderReq,
+    ) -> BoxFuture<'_, ControlResult<()>> {
         self.record(&format!("sidebar_reorder:{req:?}"));
         Box::pin(async { Ok(()) })
     }
@@ -752,7 +768,10 @@ impl ControlApi for FakeApi {
         ));
         Box::pin(async { Ok(crate::control::PoolTargetReply { target: 2 }) })
     }
-    fn notify_mark_read(&self, req: crate::control::NotifyMarkReadReq) -> BoxFuture<'_, ControlResult<()>> {
+    fn notify_mark_read(
+        &self,
+        req: crate::control::NotifyMarkReadReq,
+    ) -> BoxFuture<'_, ControlResult<()>> {
         self.record(&format!("notify_mark_read:{}", req.id));
         Box::pin(async { Ok(()) })
     }
@@ -1332,7 +1351,9 @@ impl ControlApi for FakeApi {
             })
         })
     }
-    fn mcp_proxy_reload(&self) -> BoxFuture<'_, ControlResult<crate::control::McpProxyReloadReport>> {
+    fn mcp_proxy_reload(
+        &self,
+    ) -> BoxFuture<'_, ControlResult<crate::control::McpProxyReloadReport>> {
         self.record("mcp_proxy_reload");
         Box::pin(async {
             Ok(crate::control::McpProxyReloadReport {
@@ -1345,7 +1366,9 @@ impl ControlApi for FakeApi {
         self.record("notify_push");
         Box::pin(async { Ok(7) })
     }
-    fn automations_list(&self) -> BoxFuture<'_, ControlResult<Vec<crate::control::AutomationRuleInfo>>> {
+    fn automations_list(
+        &self,
+    ) -> BoxFuture<'_, ControlResult<Vec<crate::control::AutomationRuleInfo>>> {
         self.record("automations_list");
         Box::pin(async {
             Ok(vec![crate::control::AutomationRuleInfo {
@@ -1448,7 +1471,11 @@ impl ControlApi for FakeApi {
             self.record(&format!("profile_env:admin={}", caller.admin));
             return Box::pin(async { Ok(serde_json::json!({})) });
         }
-        Box::pin(async { Err(crate::control::ControlError::Unimplemented("mcp_proxy.profile_env")) })
+        Box::pin(async {
+            Err(crate::control::ControlError::Unimplemented(
+                "mcp_proxy.profile_env",
+            ))
+        })
     }
     fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Arc<EventFrame>> {
         self.events
@@ -1646,7 +1673,9 @@ impl ControlApi for FixtureLinearApi {
                     crate::issue::IssueError::Api(message) => {
                         crate::control::ControlError::FailedPrecondition(message)
                     }
-                    other => crate::control::ControlError::Internal(anyhow::anyhow!(other.to_string())),
+                    other => {
+                        crate::control::ControlError::Internal(anyhow::anyhow!(other.to_string()))
+                    }
                 })
         })
     }

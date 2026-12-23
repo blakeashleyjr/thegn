@@ -3155,19 +3155,20 @@ impl PartialEq for RpcMessage {
 }
 
 /// Host capabilities reachable from plugins via `host.call`, by catalog id —
-/// **derived from the catalog**: every row listing [`Surface::Plugin`] except
-/// streaming rows (the event feed is bridged separately, as `on_event`
-/// notifications) and `merge.add`, which is refused until daemon authorization
-/// can bind the plugin session to a canonical worktree and branch. The host
-/// runtime dispatches the returned capabilities generically through the same
-/// capability→route spine `thegn api call` uses (scope-checked first).
+/// **derived from the catalog** by scope-based authorisation, not a per-row
+/// tag: every row with a generic HTTP route that is not admin-scoped, not
+/// streaming (the event feed is bridged separately, as `on_event`
+/// notifications, and other streams wait on SR-39) and not named in the
+/// reasoned [`PLUGIN_EXCLUSIONS`] list. The host runtime dispatches the
+/// returned capabilities generically through the same capability→route spine
+/// `thegn api call` uses, after checking the plugin's granted scopes against
+/// `required_scope`.
 ///
-/// [`Surface::Plugin`]: crate::capability::Surface::Plugin
+/// [`PLUGIN_EXCLUSIONS`]: crate::capability::PLUGIN_EXCLUSIONS
 pub fn plugin_host_call_caps() -> Vec<&'static str> {
     use crate::capability::{Surface, for_surface};
     for_surface(Surface::Plugin)
         .filter(|c| !c.verb.is_streaming())
-        .filter(|c| c.id.as_str() != "merge.add")
         .map(|c| c.id.as_str())
         .collect()
 }
@@ -3720,17 +3721,14 @@ timeout_secs = 5
     #[test]
     fn plugin_host_calls_cover_catalog() {
         use crate::capability::{Surface, coverage_problems, for_surface};
-        // `host.call` reaches every advertised non-streaming plugin row; the
+        // `host.call` reaches every non-streaming plugin row; the
         // resident-plugin feed bridge delivers streaming rows as `on_event`.
-        // `merge.add` is accounted for here but deliberately omitted from the
-        // advertised set until the daemon can authorize a bound plugin target.
         let mut implemented = plugin_host_call_caps();
         implemented.extend(
             for_surface(Surface::Plugin)
                 .filter(|c| c.verb.is_streaming())
                 .map(|c| c.id.as_str()),
         );
-        implemented.push("merge.add");
         let problems = coverage_problems(Surface::Plugin, &implemented);
         assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
@@ -3746,6 +3744,31 @@ timeout_secs = 5
         assert!(set.contains(&"sessions.list"));
         assert!(set.contains(&"git.commit"));
         assert!(set.contains(&"tools.run"));
+        // THE-3965: reachability follows the route and the scope, not a tag.
+        for read_only in [
+            "views.get",
+            "actions.list",
+            "actions.invoke",
+            "hello",
+            "ci.runs",
+            "git.diff",
+        ] {
+            assert!(set.contains(&read_only), "{read_only} is plugin-callable");
+        }
+        assert!(!set.contains(&"views.subscribe"), "streams wait on SR-39");
+        for excluded in [
+            "daemon.shutdown",
+            "pairings.issue",
+            "pairings.list",
+            "pairings.revoke",
+            "pairings.approve",
+            "auth.ws_ticket",
+        ] {
+            assert!(
+                !set.contains(&excluded),
+                "{excluded} is a reasoned exclusion"
+            );
+        }
         assert!(!set.contains(&"workers.approve"));
         assert!(
             !set.contains(&"merge.add"),

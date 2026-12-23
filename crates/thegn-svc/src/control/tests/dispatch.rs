@@ -236,7 +236,9 @@ async fn default_split_requires_a_live_target_and_inherits_its_context() {
             .split(target, crate::control::SplitDir::Right, bare.clone())
             .await
         {
-            Err(crate::control::ControlError::NotFound(what)) => assert!(what.contains(target), "{what}"),
+            Err(crate::control::ControlError::NotFound(what)) => {
+                assert!(what.contains(target), "{what}")
+            }
             other => panic!("split of {target} gave {:?}", other.map(|info| info.id)),
         }
     }

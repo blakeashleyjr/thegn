@@ -42,10 +42,18 @@ The server image and its per-host recipes share one contract:
   `/data` itself (not its contents) to `1000:1000` with mode 0700 when its uid
   is not 1000, such as on a fresh root-owned volume. A volume already owned by
   uid 1000 keeps its existing group and mode.
-- Each start creates a fresh private `XDG_RUNTIME_DIR` with mode 0700. The server
-  runs as uid 1000, and the entrypoint init (`tini`) forwards SIGTERM/SIGINT to
-  `thegn serve` and preserves its exit status, so a failed server exits
-  non-zero.
+- The runtime dir is fixed at `/run/user/1000` (mode 0700, owned by uid 1000).
+  Before starting `thegn serve`, the entrypoint removes leftover control sockets
+  from that directory. The server runs as uid 1000, and the entrypoint init
+  (`tini`) forwards SIGTERM/SIGINT to `thegn serve` and preserves its exit
+  status, so a failed server exits non-zero.
+- Run admin verbs from `fly ssh console`, `podman exec` or a mosh shell through
+  `thegn-admin` (also in `$THEGN_ADMIN_WRAPPER`), for example
+  `thegn-admin session list` or `thegn-admin doctor`. It runs `thegn` as uid
+  1000 with the server's `HOME`, `XDG_STATE_HOME` and `XDG_RUNTIME_DIR`, so it
+  reaches the serve daemon rather than starting a second one as root. A root
+  shell can use the wrapper through `su-exec`; when already running as uid
+  1000, the wrapper runs `thegn` directly.
 - Server configuration sets `[daemon] idle_exit_secs = 0`. `thegn serve` never
   idle-exits even at the default, and pinning zero keeps that intent explicit
   for any daemon on a server host.
@@ -87,8 +95,8 @@ command).
    `/data/.config/thegn/config.toml` (or run `thegn setup` while attached to the
    TUI). Set `[daemon] idle_exit_secs = 0`, `[serve] bind`, and on Fly
    `[serve] health_bind = "[::]:8080"`.
-2. Validate the configuration and posture with `thegn config validate` and
-   `thegn doctor`.
+2. Validate the configuration and posture with `thegn-admin config validate`
+   and `thegn-admin doctor`.
 3. Clone repositories onto the volume, for example `mkdir -p /data/repos` and
    `git clone <url> /data/repos/<name>`, then set `projects_dir = "/data/repos"`
    (and optionally `worktrees_dir = "/data/worktrees"`).

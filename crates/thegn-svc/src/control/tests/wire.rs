@@ -54,7 +54,8 @@ fn pr_status_row_and_pushed_note_serde_round_trip() {
         serde_json::from_str(&serde_json::to_string(&note).unwrap()).unwrap();
     assert_eq!(back, note);
 
-    let minimal: crate::control::PushedNote = serde_json::from_str(r#"{"title":"t","body":""}"#).unwrap();
+    let minimal: crate::control::PushedNote =
+        serde_json::from_str(r#"{"title":"t","body":""}"#).unwrap();
     assert_eq!(minimal.title, "t");
     assert!(minimal.body.is_empty());
     assert_eq!(minimal.urgency, None);

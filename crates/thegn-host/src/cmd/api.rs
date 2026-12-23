@@ -87,7 +87,7 @@ pub(crate) fn surface_ledgers() -> Vec<thegn_core::capability::SurfaceLedger> {
     // subscribe bridge rather than host.call — implemented, just not a call.
     let mut plugin_impl = plugin.clone();
     if thegn_core::capability::lookup("events.subscribe")
-        .is_some_and(|c| c.surfaces.contains(Surface::Plugin))
+        .is_some_and(|c| c.surfaces().contains(Surface::Plugin))
     {
         plugin_impl.push("events.subscribe");
     }
@@ -147,6 +147,25 @@ fn surface_json(ledger: &thegn_core::capability::SurfaceLedger) -> serde_json::V
     })
 }
 
+/// Every catalog row that does not reach every surface, with why: the
+/// declared narrowing (`restricted_because`) and/or the plugin exclusion.
+/// Every row listed carries at least one reason (THE-3965).
+fn restricted_json() -> Vec<serde_json::Value> {
+    use thegn_core::capability::{CATALOG, SurfaceSet};
+    CATALOG
+        .iter()
+        .filter(|c| c.surfaces() != SurfaceSet::ALL)
+        .map(|c| {
+            serde_json::json!({
+                "capability": c.id.as_str(),
+                "surfaces": c.surfaces().names(),
+                "restricted_because": c.restricted_because,
+                "plugin_excluded_because": c.plugin_exclusion(),
+            })
+        })
+        .collect()
+}
+
 fn ratchet_count(contents: &str) -> usize {
     contents
         .lines()
@@ -176,6 +195,7 @@ pub(crate) fn coverage_json(report: &CoverageReport) -> serde_json::Value {
         "revision": &report.revision,
         "schema_version": report.schema_version,
         "surfaces": report.surfaces.iter().map(surface_json).collect::<Vec<_>>(),
+        "restricted": restricted_json(),
         "dogfooding_ratchets": dogfooding_ratchet_counts(),
     })
 }
@@ -231,6 +251,28 @@ pub(crate) fn coverage_text(report: &CoverageReport) -> String {
     if !any {
         text.push_str("\nno excused gaps — the catalog is fully covered\n");
     }
+    text.push_str("\nrestricted rows (surfaces, reason):\n");
+    for c in thegn_core::capability::CATALOG
+        .iter()
+        .filter(|c| c.surfaces() != thegn_core::capability::SurfaceSet::ALL)
+    {
+        let mut why: Vec<String> = c
+            .restricted_because
+            .map(str::to_string)
+            .into_iter()
+            .collect();
+        if let Some(plugin) = c.plugin_exclusion() {
+            why.push(format!("plugin: {plugin}"));
+        }
+        writeln!(
+            text,
+            "  {:<26} {:<20} {}",
+            c.id.as_str(),
+            c.surfaces().names().join(","),
+            why.join("; ")
+        )
+        .expect("writing a String cannot fail");
+    }
     text
 }
 
@@ -260,7 +302,7 @@ pub(crate) fn list(json: bool) -> Result<()> {
             .map(|c| {
                 let surfaces: Vec<&str> = Surface::ALL
                     .iter()
-                    .filter(|s| c.surfaces.contains(**s))
+                    .filter(|s| c.surfaces().contains(**s))
                     .map(|s| s.as_str())
                     .collect();
                 serde_json::json!({
@@ -280,7 +322,7 @@ pub(crate) fn list(json: bool) -> Result<()> {
     for c in CATALOG {
         let surfaces: Vec<&str> = Surface::ALL
             .iter()
-            .filter(|s| c.surfaces.contains(**s))
+            .filter(|s| c.surfaces().contains(**s))
             .map(|s| s.as_str())
             .collect();
         // Mark routed-but-inert stubs so a reader never mistakes one for a
@@ -669,6 +711,46 @@ mod tests {
     }
 
     #[test]
+    fn coverage_json_gives_every_narrowed_row_a_reason() {
+        use thegn_core::capability::{CATALOG, SurfaceSet};
+        let json = coverage_json(&coverage_report());
+        let rows = json["restricted"].as_array().expect("restricted list");
+        let narrowed = CATALOG
+            .iter()
+            .filter(|c| c.surfaces() != SurfaceSet::ALL)
+            .count();
+        assert_eq!(rows.len(), narrowed);
+        for row in rows {
+            let has_reason = |key: &str| row[key].as_str().is_some_and(|why| !why.is_empty());
+            assert!(
+                has_reason("restricted_because") || has_reason("plugin_excluded_because"),
+                "{row}"
+            );
+        }
+        let row = |id: &str| rows.iter().find(|row| row["capability"] == id);
+        // Declared narrowing and plugin exclusion are reported separately.
+        let ticket = row("auth.ws_ticket").expect("auth.ws_ticket is narrowed");
+        assert!(ticket["restricted_because"].is_string());
+        assert!(ticket["plugin_excluded_because"].is_string());
+        let attach = row("sessions.attach").expect("streams are narrowed");
+        assert!(
+            attach["plugin_excluded_because"]
+                .as_str()
+                .unwrap()
+                .contains("SR-39")
+        );
+        // Rows that reach every door are not listed.
+        assert!(row("sessions.list").is_none());
+        assert!(row("worktrees.create").is_none());
+        let text = coverage_text(&coverage_report());
+        assert!(text.contains("restricted rows"));
+        assert!(
+            text.lines()
+                .any(|line| line.trim_start().starts_with("auth.ws_ticket"))
+        );
+    }
+
+    #[test]
     fn coverage_json_reports_dogfooding_ratchet_counts() {
         let json = coverage_json(&coverage_report());
         let counts = json["dogfooding_ratchets"]
@@ -724,6 +806,8 @@ mod tests {
                 .take(4)
                 .eq(["http", "secret.set", "unsafe", "-"])
         }));
-        assert!(!text.lines().any(|line| line.contains("doctor.bundle")));
+        // `doctor.bundle` is a narrowed row (listed below), never a gap.
+        let gaps = text.split("\nrestricted rows").next().unwrap();
+        assert!(!gaps.lines().any(|line| line.contains("doctor.bundle")));
     }
 }

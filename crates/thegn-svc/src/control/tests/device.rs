@@ -1324,10 +1324,10 @@ async fn device_token_route_sweep_allows_exactly_the_policy() {
                         let error = response
                             .body()
                             .as_deref()
-                            .and_then(|b| serde_json::from_slice::<crate::control::ErrorBody>(b).ok())
-                            .map_or((String::new(), None), |e| {
-                                (e.error, Some(e.code))
-                            });
+                            .and_then(|b| {
+                                serde_json::from_slice::<crate::control::ErrorBody>(b).ok()
+                            })
+                            .map_or((String::new(), None), |e| (e.error, Some(e.code)));
                         (response.status().as_u16(), error)
                     }
                     Err(e) => panic!("{cap}: websocket handshake failed: {e}"),

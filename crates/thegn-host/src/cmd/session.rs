@@ -3466,7 +3466,7 @@ pub(crate) fn snapshot_text(rows: u16, cols: u16, ansi: &[u8]) -> String {
     use crate::emulator::PaneEmulator;
     let mut emu = crate::emulator::AlacrittyEmulator::new(rows.max(1), cols.max(1), 0);
     emu.advance(ansi);
-    crate::copymode::extract(&emu, &crate::copymode::whole(&emu))
+    crate::copymode::screen_rows(&emu)
 }
 
 fn session_target(flag: Option<String>, pos: Option<String>) -> Result<String> {

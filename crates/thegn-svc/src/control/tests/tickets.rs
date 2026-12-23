@@ -422,8 +422,9 @@ async fn a_foreign_browser_origin_is_refused_even_with_a_valid_ticket() {
 #[tokio::test]
 async fn an_empty_host_policy_serves_only_loopback_names() {
     let mut r = rig(false);
-    r.state.event_streams =
-        crate::control::http::EventStreamMetrics::with_host_policy(crate::control::ws_policy::HostPolicy::default());
+    r.state.event_streams = crate::control::http::EventStreamMetrics::with_host_policy(
+        crate::control::ws_policy::HostPolicy::default(),
+    );
     let status = |host: &'static str| {
         let router = router(r.state.clone());
         async move {
@@ -458,10 +459,9 @@ async fn a_rebound_host_name_is_refused_on_every_route() {
     // Minted before the policy exists: an in-process `oneshot` request carries
     // no `Host`, which the policy (rightly) refuses.
     let ticket = ticket_for(&r, "read").await;
-    r.state.event_streams =
-        crate::control::http::EventStreamMetrics::with_host_policy(crate::control::ws_policy::HostPolicy::new([
-            "box.example".to_string(),
-        ]));
+    r.state.event_streams = crate::control::http::EventStreamMetrics::with_host_policy(
+        crate::control::ws_policy::HostPolicy::new(["box.example".to_string()]),
+    );
     let get_health = |host: &'static str| {
         let router = router(r.state.clone());
         async move {

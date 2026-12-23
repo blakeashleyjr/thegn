@@ -72,7 +72,8 @@ async fn generic_issue_writes_dispatch_account_and_repo_query_params() {
         ),
     ] {
         let params = params.as_object().expect("object params").clone();
-        let (method, path, body) = crate::control::routes::build_call(cap, params).expect("route params");
+        let (method, path, body) =
+            crate::control::routes::build_call(cap, params).expect("route params");
         let (_status, _value) = dispatch_local(rig.state.clone(), cap, method, &path, body).await;
     }
     assert_eq!(

@@ -856,7 +856,8 @@ fn idempotency_cache_is_bounded() {
     let hash = crate::control::idempotency::body_hash(b"input");
     for index in 0..=crate::control::idempotency::INPUT_IDEMPOTENCY_CAP {
         let key = format!("key-{index:012}");
-        let crate::control::idempotency::Begin::Fresh(reservation) = cache.begin("p", "s", &key, hash)
+        let crate::control::idempotency::Begin::Fresh(reservation) =
+            cache.begin("p", "s", &key, hash)
         else {
             panic!("expected fresh reservation")
         };

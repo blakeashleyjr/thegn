@@ -300,6 +300,12 @@ fn the_local_pairing_id_constant_stays_in_auth() {
 /// The scanner finds what it is supposed to find, and skips only test blocks.
 #[test]
 fn the_scanner_sees_the_known_sites_and_skips_only_test_blocks() {
+    // A test module split into a `tests/` directory is not production code.
+    assert!(
+        !scanned_files()
+            .iter()
+            .any(|path| path.ends_with("control/tests/mod.rs"))
+    );
     let found = found_uses();
     assert!(
         found

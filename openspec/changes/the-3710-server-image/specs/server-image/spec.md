@@ -45,8 +45,10 @@ not match the artifact's admitted release tag.
 
 ### Requirement: Supervised server process
 
-The image entrypoint SHALL create a fresh private `XDG_RUNTIME_DIR` for each
-start with mode 0700, run the server as uid 1000 with `/data` as
+The image entrypoint SHALL use a fixed `/run/user/1000` `XDG_RUNTIME_DIR` with
+mode 0700, owned by uid 1000, and remove leftover control sockets there before
+starting the server. The image SHALL provide `/bin/thegn-admin`. The entrypoint
+SHALL run the server as uid 1000 with `/data` as
 `XDG_STATE_HOME`, and forward host-supplied serve options after
 `--no-pair-url`. Startup SHALL print its endpoint without printing a pairing
 credential. The entrypoint SHALL supervise the server, forward termination
@@ -79,6 +81,13 @@ non-zero with a diagnostic when it cannot.
 - **WHEN** the container receives SIGTERM while the server is running
 - **THEN** the entrypoint forwards the signal and the container exits
   successfully after the server shuts down
+
+#### Scenario: Admin shell reaches the serve daemon
+
+- **WHEN** an operator runs `thegn-admin session list` in a root shell
+- **THEN** it reaches the running serve daemon and does not start another
+- **AND** the image smoke confirms this by checking that the command succeeds
+  and only one `thegn` serve or daemon process is running
 
 ### Requirement: Host-selected publication target
 
