@@ -416,7 +416,7 @@ impl Feedback {
                 frames_after.pop();
             }
         }
-        let closure_bytes: usize = frames_after.iter().map(|frame| frame.len() + 3).sum();
+        let closure_bytes: usize = frames_after.iter().map(|frame| frame.len() + 4).sum();
         let suffix_bytes = "…[truncated]".len();
         let required = line.len() + 1 + closure_bytes + suffix_bytes;
         if self.out.len().saturating_add(required) > MAX_REVIEW_FEEDBACK_CHARS {
@@ -442,15 +442,17 @@ impl Feedback {
         if !truncated {
             return out;
         }
-        let suffix = "…[truncated]";
         for frame in frames.iter().rev() {
+            out.push('\n');
             out.push_str("</");
             out.push_str(frame);
             out.push('>');
         }
-        let mut prefix = out;
-        prefix.push_str(suffix);
-        prefix
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("…[truncated]");
+        out
     }
 }
 
@@ -846,6 +848,36 @@ mod tests {
                 out.matches("</review-comment data>").count()
             );
         }
+    }
+
+    #[test]
+    fn truncated_feedback_closes_frames_on_their_own_lines() {
+        let snapshot = PrReviewSnapshot {
+            pr_number: 1,
+            conversation: PrConversation {
+                threads: (0..10)
+                    .map(|i| {
+                        let mut t = thread(&format!("t{i}"), "src/lib.rs", Some(i), false);
+                        t.comments[0].body = "y".repeat(MAX_REMOTE_FIELD_CHARS);
+                        t
+                    })
+                    .collect(),
+                ..PrConversation::default()
+            },
+            ..PrReviewSnapshot::default()
+        };
+        let out = format_review_feedback(&snapshot, None);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.last().copied(), Some("…[truncated]"), "{out}");
+        for tag in ["</remote-body>", "</review-comment data>"] {
+            let exact = lines.iter().copied().filter(|line| *line == tag).count();
+            assert_eq!(
+                exact,
+                out.matches(tag).count(),
+                "closing {tag} must be on its own line in {out}"
+            );
+        }
+        assert!(out.len() <= MAX_REVIEW_FEEDBACK_CHARS);
     }
 
     #[test]

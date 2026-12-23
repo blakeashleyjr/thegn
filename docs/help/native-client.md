@@ -65,6 +65,19 @@ the resulting `gui/web/dist` directory in your config:
 browser_bundle_dir = "/absolute/path/to/thegn/gui/web/dist"
 ```
 
+The server container image already ships the bundle (`nix build .#thegn-web`)
+and serves it whenever `[serve].browser_bundle_dir` is empty, so no manual build
+is needed there. Set `browser_bundle_dir` (or `THEGN_SERVE_BROWSER_BUNDLE_DIR`,
+which wins over the file) to serve your own bundle instead, or set it to `off`
+to serve no browser assets at all. An invalid path refuses startup.
+
+When the bundle is served, the `/pair#t=CODE` link that `thegn pair new`
+prints opens the browser client directly: the redeem page forwards the unspent
+code to `/#pair=CODE` on the same origin, and the client redeems it there.
+Without a bundle (or with `browser_bundle_dir = "off"`) the redeem page stays
+and shows the access token for you to copy. Add `&manual=1` to the fragment to
+get the token page even when a bundle is served.
+
 Start `thegn serve` on the machine with the daemon and open
 `http://127.0.0.1:5380/#pair=CODE`, replacing `CODE` with the still-unredeemed
 read-only code printed by `thegn serve`. The page and API share the same origin,

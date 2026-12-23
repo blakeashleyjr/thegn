@@ -43,7 +43,8 @@ unit.
 - [ ] A4b (THE-3209) add client input encoding and action transport.
 - [ ] A5 (THE-3210) move the compositor model into `thegn-ui-core`.
 - [ ] A6 (THE-3211) extract the host session seam and route structural operations.
-- [ ] A8 (THE-3212) complete desktop client transport integration.
+- [x] A8 (THE-3212) aarch64-linux-android compile check (`just check-android` in `check-cross`; TLS-free client WebSocket).
+  - Alias `GUI-CATCHUP-CLIENT-CRATES`; the iroh `Transport` stays with the Android programme.
 
 ### B — client and terminal foundation
 
@@ -76,7 +77,10 @@ unit.
 - [ ] G1 (THE-3230) create the separate GUI workspace and renderer foundation.
 - [ ] G2 (THE-3231) implement native desktop shell, frame pacing and help.
 - [ ] G3 (THE-3232) complete renderer display-list and image coverage.
-- [ ] G4a (THE-3233) implement GPU rendering foundations.
+- [ ] G4a (THE-3233) add the GUI aggregate gate: Linux lavapipe GPU tests with
+      required-adapter failure and CPU pixel comparison, wasm type-check only,
+      GUI dependency policy, and Windows MSVC compile coverage. Keep acceptance
+      evidence pending until the Linux VM checks pass.
 - [ ] G4b (THE-3234) complete GPU surface and rendering behavior.
 - [ ] G5 (THE-3236) add GUI session and terminal presentation.
 - [ ] G6 (THE-3237) implement sidebar and panel presentation.
@@ -200,10 +204,14 @@ workspace = true` is already enforced for every member; hook landed in A1 with
 - [ ] 2.3 Key and mouse encoder in `thegn-term` (application-cursor, CSI-u,
       bracketed paste, SGR mouse), unit-tested against vectors recorded from
       the TUI's `input::key_bytes`. (done on parity `cf3435a3d2`; lands in A4b).
-- [ ] 2.4 Create the `gui/` workspace (`exclude` it from the root workspace,
+- [x] 2.4 Create the `gui/` workspace (`exclude` it from the root workspace,
       own `Cargo.lock`, own `deny.toml`) with a test that shared dependency
       versions match the root lock. Extend `crate_boundaries.rs` `members()` to
       read it and add owner rows for `wgpu`, `winit`, `cosmic-text`, `web-sys`. (done on parity `cf3435a3d2`; lands in G1).
+      G1 (THE-3230): version parity, root-lock and patch-mirror tests plus
+      `just gui-lock-check` in `just lint`; shared-version-vs-root-lock test
+      and `wgpu`/`winit`/`cosmic-text`/`web-sys` owner rows are implemented.
+      GUI lock regeneration and Linux VM acceptance evidence remain outstanding.
 - [ ] 2.5 `gui/thegn-gfx`: device and surface setup, shelf-packed glyph atlas,
       quad and glyph pipelines, retained display lists with sub-range buffer
       writes, the `TextSystem` trait over cosmic-text. (done on parity `cf3435a3d2`; lands in G1).

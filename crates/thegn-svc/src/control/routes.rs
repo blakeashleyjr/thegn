@@ -319,6 +319,9 @@ pub static ROUTES: &[Route] = &[
     route("/v1/approvals/redeem", &["approvals.redeem"], || {
         post(http_lead::approvals_redeem)
     }),
+    route("/v1/approvals/answer", &["approvals.answer"], || {
+        post(http_lead::approvals_answer)
+    }),
     route("/v1/automations/halt", &["automations.halt"], || {
         post(http_lead::automations_halt)
     }),
@@ -525,6 +528,7 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
     ("automations.pause", "POST", "/v1/automations/pause"),
     ("automations.resume", "POST", "/v1/automations/resume"),
     ("approvals.redeem", "POST", "/v1/approvals/redeem"),
+    ("approvals.answer", "POST", "/v1/approvals/answer"),
     ("automations.halt", "POST", "/v1/automations/halt"),
     // Agent-only cloud workers (THE-2878).
     ("workers.spawn", "POST", "/v1/workers/spawn"),

@@ -219,6 +219,7 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
     ("automations.resume", "{}", "{paused}"),
     // b155 Lead spine.
     ("approvals.redeem", "{nonce, decision}", "{resolved}"),
+    ("approvals.answer", "ApprovalAnswer", "{resolved, issue_id, stage}"),
     ("automations.halt", "{keep_sessions}", "{paused, killed}"),
     // Agent-only cloud worker requests (THE-2878) are registered below;
     // response DTOs still need schema-backed snapshot coverage.

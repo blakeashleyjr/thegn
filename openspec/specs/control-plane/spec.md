@@ -929,6 +929,19 @@ unauthenticated-route list grows to exactly `/health`, `/pair`, `/v1/pair`.
 - **THEN** the page redeems the code and displays the scoped `tgc1_` token
   once, and the code is absent from the server's request log
 
+#### Scenario: A served browser client takes over the advertised link
+
+- **WHEN** the server also serves a browser bundle and a browser opens the
+  `/pair#t=…` URL without `manual=1`
+- **THEN** the page forwards the unspent code to `/#pair=…` on the same origin
+  without redeeming it, the browser client redeems it with the same
+  single-use, scope and approval rules, and the code stays in the fragment
+
+#### Scenario: Without a bundle the token page stays
+
+- **WHEN** no browser bundle is served, or the fragment carries `manual=1`
+- **THEN** the page redeems the code itself and shows the token once
+
 #### Scenario: A bad code fails on the page, burning nothing
 
 - **WHEN** the page submits a malformed or already-redeemed code
@@ -986,7 +999,11 @@ a wildcard origin MUST be rejected at config validation.
 ### Requirement: Serve can mount a configured static browser bundle
 
 `thegn serve` MAY serve public browser assets from `[serve].browser_bundle_dir`.
-The empty default SHALL disable static asset serving. A
+The empty default SHALL disable static asset serving, except that the server
+image MAY supply a packaged bundle through
+`THEGN_SERVE_PACKAGED_BROWSER_BUNDLE_DIR`, used only when the configured value
+(file or `THEGN_SERVE_BROWSER_BUNDLE_DIR`) is empty. The value `off` SHALL
+disable serving even when a packaged bundle is supplied. A
 configured path MUST resolve to an existing directory before the TCP listener
 starts; an invalid path MUST refuse startup. Static fallback routing MUST leave
 the existing control and pairing routes in place, including their existing

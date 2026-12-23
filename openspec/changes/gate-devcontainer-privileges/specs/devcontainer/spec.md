@@ -10,7 +10,11 @@ fail on overflow, retain at most 16 KiB of stderr, and use `START_TIMEOUT`.
 Failed commands, invalid JSON, a missing or invalid `mergedConfiguration`, and
 any disallowed merged privilege request SHALL refuse provider startup before
 `up`, allowing native OCI fallback. `init: true` alone is allowed. The check
-SHALL include image-label and feature metadata merged by the pinned CLI.
+SHALL include image-label and feature metadata merged by the pinned CLI. Each
+merged mount SHALL be inspected through every source-bearing field, including
+object `source`/`src` aliases and repeated or aliased shorthand keys, so a
+duplicate or alias field cannot hide a protected engine-socket or control/state
+path.
 
 #### Scenario: Merged privilege request refuses before up
 
@@ -18,6 +22,12 @@ SHALL include image-label and feature metadata merged by the pinned CLI.
   label, or repo config
 - **THEN** the provider refuses before spawning `up` and native OCI fallback
   remains available
+
+#### Scenario: Duplicate or aliased mount sources cannot hide a protected path
+
+- **WHEN** a merged mount declares more than one source-bearing field and one
+  of them names an engine socket or control/state path
+- **THEN** the merged privilege check refuses provider startup before `up`
 
 #### Scenario: Init-only merged configuration reaches up
 

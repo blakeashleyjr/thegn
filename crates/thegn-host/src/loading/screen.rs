@@ -53,20 +53,64 @@ const BAR_W: usize = 20;
 /// so it wraps instead of clipping to the short step-label column.
 const SUBLINE_MAX: usize = 60;
 
-/// Total body rows the loading layout will occupy for this plan — the value
-/// the splash reserves so its vertical anchor is a pure function of the plan
-/// (not of tick-by-tick state).
-pub(crate) fn reserved_rows(steps: &[LoadStep], ctx: &[(String, String)]) -> usize {
+/// Total body rows the loading layout will occupy for this plan in `rect` —
+/// the value the splash reserves so its vertical anchor is a pure function of
+/// the plan and the rect (not of tick-by-tick state). A failed step's error is
+/// measured at the width `draw_body` wraps it to, so an error that fits the
+/// fixed error reserve does not move the anchor.
+pub(crate) fn reserved_rows(rect: Rect, steps: &[LoadStep], ctx: &[(String, String)]) -> usize {
     let ctx_rows = if ctx.is_empty() { 0 } else { 1 + ctx.len() };
+    let sub_w = Columns::new(rect, steps).sub_w;
     let error_rows = steps
         .iter()
         .filter(|step| step.state == StepState::Failed)
         .filter_map(|step| step.detail.as_deref())
-        .map(|detail| wrap(detail, 6, usize::MAX).len())
+        .map(|detail| wrap(detail, sub_w, usize::MAX).len())
         .max()
         .unwrap_or(ERROR_SUBLINE_RESERVE)
         .max(ERROR_SUBLINE_RESERVE);
     (1 + steps.len() + SUBLINE_RESERVE.max(error_rows) + ctx_rows).max(RESERVE_MIN)
+}
+
+/// Horizontal layout of the body, shared by `reserved_rows` and
+/// `draw_body` so the reservation measures text at the drawn width.
+struct Columns {
+    /// Left edge of the step block.
+    bx: usize,
+    /// Width of the step block (glyph, label, elapsed column).
+    block_w: usize,
+    /// Left edge of a sub-line's text.
+    sub_x: usize,
+    /// Width a sub-line wraps to.
+    sub_w: usize,
+}
+
+impl Columns {
+    fn new(rect: Rect, steps: &[LoadStep]) -> Self {
+        let max_label = steps
+            .iter()
+            .map(|s| UnicodeWidthStr::width(s.label.as_str()))
+            .max()
+            .unwrap_or(0);
+        // glyph(1) + space(1) + label + gap(2) + elapsed column.
+        let needed = (2 + max_label + 2 + ELAPSED_W).max(26);
+        let cap = rect.cols.saturating_sub(4).clamp(12, 56);
+        let block_w = needed.min(cap);
+        let bx = rect.x + rect.cols.saturating_sub(block_w) / 2;
+        // Sub-lines start under the timeline rail (`bx + 4`) and may run wider
+        // than the label column — out to a small right gutter, capped at
+        // SUBLINE_MAX — so a git error / slow hint wraps rather than clipping.
+        let sub_x = bx + 4;
+        let sub_w = (rect.x + rect.cols)
+            .saturating_sub(sub_x + 2)
+            .min(SUBLINE_MAX);
+        Self {
+            bx,
+            block_w,
+            sub_x,
+            sub_w,
+        }
+    }
 }
 
 /// The cursor step: the running one, else the failure, else none. Its detail
@@ -182,24 +226,13 @@ pub(crate) fn draw_body(
     }
     let g = crate::caps::active_glyphs();
     let bottom = rect.y + rect.rows;
-    let max_label = steps
-        .iter()
-        .map(|s| UnicodeWidthStr::width(s.label.as_str()))
-        .max()
-        .unwrap_or(0);
-    // glyph(1) + space(1) + label + gap(2) + elapsed column.
-    let needed = (2 + max_label + 2 + ELAPSED_W).max(26);
-    let cap = rect.cols.saturating_sub(4).clamp(12, 56);
-    let block_w = needed.min(cap);
-    let bx = rect.x + rect.cols.saturating_sub(block_w) / 2;
+    let Columns {
+        bx,
+        block_w,
+        sub_x,
+        sub_w,
+    } = Columns::new(rect, steps);
     let label_budget = block_w.saturating_sub(2 + 2 + ELAPSED_W);
-    // Sub-lines start under the timeline rail (`bx + 4`) and may run wider than
-    // the label column — out to a small right gutter, capped at SUBLINE_MAX —
-    // so a git error / slow hint wraps rather than clipping.
-    let sub_x = bx + 4;
-    let sub_w = (rect.x + rect.cols)
-        .saturating_sub(sub_x + 2)
-        .min(SUBLINE_MAX);
 
     // ── gauge ────────────────────────────────────────────────────────────
     let done = steps.iter().filter(|s| s.state == StepState::Done).count();
@@ -510,13 +543,48 @@ mod tests {
     fn reserve_is_constant_across_cursor_and_failure() {
         // The no-bounce contract: same plan, any state ⇒ same reservation.
         let ctx = vec![("env".to_string(), "local".to_string())];
-        let r0 = reserved_rows(&plan_steps(0, false), &ctx);
-        let rmid = reserved_rows(&plan_steps(2, false), &ctx);
-        let rdone = reserved_rows(&plan_steps(9, false), &ctx);
-        let rfail = reserved_rows(&plan_steps(1, true), &ctx);
+        let r = rect(60, 20);
+        let r0 = reserved_rows(r, &plan_steps(0, false), &ctx);
+        let rmid = reserved_rows(r, &plan_steps(2, false), &ctx);
+        let rdone = reserved_rows(r, &plan_steps(9, false), &ctx);
+        let rfail = reserved_rows(r, &plan_steps(1, true), &ctx);
         assert!(r0 == rmid && rmid == rdone && rdone == rfail, "constant");
         // Floor absorbs the short generic seed.
-        assert!(reserved_rows(&plan_steps(0, false), &[]) >= RESERVE_MIN);
+        assert!(reserved_rows(r, &plan_steps(0, false), &[]) >= RESERVE_MIN);
+    }
+
+    /// The error reserve is measured at the width the error is drawn at. It
+    /// was measured at 6 columns, so any error over a few words grew the
+    /// reservation on failure (moving the wordmark) though it fit the fixed
+    /// six-line reserve when drawn.
+    #[test]
+    fn an_error_that_fits_the_reserve_does_not_move_the_anchor() {
+        let ctx = vec![("env".to_string(), "local".to_string())];
+        let r = rect(60, 20);
+        let running = reserved_rows(r, &plan_steps(1, false), &ctx);
+        let mut failed = plan_steps(1, true);
+        failed[1] = failed[1]
+            .clone()
+            .with_detail("Host key verification failed while reading from origin");
+        assert_eq!(reserved_rows(r, &failed, &ctx), running);
+        // The drawn error really does fit the fixed reserve at this width.
+        let sub_w = Columns::new(r, &failed).sub_w;
+        let drawn = wrap(failed[1].detail.as_deref().unwrap(), sub_w, usize::MAX);
+        assert!(drawn.len() <= ERROR_SUBLINE_RESERVE, "{drawn:?}");
+    }
+
+    /// An error longer than the fixed reserve still grows the reservation to
+    /// the number of rows it is drawn on, so the context block is not pushed
+    /// past the reserved area.
+    #[test]
+    fn an_error_longer_than_the_reserve_reserves_its_drawn_rows() {
+        let r = rect(60, 20);
+        let mut failed = plan_steps(1, true);
+        failed[1] = failed[1].clone().with_detail("word ".repeat(80));
+        let sub_w = Columns::new(r, &failed).sub_w;
+        let drawn = wrap(failed[1].detail.as_deref().unwrap(), sub_w, usize::MAX).len();
+        assert!(drawn > ERROR_SUBLINE_RESERVE);
+        assert_eq!(reserved_rows(r, &failed, &[]), 1 + failed.len() + drawn);
     }
 
     #[test]

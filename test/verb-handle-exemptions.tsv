@@ -86,6 +86,7 @@ AutopilotStatus	cli-only: reached by a thegn CLI verb straight over ControlClien
 ModelProxyStart	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
 ModelProxyStop	cli-only: reached by a thegn CLI verb straight over ControlClient; the compositor never calls it
 ApprovalsList	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it
+ApprovalsAnswer	device-only: the paired phone calls the HTTP route directly; the compositor has no device-bound HTTP identity projection
 ApprovalsRedeem	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it
 ApprovalsRequest	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it
 ApprovalsResolve	cli-only: reached by a thegn CLI verb or the Lead's MCP tool straight over ControlClient; the compositor never calls it

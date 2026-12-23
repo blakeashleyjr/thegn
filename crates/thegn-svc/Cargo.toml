@@ -53,7 +53,7 @@ notify = "9"
 # ACP client transport (newline-JSON over TCP) + request/reply plumbing.
 futures-util = "0.3.34"
 # Native provider exec transport (Sprites WSS PTY exec — see provider::SpritesProvider).
-tokio-tungstenite.workspace = true
+tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-webpki-roots"] }
 # The read-only IMAP inbox backend (inbox/imap.rs): implicit TLS, webpki roots.
 tokio-rustls.workspace = true
 webpki-roots.workspace = true

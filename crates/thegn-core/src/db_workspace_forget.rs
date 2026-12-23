@@ -288,7 +288,7 @@ impl Db {
             )?,
             hibernations: self.forget_count(
                 "SELECT COUNT(*) FROM worktree_hibernations
-                 WHERE repo_path=?1 OR worktree_path IN
+                 WHERE repo_path=?1 OR worktree_path=?1 OR worktree_path IN
                    (SELECT worktree FROM worktrees WHERE repo_path=?1)",
                 params![repo],
             )?,
@@ -399,7 +399,7 @@ impl Db {
             .execute("DELETE FROM pool_targets WHERE repo_path=?1", params![repo])?;
         self.conn().execute(
             "DELETE FROM worktree_hibernations
-             WHERE repo_path=?1 OR worktree_path IN
+             WHERE repo_path=?1 OR worktree_path=?1 OR worktree_path IN
                (SELECT worktree FROM worktrees WHERE repo_path=?1)",
             params![repo],
         )?;

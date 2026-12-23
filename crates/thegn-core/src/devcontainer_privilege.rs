@@ -159,16 +159,15 @@ pub fn requests_from_merged(
     }
     if let Some(mounts) = config.get("mounts").and_then(Value::as_array) {
         for mount in mounts {
-            if let Some(source) = mount_source(mount)
-                && protected_source(&source, sockets)
-            {
+            for source in mount_sources(mount) {
+                if !protected_source(&source, sockets) {
+                    continue;
+                }
                 let in_repo = repo
                     .and_then(|repo| repo.get("mounts"))
                     .and_then(Value::as_array)
                     .is_some_and(|mounts| {
-                        mounts
-                            .iter()
-                            .any(|m| mount_source(m).as_ref() == Some(&source))
+                        mounts.iter().any(|m| mount_sources(m).contains(&source))
                     });
                 let origin = if in_repo {
                     RequestOrigin::RepoFile
@@ -446,18 +445,30 @@ fn push_strings(value: Option<&Value>, mut push: impl FnMut(String)) {
     }
 }
 
-fn mount_source(mount: &Value) -> Option<PathBuf> {
-    if let Some(source) = mount.get("source").and_then(Value::as_str) {
-        return Some(PathBuf::from(source));
+fn mount_sources(mount: &Value) -> Vec<PathBuf> {
+    if let Some(object) = mount.as_object() {
+        let mut sources = Vec::new();
+        for key in ["source", "src", "Source", "Src"] {
+            if let Some(source) = object.get(key).and_then(Value::as_str) {
+                sources.push(PathBuf::from(source));
+            }
+        }
+        return sources;
     }
-    let value = mount.as_str()?;
+    let Some(value) = mount.as_str() else {
+        return Vec::new();
+    };
     // The engine's `--mount` parser lower-cases keys and trims fields, so
-    // `Source=` / ` src=` name the same host path.
-    value.split(',').find_map(|part| {
-        let (key, val) = part.split_once('=')?;
-        matches!(key.trim().to_ascii_lowercase().as_str(), "source" | "src")
-            .then(|| PathBuf::from(val.trim()))
-    })
+    // `Source=` / ` src=` name the same host path. Check every source-like
+    // field so a duplicate key cannot hide a protected path behind a safe one.
+    value
+        .split(',')
+        .filter_map(|part| {
+            let (key, val) = part.split_once('=')?;
+            matches!(key.trim().to_ascii_lowercase().as_str(), "source" | "src")
+                .then(|| PathBuf::from(val.trim()))
+        })
+        .collect()
 }
 
 /// Whether a host `source` equals, contains, or lies inside a protected path.
@@ -550,6 +561,26 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn merged_duplicate_or_alias_mount_sources_are_checked() {
+        let socket = PathBuf::from("/run/docker.sock");
+        for mount in [
+            json!("type=bind,source=/safe,source=/run/docker.sock,target=/s"),
+            json!("type=bind,src=/safe,source=/run/docker.sock,target=/s"),
+            json!({ "source": "/safe", "src": "/run/docker.sock", "target": "/s" }),
+            json!({ "src": "/run/docker.sock", "target": "/s" }),
+        ] {
+            let merged = json!({ "mergedConfiguration": { "mounts": [mount.clone()] } });
+            let requests = requests_from_merged(&merged, std::slice::from_ref(&socket)).unwrap();
+            assert!(
+                requests.iter().any(|(request, _)| {
+                    *request == PrivilegeRequest::EngineSocket(socket.clone())
+                }),
+                "{mount}: {requests:?}"
+            );
+        }
     }
 
     #[test]

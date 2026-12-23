@@ -1255,7 +1255,7 @@ async fn authed_with(
 }
 
 fn device_target_verb(verb: Verb) -> bool {
-    matches!(verb, Verb::Snapshot | Verb::Wait | Verb::SendInput)
+    matches!(verb, Verb::Snapshot | Verb::Wait | Verb::SendInput | Verb::ApprovalsAnswer)
 }
 
 fn device_refusal(
@@ -1398,6 +1398,11 @@ pub fn audit_lead_refusal(pairing_id: &str, label: &str, verb: Verb, target: &st
     emit_audit(pairing_id, label, verb, target, AuditOutcome::LeadConfined);
 }
 
+/// Audit a device-policy refusal decided by a handler after authentication.
+pub fn audit_device_refusal(pairing_id: &str, label: &str, verb: Verb, target: &str) {
+    emit_audit(pairing_id, label, verb, target, AuditOutcome::DevicePolicy);
+}
+
 /// Audit a Lead-confined call the daemon allowed after its own check (a
 /// `sessions.input` into a worker the Lead opened), on the same path.
 pub fn audit_lead_allowed(pairing_id: &str, label: &str, verb: Verb, target: &str) {
@@ -1529,6 +1534,17 @@ The code is read from this page's URL and is never sent anywhere but the pairing
   var code = frag("t");
   var go = document.getElementById("go");
   if (!code) { document.getElementById("nocode").hidden = false; go.disabled = true; return; }
+  // When this server also serves the browser client, hand the unspent code to
+  // it (same origin, fragment only) instead of redeeming here. No bundle (or
+  // `&manual=1`) leaves the manual token page below.
+  if (!frag("manual")) {
+    fetch("/", { method: "HEAD", cache: "no-store" }).then(function (r) {
+      var type = r.headers.get("content-type") || "";
+      if (r.ok && type.indexOf("text/html") === 0) {
+        location.replace("/#pair=" + encodeURIComponent(code));
+      }
+    }).catch(function () {});
+  }
   go.addEventListener("click", function () {
     go.disabled = true;
     document.getElementById("failed").hidden = true;

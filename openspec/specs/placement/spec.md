@@ -40,6 +40,31 @@ when apply/run exits with an ordinary already-exists error.
 - **THEN** the helper remains running, while a command that exceeds its
   deadline still has its process group terminated
 
+### Requirement: Kubernetes pod targets are safe resource operands
+
+A `k8s` placement SHALL accept the configured pod target as a bare pod name or
+in kubectl's `pod/<name>` or `pods/<name>` resource form and SHALL target the
+same pod across apply/run bring-up, readiness wait, deletion, exec, and
+port-forward. Deleting or forwarding SHALL pass a single `pod/<name>`
+resource operand, never a bare flag-like token, and bring-up SHALL reject an
+invalid pod name before passing a bare name to `kubectl run`.
+
+#### Scenario: Equivalent pod name and resource forms target the same pod across lifecycle and forwarding
+
+- **WHEN** a `k8s` environment configures its pod as `name`, `pod/name`, or
+  `pods/name`
+- **THEN** bring-up, the readiness wait, deletion, exec, and port-forward all
+  target that same pod, with deletion and forwarding using a single resource
+  operand
+
+#### Scenario: A flag-like pod name cannot inject a lifecycle option
+
+- **WHEN** a `k8s` pod target resolves to a flag-like name beginning with `-`,
+  such as `pod/--all` or `pods/--all`
+- **THEN** deletion and forwarding keep a single `pod/--all` resource operand
+  instead of a separate `--all` option, and image-driven bring-up rejects the
+  invalid name rather than passing it bare to `kubectl run`
+
 ### Requirement: Placement lifecycle diagnostics are redacted and inert
 
 thegn SHALL redact credential-bearing argument values, known credential shapes
@@ -631,6 +656,28 @@ toward that admission limit, matching Vercel's billing policy.
 
 - **WHEN** priced Vercel sessions in `stopping` bring hourly burn to the
   configured `max_hourly`
+- **THEN** a new sandbox is refused by the fleet budget
+
+### Requirement: machine0 fleet cost follows compute billing states
+
+Fleet cost SHALL report zero current hourly compute burn for machine0 VMs in
+`paused`, `suspend`, or `errored`, and those VMs SHALL NOT count as running or
+prevent admission under `[placement.fleet_budget.machine0].max_hourly` on their
+own. A machine0 VM in the transitional `stopping` or `suspending` state SHALL
+continue to count as hourly compute burn and SHALL count toward that admission
+limit, matching machine0's billing and start state machine.
+
+#### Scenario: Paused, suspended, and errored machine0 VMs do not block fleet admission
+
+- **WHEN** the fleet has only priced machine0 VMs in `paused`, `suspend`, or
+  `errored` and the fleet budget is otherwise available
+- **THEN** those rows contribute zero current compute burn and do not block a
+  new sandbox under `max_hourly`
+
+#### Scenario: Stopping and suspending machine0 VMs count toward fleet admission
+
+- **WHEN** priced machine0 VMs in `stopping` or `suspending` bring hourly burn
+  to the configured `max_hourly`
 - **THEN** a new sandbox is refused by the fleet budget
 
 ### Requirement: Partial fleet reads do not imply an idle fleet

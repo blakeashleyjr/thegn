@@ -8,10 +8,21 @@ busy laptop:
 target/tools/bx sync                                   # ship the tree
 target/tools/bx run 'cd gui && CARGO_BUILD_JOBS=8 cargo test'     # the lot
 target/tools/bx run 'just gui-test'                    # same, as a recipe
+just gui-lock-check                                    # fails if manifests/path crates changed without a lock update
+cd gui && cargo update --workspace                    # refresh the GUI lock after a dependency change
 ```
 
-The GUI is its own cargo workspace (`gui/`), outside `just ci`. The recipes
-below are additive and do not change the root gates.
+The GUI is its own Cargo workspace (`gui/`). Root `just lint` and `just ci`
+check GUI lock freshness with `just gui-lock-check`; renderer compilation and
+test execution remain separate in `just gui-test`.
+
+## One gate: `just gui-ci`
+
+Run the GUI aggregate gate on the Linux VM. It runs `gui-clippy`, `gui-test`,
+`gui-golden`, `gui-gpu-test`, the wasm type-check (`check-wasm.sh --no-build`),
+`cargo deny check`, and the Windows MSVC compile check. It is separate from
+`just ci` because `gui/` is its own Cargo workspace. The wasm size budget joins
+the gate in G8a.
 
 ## The layers
 
@@ -136,7 +147,8 @@ to this one, whose compiled-in path would point at the other tree's goldens.
 
 `thegn-gfx/tests/offscreen.rs` runs the real pipelines but **prints SKIPPED and
 passes when there is no adapter**; `THEGN_GFX_REQUIRE_ADAPTER=1` turns a missing
-adapter into a failure. The build box has no GPU, so use lavapipe (Mesa's
+adapter into a failure. The `gui-gpu-test` script is Linux only. The build box
+has no GPU, so use lavapipe (Mesa's
 software Vulkan), supplied by nix with no sudo and no system change:
 
 ```sh
@@ -146,10 +158,11 @@ target/tools/bx run 'just gui-gpu-test'          # = test/gui/gpu-test.sh
 The script builds `mesa` and `vulkan-loader` from the **repo's own nixpkgs pin**
 (`--inputs-from`; the registry's mesa wants a newer glibc than the test binaries
 link and fails with `GLIBC_2.44 not found`), points `VK_ICD_FILENAMES` at
-`lvp_icd.x86_64.json`, puts the loader on `LD_LIBRARY_PATH` for its own commands
-only, sets `THEGN_GFX_REQUIRE_ADAPTER=1` and runs the offscreen tests and the
-GPU-vs-CPU comparisons. Output (adapter name, per-scene deltas) is printed;
-comparison images land in `target/gui-shots/gpu-vs-cpu/`.
+`lvp_icd.<arch>.json` (`x86_64` or `aarch64`), puts the loader on
+`LD_LIBRARY_PATH` for its own commands only, sets `THEGN_GFX_REQUIRE_ADAPTER=1`
+and runs the offscreen tests and the GPU-vs-CPU comparisons. Output (adapter
+name, per-scene deltas) is printed; comparison images land in
+`target/gui-shots/gpu-vs-cpu/`.
 
 ### Layer 7: browser and wasm
 

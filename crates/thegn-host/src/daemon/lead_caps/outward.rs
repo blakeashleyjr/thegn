@@ -240,7 +240,7 @@ mod tests {
 
     async fn pending(svc: &DaemonService) -> Vec<Triple> {
         svc.with_db(|db| {
-            super::super::approvals::pending_with_ttl(db, thegn_core::util::now_ms(), 0, 50)
+            super::super::approvals::pending_with_ttl(db, thegn_core::util::now_ms(), 0, 50, None)
         })
         .await
         .unwrap()

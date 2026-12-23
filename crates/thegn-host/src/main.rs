@@ -69,6 +69,8 @@ mod gate_capture;
 mod gate_sandbox;
 mod heavy_slot;
 #[cfg(test)]
+mod session_structural_ratchet_tests;
+#[cfg(test)]
 mod tmp_root_ratchet_tests;
 // THE-505 process-source capture, wired through `config_startup`.
 mod config_capture;

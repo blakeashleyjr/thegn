@@ -179,12 +179,12 @@ reqwest = { version = "0.13", default-features = false, features = [
 # until reqwest moves its own requirement to 0.7.
 tower-http = { version = "0.6", default-features = false }
 # Native provider exec: PTY-over-WebSocket to a managed sandbox (Sprites WSS exec
-# API), so interactive panes need no vendor CLI. Uses the same ring-enabled
-# rustls and WebPKI roots configured by the shared reqwest client builders.
+# API), so interactive panes need no vendor CLI. The base entry has NO TLS so
+# portable crates (thegn-client) stay C-free and need no NDK for Android;
+# thegn-svc adds `connect` + `rustls-tls-webpki-roots` itself, the same
+# ring-enabled rustls and WebPKI roots the shared reqwest client builders use.
 tokio-tungstenite = { version = "0.29", default-features = false, features = [
-  "connect",
   "handshake",
-  "rustls-tls-webpki-roots",
 ] }
 # The read-only IMAP inbox client (thegn-svc inbox/imap.rs): implicit TLS
 # over the SAME rustls/ring stack tokio-tungstenite already pulls in. Both are
@@ -270,7 +270,6 @@ thegn-core = { path = "crates/thegn-core" }
 thegn-cas = { path = "crates/thegn-cas" }
 thegn-job-spec = { path = "crates/thegn-job-spec" }
 thegn-plugin-ui = { path = "crates/thegn-plugin-ui" }
-thegn-plugin-sdk = { path = "crates/thegn-plugin-sdk" }
 tg-kit = { path = "crates/tg-kit" }
 thegn-svc = { path = "crates/thegn-svc" }
 thegn-metrics = { path = "crates/thegn-metrics" }
@@ -279,7 +278,6 @@ thegn-sandbox-proto = { path = "crates/thegn-sandbox-proto" }
 thegn-proto = { path = "crates/thegn-proto" }
 thegn-ui-core = { path = "crates/thegn-ui-core" }
 thegn-term = { path = "crates/thegn-term" }
-thegn-client = { path = "crates/thegn-client" }
 thegn-proc = { path = "crates/thegn-proc" }
 # --- dev/bench tooling ---
 criterion = { version = "0.8", features = ["html_reports"] }

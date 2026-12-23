@@ -1601,12 +1601,28 @@ fn device_token_secs(cfg: &Config) -> (u64, u64) {
     )
 }
 
-fn configured_browser_bundle_dir(configured: &str) -> Result<Option<PathBuf>> {
-    if configured.trim().is_empty() {
-        return Ok(None);
-    }
-    let path = std::fs::canonicalize(configured)
-        .with_context(|| format!("serve.browser_bundle_dir cannot be opened: {configured}"))
+/// Environment variable the server image uses to supply its packaged browser
+/// bundle as a fallback: it applies only when `serve.browser_bundle_dir` is
+/// empty, so configuration (including the `off` disable value) always wins.
+const PACKAGED_BROWSER_BUNDLE_ENV: &str = "THEGN_SERVE_PACKAGED_BROWSER_BUNDLE_DIR";
+
+/// Pick the browser bundle directory: an explicit `serve.browser_bundle_dir`
+/// wins, `off` disables serving, and an empty value falls back to the packaged
+/// bundle (if any). Whichever path is selected must exist as a directory.
+fn configured_browser_bundle_dir(
+    configured: &str,
+    packaged: Option<&str>,
+) -> Result<Option<PathBuf>> {
+    let selected = match configured.trim() {
+        "" => match packaged.filter(|path| !path.trim().is_empty()) {
+            Some(path) => path,
+            None => return Ok(None),
+        },
+        value if value.eq_ignore_ascii_case("off") => return Ok(None),
+        _ => configured,
+    };
+    let path = std::fs::canonicalize(selected)
+        .with_context(|| format!("serve.browser_bundle_dir cannot be opened: {selected}"))
         .map_err(|error| error.context("thegn-refusal:browser-bundle-open"))?;
     let metadata = std::fs::metadata(&path)
         .with_context(|| format!("inspect serve.browser_bundle_dir: {}", path.display()))?;
@@ -1763,7 +1779,10 @@ async fn run(
         .map_err(anyhow::Error::msg)
         .context("invalid remote control transport")?;
     let browser_bundle_dir = if serve.is_some() {
-        configured_browser_bundle_dir(&cfg.serve.browser_bundle_dir)?
+        configured_browser_bundle_dir(
+            &cfg.serve.browser_bundle_dir,
+            std::env::var(PACKAGED_BROWSER_BUNDLE_ENV).ok().as_deref(),
+        )?
     } else {
         None
     };
@@ -3210,6 +3229,38 @@ mod tests {
         let db = Db::open().expect("isolated database");
         assert!(db.daemons().expect("daemon rows").is_empty());
         assert!(db.producer_leases().expect("producer leases").is_empty());
+    }
+
+    #[test]
+    fn browser_bundle_selection_prefers_config_and_honours_off() {
+        let packaged = tempfile::tempdir().unwrap();
+        let own = tempfile::tempdir().unwrap();
+        let packaged_str = packaged.path().to_str().unwrap();
+        let own_str = own.path().to_str().unwrap();
+        let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap();
+
+        // Default: nothing configured -> the packaged fallback is served.
+        assert_eq!(
+            super::configured_browser_bundle_dir("", Some(packaged_str)).unwrap(),
+            Some(canon(packaged.path()))
+        );
+        // No fallback supplied -> serving stays off.
+        assert_eq!(super::configured_browser_bundle_dir("", None).unwrap(), None);
+        // A configured directory beats the fallback.
+        assert_eq!(
+            super::configured_browser_bundle_dir(own_str, Some(packaged_str)).unwrap(),
+            Some(canon(own.path()))
+        );
+        // `off` disables serving even with a fallback.
+        assert_eq!(
+            super::configured_browser_bundle_dir("off", Some(packaged_str)).unwrap(),
+            None
+        );
+        // An invalid configured or packaged path refuses startup.
+        let missing = packaged.path().join("missing");
+        let missing_str = missing.to_str().unwrap();
+        assert!(super::configured_browser_bundle_dir(missing_str, Some(packaged_str)).is_err());
+        assert!(super::configured_browser_bundle_dir("", Some(missing_str)).is_err());
     }
 
     #[tokio::test]
