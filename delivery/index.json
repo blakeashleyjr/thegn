@@ -2801,6 +2801,19 @@
       "summary": "Daemon holds injected pane input during an unfinished attached-session draft; configured quiet release, bounded wait, and keystroke simulation are implemented, with Escape/Ctrl-C clearing deferred."
     },
     {
+      "change": "honour-explicit-model-credentials-none",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4103",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "An explicit model_credentials = \"none\" withholds host model keys and agent logins on every provider kind; an unset key keeps its existing grant.",
+      "delivered_at": "2026-12-23"
+    },
+    {
       "change": "ignore-thegn-metadata-when-pruning",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",

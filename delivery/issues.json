@@ -2784,6 +2784,13 @@
       "changes": [
         "gui-client-iroh-transport"
       ]
+    },
+    {
+      "issue": "THE-4103",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "honour-explicit-model-credentials-none"
+      ]
     }
   ]
 }
