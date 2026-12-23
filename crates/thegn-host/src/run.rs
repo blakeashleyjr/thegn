@@ -16895,12 +16895,18 @@ async fn event_loop<T: Terminal>(
                     std::time::Duration::from_secs(5),
                 );
             } else {
-                model.status = match outcome {
-                    crate::clipboard::CopyOutcome::Succeeded => "Copied to clipboard".into(),
-                    crate::clipboard::CopyOutcome::Failed => {
-                        "Clipboard copy failed (no helper completed)".into()
+                match outcome {
+                    crate::clipboard::CopyOutcome::Succeeded => {
+                        model.status = "Copied to clipboard".into();
                     }
-                };
+                    // No display (e.g. over ssh): the helper cannot work and
+                    // OSC 52 already went out, so a "failed" status would lie.
+                    crate::clipboard::CopyOutcome::Failed
+                        if !crate::clipboard::display_available() => {}
+                    crate::clipboard::CopyOutcome::Failed => {
+                        model.status = "Clipboard copy failed (no helper completed)".into();
+                    }
+                }
             }
             dirty = true;
         }
@@ -22702,11 +22708,15 @@ async fn event_loop<T: Terminal>(
                             );
                             match copy_result {
                                 Ok(()) => pending_copy = Some((osc52_admitted, copy_chars)),
-                                Err(error) => toasts.info_ttl(
-                                    format!("Clipboard copy failed: {error}"),
-                                    std::time::Instant::now(),
-                                    std::time::Duration::from_secs(5),
-                                ),
+                                Err(error) => {
+                                    // The refused copy superseded any in-flight one.
+                                    pending_copy = None;
+                                    toasts.info_ttl(
+                                        format!("Clipboard copy failed: {error}"),
+                                        std::time::Instant::now(),
+                                        std::time::Duration::from_secs(5),
+                                    );
+                                }
                             }
                         }
                     }
@@ -33765,11 +33775,15 @@ async fn event_loop<T: Terminal>(
                                             Ok(()) => {
                                                 pending_copy = Some((osc52_admitted, copy_chars));
                                             }
-                                            Err(error) => toasts.info_ttl(
-                                                format!("Clipboard copy failed: {error}"),
-                                                std::time::Instant::now(),
-                                                std::time::Duration::from_secs(5),
-                                            ),
+                                            Err(error) => {
+                                                // The refused copy superseded any in-flight one.
+                                                pending_copy = None;
+                                                toasts.info_ttl(
+                                                    format!("Clipboard copy failed: {error}"),
+                                                    std::time::Instant::now(),
+                                                    std::time::Duration::from_secs(5),
+                                                );
+                                            }
                                         }
                                     }
                                 }

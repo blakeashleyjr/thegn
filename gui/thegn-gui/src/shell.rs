@@ -1820,11 +1820,11 @@ impl Shell {
             // The worker posts the outcome notice; a missing or dead worker
             // is an error the user must see, not a silent drop.
             let written = self.clip_thread.as_ref().is_some_and(|t| t.write(text));
-            if !written {
-                self.app.notice = Some(clipboard::write_notice(
-                    Err("clipboard unavailable".into()),
-                    0,
-                ));
+            if let Some(notice) = clipboard::write_dispatch_notice(written) {
+                // Through the event loop so it takes the `UiEvent::Notice` path
+                // (dedupe reset, status-bar damage, toast) like a worker result.
+                // best-effort: the loop is gone only while exiting.
+                let _ = self.proxy.send_event(UserEvent::Notice(notice));
             }
         }
         #[cfg(target_arch = "wasm32")]

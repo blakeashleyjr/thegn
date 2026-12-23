@@ -76,6 +76,14 @@ impl ClipboardGate {
     }
 }
 
+/// The error notice for a write that never reached a live clipboard worker
+/// (`written` is whether the worker accepted it); `None` when it was queued
+/// and the worker will post the outcome itself.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub fn write_dispatch_notice(written: bool) -> Option<String> {
+    (!written).then(|| write_notice(Err("clipboard unavailable".into()), 0))
+}
+
 /// The notice for a finished clipboard write: success is only reported once
 /// the write has happened.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -126,7 +134,9 @@ mod native {
                                     id,
                                     result: Err(why),
                                 },
-                                Cmd::Write(_) => UserEvent::Notice(super::write_notice(Err(why), 0)),
+                                Cmd::Write(_) => {
+                                    UserEvent::Notice(super::write_notice(Err(why), 0))
+                                }
                             };
                             // best-effort: the loop is gone only while exiting.
                             let _ = proxy.send_event(ev);
@@ -174,6 +184,15 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_or_dead_worker_is_an_error_notice() {
+        assert_eq!(write_dispatch_notice(true), None);
+        assert_eq!(
+            write_dispatch_notice(false).as_deref(),
+            Some("copy failed: clipboard unavailable")
+        );
+    }
 
     #[test]
     fn write_notice_reports_failure_as_an_error() {

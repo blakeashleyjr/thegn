@@ -703,7 +703,11 @@ mod tests {
     fn copy_summary_table() {
         use HelperResult::{Failed, NoDisplay, Succeeded};
         let cases = [
-            (true, Succeeded, "Copied 5 chars (terminal + system clipboard)"),
+            (
+                true,
+                Succeeded,
+                "Copied 5 chars (terminal + system clipboard)",
+            ),
             (true, NoDisplay, "Copied 5 chars (terminal)"),
             (
                 true,
