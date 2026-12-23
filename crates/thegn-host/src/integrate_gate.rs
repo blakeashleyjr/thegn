@@ -262,8 +262,6 @@ fn probe(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args([
             "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
             "gc.auto=0",
             "-c",
             "maintenance.auto=false",
@@ -293,31 +291,38 @@ fn index_matches(root: &Path, oid: &str) -> Result<()> {
 /// undeclared inputs in the source checkout. Generated files belong in an
 /// explicitly configured output or cache root outside the worktree.
 fn verify_no_workspace_inputs(root: &Path) -> Result<()> {
-    // `ls-files --others` reads only the work tree and ignore rules. `git status`
-    // would also re-hash stat-dirty tracked files, running configured clean
-    // filters; the gate promises never to run filters outside materialization,
-    // and tracked content is verified separately by the snapshot check.
-    // Untracked, then ignored (`--others` alone hides ignored paths).
-    for extra in [
-        &["--exclude-standard"][..],
-        &["--ignored", "--exclude-standard"][..],
-    ] {
-        let mut args = vec!["ls-files", "-z", "--others"];
-        args.extend_from_slice(extra);
-        let found = probe(root, &args)?;
-        ensure!(
-            found.is_empty(),
-            "gate setup left untracked or ignored workspace inputs"
-        );
-    }
+    verify_no_workspace_inputs_with(root, probe)
+}
+
+fn verify_no_workspace_inputs_with(
+    root: &Path,
+    mut probe: impl FnMut(&Path, &[&str]) -> Result<Vec<u8>>,
+) -> Result<()> {
+    // `ls-files --others` reads only the work tree. `git status` would also
+    // re-hash stat-dirty tracked files, running configured clean filters; the
+    // gate promises never to run filters outside materialization, and tracked
+    // content is verified separately by the snapshot check.
+    // Without `--exclude-standard` no ignore rules apply, so one walk lists
+    // untracked and ignored paths together.
+    let found = probe(root, &["ls-files", "-z", "--others"])?;
+    ensure!(
+        found.is_empty(),
+        "gate setup left untracked or ignored workspace inputs"
+    );
     Ok(())
 }
 
 /// A pinned OID must mean its original object, not a mutable replacement ref.
 /// Keep this consistent for probes, preparation and fresh-index materialization.
+/// THE-225: the gate checkout is host-automatic Git in a candidate-derived
+/// worktree, so it never runs repository hooks (`worktree add` and
+/// `checkout` would otherwise fire `post-checkout` on the host, unsealed,
+/// and a relative `core.hooksPath` resolves inside the candidate tree).
 fn gate_git(root: &Path) -> std::process::Command {
     let mut command = util::git_cmd(root);
-    command.env("GIT_NO_REPLACE_OBJECTS", "1");
+    command
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .args(thegn_core::git_run::HOST_MUTATION_FENCE);
     command
 }
 
@@ -364,8 +369,9 @@ fn admit_config(bytes: &[u8]) -> Result<()> {
                 "sparse Git configuration is unsupported for gates"
             );
         }
-        // Gate materialization preserves operator-authorized Git filters, like
-        // configured setup/hooks. Cleanup's stricter no-filter policy is separate.
+        // Materialization preserves operator-authorized Git filters and
+        // configured setup/gate commands. Gate-owned Git still suppresses hooks
+        // through gate_git; cleanup's stricter no-filter policy is separate.
     }
     Ok(())
 }
@@ -916,7 +922,7 @@ impl Workspace {
                 ensure!(
                     gate_git_ok(
                         &wt,
-                        &["-c", "core.hooksPath=/dev/null", "clean", "-ffdx", "-q"]
+                        &["clean", "-ffdx", "-q"]
                     ),
                     "gate cleanup of untracked files failed; existing path retained"
                 );
@@ -1005,11 +1011,12 @@ impl Workspace {
                     // Retain the *entire* writing lease, not just the index.
                     // Set poison first so future reuse AND throwaway attempts
                     // cannot accumulate children with unknown wait ownership.
+                    const REASON: &str =
+                        "gate materialization wait ownership unknown; restart and inspect retained state";
                     poisoned.store(true, Ordering::Release);
+                    self.poison(REASON);
                     std::mem::forget((child, self, index));
-                    anyhow::bail!(
-                        "gate materialization wait ownership unknown; restart and inspect retained state"
-                    );
+                    anyhow::bail!("{REASON}");
                 }
             }
             if index.file.is_none() {
@@ -1298,6 +1305,7 @@ impl NativeWorkspace {
     fn command_for(&self, command: &str) -> Result<PreparedCommand> {
         self.verify()?;
         if let GateExec::Sealed(spec) = &self.exec {
+            std::fs::create_dir_all(&self.target).context("gate artifact directory unavailable")?;
             let common = self
                 .common
                 .as_deref()
@@ -1311,6 +1319,7 @@ impl NativeWorkspace {
                 command,
             );
         }
+        std::fs::create_dir_all(&self.target).context("gate artifact directory unavailable")?;
         let shell = thegn_core::util::shell();
         let direct = thegn_core::shellinv::direct_argv(command, &shell);
         let inner = direct

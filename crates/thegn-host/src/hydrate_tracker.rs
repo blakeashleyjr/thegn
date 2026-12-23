@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use termwiz::terminal::TerminalWaker;
@@ -121,10 +122,30 @@ fn tracker_load(rows: Result<usize, ()>, failure: Option<&str>) -> crate::panel:
 
 /// A refresh request waiting behind the currently admitted pass for one repo.
 struct RefreshRequest {
+    seq: u64,
     cwd: std::path::PathBuf,
     app_cfg: thegn_core::config::Config,
     waker: Option<TerminalWaker>,
     report: Option<RefreshReportTarget>,
+}
+
+fn next_refresh_seq() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Keep the newest request by arrival order; preserve a user report target
+/// when a newer background request replaces it.
+fn merge_refresh_request(previous: RefreshRequest, latest: RefreshRequest) -> RefreshRequest {
+    let (older, mut newer) = if previous.seq > latest.seq {
+        (latest, previous)
+    } else {
+        (previous, latest)
+    };
+    if newer.report.is_none() {
+        newer.report = older.report;
+    }
+    newer
 }
 
 #[derive(Clone)]
@@ -133,16 +154,46 @@ pub(crate) struct RefreshReportTarget {
     pub(crate) waker: TerminalWaker,
 }
 
-/// One active refresh per key, with only the newest overlapping request kept.
+/// One active refresh per resolved key, with only the newest overlapping
+/// request kept. Provisional keys (a cwd not yet resolved to its repository)
+/// alias into the active resolved slot once a worker resolves them.
+struct CoalescerState<R> {
+    pending: HashMap<String, Option<R>>,
+    aliases: HashMap<String, String>,
+}
+
 struct RefreshCoalescer<R> {
-    pending: Mutex<HashMap<String, Option<R>>>,
+    state: Mutex<CoalescerState<R>>,
+}
+
+enum RefreshRebind<R> {
+    Active { key: String, request: R },
+    Queued,
 }
 
 impl<R> RefreshCoalescer<R> {
     fn new() -> Self {
         Self {
-            pending: Mutex::new(HashMap::new()),
+            state: Mutex::new(CoalescerState {
+                pending: HashMap::new(),
+                aliases: HashMap::new(),
+            }),
         }
+    }
+
+    fn canonical_key(state: &CoalescerState<R>, key: &str) -> String {
+        state
+            .aliases
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| key.to_owned())
+    }
+
+    fn queue_slot(slot: &mut Option<R>, req: R, merge: impl FnOnce(R, R) -> R) {
+        *slot = Some(match slot.take() {
+            Some(previous) => merge(previous, req),
+            None => req,
+        });
     }
 
     #[cfg(test)]
@@ -151,40 +202,120 @@ impl<R> RefreshCoalescer<R> {
     }
 
     fn begin_with(&self, key: &str, req: R, merge: impl FnOnce(R, R) -> R) -> Option<R> {
-        let mut pending = self
-            .pending
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(slot) = pending.get_mut(key) {
-            if let Some(previous) = slot.take() {
-                *slot = Some(merge(previous, req));
-            } else {
-                *slot = Some(req);
-            }
+        let canonical = Self::canonical_key(&state, key);
+        if let Some(slot) = state.pending.get_mut(&canonical) {
+            Self::queue_slot(slot, req, merge);
             None
         } else {
-            pending.insert(key.to_owned(), None);
+            state.aliases.remove(key);
+            state.pending.insert(key.to_owned(), None);
             Some(req)
         }
     }
 
-    fn next(&self, key: &str) -> Option<R> {
-        let mut pending = self
-            .pending
+    /// Called by an admitted worker once it has resolved its repository root
+    /// off-loop. If another pass is already active for `resolved_key`, merge
+    /// this request (plus anything queued under the provisional key) into that
+    /// slot's pending request and report `Queued`; otherwise re-key this
+    /// worker's slot to `resolved_key` and keep the provisional key aliased to
+    /// it so later triggers from the same cwd join it.
+    fn rebind_or_queue(
+        &self,
+        provisional_key: &str,
+        resolved_key: &str,
+        request: R,
+        mut merge: impl FnMut(R, R) -> R,
+    ) -> RefreshRebind<R> {
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let request = pending.get_mut(key)?.take();
+        let old_canonical = Self::canonical_key(&state, provisional_key);
+        let resolved_canonical = Self::canonical_key(&state, resolved_key);
+        if resolved_canonical != old_canonical
+            && state.pending.contains_key(&resolved_canonical)
+        {
+            let existing_pending = state.pending.remove(&resolved_canonical).flatten();
+            let old_pending = state.pending.remove(&old_canonical).flatten();
+            for target in state.aliases.values_mut() {
+                if *target == old_canonical {
+                    *target = resolved_canonical.clone();
+                }
+            }
+            if provisional_key != resolved_canonical {
+                state
+                    .aliases
+                    .insert(provisional_key.to_owned(), resolved_canonical.clone());
+            }
+            if old_canonical != resolved_canonical && old_canonical != provisional_key {
+                state
+                    .aliases
+                    .insert(old_canonical, resolved_canonical.clone());
+            }
+            let mut incoming = request;
+            if let Some(queued) = old_pending {
+                incoming = merge(incoming, queued);
+            }
+            let pending = Some(match existing_pending {
+                Some(previous) => merge(previous, incoming),
+                None => incoming,
+            });
+            state.pending.insert(resolved_canonical, pending);
+            return RefreshRebind::Queued;
+        }
+        let old_pending = state.pending.remove(&old_canonical).flatten();
+        state.aliases.remove(resolved_key);
+        for target in state.aliases.values_mut() {
+            if *target == old_canonical {
+                *target = resolved_key.to_owned();
+            }
+        }
+        if old_canonical != resolved_key {
+            state.aliases.remove(&old_canonical);
+        }
+        state.pending.insert(resolved_key.to_owned(), old_pending);
+        if provisional_key != resolved_key {
+            state
+                .aliases
+                .insert(provisional_key.to_owned(), resolved_key.to_owned());
+        }
+        if old_canonical != resolved_key && old_canonical != provisional_key {
+            state
+                .aliases
+                .insert(old_canonical, resolved_key.to_owned());
+        }
+        RefreshRebind::Active {
+            key: resolved_key.to_owned(),
+            request,
+        }
+    }
+
+    fn next(&self, key: &str) -> Option<R> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let canonical = Self::canonical_key(&state, key);
+        let request = state.pending.get_mut(&canonical)?.take();
         if request.is_none() {
-            pending.remove(key);
+            state.pending.remove(&canonical);
+            state.aliases.retain(|_, target| target != &canonical);
         }
         request
     }
 
     fn abandon(&self, key: &str) {
-        self.pending
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(key);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let canonical = Self::canonical_key(&state, key);
+        state.pending.remove(&canonical);
+        state.aliases.retain(|_, target| target != &canonical);
     }
 }
 
@@ -239,10 +370,11 @@ pub(crate) fn spawn_issue_cache_refresh(
 }
 
 /// Request a user-visible or background refresh. Overlapping requests for the
-/// same worktree keep only the newest config/waker and share one admission slot.
-/// If admission is refused, cleanup also drops any request coalesced between
-/// `begin` and the refusal; those callers already received `Coalesced` and
-/// have no separate notification that their queued pass was discarded.
+/// same repository keep only the newest config/waker and share one admitted
+/// pass once the worker resolves the repository key off-loop. If admission is
+/// refused, cleanup also drops any request coalesced between `begin` and the
+/// refusal; those callers already received `Coalesced` and have no separate
+/// notification that their queued pass was discarded.
 pub(crate) fn request_issue_refresh(
     cwd: std::path::PathBuf,
     app_cfg: thegn_core::config::Config,
@@ -254,29 +386,48 @@ pub(crate) fn request_issue_refresh(
     // used to resolve provider context and worktree-local issue links.
     let key = issue_refresh_key(&cwd);
     let request = RefreshRequest {
+        seq: next_refresh_seq(),
         cwd,
         app_cfg,
         waker,
         report,
     };
-    let Some(first) = refresh_coalescer().begin_with(&key, request, |previous, mut latest| {
-        if latest.report.is_none() {
-            latest.report = previous.report;
-        }
-        latest
-    }) else {
+    let Some(first) =
+        refresh_coalescer().begin_with(&key, request, merge_refresh_request)
+    else {
         return RefreshStart::Coalesced;
     };
     let worker_key = key.clone();
     let admission = crate::sched::spawn_bg(move || {
-        let _guard = RefreshGuard {
+        let mut key = worker_key;
+        let mut guard = RefreshGuard {
             coalescer: refresh_coalescer(),
-            key: worker_key.clone(),
+            key: key.clone(),
+        };
+        // Resolve the repository identity off-loop before provider fetch,
+        // diff, or cache write, then coalesce under the resolved cache key.
+        let repo_root = resolve_refresh_repo_root(&first.cwd);
+        let resolved_key = repo_root.to_string_lossy().into_owned();
+        let first = match refresh_coalescer().rebind_or_queue(
+            &key,
+            &resolved_key,
+            first,
+            merge_refresh_request,
+        ) {
+            RefreshRebind::Queued => return,
+            RefreshRebind::Active {
+                key: active_key,
+                request,
+            } => {
+                key = active_key;
+                guard.key = key.clone();
+                request
+            }
         };
         let mut current = Some(first);
         while let Some(request) = current {
-            run_once(request);
-            current = refresh_coalescer().next(&worker_key);
+            run_once(request, &repo_root);
+            current = refresh_coalescer().next(&key);
         }
     });
     match admission {
@@ -288,15 +439,33 @@ pub(crate) fn request_issue_refresh(
     }
 }
 
+/// The loop-safe coalescing key for `cwd`. Computed on the caller's thread,
+/// which is normally the host event loop (handlers and ticks) and sometimes an
+/// already-blocking worker handler, so it must neither spawn git nor block. It
+/// peeks the memo once and, on a miss, answers only from the pure `.git` file
+/// reader (`repo::main_worktree_from_files`), which never runs git. A path that
+/// reader cannot resolve (no `.git`, a repo subdirectory, an unresolved `.git`
+/// layout) keys on itself; the worker resolves the repository root off-loop
+/// and rebinds/coalesces the request under that resolved cache key before any
+/// provider fetch, diff, or cache write.
 fn issue_refresh_key(cwd: &std::path::Path) -> String {
-    thegn_core::repo::main_worktree(cwd)
-        .unwrap_or_else(|| cwd.to_path_buf())
+    let root = match thegn_core::repo::main_worktree_memoised(cwd) {
+        Some(answer) => answer,
+        None => thegn_core::repo::main_worktree_from_files(cwd),
+    };
+    root.unwrap_or_else(|| cwd.to_path_buf())
         .to_string_lossy()
         .into_owned()
 }
 
-fn run_once(request: RefreshRequest) {
+/// Resolve the repository root on the blocking worker that owns the refresh.
+fn resolve_refresh_repo_root(cwd: &std::path::Path) -> std::path::PathBuf {
+    thegn_core::repo::main_worktree(cwd).unwrap_or_else(|| cwd.to_path_buf())
+}
+
+fn run_once(request: RefreshRequest, repo_root: &std::path::Path) {
     let RefreshRequest {
+        seq: _,
         cwd,
         app_cfg,
         waker,
@@ -311,6 +480,7 @@ fn run_once(request: RefreshRequest) {
         RefreshSite::Ui,
         report.as_ref(),
         &ListMemo::default(),
+        Some(repo_root),
     );
 }
 
@@ -328,7 +498,7 @@ pub(crate) enum RefreshSite {
     Daemon,
 }
 
-/// What one [`refresh_repo`] pass did.
+/// What one `refresh_repo` pass did.
 #[allow(
     dead_code,
     reason = "the daemon tracker tick drives it once the b161 lane 5 owner arms it"
@@ -404,7 +574,7 @@ pub(crate) struct ProviderListResult {
 }
 
 /// Per-tick memo of list results, keyed by account name + provider + a digest
-/// of the account's config entry + the filter (see [`list_memo_key`]). The
+/// of the account's config entry + the filter (see `list_memo_key`). The
 /// daemon tick shares one across every repo it refreshes, so N repos sharing a
 /// tracker account make one list call per tick instead of N. Errors are
 /// memoized too: one failing account is not retried once per repo.
@@ -524,7 +694,7 @@ pub(crate) fn should_fetch(site: RefreshSite, daemon_covers: bool) -> bool {
 /// A `Ui` pass yields while the daemon holds the tracker lease and refreshes
 /// this cache key (the repo's main checkout): it fetches nothing, wakes the
 /// loop so the hydration pass re-reads the cache (`populate_tracker`), and
-/// returns [`RefreshSummary::YIELDED`].
+/// returns `RefreshSummary::YIELDED`.
 #[allow(
     dead_code,
     reason = "the daemon tracker tick drives it once the b161 lane 5 owner arms it"
@@ -535,10 +705,10 @@ pub(crate) fn refresh_repo(
     waker: Option<&TerminalWaker>,
     site: RefreshSite,
 ) -> RefreshSummary {
-    refresh_repo_inner(cwd, app_cfg, waker, site, None, &ListMemo::default())
+    refresh_repo_inner(cwd, app_cfg, waker, site, None, &ListMemo::default(), None)
 }
 
-/// [`refresh_repo`] sharing a caller-owned [`ListMemo`]: the daemon tick
+/// `refresh_repo` sharing a caller-owned `ListMemo`: the daemon tick
 /// passes one memo for every repo it refreshes, so an account shared by N
 /// repos is listed once per tick. The cache diff and emit stay per repo.
 pub(crate) fn refresh_repo_memo(
@@ -547,7 +717,7 @@ pub(crate) fn refresh_repo_memo(
     site: RefreshSite,
     memo: &ListMemo,
 ) -> RefreshSummary {
-    refresh_repo_inner(cwd, app_cfg, None, site, None, memo)
+    refresh_repo_inner(cwd, app_cfg, None, site, None, memo, None)
 }
 
 fn refresh_repo_inner(
@@ -557,6 +727,7 @@ fn refresh_repo_inner(
     site: RefreshSite,
     report: Option<&RefreshReportTarget>,
     memo: &ListMemo,
+    resolved_repo_root: Option<&std::path::Path>,
 ) -> RefreshSummary {
     use thegn_core::issue::IssueFilter;
     use thegn_svc::issue::IssueRouter;
@@ -580,7 +751,10 @@ fn refresh_repo_inner(
         }
         return summary;
     }
-    let repo_root = thegn_core::repo::main_worktree(&cwd).unwrap_or_else(|| cwd.clone());
+    let repo_root = match resolved_repo_root {
+        Some(root) => root.to_path_buf(),
+        None => thegn_core::repo::main_worktree(&cwd).unwrap_or_else(|| cwd.clone()),
+    };
     let cfg = app_cfg.repo_issues(Some(&repo_root));
     // Only the background producer yields; an explicit refresh (report set) runs as before.
     let yield_to_daemon = site == RefreshSite::Ui
@@ -1233,10 +1407,11 @@ fn provider_scope_names(provider: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BusyRetry, MAX_REPORT_ENTRY_CHARS, RefreshCoalescer, RefreshGuard, account_qualified,
-        format_refresh_report, issue_refresh_key, move_on_merge_failure_message,
-        overdue_notifications, overdue_notifications_now, partial_cache_entry, populate_tracker,
-        prepare_tracker_toast_message, record_tracker_failure, safe_report_text, shared_issue_ids,
+        BusyRetry, MAX_REPORT_ENTRY_CHARS, RefreshCoalescer, RefreshGuard, RefreshRebind,
+        account_qualified, format_refresh_report, issue_refresh_key,
+        move_on_merge_failure_message, overdue_notifications, overdue_notifications_now,
+        partial_cache_entry, populate_tracker, prepare_tracker_toast_message,
+        record_tracker_failure, resolve_refresh_repo_root, safe_report_text, shared_issue_ids,
         tracker_failures, tracker_load,
     };
     use super::{RefreshSite, RefreshSummary, should_fetch};
@@ -1345,6 +1520,127 @@ mod tests {
         assert_eq!(issue_refresh_key(&worktrees[2]), root_key);
     }
 
+    /// `issue_refresh_key` runs on the event loop for every issue refresh
+    /// trigger. A directory with no `.git` (a terminal tab's process-cwd
+    /// fallback) cannot be fingerprinted, so `repo::main_worktree` never
+    /// memoises it and spawned `git rev-parse` on every call.
+    #[test]
+    fn issue_refresh_key_never_spawns_git_for_an_unfingerprintable_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("not-a-repo");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(thegn_core::git_memo::fingerprint(&plain).is_none());
+        let before = thegn_core::util::core_git_spawn_count();
+        for _ in 0..3 {
+            assert_eq!(issue_refresh_key(&plain), plain.to_string_lossy());
+        }
+        assert_eq!(
+            thegn_core::util::core_git_spawn_count() - before,
+            0,
+            "the loop-side refresh key must not spawn git"
+        );
+    }
+
+    /// A fingerprintable `.git` layout the pure file reader rejects (an empty
+    /// `.git` directory, or a `.git` file pointing at a missing git dir) used
+    /// to fall through to `repo::main_worktree`'s blocking `git rev-parse`
+    /// fallback. The spawn counter is process-global, so this exact delta is
+    /// meaningful under per-process nextest execution.
+    #[test]
+    fn issue_refresh_key_never_spawns_git_for_an_unresolved_fingerprintable_dot_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty_git = dir.path().join("empty-dot-git");
+        std::fs::create_dir_all(empty_git.join(".git")).unwrap();
+        let dangling = dir.path().join("dangling-worktree");
+        std::fs::create_dir_all(&dangling).unwrap();
+        std::fs::write(dangling.join(".git"), "gitdir: missing-gitdir\n").unwrap();
+        for path in [&empty_git, &dangling] {
+            assert!(
+                thegn_core::git_memo::fingerprint(path).is_some(),
+                "fixture must be fingerprintable so the old guard took the git fallback"
+            );
+            let before = thegn_core::util::core_git_spawn_count();
+            for _ in 0..3 {
+                assert_eq!(issue_refresh_key(path), path.to_string_lossy());
+            }
+            assert_eq!(
+                thegn_core::util::core_git_spawn_count() - before,
+                0,
+                "the loop-side refresh key must not spawn git for an unresolved .git layout"
+            );
+        }
+    }
+
+    /// A repository root and a nested cwd key differently on the loop (no
+    /// blocking resolution there), but the worker resolves both to the same
+    /// repository root off-loop and coalesces them into one admission slot
+    /// before provider fetch/diff/write.
+    #[test]
+    fn nested_cwd_coalesces_into_its_repository_slot_after_resolution() {
+        let repo = crate::repo_issues::test_support::git_repo();
+        let nested = repo.path().join("src");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let root_key = issue_refresh_key(repo.path());
+        let nested_key = issue_refresh_key(&nested);
+        assert_ne!(nested_key, root_key, "the nested cwd resolves off-loop");
+        let resolved = resolve_refresh_repo_root(&nested);
+        assert_eq!(resolved.to_string_lossy(), root_key);
+
+        let coalescer = RefreshCoalescer::new();
+        assert!(coalescer.begin(&root_key, 'R').is_some());
+        // The nested request is provisionally admitted under its cwd key, then
+        // its worker resolves the repo and merges into the active repo slot.
+        assert!(coalescer.begin(&nested_key, 'N').is_some());
+        match coalescer.rebind_or_queue(&nested_key, &root_key, 'N', |_, latest| latest) {
+            RefreshRebind::Queued => {}
+            RefreshRebind::Active { .. } => {
+                panic!("nested request must queue behind the active repository pass")
+            }
+        }
+        // A later trigger from the nested cwd aliases into the same repo slot
+        // and replaces the queued request instead of taking another slot.
+        assert!(coalescer.begin(&nested_key, 'L').is_none());
+        assert_eq!(coalescer.next(&root_key), Some('L'));
+        assert_eq!(coalescer.next(&root_key), None);
+        assert_eq!(coalescer.next(&nested_key), None);
+    }
+
+    #[test]
+    fn rebind_merge_preserves_pending_user_report_target() {
+        let coalescer = RefreshCoalescer::new();
+        assert_eq!(
+            coalescer.begin("repo", ("active", None)),
+            Some(("active", None))
+        );
+        assert!(
+            coalescer
+                .begin_with(
+                    "repo",
+                    ("user", Some("report")),
+                    |previous: (&str, Option<&str>), latest: (&str, Option<&str>)| {
+                        (latest.0, latest.1.or(previous.1))
+                    },
+                )
+                .is_none()
+        );
+        assert!(coalescer.begin("repo/src", ("nested", None)).is_some());
+        match coalescer.rebind_or_queue(
+            "repo/src",
+            "repo",
+            ("nested", None),
+            |previous: (&str, Option<&str>), latest: (&str, Option<&str>)| {
+                (latest.0, latest.1.or(previous.1))
+            },
+        ) {
+            RefreshRebind::Queued => {}
+            RefreshRebind::Active { .. } => panic!("nested request must queue"),
+        }
+        assert_eq!(coalescer.next("repo"), Some(("nested", Some("report"))));
+        assert_eq!(coalescer.next("repo"), None);
+        assert_eq!(coalescer.next("repo/src"), None);
+    }
+
     #[test]
     fn shared_issue_ids_covers_ok_and_partial_accounts() {
         use super::{ListOutcome, ProviderListResult};
@@ -1436,6 +1732,26 @@ mod tests {
                 list_memo_key(&gh, &f("o/a"), Path::new("/repo/a")),
                 list_memo_key(&gh, &f("o/b"), Path::new("/repo/b"))
             );
+        }
+
+        #[test]
+        fn repo_scope_does_not_split_linear_jira_or_kaneo_keys() {
+            let f = |r: &str| IssueFilter {
+                repo: Some(r.into()),
+                ..IssueFilter::default()
+            };
+            for provider in [
+                IssueProviderKind::Linear,
+                IssueProviderKind::Jira,
+                IssueProviderKind::Kaneo,
+            ] {
+                let account = account(provider.as_str(), provider);
+                assert_eq!(
+                    list_memo_key(&account, &f("o/a"), Path::new("/repo/a")),
+                    list_memo_key(&account, &f("o/b"), Path::new("/repo/b")),
+                    "tracker list results are account scoped, not repo scoped"
+                );
+            }
         }
 
         fn keyed(

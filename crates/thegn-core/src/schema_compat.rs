@@ -144,7 +144,12 @@ impl RootSchema {
             .into_generator()
             .into_root_schema_for::<T>()
             .to_value();
-        let mut fields = generated.as_object().cloned().expect("root schema object");
+        // `to_value` already hands us an owned tree: destructure it rather
+        // than deep-cloning the whole generated schema (every definition of a
+        // type as large as `Config`) just to take ownership of its map.
+        let Value::Object(mut fields) = generated else {
+            panic!("root schema object");
+        };
         let definitions = fields
             .remove("definitions")
             .map(serde_json::from_value)
@@ -157,5 +162,47 @@ impl RootSchema {
             schema,
             definitions,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(schemars::JsonSchema)]
+    #[allow(dead_code)]
+    struct Inner {
+        limit: u8,
+    }
+
+    #[derive(schemars::JsonSchema)]
+    #[allow(dead_code)]
+    struct Outer {
+        name: String,
+        inner: Inner,
+    }
+
+    /// `for_type` takes ownership of the generated tree instead of cloning
+    /// it; the split into root fields and `definitions` must be unchanged.
+    #[test]
+    fn for_type_splits_root_fields_from_definitions() {
+        let root = RootSchema::for_type::<Outer>();
+        let object = root.schema.object.as_ref().expect("root has properties");
+        assert!(object.properties.contains_key("name"));
+        let inner = object.properties.get("inner").expect("inner property");
+        let Schema::Object(inner) = inner else {
+            panic!("inner is a schema object");
+        };
+        let reference = inner.reference.as_deref().expect("inner is a $ref");
+        let name = reference.rsplit('/').next().expect("ref has a name");
+        let Some(Schema::Object(def)) = root.definitions.get(name) else {
+            panic!("definition {name} resolved from {reference}");
+        };
+        let limit = def.object.as_ref().expect("Inner has properties");
+        assert!(limit.properties.contains_key("limit"));
+        assert!(
+            !root.schema.extensions.contains_key("definitions"),
+            "definitions must be lifted out of the root fields"
+        );
     }
 }

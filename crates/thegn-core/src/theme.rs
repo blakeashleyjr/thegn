@@ -46,6 +46,7 @@ mod tests {
         for (name, letter, symbol) in [
             ("\u{1b}[31mevil", "?", "•"),
             ("\u{7f}agent", "?", "•"),
+            ("\u{600}agent", "?", "•"),
             ("\u{200b}agent", "?", "•"),
             ("\u{301}agent", "?", "•"),
             ("\u{4e00}agent", "?", "•"),

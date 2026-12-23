@@ -14,9 +14,9 @@
 # registry discovery rejects a symlinked socket and accepts a same-user socket.
 # `snapshot/fs_tests.rs` has whole-file `#![cfg(unix)]` because its tests rely
 # on Unix symlink and permission semantics.
-# voice.rs: only a `#[cfg(unix)]` test inside its `#[cfg(test)]` module; it writes
-# an executable fake `hex` script (`PermissionsExt::set_mode`), which has no
-# cross-platform equivalent. No production voice logic is cfg'd.
+# voice.rs: only `#[cfg(unix)]` tests inside its `#[cfg(test)]` module; they write
+# an executable fake `hex` script (`PermissionsExt::set_mode`) or build raw-byte
+# paths (`OsStrExt`), which have no cross-platform equivalent. No production voice logic is cfg'd.
 # Prefer a compile-time `cfg!()` early return wherever an OS-specific runtime
 # dependency (such as `/proc`) is required; Wine maps `/` to `Z:`, so filesystem
 # probes can succeed on Windows even though the API is unavailable.
@@ -120,3 +120,7 @@ git/submodule.rs
 # TEST-ONLY cfg (fint-12 lane merge): the wedged-master hygiene regression
 # fakes ssh with an executable /bin/sh script; production code is platform-free.
 host/retry.rs
+# log/tail.rs: TEST-ONLY `#[cfg(unix)]` filesystem fixtures (FIFO via libc::mkfifo,
+# symlinked device and private-file leaves) for the tail follower; production opens
+# through thegn_core::fsperm and carries no platform cfg.
+log/tail.rs

@@ -122,6 +122,13 @@ unbound worktree is pinned to `pipeline` when that environment exists.
 - **THEN** the transport and the daemon's own re-check refuse it naming the
   field, as they refuse `agent.fork`, before any launch resolution or spawn
 
+#### Scenario: A Lead-confined open cannot add per-launch permissions
+
+- **WHEN** a Lead-confined `sessions.open` request sets a non-empty
+  `agent.permissions` list
+- **THEN** the transport and the daemon's own re-check refuse it naming
+  `permissions`, before any launch resolution or spawn
+
 #### Scenario: Malformed dispatch identity is refused before launch
 
 - **WHEN** a caller supplies a malformed issue identity
@@ -365,9 +372,11 @@ file collision checks against an active sibling. A collision can only be
 waived through the separate authorized scope-override path; the frontmatter
 value itself is descriptive metadata and grants no authority. Frontmatter
 supports full-line `#` comments and trailing comments after a closed inline
-list (for example, `files: [src/a.rs] # core`). Hash characters remain literal
-in block-list items and scalar values, including paths such as
-`docs/Release #1.md`.
+list (for example, `files: [src/a.rs] # core`). Hash and bracket characters
+remain literal in inline-list items, block-list items and scalar values,
+including paths such as `docs/Release [2026] #1.md`. An inline list whose
+closing `]` is ambiguous or is followed by non-comment text MUST be refused
+rather than silently truncating its paths.
 
 #### Scenario: A worker names an active sibling in `overlaps:`
 
@@ -787,6 +796,14 @@ If a chart reaches the supervisor without explicit config validation, a
 the parent stage and report the missing task entries as a configuration error,
 regardless of `validate_on_exit`.
 
+If a chart reaches the supervisor without explicit config validation, an
+unrecognised entry in a stage's `requires` or in
+`pipeline.supervisor.land_requires` SHALL refuse the transition with a
+configuration error naming the gate and the unknown entry, rather than
+dropping the entry (making an unreadable gate no gate) or widening it to every
+known requirement (authorizing a fact that was never established). An
+explicitly empty gate remains an ungated transition.
+
 #### Scenario: A runtime empty validation list is reported as configuration
 
 - **WHEN** a stage requires `validation:green` but its parent stage has no
@@ -794,6 +811,15 @@ regardless of `validate_on_exit`.
 - **THEN** the supervisor names the parent stage and empty `validate` list
   instead of describing an incomplete handoff or suggesting that validation
   be enabled without any tasks to run
+
+#### Scenario: An unknown requirement at runtime refuses the transition
+
+- **WHEN** a chart loaded without explicit config validation names an entry
+  outside the closed requirement vocabulary in `requires` or `land_requires`,
+  even if every known requirement is satisfied
+- **THEN** the supervisor escalates with a configuration diagnostic naming the
+  gate and the unknown entry and does not advance or enqueue the lane; an
+  explicitly empty gate still authorizes an ungated transition
 
 #### Scenario: A misspelled requirement is refused with the known values
 

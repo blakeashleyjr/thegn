@@ -647,7 +647,7 @@ impl EnvProviderConfig {
             let exe = crate::util::self_exe_str();
             return vec![exe, "vps-ssh".into(), "{id}".into(), "--".into()];
         }
-        if self.provider.trim() == "machine0" {
+        if kind == EnvProviderKind::Machine0 {
             // machine0 reaches its VM over ssh (MCP control plane, ssh data
             // plane) — the same self-bridge role `vps-ssh` plays, but IP + ssh
             // user are resolved via the machine0 provider (`vm_get`), not the VPS
@@ -1563,6 +1563,17 @@ mod tests {
         .control_command_template();
         assert_eq!(tpl.get(1).map(String::as_str), Some("machine0-ssh"));
         assert_eq!(tpl.last().map(String::as_str), Some("--"));
+        // Provider spellings parse case-insensitively, so the bridge selection
+        // must use the parsed kind rather than matching the raw string.
+        let uppercase = EnvProviderConfig {
+            api_version: None,
+            provider: "MACHINE0".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            uppercase.control_command_template().get(1).map(String::as_str),
+            Some("machine0-ssh")
+        );
         // The NixOS provision_flake + a non-mosh transport participate in is_default().
         let e = EnvProviderConfig {
             api_version: None,

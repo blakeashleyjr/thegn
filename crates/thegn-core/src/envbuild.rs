@@ -263,36 +263,52 @@ pub(crate) fn build_env_placement(
                 RemoteTransport::Ssh => TransportKind::Ssh,
                 RemoteTransport::Mosh => TransportKind::Mosh,
             };
-            let (host, port, forward_agent) = if !envc.ssh.host.trim().is_empty() {
-                let port = if envc.ssh.port == 0 {
-                    22
-                } else {
-                    envc.ssh.port
-                };
-                (
-                    envc.ssh.host.trim().to_string(),
-                    port,
-                    envc.ssh.forward_agent,
-                )
-            } else if let Some(t) = loc.ssh() {
-                (t.host.clone(), t.port, t.forward_agent)
-            } else {
-                (
-                    sb.remote.host.clone(),
-                    sb.remote.port,
-                    sb.remote.forward_agent,
-                )
-            };
-            Placement::Ssh(SshPlacement {
-                host,
-                port,
-                forward_agent,
+            let mut placement = SshPlacement {
+                host: String::new(),
+                port: 22,
+                forward_agent: false,
                 kind,
                 ssh_config: opt(&envc.ssh.ssh_config),
                 jump_host: opt(&envc.ssh.jump_host),
                 identity: opt(&envc.ssh.identity),
                 extra_args: envc.ssh.extra_args.clone(),
-            })
+            };
+            if !envc.ssh.host.trim().is_empty() {
+                placement.host = envc.ssh.host.trim().to_string();
+                placement.port = if envc.ssh.port == 0 {
+                    22
+                } else {
+                    envc.ssh.port
+                };
+                placement.forward_agent = envc.ssh.forward_agent;
+            } else if let Some(t) = loc.ssh() {
+                // Falling back to the worktree's own target must keep the
+                // knobs that make it reachable (`-F`/`-J`/`-i`, extra args),
+                // as `placement_from_loc` does: control-plane reads for this
+                // worktree use them via `SshTarget::ssh_base`, so dropping
+                // them leaves panes unable to reach the same host. A knob set
+                // on the env itself still wins.
+                placement.host = t.host.clone();
+                placement.port = t.port;
+                placement.forward_agent = t.forward_agent;
+                if placement.ssh_config.is_none() {
+                    placement.ssh_config = t.ssh_config.clone();
+                }
+                if placement.jump_host.is_none() {
+                    placement.jump_host = t.jump_host.clone();
+                }
+                if placement.identity.is_none() {
+                    placement.identity = t.identity.clone();
+                }
+                if placement.extra_args.is_empty() {
+                    placement.extra_args = t.extra_args.clone();
+                }
+            } else {
+                placement.host = sb.remote.host.clone();
+                placement.port = sb.remote.port;
+                placement.forward_agent = sb.remote.forward_agent;
+            }
+            Placement::Ssh(placement)
         }
         PlacementMode::K8s => Placement::K8s(K8sPlacement {
             kubectl: opt(&envc.k8s.kubectl).unwrap_or_else(|| "kubectl".to_string()),
@@ -575,6 +591,52 @@ exec_command = ["sh", "-lc", "echo unsafe"]
         assert!(matches!(&placement, Placement::AgentOnly { .. }));
         assert!(placement.transport_refusal().is_some());
         assert!(placement.interactive_argv(&["sh".into()]).is_empty());
+    }
+
+    #[test]
+    fn ssh_env_without_host_keeps_the_worktree_targets_ssh_knobs() {
+        use crate::config::{EnvConfig, PlacementMode};
+        use crate::remote::SshTarget;
+        let mut target = SshTarget::plain("build-host-1".into(), 2222, true);
+        target.ssh_config = Some("/vm/ssh_config".into());
+        target.jump_host = Some("bastion".into());
+        target.identity = Some("/vm/key".into());
+        target.extra_args = vec!["-oBatchMode=yes".into()];
+        let loc = GitLoc::Remote {
+            ssh: target,
+            path: "/srv/repo/dev".into(),
+        };
+        let mut envc = EnvConfig {
+            placement: PlacementMode::Ssh,
+            ..Default::default()
+        };
+        let sb = crate::config::SandboxConfig::default();
+        let wt = Path::new("/srv/repo/dev");
+        let build = |envc: &EnvConfig| match build_env_placement(
+            "remote",
+            envc,
+            &sb,
+            &loc,
+            wt,
+            Path::new("/srv/repo"),
+        ) {
+            Placement::Ssh(ssh) => ssh,
+            other => panic!("ssh placement expected, got {other:?}"),
+        };
+        let ssh = build(&envc);
+        assert_eq!(ssh.host, "build-host-1");
+        assert_eq!(ssh.port, 2222);
+        assert!(ssh.forward_agent);
+        assert_eq!(ssh.ssh_config.as_deref(), Some("/vm/ssh_config"));
+        assert_eq!(ssh.jump_host.as_deref(), Some("bastion"));
+        assert_eq!(ssh.identity.as_deref(), Some("/vm/key"));
+        assert_eq!(ssh.extra_args, vec!["-oBatchMode=yes".to_string()]);
+
+        // A knob set on the env itself still wins over the target's.
+        envc.ssh.identity = "/env/key".into();
+        let ssh = build(&envc);
+        assert_eq!(ssh.identity.as_deref(), Some("/env/key"));
+        assert_eq!(ssh.jump_host.as_deref(), Some("bastion"));
     }
 
     #[test]

@@ -198,6 +198,21 @@ the provider returns malformed rows it SHALL emit an error object containing
 - **THEN** stdout contains a JSON error object with `discarded_rows` and the
   command exits 0
 
+### Requirement: Provider response diagnostics are value-free
+
+CI provider error diagnostics SHALL NOT interpolate raw provider response
+values. When a provider detail response has a missing, non-numeric, or otherwise
+invalid identifier or required field, the provider SHALL return a value-free
+malformed-response diagnostic so configured token material cannot appear in
+error text or logs.
+
+#### Scenario: Malformed provider detail identifier
+
+- **WHEN** a GitHub or GitLab detail response carries a non-numeric identifier
+  value
+- **THEN** the provider returns a malformed-response error without the raw
+  identifier value
+
 ### Requirement: Daemon CI run reads keep the shared run cache whole
 
 The daemon `ci.runs` route SHALL ask the provider for at least `[ci] max_runs`
@@ -230,7 +245,10 @@ it MUST resolve run detail before the cache lookup; failed or incomplete
 identity resolution is a cache miss, and the detail and log fetch MUST use the
 same provider and context snapshot. A cache miss for an in-flight or uncached
 job MAY fall through to a live provider fetch on the TUI/CLI paths; retention
-MUST evict oldest-run logs per worktree so the table stays bounded.
+MUST evict oldest-run logs per worktree so the table stays bounded. Completed
+ingestion state SHALL be scoped to the worktree's provider context and
+invalidated when a context switch purges its cached logs, so one provider
+context never suppresses ingestion for another or for an unknown context.
 
 #### Scenario: A run fails and its log is cached once
 
@@ -251,6 +269,13 @@ MUST evict oldest-run logs per worktree so the table stays bounded.
 - **WHEN** logs for more than `log_cache_runs` failed runs of one worktree
   have been cached
 - **THEN** the oldest runs' log rows are evicted on write
+
+#### Scenario: A provider-context switch reopens completed ingestion
+
+- **WHEN** a failed run's logs were fully ingested under one provider context
+  and a later run-cache write for a different context purges those logs
+- **THEN** a subsequent refresh fetches and caches the failing job logs under
+  the new context, including when the context later switches back
 
 ### Requirement: CI detail log drills report bounded results honestly
 
@@ -386,6 +411,20 @@ indication that lines were redacted and/or the tail truncated.
 - **THEN** it does so via the redaction chokepoint (pinned by a test that no
   other writer exists)
 
+#### Scenario: An escaped quote does not end a quoted credential
+
+- **WHEN** a fetched log contains a quoted credential assignment whose value
+  includes a backslash-escaped quote delimiter
+- **THEN** batch and streaming redaction mask the value through the unescaped
+  closing quote, leaving no suffix in cached or served text
+
+#### Scenario: Quoted credential state spans successive assignments on one line
+
+- **WHEN** a streamed line closes one quoted credential assignment and opens
+  another that continues on the next line
+- **THEN** the continuation is redacted before tail eviction, so evicting the
+  opening line cannot expose the continuation in the retained log or cache
+
 ### Requirement: Terminal-facing provider text uses the shared sanitizer
 
 CI run names, branch names, titles, errors, job names, and detail metadata SHALL
@@ -401,6 +440,20 @@ bidi/invisible format controls are removed.
 - **THEN** terminal output keeps its intended row layout and shows no bidi
   formatting control
 
+### Requirement: Malformed provider identifier diagnostics are value-free
+
+A provider run-detail response whose run or pipeline identifier field is
+missing or malformed SHALL produce a fixed diagnostic naming the invalid or
+missing identifier and MUST NOT interpolate the raw provider field value, even
+when the provider command exits successfully.
+
+#### Scenario: A token-shaped malformed identifier arrives from a provider
+
+- **WHEN** a successful GitHub or GitLab run-detail response carries a
+  token-shaped value in its run or pipeline identifier field
+- **THEN** the returned error uses the fixed invalid-or-missing-identifier
+  diagnostic and does not contain the provider value
+
 ### Requirement: Malformed and oversized CI log input follows one conservative policy
 
 The provider log collector SHALL apply redaction to each line before the
@@ -409,7 +462,10 @@ and across discarded lines. A line that is not valid UTF-8 SHALL be dropped
 from the retained tail and the result SHALL be flagged truncated. A line
 longer than the per-line ceiling SHALL be discarded, the result flagged
 truncated, and the last PEM begin/end marker seen on it SHALL still update the
-framing state. CRLF line endings SHALL be preserved and only the line body
+framing state. The discarded-line framing policy SHALL apply equally to
+invalid-UTF-8 lines at a newline and at end of input, so an unmatched END on a
+dropped line still redacts the retained prefix. CRLF line endings SHALL be
+preserved and only the line body
 redacted. An unterminated final line SHALL be redacted like any other line.
 When a retained tail begins after its PEM BEGIN was evicted, text before the
 first END marker SHALL be treated as key material.
@@ -420,6 +476,14 @@ first END marker SHALL be treated as key material.
   ordinary lines
 - **THEN** the retained tail holds only the two ordinary lines and is flagged
   truncated
+
+#### Scenario: A malformed line carries an unmatched END delimiter
+
+- **WHEN** a provider log retains a key body and the next line is not valid
+  UTF-8 but contains `-----END PRIVATE KEY-----`
+- **THEN** the retained key body is replaced by the redaction marker, the
+  malformed line is dropped, the following ordinary line is kept, and the
+  result is flagged truncated
 
 #### Scenario: A CRLF-framed key block is redacted
 
@@ -454,7 +518,13 @@ updates a single notification for the candidate and spends nothing, except
 that a duplicate claim exits silently and a cached-context mismatch leaves an
 existing candidate notification unchanged. Candidate identity includes the
 worktree, run, job, head SHA, provider attempt when known, and known provider
-context. Each admitted run spends exactly one attempt of the row's budget
+context. A worktree whose recorded location cannot be read or whose non-local
+descriptor is unrecognised MUST hold the handoff, automatic or human-authorized,
+before any provider resolution, claim or agent dispatch, and MUST NOT be
+treated as local. The fix action MUST be offered only
+by a `pr_queue_needs_human` notification whose message ends with the
+evidence-ready wording, so a hold that embeds a provider-chosen job name never
+offers it. Each admitted run spends exactly one attempt of the row's budget
 (shared with the PR queue's own agent runs) under the row's PR-agent lease, and
 a candidate with the same identity is never dispatched twice. The prompt
 excerpt MUST come from the redacted cache, never a fresh fetch, and the shell
@@ -527,7 +597,12 @@ commands MUST clear every inherited token variable glab reads (`GITLAB_TOKEN`,
 `GITLAB_ACCESS_TOKEN`, `OAUTH_TOKEN`) and disable CI auto-login by clearing
 `GLAB_ENABLE_CI_AUTOLOGIN`, `GITLAB_CI`, `CI_SERVER_FQDN` and `CI_JOB_TOKEN`;
 an explicitly configured token
-that fails resolution MUST refuse every provider request. Configured token
+that fails resolution MUST refuse every provider request. A resolved token
+supplied to a local command MUST be bound to the explicitly configured
+`[ci.gitlab]` host, or to `gitlab.com` when `host` is empty; a local origin
+whose host does not match that authority MUST be refused before any `glab`
+subprocess starts. CLI-managed local auth MUST remain able to use a self-hosted
+host through `glab auth login`. Configured token
 material MUST NOT appear in cache identity, argv, diagnostics, or logs. Doctor
 output SHALL identify CLI-managed account identity and remote auth placement as
 unverified where the provider cannot attest them.
@@ -536,6 +611,19 @@ unverified where the provider cannot attest them.
 
 - **WHEN** a new client is constructed with a different resolved GitLab token
 - **THEN** its cache identity changes without containing either token value
+
+#### Scenario: A resolved token meets a hostile auto-selected origin
+
+- **WHEN** automatic provider selection falls back to GitLab from a worktree
+  CI file while the local origin host is not `gitlab.com` or the configured
+  `[ci.gitlab] host` and the token is resolved
+- **THEN** every GitLab call is refused before any `glab` subprocess starts
+
+#### Scenario: A resolved token matches the configured host
+
+- **WHEN** the local origin host matches the configured `[ci.gitlab] host` (or
+  `gitlab.com` when `host` is empty) and the token is resolved
+- **THEN** local `glab` calls receive the token in the child environment
 
 #### Scenario: CLI-managed local auth has an ambient token
 

@@ -23,7 +23,8 @@ Everything here ships inside the binary — no network, no external docs.
   and `[` and `]` are back/forward. External links open in the browser,
   with copying as fallback.
 - `/` searches every page. Titles match fuzzily, bodies by substring;
-  `↵` jumps to the matching section. Long contents show overflow markers.
+  `↵` jumps to the matching section. With no matches, `↵` keeps search open
+  and leaves the typed query intact. Long contents show overflow markers.
 - In the docked Help panel, the header's right-side search field uses the same
   search across every page. Press `/` to focus it, type to filter results,
   use `↑`/`↓` to choose one, and press `↵` to open its page at the match.

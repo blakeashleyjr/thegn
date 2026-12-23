@@ -445,6 +445,37 @@ fn budget_row(r: &rusqlite::Row) -> rusqlite::Result<ModelProxyBudgetStateRow> {
     })
 }
 
+/// Column list shared by the audit-row reads; `request_from_row` maps it.
+const REQUEST_SELECT: &str = "SELECT id, ts_ms, protocol, route, agent, worktree, workspace, \
+     client_model, backend, backend_model, input_tokens, output_tokens, cache_read_tokens, \
+     cache_creation_tokens, cost_usd, cost_source, outcome, error_code, duration_ms, ttfb_ms \
+     FROM model_proxy_requests";
+
+fn request_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ModelProxyRequestRow> {
+    Ok(ModelProxyRequestRow {
+        id: Some(r.get(0)?),
+        ts_ms: r.get(1)?,
+        protocol: r.get(2)?,
+        route: r.get(3)?,
+        agent: r.get(4)?,
+        worktree: r.get(5)?,
+        workspace: r.get(6)?,
+        client_model: r.get(7)?,
+        backend: r.get(8)?,
+        backend_model: r.get(9)?,
+        input_tokens: r.get(10)?,
+        output_tokens: r.get(11)?,
+        cache_read_tokens: r.get(12)?,
+        cache_creation_tokens: r.get(13)?,
+        cost_usd: r.get(14)?,
+        cost_source: r.get(15)?,
+        outcome: r.get(16)?,
+        error_code: r.get(17)?,
+        duration_ms: r.get(18)?,
+        ttfb_ms: r.get(19)?,
+    })
+}
+
 impl ModelProxyStore for Db {
     fn submit_model_proxy_request(
         &self,
@@ -472,11 +503,14 @@ impl ModelProxyStore for Db {
             ],
         )?;
         let inserted = conn.changes() == 1;
-        let (id, digest): (i64, Option<String>) = conn.query_row(
-            "SELECT id, body_sha256 FROM model_proxy_ledger_requests WHERE idempotency_key = ?1",
+        let (id, digest, tenant_scope): (i64, Option<String>, String) = conn.query_row(
+            "SELECT id, body_sha256, tenant_scope FROM model_proxy_ledger_requests WHERE idempotency_key = ?1",
             params![storage_key],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
+        if tenant_scope != request.tenant_scope {
+            anyhow::bail!("model-proxy idempotency key was reused across tenants");
+        }
         if digest.as_deref() != Some(request.body_sha256.as_str()) {
             anyhow::bail!("model-proxy idempotency key was reused with a different request body");
         }
@@ -940,15 +974,50 @@ impl ModelProxyStore for Db {
         let conn = self.conn();
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<Vec<ModelProxyScopeBalance>> {
+            let adjustments = {
+                let mut stmt = conn.prepare(
+                    "SELECT receipt_id, signed_actual_micro_usd, signed_local_billed_micro_usd \
+                     FROM model_proxy_receipt_adjustments ORDER BY id",
+                )?;
+                let mut totals = std::collections::BTreeMap::<i64, (i128, i128)>::new();
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (receipt_id, actual, local) = row?;
+                    let total = totals.entry(receipt_id).or_default();
+                    if let Some(value) = actual {
+                        let parsed = value.parse::<i64>().with_context(|| {
+                            format!("invalid signed adjusted actual micro-USD amount {value:?}")
+                        })?;
+                        total.0 = total
+                            .0
+                            .checked_add(i128::from(parsed))
+                            .context("signed actual adjustment total overflow")?;
+                    }
+                    if let Some(value) = local {
+                        let parsed = value.parse::<i64>().with_context(|| {
+                            format!(
+                                "invalid signed adjusted local billed micro-USD amount {value:?}"
+                            )
+                        })?;
+                        total.1 = total
+                            .1
+                            .checked_add(i128::from(parsed))
+                            .context("signed local billed adjustment total overflow")?;
+                    }
+                }
+                totals
+            };
             let rows = {
                 let mut stmt = conn.prepare(
                     r#"SELECT m.tenant_scope, m.scope_kind, m.scope_key,
-                              r.local_billed_micro_usd, r.provider_actual_micro_usd,
-                              r.legacy_cost_usd,
-                              COALESCE((SELECT SUM(CAST(x.signed_actual_micro_usd AS INTEGER))
-                                FROM model_proxy_receipt_adjustments x WHERE x.receipt_id = r.id), 0),
-                              COALESCE((SELECT SUM(CAST(x.signed_local_billed_micro_usd AS INTEGER))
-                                FROM model_proxy_receipt_adjustments x WHERE x.receipt_id = r.id), 0)
+                              r.id, r.local_billed_micro_usd, r.provider_actual_micro_usd,
+                              r.legacy_cost_usd
                        FROM model_proxy_scope_memberships m
                        JOIN model_proxy_receipts r ON r.id = m.receipt_id
                        ORDER BY m.tenant_scope, m.scope_kind, m.scope_key, r.id"#,
@@ -958,11 +1027,10 @@ impl ModelProxyStore for Db {
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
-                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, i64>(3)?,
                         row.get::<_, Option<String>>(4)?,
-                        row.get::<_, Option<f64>>(5)?,
-                        row.get::<_, i64>(6)?,
-                        row.get::<_, i64>(7)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<f64>>(6)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?
@@ -971,7 +1039,11 @@ impl ModelProxyStore for Db {
                 (String, String, String),
                 (u128, u128, i64, i64, f64),
             >::new();
-            for (tenant, kind, key, local, actual, legacy, actual_adj, local_adj) in rows {
+            for (tenant, kind, key, receipt_id, local, actual, legacy) in rows {
+                let (actual_adj, local_adj) = adjustments
+                    .get(&receipt_id)
+                    .copied()
+                    .unwrap_or((0, 0));
                 let total = totals.entry((tenant, kind, key)).or_default();
                 if let Some(value) = local {
                     let base = value.parse::<u128>().with_context(|| {
@@ -982,14 +1054,16 @@ impl ModelProxyStore for Db {
                         .checked_add(base)
                         .context("scope local billing overflow")?;
                     if local_adj >= 0 {
+                        let delta = u128::try_from(local_adj)
+                            .context("scope local adjustment overflow")?;
                         total.0 = total
                             .0
-                            .checked_add(local_adj as u128)
+                            .checked_add(delta)
                             .context("scope local adjustment overflow")?;
                     } else {
                         total.0 = total
                             .0
-                            .checked_sub(local_adj.unsigned_abs() as u128)
+                            .checked_sub(local_adj.unsigned_abs())
                             .context("local adjustment exceeds billed total")?;
                     }
                 } else {
@@ -1007,14 +1081,16 @@ impl ModelProxyStore for Db {
                         .checked_add(base)
                         .context("scope actual billing overflow")?;
                     if actual_adj >= 0 {
+                        let delta = u128::try_from(actual_adj)
+                            .context("scope actual adjustment overflow")?;
                         total.1 = total
                             .1
-                            .checked_add(actual_adj as u128)
+                            .checked_add(delta)
                             .context("scope actual adjustment overflow")?;
                     } else {
                         total.1 = total
                             .1
-                            .checked_sub(actual_adj.unsigned_abs() as u128)
+                            .checked_sub(actual_adj.unsigned_abs())
                             .context("actual adjustment exceeds receipt total")?;
                     }
                 } else {
@@ -1166,6 +1242,10 @@ impl ModelProxyStore for Db {
              VALUES (?1, ?2, 0)",
                 params![legacy_id, request_id],
             )?;
+            let mut membership = conn.prepare(
+                "INSERT INTO model_proxy_scope_memberships \
+                 (receipt_id, tenant_scope, scope_kind, scope_key) VALUES (?1, 'unknown', ?2, ?3)",
+            )?;
             for (kind, key) in [
                 ("tenant", "unknown"),
                 ("worktree", row.worktree.as_deref().unwrap_or("")),
@@ -1173,11 +1253,7 @@ impl ModelProxyStore for Db {
                 ("agent", row.agent.as_deref().unwrap_or("")),
             ] {
                 if !key.is_empty() {
-                    conn.execute(
-                    "INSERT INTO model_proxy_scope_memberships \
-                     (receipt_id, tenant_scope, scope_kind, scope_key) VALUES (?1, 'unknown', ?2, ?3)",
-                    params![receipt_id, kind, key],
-                )?;
+                    membership.execute(params![receipt_id, kind, key])?;
                 }
             }
             Ok(())
@@ -1203,43 +1279,27 @@ impl ModelProxyStore for Db {
         limit: i64,
     ) -> Result<Vec<ModelProxyRequestRow>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            r#"SELECT id, ts_ms, protocol, route, agent, worktree, workspace, client_model,
-                      backend, backend_model, input_tokens, output_tokens,
-                      cache_read_tokens, cache_creation_tokens, cost_usd, cost_source,
-                      outcome, error_code, duration_ms, ttfb_ms
-               FROM model_proxy_requests
-               WHERE ts_ms >= ?1
-               ORDER BY ts_ms DESC
-               LIMIT ?2"#,
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "{REQUEST_SELECT} WHERE ts_ms >= ?1 ORDER BY ts_ms DESC LIMIT ?2"
+        ))?;
         let rows = stmt
-            .query_map(params![since_ms, limit.max(0)], |r| {
-                Ok(ModelProxyRequestRow {
-                    id: Some(r.get(0)?),
-                    ts_ms: r.get(1)?,
-                    protocol: r.get(2)?,
-                    route: r.get(3)?,
-                    agent: r.get(4)?,
-                    worktree: r.get(5)?,
-                    workspace: r.get(6)?,
-                    client_model: r.get(7)?,
-                    backend: r.get(8)?,
-                    backend_model: r.get(9)?,
-                    input_tokens: r.get(10)?,
-                    output_tokens: r.get(11)?,
-                    cache_read_tokens: r.get(12)?,
-                    cache_creation_tokens: r.get(13)?,
-                    cost_usd: r.get(14)?,
-                    cost_source: r.get(15)?,
-                    outcome: r.get(16)?,
-                    error_code: r.get(17)?,
-                    duration_ms: r.get(18)?,
-                    ttfb_ms: r.get(19)?,
-                })
-            })?
+            .query_map(params![since_ms, limit.max(0)], request_from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    fn for_each_model_proxy_request_since(
+        &self,
+        since_ms: i64,
+        visit: &mut dyn FnMut(&ModelProxyRequestRow),
+    ) -> Result<()> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!("{REQUEST_SELECT} WHERE ts_ms >= ?1"))?;
+        let mut rows = stmt.query(params![since_ms])?;
+        while let Some(r) = rows.next()? {
+            visit(&request_from_row(r)?);
+        }
+        Ok(())
     }
 
     fn model_proxy_budget_state(&self, scope: &str) -> Result<Option<ModelProxyBudgetStateRow>> {
@@ -1275,11 +1335,10 @@ impl ModelProxyStore for Db {
         now_ms: i64,
         window_len_ms: i64,
     ) -> Result<ModelProxyBudgetStateRow> {
-        // One upsert statement, so the window test and the accumulation see the
-        // row as it is when the write lands. A separate read followed by a write
-        // lost spend from concurrent writers and wrote back a stale `killed`,
-        // silently clearing a kill-switch set between the two statements. The
-        // lapse test mirrors `budget_alert::window_lapsed`: a positive window
+        // One upsert statement, so the window test and accumulation see the row
+        // as it is when the write lands. A separate read followed by a write can
+        // lose concurrent spend and overwrite a kill-switch set in between.
+        // The lapse test mirrors `budget_alert::window_lapsed`: a positive window
         // whose half-open span `[anchor, anchor + len)` no longer holds `now`.
         let row = self.conn().query_one(
             r#"INSERT INTO model_proxy_budget_state
@@ -1616,6 +1675,29 @@ mod tests {
     }
 
     #[test]
+    fn reused_key_in_same_namespace_across_tenants_conflicts() {
+        let db = Db::open_memory().unwrap();
+        let ModelProxySubmission::Inserted(request_id) = db
+            .submit_model_proxy_request(&ledger_request("shared", "sha256:a"))
+            .unwrap()
+        else {
+            panic!("first submission must insert");
+        };
+        let mut other = ledger_request("shared", "sha256:a");
+        other.tenant_scope = "tenant-b".into();
+        let error = match db.submit_model_proxy_request(&other) {
+            Ok(submission) => panic!("cross-tenant replay must conflict, got {submission:?}"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(error.contains("across tenants"), "unexpected error: {error}");
+        assert_eq!(
+            db.submit_model_proxy_request(&ledger_request("shared", "sha256:a"))
+                .unwrap(),
+            ModelProxySubmission::Replayed(request_id)
+        );
+    }
+
+    #[test]
     fn same_key_and_worktree_are_isolated_by_tenant_namespace() {
         let db = Db::open_memory().unwrap();
         let request_a = db
@@ -1832,6 +1914,163 @@ mod tests {
     }
 
     #[test]
+    fn audit_row_prepares_scope_membership_insert_once() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut db = Db::open_memory().unwrap();
+        let inserts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&inserts);
+        db.conn_mut()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if let AuthAction::Insert {
+                    table_name: "model_proxy_scope_memberships",
+                } = ctx.action
+                {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+
+        let mut row = req(1000, "provider-a", "ok");
+        row.worktree = Some("/repo/build-host-1".into());
+        row.workspace = Some("workspace-a".into());
+        row.agent = Some("agent-a".into());
+        db.put_model_proxy_request(&row).unwrap();
+
+        let scopes: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM model_proxy_scope_memberships",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(scopes, 4);
+        assert_eq!(
+            inserts.load(Ordering::SeqCst),
+            1,
+            "the membership insert should be prepared once per audit row"
+        );
+    }
+
+    #[test]
+    fn scope_rebuild_sums_large_adjustments_without_sql_integer_overflow() {
+        let db = Db::open_memory().unwrap();
+        let ModelProxySubmission::Inserted(request_id) = db
+            .submit_model_proxy_request(&ledger_request("big-adj", "sha256:body"))
+            .unwrap()
+        else {
+            panic!("first submission must insert");
+        };
+        let mut receipt = ledger_receipt(request_id);
+        receipt.provider_actual_micro_usd = Some("10".into());
+        receipt.local_billed_micro_usd = Some("10".into());
+        db.settle_model_proxy_attempt(&receipt).unwrap();
+        for key in ["adj-1", "adj-2"] {
+            assert!(
+                db.append_model_proxy_receipt_adjustment(&ModelProxyReceiptAdjustment {
+                    request_id,
+                    attempt_no: 0,
+                    adjustment_key: key.into(),
+                    signed_actual_micro_usd: Some(i64::MAX.to_string()),
+                    signed_local_billed_micro_usd: Some(i64::MAX.to_string()),
+                    reason: "large".into(),
+                    created_at_ms: 1,
+                })
+                .unwrap()
+            );
+        }
+        let balances = db.rebuild_model_proxy_scope_balances().unwrap();
+        let expected = (10u128 + 2 * i64::MAX as u128).to_string();
+        let tenant = balances
+            .iter()
+            .find(|row| row.scope_kind == "tenant")
+            .unwrap();
+        assert_eq!(tenant.known_actual_micro_usd, expected);
+        assert_eq!(tenant.known_local_billed_micro_usd, expected);
+    }
+
+    #[test]
+    fn scope_rebuild_rejects_malformed_persisted_adjustments_without_rewriting_projection() {
+        let db = Db::open_memory().unwrap();
+        let ModelProxySubmission::Inserted(request_id) = db
+            .submit_model_proxy_request(&ledger_request("malformed-adj", "sha256:body"))
+            .unwrap()
+        else {
+            panic!("first submission must insert");
+        };
+        let mut receipt = ledger_receipt(request_id);
+        receipt.provider_actual_micro_usd = Some("10".into());
+        receipt.local_billed_micro_usd = Some("10".into());
+        db.settle_model_proxy_attempt(&receipt).unwrap();
+        let previous = db.rebuild_model_proxy_scope_balances().unwrap();
+        assert!(previous.iter().any(|row| row.scope_kind == "tenant"));
+
+        let receipt_id: i64 = db
+            .conn()
+            .query_row(
+                "SELECT r.id FROM model_proxy_receipts r \
+                 JOIN model_proxy_attempts a ON a.id = r.attempt_id \
+                 WHERE a.request_id = ?1 AND a.attempt_no = 0",
+                params![request_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO model_proxy_receipt_adjustments \
+                 (receipt_id, adjustment_key, signed_actual_micro_usd, \
+                  signed_local_billed_micro_usd, reason, created_at_ms) \
+                 VALUES (?1, 'malformed', 'not-a-number', NULL, 'corrupt', 1)",
+                params![receipt_id],
+            )
+            .unwrap();
+
+        let error = db.rebuild_model_proxy_scope_balances().unwrap_err();
+        assert!(
+            format!("{error:#}").contains("invalid signed adjusted actual"),
+            "unexpected error: {error:#}"
+        );
+        let persisted = {
+            let mut stmt = db
+                .conn()
+                .prepare(
+                    "SELECT tenant_scope, scope_kind, scope_key, known_local_billed_micro_usd, \
+                            known_actual_micro_usd, unknown_actual_receipts, \
+                            unknown_local_billed_receipts, legacy_cost_usd \
+                     FROM model_proxy_scope_balances_v139 \
+                     ORDER BY tenant_scope, scope_kind, scope_key",
+                )
+                .unwrap();
+            #[allow(clippy::let_and_return)]
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(ModelProxyScopeBalance {
+                        tenant_scope: row.get(0)?,
+                        scope_kind: row.get(1)?,
+                        scope_key: row.get(2)?,
+                        known_local_billed_micro_usd: row.get(3)?,
+                        known_actual_micro_usd: row.get(4)?,
+                        unknown_actual_receipts: row.get(5)?,
+                        unknown_local_billed_receipts: row.get(6)?,
+                        legacy_cost_usd: row.get(7)?,
+                    })
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            rows
+        };
+        assert_eq!(
+            persisted, previous,
+            "a failed rebuild must leave the previous projection intact"
+        );
+    }
+
+    #[test]
     fn request_round_trip_and_window() {
         let db = Db::open_memory().unwrap();
         db.put_model_proxy_request(&req(1000, "openrouter", "ok"))
@@ -1850,6 +2089,30 @@ mod tests {
         assert_eq!(rows[1].id, Some(1));
         // limit caps.
         assert_eq!(db.model_proxy_requests_since(0, 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn for_each_request_visits_the_whole_window_uncapped() {
+        let db = Db::open_memory().unwrap();
+        db.conn().execute_batch("BEGIN").unwrap();
+        for ts in 0..10_050 {
+            db.put_model_proxy_request(&req(ts, "openrouter", "ok"))
+                .unwrap();
+        }
+        db.conn().execute_batch("COMMIT").unwrap();
+        let mut seen = Vec::new();
+        db.for_each_model_proxy_request_since(50, &mut |r| seen.push(r.ts_ms))
+            .unwrap();
+        assert_eq!(seen.len(), 10_000, "rows before since_ms are excluded");
+        assert_eq!(
+            seen.iter().min(),
+            Some(&50),
+            "the oldest in-window row is kept"
+        );
+        let mut all = 0;
+        db.for_each_model_proxy_request_since(0, &mut |_| all += 1)
+            .unwrap();
+        assert_eq!(all, 10_050, "no fixed cap on the scan");
     }
 
     #[test]
@@ -1926,9 +2189,8 @@ mod tests {
     }
 
     /// A writer that lands between reading the accumulator and writing it back
-    /// (another process flipping the kill-switch and recording spend) must
-    /// keep its kill-switch and its spend. The TEMP trigger plays that writer:
-    /// it fires after any read the spend path does and before its write lands.
+    /// (another process flipping the kill-switch and recording spend) must keep
+    /// its kill-switch and spend. The TEMP trigger plays that writer.
     #[test]
     fn concurrent_kill_switch_and_spend_survive_a_spend_write() {
         let db = Db::open_memory().unwrap();
@@ -1952,31 +2214,31 @@ mod tests {
             .execute_batch("DROP TRIGGER temp.concurrent_writer")
             .unwrap();
         let stored = db.model_proxy_budget_state("global").unwrap().unwrap();
-        assert!(
-            stored.killed,
-            "a concurrent kill-switch must not be cleared"
-        );
-        assert_eq!(
-            stored.spent_tokens, 1150,
-            "concurrent spend must not be lost"
-        );
+        assert!(stored.killed, "a concurrent kill-switch must not be cleared");
+        assert_eq!(stored.spent_tokens, 1150, "concurrent spend must not be lost");
         assert_eq!(stored.window_start_ms, 1000);
         assert_eq!(returned, stored, "the returned row is the stored row");
     }
 
     #[test]
-    fn token_spend_saturates_at_sqlite_integer_limit_and_keeps_kill_switch_readable() {
+    fn spend_accumulator_saturates_instead_of_overflowing() {
+        // THE-3458: a cumulative window fed huge/bogus usage must not overflow
+        // i64 (debug panic / release wrap-to-negative that resets the budget).
         let db = Db::open_memory().unwrap();
-        db.add_model_proxy_spend("global", i64::MAX, 0.0, 1000, 0)
+        db.add_model_proxy_spend("agent:big", i64::MAX - 10, 0.0, 0, 0)
             .unwrap();
-        db.set_model_proxy_kill_switch("global", true).unwrap();
-
-        let returned = db.add_model_proxy_spend("global", 1, 0.0, 1001, 0).unwrap();
-        let stored = db.model_proxy_budget_state("global").unwrap().unwrap();
-
-        assert_eq!(stored.spent_tokens, i64::MAX);
-        assert!(stored.killed);
-        assert_eq!(returned, stored);
+        db.set_model_proxy_kill_switch("agent:big", true).unwrap();
+        let r = db
+            .add_model_proxy_spend("agent:big", 100, 0.0, 1, 0)
+            .unwrap();
+        assert_eq!(r.spent_tokens, i64::MAX);
+        let r = db
+            .add_model_proxy_spend("agent:big", i64::MAX, 0.0, 2, 0)
+            .unwrap();
+        assert_eq!(r.spent_tokens, i64::MAX);
+        let stored = db.model_proxy_budget_state("agent:big").unwrap().unwrap();
+        assert_eq!(stored.spent_tokens, i64::MAX, "row stays readable as i64");
+        assert!(stored.killed, "overflow saturation must preserve kill switch");
     }
 
     #[test]
@@ -2014,7 +2276,6 @@ mod tests {
         let stored = db.model_proxy_budget_state("global").unwrap().unwrap();
         assert_eq!(stored.spent_tokens, 10);
     }
-
     #[test]
     fn budget_state_getters() {
         let db = Db::open_memory().unwrap();

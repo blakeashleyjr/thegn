@@ -26,6 +26,27 @@ pub struct Health {
     markers: Mutex<HashMap<(String, String), Marker>>,
 }
 
+/// Formats a status identity that stays unique when the backend itself contains
+/// `:` or `\`: escaping the backend leaves the first unescaped colon as the
+/// backend/model boundary while ordinary identities keep the `backend:model`
+/// spelling.
+fn status_identity(backend: &str, model: &str) -> String {
+    let escaped_bytes = backend
+        .bytes()
+        .filter(|byte| matches!(*byte, b'\\' | b':'))
+        .count();
+    let mut out = String::with_capacity(backend.len() + escaped_bytes + model.len() + 1);
+    for ch in backend.chars() {
+        if matches!(ch, '\\' | ':') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push(':');
+    out.push_str(model);
+    out
+}
+
 fn key(backend: &str, model: &str) -> (String, String) {
     (backend.to_string(), model.to_string())
 }
@@ -41,10 +62,9 @@ impl Health {
             .markers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match markers.get(&key(backend, model)) {
-            Some(m) => now_ms < m.next_probe_ms,
-            None => false,
-        }
+        markers
+            .get(&key(backend, model))
+            .is_some_and(|m| now_ms < m.next_probe_ms)
     }
 
     /// Marks a backend exhausted, classifying the reason and applying the
@@ -127,10 +147,11 @@ impl Health {
 
     /// Clears the marker and failure counter on a successful request.
     pub fn record_success(&self, backend: &str, model: &str) {
-        self.markers
+        let mut markers = self
+            .markers
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&key(backend, model));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        markers.remove(&key(backend, model));
     }
 
     /// A snapshot of exhausted backends for the status endpoints:
@@ -144,7 +165,7 @@ impl Health {
             .iter()
             .map(|((backend, model), m)| {
                 (
-                    format!("{backend}:{model}"),
+                    status_identity(backend, model),
                     m.reason.clone(),
                     m.next_probe_ms,
                     now_ms >= m.next_probe_ms,
@@ -187,6 +208,26 @@ mod tests {
     }
 
     #[test]
+    fn markers_are_indexed_by_backend_and_model_without_composite_key_collisions() {
+        let h = Health::new();
+        h.mark_exhausted("worktree:/a", "m", "HTTP 429 (rate limit)", Some(10), 0);
+        let markers = h.markers.lock().unwrap();
+        assert!(markers.contains_key(&("worktree:/a".to_string(), "m".to_string())));
+    }
+
+    #[test]
+    fn record_success_removes_the_backend_model_entry() {
+        let h = Health::new();
+        h.mark_exhausted("p", "m1", "HTTP 429 (rate limit)", Some(5_000), 0);
+        h.mark_exhausted("p", "m2", "HTTP 429 (rate limit)", Some(5_000), 0);
+        h.record_success("p", "m1");
+        assert!(!h.is_exhausted("p", "m1", 0));
+        assert!(h.is_exhausted("p", "m2", 0));
+        h.record_success("p", "m2");
+        assert!(h.markers.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn status_reports_markers() {
         let h = Health::new();
         h.mark_exhausted("p", "m", "HTTP 402 (payment)", None, 0);
@@ -194,6 +235,27 @@ mod tests {
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].0, "p:m");
         assert!(!snap[0].3); // still cooling
+    }
+
+    #[test]
+    fn status_identities_stay_unique_for_colon_ambiguous_pairs() {
+        let h = Health::new();
+        h.mark_exhausted("p:a", "b", "first", Some(10), 0);
+        h.mark_exhausted("p", "a:b", "second", Some(20), 0);
+        let snap = h.status(0);
+        assert_eq!(snap.len(), 2);
+        let first = snap.iter().find(|row| row.0 == "p\\:a:b").unwrap();
+        assert_eq!(first.1, "first");
+        assert_eq!(first.2, 10);
+        let second = snap.iter().find(|row| row.0 == "p:a:b").unwrap();
+        assert_eq!(second.1, "second");
+        assert_eq!(second.2, 20);
+
+        h.record_success("p:a", "b");
+        let snap = h.status(0);
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].0, "p:a:b");
+        assert_eq!(snap[0].1, "second");
     }
 
     #[test]

@@ -38,6 +38,13 @@ SHALL omit only the invalid occupant and warn.
 - **THEN** strict validation reports the invalid path and normal loading omits
   that tool from the eligible drawer registry with a warning
 
+#### Scenario: Global home-relative drawer paths stay under home
+
+- **WHEN** a global-scoped tool sets `drawer_cwd` to `~//tools` or, on
+  Windows, a mixed-separator spelling such as `~/\tools`
+- **THEN** it resolves under the user's home directory, and a home-relative
+  suffix carrying a root or drive prefix such as `~//D:/tools` is rejected
+
 ### Requirement: One visible occupant uses one runtime boundary
 
 The drawer SHALL show one occupant at a time. `files-drawer`, `drawer-cycle`,
@@ -72,9 +79,14 @@ Worktree occupants SHALL use one pane and state slot per worktree. Global
 occupants SHALL use one process-local local PTY and the fixed global state slot
 across in-process worktree switches. Global panes SHALL not be daemon-owned or
 restored after restart. Legacy `true` state SHALL decode as `files`, and
-`false` SHALL decode as closed. Startup warm-up SHALL skip any persisted state
-file larger than 4096 bytes instead of reading it whole; this budget SHALL
-accommodate valid configured tool IDs with long names. Toggling a closed drawer
+`false` SHALL decode as closed. New closes of a worktree slot, including the
+close that removing its worktree performs, SHALL remove that slot's state file
+rather than write `false`, so new closes leave only open slots on disk and
+startup warm-up no longer accumulates one file per worktree ever closed.
+Pre-existing `false` or empty state files SHALL remain readable as closed until
+a cleanup removes them. Startup warm-up SHALL
+skip any persisted state file larger than 4096 bytes instead of reading it
+whole; this budget SHALL accommodate valid configured tool IDs with long names. Toggling a closed drawer
 SHALL reopen the most recently closed occupant when it remains available under
 the current drawer policy, falling back to another valid remembered occupant
 or the built-in files occupant.
@@ -89,6 +101,12 @@ or the built-in files occupant.
 
 - **WHEN** a persisted worktree drawer file contains `true`
 - **THEN** the runtime treats it as the built-in `files` occupant
+
+#### Scenario: Closed worktree slots leave no state file
+
+- **WHEN** a worktree's drawer is closed, or the worktree is removed
+- **THEN** its persisted state file is removed, and the next startup reads the
+  slot as closed
 
 #### Scenario: Toggle reopens a just-closed global occupant
 

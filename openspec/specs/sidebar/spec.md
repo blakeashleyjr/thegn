@@ -463,6 +463,39 @@ unfocused MUST NOT reposition the window.
   cursor-relative key first re-anchors the cursor into the visible window so no
   action can target an off-screen row
 
+### Requirement: Native sidebar virtualization preserves daemon-backed rows
+
+The native sidebar SHALL build hit regions only for rows in the viewport and
+its bounded overscan window, while keeping every row in the full daemon-backed
+sidebar model. Scrolling SHALL preserve the selected stable `RowKey` and the
+worktree roster and sidebar detail supplied by the daemon. A context-menu
+pointer event SHALL target the row beneath the pointer after the virtualized
+window moves. The accessibility tree SHALL expose off-window rows beneath its
+tree root; focusing one SHALL select and reveal it, and activating it SHALL
+select it without losing its stable identity.
+
+#### Scenario: A long roster scroll replaces a bounded row window
+
+- **WHEN** the user wheels a long registered-worktree list far enough to move
+  beyond the current overscan window
+- **THEN** the native sidebar builds a new viewport and overscan window with a
+  bounded number of hit regions, while the selected `RowKey`, daemon worktree
+  roster, and daemon sidebar detail remain unchanged
+
+#### Scenario: A context menu follows the scrolled row
+
+- **WHEN** the user right-clicks a worktree row after scrolling the virtualized
+  window
+- **THEN** the row under the pointer becomes selected and its context menu
+  contains actions for that worktree
+
+#### Scenario: Off-window worktrees remain accessible
+
+- **WHEN** an accessibility client focuses or activates a worktree outside the
+  currently built row window
+- **THEN** the row remains reachable from the accessibility tree, keeps its
+  stable key, and is selected and revealed without requiring pointer scrolling
+
 ### Requirement: Truncation is never silent
 
 WHEN the sidebar viewport cannot show every row, it SHALL indicate this — a
@@ -949,6 +982,17 @@ than blind-cycling.
   presses `n`
 - **THEN** the new-worktree wizard opens rooted at that workspace's repo
 
+#### Scenario: Plain-directory projects refuse repo creation and queue actions
+
+- **WHEN** the cursor is on a `dir` (plain-directory) project, including a
+  directory nested inside a Git checkout, and the user presses `n` or `b`, or
+  picks "New worktree" or "Branch from this…" from a row menu
+- **THEN** no wizard opens and the status says the project is a plain
+  directory, not a Git repository
+- **AND** the project menu omits "Open merge queue" and the project-wide queue
+  controls, and stale menu entries refuse dispatch without reaching the
+  enclosing repository
+
 #### Scenario: Creation retains its folder context
 
 - **WHEN** the user starts a worktree from a folder row or a worktree filed in
@@ -1079,12 +1123,13 @@ still render at the workspace root, never vanish from the tree.
 - **THEN** the folder disappears and its worktrees reappear at the
   workspace root
 
-#### Scenario: A folder cannot be deleted while its creation is pending
+#### Scenario: A folder cannot be deleted or renamed while its creation is pending
 
-- **WHEN** the user attempts to delete a folder that still has an optimistic
-  negative id
-- **THEN** the folder remains visible until its persisted id is available and
-  the user can retry the deletion
+- **WHEN** the user attempts to delete or rename a folder that still has an
+  optimistic negative id
+- **THEN** the folder remains visible with its pending name: deletion and
+  rename are refused before any optimistic edit or durable write, and the
+  user can retry once its persisted id is available
 
 #### Scenario: Folder names stay unique after concurrent sidebar changes
 
