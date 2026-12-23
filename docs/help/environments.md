@@ -61,7 +61,8 @@ accounts are left in place; an env defined only by a profile overlay has no
 global table, so removal fails and preserves its credential. If the keyring or
 secrets file refuses or times out, a toast says the token may remain and shows
 a quoted retry command such as `thegn secret rm -- 'team dev'`; backend
-details are in System ▸ Logs. The
+details are in System ▸ Logs. `thegn env rm <name>` follows the same rules and
+exits non-zero with that retry command when the token may remain. The
 selected env expands into labelled rows: placement and provider, health and
 last check, what it is used for (this worktree and its jobs), target, data
 mode, sandbox overlay, failover, and the token state in words (`present` or

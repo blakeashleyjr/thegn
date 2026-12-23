@@ -580,10 +580,25 @@ fn remove_env_confirmed_with(
         Ok(token_ref) => token_ref,
         Err(error) => return format!("remove failed: {error}"),
     };
+    match forget_removed_env_token(name, token_ref, surviving_config, forget_secret) {
+        Ok(status) | Err(status) => status,
+    }
+}
+
+/// After the global `[env.<name>]` table is removed, forget the token thegn
+/// stored for it: only when this env owns the account `token_ref` names and no
+/// surviving config field references it. `Err` carries the status, with its
+/// retry command, when the stored token may remain.
+pub(crate) fn forget_removed_env_token(
+    name: &str,
+    token_ref: Option<String>,
+    surviving_config: impl FnOnce() -> Result<Config, String>,
+    forget_secret: impl FnOnce(&str) -> crate::secret::ForgetReport,
+) -> Result<String, String> {
     // No token reference in the removed global table (or a non-provider env):
     // there is nothing thegn stored for this env to forget.
     let Some(token_ref) = token_ref else {
-        return format!("removed env '{name}'");
+        return Ok(format!("removed env '{name}'"));
     };
     let account = match surviving_config() {
         Ok(cfg) => crate::secret::env_token_account_for_removal(name, &token_ref, &cfg),
@@ -601,12 +616,17 @@ fn remove_env_confirmed_with(
         // The token comes from a variable, a user file, a literal, a shared
         // account, or a credential thegn did not create for this env: leave it
         // alone.
-        None => format!("removed env '{name}'"),
+        None => Ok(format!("removed env '{name}'")),
     }
 }
 
-/// The status line for a removed env, given how its stored token's removal went.
-fn removed_env_status(name: &str, account: &str, report: &crate::secret::ForgetReport) -> String {
+/// The status line for a removed env, given how its stored token's removal went:
+/// `Err` when the token may remain.
+fn removed_env_status(
+    name: &str,
+    account: &str,
+    report: &crate::secret::ForgetReport,
+) -> Result<String, String> {
     use crate::secret::{ForgetFileOutcome, ForgetKeyringOutcome};
     let mut has_problems = false;
     match &report.keyring {
@@ -625,12 +645,12 @@ fn removed_env_status(name: &str, account: &str, report: &crate::secret::ForgetR
         has_problems = true;
     }
     if !has_problems {
-        format!("removed env '{name}' (token forgotten)")
+        Ok(format!("removed env '{name}' (token forgotten)"))
     } else {
-        format!(
+        Err(format!(
             "secret may remain; retry: thegn secret rm -- {}",
             shell_quote(account)
-        )
+        ))
     }
 }
 
@@ -1137,7 +1157,7 @@ mod tests {
         };
         assert_eq!(
             removed_env_status("fly", "fly", &ok),
-            "removed env 'fly' (token forgotten)"
+            Ok("removed env 'fly' (token forgotten)".to_string())
         );
         for report in [
             ForgetReport {
