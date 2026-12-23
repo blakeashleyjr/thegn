@@ -418,7 +418,7 @@ class ReleaseGateInvocationTests(unittest.TestCase):
     def test_test_shell_no_longer_runs_the_release_profile_test(self):
         # THE-4133: `just test` / pre-push must not pay for a release compile.
         justfile = (REPO_ROOT / "justfile").read_text()
-        line = next(l for l in justfile.splitlines() if l.startswith("_test-shell:"))
+        line = next(row for row in justfile.splitlines() if row.startswith("_test-shell:"))
         self.assertNotIn("serve-tcp-release", line.split())
 
     def test_failures_in_each_release_leg_block_both_entrypoints(self):
