@@ -76,7 +76,7 @@ fn after_leader_exit_observed(tx: &SyncSender<Message>) {
 use windows_sys::Win32::{
     Foundation::CloseHandle,
     System::{
-        IO::CancelSynchronousIo,
+        IO::CancelIoEx,
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -532,6 +532,14 @@ fn resume_suspended_process(process: std::os::windows::io::RawHandle) -> io::Res
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn NtResumeProcess(process_handle: std::os::windows::io::RawHandle) -> i32;
+}
+
+/// How long to wait for a cancelled stdin feeder to stop before cancelling it again.
+const FEED_CANCEL_RETRY: Duration = Duration::from_millis(1);
+
+/// Lock the feeder's "stdin is still open" flag, which no panic can leave half-written.
+fn lock_open(open: &Mutex<bool>) -> std::sync::MutexGuard<'_, bool> {
+    open.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Write `payload` to `out`, returning how many bytes were accepted even when the write fails.
@@ -1077,20 +1085,27 @@ fn run_inner(
                     error: None,
                 });
             }
-            Some(mut stdin) => {
+            Some(stdin) => {
                 let worker_written = Arc::clone(&written);
+                let stdin_handle = stdin.as_raw_handle();
+                let stdin_open = Arc::new(Mutex::new(true));
+                let worker_open = Arc::clone(&stdin_open);
                 let spawned = thread::Builder::new()
                     .name("thegn-proc-feed".to_owned())
                     .spawn_scoped(scope, move || {
                         let mut stdin = stdin;
                         let result = feed_stdin(&mut stdin, input, &worker_written);
+                        // Close under the lock, so a cancel never names a closed handle.
+                        let mut open = lock_open(&worker_open);
+                        *open = false;
                         drop(stdin);
+                        drop(open);
                         if feed_tx.send(result).is_err() {
                             // The run ended before it could observe the writer result.
                         }
                     });
                 match spawned {
-                    Ok(handle) => feed_worker = Some(handle),
+                    Ok(handle) => feed_worker = Some((handle, stdin_handle, stdin_open)),
                     Err(_spawn_error) => feed_error = Some(io::ErrorKind::Other),
                 }
             }
@@ -1321,11 +1336,21 @@ fn run_inner(
         wait_budget,
         survivors,
     );
-    if let Some(worker) = feed_worker {
+    if let Some((worker, stdin_handle, stdin_open)) = feed_worker {
         // A surviving descendant can keep the pipe open forever. Cancel the worker's pending
-        // synchronous write and join it before releasing the borrowed payload or returning.
-        // SAFETY: the scoped worker remains alive until joined below.
-        unsafe { CancelSynchronousIo(worker.thread().as_raw_handle()) };
+        // write and join it before releasing the borrowed payload or returning. std writes child
+        // pipes with overlapped I/O, which `CancelSynchronousIo` does not reach. A cancel that
+        // lands between two writes is a no-op, so repeat until the worker has closed the pipe.
+        loop {
+            let open = lock_open(&stdin_open);
+            if !*open || worker.is_finished() {
+                break;
+            }
+            // SAFETY: the worker closes the handle only under the lock held here.
+            unsafe { CancelIoEx(stdin_handle, std::ptr::null()) };
+            drop(open);
+            thread::sleep(FEED_CANCEL_RETRY);
+        }
         if let Err(_panic) = worker.join() {
             feed_error = Some(io::ErrorKind::Other);
         }
@@ -1954,6 +1979,32 @@ mod tests {
         assert!(feed.written < payload.len() as u64);
         assert!(!feed.complete);
         assert_eq!(feed.error, Some(io::ErrorKind::BrokenPipe));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_with_input_stops_the_feeder_when_a_survivor_holds_stdin_unread() {
+        // The leader exits at once; `ping` inherits stdin, never reads it, and lives ~5 s.
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/C", "start /B ping.exe -n 6 127.0.0.1"]);
+        let limits = Limits {
+            leader_exit: LeaderExit::Detach,
+            reader_grace: Duration::from_millis(100),
+            stdout: Stream::Null,
+            stderr: Stream::Null,
+            ..Limits::silent(Duration::from_secs(20))
+        };
+        let payload = vec![b'x'; 8 * 1024 * 1024];
+        let started = Instant::now();
+        let (run, feed) = run_with_input(&mut cmd, &limits, &payload, &AtomicBool::new(false));
+        assert!(matches!(run.end, End::LeaderExited));
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "the blocked stdin write must be cancelled: {:?}",
+            started.elapsed()
+        );
+        assert!(!feed.complete);
+        assert!(feed.written < payload.len() as u64);
     }
 
     struct CountingReader {
