@@ -1429,7 +1429,9 @@ Vercel directory listings SHALL encode entry-name bytes losslessly before
 passing through the JSON log stream. Pulls MUST decode and validate those
 bytes as UTF-8, preserve valid replacement characters, and fail when a name
 contains invalid UTF-8. Listings MUST include complete framing so retained
-stdout tails cannot be mistaken for a complete directory.
+stdout tails cannot be mistaken for a complete directory. Listings MUST fail
+when an existing regular file's size cannot be obtained, while skipping a
+file that vanished concurrently.
 
 #### Scenario: A listed name contains invalid UTF-8
 
@@ -1442,6 +1444,17 @@ stdout tails cannot be mistaken for a complete directory.
 - **WHEN** a Vercel directory listing is truncated before its opening frame
 - **THEN** the directory pull fails as an incomplete listing instead of
   silently omitting entries
+
+#### Scenario: An existing listed file cannot be sized
+
+- **WHEN** a Vercel directory contains an existing regular file whose size
+  cannot be read
+- **THEN** the directory pull fails instead of silently omitting the entry
+
+#### Scenario: A listed file vanishes during the listing
+
+- **WHEN** a regular file disappears between the type check and its size read
+- **THEN** the directory pull skips that file and returns the other entries
 
 ### Requirement: VPS instances are leak-safe by construction
 
