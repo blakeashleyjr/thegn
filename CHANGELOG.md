@@ -7,6 +7,10 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Release builds now fail when THIRD_PARTY_NOTICES.md is out of date with Cargo.lock.
+
 ## [0.1.0-alpha.183] — 2026-12-19
 
 ### Fixed

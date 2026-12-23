@@ -223,7 +223,9 @@ def main(argv):
     else:
         try:
             result = subprocess.run(
-                ["cargo", "metadata", "--format-version", "1", "--locked", "--offline"],
+                # Without --all-features, crates behind optional features (such as
+                # `iroh`, which the release archives enable) would be left out.
+                ["cargo", "metadata", "--format-version", "1", "--all-features", "--locked", "--offline"],
                 cwd=ROOT,
                 capture_output=True,
                 text=True,

@@ -3448,6 +3448,44 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.assertIn(content, script)
         self.assertNotIn("${{", script)
 
+    def test_release_checks_third_party_notices_freshness_before_upload(self) -> None:
+        jobs = read_workflow("release.yml")["jobs"]
+        steps = jobs["completions"]["steps"]
+        names = [step.get("name") for step in steps]
+        name = "Check third-party notices are current"
+        self.assertIn(name, names)
+        toolchain = names.index("Install the pinned Rust toolchain (rust-toolchain.toml)")
+        self.assertGreater(names.index(name), toolchain)
+        self.assertLess(names.index(name), names.index("Build thegn"))
+        step = steps[names.index(name)]
+        self.assertNotIn("if", step)
+        self.assertNotIn("continue-on-error", step)
+        script = step["run"]
+        for content in ("cargo fetch --locked", "scripts/third_party_notices.py --check"):
+            with self.subTest(content=content):
+                self.assertIn(content, script)
+        # --from-lock needs extracted registry sources, absent on a fresh runner.
+        self.assertNotIn("--from-lock", script)
+        self.assertNotIn("${{", script)
+        checkout = next(
+            step for step in steps if step.get("uses", "").startswith("actions/checkout@")
+        )
+        self.assertEqual("${{ needs.admit.outputs.sha }}", checkout["with"]["ref"])
+        # Upload waits for completions, so stale notices stop the train first.
+        self.assertIn("completions", jobs["upload"]["needs"])
+
+    def test_nightly_deps_audit_checks_third_party_notices(self) -> None:
+        steps = read_workflow("ci.yml")["jobs"]["deps-audit"]["steps"]
+        runs = [step.get("run", "") for step in steps]
+        checks = [
+            index for index, run in enumerate(runs) if "just third-party-notices-check" in run
+        ]
+        self.assertEqual(1, len(checks))
+        self.assertIn("cargo fetch --locked", runs[checks[0]])
+        self.assertNotIn("continue-on-error", steps[checks[0]])
+        self.assertLess(checks[0], runs.index("nix develop --command just deps-audit"))
+        self.assertFalse(any("--from-lock" in run for run in runs))
+
     def test_sha256sums_step_rehearsal(self) -> None:
         if shutil.which("bash") is None or shutil.which("sha256sum") is None:
             self.skipTest("bash and sha256sum are required for the SHA256SUMS rehearsal")
