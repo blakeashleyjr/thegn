@@ -45,6 +45,9 @@ pub const INSTANCE_VARS: &[&str] = &[
     "THEGN_PROFILE",
     "THEGN_DEFAULT_STATE_HOME",
     "THEGN_INSTANCE_SELECTED",
+    "THEGN_STATE_DIR",
+    "THEGN_CACHE_DIR",
+    "THEGN_DATA_DIR",
     "XDG_STATE_HOME",
     "XDG_CONFIG_HOME",
 ];
@@ -164,6 +167,28 @@ pub fn resolve_instance(name: &str, installed: &InstalledInstances) -> Result<In
             ("THEGN_NO_MIGRATE", OsString::from("1")),
             ("THEGN_CHANNEL", OsString::from("dev")),
         ]);
+        // Dev keys cache and data beneath its own root too, never the shell's
+        // XDG_CACHE_HOME / XDG_DATA_HOME (THE-4034). Stable keeps the platform
+        // defaults, so it sets neither.
+        let dev_root = installed.home.join(
+            layout_path("dev_root")
+                .ok_or_else(|| "missing dev_root in instance-layout.txt".to_owned())?,
+        );
+        set.extend([
+            ("THEGN_CACHE_DIR", dev_root.join("cache").into_os_string()),
+            ("THEGN_DATA_DIR", dev_root.join("data").into_os_string()),
+        ]);
+    }
+    // The instance-owned state root: outranks the shell-owned `XDG_STATE_HOME`
+    // for the DB, crash dir, logs and socket key (THE-4034).
+    // A selected stable install on Windows keeps its existing LOCALAPPDATA state
+    // location, so it gets no override (the variable is cleared via `unset`).
+    if name != "stable" || !cfg!(windows) {
+        let state_root = set
+            .iter()
+            .find_map(|(key, value)| (*key == "XDG_STATE_HOME").then(|| value.clone()))
+            .ok_or_else(|| "instance resolution produced no state root".to_owned())?;
+        set.push(("THEGN_STATE_DIR", state_root));
     }
     Ok(InstanceEnv {
         binary,
@@ -646,6 +671,19 @@ mod tests {
             fixture_path("/home/example").join(".local/state")
         );
         assert!(!resolved.unset.contains(&"XDG_RUNTIME_DIR"));
+        if cfg!(windows) {
+            // Selected stable keeps its LOCALAPPDATA state location.
+            assert!(!values.contains_key("THEGN_STATE_DIR"));
+        } else {
+            assert_eq!(
+                PathBuf::from(values["THEGN_STATE_DIR"]),
+                fixture_path("/home/example").join(".local/state")
+            );
+        }
+        // Stable keeps the platform cache/data defaults.
+        assert!(!values.contains_key("THEGN_CACHE_DIR"));
+        assert!(!values.contains_key("THEGN_DATA_DIR"));
+        assert!(resolved.unset.contains(&"THEGN_STATE_DIR"));
     }
 
     #[test]
@@ -663,6 +701,26 @@ mod tests {
                 .any(|(key, value)| { *key == "THEGN_CHANNEL" && value == &dev })
         );
         assert!(resolve_instance("other", &installed()).is_err());
+        let state_dir = resolved
+            .set
+            .iter()
+            .find(|(key, _)| *key == "THEGN_STATE_DIR")
+            .map(|(_, value)| PathBuf::from(value));
+        assert_eq!(
+            state_dir,
+            Some(fixture_path("/home/example").join(".thegn-devel/state"))
+        );
+        for (key, leaf) in [
+            ("THEGN_CACHE_DIR", ".thegn-devel/cache"),
+            ("THEGN_DATA_DIR", ".thegn-devel/data"),
+        ] {
+            let value = resolved
+                .set
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| PathBuf::from(value));
+            assert_eq!(value, Some(fixture_path("/home/example").join(leaf)));
+        }
     }
 
     #[test]

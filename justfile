@@ -1558,6 +1558,7 @@ start name="dev": build
       . "$PWD/test/lib/instance.sh"; INST_STATE="$state" inst_restart "$pidfile" $$ || exit 1; exec env \
       "THEGN_ALACRITTY_CONFIG=$PWD/config/alacritty.toml" \
       "XDG_STATE_HOME=$state" \
+      "THEGN_STATE_DIR=$state" \
       "THEGN_NO_MIGRATE=1" \
       "{{bin}}"
 
@@ -1580,6 +1581,7 @@ install-clean: build
     exec env \
       "THEGN_ALACRITTY_CONFIG=$PWD/config/alacritty.toml" \
       "XDG_STATE_HOME=$state" \
+      "THEGN_STATE_DIR=$state" \
       "THEGN_NO_MIGRATE=1" \
       "{{bin}}"
 
@@ -1600,6 +1602,7 @@ start-dev name="dev": build
       . "$PWD/test/lib/instance.sh"; INST_STATE="$state" inst_restart "$pidfile" $$ || exit 1; exec env \
       "THEGN_ALACRITTY_CONFIG=$PWD/config/alacritty.toml" \
       "XDG_STATE_HOME=$state" \
+      "THEGN_STATE_DIR=$state" \
       "THEGN_NO_MIGRATE=1" \
       "THEGN_CHANNEL=dev" \
       "{{bin}}"
@@ -1725,6 +1728,7 @@ start-mq name="dev" gate="cargo build --workspace": build
       . "$PWD/test/lib/instance.sh"; INST_STATE="$state" inst_restart "$pidfile" $$ || exit 1; exec env \
       "THEGN_ALACRITTY_CONFIG=$PWD/config/alacritty.toml" \
       "XDG_STATE_HOME=$state" \
+      "THEGN_STATE_DIR=$state" \
       "THEGN_NO_MIGRATE=1" \
       "{{bin}}" --set merge_queue.enabled=true \
               --set 'merge_queue.gate_command={{gate}}' \
@@ -1761,6 +1765,7 @@ start-term name="dev" backend="": build-profiling (_apply-backend backend)
       'pidfile="$1"; lib="$2"; shift 2; . "$lib"; inst_record "$pidfile" $$ || exit 1; exec env "$@"' \
       sh "$pidfile" "$PWD/test/lib/instance.sh" \
       "XDG_STATE_HOME=$state" \
+      "THEGN_STATE_DIR=$state" \
       "SPRITES_TOKEN=${SPRITES_TOKEN:-}" \
       "THEGN_LOG=info,thegn::frame=debug,thegn::hydrate=debug,thegn::perf=debug" \
       "THEGN_PERF=1" \
@@ -1800,6 +1805,7 @@ start-term-release name="dev" backend="": release-profiling (_apply-backend back
       'pidfile="$1"; errlog="$2"; lib="$3"; shift 3; . "$lib"; inst_record "$pidfile" $$ || exit 1; exec env "$@" 2>"$errlog"' \
       sh "$pidfile" "$logs/stderr.log" "$PWD/test/lib/instance.sh" \
       "XDG_STATE_HOME=$state" \
+      "THEGN_STATE_DIR=$state" \
       "SPRITES_TOKEN=${SPRITES_TOKEN:-}" \
       "RUST_BACKTRACE=full" \
       "THEGN_LOG=debug,thegn=trace,thegn_core=trace,thegn_svc=trace" \
