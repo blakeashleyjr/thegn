@@ -2384,8 +2384,9 @@ fn shutdown_shares(share_supervisor: &mut crate::share::ShareSupervisor) {
     }
 }
 
-/// A last-worktree close exits the loop like a normal detach quit. Parked
-/// workspaces still own live daemon-backed panes in the global pane table.
+/// A last-worktree close exits the loop like a normal detach quit, even when
+/// other projects are parked. Parked workspaces still own live daemon-backed
+/// panes in the global pane table.
 fn exit_after_last_worktree_closed(
     share_supervisor: &mut crate::share::ShareSupervisor,
     session: &crate::session::Session,
@@ -2393,6 +2394,8 @@ fn exit_after_last_worktree_closed(
     panes: &Panes,
 ) {
     shutdown_shares(share_supervisor);
+    // The active session is empty here; persisting it could replace the saved
+    // layout with an empty one. Parked layouts were persisted when parked.
     crate::handlers::daemon_lifecycle::mark_session_panes_detached(session, panes);
     crate::handlers::daemon_lifecycle::mark_parked_panes_detached(workspace_pool, panes);
 }
@@ -11128,7 +11131,12 @@ async fn event_loop<T: Terminal>(
             &session,
             &pending_switch,
         ) {
-            exit_after_last_worktree_closed(&mut share_supervisor, &session, &workspace_pool, &panes);
+            exit_after_last_worktree_closed(
+                &mut share_supervisor,
+                &session,
+                &workspace_pool,
+                &panes,
+            );
             return Ok(()); // last worktree closed
         }
         if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
@@ -12590,7 +12598,12 @@ async fn event_loop<T: Terminal>(
             &session,
             &pending_switch,
         ) {
-            exit_after_last_worktree_closed(&mut share_supervisor, &session, &workspace_pool, &panes);
+            exit_after_last_worktree_closed(
+                &mut share_supervisor,
+                &session,
+                &workspace_pool,
+                &panes,
+            );
             return Ok(());
         }
 
@@ -35524,15 +35537,17 @@ mod last_worktree_exit_tests {
         let pending_switch = crate::workspace_switch_prep::PendingSwitch::default();
         assert!(crate::handlers::workspace_remove::session_closed_last_worktree(
             &session,
-            &pending_switch
+            &pending_switch,
         ));
 
         let mut shares = crate::share::ShareSupervisor::default();
         exit_after_last_worktree_closed(&mut shares, &session, &pool, &panes);
 
-        assert!(panes.table[&id]
-            .detach_flag_handle()
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)));
+        assert!(
+            panes.table[&id]
+                .detach_flag_handle()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        );
     }
 
     #[test]
@@ -35565,7 +35580,10 @@ mod last_worktree_exit_tests {
                 );
             }
         }
-        assert!(returns >= 8, "expected to find event_loop returns, found {returns}");
+        assert!(
+            returns >= 8,
+            "expected to find event_loop returns, found {returns}"
+        );
         // `?` propagation inside event_loop is outside this source-scan guard.
     }
 }
