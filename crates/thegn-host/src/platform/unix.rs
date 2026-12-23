@@ -1610,12 +1610,23 @@ fn linux_proc_mount_hides_processes() -> Option<bool> {
         let _source = fields.next()?;
         let super_options = fields.next()?;
         if mountpoint == "/proc" && filesystem == "proc" {
-            return Some(super_options.split(',').any(|option| {
-                option == "hidepid=1" || option == "hidepid=2" || option == "hidepid=4"
-            }));
+            return Some(proc_super_options_hide_processes(super_options));
         }
     }
     None
+}
+
+/// Whether a procfs superblock option list restricts which processes are
+/// visible. Linux 5.8+ prints `hidepid` by name (`noaccess`, `invisible`,
+/// `ptraceable`); older kernels print the numeric spelling.
+#[cfg(target_os = "linux")]
+fn proc_super_options_hide_processes(super_options: &str) -> bool {
+    super_options.split(',').any(|option| {
+        matches!(
+            option.strip_prefix("hidepid="),
+            Some("1" | "2" | "4" | "noaccess" | "invisible" | "ptraceable")
+        )
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -1637,6 +1648,27 @@ fn linux_state_is_live_member(pgid: i32, process_group: i32, state: char) -> boo
 
 #[cfg(all(test, target_os = "linux"))]
 mod linux_group_state_tests {
+    #[test]
+    fn named_hidepid_super_options_hide_processes() {
+        // Linux 5.8+ renders hidepid by name in /proc/self/mountinfo.
+        for hidden in [
+            "rw,hidepid=invisible",
+            "rw,hidepid=noaccess",
+            "rw,hidepid=ptraceable,gid=10",
+            "rw,hidepid=2",
+            "rw,hidepid=1",
+            "rw,hidepid=4",
+        ] {
+            assert!(super::proc_super_options_hide_processes(hidden), "{hidden}");
+        }
+        for visible in ["rw", "rw,hidepid=off", "rw,hidepid=0", "rw,subset=pid"] {
+            assert!(
+                !super::proc_super_options_hide_processes(visible),
+                "{visible}"
+            );
+        }
+    }
+
     #[test]
     fn process_group_state_parses_after_the_last_comm_parenthesis() {
         assert_eq!(
