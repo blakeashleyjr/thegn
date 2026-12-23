@@ -755,6 +755,7 @@ check-features:
     cargo check -p thegn-host --features iroh
     cargo clippy -p thegn-svc -p thegn-host --features thegn-host/iroh --all-targets -- -D warnings
     cargo nextest run -p thegn-svc --features iroh -E 'test(iroh_reach::) | test(/^control::tests::.*(iroh|relay|relay_policy|control_address)/)'
+    cargo nextest run -p thegn-client --features iroh -E 'test(iroh_transport::) | test(invitation::) | binary(views_integration) | binary(attach_integration)'
     cargo nextest run -p thegn-host --features iroh --test serve_iroh_relay_process
     cargo check -p tg-kit --features standalone
 
@@ -940,7 +941,7 @@ gui_route_literal_paths := "gui/thegn-gui/src ':!gui/thegn-gui/src/net'"
 cli_direct_connect_pat := 'cmd::session::connect\(|connect_daemon\(|ControlClient::new\('
 cli_direct_connect_paths := "crates/thegn-host/src/cmd ':!crates/thegn-host/src/cmd/session.rs' ':!crates/thegn-host/src/cmd/daemon.rs' ':!*_tests.rs' ':!*/tests.rs'"
 shared_frontend_io_pat := 'rusqlite|std::(fs|process)::|\btokio::|\b(tokio|rusqlite)\s*='
-shared_frontend_io_paths := "crates/thegn-proto/src crates/thegn-ui-core/src crates/thegn-term/src crates/thegn-client/src ':!crates/thegn-client/src/platform/native.rs' ':!crates/thegn-client/src/tests.rs'"
+shared_frontend_io_paths := "crates/thegn-proto/src crates/thegn-ui-core/src crates/thegn-term/src crates/thegn-client/src ':!crates/thegn-client/src/platform/native.rs' ':!crates/thegn-client/src/platform/iroh_transport.rs' ':!crates/thegn-client/src/tests.rs'"
 
 # --- quality --------------------------------------------------------------
 

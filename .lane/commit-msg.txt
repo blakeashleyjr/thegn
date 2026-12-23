@@ -1,8 +1,10 @@
-test(core): make the attention batch tests detect per-row commits
+feat(client): land the Iroh transport and move invitation parsing into thegn-client
 
-Seed live session hands for every worktree and assert only the targeted ones
-are cleared. Install a commit hook and assert one commit per batch. The
-notification batch test now dismisses two of three rows and checks the
-remaining unread id.
+Brings in tg/the-3728 (RT-46): `thegn-client` gains an `iroh` feature with
+`platform::IrohTransport` (one persistent connection per server, one bi-stream
+per request), compiled out on wasm32, and the attach/views integration tests
+run over unix socket and direct Iroh. The v1/v2 invitation parser, relay-mode
+and dial-address helpers move from the mobile spike into
+`thegn_client::invitation`; the spike now imports them.
 
-Refs: THE-3816
+Refs: THE-3970

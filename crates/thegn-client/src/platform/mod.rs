@@ -87,6 +87,12 @@ pub use native::{
     default_transport_with, jitter_unit, monotonic_ms,
 };
 
+// The control API over a persistent Iroh connection (`--features iroh`).
+#[cfg(all(feature = "iroh", not(target_arch = "wasm32")))]
+mod iroh_transport;
+#[cfg(all(feature = "iroh", not(target_arch = "wasm32")))]
+pub use iroh_transport::{IROH_CONTROL_ALPN, IrohRelay, IrohTransport, iroh_transport};
+
 #[cfg(target_arch = "wasm32")]
 mod web;
 #[cfg(target_arch = "wasm32")]

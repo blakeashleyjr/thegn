@@ -2756,6 +2756,13 @@
       "changes": [
         "the-3721-server-operations"
       ]
+    },
+    {
+      "issue": "THE-3728",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "gui-client-iroh-transport"
+      ]
     }
   ]
 }
