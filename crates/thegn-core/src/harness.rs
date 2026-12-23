@@ -420,8 +420,12 @@ pub fn harness(id: &str) -> Option<&'static dyn Harness> {
 /// bounded, and only the characters real harness ids use (uuids, iso stamps).
 /// Resume ids cross MCP/HTTP/CLI as untrusted input, so an id that fails this is
 /// refused rather than interpolated (the resume command shell-quotes on top).
+/// A leading `-` is refused too: shell quoting does not stop the vendor CLI
+/// parsing `codex resume --dangerously-bypass-approvals-and-sandbox` as a
+/// flag, and no real harness id starts with one.
 pub fn session_id_ok(id: &str) -> bool {
     !id.is_empty()
+        && !id.starts_with('-')
         && id.len() <= 256
         && id
             .bytes()
@@ -430,8 +434,9 @@ pub fn session_id_ok(id: &str) -> bool {
 
 /// Whether an id is safe to pass as a native fork operand.
 ///
-/// In addition to [`session_id_ok`], reject leading `-` because vendor option
-/// parsing may treat it as another flag after the fork/resume option.
+/// Explicitly rejects a leading `-` (vendor option parsing may treat it as
+/// another flag after the fork/resume option); [`session_id_ok`] now refuses
+/// it as well, so this stays as the fork call sites' named check.
 pub fn fork_session_id_ok(id: &str) -> bool {
     session_id_ok(id) && !id.starts_with('-')
 }
@@ -937,16 +942,20 @@ impl Harness for Antigravity {
 
 // --- pure session-summary parsers -------------------------------------------
 
-/// Collapse to a single truncated display line: first non-empty line, internal
-/// whitespace collapsed, capped at `max` chars with an ellipsis. Never carries
-/// newlines, so a summary can never smuggle a second line into a listing.
+/// Collapse to a single truncated display line: strip terminal control
+/// characters, collapse internal whitespace, redact credential-shaped text via
+/// the shared [`crate::log_redact`] policy, and cap at `max` chars with an
+/// ellipsis. Never carries newlines, so a summary can never smuggle a second
+/// line into a listing.
 fn one_line(s: &str, max: usize) -> String {
-    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let visible: String = s.chars().filter(|ch| !ch.is_control()).collect();
+    let collapsed = visible.split_whitespace().collect::<Vec<_>>().join(" ");
     let collapsed = collapsed.trim();
-    if collapsed.chars().count() <= max {
-        return collapsed.to_string();
+    let redacted = crate::log_redact::redact_text_line(collapsed);
+    if redacted.chars().count() <= max {
+        return redacted;
     }
-    let cut: String = collapsed.chars().take(max.saturating_sub(1)).collect();
+    let cut: String = redacted.chars().take(max.saturating_sub(1)).collect();
     format!("{}…", cut.trim_end())
 }
 
@@ -1415,6 +1424,26 @@ mod tests {
         assert!(!session_id_ok(&"x".repeat(257)));
     }
 
+    #[test]
+    fn option_shaped_session_ids_are_refused_for_every_resume_form() {
+        // Regression: `session_id_ok` admitted a leading `-`, so an untrusted
+        // resume id (MCP/HTTP/CLI) such as this one became
+        // `codex resume --dangerously-bypass-approvals-and-sandbox` — shell
+        // quoting keeps it one word, but the vendor CLI still parses a flag.
+        for id in [
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--dangerously-skip-permissions",
+            "-c",
+            "-",
+        ] {
+            assert!(!session_id_ok(id), "{id}");
+            assert!(!fork_session_id_ok(id), "{id}");
+        }
+        // Real ids keep passing: UUIDs and ISO-stamp ids with interior dashes.
+        assert!(session_id_ok("0c1f2e3d-4a5b-4c6d-8e7f-0123456789ab"));
+        assert!(session_id_ok("2026-08-25T10_00_00-abc"));
+    }
+
     // --- home / login facts ------------------------------------------------
 
     #[test]
@@ -1635,6 +1664,69 @@ mod tests {
         assert_eq!(one_line("a\nb\nc", 40), "a b c");
         assert_eq!(one_line(&"ab".repeat(100), 5), "abab…");
         assert_eq!(one_line("", 5), "");
+    }
+
+    #[test]
+    fn session_summaries_redact_credentials_before_truncation() {
+        // Regression: one_line returned `Authorization: Bearer ...` verbatim,
+        // reaching the HTTP agent.sessions record that promises to be
+        // credential-free.
+        let claude =
+            br#"{"type":"user","cwd":"/w","message":{"content":"Authorization: Bearer secret-sentinel"}}"#;
+        let s = parse_claude_session_summary(claude).unwrap();
+        assert_eq!(s.summary, "Authorization: Bearer ***redacted***");
+        assert!(!s.summary.contains("secret-sentinel"));
+
+        let codex =
+            br#"{"type":"event_msg","payload":{"type":"user_message","message":"Authorization: Bearer secret-sentinel"}}"#;
+        let s = parse_codex_session_summary(codex).unwrap();
+        assert_eq!(s.summary, "Authorization: Bearer ***redacted***");
+        assert!(!s.summary.contains("secret-sentinel"));
+
+        // Redaction happens before the length cap: a long secret token must not
+        // leak its prefix through truncation.
+        assert_eq!(
+            one_line(
+                &format!("Authorization: Bearer {}", "s".repeat(200)),
+                SUMMARY_MAX
+            ),
+            "Authorization: Bearer ***redacted***"
+        );
+
+        // Ordinary user-turn summaries are preserved verbatim.
+        let claude_ok =
+            br#"{"type":"user","cwd":"/w","message":{"content":"Fix the flaky test in usage.rs please"}}"#;
+        assert_eq!(
+            parse_claude_session_summary(claude_ok).unwrap().summary,
+            "Fix the flaky test in usage.rs please"
+        );
+        let codex_ok =
+            br#"{"type":"event_msg","payload":{"type":"user_message","message":"Add a flag"}}"#;
+        assert_eq!(
+            parse_codex_session_summary(codex_ok).unwrap().summary,
+            "Add a flag"
+        );
+    }
+
+    #[test]
+    fn session_summaries_strip_terminal_control_characters() {
+        // Regression: a decoded ESC/BEL in a user turn survived one_line and
+        // was written straight to the operator's terminal by `agent sessions`.
+        let claude =
+            br#"{"type":"user","cwd":"/w","message":{"content":"save \u001b[2J the \u0007 screen"}}"#;
+        let s = parse_claude_session_summary(claude).unwrap();
+        assert!(!s.summary.chars().any(char::is_control), "{:?}", s.summary);
+        assert!(!s.summary.contains('\u{1b}'));
+        assert!(s.summary.contains("save"));
+        assert!(s.summary.contains("screen"));
+
+        let codex =
+            br#"{"type":"event_msg","payload":{"type":"user_message","message":"save \u001b[2J the \u0007 screen"}}"#;
+        let s = parse_codex_session_summary(codex).unwrap();
+        assert!(!s.summary.chars().any(char::is_control), "{:?}", s.summary);
+        assert!(s.summary.contains("save"));
+        assert!(s.summary.contains("screen"));
+        assert_eq!(one_line("a\u{1b}[2Jb\u{7}c", 40), "a[2Jbc");
     }
 
     // --- per-impl usage parity (delegation is behaviour-identical) ---------

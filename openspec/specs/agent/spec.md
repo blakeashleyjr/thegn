@@ -1476,6 +1476,23 @@ prompt SHALL use that form with the prompt inside it.
   `headless: true` and an empty or whitespace prompt
 - **THEN** the launch is refused and no interactive resume command is rendered
 
+### Requirement: Option-shaped native session ids are refused before command construction
+
+Any explicit resume id, recorded native session id, or fork source id SHALL
+satisfy the harness session-id shape before a resume or fork command is
+constructed: non-empty, at most 256 characters, only ASCII alphanumerics and
+`-`, `_`, `.`, and no leading `-`. An id with a leading `-` SHALL be refused as
+invalid rather than passed to a vendor CLI, whose option parser treats it as a
+flag even when the shell quotes it as one word. Real ids (UUIDs and ISO-stamp
+ids with interior dashes) SHALL remain admitted.
+
+#### Scenario: Option-shaped session id is refused before command construction
+
+- **WHEN** an explicit resume, a recorded native session id, or a fork source
+  carries an id such as `--dangerously-bypass-approvals-and-sandbox` or `-c`
+- **THEN** the launch or fork is refused with an invalid-session-id error and
+  no resume or fork command is rendered
+
 ### Requirement: Pi lifecycle reporting extension is managed by MCP wire
 
 `thegn mcp wire` SHALL install or update a version-marked pi extension under
