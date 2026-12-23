@@ -979,6 +979,7 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
                         bind,
                         adopt,
                         track: tracked_issue.as_deref(),
+                        supersede: false,
                         permissions,
                         widen_permissions,
                     },
@@ -1399,6 +1400,9 @@ pub(crate) struct PlainOpen<'a> {
     pub adopt: bool,
     /// `--track <issue>`: write a dispatch row for the opened session.
     pub track: Option<&'a str>,
+    /// `agent run --supersede`: abandon the issue's active row (even a live
+    /// one) when reserving the tracked row.
+    pub supersede: bool,
     pub permissions: Vec<String>,
     pub widen_permissions: bool,
 }
@@ -1547,6 +1551,7 @@ pub(crate) async fn open_plain(
         bind,
         adopt,
         track,
+        supersede,
         permissions,
         widen_permissions,
     } = open;
@@ -1606,8 +1611,19 @@ pub(crate) async fn open_plain(
     let tracked = match track {
         Some(track_issue) => {
             let db = Db::open()?;
-            let row_id = crate::cmd::session_track::reserve_track(&db, track_issue, &wt, &agent)?;
-            Some((db, row_id))
+            let admission = crate::cmd::session_track::reserve_track(
+                &db,
+                track_issue,
+                &wt,
+                &agent,
+                supersede,
+            )?;
+            for old in &admission.superseded {
+                thegn_core::msg::warn(&format!(
+                    "superseded dispatch {old}; its worker session (if any) was not stopped (`session close` it yourself)"
+                ));
+            }
+            Some((db, admission.id))
         }
         None => None,
     };
@@ -6524,6 +6540,7 @@ mod hunt2_host_36_tests {
                 bind: false,
                 adopt: false,
                 track: Some("linear:THE-77"),
+                supersede: false,
                 permissions: Vec::new(),
                 widen_permissions: false,
             },

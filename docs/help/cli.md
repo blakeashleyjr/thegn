@@ -457,6 +457,7 @@ no-daemon error. There is no new config key.
 
 `thegn serve --iroh-direct --no-pair-url` opts into a separate Iroh control
 listener and prints only its stable peer ID and concrete direct IP addresses.
+Set `[serve.iroh] listen = "direct"` to select the same mode without the flag.
 Direct mode requires a reachable IP path and does not use relays, address
 lookup, Tailscale, or the sandbox `ExecReq` protocol. Run
 `thegn pair direct new --endpoint-id <id> [--address <ip:port>]... [--relay-url <https-url>]... --out invite.json`
@@ -497,6 +498,7 @@ connection metadata, not content), and `off` refuses to start and names
 `serve.iroh.relay`. Startup prints the peer ID, any direct addresses and the
 relay URL. This mode cannot be combined with `--iroh-direct` and is available
 on the dev channel only. Supply at least one `--address` or `--relay-url`.
+Set `[serve.iroh] listen = "relay"` to select the same mode without the flag.
 The repeatable `--relay-url` option puts relay URLs in the invitation; redeem
 may use only those relays, plus any direct IP addresses supplied in the
 invitation, and saves the relay URLs in the profile. Invitations are versioned
@@ -1167,6 +1169,9 @@ worktree's environment pin (the same pin changed by `env set`), and
 `--track <ISSUE>` to record the
 run in the dispatch roster under an issue id. `--account <name>` qualifies the
 tracked identity with a configured tracker account and requires `--track`.
+A `waiting_human` row whose worker has exited does not block a re-run; it is
+abandoned as `superseded by dispatch N`. `--supersede` (needs `--track`) does the
+same for a live row, but does not stop the old worker session.
 
 Add `--wait` to block for completion and print the output tail. The default
 wait limit is 3600 seconds; an explicit `--timeout <SECS>` requires `--wait`

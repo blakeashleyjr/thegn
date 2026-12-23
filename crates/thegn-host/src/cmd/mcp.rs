@@ -1459,6 +1459,7 @@ async fn fetch_state(
                     bind: false,
                     adopt: false,
                     track: Some(issue_id),
+                    supersede: false,
                     permissions: Vec::new(),
                     widen_permissions: false,
                 },

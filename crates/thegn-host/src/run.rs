@@ -2396,6 +2396,22 @@ fn shutdown_shares(share_supervisor: &mut crate::share::ShareSupervisor) {
     }
 }
 
+/// A last-worktree close exits the loop like a normal detach quit, even when
+/// other projects are parked. Parked workspaces still own live daemon-backed
+/// panes in the global pane table.
+fn exit_after_last_worktree_closed(
+    share_supervisor: &mut crate::share::ShareSupervisor,
+    session: &crate::session::Session,
+    workspace_pool: &crate::workspace_pool::WorkspacePool,
+    panes: &Panes,
+) {
+    shutdown_shares(share_supervisor);
+    // The active session is empty here; persisting it could replace the saved
+    // layout with an empty one. Parked layouts were persisted when parked.
+    crate::handlers::daemon_lifecycle::mark_session_panes_detached(session, panes);
+    crate::handlers::daemon_lifecycle::mark_parked_panes_detached(workspace_pool, panes);
+}
+
 /// DELETE these worktree groups from disk (`git worktree remove`, branch
 /// kept) and close them. Home groups are never deletable. Returns the status
 /// line summarizing what happened.
@@ -11139,7 +11155,12 @@ async fn event_loop<T: Terminal>(
             &session,
             &pending_switch,
         ) {
-            shutdown_shares(&mut share_supervisor);
+            exit_after_last_worktree_closed(
+                &mut share_supervisor,
+                &session,
+                &workspace_pool,
+                &panes,
+            );
             return Ok(()); // last worktree closed
         }
         if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
@@ -12601,6 +12622,12 @@ async fn event_loop<T: Terminal>(
             &session,
             &pending_switch,
         ) {
+            exit_after_last_worktree_closed(
+                &mut share_supervisor,
+                &session,
+                &workspace_pool,
+                &panes,
+            );
             return Ok(());
         }
 
@@ -35528,6 +35555,88 @@ mod startup_deferred_work_tests {
         ]
         .concat();
         assert!(!source.contains(&eager_clone));
+    }
+}
+
+#[cfg(test)]
+mod last_worktree_exit_tests {
+    use super::*;
+
+    #[test]
+    fn last_worktree_exit_detaches_parked_daemon_panes() {
+        let (tx, _rx) = tokio::sync::mpsc::channel::<crate::pane::PaneEvent>(16);
+        let mut panes = Panes::new(tx);
+        let id = panes.insert_test_daemon_pane("parked-sid".into());
+        let mut pool = crate::workspace_pool::WorkspacePool::default();
+        let mut group = crate::session::WorktreeGroup::new(
+            "other/home",
+            crate::session::GroupKind::Home,
+            "/tmp/other",
+        );
+        group.tabs[0].center = crate::center::CenterTree::Leaf(id);
+        pool.stash(
+            "/r/other".into(),
+            crate::workspace_pool::ResidentWorkspace {
+                worktrees: vec![group],
+                active: 0,
+            },
+            &mut panes,
+        );
+        let session = crate::session::Session {
+            id: "/r/app".into(),
+            ..Default::default()
+        };
+        let pending_switch = crate::workspace_switch_prep::PendingSwitch::default();
+        assert!(crate::handlers::workspace_remove::session_closed_last_worktree(
+            &session,
+            &pending_switch,
+        ));
+
+        let mut shares = crate::share::ShareSupervisor::default();
+        exit_after_last_worktree_closed(&mut shares, &session, &pool, &panes);
+
+        assert!(
+            panes.table[&id]
+                .detach_flag_handle()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        );
+    }
+
+    #[test]
+    fn every_event_loop_return_marks_panes_detached() {
+        let source = include_str!("run.rs");
+        let start = source
+            .find("async fn event_loop<T: Terminal>(")
+            .expect("event loop definition");
+        let end = source[start..]
+            .find("\n}\n")
+            .map(|offset| start + offset)
+            .expect("event loop end");
+        let event_loop = &source[start..end];
+        let cleanup = [
+            "run_quit_body(",
+            "mark_parked_panes_detached(",
+            "detach_after_terminal_loss(",
+            "exit_after_last_worktree_closed(",
+        ];
+        let lines: Vec<_> = event_loop.lines().collect();
+        let mut returns = 0;
+        for (index, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("return Ok(") || trimmed.starts_with("return Err(") {
+                returns += 1;
+                let before = lines[index.saturating_sub(15)..index].join("\n");
+                assert!(
+                    cleanup.iter().any(|needle| before.contains(needle)),
+                    "event_loop return lacks pane detach cleanup: {line}"
+                );
+            }
+        }
+        assert!(
+            returns >= 8,
+            "expected to find event_loop returns, found {returns}"
+        );
+        // `?` propagation inside event_loop is outside this source-scan guard.
     }
 }
 
