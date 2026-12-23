@@ -3482,6 +3482,7 @@ class WorkflowPolicyTests(unittest.TestCase):
         ]
         self.assertEqual(1, len(checks))
         self.assertIn("cargo fetch --locked", runs[checks[0]])
+        self.assertNotIn("if", steps[checks[0]])
         self.assertNotIn("continue-on-error", steps[checks[0]])
         self.assertLess(checks[0], runs.index("nix develop --command just deps-audit"))
         self.assertFalse(any("--from-lock" in run for run in runs))

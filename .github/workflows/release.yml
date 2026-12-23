@@ -774,10 +774,14 @@ jobs:
         run: |
           set -euo pipefail
           cargo fetch --locked
-          python3 -B scripts/third_party_notices.py --check || {
+          status=0
+          python3 -B scripts/third_party_notices.py --check || status=$?
+          if [ "$status" -eq 1 ]; then
             echo "::error::THIRD_PARTY_NOTICES.md is stale against Cargo.lock at the admitted commit (run: just third-party-notices and commit)"
-            exit 1
-          }
+          elif [ "$status" -ne 0 ]; then
+            echo "::error::third-party notices check failed to run (exit $status): metadata or I/O error, not drift"
+          fi
+          exit "$status"
       - name: Build thegn
         run: cargo build --release --locked --no-default-features -p thegn-host --bin thegn
       - name: Generate completions

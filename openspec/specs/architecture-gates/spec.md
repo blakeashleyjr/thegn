@@ -66,6 +66,21 @@ evaluated and rejected or deferred for adoption SHOULD have its verdict
 recorded in an ADR or OpenSpec change so the question is not silently
 re-asked.
 
+The committed `THIRD_PARTY_NOTICES.md` SHALL match `Cargo.lock`. The release
+train SHALL run `scripts/third_party_notices.py --check` on the admitted
+immutable revision, after `cargo fetch --locked` and before any release asset
+is uploaded, and SHALL fail on drift, reporting a drift message for exit status
+1 and a distinct run-failure message for any other non-zero status. The
+scheduled dependency audit SHALL run the same check and report drift as a
+failure.
+
+#### Scenario: A stale notices file fails the release train
+
+- **WHEN** a crate is added to `Cargo.lock` without regenerating
+  `THIRD_PARTY_NOTICES.md`
+- **THEN** the release train fails before upload and the scheduled dependency
+  audit fails, each with a drift message
+
 #### Scenario: A disallowed license fails the gate
 
 - **WHEN** a direct dependency whose license is outside `deny.toml`'s
