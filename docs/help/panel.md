@@ -224,7 +224,8 @@ and Esc retracts that drill. At Half, the inline preview follows the cursor;
 rapid selection follows the latest row, and results from a previous worktree
 are discarded.
 `space` stages, and `e` cycles panel width. Untracked files preview as all
-additions and are intent-added (`add -N`) only on the first stage. In staging,
+additions; the first line stage adds only the selected lines to the index.
+A refused first stage leaves the index and worktree untouched. In staging,
 line discard is refused in the STAGED pane (unstage with `space`) and on an
 untracked file (`d` on its Changes row deletes the file).
 

@@ -300,6 +300,35 @@ minimum size at which the modal is rendered.
 - **WHEN** the terminal is resized below its minimum dimensions while rollback is open
 - **THEN** pressing Enter does not enqueue a discard
 
+#### Scenario: Rollback batch fails part-way
+
+- **WHEN** a rollback batch discards earlier paths and then a later path fails
+- **THEN** the error reports how many files were already rolled back and the failing path
+- **AND** the operation stops on the failing path and leaves later paths untouched
+
+### Requirement: Refused untracked line staging preserves index and worktree state
+
+Partial line staging of an untracked file SHALL validate the worktree against
+the preview and then enter the selected lines in the index with a single
+cached apply that refuses an existing entry. A refused stage SHALL leave the
+index exactly as it was before the attempt, including an unborn branch and a
+staged deletion, and SHALL leave the worktree contents untouched.
+
+#### Scenario: Untracked file changes after its preview
+
+- **WHEN** an untracked file's content changes after its preview is captured and the stale stage runs
+- **THEN** the operation refuses and preserves the edited worktree file without adding an index entry
+
+#### Scenario: Untracked file is staged after its preview
+
+- **WHEN** another writer stages the file after its untracked preview is captured and the stale stage runs
+- **THEN** the operation refuses and preserves the staged blob and worktree contents
+
+#### Scenario: Refused staging on an unborn branch or staged deletion
+
+- **WHEN** untracked line staging is refused in a repository with an unborn HEAD or a staged deletion of the same path
+- **THEN** the pre-existing index absence is preserved, so the unborn index stays empty and the staged deletion remains staged
+
 ### Requirement: Key references do not displace panel content
 
 The PANE KEYS and LAYOUT KEYS reference blocks SHALL render only when the panel

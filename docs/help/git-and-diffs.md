@@ -34,7 +34,8 @@ keeps the `enter to stage lines` hint visible. Commit file summaries decode
 Git-quoted paths so spaces, tabs and non-ASCII names display as paths.
 `space` stages, `/` filters the file list (stage and discard act on the
 highlighted match), and `e` cycles panel width. Untracked files preview as all
-additions and are intent-added (`add -N`) only on the first stage. In staging,
+additions; the first line stage adds only the selected lines to the index.
+A refused first stage leaves the index and worktree untouched. In staging,
 line discard is refused in the STAGED pane (unstage with `space`) and on an
 untracked file (`d` on its Changes row deletes the file). In staging, `/`
 searches the focused staged or unstaged diff; matches are highlighted, `n` and

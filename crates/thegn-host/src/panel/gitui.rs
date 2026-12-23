@@ -93,7 +93,8 @@ pub struct StagingUi {
     pub anchor: Option<usize>,
     pub scroll: usize,
     /// The current diff was synthesized from an untracked worktree file.
-    /// Its first stage must establish intent-to-add inside the mutation.
+    /// Its first stage validates the worktree and enters the index in one
+    /// cached apply.
     pub untracked: bool,
     /// A `/` search scoped to the active staged or unstaged diff.
     pub search: Option<StageSearch>,
