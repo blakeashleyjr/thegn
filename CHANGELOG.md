@@ -7,6 +7,10 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Opening the state database no longer re-reads every page on each open. The integrity check runs once per process for each database file, and again after a schema change or file replacement.
+
 ## [0.1.0-alpha.183] — 2026-12-19
 
 ### Fixed

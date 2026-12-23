@@ -2406,9 +2406,14 @@ impl Db {
             );
         }
 
-        // Schema verification can be memoized, but `quick_check` must run on
-        // every open: another process can corrupt a data page in place while
-        // leaving the schema stamp readable.
+        // Schema-shape probes and `quick_check` are both memoized per
+        // `VerificationKey` (file identity + schema version + schema cookie), once
+        // per process. A key enters the memo only after this open passes both, so a
+        // hit proves this identity already passed quick_check here. Full-init and
+        // migration opens, unshared paths and files without a reliable identity have
+        // no key and are checked on every open. In-place page corruption that leaves
+        // the schema cookie unchanged is detected by the next process (deliberate:
+        // THE-4144; quick_check reads every page and Db::open is called on hot paths).
         let verification_key = if open_mode(ver, SCHEMA_VERSION) == OpenMode::Fast
             && ver == SCHEMA_VERSION
             && shared_path.is_some()
@@ -2433,7 +2438,7 @@ impl Db {
                     file.display()
                 )
             })?;
-            if metadata.len() > 0 {
+            if metadata.len() > 0 && !schema_verified {
                 #[cfg(test)]
                 db_open_memo::count_integrity_check();
                 let verdict: String = conn

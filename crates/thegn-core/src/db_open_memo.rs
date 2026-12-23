@@ -1,4 +1,4 @@
-//! Process-local memo for schema-shape verification of a shared DB.
+//! Process-local memo for schema-shape and page-integrity verification of a shared DB.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -65,9 +65,9 @@ pub(super) fn verify_once(
     key: VerificationKey,
     verify: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    // Page integrity is checked separately on every open. This memo avoids
-    // repeating only the schema-shape probes for the same file identity, schema
-    // version and SQLite schema cookie.
+    // A key is inserted only after the caller's open has passed `quick_check`
+    // and these schema-shape probes, so `is_verified` also gates the page scan
+    // in `Db::init_with` (THE-4144).
     if is_verified(&key) {
         return Ok(());
     }
@@ -115,21 +115,22 @@ mod tests {
     use super::{VerificationKey, integrity_check_count, verify_once};
     use crate::db::Db;
 
-    /// Integrity is checked on every current-schema open so in-place
-    /// corruption cannot bypass recovery guidance.
+    /// Integrity is checked once per process for each file identity, schema
+    /// version and schema cookie; warm opens do not repeat the page scan.
     #[test]
-    fn fast_open_rechecks_integrity_on_every_open() {
+    fn fast_open_checks_integrity_once_per_file_identity() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("scan.db");
         ready_db(&path); // bootstrap
         ready_db(&path); // first fast open: checks and memoizes
         let before = integrity_check_count();
-        ready_db(&path);
-        ready_db(&path);
+        for _ in 0..100 {
+            ready_db(&path);
+        }
         assert_eq!(
             integrity_check_count(),
-            before + 2,
-            "every open must recheck database integrity"
+            before,
+            "warm opens of one file identity reuse the quick_check memo"
         );
 
         let replacement = dir.path().join("replacement.db");
@@ -141,6 +142,23 @@ mod tests {
             integrity_check_count(),
             before + 1,
             "a replacement inode is checked again"
+        );
+    }
+
+    /// An ordinary path is not the shared state DB, so its opens have no memo
+    /// key and every one of them still scans the file.
+    #[test]
+    fn warm_open_without_memo_key_still_checks_integrity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unshared.db");
+        drop(Db::open_at(&path).unwrap());
+        let before = integrity_check_count();
+        drop(Db::open_at(&path).unwrap());
+        drop(Db::open_at(&path).unwrap());
+        assert_eq!(
+            integrity_check_count(),
+            before + 2,
+            "opens without a verification key check integrity every time"
         );
     }
 
@@ -179,6 +197,8 @@ mod tests {
         file.write_all(&[0; 100]).unwrap();
         drop(file);
 
+        // The probe table changed the schema cookie, so this open has a new key,
+        // misses the memo (as a new process would) and runs quick_check.
         let error = match Db::open_connection(&path, BUSY)
             .and_then(|conn| Db::init_with(conn, true, Some(&path), Some(&path), BUSY))
         {
