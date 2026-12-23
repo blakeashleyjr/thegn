@@ -579,13 +579,34 @@ static CI_DETAIL_FLIGHT: std::sync::Mutex<CiDetailCoordinator> =
     });
 
 fn submit_ci_detail(request: CiDetailRequest) {
+    submit_ci_detail_with(request, spawn_ci_detail_worker);
+}
+
+/// Testable core of [`submit_ci_detail`]: the worker spawn is a parameter. A
+/// refused thread (resource exhaustion) must neither panic the event loop that
+/// submitted the drill nor leave the flight marked running forever, which
+/// would report every later drill busy or queue it behind a fetch that never
+/// runs.
+fn submit_ci_detail_with(
+    request: CiDetailRequest,
+    spawn: impl FnOnce(CiDetailRequest) -> std::io::Result<()>,
+) {
     let mut coordinator = CI_DETAIL_FLIGHT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match coordinator.flight.submit(request.token.clone()) {
         crate::ci_flight::FlightAdmission::Started => {
             drop(coordinator);
-            spawn_ci_detail_worker(request);
+            let cancel = std::sync::Arc::clone(&request.token.cancel);
+            if let Err(error) = spawn(request) {
+                tracing::warn!(
+                    target: "thegn::ci",
+                    %error,
+                    "could not start the CI run detail fetch thread"
+                );
+                // Releases the flight only if it still names this request.
+                drop(CiDetailFlightGuard { cancel });
+            }
         }
         crate::ci_flight::FlightAdmission::Busy => {
             tracing::debug!(
@@ -600,8 +621,8 @@ fn submit_ci_detail(request: CiDetailRequest) {
     }
 }
 
-fn spawn_ci_detail_worker(mut request: CiDetailRequest) {
-    thegn_core::thread_name::spawn_named("thegn-ci-detail", move || {
+fn spawn_ci_detail_worker(mut request: CiDetailRequest) -> std::io::Result<()> {
+    thegn_core::thread_name::try_spawn_named("thegn-ci-detail", move || {
         loop {
             let _guard = CiDetailFlightGuard {
                 cancel: std::sync::Arc::clone(&request.token.cancel),
@@ -623,7 +644,8 @@ fn spawn_ci_detail_worker(mut request: CiDetailRequest) {
             };
             request = next;
         }
-    });
+    })
+    .map(drop)
 }
 
 struct CiDetailFlightGuard {
@@ -1165,7 +1187,7 @@ pub(crate) fn run_pr_view_action(
             Err(error) => {
                 let status = format!("{label} failed: {}", error.describe());
                 thegn_core::msg::warn(&status);
-                matches!(label, "pr approve" | "pr review" | "pr rerun-checks").then_some(status)
+                pr_action_failure_status(label, status)
             }
         };
         if let Some(status) = status
@@ -1177,6 +1199,14 @@ pub(crate) fn run_pr_view_action(
             let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }
     });
+}
+
+/// The status line for a failed PR-view action. Every failure is surfaced, so a
+/// rejected comment, reply or line comment does not leave the optimistic
+/// "Posting…" status to expire as if it had been posted. A merge has already
+/// delivered its own outcome text, which this would only restate.
+fn pr_action_failure_status(label: &str, status: String) -> Option<String> {
+    (label != "pr merge").then_some(status)
 }
 
 pub(crate) struct PanelPrActionCtx<'a> {
@@ -1332,7 +1362,11 @@ pub(crate) fn run_pr_create(
         };
         let forges = crate::forge_handle::get();
         if let Err(e) = forges.for_loc(&loc).create_pr(&loc, &opts) {
-            thegn_core::msg::warn(&format!("pr create failed: {}", e.describe()));
+            let status = format!("pr create failed: {}", e.describe());
+            thegn_core::msg::warn(&status);
+            if let Err(error) = tx.send(RefreshKind::PrActionStatus(status)) {
+                tracing::debug!(target: "thegn::pr", %error, "PR creation failure status was not delivered");
+            }
         }
         if tx.send(RefreshKind::Pr).is_ok()
             && let Err(error) = waker.wake()
@@ -2101,7 +2135,16 @@ fn log_pager_argv(pager: Option<&str>, path: &std::path::Path) -> Vec<String> {
     } else {
         path.into_owned()
     };
-    argv.push("+G".to_owned());
+    // `+G` (jump to the end) is `less` syntax. Another `$PAGER` reads it as a
+    // file name or an unknown option (`bat`, `cat`, `most`) and fails or
+    // prints an error before the log, so only `less` is given it.
+    if argv
+        .first()
+        .and_then(|program| std::path::Path::new(program).file_name())
+        .is_some_and(|name| name == "less")
+    {
+        argv.push("+G".to_owned());
+    }
     argv.push(path);
     argv
 }
@@ -2607,15 +2650,56 @@ mod tests {
     #[test]
     fn log_pager_argv_keeps_hostile_path_as_one_literal_argument() {
         let path = std::path::Path::new("/tmp/log dir;$(touch nope)'s/thegn.log");
-        let argv = log_pager_argv(Some("pager-tool --quiet"), path);
+        let argv = log_pager_argv(Some("less --quiet"), path);
         assert_eq!(
             argv.iter().map(String::as_str).collect::<Vec<_>>(),
             [
-                "pager-tool",
+                "less",
                 "--quiet",
                 "+G",
                 "/tmp/log dir;$(touch nope)'s/thegn.log"
             ]
+        );
+    }
+
+    #[test]
+    fn log_pager_argv_gives_jump_to_end_only_to_less() {
+        let path = std::path::Path::new("/tmp/thegn.log");
+        for pager in ["bat --paging=always", "most", "pager-tool --quiet"] {
+            let argv = log_pager_argv(Some(pager), path);
+            assert!(
+                !argv.iter().any(|arg| arg == "+G"),
+                "{pager}: `+G` is less syntax and must not reach another pager: {argv:?}"
+            );
+            assert_eq!(argv.last().map(String::as_str), Some("/tmp/thegn.log"));
+        }
+        assert_eq!(
+            log_pager_argv(Some("/usr/bin/less -R"), path),
+            ["/usr/bin/less", "-R", "+G", "/tmp/thegn.log"]
+        );
+    }
+
+    #[test]
+    fn every_failed_pr_view_action_except_merge_reports_a_status() {
+        for label in [
+            "pr comment",
+            "pr reply",
+            "pr line-comment",
+            "pr approve",
+            "pr review",
+            "pr rerun-checks",
+        ] {
+            let status = format!("{label} failed: forbidden");
+            assert_eq!(
+                pr_action_failure_status(label, status.clone()),
+                Some(status),
+                "{label} failure must reach the status line"
+            );
+        }
+        // A merge already delivered its own outcome text.
+        assert_eq!(
+            pr_action_failure_status("pr merge", "pr merge failed: x".into()),
+            None
         );
     }
 
@@ -3576,8 +3660,54 @@ mod tests {
         }
     }
 
+    /// Serializes the tests that drive the process-wide `CI_DETAIL_FLIGHT`
+    /// when the runner shares one process between tests.
+    static CI_DETAIL_FLIGHT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
+    #[test]
+    fn refused_ci_detail_thread_releases_the_flight_instead_of_panicking() {
+        let _serial = CI_DETAIL_FLIGHT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = CiDetailFlightReset;
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let (refresh_tx, _refresh_rx) = tokio::sync::mpsc::unbounded_channel();
+        let request = |run_id: &str| CiDetailRequest {
+            worktree: std::path::PathBuf::from("/wt-spawn-refused"),
+            cfg: thegn_core::config::CiConfig::default(),
+            refresh_tx: refresh_tx.clone(),
+            waker: waker.clone(),
+            run: thegn_core::ci::CiRun::default(),
+            generation: None,
+            token: ci_detail_token("/wt-spawn-refused", run_id),
+        };
+        submit_ci_detail_with(request("run-1"), |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+        });
+        {
+            let coordinator = CI_DETAIL_FLIGHT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                coordinator.flight.running.is_none(),
+                "a refused worker thread must not leave the drill flight running"
+            );
+            assert!(coordinator.queued.is_none());
+        }
+        let mut started = false;
+        submit_ci_detail_with(request("run-1"), |_| {
+            started = true;
+            Ok(())
+        });
+        assert!(started, "the retried drill must start, not report busy");
+    }
+
     #[test]
     fn quit_signal_cancels_the_ci_detail_flight() {
+        let _serial = CI_DETAIL_FLIGHT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _reset = CiDetailFlightReset;
         let running = ci_detail_token("/wt-quit-cancel", "run-running");
         let queued = ci_detail_token("/wt-quit-cancel", "run-queued");
