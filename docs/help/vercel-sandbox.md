@@ -416,9 +416,10 @@ finish. The steps, in order:
   vCPU ceiling. Protected files (`.git`, `.thegn`, credential trees, `.env*`,
   agent homes) are never part of the snapshot.
 - The snapshot, including tracked edits, untracked inputs and executable bits,
-  is written into a per-attempt checkout. Every file is read back and hashed,
-  and the root directory digest must equal the pinned source digest. A deleted
-  file is absent because the checkout starts empty.
+  is uploaded as tar archives into a per-attempt checkout. One command hashes
+  every file in the sandbox; the file set, sizes and hashes must match the
+  snapshot, and the root directory digest must equal the pinned source digest.
+  A deleted file is absent because the checkout starts empty.
 - The command starts detached, under `env -i`, with no environment in the
   request. The sandbox id, session and command id are written to the ledger
   before a result is trusted; if that write fails the attempt is

@@ -178,6 +178,17 @@ impl Mock {
     }
 }
 
+fn detached_starts(mock: &Mock) -> usize {
+    mock.requests()
+        .iter()
+        .filter(|req| {
+            req.method == "POST"
+                && req.path().ends_with("/cmd")
+                && req.json()["wait"] == false
+        })
+        .count()
+}
+
 fn read_line(stream: &mut TcpStream, out: &mut String) -> Option<()> {
     let mut byte = [0u8; 1];
     loop {
@@ -286,6 +297,8 @@ struct Script {
     create_5xx: bool,
     /// Fail a file upload after the sandbox has been created.
     upload_fails: bool,
+    /// Flip one byte before the checkout verification command hashes this path.
+    tamper: Option<&'static str>,
     /// Close the logs response before its advertised body is complete.
     stream_drops: bool,
     /// Run when the detached `cmd` start arrives.
@@ -329,17 +342,29 @@ fn octal(field: &[u8]) -> u64 {
     u64::from_str_radix(text.trim(), 8).unwrap()
 }
 
-/// The one entry of an `fs/write` upload: name, mode, bytes.
-fn untar_single(targz: &[u8]) -> (String, u64, Vec<u8>) {
+/// Every regular entry of an `fs/write` upload: name, mode, bytes.
+fn untar_all(targz: &[u8]) -> Vec<(String, u64, Vec<u8>)> {
     let mut tar = Vec::new();
     flate2::read::GzDecoder::new(targz)
         .read_to_end(&mut tar)
         .unwrap();
-    let name = String::from_utf8_lossy(&tar[..100])
-        .trim_end_matches('\0')
-        .to_string();
-    let size = usize::try_from(octal(&tar[124..136])).unwrap();
-    (name, octal(&tar[100..108]), tar[512..512 + size].to_vec())
+    let mut entries = Vec::new();
+    let mut offset = 0;
+    while offset + 512 <= tar.len() && tar[offset..offset + 512].iter().any(|byte| *byte != 0) {
+        let header = &tar[offset..offset + 512];
+        let name = String::from_utf8_lossy(&header[..100])
+            .trim_end_matches('\0')
+            .to_string();
+        let prefix = String::from_utf8_lossy(&header[345..500])
+            .trim_end_matches('\0')
+            .to_string();
+        let name = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+        let size = usize::try_from(octal(&header[124..136])).unwrap();
+        let start = offset + 512;
+        entries.push((name, octal(&header[100..108]), tar[start..start + size].to_vec()));
+        offset = start + size.div_ceil(512) * 512;
+    }
+    entries
 }
 
 fn router(
@@ -396,10 +421,11 @@ fn router(
                     return Reply::server_error();
                 }
                 let cwd = req.headers.get("x-cwd").cloned().unwrap_or_default();
-                let (name, mode, data) = untar_single(&req.body);
-                let full = format!("{}/{name}", cwd.trim_end_matches('/'));
-                state.modes.insert(full.clone(), mode);
-                state.files.insert(full, data);
+                for (name, mode, data) in untar_all(&req.body) {
+                    let full = format!("{}/{name}", cwd.trim_end_matches('/'));
+                    state.modes.insert(full.clone(), mode);
+                    state.files.insert(full, data);
+                }
                 Reply::ok()
             }
             ("POST", p) if p.ends_with("/fs/read") => {
@@ -425,6 +451,79 @@ fn router(
                 }
             }
             ("POST", p) if p.ends_with("/cmd") => {
+                let body = req.json();
+                if body["wait"] == true {
+                    let command = body["command"].as_str().unwrap_or("");
+                    let args = body["args"].as_array().cloned().unwrap_or_default();
+                    let mut stdout = String::new();
+                    if command == "mkdir" {
+                        // The fresh fake checkout already exists as an abstract path.
+                    } else if command == "/bin/sh" {
+                        let checkout = args.get(3).and_then(|arg| arg.as_str()).unwrap_or("");
+                        let shard = args
+                            .get(4)
+                            .and_then(|arg| arg.as_str())
+                            .unwrap_or("0")
+                            .parse::<usize>()
+                            .unwrap_or(0);
+                        let count = args
+                            .get(5)
+                            .and_then(|arg| arg.as_str())
+                            .unwrap_or("1")
+                            .parse::<usize>()
+                            .unwrap_or(1);
+                        if let Some(path) = script.tamper {
+                            let full = format!("{}/{}", checkout.trim_end_matches('/'), path);
+                            if let Some(bytes) = state.files.get_mut(&full) {
+                                if let Some(first) = bytes.first_mut() {
+                                    *first ^= 1;
+                                }
+                            }
+                        }
+                        let mut files: Vec<String> = state
+                            .files
+                            .keys()
+                            .filter(|path| path.starts_with(&format!("{}/", checkout.trim_end_matches('/'))))
+                            .cloned().collect();
+                        files.sort();
+                        let checkout_prefix = checkout.trim_end_matches('/').len() + 1;
+                        let paths: Vec<String> = files
+                            .iter()
+                            .map(|path| path[checkout_prefix..].to_owned())
+                            .collect();
+                        stdout.push_str(&format!("THEGN-VERIFY-BEGIN {}\n", paths.len()));
+                        for (index, path) in paths.iter().enumerate() {
+                            if index % count.max(1) != shard {
+                                continue;
+                            }
+                            let full = format!("{}/{}", checkout.trim_end_matches('/'), path);
+                            let bytes = &state.files[&full];
+                            let hash = Sha256::digest(bytes);
+                            let mode = state.modes.get(&full).copied().unwrap_or(0o644);
+                            let hash = thegn_core::util::hex_lower(hash);
+                            writeln!(stdout, "{mode:o} {} {hash}  {path}", bytes.len())
+                                .expect("append verify record");
+                        }
+                        stdout.push_str("THEGN-VERIFY-END\n");
+                    }
+                    let mut lines = Vec::new();
+                    for chunk in stdout.as_bytes().chunks(64 * 1024) {
+                        lines.push(stdout_line(&String::from_utf8_lossy(chunk)));
+                    }
+                    lines.push(exit_line(0));
+                    let body = lines
+                        .into_iter()
+                        .map(|line| format!("{line}\n"))
+                        .collect::<String>();
+                    return Reply {
+                        status: "200 OK",
+                        ctype: "application/x-ndjson",
+                        body: body.into_bytes(),
+                        no_length: false,
+                        incomplete: false,
+                        hold: Duration::ZERO,
+                    };
+                }
                 if let Some(hook) = &script.on_start {
                     hook();
                 }
@@ -479,6 +578,7 @@ fn script(logs: Vec<serde_json::Value>) -> Script {
         create_unreadable: false,
         create_5xx: false,
         upload_fails: false,
+        tamper: None,
         stream_drops: false,
         on_start: None,
     }
@@ -659,6 +759,77 @@ async fn a_pinned_attempt_runs_on_a_fresh_sandbox_and_reports_exit_and_digest() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_thousand_file_snapshot_uploads_in_one_write() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let (mock, _fs) = start(script(vec![exit_line(0)]));
+    let (_dir, store) = store();
+    let runner = runner(&mock, store);
+    let mut content = SnapshotContent::new();
+    for index in 0..1_000 {
+        content
+            .insert(&format!("src/file-{index:04}.txt"), b"snapshot".to_vec())
+            .unwrap();
+    }
+
+    let receipt = runner
+        .run(
+            Recipe::CargoBuild,
+            &content.digest().unwrap(),
+            &content,
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(receipt.files_transferred, 1_000);
+    assert_eq!(mock.count("POST", "/fs/write"), 1);
+    assert_eq!(
+        mock.requests()
+            .iter()
+            .filter(|req| {
+                req.method == "POST"
+                    && req.path().ends_with("/cmd")
+                    && req.json()["wait"] == true
+            })
+            .count(),
+        2,
+        "mkdir and verification execs"
+    );
+    assert!(mock.requests().iter().filter(|req| req.path().ends_with("/fs/read")).all(|req| {
+        req.json()["path"].as_str().is_some_and(|path| path.ends_with(&format!("/{OUTPUT}")))
+    }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tampered_file_is_refused_by_the_digest_check() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let (mock, _fs) = start(Script {
+        tamper: Some("src/main.rs"),
+        ..script(vec![exit_line(0)])
+    });
+    let (_dir, store) = store();
+    let runner = runner(&mock, store.clone());
+    let content = content();
+
+    let refusal = runner
+        .run(
+            Recipe::CargoBuild,
+            &content.digest().unwrap(),
+            &content,
+            DEADLINE,
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(refusal, RunnerRefusal::NotStarted(_)));
+    let record = store.read(1).unwrap().unwrap();
+    assert_eq!(record.state, AttemptState::Rejected);
+    assert!(record.sandbox_deleted);
+    assert_eq!(mock.count("DELETE", &record.sandbox), 1);
+    assert_eq!(detached_starts(&mock), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_command_carries_only_the_recipe_and_no_environment() {
     let _state = thegn_core::testenv::IsolatedState::new();
     let (mock, _fs) = start(script(vec![exit_line(0)]));
@@ -679,7 +850,11 @@ async fn the_command_carries_only_the_recipe_and_no_environment() {
     let requests = mock.requests();
     let commands: Vec<&Recorded> = requests
         .iter()
-        .filter(|req| req.method == "POST" && req.path().ends_with("/cmd"))
+        .filter(|req| {
+            req.method == "POST"
+                && req.path().ends_with("/cmd")
+                && req.json()["wait"] == false
+        })
         .collect();
     assert_eq!(commands.len(), 1, "one dispatch per attempt");
     let body = commands[0].json();
@@ -886,7 +1061,7 @@ async fn vercel_create_5xx_no_orphan() {
         "the ambiguous create was deleted"
     );
     assert_eq!(mock.count("DELETE", &sandbox), 1);
-    assert_eq!(mock.count("POST", "/cmd"), 0);
+    assert_eq!(detached_starts(&mock), 0);
     let record = store.read(1).unwrap().unwrap();
     assert_eq!(record.state, AttemptState::Rejected);
     assert_eq!(record.cleanup, Cleanup::NotNeeded);
@@ -1115,7 +1290,7 @@ async fn a_token_cancelled_before_dispatch_never_starts_the_command() {
         .unwrap_err();
 
     assert!(matches!(refusal, RunnerRefusal::NotStarted(_)));
-    assert_eq!(mock.count("POST", "/cmd"), 0, "no command was started");
+    assert_eq!(detached_starts(&mock), 0, "no command was started");
     assert_eq!(
         store.read(1).unwrap().unwrap().state,
         AttemptState::Rejected
@@ -1144,7 +1319,7 @@ async fn an_ambiguous_command_start_is_indeterminate_and_never_redispatched() {
         .unwrap();
 
     assert_eq!(receipt.completion, SelectedCompletion::Indeterminate);
-    assert_eq!(mock.count("POST", "/cmd"), 1, "never redispatched");
+    assert_eq!(detached_starts(&mock), 1, "never redispatched");
     assert!(receipt.outputs_fenced);
     let record = store.read(1).unwrap().unwrap();
     assert_eq!(record.state, AttemptState::Indeterminate);
@@ -1329,7 +1504,7 @@ async fn reconcile_settles_a_stale_running_attempt_as_indeterminate_and_never_re
     let receipt = finished_attempt(&runner).await;
     revive(&store, &fs, 0);
     let (dispatches, deletes) = (
-        mock.count("POST", "/cmd"),
+        detached_starts(&mock),
         mock.count("DELETE", &receipt.sandbox),
     );
 
@@ -1337,7 +1512,7 @@ async fn reconcile_settles_a_stale_running_attempt_as_indeterminate_and_never_re
 
     assert_eq!(record.state, AttemptState::Indeterminate);
     assert_eq!(record.cleanup, Cleanup::Done);
-    assert_eq!(mock.count("POST", "/cmd"), dispatches, "never redispatched");
+    assert_eq!(detached_starts(&mock), dispatches, "never redispatched");
     assert_eq!(mock.count("DELETE", &receipt.sandbox), deletes + 1);
     mock.assert_custody();
 }
@@ -1429,7 +1604,7 @@ async fn an_ambiguous_create_is_left_pending_and_never_dispatches() {
         .unwrap_err();
 
     assert!(matches!(refusal, RunnerRefusal::NotStarted(_)));
-    assert_eq!(mock.count("POST", "/cmd"), 0, "nothing was dispatched");
+    assert_eq!(detached_starts(&mock), 0, "nothing was dispatched");
     let record = store.read(1).unwrap().unwrap();
     assert_eq!(record.state, AttemptState::Rejected);
     // The provider's failed-create cleanup deletes the possibly-created
@@ -1471,7 +1646,7 @@ async fn a_command_handle_that_cannot_be_persisted_is_indeterminate_not_success(
     std::fs::remove_file(&ledger).unwrap();
     std::fs::rename(&moved, &ledger).unwrap();
     assert_eq!(receipt.completion, SelectedCompletion::Indeterminate);
-    assert_eq!(mock.count("POST", "/cmd"), 1);
+    assert_eq!(detached_starts(&mock), 1);
     assert_eq!(mock.count("POST", "/kill"), 1, "the command was stopped");
     assert_eq!(mock.count("DELETE", &receipt.sandbox), 1);
     let record = store.read(1).unwrap().unwrap();
