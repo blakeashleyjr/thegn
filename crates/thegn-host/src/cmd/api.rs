@@ -148,11 +148,37 @@ fn surface_json(ledger: &thegn_core::capability::SurfaceLedger) -> serde_json::V
     })
 }
 
+fn ratchet_count(contents: &str) -> usize {
+    contents
+        .lines()
+        .filter(|line| {
+            let line = line.trim();
+            !line.is_empty() && !line.starts_with('#')
+        })
+        .count()
+}
+
+fn dogfooding_ratchet_counts() -> serde_json::Value {
+    serde_json::json!({
+        "api-bypass": ratchet_count(include_str!("../../../../test/api-bypass-ratchet.txt")),
+        "frontend-db": ratchet_count(include_str!("../../../../test/frontend-db-ratchet.txt")),
+        "frontend-git": ratchet_count(include_str!("../../../../test/frontend-git-ratchet.txt")),
+        "cli-direct-connect": ratchet_count(include_str!(
+            "../../../../test/cli-direct-connect-ratchet.txt"
+        )),
+        "gui-direct-io": ratchet_count(include_str!("../../../../test/gui-direct-io-ratchet.txt")),
+        "gui-route-literal": ratchet_count(include_str!(
+            "../../../../test/gui-route-literal-ratchet.txt"
+        )),
+    })
+}
+
 pub(crate) fn coverage_json(report: &CoverageReport) -> serde_json::Value {
     serde_json::json!({
         "revision": &report.revision,
         "schema_version": report.schema_version,
         "surfaces": report.surfaces.iter().map(surface_json).collect::<Vec<_>>(),
+        "dogfooding_ratchets": dogfooding_ratchet_counts(),
     })
 }
 
@@ -642,6 +668,30 @@ mod tests {
         );
         assert_eq!(gap("secret.set")["disposition"], "unsafe");
         assert!(gap("secret.set")["review"].is_null());
+    }
+
+    #[test]
+    fn coverage_json_reports_dogfooding_ratchet_counts() {
+        let json = coverage_json(&coverage_report());
+        let counts = json["dogfooding_ratchets"]
+            .as_object()
+            .expect("dogfooding ratchet counts");
+        for name in [
+            "api-bypass",
+            "frontend-db",
+            "frontend-git",
+            "cli-direct-connect",
+            "gui-direct-io",
+            "gui-route-literal",
+        ] {
+            assert!(counts[name].as_u64().is_some(), "missing count for {name}");
+        }
+        assert_eq!(counts["api-bypass"].as_u64(), Some(295));
+        assert_eq!(counts["frontend-db"].as_u64(), Some(201));
+        assert_eq!(counts["frontend-git"].as_u64(), Some(153));
+        assert_eq!(counts["cli-direct-connect"].as_u64(), Some(12));
+        assert_eq!(counts["gui-direct-io"].as_u64(), Some(3));
+        assert_eq!(counts["gui-route-literal"].as_u64(), Some(1));
     }
 
     #[test]

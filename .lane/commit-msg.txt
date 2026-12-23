@@ -1,8 +1,7 @@
-test(core): make the attention batch tests detect per-row commits
+feat(api): report dogfooding ratchet counts
 
-Seed live session hands for every worktree and assert only the targeted ones
-are cleared. Install a commit hook and assert one commit per batch. The
-notification batch test now dismisses two of three rows and checks the
-remaining unread id.
+Add the six existing frontend isolation ratchet counts to API coverage JSON,
+with counts derived from the committed ratchet files. Release notes automation
+and the remote-zones and policy-const ratchet sources are absent from this tree.
 
-Refs: THE-3816
+Refs: THE-3973
