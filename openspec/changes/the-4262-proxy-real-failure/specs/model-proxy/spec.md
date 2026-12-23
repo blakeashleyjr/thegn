@@ -95,7 +95,8 @@ distinct.
 
 - **WHEN** every lane of a route answers HTTP 400 with the message "bad tool"
 - **THEN** the client receives HTTP 400 with a message containing "bad tool" on
-  either protocol surface, and the audit row's error code is `400`
+  either protocol surface, and the audit row's error code is the dominant
+  attempt reason `soft_fail`
 
 #### Scenario: Exhausted chain reports lanes and Retry-After
 

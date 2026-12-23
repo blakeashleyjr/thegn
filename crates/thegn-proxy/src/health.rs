@@ -30,7 +30,7 @@ pub struct Health {
 /// `:` or `\`: escaping the backend leaves the first unescaped colon as the
 /// backend/model boundary while ordinary identities keep the `backend:model`
 /// spelling.
-fn status_identity(backend: &str, model: &str) -> String {
+pub(crate) fn status_identity(backend: &str, model: &str) -> String {
     let escaped_bytes = backend
         .bytes()
         .filter(|byte| matches!(*byte, b'\\' | b':'))

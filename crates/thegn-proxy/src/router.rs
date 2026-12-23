@@ -310,6 +310,8 @@ pub struct LaneAttempt {
     /// The fall-through metric label recorded for this attempt.
     pub reason: &'static str,
     #[serde(skip)]
+    health_backend: String,
+    #[serde(skip)]
     model: String,
     #[serde(skip)]
     exhausted: bool,
@@ -320,12 +322,20 @@ pub struct LaneAttempt {
 impl LaneAttempt {
     fn no_response(backend: &Backend, reason: &'static str) -> Self {
         Self {
-            lane: backend.identity(),
+            lane: crate::health::status_identity(&backend.identity(), &backend.model),
+            health_backend: backend.identity(),
             status: None,
             reason,
             model: backend.model.clone(),
             exhausted: reason == "skipped_exhausted",
             message: None,
+        }
+    }
+
+    fn live_stream_fallthrough(backend: &Backend, status: u16, reason: &'static str) -> Self {
+        Self {
+            status: Some(status),
+            ..Self::no_response(backend, reason)
         }
     }
 
@@ -355,7 +365,7 @@ pub struct ChainFailure {
     pub message: String,
     pub lanes: Vec<LaneAttempt>,
     pub retry_after_secs: Option<u64>,
-    /// Audit-row code: the passed-through status, or the dominant lane reason.
+    /// Audit-row code: the dominant lane reason.
     pub error_code: String,
 }
 
@@ -385,11 +395,14 @@ impl ChainFailure {
 
 /// The client-safe message of a 4xx body: only the upstream's `error` member,
 /// credential-redacted and truncated.
-fn soft_message(status: u16, body: &[u8]) -> Option<String> {
+fn soft_message(status: u16, body: &[u8], credential: &str) -> Option<String> {
     if !(400..500).contains(&status) {
         return None;
     }
     let message = error_body_message(body)?;
+    if !credential.is_empty() && message.contains(&credential.to_lowercase()) {
+        return None;
+    }
     let message: String = thegn_core::log_redact::redact_text(&message)
         .chars()
         .take(MAX_UPSTREAM_MESSAGE)
@@ -402,6 +415,14 @@ fn soft_message(status: u16, body: &[u8]) -> Option<String> {
 /// through, since retrying cannot help. Otherwise it is a 503 naming each lane's
 /// reason and when the earliest cooled lane is probed again.
 fn summarize_failure(state: &AppState, attempts: Vec<LaneAttempt>, now_ms: i64) -> ChainFailure {
+    let mut dominant = ("no_lanes", 0);
+    for a in &attempts {
+        let count = attempts.iter().filter(|b| b.reason == a.reason).count();
+        // Strictly greater: a tie keeps the reason seen first.
+        if count > dominant.1 {
+            dominant = (a.reason, count);
+        }
+    }
     let unanimous = attempts
         .first()
         .and_then(|first| first.status)
@@ -421,28 +442,19 @@ fn summarize_failure(state: &AppState, attempts: Vec<LaneAttempt>, now_ms: i64) 
                 .unwrap_or_else(|| format!("upstream returned HTTP {status}")),
             lanes: attempts,
             retry_after_secs: None,
-            error_code: status.to_string(),
+            error_code: dominant.0.to_string(),
         };
     }
 
     let retry_after_secs = attempts
         .iter()
-        .filter(|a| a.exhausted)
-        .filter_map(|a| state.health.next_probe_ms(&a.lane, &a.model))
+        .filter_map(|a| state.health.next_probe_ms(&a.health_backend, &a.model))
         .min()
         .map(|at| {
             (at.saturating_sub(now_ms).max(0) as u64)
                 .div_ceil(1000)
                 .max(1)
         });
-    let mut dominant = ("no_lanes", 0);
-    for a in &attempts {
-        let count = attempts.iter().filter(|b| b.reason == a.reason).count();
-        // Strictly greater: a tie keeps the reason seen first.
-        if count > dominant.1 {
-            dominant = (a.reason, count);
-        }
-    }
     ChainFailure {
         status: 503,
         kind: "all_backends_failed",
@@ -711,7 +723,7 @@ async fn try_chain(
                 state.metrics.inc_fallthrough(&ident, fallthrough);
                 let message = read_reason
                     .is_none()
-                    .then(|| soft_message(resp.status, &resp.body))
+                    .then(|| soft_message(resp.status, &resp.body, &backend.api_key))
                     .flatten();
                 attempts.push(LaneAttempt::soft(
                     backend,
@@ -970,7 +982,7 @@ async fn try_stream_chain(
                             state.metrics.inc_fallthrough(&ident, fallthrough);
                             let message = read_reason
                                 .is_none()
-                                .then(|| soft_message(resp.status, &resp.body))
+                                .then(|| soft_message(resp.status, &resp.body, &backend.api_key))
                                 .flatten();
                             attempts.push(LaneAttempt::soft(
                                 backend,
@@ -1037,7 +1049,6 @@ async fn try_stream_chain(
                     );
                 }
                 // A failed read leaves `bytes` empty, so it carries no message.
-                let message = soft_message(status, &bytes);
                 let fallthrough = match read_error {
                     Some((read_reason, error)) => {
                         tracing::debug!(backend = %ident, %error, "upstream error body read failed");
@@ -1051,6 +1062,7 @@ async fn try_stream_chain(
                 attempts.push(if kind == FailKind::Exhausted {
                     LaneAttempt::exhausted(backend, status, fallthrough)
                 } else {
+                    let message = soft_message(status, &bytes, &backend.api_key);
                     LaneAttempt::soft(backend, status, fallthrough, message)
                 });
                 continue;
@@ -1072,6 +1084,7 @@ async fn try_stream_chain(
                 continue;
             }
         };
+        let stream_status = resp.status().as_u16();
         let upstream_cost = header_cost(resp.headers());
         let peek_cfg = relay::RelayConfig {
             first_byte: first_byte_deadline.saturating_duration_since(tokio::time::Instant::now()),
@@ -1108,7 +1121,11 @@ async fn try_stream_chain(
                 }
                 other => {
                     if let Some(reason) = note_stream_fallthrough(state, backend, &ident, &other) {
-                        attempts.push(LaneAttempt::no_response(backend, reason));
+                        attempts.push(LaneAttempt::live_stream_fallthrough(
+                            backend,
+                            stream_status,
+                            reason,
+                        ));
                     }
                     None
                 }
@@ -1150,7 +1167,11 @@ async fn try_stream_chain(
                         if let Some(reason) =
                             note_stream_fallthrough(state, backend, &ident, &other)
                         {
-                            attempts.push(LaneAttempt::no_response(backend, reason));
+                            attempts.push(LaneAttempt::live_stream_fallthrough(
+                                backend,
+                                stream_status,
+                                reason,
+                            ));
                         }
                         None
                     }
@@ -2577,7 +2598,7 @@ mod tests {
         assert!(message.contains("bad tool"), "{message}");
         assert_eq!(result.failure.unwrap().retry_after_secs, None);
         assert_eq!(row.outcome, "all_failed");
-        assert_eq!(row.error_code.as_deref(), Some("400"));
+        assert_eq!(row.error_code.as_deref(), Some("soft_fail"));
         assert!(!format!("{row:?}").contains("bad tool"));
     }
 
@@ -2593,8 +2614,8 @@ mod tests {
         assert_eq!(
             body["error"]["lanes"],
             serde_json::json!([
-                {"lane": "lane-0", "status": 429, "reason": "exhausted"},
-                {"lane": "lane-1", "status": 429, "reason": "exhausted"},
+                {"lane": "lane-0:m", "status": 429, "reason": "exhausted"},
+                {"lane": "lane-1:m", "status": 429, "reason": "exhausted"},
             ])
         );
         assert!(result.failure.unwrap().retry_after_secs.is_some());
@@ -2684,14 +2705,102 @@ mod tests {
 
     #[test]
     fn soft_message_is_4xx_only_redacted_and_truncated() {
-        assert_eq!(soft_message(304, BAD_TOOL), None);
-        assert_eq!(soft_message(400, b"<html>"), None);
+        assert_eq!(soft_message(304, BAD_TOOL, ""), None);
+        assert_eq!(soft_message(400, b"<html>", ""), None);
         let long = format!(r#"{{"error":"{}"}}"#, "é".repeat(MAX_UPSTREAM_MESSAGE + 50));
-        let message = soft_message(400, long.as_bytes()).unwrap();
+        let message = soft_message(400, long.as_bytes(), "").unwrap();
         assert_eq!(message.chars().count(), MAX_UPSTREAM_MESSAGE);
         let echoed = br#"{"error":"rejected header authorization: bearer abc123secret"}"#;
-        let message = soft_message(400, echoed).unwrap();
+        let message = soft_message(400, echoed, "").unwrap();
         assert!(!message.contains("abc123secret"), "{message}");
+        assert_eq!(soft_message(400, echoed, "ABC123SECRET"), None);
+    }
+
+    #[tokio::test]
+    async fn configured_credential_echo_is_not_returned_to_client() {
+        let echoed = br#"{"error":{"message":"credential rejected: synthetic-lane-secret"}}"#;
+        let mut backend = lane("credential-lane", "", None);
+        backend.api_key = "synthetic-lane-secret".into();
+        backend.base_url = status_server(400, echoed).await;
+        let route = route_with(vec![backend], RoutingStrategy::Sequential);
+        let state = proxy_state(crate::relay::RelayConfig::default());
+
+        let (result, body, _) = route_buffered(&state, &route).await;
+
+        assert_eq!(result.status, 400);
+        assert_eq!(body["error"]["message"], "upstream returned HTTP 400");
+        assert!(!body.to_string().contains("synthetic-lane-secret"));
+
+        let mut backend = lane("stream-credential-lane", "", None);
+        backend.api_key = "synthetic-lane-secret".into();
+        backend.base_url = status_server(400, echoed).await;
+        let route = streaming_route(backend);
+        let outcome = route_streaming(
+            proxy_state(crate::relay::RelayConfig::default()),
+            Identity::global(),
+            Surface::OpenAi,
+            &route,
+            "m",
+            br#"{"model":"m","stream":true}"#,
+            false,
+        )
+        .await;
+        let StreamOutcome::Failed(failure) = outcome else {
+            panic!("upstream 400 should fail the stream request");
+        };
+        assert_eq!(failure.status, 400);
+        assert!(!failure.message.contains("synthetic-lane-secret"));
+    }
+
+    #[tokio::test]
+    async fn empty_live_stream_preserves_status_reason_and_retry_on_both_surfaces() {
+        for surface in [Surface::OpenAi, Surface::Anthropic] {
+            let route = answering_route(&[(200, b"")]).await;
+            let state = proxy_state(crate::relay::RelayConfig::default());
+            let outcome = route_streaming(
+                state,
+                Identity::global(),
+                surface,
+                &route,
+                "m",
+                br#"{"model":"m","stream":true}"#,
+                false,
+            )
+            .await;
+            let StreamOutcome::Failed(failure) = outcome else {
+                panic!("empty stream must fall through");
+            };
+            assert_eq!(failure.lanes[0].status, Some(200));
+            assert_eq!(failure.lanes[0].reason, "empty");
+            assert_eq!(failure.retry_after_secs, Some(1));
+        }
+    }
+
+    #[test]
+    fn same_backend_models_have_distinct_lane_summaries_and_health_lookup() {
+        let state = proxy_state(crate::relay::RelayConfig::default());
+        let mut first = lane("shared", "", None);
+        first.model = "model-a".into();
+        let mut second = first.clone();
+        second.model = "model-b".into();
+        state
+            .health
+            .mark_exhausted("shared", "model-a", "429", Some(2_000), 0);
+        state
+            .health
+            .mark_exhausted("shared", "model-b", "429", Some(4_000), 0);
+
+        let failure = summarize_failure(
+            &state,
+            vec![
+                LaneAttempt::exhausted(&first, 429, "exhausted"),
+                LaneAttempt::exhausted(&second, 429, "exhausted"),
+            ],
+            0,
+        );
+
+        assert_ne!(failure.lanes[0].lane, failure.lanes[1].lane);
+        assert_eq!(failure.retry_after_secs, Some(2));
     }
 
     #[tokio::test]

@@ -751,7 +751,7 @@ mod tests {
         // Yield so the handler polls and reaches the blocked database read.
         tokio::task::yield_now().await;
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let _ = release_tx.send(());
+        release_tx.send(()).unwrap();
         holder.join().unwrap();
 
         let response = stats_task.await.unwrap();
