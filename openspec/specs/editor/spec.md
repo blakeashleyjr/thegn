@@ -22,7 +22,7 @@ The system SHALL resolve the user's editor through `thegn_core::editor::editor_f
 
 ### Requirement: Program-aware launch lines
 
-The system SHALL compose the launch line using the target program's own line-jump syntax from one program table (`program_profile`): `+N` for the vi/emacs family, `file:N[:M]` for helix/zed/sublime/kakoune, `-g file:N[:M]` for the VS Code family, `--line N` for kate/gedit/JetBrains launchers, and no jump for unknown programs. Paths SHALL be shell-quoted via `sh_quote`. A legacy (non-worktree-validated) request path that starts with `-` SHALL be anchored as `./<path>` so the program cannot read it as an option; quoting alone stops shell injection, not option injection. When the logical Emacs provider is selected with `[editor] provider = "emacs"`, columns at the handoff seam are 1-based and SHALL reach Emacs's `+LINE:COLUMN` unchanged, since Emacs reads that column as 1-based too.
+The system SHALL compose the launch line using the target program's own line-jump syntax from one program table (`program_profile`): `+N` for the vi/emacs family, `file:N[:M]` for helix/zed/sublime/kakoune, `-g file:N[:M]` for the VS Code family, `--line N` for kate/gedit/JetBrains launchers, and no jump for unknown programs. Paths SHALL be shell-quoted via `sh_quote`; on Unix a non-UTF-8 path SHALL preserve its exact OS bytes as one shell argument, including spaces, glob characters, and trailing newlines, with no word splitting or glob expansion. A legacy (non-worktree-validated) request path that starts with `-` SHALL be anchored as `./<path>` so the program cannot read it as an option; quoting alone stops shell injection, not option injection. When the logical Emacs provider is selected with `[editor] provider = "emacs"`, columns at the handoff seam are 1-based and SHALL reach Emacs's `+LINE:COLUMN` unchanged, since Emacs reads that column as 1-based too.
 
 #### Scenario: Line jump follows the program
 
@@ -33,6 +33,13 @@ The system SHALL compose the launch line using the target program's own line-jum
 
 - WHEN a legacy open request names the relative path `-c:!touch x` with line 3 and the program is `vim`
 - THEN the command is `vim +3 './-c:!touch x'`
+
+#### Scenario: Legacy shell launch preserves non-UTF-8 path bytes
+
+- **WHEN** a legacy shell launch targets a non-UTF-8 Unix path containing
+  spaces, glob metacharacters, or trailing newlines
+- **THEN** the shell receives the path plus its optional position suffix as a
+  single argument whose bytes match the exact OS path
 
 ### Requirement: Placement per program, overridable
 

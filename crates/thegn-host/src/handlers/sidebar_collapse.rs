@@ -52,7 +52,13 @@ impl SidebarState {
         model: &mut FrameModel,
         session: &crate::session::Session,
     ) -> bool {
-        let Some(g) = session.worktrees.get(session.active) else {
+        // A terminal's name may look like `slug/branch` (`ops/shell` is a
+        // legal terminal name), so filter by kind, not by the name's shape.
+        let Some(g) = session
+            .worktrees
+            .get(session.active)
+            .filter(|g| g.kind != crate::session::GroupKind::Terminal)
+        else {
             return false;
         };
         let keys = crate::sidebar::active_reveal_keys(&g.name, &model.sidebar_db_worktrees);
@@ -70,5 +76,29 @@ impl SidebarState {
             self.sync(model);
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::session::{GroupKind, Session, WorktreeGroup};
+
+    #[test]
+    fn an_active_terminal_never_expands_a_workspace_its_name_resembles() {
+        let _state = crate::testenv::IsolatedState::new();
+        let session = Session {
+            id: "/repos/ops".into(),
+            worktrees: vec![
+                WorktreeGroup::new("ops/home", GroupKind::Home, "/repos/ops"),
+                WorktreeGroup::terminal("ops/shell"),
+            ],
+            active: 1,
+        };
+        let mut model = crate::chrome::FrameModel::default();
+        let mut sb = crate::run::SidebarState::default();
+        sb.view.collapsed.insert("ops".into());
+
+        assert!(!sb.reveal_active_worktree(&mut model, &session));
+        assert!(sb.view.collapsed.contains("ops"), "workspace stays folded");
     }
 }

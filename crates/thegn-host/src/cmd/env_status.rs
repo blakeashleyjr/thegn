@@ -140,13 +140,21 @@ fn sprites_usage_cost_or_listed(
         .or(listed)
 }
 
+/// The Sprites usage API is addressed by the sprite name, which inventory
+/// carries in `id`; `name` is the provider's optional API id.
+fn sprites_usage_name(row: &SandboxInfo) -> &str {
+    &row.id
+}
+
 /// Build the report for `worktree` (or the resolved current one). Reads the
 /// provider inventory and runs one probe unless the sandbox is asleep.
 pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<EnvStatusReport> {
-    let env = super::env::resolve_for(cfg, worktree.clone())?;
+    // Resolve the worktree once: with no `--worktree` each resolution spawns
+    // `git rev-parse`, and `--watch` builds a report every interval.
     let wt = super::resolve_worktree(worktree)
         .to_string_lossy()
         .into_owned();
+    let env = super::env::resolve_for_resolved(cfg, &wt)?;
     if let thegn_core::placement::Placement::Ssh(ssh) = &env.placement {
         let location =
             thegn_core::remote::GitLoc::for_worktree_op(std::path::Path::new(&wt), "env status")
@@ -246,9 +254,7 @@ pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<Env
             .unwrap_or_default()
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let reading = crate::agent::block_on_provider(|| async {
-            sprites
-                .usage_reading_since(i.name.as_deref().unwrap_or(&id), &since)
-                .await
+            sprites.usage_reading_since(sprites_usage_name(i), &since).await
         });
         let reading = reading.unwrap_or_default();
         sprites_usage_cost_or_listed(reading.as_ref(), listed, i.created_at_ms, now_ms)
@@ -272,23 +278,17 @@ pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<Env
 
 /// When a sprite's lifetime started: the later of the API `created_at` and
 /// the `created_at` of this scope's ledger record for `name`; either alone
-/// when the other is unknown. A record of another scope or provider, or an
-/// unreadable one, is ignored.
+/// when the other is unknown. A record of another scope or provider, a
+/// disowned record, or an unreadable one is ignored.
 fn sprite_lifetime_start_ms(
     scope: &thegn_svc::sprites::ledger::OwnerScope,
     name: &str,
     api_ms: Option<i64>,
 ) -> Option<i64> {
-    let record_ms = thegn_svc::vps::registry::read_checked(name)
+    let record_ms = thegn_svc::sprites::ledger::scoped_record(scope, name)
         .ok()
         .flatten()
-        .filter(|record| {
-            record.provider == thegn_svc::sprites::ledger::LEDGER_PROVIDER
-                && !scope.owner.is_empty()
-                && record.owner == scope.owner
-                && record.account == scope.account
-                && record.created_at > 0
-        })
+        .filter(|record| record.created_at > 0)
         .and_then(|record| record.created_at.checked_mul(1000));
     match (api_ms, record_ms) {
         (Some(api), Some(record)) => Some(api.max(record)),
@@ -744,6 +744,119 @@ mod tests {
         assert_eq!(
             serde_json::to_value(missing_row_report).unwrap()["lifetime_left_secs"],
             3000
+        );
+    }
+
+    /// `env status --watch` rebuilds a report every interval, so resolving
+    /// the worktree (one top-level `git rev-parse`) must happen once per
+    /// report rather than once for the report and again for the env lookup.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fixture Git subprocesses run only in this unit test"
+    )]
+    fn build_report_resolves_the_worktree_once() {
+        let _state = crate::testenv::IsolatedState::new();
+        let temp = tempfile::tempdir().expect("temporary fixture directory");
+        let root = std::fs::canonicalize(temp.path())
+            .expect("canonical fixture directory")
+            .join("repo");
+        std::fs::create_dir_all(&root).expect("create repository directory");
+        let status = thegn_core::util::git_cmd(&root)
+            .args(["init", "-q"])
+            .status()
+            .expect("git init");
+        assert!(status.success(), "git init failed");
+        let root_s = root.to_string_lossy().into_owned();
+        let (result, rev_parses) = std::thread::Builder::new()
+            .name("envstatusprobe".into())
+            .spawn(move || {
+                drop(thegn_core::git_spawn_stats::take_window());
+                let result = build_report(&Config::default(), Some(root_s));
+                let window = thegn_core::git_spawn_stats::take_window();
+                let rev_parses: u64 = window
+                    .iter()
+                    .filter(|(site, thread, sub, _)| {
+                        site.starts_with("repo.rs:")
+                            && thread == "envstatusprobe"
+                            && sub == "rev-parse"
+                    })
+                    .map(|(_, _, _, count)| *count)
+                    .sum();
+                (
+                    result.map(|_| ()).map_err(|error| format!("{error:#}")),
+                    rev_parses,
+                )
+            })
+            .expect("spawn probe thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let error = result.expect_err("local checkout has no remote sandbox");
+        assert!(
+            error.contains("has no remote sandbox") && error.contains("placement local"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            rev_parses, 1,
+            "build_report must resolve the worktree once per report"
+        );
+    }
+
+    #[test]
+    fn sprites_usage_is_looked_up_by_the_sprite_name_not_the_api_id() {
+        let row = SandboxInfo {
+            id: "sx-status-name".into(),
+            name: Some("api-id-differs".into()),
+            ..SandboxInfo::default()
+        };
+        assert_eq!(sprites_usage_name(&row), "sx-status-name");
+    }
+
+    #[test]
+    fn disowned_sprite_record_is_not_used_for_lifetime() {
+        use thegn_svc::sprites::ledger::{LEDGER_PROVIDER, OwnerScope};
+        use thegn_svc::vps::registry::{self, VpsRecord};
+        let _state = crate::testenv::IsolatedState::new();
+        let scope = OwnerScope {
+            owner: "ctl-status".into(),
+            account: "acct-status".into(),
+        };
+        registry::write(&VpsRecord {
+            name: "sx-status-disowned".into(),
+            provider: LEDGER_PROVIDER.into(),
+            state: "ready".into(),
+            instance_id: "sx-status-disowned".into(),
+            ip: String::new(),
+            created_at: 1_700_000_000,
+            intent_id: None,
+            owner: scope.owner.clone(),
+            account: scope.account.clone(),
+            worktree: String::new(),
+        })
+        .unwrap();
+        thegn_svc::sprites::ledger::disown("sx-status-disowned", &scope.owner).unwrap();
+        let provider = thegn_svc::provider::Provider::Sprites(
+            thegn_svc::provider::SpritesProvider::new("", "", "").with_scope(scope),
+        );
+        let row = SandboxInfo {
+            id: "sx-status-disowned".into(),
+            name: Some("api-id-differs".into()),
+            state: Some("warm".into()),
+            size: None,
+            region: None,
+            created_at_ms: Some(1_600_000_000_000),
+        };
+        let lifetime = status_lifetime_left(
+            &provider,
+            "sx-status-disowned",
+            Some(&row),
+            3600,
+            1_700_000_600_000,
+        );
+        // The disowned record's later timestamp must not age this sprite.
+        assert!(
+            lifetime.is_some_and(|left| left < 0),
+            "expected API creation only, got {lifetime:?}"
         );
     }
 

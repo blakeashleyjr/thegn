@@ -121,6 +121,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/ci-setup
       - run: nix develop --command just lint
+      - name: Validate the Fly server recipe
+        run: |
+          flyctl="$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#flyctl^out')"
+          "${flyctl}/bin/flyctl" config validate --config packaging/fly-server/fly.toml
   deps-audit:
     # heavy: dispatch + nightly only; never on a pull request (see the header)
     if: |-

@@ -1041,7 +1041,7 @@ fn repeated_renewal_errors_stop_the_next_attempt_at_the_confirmed_lease_deadline
     let claim = claim.lock().unwrap();
     assert!(
         !claim::claim_is_lost_at(&claim, &lost, lease_until_ms - 1),
-        "the confirmed lease remains usable before its deadline"
+        "failed renewals must leave the claim usable before its confirmed deadline"
     );
     let attempt_called = std::cell::Cell::new(false);
     let attempt_callback = || attempt_called.set(true);
@@ -1085,4 +1085,24 @@ fn successful_renewal_extends_the_held_lease() {
     assert!(keep_going);
     assert!(!lost.load(Ordering::Acquire));
     assert!(claim.lock().unwrap().lease_until_ms > before);
+}
+
+#[test]
+fn claim_is_lost_exactly_at_its_lease_deadline() {
+    // The store recovers a claim whose deadline is at or before its clock
+    // (merge-queue spec: "Expired merge claims recover at their lease boundary"),
+    // so the holder must stop treating it as live at that same instant.
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open_memory().unwrap();
+    let claim = held_claim(&db, dir.path());
+    let lost = AtomicBool::new(false);
+    assert!(!claim::claim_is_lost_at(
+        &claim,
+        &lost,
+        claim.lease_until_ms - 1
+    ));
+    assert!(
+        claim::claim_is_lost_at(&claim, &lost, claim.lease_until_ms),
+        "a claim whose deadline equals now is recoverable by another drain"
+    );
 }

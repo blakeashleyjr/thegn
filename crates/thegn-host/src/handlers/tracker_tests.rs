@@ -851,6 +851,58 @@ fn branch_from_issue_accepts_the_hydrated_home_path_for_named_sessions() {
     );
 }
 
+/// HUNT2-bug-host-80: `s` took the focused group's path as the repository
+/// root, so starting an issue from a linked branch checkout created (and
+/// registered) the new worktree against that checkout, not the workspace.
+#[test]
+fn start_from_issue_roots_at_the_workspace_not_the_focused_branch_checkout() {
+    let session = crate::session::Session {
+        id: "/repo/main".into(),
+        worktrees: vec![
+            crate::session::WorktreeGroup::new(
+                "repo/home",
+                crate::session::GroupKind::Home,
+                "/repo/main",
+            ),
+            crate::session::WorktreeGroup::new(
+                "repo/feat",
+                crate::session::GroupKind::Branch,
+                "/repo/main/.worktrees/feat",
+            ),
+        ],
+        active: 1,
+    };
+    assert_eq!(
+        active_repo_candidate(&session),
+        Some(PathBuf::from("/repo/main"))
+    );
+
+    // A legacy non-path session id skips an empty home group and falls back
+    // to the focused checkout, which Start resolves to the main worktree on a
+    // blocking worker.
+    let legacy = crate::session::Session {
+        id: "default".into(),
+        worktrees: vec![
+            crate::session::WorktreeGroup::new(
+                "repo/home",
+                crate::session::GroupKind::Home,
+                "",
+            ),
+            crate::session::WorktreeGroup::new(
+                "repo/feat",
+                crate::session::GroupKind::Branch,
+                "/repo/main/.worktrees/feat",
+            ),
+        ],
+        active: 1,
+    };
+    assert_eq!(active_repo_root(&legacy), None);
+    assert_eq!(
+        active_repo_candidate(&legacy),
+        Some(PathBuf::from("/repo/main/.worktrees/feat"))
+    );
+}
+
 #[test]
 fn branch_from_issue_resolves_a_linked_checkout_to_its_main_worktree() {
     let dir = tempfile::tempdir().unwrap();
@@ -879,6 +931,350 @@ fn branch_from_issue_resolves_a_linked_checkout_to_its_main_worktree() {
     run_git(&["worktree", "add", "-q", "-b", "issue-1", &linked_arg]);
 
     assert_eq!(resolve_issue_branch_root(&linked).unwrap(), root);
+}
+
+/// HUNT2-bug-host-80: Start's candidate can be a named session's home
+/// subdirectory or a legacy session's focused linked checkout; the blocking
+/// worker must resolve both to the main worktree before registration.
+#[test]
+fn start_root_resolves_linked_checkout_and_subdirectory_to_main_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("main");
+    let subdir = root.join("subdir");
+    let linked = root.join(".worktrees/issue-1");
+    std::fs::create_dir_all(&subdir).unwrap();
+    std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
+
+    #[expect(clippy::disallowed_methods, reason = "test fixture creates an isolated git repo")]
+    let run_git = |args: &[&str]| {
+        assert!(
+            thegn_core::util::git_cmd(&root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success(),
+            "git {args:?}"
+        );
+    };
+    run_git(&["init", "-q", "-b", "main"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "test"]);
+    run_git(&["config", "commit.gpgsign", "false"]);
+    run_git(&["commit", "-q", "--allow-empty", "-m", "init"]);
+    let linked_arg = linked.to_string_lossy().into_owned();
+    run_git(&["worktree", "add", "-q", "-b", "issue-1", &linked_arg]);
+
+    let subdir_session = crate::session::Session {
+        id: "named-session".into(),
+        worktrees: vec![crate::session::WorktreeGroup::new(
+            "repo/home",
+            crate::session::GroupKind::Home,
+            subdir.to_string_lossy().into_owned(),
+        )],
+        active: 0,
+    };
+    let subdir_candidate = active_repo_candidate(&subdir_session).unwrap();
+    assert_eq!(subdir_candidate, subdir);
+    assert_eq!(resolve_issue_start_root(&subdir_candidate).unwrap(), root);
+
+    let linked_session = crate::session::Session {
+        id: "default".into(),
+        worktrees: vec![crate::session::WorktreeGroup::new(
+            "repo/feat",
+            crate::session::GroupKind::Branch,
+            linked.to_string_lossy().into_owned(),
+        )],
+        active: 0,
+    };
+    let linked_candidate = active_repo_candidate(&linked_session).unwrap();
+    assert_eq!(linked_candidate, linked);
+    assert_eq!(resolve_issue_start_root(&linked_candidate).unwrap(), root);
+}
+
+struct FailingDispatchFixture {
+    _state: crate::testenv::IsolatedState,
+    _dir: tempfile::TempDir,
+    cfg: Config,
+    root: PathBuf,
+    wt: PathBuf,
+}
+
+const FAILED_DISPATCH_BRANCH: &str = "issue-9";
+
+fn failing_dispatch_fixture() -> FailingDispatchFixture {
+    let state = crate::testenv::IsolatedState::new();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("main");
+    std::fs::create_dir_all(&root).unwrap();
+    #[expect(clippy::disallowed_methods, reason = "test fixture creates an isolated git repo")]
+    let run_git = |args: &[&str]| {
+        assert!(
+            thegn_core::util::git_cmd(&root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success(),
+            "git {args:?}"
+        );
+    };
+    run_git(&["init", "-q", "-b", "main"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "test"]);
+    run_git(&["config", "commit.gpgsign", "false"]);
+    run_git(&["commit", "-q", "--allow-empty", "-m", "init"]);
+    let wt = root.join(".worktrees").join(FAILED_DISPATCH_BRANCH);
+    std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+    let wt_arg = wt.to_string_lossy().into_owned();
+    run_git(&["worktree", "add", "-q", "-b", FAILED_DISPATCH_BRANCH, &wt_arg]);
+    let mut cfg = Config::default();
+    cfg.hooks.post_create = vec![thegn_core::hooks::HookEntry::Spec(
+        thegn_core::hooks::HookEntrySpec {
+            command: "exit 9".into(),
+            wait: Some(true),
+            timeout_secs: Some(2),
+            on_failure: Some(thegn_core::hooks::HookFailure::Block),
+        },
+    )];
+    FailingDispatchFixture {
+        _state: state,
+        _dir: dir,
+        cfg,
+        root,
+        wt,
+    }
+}
+
+/// HUNT2-bug-host-80: exercise the production post-create failure path: a
+/// waiting hook failure rolls back the checkout, removes the registry row and
+/// retires the queued dispatch and its newly inserted issue link.
+#[test]
+fn failed_waiting_post_create_rolls_back_a_dispatch_and_its_new_link() {
+    let FailingDispatchFixture {
+        _state,
+        _dir,
+        cfg,
+        root,
+        wt,
+    } = failing_dispatch_fixture();
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    let wt_str = wt.to_string_lossy().into_owned();
+    let issue_id = "linear:ENG-9";
+    db.put_worktree(
+        "repo/issue-9",
+        &root.to_string_lossy(),
+        &wt_str,
+        FAILED_DISPATCH_BRANCH,
+        None,
+        None,
+    )
+    .unwrap();
+    let id = db
+        .put_agent_dispatch(thegn_core::issue::NewDispatch::new(
+            issue_id,
+            &wt_str,
+            "claude",
+        ))
+        .unwrap();
+    let link_inserted = db.link_issue_if_absent(&wt_str, issue_id).unwrap();
+    assert!(link_inserted);
+    let report = crate::worktree_lifecycle::schedule_post_create(
+        &cfg,
+        &root,
+        &wt,
+        FAILED_DISPATCH_BRANCH,
+        "repo",
+        Some(&db),
+        None,
+    )
+    .expect_err("a waiting post-create hook must fail");
+    assert!(report.blocked());
+
+    let rollback = FailedDispatchRollback {
+        cfg: &cfg,
+        root: &root,
+        path: &wt,
+        branch: FAILED_DISPATCH_BRANCH,
+        db: &db,
+        dispatch_id: Some(id),
+        issue_id,
+        link_inserted,
+    };
+    let message = reconcile_failed_dispatch(
+        &rollback,
+        &format!("agent dispatch post_create: {}", report.message()),
+    );
+    assert!(message.contains("agent dispatch post_create:"), "{message}");
+    assert!(!wt.exists(), "the checkout must be rolled back");
+    assert_eq!(db.repo_root_for(&wt_str).unwrap(), None);
+    assert_eq!(
+        db.get_dispatch(id).unwrap().unwrap().status,
+        thegn_core::issue::AgentDispatchStatus::Failed
+    );
+    assert!(db.linked_issues(&wt_str).unwrap().is_empty());
+}
+
+/// HUNT2-bug-host-80: a pre-existing account-scoped link must survive a
+/// dispatch that fails before launch and never own that association.
+#[test]
+fn pre_existing_scoped_issue_link_survives_a_failed_dispatch() {
+    let FailingDispatchFixture {
+        _state,
+        _dir,
+        cfg,
+        root,
+        wt,
+    } = failing_dispatch_fixture();
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    let wt_str = wt.to_string_lossy().into_owned();
+    let issue_id = "linear:ENG-9";
+    let scoped = thegn_core::issue::IssueRef::new("linear", "work", issue_id).unwrap();
+    db.put_worktree(
+        "repo/issue-9",
+        &root.to_string_lossy(),
+        &wt_str,
+        FAILED_DISPATCH_BRANCH,
+        None,
+        None,
+    )
+    .unwrap();
+    let id = db
+        .put_agent_dispatch(thegn_core::issue::NewDispatch::new(
+            issue_id,
+            &wt_str,
+            "claude",
+        ))
+        .unwrap();
+    db.link_issue_ref(&wt_str, &scoped).unwrap();
+    let link_inserted = db.link_issue_if_absent(&wt_str, issue_id).unwrap();
+    assert!(!link_inserted, "the dispatch must not claim the existing link");
+    let report = crate::worktree_lifecycle::schedule_post_create(
+        &cfg,
+        &root,
+        &wt,
+        FAILED_DISPATCH_BRANCH,
+        "repo",
+        Some(&db),
+        None,
+    )
+    .expect_err("a waiting post-create hook must fail");
+    assert!(report.blocked());
+
+    let rollback = FailedDispatchRollback {
+        cfg: &cfg,
+        root: &root,
+        path: &wt,
+        branch: FAILED_DISPATCH_BRANCH,
+        db: &db,
+        dispatch_id: Some(id),
+        issue_id,
+        link_inserted,
+    };
+    let message = reconcile_failed_dispatch(
+        &rollback,
+        &format!("agent dispatch post_create: {}", report.message()),
+    );
+    assert!(message.contains("agent dispatch post_create:"), "{message}");
+    assert_eq!(
+        db.get_dispatch(id).unwrap().unwrap().status,
+        thegn_core::issue::AgentDispatchStatus::Failed
+    );
+    assert_eq!(
+        db.linked_issue_refs(&wt_str).unwrap(),
+        vec![(issue_id.to_string(), Some(scoped))]
+    );
+}
+
+#[test]
+fn rolled_back_dispatch_retires_only_its_newly_inserted_link() {
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    let wt = "/wt/dispatch-rollback";
+    let issue_id = "linear:ENG-9";
+    let id = db
+        .put_agent_dispatch(thegn_core::issue::NewDispatch::new(
+            issue_id, wt, "claude",
+        ))
+        .unwrap();
+    let link_inserted = db.link_issue_if_absent(wt, issue_id).unwrap();
+    assert!(link_inserted);
+
+    retire_rolled_back_dispatch(&db, Some(id), wt, issue_id, link_inserted);
+
+    assert_eq!(
+        db.get_dispatch(id).unwrap().unwrap().status,
+        thegn_core::issue::AgentDispatchStatus::Failed
+    );
+    assert!(db.linked_issues(wt).unwrap().is_empty());
+}
+
+#[test]
+fn rolled_back_dispatch_preserves_a_concurrent_status_verdict() {
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    let wt = "/wt/dispatch-concurrent";
+    let issue_id = "linear:ENG-9";
+    let id = db
+        .put_agent_dispatch(thegn_core::issue::NewDispatch::new(
+            issue_id, wt, "claude",
+        ))
+        .unwrap();
+    let link_inserted = db.link_issue_if_absent(wt, issue_id).unwrap();
+    assert!(link_inserted);
+    db.update_dispatch_status(id, thegn_core::issue::AgentDispatchStatus::Abandoned)
+        .unwrap();
+
+    retire_rolled_back_dispatch(&db, Some(id), wt, issue_id, link_inserted);
+
+    assert_eq!(
+        db.get_dispatch(id).unwrap().unwrap().status,
+        thegn_core::issue::AgentDispatchStatus::Abandoned
+    );
+    assert!(db.linked_issues(wt).unwrap().is_empty());
+}
+
+#[test]
+fn rolled_back_dispatch_preserves_pre_existing_and_replaced_scoped_links() {
+    let scoped = thegn_core::issue::IssueRef::new("linear", "work", "linear:ENG-9").unwrap();
+
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    let wt = "/wt/pre-existing";
+    let id = db
+        .put_agent_dispatch(thegn_core::issue::NewDispatch::new(
+            "linear:ENG-9",
+            wt,
+            "claude",
+        ))
+        .unwrap();
+    db.link_issue_ref(wt, &scoped).unwrap();
+    assert!(!db.link_issue_if_absent(wt, "linear:ENG-9").unwrap());
+    retire_rolled_back_dispatch(&db, Some(id), wt, "linear:ENG-9", false);
+    assert_eq!(
+        db.get_dispatch(id).unwrap().unwrap().status,
+        thegn_core::issue::AgentDispatchStatus::Failed
+    );
+    assert_eq!(
+        db.linked_issue_refs(wt).unwrap(),
+        vec![("linear:ENG-9".to_string(), Some(scoped.clone()))]
+    );
+
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    let wt = "/wt/replaced";
+    let id = db
+        .put_agent_dispatch(thegn_core::issue::NewDispatch::new(
+            "linear:ENG-9",
+            wt,
+            "claude",
+        ))
+        .unwrap();
+    assert!(db.link_issue_if_absent(wt, "linear:ENG-9").unwrap());
+    db.link_issue_ref(wt, &scoped).unwrap();
+    retire_rolled_back_dispatch(&db, Some(id), wt, "linear:ENG-9", true);
+    assert_eq!(
+        db.get_dispatch(id).unwrap().unwrap().status,
+        thegn_core::issue::AgentDispatchStatus::Failed
+    );
+    assert_eq!(
+        db.linked_issue_refs(wt).unwrap(),
+        vec![("linear:ENG-9".to_string(), Some(scoped))]
+    );
 }
 
 #[test]
