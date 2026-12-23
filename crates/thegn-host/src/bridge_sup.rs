@@ -230,6 +230,7 @@ impl BridgeSupervisor {
                     // Ends when the client drops or its stream closes (Sender
                     // gone → recv errs).
                     while rx.recv().is_ok() {
+                        while rx.try_recv().is_ok() {} // coalesce a burst into one refresh
                         (on_event)();
                     }
                     // Still held by the registry ⇒ nobody disconnected it: the
