@@ -436,7 +436,7 @@ def validate_texts(
     expected_bindings = {"cargoCommonArgs", "thegn", "thegnDev", "thegnMusl"}
     derivation_bindings = re.findall(
         r"^\s*(cargoCommonArgs|thegn\w*)\s*=\s*"
-        r"(?=(?:\{|pkgs\.callPackage|muslRustPlatform\.buildRustPackage))",
+        r"(?=(?:\{|pkgs\.callPackage|muslCraneLib\.buildPackage))",
         flake,
         re.MULTILINE,
     )
@@ -455,6 +455,19 @@ def validate_texts(
 
     if not re.search(r"cargoArtifacts\s*=\s*craneLib\.buildDepsOnly\s+cargoCommonArgs\s*;", flake):
         problems.append("cargoArtifacts no longer derives from cargoCommonArgs")
+    if not re.search(
+        r"muslCargoArtifacts\s*=\s*muslCraneLib\.buildDepsOnly\s+muslCommonArgs\s*;", flake
+    ):
+        problems.append("muslCargoArtifacts no longer derives from muslCommonArgs")
+    if not re.search(r"rustMusl\s*=\s*pkgs\.rust-bin\.stable\.latest\.minimal\.override", flake):
+        problems.append("rustMusl is not the minimal profile")
+    if not re.search(
+        r"thegnMusl\s*=\s*muslCraneLib\.buildPackage\s*\(muslCommonArgs\s*//\s*\{"
+        r"(?:(?!\}\);).)*cargoArtifacts\s*=\s*muslCargoArtifacts\s*;",
+        flake,
+        re.DOTALL,
+    ):
+        problems.append("thegnMusl does not reuse muslCargoArtifacts")
     for version in ("9.9.9", "9.9.9-rc.1"):
         if not re.search(
             rf'assert\s+\(pkgs\.callPackage\s+\./nix/package\.nix\s*\{{'
@@ -498,15 +511,14 @@ def validate_texts(
         if not re.search(rf"install\s+-Dm644\s+[^\n]*{name}[^\n]*", package):
             problems.append(f"nix/package.nix does not install {name}")
 
-    musl = block_after(flake, "thegnMusl = muslRustPlatform.buildRustPackage")
-    # The musl installPhase is a quoted shell string after the derivation attrs.
+    musl_start = flake.find("thegnMusl = muslCraneLib.buildPackage")
+    musl_end = flake.find("});", musl_start)
+    musl = flake[musl_start:musl_end] if musl_start >= 0 and musl_end >= 0 else None
     if musl is None:
         problems.append("missing thegnMusl derivation")
     else:
-        musl_phase = flake[flake.find("thegnMusl = muslRustPlatform.buildRustPackage") :]
-        musl_phase = musl_phase[: musl_phase.find("\n      };\n")]
         for name in LICENSE_FILES:
-            if not re.search(rf"install\s+-Dm644\s+[^\n]*{name}[^\n]*", musl_phase):
+            if not re.search(rf"install\s+-Dm644\s+[^\n]*{name}[^\n]*", musl):
                 problems.append(f"thegnMusl installPhase does not install {name}")
 
     check_start = flake.find("version-metadata =")
@@ -525,6 +537,8 @@ def validate_texts(
                 problems.append(f"{command} lacks an exact binary-version assertion")
         if "grep -F" in check:
             problems.append("version-metadata uses substring grep -F instead of exact equality")
+        if "file -b ${thegnMusl}/bin/thegn | grep -q 'static'" not in check:
+            problems.append("version-metadata does not verify that the musl binary is static")
 
     if not re.search(r"bridge\s*\?\s*null\s*,", package) or (
         '" --set-default THEGN_BRIDGE_BINARY ${bridge}/bin/thegn"' not in package
@@ -753,13 +767,17 @@ def fixture(version: str) -> tuple[str, str, str, str, set[str]]:
         version = cargoVersion; channel = "dev";
         bridge = if system == "x86_64-linux" then thegnMusl else null;
       };
-      thegnMusl = muslRustPlatform.buildRustPackage {
-        pname = "thegn-musl"; version = cargoVersion;
-        installPhase = ''
+      rustMusl = pkgs.rust-bin.stable.latest.minimal.override { targets = [muslTarget]; };
+      muslCommonArgs = { pname = "thegn-musl"; version = cargoVersion; };
+      muslCargoArtifacts = muslCraneLib.buildDepsOnly muslCommonArgs;
+      thegnMusl = muslCraneLib.buildPackage (muslCommonArgs // {
+        version = cargoVersion;
+        cargoArtifacts = muslCargoArtifacts;
+        installPhaseCommand = ''
           install -Dm644 ${src}/LICENSE-MIT $out/share/licenses/thegn-musl/LICENSE-MIT
           install -Dm644 ${src}/LICENSE-APACHE $out/share/licenses/thegn-musl/LICENSE-APACHE
         '';
-      };
+      });
       checks = {
         version-metadata = assert cargoLicense == "MIT OR Apache-2.0";
         assert thegn.meta.license == (with pkgs.lib.licenses; [mit asl20]);
@@ -797,6 +815,7 @@ def fixture(version: str) -> tuple[str, str, str, str, set[str]]:
           test "$(${thegnMusl}/bin/thegn --version)" = "thegn ${cargoVersion}"
           grep -q 'THEGN_BRIDGE_BINARY' ${thegnDev}/bin/thegn-dev
           grep -q '${thegnMusl}/bin/thegn' ${thegnDev}/bin/thegn-dev
+          ${pkgs.file}/bin/file -b ${thegnMusl}/bin/thegn | grep -q 'static'
         '';
       };
       dev-docker-shim = null;
@@ -1068,6 +1087,42 @@ def self_test() -> int:
             good[2],
             "stable package with bridge reference",
             "stable package (thegn) must not carry a bridge reference",
+        ),
+        (
+            good[1].replace(
+                "muslCargoArtifacts = muslCraneLib.buildDepsOnly muslCommonArgs;",
+                "muslCargoArtifacts = null;",
+                1,
+            ),
+            good[2],
+            "musl dependencies not cached separately",
+            "muslCargoArtifacts no longer derives from muslCommonArgs",
+        ),
+        (
+            good[1].replace(
+                "cargoArtifacts = muslCargoArtifacts;",
+                "cargoArtifacts = null;",
+                1,
+            ),
+            good[2],
+            "musl package not reusing dependencies",
+            "thegnMusl does not reuse muslCargoArtifacts",
+        ),
+        (
+            good[1].replace("latest.minimal.override", "latest.default.override", 1),
+            good[2],
+            "musl toolchain profile drift",
+            "rustMusl is not the minimal profile",
+        ),
+        (
+            good[1].replace(
+                "${pkgs.file}/bin/file -b ${thegnMusl}/bin/thegn | grep -q 'static'\n",
+                "",
+                1,
+            ),
+            good[2],
+            "missing static musl assertion",
+            "version-metadata does not verify that the musl binary is static",
         ),
     )
     for flake, package, label, expected_problem in bad_fixtures:
