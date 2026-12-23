@@ -358,7 +358,11 @@ fn untar_all(targz: &[u8]) -> Vec<(String, u64, Vec<u8>)> {
         let prefix = String::from_utf8_lossy(&header[345..500])
             .trim_end_matches('\0')
             .to_string();
-        let name = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+        let name = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
         let size = usize::try_from(octal(&header[124..136])).unwrap();
         let start = offset + 512;
         entries.push((name, octal(&header[100..108]), tar[start..start + size].to_vec()));
@@ -474,17 +478,23 @@ fn router(
                             .unwrap_or(1);
                         if let Some(path) = script.tamper {
                             let full = format!("{}/{}", checkout.trim_end_matches('/'), path);
-                            if let Some(bytes) = state.files.get_mut(&full) {
-                                if let Some(first) = bytes.first_mut() {
-                                    *first ^= 1;
-                                }
+                            if let Some(bytes) = state.files.get_mut(&full)
+                                && let Some(first) = bytes.first_mut()
+                            {
+                                *first ^= 1;
                             }
                         }
                         let mut files: Vec<String> = state
                             .files
                             .keys()
-                            .filter(|path| path.starts_with(&format!("{}/", checkout.trim_end_matches('/'))))
-                            .cloned().collect();
+                            .filter(|path| {
+                                path.starts_with(&format!(
+                                    "{}/",
+                                    checkout.trim_end_matches('/')
+                                ))
+                            })
+                            .cloned()
+                            .collect();
                         files.sort();
                         let checkout_prefix = checkout.trim_end_matches('/').len() + 1;
                         let paths: Vec<String> = files
@@ -795,9 +805,15 @@ async fn a_thousand_file_snapshot_uploads_in_one_write() {
         2,
         "mkdir and verification execs"
     );
-    assert!(mock.requests().iter().filter(|req| req.path().ends_with("/fs/read")).all(|req| {
-        req.json()["path"].as_str().is_some_and(|path| path.ends_with(&format!("/{OUTPUT}")))
-    }));
+    assert!(mock
+        .requests()
+        .iter()
+        .filter(|req| req.path().ends_with("/fs/read"))
+        .all(|req| {
+            req.json()["path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with(&format!("/{OUTPUT}")))
+        }));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -68,16 +68,16 @@ use sha2::{Digest as _, Sha256};
 use thegn_cas::Digest;
 use thegn_core::fsperm::{PrivateDir, ensure_private_dir, open_private_dir, owned_by_current_user};
 use thegn_core::vercel::admit;
-use thegn_core::vercel::ustar::TarEntry;
 use thegn_core::vercel::api::LogLine;
+use thegn_core::vercel::ustar::TarEntry;
 use thegn_job_spec::selected::MAX_SELECTED_LOG_BYTES;
 use thegn_job_spec::{
     Recipe, RunnerRefusal, SelectedCancel, SelectedCompletion, SelectedJobResult, SelectedRunner,
 };
 
 use super::VercelProvider;
-use super::files::fits_tar;
 use super::client::WAIT_COMMAND_DEADLINE;
+use super::files::fits_tar;
 use crate::provider::{ProviderFiles, RemoteProvider, STDERR_TAIL_CAP, join_remote};
 pub use crate::sprites::job::{
     AttemptState, CancelToken, Cleanup, DirSnapshot, OwnerLease, ReconcileOutcome, Reconciled,
@@ -173,7 +173,7 @@ const SIGKILL: i32 = 9;
 /// launcher failure is never confused with a recipe that exits 125.
 pub const LAUNCH_FAILED_MARKER: &str = "thegn-job-launch-failed";
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Observed {
     path: String,
     mode: u32,
@@ -282,10 +282,7 @@ fn check_verified<'a>(
         .collect()
 }
 
-fn plan_chunks<'a>(
-    files: &[(&'a str, &'a [u8], u32)],
-    cap: usize,
-) -> Vec<Vec<TarEntry<'a>>> {
+fn plan_chunks<'a>(files: &[(&'a str, &'a [u8], u32)], cap: usize) -> Vec<Vec<TarEntry<'a>>> {
     let mut chunks: Vec<Vec<TarEntry<'a>>> = Vec::new();
     let mut used = 1024usize;
     for (path, data, mode) in files {
@@ -1860,7 +1857,7 @@ impl VercelSelectedRunner {
                 Ok::<_, anyhow::Error>(())
             })
             .buffer_unordered(TRANSFER_CONCURRENCY)
-            .try_collect()
+            .try_collect::<Vec<()>>()
             .await?;
         let shard_count = verify_shards(content);
         let mut shards = Vec::with_capacity(shard_count);
@@ -2481,10 +2478,12 @@ mod tests {
 
         let mut tampered = good.clone();
         tampered[0].hash = Digest::of(b"tamper").hash().into();
-        assert!(check_verified(&content, "/co", vec![(1, tampered)])
-            .unwrap_err()
-            .to_string()
-            .contains("did not round-trip"));
+        assert!(
+            check_verified(&content, "/co", vec![(1, tampered)])
+                .unwrap_err()
+                .to_string()
+                .contains("did not round-trip")
+        );
         assert!(check_verified(&content, "/co", vec![(0, Vec::new())]).is_err());
         assert!(check_verified(&content, "/co", vec![(2, good.clone())]).is_err());
         let mut extra = good;

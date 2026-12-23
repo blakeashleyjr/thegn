@@ -1592,9 +1592,11 @@ async fn file_write_does_not_retry_a_server_error() {
         ..FakeApi::default()
     });
     let p = provider(&fake, ledger.path(), 2);
-    assert!(ProviderFiles::write(&p, NAME, "/tmp/file", b"data")
-        .await
-        .is_err());
+    assert!(
+        ProviderFiles::write(&p, NAME, "/tmp/file", b"data")
+            .await
+            .is_err()
+    );
     assert_eq!(fake.count("fs_write"), 1, "{:?}", fake.calls());
     assert_eq!(fake.count("run"), 0, "{:?}", fake.calls());
 }
