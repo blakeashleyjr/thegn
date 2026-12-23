@@ -59,11 +59,12 @@ daemon/mod.rs
 # do not delay exit notification. Production OS selection is behind
 # `platform::seatbelt_log_supported()`.
 daemon/seatbelt_log.rs
-# TEST-ONLY cfg, not per-OS production code: the daemon fork integration test
-# uses a real Unix PTY and Unix owner-permission bits to verify the handoff
-# lifecycle. The production fork path is platform-free; moving the test behind
-# a platform helper would stop it from asserting the actual daemon seam.
-daemon/service.rs
+# TEST-ONLY cfg, not per-OS production code: the DaemonService tests, moved out
+# of daemon/service.rs (THE-4482). They use real Unix PTYs, sockets, signals and
+# owner-permission bits to verify session, fork-handoff and shutdown lifecycles.
+# The production paths are platform-free; moving the tests behind a platform
+# helper would stop them from asserting the actual daemon seam.
+daemon/service_tests/tests.rs
 # TEST-ONLY cfg, not per-OS production code: `collect_command` (the metrics
 # command collector, daemon/view_metrics.rs; it moved from metrics.rs when the
 # scrape became the service's) runs whatever argv the config supplies and is
