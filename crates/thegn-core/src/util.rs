@@ -88,7 +88,17 @@ pub fn xdg_config_home_for(os: HostOs, env: &dyn Fn(&str) -> Option<OsString>) -
     }
 }
 
+/// Environment variable the instance resolver sets to the selected instance's
+/// state root. It outranks `XDG_STATE_HOME`, which the user's shell owns and may
+/// re-export to another instance's root (THE-4034).
+pub const THEGN_STATE_DIR_ENV: &str = "THEGN_STATE_DIR";
+
+/// The state root: `THEGN_STATE_DIR` when it is a non-empty absolute path,
+/// otherwise the platform state home (`XDG_STATE_HOME` and its fallbacks).
 pub fn xdg_state_home_for(os: HostOs, env: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
+    if let Some(dir) = env_nonempty(env, THEGN_STATE_DIR_ENV).filter(|dir| dir.is_absolute()) {
+        return dir;
+    }
     match os {
         HostOs::Windows => env_nonempty(env, "LOCALAPPDATA")
             .unwrap_or_else(|| home_for(os, env).join("AppData").join("Local")),
@@ -3596,8 +3606,34 @@ mod tests {
     }
 
     #[test]
+    fn thegn_state_dir_beats_xdg_state_home() {
+        let env = |key: &str| match key {
+            "THEGN_STATE_DIR" => Some(OsString::from("/dev/state")),
+            "XDG_STATE_HOME" => Some(OsString::from("/stable/state")),
+            "HOME" => Some(OsString::from("/home/x")),
+            _ => None,
+        };
+        assert_eq!(
+            xdg_state_home_for(HostOs::Linux, &env),
+            PathBuf::from("/dev/state")
+        );
+        // Relative or empty values are ignored; XDG is the unselected fallback.
+        for bad in ["relative/state", ""] {
+            let env = |key: &str| match key {
+                "THEGN_STATE_DIR" => Some(OsString::from(bad)),
+                "XDG_STATE_HOME" => Some(OsString::from("/stable/state")),
+                _ => None,
+            };
+            assert_eq!(
+                xdg_state_home_for(HostOs::Linux, &env),
+                PathBuf::from("/stable/state")
+            );
+        }
+    }
+
+    #[test]
     fn xdg_state_home_resolves_without_panicking() {
-        let _env = crate::testenv::EnvGuard::unset(&["XDG_STATE_HOME"]);
+        let _env = crate::testenv::EnvGuard::unset(&["THEGN_STATE_DIR", "XDG_STATE_HOME"]);
         let expected = if cfg!(windows) {
             std::env::var_os("LOCALAPPDATA")
                 .map(PathBuf::from)

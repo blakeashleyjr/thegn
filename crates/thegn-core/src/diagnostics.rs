@@ -585,6 +585,15 @@ pub fn tracing_level_to_parser(level: &tracing::Level) -> LogLevel {
 mod tests {
     use super::*;
 
+    #[test]
+    fn crash_dir_follows_thegn_state_dir_over_xdg_state_home() {
+        let _env = crate::testenv::EnvGuard::set(&[
+            ("XDG_STATE_HOME", "/stable/state"),
+            ("THEGN_STATE_DIR", "/dev/state"),
+        ]);
+        assert_eq!(crash_dir(), PathBuf::from("/dev/state/thegn/crash"));
+    }
+
     fn sample_identity() -> Identity {
         Identity {
             version: "9.9.9".into(),

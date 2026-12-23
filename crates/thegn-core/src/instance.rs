@@ -45,6 +45,7 @@ pub const INSTANCE_VARS: &[&str] = &[
     "THEGN_PROFILE",
     "THEGN_DEFAULT_STATE_HOME",
     "THEGN_INSTANCE_SELECTED",
+    "THEGN_STATE_DIR",
     "XDG_STATE_HOME",
     "XDG_CONFIG_HOME",
 ];
@@ -165,6 +166,13 @@ pub fn resolve_instance(name: &str, installed: &InstalledInstances) -> Result<In
             ("THEGN_CHANNEL", OsString::from("dev")),
         ]);
     }
+    // The instance-owned state root: outranks the shell-owned `XDG_STATE_HOME`
+    // for the DB, crash dir, logs and socket key (THE-4034).
+    let state_root = set
+        .iter()
+        .find_map(|(key, value)| (*key == "XDG_STATE_HOME").then(|| value.clone()))
+        .ok_or_else(|| "instance resolution produced no state root".to_owned())?;
+    set.push(("THEGN_STATE_DIR", state_root));
     Ok(InstanceEnv {
         binary,
         set,
@@ -213,6 +221,10 @@ mod tests {
             fixture_path("/home/example").join(".local/state")
         );
         assert!(!resolved.unset.contains(&"XDG_RUNTIME_DIR"));
+        assert_eq!(
+            PathBuf::from(values["THEGN_STATE_DIR"]),
+            fixture_path("/home/example").join(".local/state")
+        );
     }
 
     #[test]
@@ -230,6 +242,15 @@ mod tests {
                 .any(|(key, value)| { *key == "THEGN_CHANNEL" && value == &dev })
         );
         assert!(resolve_instance("other", &installed()).is_err());
+        let state_dir = resolved
+            .set
+            .iter()
+            .find(|(key, _)| *key == "THEGN_STATE_DIR")
+            .map(|(_, value)| PathBuf::from(value));
+        assert_eq!(
+            state_dir,
+            Some(fixture_path("/home/example").join(".thegn-devel/state"))
+        );
     }
 
     #[test]

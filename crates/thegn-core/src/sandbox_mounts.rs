@@ -396,8 +396,10 @@ pub fn xdg_carveout_report_at(
             });
         }
     } else {
-        let state_home = env("XDG_STATE_HOME")
+        let state_home = env(crate::util::THEGN_STATE_DIR_ENV)
             .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .or_else(|| env("XDG_STATE_HOME").map(PathBuf::from))
             .unwrap_or_else(|| home.join(".local/state"));
         let protected_state = state_home.join("thegn");
         for (root, leaves) in [
@@ -2255,6 +2257,12 @@ fn handoff_tree_contains_symlink(root: &Path) -> bool {
 }
 
 fn absolute_state_home() -> PathBuf {
+    if let Some(dir) = std::env::var_os(crate::util::THEGN_STATE_DIR_ENV)
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+    {
+        return dir;
+    }
     let xdg = std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty());
     let configured = if cfg!(windows) {
         xdg.or_else(|| std::env::var_os("LOCALAPPDATA"))

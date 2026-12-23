@@ -22,6 +22,9 @@ can be rebuilt and restarted freely without touching the stable one.
 
 Each instance has its own daemon, database, worktrees and config.
 
+The instance selector also sets `THEGN_STATE_DIR` to the instance's state root.
+It outranks `XDG_STATE_HOME`, so a shell that re-exports `XDG_STATE_HOME` cannot point the dev instance at the stable database or crash directory.
+
 `just start` and `just start-dev` remain throwaway instances with their own state but the shared config.
 
 ## Set it up

@@ -3727,6 +3727,15 @@ fn open_on_disk() {
 }
 
 #[test]
+fn db_path_follows_thegn_state_dir_over_xdg_state_home() {
+    let _env = crate::testenv::EnvGuard::set(&[
+        ("XDG_STATE_HOME", "/stable/state"),
+        ("THEGN_STATE_DIR", "/dev/state"),
+    ]);
+    assert_eq!(db_path(), PathBuf::from("/dev/state/thegn/thegn.db"));
+}
+
+#[test]
 fn ui_state_roundtrip_upsert_and_scope_isolation() {
     let db = db();
     // Unset reads as None.

@@ -543,6 +543,11 @@ fn reroot_with_provisioning(cli_profile: Option<&str>, provision: bool) -> Resul
             unsafe {
                 std::env::set_var("THEGN_DIR", &root);
                 std::env::set_var("XDG_STATE_HOME", &state);
+                // An instance-owned state root outranks XDG_STATE_HOME, so a
+                // selected instance's profile state must move it too (THE-4034).
+                if std::env::var_os(util::THEGN_STATE_DIR_ENV).is_some() {
+                    std::env::set_var(util::THEGN_STATE_DIR_ENV, &state);
+                }
                 // So Config::load_layered picks up the profile overlay and every
                 // pane/child shell knows its profile (util::HOST_ENV_ALLOW_PREFIX
                 // admits `THEGN_*`).
@@ -606,10 +611,13 @@ fn default_restore_env(
     let state_home = env(DEFAULT_STATE_HOME_ENV).filter(|prior| !prior.is_empty());
     let mut out = vec![
         ("THEGN_DIR", Some(base.into_os_string())),
-        ("XDG_STATE_HOME", state_home),
+        ("XDG_STATE_HOME", state_home.clone()),
         ("THEGN_PROFILE", None),
         (DEFAULT_STATE_HOME_ENV, None),
     ];
+    if env(util::THEGN_STATE_DIR_ENV).is_some() {
+        out.push((util::THEGN_STATE_DIR_ENV, state_home));
+    }
     let key = current_dir.join("ssh/id");
     for (var, pinned) in credential_env(current_dir, Some(&key)) {
         let Some(pinned) = pinned else { continue };
