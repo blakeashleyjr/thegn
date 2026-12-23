@@ -623,6 +623,20 @@ be rejected before upstream dispatch rather than sent with tools enabled.
   history contains tool calls or tool results
 - **THEN** dispatch is rejected before any upstream request is sent
 
+### Requirement: Bridged user turns never send an empty text block
+
+The OpenAI-to-Anthropic bridge SHALL NOT emit a text block with an empty string.
+When a user turn's content is empty, null, or yields no text (for example an
+image-only turn), the bridge SHALL emit a single-space `" "` text block in its
+place so backends that reject empty text blocks still accept the request.
+
+#### Scenario: Empty, null and image-only user turns get a placeholder
+
+- **WHEN** an OpenAI request contains user turns whose content is empty, null,
+  or an array with only image parts
+- **THEN** each translated Anthropic user message contains a single text block
+  whose text is `" "`, never an empty string
+
 ### Requirement: Reused rate-limit identities adopt the current policy
 
 When a rate-limit identity is reused with a changed policy, the limiter SHALL

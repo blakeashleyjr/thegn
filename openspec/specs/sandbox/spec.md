@@ -2715,6 +2715,31 @@ and wait for it to exit so sudo's monitor can clean up the privileged command.
 - **THEN** the sudo front end exits after its monitor cleans up the privileged
   pull, before the prefetch returns
 
+### Requirement: OCI pull progress parses runtime layer lines accurately
+
+The pull-progress parser SHALL fold Podman and Docker output into layer counts
+without inventing layers that never finish. Podman completion lines that carry
+a trailing progress-bar remnant (`Copying blob <id> done   |`) and cached-layer
+lines (`Copying blob <id> skipped: already exists`) SHALL mark the layer
+complete. A Docker image header `<tag>: Pulling from <repo>` SHALL NOT register
+as a layer, even when the tag is a lowercase hex string of six or more
+characters, so the following real layer produces accurate done and total
+counts.
+
+#### Scenario: Podman completion marker variants finish their layers
+
+- **WHEN** a Podman pull emits `Copying blob <id> done   |` and
+  `Copying blob <id> skipped: already exists`
+- **THEN** each line marks its layer complete and the completed count matches
+  the total layer count
+
+#### Scenario: Docker hex-tag image header is not a layer
+
+- **WHEN** a Docker pull is for an image whose tag is a lowercase hex string
+  and emits `<tag>: Pulling from <repo>` before its layer lines
+- **THEN** the header registers no layer and the first real completion reports
+  one done layer out of one total
+
 ### Requirement: Containment is derived from the executed argv
 
 The containment backend reported for a pane SHALL be derived from the argv that pane executes, not
