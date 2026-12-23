@@ -90,8 +90,9 @@ Anything that compiles runs on the Mac (see the guard note below).
 | ----------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ----- | ------- |
 | `build`                 |         | Debug build of the whole workspace, plus `cargo check -p thegn-host --features dev`.                                                            | Mac   | OK      |
 | `quick`                 | `[pkg]` | Inner loop: clippy on lib/bin only, optionally one crate.                                                                                       | Mac   | OK      |
-| `check-cross`           |         | Typecheck macOS, Windows and wasm32 targets; each leg skips loudly without its toolchain.                                                       | Mac   | OK      |
-| `check-wasm`            |         | Typecheck the shared client crates for wasm32-unknown-unknown (list empty until A2a); skips loudly without the target. Called by `check-cross`. | Mac   | OK      |
+| `check-cross`           |         | Typecheck macOS, Windows, wasm32 and Android targets; each leg skips loudly without its toolchain.                                              | Mac   | OK      |
+| `check-wasm`            |         | Typecheck the shared client crates for wasm32-unknown-unknown (PORTABLE_CRATES list); skips loudly without the target. Called by `check-cross`. | Mac   | OK      |
+| `check-android`         |         | Typecheck thegn-proto, thegn-term, thegn-client for aarch64-linux-android; no NDK; skips loudly. Called by `check-cross`.                       | Mac   | OK      |
 | `check-features`        |         | Every named cargo feature alone and together, plus iroh clippy/tests.                                                                           | Mac   | OK      |
 | `check-msrv`            |         | `cargo-1.96 check --workspace --locked` (flake MSRV toolchain).                                                                                 | Mac   | OK      |
 | `doc-check`             |         | Rustdoc with `-D warnings --document-private-items`.                                                                                            | Mac   | OK      |
