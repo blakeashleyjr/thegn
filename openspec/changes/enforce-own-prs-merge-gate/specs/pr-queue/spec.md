@@ -17,13 +17,15 @@ and SHALL check that proof again immediately before the forge write.
 
 #### Scenario: A ready pull request is handed to the forge's auto-merge
 
-- **WHEN** a queued pull request becomes ready and `merge_mode` is `auto_merge`
+- **WHEN** a queued pull request becomes ready, `merge_mode` is `auto_merge`, and
+  fresh authorship proof passes when `own_prs_only` is enabled
 - **THEN** thegn enables auto-merge on it and records the entry as ready, leaving
   the merge itself to the forge
 
 #### Scenario: Direct merge only on request
 
-- **WHEN** the same pull request becomes ready and `merge_mode` is `thegn`
+- **WHEN** the same pull request becomes ready, `merge_mode` is `thegn`, and fresh
+  authorship proof passes when `own_prs_only` is enabled
 - **THEN** thegn merges it with the configured method
 
 #### Scenario: Production admission refuses an unknown merge mode

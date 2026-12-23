@@ -2784,6 +2784,13 @@
       "changes": [
         "gui-client-iroh-transport"
       ]
+    },
+    {
+      "issue": "THE-4107",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "enforce-own-prs-merge-gate"
+      ]
     }
   ]
 }

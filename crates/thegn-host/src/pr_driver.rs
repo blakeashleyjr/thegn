@@ -494,24 +494,9 @@ pub(crate) fn drive_queue(
             QueueAction::EnableAutoMerge | QueueAction::Merge => {
                 let direct = matches!(action, QueueAction::Merge);
                 let method = merge_method(cfg.merge_method);
-                if !forge.caps().merge_expected_head {
-                    let detail = "this forge cannot fence a merge to the reviewed head (`merge_expected_head`); merge it yourself or enable a forge that can".to_string();
-                    if let Err(error) = db.update_pr_status(
-                        &item.key,
-                        PrqStatus::NeedsHuman.as_str(),
-                        None,
-                        Some(&detail),
-                        None,
-                    ) {
-                        tracing::debug!(target: "thegn::prq", %error, "could not persist the head-fence capability hold");
-                    }
-                    out.warnings.push(format!("PR #{}: {detail}", item.number));
-                    out.needs_human.push(item.number);
-                    step(PrqStatus::NeedsHuman.as_str(), &detail, &mut progress);
-                    continue;
-                }
-                // Merging, arming auto-merge and deleting the head branch are
-                // all writes to the PR: `own_prs_only` wants proof first.
+                // Establish the own-PR admission result before checking the
+                // independent head-fencing capability. An unprovable PR is
+                // ready for its author to merge manually.
                 let merge_proof = match crate::pr_authorship::acquire_merge(
                     cfg.own_prs_only,
                     forge,
@@ -534,6 +519,22 @@ pub(crate) fn drive_queue(
                         continue;
                     }
                 };
+                if !forge.caps().merge_expected_head {
+                    let detail = "this forge cannot fence a merge to the reviewed head (`merge_expected_head`); merge it yourself or enable a forge that can".to_string();
+                    if let Err(error) = db.update_pr_status(
+                        &item.key,
+                        PrqStatus::NeedsHuman.as_str(),
+                        None,
+                        Some(&detail),
+                        None,
+                    ) {
+                        tracing::debug!(target: "thegn::prq", %error, "could not persist the head-fence capability hold");
+                    }
+                    out.warnings.push(format!("PR #{}: {detail}", item.number));
+                    out.needs_human.push(item.number);
+                    step(PrqStatus::NeedsHuman.as_str(), &detail, &mut progress);
+                    continue;
+                }
                 let fresh = match reattest(db, forge, &loc, &item, &fetched) {
                     Ok(fresh) => fresh,
                     Err(refusal) => {
@@ -3296,9 +3297,11 @@ mod tests {
         assert_eq!(forge.proof_calls.load(Ordering::SeqCst), 2);
 
         let fixture = Fixture::new();
-        let (forge, _, _, _) =
+        let (forge, out, row, _) =
             drive_green_own_only(&fixture, PrMergeMode::Thegn, vec![fixture.proof.clone()]);
         assert_eq!(forge.merges.load(Ordering::SeqCst), 1);
+        assert_eq!(out.merge_requested, vec![7], "{out:?}");
+        assert_eq!(row.status, PrqStatus::Merging.as_str());
     }
 
     #[test]

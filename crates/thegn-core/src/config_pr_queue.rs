@@ -229,8 +229,8 @@ pub struct PrQueueConfig {
     /// Stop and ask for a human when the PR's head moved and thegn didn't move
     /// it — someone else pushed. Prevents an agent from racing a teammate.
     pub pause_on_foreign_push: bool,
-    /// Never let the agent write to a pull request you did not author. Watching
-    /// and displaying someone else's PR is still fine.
+    /// Never let the agent write to, merge or arm auto-merge for a pull request
+    /// you did not author, or delete its branch. Watching it is still fine.
     pub own_prs_only: bool,
     /// What to do with a PR that is finally green. Production admission rejects
     /// unknown values; tolerant direct loads fail closed to `ready` (never
