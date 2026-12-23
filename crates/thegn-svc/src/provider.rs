@@ -708,6 +708,8 @@ impl DaytonaProvider {
             .client
             .post(self.sandbox_url()?)
             .bearer_auth(&self.token)
+            // Keep control-plane requests bounded even when the client policy
+            // changes for longer-running file transfers.
             .timeout(CONTROL_TIMEOUT)
             .json(&self.create_body(name))
             .send()
@@ -715,6 +717,7 @@ impl DaytonaProvider {
             .context("daytona: POST /sandbox")?;
         let status = resp.status();
         if !status.is_success() {
+            // Check status before decoding: providers may return HTML error pages.
             return Err(anyhow!("daytona create failed ({status})"));
         }
         let body = response_json(resp, "daytona", "POST /sandbox").await?;
@@ -730,6 +733,7 @@ impl RemoteProvider for DaytonaProvider {
         Box::pin(async move { self.create_named("").await })
     }
 
+    // Resolves a Daytona name label first, then treats an unmatched value as a raw id.
     fn destroy<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.sandbox_id_url(id)?;
@@ -739,7 +743,7 @@ impl RemoteProvider for DaytonaProvider {
                 Err(error) => {
                     return Err(error.context(format!(
                         "daytona: cannot resolve sandbox {id} before destroy"
-                    )))
+                    )));
                 }
             };
             let _permit = CONTROL_GATE.acquire_priority(&self.authority()?).await?;
@@ -785,7 +789,7 @@ impl DaytonaProvider {
 
     pub(crate) async fn ensure_named(&self, name: &str) -> Result<(bool, String)> {
         if name.trim().is_empty() {
-            bail!("daytona: refusing to ensure a sandbox with an empty name");
+            anyhow::bail!("daytona: refusing to ensure a sandbox with an empty name");
         }
         match self.find_named(name).await? {
             Some(id) => Ok((false, id)),
@@ -863,10 +867,7 @@ impl DaytonaProvider {
     }
 }
 
-fn complete_rows<T>(
-    inventory: crate::vps::Inventory<T>,
-    total: Option<u64>,
-) -> Result<Vec<T>> {
+fn complete_rows<T>(inventory: crate::vps::Inventory<T>, total: Option<u64>) -> Result<Vec<T>> {
     match inventory {
         crate::vps::Inventory::Complete(rows) => Ok(rows),
         crate::vps::Inventory::Partial { rows, .. } => Err(anyhow!(
@@ -11652,10 +11653,7 @@ mod tests {
     async fn daytona_ensure_refuses_an_empty_name_without_requests() {
         let (base, server) = http_sequence_server(vec![], None).await;
         let provider = Provider::Daytona(DaytonaProvider::new(&base, "tok", "snap"));
-        let error = provider
-            .ensure_exists_with_object("  ")
-            .await
-            .unwrap_err();
+        let error = provider.ensure_exists_with_object("  ").await.unwrap_err();
         assert_eq!(
             error.to_string(),
             "daytona: refusing to ensure a sandbox with an empty name"
@@ -11754,16 +11752,8 @@ mod tests {
         )
         .await;
         let provider = Provider::Daytona(DaytonaProvider::new(&base, "tok", "snap"));
-        let error = provider
-            .ensure_exists_with_object("wt-a")
-            .await
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("2 sandboxes are labelled wt-a"),
-            "{error:#}"
-        );
+        let error = provider.ensure_exists_with_object("wt-a").await.unwrap_err();
+        assert!(error.to_string().contains("2 sandboxes are labelled wt-a"), "{error:#}");
         assert_eq!(server.await.unwrap().len(), 1);
     }
 
