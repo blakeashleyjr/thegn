@@ -484,6 +484,10 @@ pub(crate) fn sweep_orphan_ingest_refs(
         thegn_core::git_run::GitOutcome::EmptyOk => Vec::new(),
         other => anyhow::bail!("git for-each-ref failed: {other}"),
     };
+    if refs.is_empty() {
+        // Nothing to classify: skip the queue snapshot (a full merge-queue table read).
+        return Ok(SweepReport::default());
+    }
 
     let live_keys: HashSet<String> = live_rows()?
         .iter()
@@ -584,6 +588,14 @@ fn write_bundle_chunk(
         return Err(IngestError::SizeLimit { cap: max_bytes });
     }
     tmp.write(chunk).map_err(IngestError::LocalStorage)
+}
+
+/// Read one producer chunk through the reader's reusable `buf`; None at EOF. The
+/// returned chunk is sized to the bytes read, so a short pipe read neither zeroes
+/// nor pins a full `BUNDLE_CHUNK_BYTES` allocation while it waits in the queue.
+fn read_bundle_chunk(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<Option<Vec<u8>>> {
+    let count = reader.read(buf)?;
+    Ok((count > 0).then(|| buf[..count].to_vec()))
 }
 
 fn drain_bundle_output(
@@ -739,6 +751,7 @@ fn stream_bundle(
     let stdout_thread = thegn_core::thread_name::spawn_named("thegn-bndl-out", move || {
         crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
         let mut reader = stdout;
+        let mut buf = vec![0_u8; BUNDLE_CHUNK_BYTES];
         #[cfg(test)]
         let mut first_chunk = true;
         loop {
@@ -752,9 +765,8 @@ fn stream_bundle(
                     .high_water
                     .fetch_max(outstanding, std::sync::atomic::Ordering::Relaxed);
             }
-            let mut chunk = vec![0_u8; BUNDLE_CHUNK_BYTES];
-            match reader.read(&mut chunk) {
-                Ok(0) => {
+            match read_bundle_chunk(&mut reader, &mut buf) {
+                Ok(None) => {
                     #[cfg(test)]
                     if let Some(metrics) = reader_metrics.as_ref() {
                         metrics
@@ -763,8 +775,7 @@ fn stream_bundle(
                     }
                     break;
                 }
-                Ok(count) => {
-                    chunk.truncate(count);
+                Ok(Some(chunk)) => {
                     #[cfg(test)]
                     if first_chunk {
                         first_chunk = false;
@@ -2524,8 +2535,11 @@ mod tests {
         let fixture = stores("source");
         let target = GitLoc::Local(fixture.target.clone());
         let later_ref = "refs/thegn/mq/created-during-snapshot";
+        let listed_orphan = "refs/thegn/mq/a-listed-orphan";
         let target_oid =
             thegn_core::util::git_out(&fixture.target, &["rev-parse", "HEAD"]).unwrap();
+        // A non-empty listing, so the pass goes on to read the queue snapshot.
+        git(&fixture.target, &["update-ref", listed_orphan, &target_oid]);
 
         // Model another drain writing a ref after this pass has taken its ref
         // listing but before it reads the queue snapshot.
@@ -2535,7 +2549,35 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(report.deleted, 0);
+        assert_eq!(report.deleted, 1);
         assert_eq!(list_refs(&fixture.target), vec![later_ref.to_string()]);
+    }
+
+    #[test]
+    fn sweep_with_no_refs_skips_the_queue_snapshot() {
+        let fixture = stores("source");
+        let mut snapshots = 0_usize;
+        let report = sweep_orphan_ingest_refs(&GitLoc::Local(fixture.target.clone()), || {
+            snapshots += 1;
+            Ok(Vec::new())
+        })
+        .unwrap();
+
+        assert_eq!(report, SweepReport::default());
+        assert_eq!(snapshots, 0, "an empty ref listing must not read the queue");
+    }
+
+    #[test]
+    fn bundle_chunk_is_sized_to_a_short_read() {
+        let mut buf = vec![0_u8; BUNDLE_CHUNK_BYTES];
+        let mut reader: &[u8] = b"abc";
+        let chunk = read_bundle_chunk(&mut reader, &mut buf).unwrap().unwrap();
+        assert_eq!(chunk, b"abc");
+        assert!(
+            chunk.capacity() < BUNDLE_CHUNK_BYTES,
+            "a 3-byte read pinned {} bytes",
+            chunk.capacity()
+        );
+        assert!(read_bundle_chunk(&mut reader, &mut buf).unwrap().is_none());
     }
 }
