@@ -277,11 +277,18 @@ fn resolve_managed_file_ref(
     path: &std::path::Path,
 ) -> Option<Result<String, SecretError>> {
     let managed_dir = secrets_dir_path().ok()?;
-    if path.parent()? != managed_dir.as_path() {
+    resolve_managed_file_ref_in(path, &managed_dir)
+}
+
+fn resolve_managed_file_ref_in(
+    path: &std::path::Path,
+    managed_dir: &std::path::Path,
+) -> Option<Result<String, SecretError>> {
+    if path.parent()? != managed_dir {
         return None;
     }
     let token_name = path.file_name()?.to_str()?;
-    let private = match open_secrets_in(&managed_dir) {
+    let private = match open_secrets_in(managed_dir) {
         Ok(private) => private,
         Err(error) => return Some(Err(SecretError::unavailable(error.to_string()))),
     };
@@ -292,9 +299,12 @@ fn resolve_managed_file_ref(
     let account = match read_account_sidecar_with(&private, &sidecar) {
         Ok(account) => account,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Some(Err(SecretError::denied(
-                "managed secret has no identity sidecar; run `thegn secret seal` to repair it",
-            )));
+            let hint = if sidecarless_token_account(token_name).is_some() {
+                "managed secret has no identity sidecar; run `thegn secret seal` to repair it"
+            } else {
+                "managed secret has no identity sidecar and its filename does not prove the account; re-store it with `thegn secret set <account>` (same account it was stored under; the path stays the same)"
+            };
+            return Some(Err(SecretError::denied(hint)));
         }
         Err(error) => return Some(Err(SecretError::denied(error.to_string()))),
     };
@@ -796,6 +806,14 @@ fn account_matches_token_file(account: &str, file: &str) -> bool {
         || legacy_token_name(account).ok().as_deref() == Some(file)
 }
 
+/// The account a sidecar-less managed token filename proves: its readable
+/// prefix, accepted only when that prefix hashes back to this exact v2 or
+/// legacy filename. Accounts the prefix sanitized or truncated are not provable.
+fn sidecarless_token_account(file: &str) -> Option<String> {
+    let (prefix, _) = file.strip_suffix(".token")?.rsplit_once('-')?;
+    account_matches_token_file(prefix, file).then(|| prefix.to_string())
+}
+
 /// The exact account named by a managed token filename, preferring the checked
 /// account sidecar because the readable filename prefix is truncated to 48
 /// characters. `Err(())` means a sidecar exists but is unreadable or names a
@@ -1066,8 +1084,10 @@ fn forget_in_uncached(
     // Do not derive and delete the pre-hash fallback filename. That historical
     // sanitizer was not injective (`a/b` and `a_b` both became `a_b.token`), so
     // automatic legacy cleanup could delete a different account's credential.
-    // Existing `file:` refs remain directly resolvable and can be removed by
-    // their explicit path during a user-directed migration.
+    // An existing `file:` ref to such a name resolves once its identity sidecar
+    // exists: `thegn secret seal` adopts names whose filename proves the account,
+    // and `thegn secret set <account>` adopts the rest. Remove it by its explicit
+    // path during a user-directed migration.
     let file = match open_secrets_in(dir) {
         Err(error) => ForgetFileOutcome::Failed(error.to_string()),
         Ok(private) => match file_entry_exists(&private, name) {
@@ -2100,7 +2120,8 @@ fn file_list_at(dir: &std::path::Path) -> Result<Vec<String>, SecretError> {
 }
 
 fn file_list_with(private: &thegn_core::fsperm::PrivateDir) -> Result<Vec<String>, SecretError> {
-    // Legacy tokens without an exact-identity sidecar are deliberately omitted.
+    // Legacy tokens without an exact-identity sidecar are omitted;
+    // `adopt_sidecarless_file_entries` writes one when the filename proves the account.
     let entries = private
         .file_names()
         .map_err(|e| SecretError::unavailable(format!("read secret inventory: {e}")))?;
@@ -2155,6 +2176,48 @@ fn file_list_with(private: &thegn_core::fsperm::PrivateDir) -> Result<Vec<String
     }
     names.sort();
     Ok(names)
+}
+
+/// Write the identity sidecar for managed tokens that predate sidecars when
+/// the filename proves the account. Returns how many were adopted.
+pub(crate) fn adopt_sidecarless_file_entries() -> Result<usize> {
+    let dir = secrets_dir()?;
+    let _lock = lock_secrets_in(&dir).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let private = open_secrets_in(&dir)?;
+    adopt_sidecarless_entries_with(&private)
+}
+
+fn adopt_sidecarless_entries_with(private: &thegn_core::fsperm::PrivateDir) -> Result<usize> {
+    let mut adopted = 0;
+    for entry in private.file_names()? {
+        let Some(name) = entry.to_str() else {
+            continue;
+        };
+        if !name.ends_with(".token") {
+            continue;
+        }
+        let sidecar = account_name(name)?;
+        if private.entry_exists_nofollow(&sidecar)? {
+            continue;
+        }
+        let Some(account) = sidecarless_token_account(name) else {
+            continue;
+        };
+        let file = match private.open_regular_nofollow(name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !thegn_core::fsperm::owned_by_current_user(&file.metadata()?) {
+            continue;
+        }
+        write_account_sidecar_with(private, name, &account)?;
+        adopted += 1;
+    }
+    if adopted > 0 {
+        private.sync()?;
+    }
+    Ok(adopted)
 }
 
 /// Migrate managed file entries from plaintext to authenticated envelopes.
@@ -4442,6 +4505,82 @@ mod tests {
         let legacy = legacy_token_path_in(temp.path(), "acct").unwrap();
         write_private(&legacy, "old").unwrap();
         assert_eq!(file_get_in(temp.path(), "acct").unwrap(), "old");
+    }
+
+    #[test]
+    fn seal_adoption_repairs_sidecarless_v2_file_ref() {
+        let temp = private_temp();
+        let path = token_path_in(temp.path(), "acct").unwrap();
+        write_private(&path, "v2-value").unwrap();
+
+        let before = resolve_managed_file_ref_in(&path, temp.path()).unwrap().unwrap_err();
+        assert!(before.message().contains("thegn secret seal"));
+        let private = open_secrets_in(temp.path()).unwrap();
+        assert_eq!(adopt_sidecarless_entries_with(&private).unwrap(), 1);
+
+        assert_eq!(std::fs::read(account_path(&path)).unwrap(), b"acct");
+        assert_eq!(
+            resolve_managed_file_ref_in(&path, temp.path()).unwrap().unwrap(),
+            "v2-value"
+        );
+        assert_eq!(file_list_at(temp.path()).unwrap(), vec!["acct"]);
+    }
+
+    #[test]
+    fn seal_adoption_repairs_sidecarless_legacy_file_ref() {
+        let temp = private_temp();
+        let path = legacy_token_path_in(temp.path(), "acct").unwrap();
+        write_private(&path, "legacy-value").unwrap();
+
+        let before = resolve_managed_file_ref_in(&path, temp.path()).unwrap().unwrap_err();
+        assert!(before.message().contains("thegn secret seal"));
+        let private = open_secrets_in(temp.path()).unwrap();
+        assert_eq!(adopt_sidecarless_entries_with(&private).unwrap(), 1);
+
+        assert_eq!(std::fs::read(account_path(&path)).unwrap(), b"acct");
+        assert_eq!(
+            resolve_managed_file_ref_in(&path, temp.path()).unwrap().unwrap(),
+            "legacy-value"
+        );
+        assert_eq!(file_list_at(temp.path()).unwrap(), vec!["acct"]);
+    }
+
+    #[test]
+    fn seal_adoption_is_idempotent() {
+        let temp = private_temp();
+        let path = token_path_in(temp.path(), "acct").unwrap();
+        write_private(&path, "v2-value").unwrap();
+
+        let private = open_secrets_in(temp.path()).unwrap();
+        assert_eq!(adopt_sidecarless_entries_with(&private).unwrap(), 1);
+        assert_eq!(adopt_sidecarless_entries_with(&private).unwrap(), 0);
+    }
+
+    #[test]
+    fn seal_adoption_skips_unprovable_names() {
+        let temp = private_temp();
+        let path = token_path_in(temp.path(), "a/b").unwrap();
+        write_private(&path, "unprovable-value").unwrap();
+
+        let private = open_secrets_in(temp.path()).unwrap();
+        assert_eq!(adopt_sidecarless_entries_with(&private).unwrap(), 0);
+        assert!(!account_path(&path).exists());
+        let error = resolve_managed_file_ref_in(&path, temp.path())
+            .unwrap()
+            .unwrap_err();
+        assert!(error.message().contains("thegn secret set"));
+    }
+
+    #[test]
+    fn seal_adoption_leaves_existing_sidecars_alone() {
+        let temp = private_temp();
+        let path = legacy_token_path_in(temp.path(), "acct").unwrap();
+        write_private(&path, "keep-me").unwrap();
+        std::fs::write(account_path(&path), "other").unwrap();
+
+        let private = open_secrets_in(temp.path()).unwrap();
+        assert_eq!(adopt_sidecarless_entries_with(&private).unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(account_path(&path)).unwrap(), "other");
     }
 
     #[test]

@@ -480,8 +480,11 @@ The managed 0600 file store SHALL support an optional `[secrets].key_source`
 using an environment variable or owner-only file. When configured, new managed
 file entries SHALL use an authenticated envelope with a per-entry data key
 wrapped by the key-encryption key; `thegn secret seal` SHALL migrate existing
-plaintext managed entries. A configured environment key SHALL be read once
-during single-threaded startup and removed from the host process environment.
+plaintext managed entries. Before sealing it SHALL write the identity sidecar
+for a sidecar-less managed token whose readable prefix hashes to its exact
+filename, and SHALL leave unprovable tokens untouched. A configured
+environment key SHALL be read once during single-threaded startup and removed
+from the host process environment.
 Wrong-key authentication SHALL be reported as denied, and an unavailable key
 source SHALL be reported as unavailable with a repair hint. The managed secret
 directory SHALL be hidden from local `standard` sandboxes.

@@ -390,8 +390,10 @@ secret again.
 Set `[secrets].key_source` to `env:THEGN_SEAL_KEY` or `file:PATH` to encrypt
 managed file entries with authenticated encryption. The environment variable
 is removed from the host process during startup; the key file must be
-owner-only. `thegn secret seal` encrypts existing managed file entries. Keep
-the key source available to resolve sealed entries after restart.
+owner-only. `thegn secret seal` adopts managed file entries that predate identity
+sidecars when the filename proves the account, then encrypts existing managed
+file entries. Keep the key source available to resolve sealed entries after
+restart.
 
 Remote calendar account tokens appear in `thegn secret list` and `audit` as
 `calendar.accounts[<name>].token`. `thegn secret migrate` moves a literal token
