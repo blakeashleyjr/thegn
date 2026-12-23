@@ -1,8 +1,5 @@
-test(core): make the attention batch tests detect per-row commits
+docs(sandbox): record O14 decision, warn on unenforced hostname lists
 
-Seed live session hands for every worktree and assert only the targeted ones
-are cleared. Install a commit hook and assert one commit per batch. The
-notification batch test now dismisses two of three rows and checks the
-remaining unread id.
+The HOSTNAME_RULES doc comment called O14 open. The default (warn until the WS04 allowlist exists) is the implemented behaviour; the comment now says so.
 
-Refs: THE-3816
+Refs: THE-2157
