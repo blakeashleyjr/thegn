@@ -1,12 +1,16 @@
 //! Non-interactive follow-up transport for an existing Codex Cloud thread.
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+use thegn_proc::{End, Leader, Limits, Stream, Which};
 
 const STDERR_CAPTURE_LIMIT: usize = 64 * 1024;
 const JSONL_RECORD_LIMIT: usize = 64 * 1024;
+const RESUME_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// Outcome of one Codex Cloud resume invocation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -17,6 +21,8 @@ pub enum ResumeOutcome {
     NeedsApprovalOrUserInput,
     /// The Codex process exited due to an observed interrupt signal.
     Interrupted,
+    /// The invocation ran past its deadline; its process group was terminated.
+    TimedOut,
     /// The invocation failed, emitted malformed output, or gave no terminal success signal.
     AmbiguousFailure,
 }
@@ -32,6 +38,7 @@ pub async fn resume(
     message: &str,
     working_directory: &Path,
     output_path: &Path,
+    timeout: Duration,
 ) -> Result<ResumeOutcome, String> {
     resume_with(
         std::env::var_os("PATH"),
@@ -65,6 +72,7 @@ async fn resume_with(
             &thread_uuid,
             &message,
             &output_path,
+            RESUME_TIMEOUT,
         )
     })
     .await
@@ -88,156 +96,107 @@ fn resume_blocking(
     thegn_core::fsperm::sync_parent_dir(parent)
         .map_err(|error| format!("codex_cloud_output_sync_failed: {error}"))?;
 
+    resume_into(executable, path, working_directory, thread_uuid, message, output, timeout)
+}
+
+fn resume_into(
+    executable: &Path,
+    path: Option<&std::ffi::OsStr>,
+    working_directory: &Path,
+    thread_uuid: &str,
+    message: &str,
+    output: File,
+    timeout: Duration,
+) -> Result<ResumeOutcome, String> {
     let mut command = Command::new(executable);
-    command
-        .args(["exec", "--cloud", "--json", "resume", thread_uuid])
-        .current_dir(working_directory)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(path) = path {
-        command.env("PATH", path);
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("codex_cloud_spawn_failed: {error}"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "codex_cloud_stdout_unavailable".to_string())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "codex_cloud_stderr_unavailable".to_string())?;
-
-    let stdout_thread = match thegn_core::thread_name::try_spawn_named(
-        "thegn-codex-out",
-        move || persist_jsonl(stdout, output),
-    ) {
-        Ok(thread) => thread,
-        Err(error) => {
-            if let Err(kill_error) = child.kill() {
-                tracing::debug!(%kill_error, "unable to kill Codex after stdout reader setup failed");
+    command.args(["exec", "--cloud", "--json", "resume", thread_uuid]).current_dir(working_directory);
+    if let Some(path) = path { command.env("PATH", path); }
+    let mut sink = JsonlSink::new(output);
+    let mut input_error = None;
+    let mut input_thread = None;
+    let run = thegn_proc::run_consuming_streams_with_stdin(
+        &mut command,
+        &Limits {
+            stdout: Stream::Consume,
+            stderr: Stream::Tail { cap: STDERR_CAPTURE_LIMIT },
+            quiesce_after_leader: Some(Duration::ZERO),
+            term_grace: Duration::from_millis(500),
+            reader_grace: Duration::from_millis(250),
+            ..Limits::silent(timeout)
+        },
+        &AtomicBool::new(false),
+        &mut |mut stdin: ChildStdin| {
+            let message = message.to_owned();
+            match thegn_core::thread_name::try_spawn_named("thegn-codex-in", move || stdin.write_all(message.as_bytes())) {
+                Ok(handle) => input_thread = Some(handle),
+                Err(error) => input_error = Some(error),
             }
-            if let Err(wait_error) = child.wait() {
-                tracing::debug!(%wait_error, "unable to reap Codex after stdout reader setup failed");
-            }
-            return Err(format!("codex_cloud_output_worker_failed: {error}"));
+        },
+        &mut |which, bytes| { if which == Which::Stdout { sink.feed(bytes); } },
+    );
+    if let Some(handle) = input_thread {
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => input_error = Some(error),
+            Err(_) => input_error = Some(std::io::Error::other("stdin writer panicked")),
         }
-    };
-    let stderr_thread = match thegn_core::thread_name::try_spawn_named(
-        "thegn-codex-err",
-        move || capture_stderr(stderr),
-    ) {
-        Ok(thread) => thread,
-        Err(error) => {
-            if let Err(kill_error) = child.kill() {
-                tracing::debug!(%kill_error, "unable to kill Codex after stderr reader setup failed");
-            }
-            if let Err(wait_error) = child.wait() {
-                tracing::debug!(%wait_error, "unable to reap Codex after stderr reader setup failed");
-            }
-            if let Err(join_error) = stdout_thread.join() {
-                tracing::debug!(
-                    ?join_error,
-                    "Codex stdout reader panicked after stderr setup failed"
-                );
-            }
-            return Err(format!("codex_cloud_stderr_worker_failed: {error}"));
-        }
-    };
-
-    let input_result = match child.stdin.take() {
-        Some(mut stdin) => stdin.write_all(message.as_bytes()),
-        None => Err(std::io::Error::other("Codex stdin was not piped")),
-    };
-    let status = child
-        .wait()
-        .map_err(|error| format!("codex_cloud_wait_failed: {error}"))?;
-
-    let stdout_result = stdout_thread
-        .join()
-        .map_err(|_| "codex_cloud_output_worker_failed".to_string())?
-        .map_err(|error| format!("codex_cloud_output_write_failed: {error}"))?;
-    let stderr = stderr_thread
-        .join()
-        .map_err(|_| "codex_cloud_stderr_worker_failed".to_string())?
-        .map_err(|error| format!("codex_cloud_stderr_read_failed: {error}"))?;
-
-    let diagnostic = String::from_utf8_lossy(&stderr);
-    if crate::plugin::platform::exit_was_sigint(&status) {
-        return Ok(ResumeOutcome::Interrupted);
     }
-    let approval_diagnostic =
-        format!("Cloud thread {thread_uuid} is waiting for approval or user input.");
-    if !status.success() && diagnostic.contains(&approval_diagnostic) {
-        return Ok(ResumeOutcome::NeedsApprovalOrUserInput);
+    let persisted = sink.finish();
+    let diagnostic = String::from_utf8_lossy(&run.stderr.bytes);
+    match run.end {
+        End::Spawn(error) => return Err(format!("codex_cloud_spawn_failed: {error}")),
+        End::Supervise(error) => return Err(format!("codex_cloud_wait_failed: {error}")),
+        End::TimedOut => { tracing::warn!(?run.group, "Codex Cloud resume timed out"); return Ok(ResumeOutcome::TimedOut); }
+        End::Cancelled | End::OutputLimit(_) => return Ok(ResumeOutcome::AmbiguousFailure),
+        End::LeaderExited => {}
     }
-    if status.success()
-        && input_result.is_ok()
-        && !stdout_result.malformed
-        && stdout_result.completed
-    {
+    if let Some(error) = persisted.write_error { return Err(format!("codex_cloud_output_write_failed: {error}")); }
+    let status = match run.leader {
+        Leader::Reaped(status) => status,
+        Leader::ReapFailed(error) => return Err(format!("codex_cloud_wait_failed: {error}")),
+        Leader::Detached | Leader::NotSpawned => return Ok(ResumeOutcome::AmbiguousFailure),
+    };
+    if crate::plugin::platform::exit_was_sigint(&status) { return Ok(ResumeOutcome::Interrupted); }
+    let approval_diagnostic = format!("Cloud thread {thread_uuid} is waiting for approval or user input.");
+    if !status.success() && diagnostic.contains(&approval_diagnostic) { return Ok(ResumeOutcome::NeedsApprovalOrUserInput); }
+    if status.success() && input_error.is_none() && run.stdout.eof && !persisted.malformed && persisted.completed {
         return Ok(ResumeOutcome::Completed);
     }
     Ok(ResumeOutcome::AmbiguousFailure)
 }
 
-struct PersistedOutput {
-    completed: bool,
-    malformed: bool,
-}
+struct PersistedOutput { completed: bool, malformed: bool, write_error: Option<std::io::Error> }
 
-fn persist_jsonl(mut source: impl Read, mut destination: File) -> std::io::Result<PersistedOutput> {
-    let mut state = PersistedOutput {
-        completed: false,
-        malformed: false,
-    };
-    let mut record = Vec::new();
-    let mut discarding_record = false;
-    let mut buffer = [0; 8192];
-    let result = (|| {
-        loop {
-            let read = source.read(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
-            let bytes = &buffer[..read];
-            destination.write_all(bytes)?;
-            for byte in bytes {
-                if *byte == b'\n' {
-                    if !discarding_record {
-                        parse_record(&record, &mut state);
-                    }
-                    record.clear();
-                    discarding_record = false;
-                } else if !discarding_record {
-                    if record.len() == JSONL_RECORD_LIMIT {
-                        state.malformed = true;
-                        record.clear();
-                        discarding_record = true;
-                    } else {
-                        record.push(*byte);
-                    }
-                }
+struct JsonlSink { destination: File, state: PersistedOutput, record: Vec<u8>, discarding_record: bool }
+
+impl JsonlSink {
+    fn new(destination: File) -> Self {
+        Self { destination, state: PersistedOutput { completed: false, malformed: false, write_error: None }, record: Vec::new(), discarding_record: false }
+    }
+    fn feed(&mut self, bytes: &[u8]) {
+        if self.state.write_error.is_none() {
+            if let Err(error) = self.destination.write_all(bytes) {
+                tracing::warn!(%error, "Codex Cloud output write failed; draining remaining stdout");
+                self.state.write_error = Some(error);
             }
         }
-        if !record.is_empty() && !discarding_record {
-            parse_record(&record, &mut state);
-        }
-        destination.flush()?;
-        destination.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        if let Err(error) = destination.flush() {
-            tracing::debug!(%error, "failed to flush partial Codex Cloud output");
-        }
-        if let Err(error) = destination.sync_all() {
-            tracing::debug!(%error, "failed to sync partial Codex Cloud output");
+        for byte in bytes {
+            if *byte == b'\n' {
+                if !self.discarding_record { parse_record(&self.record, &mut self.state); }
+                self.record.clear(); self.discarding_record = false;
+            } else if !self.discarding_record {
+                if self.record.len() == JSONL_RECORD_LIMIT { self.state.malformed = true; self.record.clear(); self.discarding_record = true; }
+                else { self.record.push(*byte); }
+            }
         }
     }
-    result.map(|()| state)
+    fn finish(mut self) -> PersistedOutput {
+        if !self.record.is_empty() && !self.discarding_record { parse_record(&self.record, &mut self.state); }
+        for result in [self.destination.flush(), self.destination.sync_all()] {
+            if let Err(error) = result { if self.state.write_error.is_none() { self.state.write_error = Some(error); } }
+        }
+        self.state
+    }
 }
 
 fn parse_record(record: &[u8], state: &mut PersistedOutput) {
@@ -267,30 +226,6 @@ fn valid_completion(event: &serde_json::Value) -> bool {
         })
 }
 
-fn capture_stderr(mut source: impl Read) -> std::io::Result<Vec<u8>> {
-    let mut captured = Vec::new();
-    let mut buffer = [0; 8192];
-    loop {
-        let read = source.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        if read >= STDERR_CAPTURE_LIMIT {
-            captured.clear();
-            captured.extend_from_slice(&buffer[read - STDERR_CAPTURE_LIMIT..read]);
-        } else {
-            let overflow = captured
-                .len()
-                .saturating_add(read)
-                .saturating_sub(STDERR_CAPTURE_LIMIT);
-            if overflow > 0 {
-                captured.drain(..overflow);
-            }
-            captured.extend_from_slice(&buffer[..read]);
-        }
-    }
-    Ok(captured)
-}
 
 #[cfg(test)]
 #[path = "../../../test/support/codex_cloud_transport.rs"]

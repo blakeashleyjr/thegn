@@ -1,9 +1,8 @@
 #![cfg(unix)]
 
-use super::{ResumeOutcome, persist_jsonl, resume_blocking, resume_with};
+use super::{JsonlSink, ResumeOutcome, resume_blocking, resume_into, resume_with};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -191,6 +190,7 @@ async fn resume_sigint_process_exit_is_interrupted() {
         THREAD_UUID,
         MESSAGE,
         &output,
+        Duration::from_secs(30),
     )
     .expect("SIGINT invocation");
     assert_eq!(outcome, ResumeOutcome::Interrupted);
@@ -265,30 +265,56 @@ async fn stdout_is_persisted_before_the_second_burst_is_released() {
     assert_eq!(fs::read_to_string(calls).expect("single invocation"), "x");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
-fn read_failure_syncs_and_retains_bytes_already_received() {
-    struct FailAfterBytes(bool);
-    impl Read for FailAfterBytes {
-        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            if self.0 {
-                return Err(io::Error::other("fixture read failure"));
-            }
-            self.0 = true;
-            let bytes = b"partial";
-            buffer[..bytes.len()].copy_from_slice(bytes);
-            Ok(bytes.len())
-        }
-    }
+fn sink_write_failure_keeps_parsing_and_reports_error() {
+    let output = fs::File::options().write(true).open("/dev/full").expect("/dev/full");
+    let mut sink = JsonlSink::new(output);
+    sink.feed(format!("{{\"type\":\"turn.completed\",{USAGE}}}\n").as_bytes());
+    let state = sink.finish();
+    assert!(state.write_error.is_some());
+    assert!(state.completed);
+}
+
+#[test]
+fn sink_persists_partial_record_on_finish() {
     let fixture = tempfile::tempdir().expect("temporary output directory");
-    let output_path = fixture.path().join("partial.jsonl");
-    let output =
-        thegn_core::fsperm::create_owner_only_exclusive(&output_path).expect("private output");
-    let result = persist_jsonl(FailAfterBytes(false), output);
-    assert!(result.is_err());
-    assert_eq!(
-        fs::read(output_path).expect("retained partial bytes"),
-        b"partial"
-    );
+    let path = fixture.path().join("partial.jsonl");
+    let output = thegn_core::fsperm::create_owner_only_exclusive(&path).expect("private output");
+    let mut sink = JsonlSink::new(output);
+    sink.feed(b"partial");
+    let state = sink.finish();
+    assert!(state.write_error.is_none());
+    assert_eq!(fs::read(path).expect("retained bytes"), b"partial");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resume_keeps_draining_stdout_after_destination_write_fails() {
+    let fixture = tempfile::tempdir().expect("fake codex fixture");
+    let binary = fixture.path().join("codex");
+    write_fake_cli(&binary, &fixture.path().join("calls"), &fixture.path().join("input"), &fixture.path().join("cwd"), "", "", 0, Some("yes '{\"type\":\"turn.started\"}' | head -n 20000"));
+    let started = Instant::now();
+    let result = resume_into(&binary, None, fixture.path(), THREAD_UUID, MESSAGE, fs::File::options().write(true).open("/dev/full").expect("/dev/full"), Duration::from_secs(20));
+    assert!(result.is_err_and(|error| error.starts_with("codex_cloud_output_write_failed")));
+    assert!(started.elapsed() < Duration::from_secs(15));
+}
+
+#[test]
+fn resume_kills_hung_codex_after_deadline() {
+    let fixture = tempfile::tempdir().expect("fake codex fixture");
+    let binary = fixture.path().join("codex");
+    let output = fixture.path().join("timeout.jsonl");
+    let path = fixture_path(fixture.path(), None);
+    let executable = binary.clone();
+    let pidfile = fixture.path().join("pid");
+    let script = format!("sleep 600 & printf '%s' $! > {}; wait", shell_literal(&pidfile.display().to_string()));
+    write_fake_cli(&binary, &fixture.path().join("calls"), &fixture.path().join("input"), &fixture.path().join("cwd"), "burst\n", "", 0, Some(&script));
+    let started = Instant::now();
+    let outcome = resume_blocking(&executable, Some(&path), fixture.path(), THREAD_UUID, MESSAGE, &output, Duration::from_millis(500)).expect("bounded resume");
+    assert_eq!(outcome, ResumeOutcome::TimedOut);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(fs::read(output).expect("partial output"), b"burst\n");
 }
 
 #[allow(clippy::too_many_arguments)]
