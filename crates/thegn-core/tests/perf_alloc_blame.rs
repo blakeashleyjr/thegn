@@ -2,7 +2,8 @@
 //!
 //! One hot path per binary: the counting global allocator is process-wide, so each
 //! binary holds exactly one #[test]. Add a new perf_alloc_<path>.rs for a new hot
-//! path instead of appending here (THE-4388).
+//! path, and prefix its test name with perf_alloc so nextest's positional filter
+//! selects it (THE-4388).
 
 #[path = "support/counting_alloc.rs"]
 mod counting_alloc;
@@ -15,7 +16,7 @@ use thegn_core::blame::parse_blame_porcelain;
 static GLOBAL: Counting = Counting;
 
 #[test]
-fn blame_porcelain_parse_allocations_scale_linearly() {
+fn perf_alloc_blame_parse_scales_linearly() {
     let sha = "abc1234abc1234abc1234abc1234abc1234abc1234";
     let n = 4_096usize;
     let mut blame = String::new();

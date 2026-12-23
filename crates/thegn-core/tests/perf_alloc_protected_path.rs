@@ -2,7 +2,8 @@
 //!
 //! One hot path per binary: the counting global allocator is process-wide, so each
 //! binary holds exactly one #[test]. Add a new perf_alloc_<path>.rs for a new hot
-//! path instead of appending here (THE-4388).
+//! path, and prefix its test name with perf_alloc so nextest's positional filter
+//! selects it (THE-4388).
 
 #[path = "support/counting_alloc.rs"]
 mod counting_alloc;
@@ -14,7 +15,7 @@ use thegn_core::builder_tree::is_protected_path;
 static GLOBAL: Counting = Counting;
 
 #[test]
-fn protected_path_scan_does_not_allocate() {
+fn perf_alloc_protected_path_scan_does_not_allocate() {
     let (protected, allocs) = measure(|| {
         [
             is_protected_path(".git/config"),
