@@ -127,8 +127,7 @@ pub(in crate::monitor) enum TreePlan {
 }
 
 /// Status text shared by every refusal to signal thegn.
-pub(in crate::monitor) const THEGN_REFUSAL: &str =
-    "the tree contains thegn itself; not signalled";
+pub(in crate::monitor) const THEGN_REFUSAL: &str = "the tree contains thegn itself; not signalled";
 
 /// Pids of this process's parent chain, as far as the sampled family reaches.
 /// Cycle-safe: stops on the first repeated pid.
