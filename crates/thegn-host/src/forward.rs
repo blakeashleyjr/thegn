@@ -18,7 +18,7 @@
 use std::collections::BTreeSet;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use termwiz::terminal::TerminalWaker;
 use thegn_core::config::ForwardConfig;
@@ -107,12 +107,56 @@ impl Drop for ProxyHandle {
 
 struct ForwardInstance {
     worktree: String,
+    generation: Option<u64>,
     container_port: u16,
+    owner: ForwardOwner,
+    expires_at: Option<Instant>,
     host_port: u16,
     url: String,
     remapped: bool,
     _proxy: ProxyHandle,
 }
+
+/// Ownership of a client-side forward determines which lifecycle may remove it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardOwner {
+    /// A port explicitly requested by the user or discovered by the normal detector.
+    User,
+    /// A short-lived forward created for a selected preview target.
+    Preview,
+}
+
+/// Identity returned when a generation-scoped forward expires or is retired.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct ForwardIdentity {
+    pub worktree: String,
+    pub generation: u64,
+    pub remote_port: u16,
+    pub owner: ForwardOwner,
+}
+
+/// Failure to create a private forward, preserving unsupported adapters as a
+/// distinct status for callers that can report placement capability.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum PrivateForwardError {
+    Unsupported(thegn_core::placement::ForwardUnsupported),
+    Failed(String),
+}
+
+#[allow(dead_code)]
+impl std::fmt::Display for PrivateForwardError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported(error) => write!(formatter, "{error}"),
+            Self::Failed(message) => formatter.write_str(message),
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl std::error::Error for PrivateForwardError {}
 
 /// Tracks the live auto-forwards. An event-loop local, mirroring
 /// [`crate::share::ShareSupervisor`].
@@ -129,23 +173,55 @@ pub struct Started {
     pub remapped: bool,
 }
 
+/// Inputs for the staged placement-forward API, kept together so callers cannot
+/// accidentally transpose lifecycle identity and transport configuration.
+#[allow(dead_code)]
+pub(crate) struct PrivateForwardRequest<'a> {
+    pub(crate) cfg: &'a ForwardConfig,
+    pub(crate) worktree: &'a str,
+    pub(crate) generation: u64,
+    pub(crate) remote_port: u16,
+    pub(crate) placement: &'a thegn_core::placement::Placement,
+    pub(crate) owner: ForwardOwner,
+    pub(crate) expires_at: Option<Instant>,
+}
+
 impl ForwardSupervisor {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Whether a forward already exists for `(worktree, container_port)`.
+    /// Whether a legacy OCI forward exists for `(worktree, container_port)`.
     pub fn has(&self, worktree: &str, container_port: u16) -> bool {
-        self.instances
-            .iter()
-            .any(|i| i.worktree == worktree && i.container_port == container_port)
+        self.instances.iter().any(|i| {
+            i.generation.is_none() && i.worktree == worktree && i.container_port == container_port
+        })
     }
 
-    /// Render-facing snapshot of all forwards for `worktree` (panel + badge).
+    /// Whether no forward is running.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.instances.is_empty()
+    }
+
+    /// Every running forward on every worktree (the service's `shares` topic).
+    pub(crate) fn all_views(&self) -> Vec<ForwardView> {
+        self.instances
+            .iter()
+            .map(|i| ForwardView {
+                worktree: i.worktree.clone(),
+                container_port: i.container_port,
+                host_port: i.host_port,
+                url: i.url.clone(),
+                remapped: i.remapped,
+            })
+            .collect()
+    }
+
+    /// Render-facing snapshot of legacy OCI forwards for `worktree` (panel + badge).
     pub fn views(&self, worktree: &str) -> Vec<ForwardView> {
         self.instances
             .iter()
-            .filter(|i| i.worktree == worktree)
+            .filter(|i| i.generation.is_none() && i.worktree == worktree)
             .map(|i| ForwardView {
                 worktree: i.worktree.clone(),
                 container_port: i.container_port,
@@ -183,7 +259,8 @@ impl ForwardSupervisor {
         let argv = thegn_svc::forward::exec_bridge_argv(runtime, &container, container_port);
         let (listener, host_port) = bind_host_port(bind_host, container_port, cfg.port_range())
             .map_err(|e| format!("no free host port for {container_port}: {e}"))?;
-        let proxy = spawn_proxy(listener, argv).map_err(|e| format!("proxy spawn failed: {e}"))?;
+        let proxy =
+            spawn_proxy(listener, argv, None).map_err(|e| format!("proxy spawn failed: {e}"))?;
         let url_host = match bind_host.parse::<std::net::IpAddr>() {
             Ok(std::net::IpAddr::V6(_)) => format!("[{bind_host}]"),
             _ => bind_host.to_string(),
@@ -192,7 +269,10 @@ impl ForwardSupervisor {
         let remapped = host_port != container_port;
         self.instances.push(ForwardInstance {
             worktree: worktree.to_string(),
+            generation: None,
             container_port,
+            owner: ForwardOwner::User,
+            expires_at: None,
             host_port,
             url: url.clone(),
             remapped,
@@ -205,22 +285,216 @@ impl ForwardSupervisor {
         })
     }
 
-    /// Tear down the forward for `(worktree, container_port)`. Returns `true` if
-    /// one was removed (so the loop can flip the chrome `dirty` flag).
-    pub fn stop(&mut self, worktree: &str, container_port: u16) -> bool {
-        let before = self.instances.len();
+    /// Start a generation-bound private forward through a placement adapter.
+    /// `expires_at` is checked by `expire_due`, which the event loop can fold
+    /// into its shared earliest-deadline calculation.
+    #[allow(dead_code)]
+    pub(crate) fn start_private(
+        &mut self,
+        request: PrivateForwardRequest<'_>,
+    ) -> Result<Started, PrivateForwardError> {
+        let PrivateForwardRequest {
+            cfg,
+            worktree,
+            generation,
+            remote_port,
+            placement,
+            owner,
+            expires_at,
+        } = request;
+        // Resolve capability first so unsupported placements remain unsupported
+        // even when the ordinary-forward bind configuration is invalid.
+        let argv = placement
+            .tcp_forward_argv(remote_port)
+            .map_err(PrivateForwardError::Unsupported)?;
+        let bind_host = cfg
+            .bind_host()
+            .map_err(|refusal| PrivateForwardError::Failed(refusal.to_string()))?;
+        let loopback = bind_host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+        if !loopback {
+            return Err(PrivateForwardError::Failed(
+                "private forwards must bind to a loopback address".into(),
+            ));
+        }
+        if self.has_generation(worktree, generation, remote_port) {
+            return Err(PrivateForwardError::Failed(format!(
+                "already forwarding port {remote_port} for generation {generation}"
+            )));
+        }
+        let (listener, host_port) = bind_host_port(bind_host, remote_port, cfg.port_range())
+            .map_err(|e| {
+                PrivateForwardError::Failed(format!("no free host port for {remote_port}: {e}"))
+            })?;
+        let proxy = spawn_proxy(listener, argv, expires_at)
+            .map_err(|e| PrivateForwardError::Failed(format!("proxy spawn failed: {e}")))?;
+        let url_host = match bind_host.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V6(_)) => format!("[{bind_host}]"),
+            _ => bind_host.to_string(),
+        };
+        let url = format!("http://{url_host}:{host_port}");
+        let remapped = host_port != remote_port;
+        self.instances.push(ForwardInstance {
+            worktree: worktree.to_string(),
+            generation: Some(generation),
+            container_port: remote_port,
+            owner,
+            expires_at,
+            host_port,
+            url: url.clone(),
+            remapped,
+            _proxy: proxy,
+        });
+        Ok(Started {
+            host_port,
+            url,
+            remapped,
+        })
+    }
+
+    /// Match a forward only when both the worktree and placement generation agree.
+    #[allow(dead_code)]
+    pub fn has_generation(&self, worktree: &str, generation: u64, remote_port: u16) -> bool {
+        self.instances.iter().any(|instance| {
+            instance.worktree == worktree
+                && instance.generation == Some(generation)
+                && instance.container_port == remote_port
+                && instance
+                    .expires_at
+                    .is_none_or(|deadline| deadline > Instant::now())
+        })
+    }
+
+    /// Return a forward's client endpoint only for its exact worktree generation.
+    #[allow(dead_code)]
+    pub fn view_generation(
+        &self,
+        worktree: &str,
+        generation: u64,
+        remote_port: u16,
+    ) -> Option<ForwardView> {
         self.instances
-            .retain(|i| !(i.worktree == worktree && i.container_port == container_port));
+            .iter()
+            .find(|instance| {
+                instance.worktree == worktree
+                    && instance.generation == Some(generation)
+                    && instance.container_port == remote_port
+                    && instance
+                        .expires_at
+                        .is_none_or(|deadline| deadline > Instant::now())
+            })
+            .map(|instance| ForwardView {
+                worktree: instance.worktree.clone(),
+                container_port: instance.container_port,
+                host_port: instance.host_port,
+                url: instance.url.clone(),
+                remapped: instance.remapped,
+            })
+    }
+
+    /// Stop one forward only if its full worktree, generation, and remote port match.
+    #[allow(dead_code)]
+    pub fn stop_generation(&mut self, worktree: &str, generation: u64, remote_port: u16) -> bool {
+        let before = self.instances.len();
+        self.instances.retain(|instance| {
+            !(instance.worktree == worktree
+                && instance.generation == Some(generation)
+                && instance.container_port == remote_port)
+        });
         before != self.instances.len()
     }
 
-    /// Tear down every forward on `worktree` (e.g. when its sandbox stops).
-    /// Returns the container ports that were forwarded.
+    /// Retire every private forward owned by one placement generation.
+    #[allow(dead_code)]
+    pub(crate) fn retire_generation(
+        &mut self,
+        worktree: &str,
+        generation: u64,
+    ) -> Vec<ForwardIdentity> {
+        let mut retired = Vec::new();
+        self.instances.retain(|instance| {
+            let remove = instance.worktree == worktree && instance.generation == Some(generation);
+            if remove {
+                retired.push(ForwardIdentity {
+                    worktree: instance.worktree.clone(),
+                    generation,
+                    remote_port: instance.container_port,
+                    owner: instance.owner,
+                });
+            }
+            !remove
+        });
+        retired
+    }
+
+    /// Remove preview-owned leases for exactly one worktree generation.
+    #[allow(dead_code)]
+    pub fn stop_preview_generation(&mut self, worktree: &str, generation: u64) -> Vec<u16> {
+        let mut stopped = Vec::new();
+        self.instances.retain(|instance| {
+            let remove = instance.worktree == worktree
+                && instance.generation == Some(generation)
+                && instance.owner == ForwardOwner::Preview;
+            if remove {
+                stopped.push(instance.container_port);
+            }
+            !remove
+        });
+        stopped
+    }
+
+    /// Expire due generation-scoped leases and return their identities.
+    pub fn expire_due(&mut self, now: Instant) -> Vec<ForwardIdentity> {
+        let mut expired = Vec::new();
+        self.instances.retain(|instance| {
+            let remove = instance.generation.is_some()
+                && instance.expires_at.is_some_and(|deadline| deadline <= now);
+            if remove && let Some(generation) = instance.generation {
+                expired.push(ForwardIdentity {
+                    worktree: instance.worktree.clone(),
+                    generation,
+                    remote_port: instance.container_port,
+                    owner: instance.owner,
+                });
+            }
+            !remove
+        });
+        expired
+    }
+
+    /// Earliest scheduled lease expiry, folded into the host loop's shared deadline.
+    pub fn next_expiry(&self) -> Option<Instant> {
+        self.instances
+            .iter()
+            .filter_map(|instance| instance.expires_at)
+            .min()
+    }
+
+    /// Tear down a legacy OCI forward for `(worktree, container_port)`. Returns
+    /// `true` if one was removed (so the loop can flip the chrome `dirty` flag).
+    pub fn stop(&mut self, worktree: &str, container_port: u16) -> bool {
+        let before = self.instances.len();
+        self.instances.retain(|i| {
+            !(i.generation.is_none()
+                && i.worktree == worktree
+                && i.container_port == container_port)
+        });
+        before != self.instances.len()
+    }
+
+    /// Tear down legacy forwards and private preview leases on `worktree` (e.g.
+    /// when its sandbox stops), retaining generation-bound user-owned leases.
+    /// Returns only legacy OCI ports for the caller's port-keyed side effects.
     pub fn stop_all_on(&mut self, worktree: &str) -> Vec<u16> {
         let mut ports = Vec::new();
         self.instances.retain(|i| {
-            if i.worktree == worktree {
-                ports.push(i.container_port);
+            let remove = i.worktree == worktree
+                && (i.generation.is_none() || i.owner == ForwardOwner::Preview);
+            if remove {
+                if i.generation.is_none() {
+                    ports.push(i.container_port);
+                }
                 false
             } else {
                 true
@@ -263,16 +537,55 @@ fn bind_host_port(
 
 /// Turn a bound std listener into a tokio accept loop: for each connection, spawn
 /// the `exec`-bridge child and pipe bytes between the TCP client and its stdio.
-fn spawn_proxy(listener: std::net::TcpListener, argv: Vec<String>) -> std::io::Result<ProxyHandle> {
+fn spawn_proxy(
+    listener: std::net::TcpListener,
+    argv: Vec<String>,
+    expires_at: Option<Instant>,
+) -> std::io::Result<ProxyHandle> {
+    let argv = Arc::new(argv);
+    spawn_proxy_with(listener, expires_at, move |sock| {
+        let argv = Arc::clone(&argv);
+        async move { bridge_conn(sock, &argv).await }
+    })
+}
+
+fn spawn_proxy_with<F, Fut>(
+    listener: std::net::TcpListener,
+    expires_at: Option<Instant>,
+    bridge: F,
+) -> std::io::Result<ProxyHandle>
+where
+    F: Fn(tokio::net::TcpStream) -> Fut + Clone + Send + 'static,
+    Fut: std::future::Future<Output = std::io::Result<()>> + Send + 'static,
+{
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
     let task = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
         loop {
-            match listener.accept().await {
+            if expires_at.is_some_and(|deadline| deadline <= Instant::now()) {
+                break;
+            }
+            let accepted = if let Some(deadline) = expires_at {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => break,
+                    _ = connections.join_next(), if !connections.is_empty() => continue,
+                    accepted = listener.accept() => accepted,
+                }
+            } else {
+                tokio::select! {
+                    _ = connections.join_next(), if !connections.is_empty() => continue,
+                    accepted = listener.accept() => accepted,
+                }
+            };
+            match accepted {
                 Ok((sock, _)) => {
-                    let argv = argv.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = bridge_conn(sock, &argv).await {
+                    if expires_at.is_some_and(|deadline| deadline <= Instant::now()) {
+                        break;
+                    }
+                    let bridge = bridge.clone();
+                    connections.spawn(async move {
+                        if let Err(e) = bridge(sock).await {
                             tracing::debug!(target: "thegn::forward", "bridge ended: {e}");
                         }
                     });
@@ -283,6 +596,8 @@ fn spawn_proxy(listener: std::net::TcpListener, argv: Vec<String>) -> std::io::R
                 }
             }
         }
+        // Dropping JoinSet aborts all accepted connections. The SSH child uses
+        // kill_on_drop, so cancellation also closes its remote bridge process.
     });
     Ok(ProxyHandle { task })
 }
@@ -298,6 +613,7 @@ pub(crate) async fn bridge_conn(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()?;
     let mut cin = child.stdin.take().expect("piped stdin");
     let mut cout = child.stdout.take().expect("piped stdout");
@@ -616,6 +932,86 @@ fn send_manual_request_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
+
+    fn ssh_placement() -> thegn_core::placement::Placement {
+        thegn_core::placement::Placement::Ssh(thegn_core::placement::SshPlacement::plain(
+            "build-host-1".into(),
+            22,
+            false,
+            thegn_core::placement::TransportKind::Ssh,
+        ))
+    }
+
+    fn private_forward(
+        supervisor: &mut ForwardSupervisor,
+        generation: u64,
+        remote_port: u16,
+        owner: ForwardOwner,
+        expires_at: Option<Instant>,
+    ) -> Started {
+        supervisor
+            .start_private(PrivateForwardRequest {
+                cfg: &ForwardConfig::default(),
+                worktree: "/wt/app",
+                generation,
+                remote_port,
+                placement: &ssh_placement(),
+                owner,
+                expires_at,
+            })
+            .expect("SSH placement provides a private TCP forward")
+    }
+
+    fn fake_private_forward(
+        supervisor: &mut ForwardSupervisor,
+        generation: u64,
+        remote_port: u16,
+        owner: ForwardOwner,
+        expires_at: Option<Instant>,
+    ) -> Started {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let host_port = listener.local_addr().unwrap().port();
+        let proxy = spawn_proxy_with(listener, expires_at, |mut sock| async move {
+            let mut bytes = [0; 1024];
+            loop {
+                let read = sock.read(&mut bytes).await?;
+                if read == 0 {
+                    return Ok(());
+                }
+                sock.write_all(&bytes[..read]).await?;
+            }
+        })
+        .unwrap();
+        let url = format!("http://127.0.0.1:{host_port}");
+        supervisor.instances.push(ForwardInstance {
+            worktree: "/wt/app".into(),
+            generation: Some(generation),
+            container_port: remote_port,
+            owner,
+            expires_at,
+            host_port,
+            url: url.clone(),
+            remapped: false,
+            _proxy: proxy,
+        });
+        Started {
+            host_port,
+            url,
+            remapped: false,
+        }
+    }
+
+    async fn assert_echo(host_port: u16) -> tokio::net::TcpStream {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", host_port))
+            .await
+            .unwrap();
+        stream.write_all(b"preview bytes").await.unwrap();
+        let mut echoed = [0; 13];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"preview bytes");
+        stream
+    }
 
     #[test]
     fn refusal_is_reported_once_per_reason() {
@@ -871,6 +1267,245 @@ mod tests {
     }
 
     #[test]
+    fn private_forward_fences_lookup_and_stop_by_worktree_and_generation() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut supervisor = ForwardSupervisor::new();
+            assert!(!supervisor.has_generation("/wt/app", 7, 3000));
+            private_forward(&mut supervisor, 7, 3000, ForwardOwner::Preview, None);
+            private_forward(&mut supervisor, 8, 3000, ForwardOwner::Preview, None);
+            // Legacy panel paths must neither expose nor remove generation leases.
+            assert!(supervisor.views("/wt/app").is_empty());
+            assert!(!supervisor.stop("/wt/app", 3000));
+            assert!(supervisor.has_generation("/wt/app", 7, 3000));
+            assert!(supervisor.has_generation("/wt/app", 8, 3000));
+            assert!(supervisor.view_generation("/wt/app", 7, 3000).is_some());
+            assert!(!supervisor.has_generation("/other", 7, 3000));
+            assert!(!supervisor.has_generation("/wt/app", 8, 3000));
+            assert!(supervisor.view_generation("/other", 7, 3000).is_none());
+            assert!(supervisor.view_generation("/wt/app", 8, 3000).is_none());
+            assert!(!supervisor.stop_generation("/other", 7, 3000));
+            assert!(!supervisor.stop_generation("/wt/app", 8, 3000));
+            assert!(!supervisor.stop_generation("/wt/app", 7, 3001));
+            assert!(supervisor.stop_generation("/wt/app", 7, 3000));
+            assert!(!supervisor.stop_generation("/wt/app", 7, 3000));
+            assert!(supervisor.has_generation("/wt/app", 8, 3000));
+        });
+    }
+
+    #[test]
+    fn unsupported_private_forward_preserves_the_typed_status_without_starting() {
+        let mut supervisor = ForwardSupervisor::new();
+        let invalid_cfg = ForwardConfig {
+            bind: "invalid bind".into(),
+            ..ForwardConfig::default()
+        };
+        let result = supervisor.start_private(PrivateForwardRequest {
+            cfg: &invalid_cfg,
+            worktree: "/wt/app",
+            generation: 7,
+            remote_port: 3000,
+            placement: &thegn_core::placement::Placement::Local,
+            owner: ForwardOwner::Preview,
+            expires_at: None,
+        });
+        assert!(matches!(result, Err(PrivateForwardError::Unsupported(_))));
+        assert!(supervisor.instances.is_empty());
+    }
+
+    #[test]
+    fn private_forward_requires_loopback_even_when_external_bind_is_allowed() {
+        let mut supervisor = ForwardSupervisor::new();
+        let cfg = ForwardConfig {
+            bind: "0.0.0.0".into(),
+            allow_external_bind: true,
+            ..ForwardConfig::default()
+        };
+        let result = supervisor.start_private(PrivateForwardRequest {
+            cfg: &cfg,
+            worktree: "/wt/app",
+            generation: 1,
+            remote_port: 3000,
+            placement: &ssh_placement(),
+            owner: ForwardOwner::Preview,
+            expires_at: None,
+        });
+        assert!(
+            matches!(result, Err(PrivateForwardError::Failed(message)) if message.contains("loopback"))
+        );
+        assert!(supervisor.instances.is_empty());
+    }
+
+    #[test]
+    fn private_forward_lookup_excludes_expired_lease_before_sweep() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut supervisor = ForwardSupervisor::new();
+            private_forward(
+                &mut supervisor,
+                31,
+                3000,
+                ForwardOwner::Preview,
+                Some(Instant::now() - Duration::from_secs(1)),
+            );
+            assert!(!supervisor.has_generation("/wt/app", 31, 3000));
+            assert!(supervisor.view_generation("/wt/app", 31, 3000).is_none());
+            assert_eq!(supervisor.expire_due(Instant::now()).len(), 1);
+        });
+    }
+
+    #[test]
+    fn fake_transport_carries_bytes_reconnects_and_stop_closes_active_stream() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut supervisor = ForwardSupervisor::new();
+            let first =
+                fake_private_forward(&mut supervisor, 41, 3000, ForwardOwner::Preview, None);
+            let mut stream = assert_echo(first.host_port).await;
+            assert!(supervisor.stop_generation("/wt/app", 41, 3000));
+            let mut byte = [0; 1];
+            assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
+
+            let replacement =
+                fake_private_forward(&mut supervisor, 42, 3000, ForwardOwner::Preview, None);
+            let stream = assert_echo(replacement.host_port).await;
+            drop(stream);
+            let reconnected = assert_echo(replacement.host_port).await;
+            drop(reconnected);
+        });
+    }
+
+    #[test]
+    fn expiry_closes_active_fake_stream_and_preview_cleanup_keeps_user_stream() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut supervisor = ForwardSupervisor::new();
+            let deadline = Instant::now() + Duration::from_millis(50);
+            let expired = fake_private_forward(
+                &mut supervisor,
+                51,
+                3000,
+                ForwardOwner::Preview,
+                Some(deadline),
+            );
+            let mut old_stream = assert_echo(expired.host_port).await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(
+                tokio::net::TcpStream::connect(("127.0.0.1", expired.host_port))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(supervisor.expire_due(Instant::now()).len(), 1);
+            let mut byte = [0; 1];
+            assert_eq!(old_stream.read(&mut byte).await.unwrap(), 0);
+
+            let preview =
+                fake_private_forward(&mut supervisor, 52, 3001, ForwardOwner::Preview, None);
+            let user = fake_private_forward(&mut supervisor, 52, 3002, ForwardOwner::User, None);
+            let mut preview_stream = assert_echo(preview.host_port).await;
+            let mut user_stream = assert_echo(user.host_port).await;
+            assert_eq!(
+                supervisor.stop_preview_generation("/wt/app", 52),
+                vec![3001]
+            );
+            assert_eq!(preview_stream.read(&mut byte).await.unwrap(), 0);
+            user_stream.write_all(b"still here").await.unwrap();
+            let mut still_here = [0; 10];
+            user_stream.read_exact(&mut still_here).await.unwrap();
+            assert_eq!(&still_here, b"still here");
+        });
+    }
+
+    #[test]
+    fn private_forward_restart_and_reconnect_use_fresh_generation_leases() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut supervisor = ForwardSupervisor::new();
+            private_forward(&mut supervisor, 11, 3000, ForwardOwner::Preview, None);
+            assert!(supervisor.stop_generation("/wt/app", 11, 3000));
+            private_forward(&mut supervisor, 12, 3000, ForwardOwner::Preview, None);
+            assert!(!supervisor.has_generation("/wt/app", 11, 3000));
+            assert!(supervisor.has_generation("/wt/app", 12, 3000));
+            assert!(supervisor.stop_generation("/wt/app", 12, 3000));
+            private_forward(&mut supervisor, 12, 3000, ForwardOwner::Preview, None);
+            assert!(supervisor.has_generation("/wt/app", 12, 3000));
+        });
+    }
+
+    #[test]
+    fn retiring_generation_closes_old_listener_before_replacement() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut supervisor = ForwardSupervisor::new();
+            let old = fake_private_forward(&mut supervisor, 61, 3000, ForwardOwner::Preview, None);
+            let mut old_stream = assert_echo(old.host_port).await;
+            let retired = supervisor.retire_generation("/wt/app", 61);
+            assert_eq!(retired.len(), 1);
+            let new = fake_private_forward(&mut supervisor, 62, 3000, ForwardOwner::Preview, None);
+            let mut byte = [0; 1];
+            assert_eq!(old_stream.read(&mut byte).await.unwrap(), 0);
+            assert_echo(new.host_port).await;
+        });
+    }
+
+    #[test]
+    fn private_forward_expiry_and_preview_cleanup_preserve_user_owned_leases() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut supervisor = ForwardSupervisor::new();
+            let now = Instant::now();
+            supervisor
+                .start(&ForwardConfig::default(), "/wt/app", 3000, &["true".into()])
+                .expect("legacy forward shares the private lease identity");
+            private_forward(
+                &mut supervisor,
+                21,
+                3000,
+                ForwardOwner::Preview,
+                Some(now + Duration::from_secs(1)),
+            );
+            private_forward(&mut supervisor, 21, 3001, ForwardOwner::User, None);
+            let expired = supervisor.expire_due(now + Duration::from_secs(2));
+            assert_eq!(expired.len(), 1);
+            assert_eq!(expired[0].worktree, "/wt/app");
+            assert_eq!(expired[0].generation, 21);
+            assert_eq!(expired[0].owner, ForwardOwner::Preview);
+            assert_eq!(supervisor.views("/wt/app").len(), 1);
+            assert!(supervisor.stop("/wt/app", 3000));
+
+            private_forward(&mut supervisor, 22, 3000, ForwardOwner::Preview, None);
+            assert_eq!(
+                supervisor.stop_preview_generation("/wt/app", 22),
+                vec![3000]
+            );
+            assert!(supervisor.has_generation("/wt/app", 21, 3001));
+            assert!(supervisor.stop_all_on("/wt/app").is_empty());
+            assert!(supervisor.has_generation("/wt/app", 21, 3001));
+        });
+    }
+
+    #[test]
     fn remap_on_conflict_sets_flag() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -916,6 +1551,25 @@ mod tests {
             ports.sort_unstable();
             assert_eq!(ports, vec![3000, 8080]);
             assert!(sup.views("/wt").is_empty());
+        });
+    }
+
+    #[test]
+    fn worktree_teardown_returns_only_legacy_ports_for_legacy_side_effects() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut supervisor = ForwardSupervisor::new();
+            supervisor
+                .start(&ForwardConfig::default(), "/wt/app", 3000, &["true".into()])
+                .unwrap();
+            private_forward(&mut supervisor, 71, 3000, ForwardOwner::Preview, None);
+            private_forward(&mut supervisor, 71, 3001, ForwardOwner::User, None);
+            assert_eq!(supervisor.stop_all_on("/wt/app"), vec![3000]);
+            assert!(!supervisor.has_generation("/wt/app", 71, 3000));
+            assert!(supervisor.has_generation("/wt/app", 71, 3001));
         });
     }
 }

@@ -370,7 +370,7 @@ where
     }
     if !cancelled
         && !timed_out
-        && !deadline.is_some_and(|end| Instant::now() >= end)
+        && deadline.is_none_or(|end| Instant::now() < end)
         && crate::fold_cancel::requested()
     {
         cancelled = true;
@@ -432,11 +432,8 @@ where
             return CaptureResult::Poisoned { reason, log };
         }
     }
-    let streams_deadline = if cancelled {
-        Some(Instant::now() + TERM_GRACE)
-    } else {
-        deadline.map(|end| end.max(Instant::now() + TERM_GRACE))
-    };
+    let streams_deadline =
+        stream_collection_deadline(deadline, force_killed, cancelled, Instant::now());
     let streams = match collect_streams(
         out_rx,
         err_rx,
@@ -563,6 +560,24 @@ where
         CaptureResult::Timeout { log }
     } else {
         CaptureResult::Completed { status, log }
+    }
+}
+
+/// How long output readers may take to settle after the direct child exited.
+///
+/// A force-killed (timed out, reader-failed) or cancelled group gets the same
+/// short bound as its process-group settle; only an otherwise healthy gate
+/// waits out its configured deadline (or, with timeout zero, cancellation).
+fn stream_collection_deadline(
+    deadline: Option<Instant>,
+    force_killed: bool,
+    cancelled: bool,
+    now: Instant,
+) -> Option<Instant> {
+    if force_killed || cancelled {
+        Some(now + TERM_GRACE)
+    } else {
+        deadline.map(|end| end.max(now + TERM_GRACE))
     }
 }
 
@@ -737,6 +752,33 @@ mod tests {
             truncated: false,
         };
         assert_eq!(merge(&out, &err), "stdoutstderr");
+    }
+
+    #[test]
+    fn force_killed_gate_bounds_output_collection_by_the_term_grace() {
+        let now = Instant::now();
+        let far = now + Duration::from_secs(3600);
+        // A reader failure force-kills the group; a descendant that escaped
+        // it must not hold collection open for the rest of the gate deadline,
+        // nor forever when the deadline is disabled.
+        assert_eq!(
+            stream_collection_deadline(Some(far), true, false, now),
+            Some(now + TERM_GRACE)
+        );
+        assert_eq!(
+            stream_collection_deadline(None, true, false, now),
+            Some(now + TERM_GRACE)
+        );
+        assert_eq!(
+            stream_collection_deadline(None, false, true, now),
+            Some(now + TERM_GRACE)
+        );
+        // A healthy gate keeps its configured bound.
+        assert_eq!(
+            stream_collection_deadline(Some(far), false, false, now),
+            Some(far)
+        );
+        assert_eq!(stream_collection_deadline(None, false, false, now), None);
     }
 
     macro_rules! shell {

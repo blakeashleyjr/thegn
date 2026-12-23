@@ -415,6 +415,14 @@ pub(crate) fn close_groups_durably(
     let mut failures = Vec::new();
     let mut kept = Vec::new();
     for group in groups {
+        if group.kind == crate::session::GroupKind::Terminal {
+            // The follow-up session-layout persist removes the terminal's
+            // layout rows. Deleting them by name here would also drop a
+            // same-named worktree's layout, and the worktree registry and
+            // caches are not ours to touch.
+            crate::run::forget_terminal_group(&group.name);
+            continue;
+        }
         if group.path.is_empty() {
             crate::run::forget_worktree_group(db, session_id, group, true, cfg);
             continue;

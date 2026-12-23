@@ -34,7 +34,7 @@ use thegn_core::remote::GitLoc;
 mod git_owner;
 pub use git_owner::{GitOwnerCapability, Registration};
 #[cfg(test)]
-mod test_alloc;
+pub(crate) mod test_alloc;
 
 /// Maximum concurrent stateless bridge RPCs across all connections.
 const MAX_BRIDGE_WORK: usize = 8;
@@ -576,6 +576,22 @@ struct ProcExitNote {
     code: i32,
 }
 
+/// Server→client notification envelope, serialized directly without an
+/// intermediate `serde_json::Value` tree.
+#[derive(Serialize)]
+struct Notification<T> {
+    method: &'static str,
+    params: T,
+}
+
+/// Borrowing form of `ProcOutNote` for the per-chunk relay path.
+#[derive(Serialize)]
+struct ProcOutEmit<'a> {
+    chan: u64,
+    stream: &'static str,
+    data: &'a str,
+}
+
 /// An event from a streaming process channel ([`BridgeClient::spawn_proc`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcEvent {
@@ -602,6 +618,31 @@ struct Response {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ok: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    err: Option<String>,
+}
+
+/// The client's outgoing form of [`Request`]: the same wire envelope, but
+/// borrowing the method and serializing typed params in place, so a request's
+/// argv/env/batch commands are written straight into the frame instead of
+/// being copied into an intermediate `serde_json::Value` first.
+#[derive(Serialize)]
+struct RequestRef<'a, P: Serialize> {
+    id: u64,
+    method: &'a str,
+    params: &'a P,
+}
+
+/// Serialize one request envelope directly from its typed params.
+fn encode_request(id: u64, method: &str, params: &impl Serialize) -> Result<String> {
+    Ok(serde_json::to_string(&RequestRef { id, method, params })?)
+}
+
+#[derive(Serialize)]
+struct TypedResponse<T> {
+    id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ok: Option<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     err: Option<String>,
 }
 
@@ -870,7 +911,7 @@ impl BridgeClient {
         }
     }
 
-    fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+    fn call(&self, method: &str, params: impl Serialize) -> Result<serde_json::Value> {
         self.call_within(method, params, self.timeout)
     }
 
@@ -882,11 +923,15 @@ impl BridgeClient {
     fn call_within(
         &self,
         method: &str,
-        params: serde_json::Value,
+        params: impl Serialize,
         timeout: Duration,
     ) -> Result<serde_json::Value> {
         warn_if_on_loop_thread(method);
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        // Encode before registering the waiter, so params that fail to
+        // serialize leave no pending entry behind.
+        let req = encode_request(id, method, &params)?;
+        drop(params);
         let (tx, rx) = channel();
         {
             // Register the waiter under the same lock the reader's close-teardown
@@ -899,11 +944,6 @@ impl BridgeClient {
             }
             p.insert(id, tx);
         }
-        let req = serde_json::to_string(&Request {
-            id,
-            method: method.to_string(),
-            params,
-        })?;
         {
             let mut w = self.writer.lock().unwrap();
             if let Err(e) = w.write_all(&framing::encode(&req)).and_then(|_| w.flush()) {
@@ -1000,12 +1040,12 @@ impl BridgeClient {
             return Ok(CancellableExecOutcome::TimedOut);
         }
         let stdout_cap = stdout_cap.min(MAX_CAPTURE_BYTES);
-        let params = serde_json::to_value(CancellableExecParams {
+        let params = CancellableExecParams {
             argv: argv.iter().map(|value| (*value).to_owned()).collect(),
             cwd: cwd.map(str::to_owned),
             env: env.to_vec(),
             timeout_ms: timeout.as_millis().min(u64::MAX as u128) as u64,
-        })?;
+        };
         let request_id = self.next_id.fetch_add(1, Ordering::SeqCst);
         cancel
             .0
@@ -1020,11 +1060,14 @@ impl BridgeClient {
             }
             pending.insert(request_id, tx);
         }
-        let request = serde_json::to_string(&Request {
-            id: request_id,
-            method: "exec.read.cancellable".to_owned(),
-            params,
-        })?;
+        let request = match encode_request(request_id, "exec.read.cancellable", &params) {
+            Ok(request) => request,
+            Err(error) => {
+                self.pending.lock().unwrap().remove(&request_id);
+                return Err(error);
+            }
+        };
+        drop(params);
         let write_result = {
             let mut writer = self.writer.lock().unwrap();
             writer
@@ -1081,11 +1124,7 @@ impl BridgeClient {
 
     fn send_exec_cancel(&self, request_id: u64) -> Result<()> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let request = serde_json::to_string(&Request {
-            id,
-            method: "exec.cancel".to_owned(),
-            params: serde_json::to_value(CancelExecParams { request_id })?,
-        })?;
+        let request = encode_request(id, "exec.cancel", &CancelExecParams { request_id })?;
         let mut writer = self.writer.lock().unwrap();
         writer
             .write_all(&framing::encode(&request))
@@ -1100,11 +1139,11 @@ impl BridgeClient {
         env: &[(String, String)],
         timeout: Duration,
     ) -> Result<ExecResult> {
-        let params = serde_json::to_value(ExecParams {
+        let params = ExecParams {
             argv: argv.iter().map(|s| s.to_string()).collect(),
             cwd: cwd.map(str::to_string),
             env: env.to_vec(),
-        })?;
+        };
         let result: ExecResult =
             serde_json::from_value(self.call_within("exec", params, timeout)?)?;
         if result.stdout_truncated || result.stderr_truncated {
@@ -1118,27 +1157,27 @@ impl BridgeClient {
     /// bridge connection. The bridge retains the mutation lock until release
     /// or connection teardown; this RPC never accepts arbitrary Git commands.
     pub fn acquire_git_owner(&self, worktree: &str) -> Result<Registration> {
-        let params = serde_json::to_value(git_owner::AcquireParams {
+        let params = git_owner::AcquireParams {
             worktree: worktree.to_owned(),
-        })?;
+        };
         Ok(serde_json::from_value(
             self.call("git.owner.acquire", params)?,
         )?)
     }
 
     pub fn verify_git_owner(&self, capability: &str) -> Result<Registration> {
-        let params = serde_json::to_value(git_owner::VerifyParams {
+        let params = git_owner::VerifyParams {
             capability: git_owner::GitOwnerCapability::from_token(capability)?,
-        })?;
+        };
         Ok(serde_json::from_value(
             self.call("git.owner.verify", params)?,
         )?)
     }
 
     pub fn release_git_owner(&self, capability: &str) -> Result<()> {
-        let params = serde_json::to_value(git_owner::VerifyParams {
+        let params = git_owner::VerifyParams {
             capability: git_owner::GitOwnerCapability::from_token(capability)?,
-        })?;
+        };
         let _: serde_json::Value = self.call("git.owner.release", params)?;
         Ok(())
     }
@@ -1153,11 +1192,11 @@ impl BridgeClient {
         cmds: &[Vec<String>],
         env: &[(String, String)],
     ) -> Result<Vec<ExecResult>> {
-        let params = serde_json::to_value(BatchParams {
+        let params = BatchParams {
             cmds: cmds.to_vec(),
             env: env.to_vec(),
             deadline_ms: Some(u64::try_from(self.read_timeout.as_millis()).unwrap_or(u64::MAX)),
-        })?;
+        };
         // Read-only glyph fan-out — bound by the shorter interactive deadline.
         let mut results: Vec<ExecResult> =
             serde_json::from_value(self.call_within("exec.batch", params, self.read_timeout)?)?;
@@ -1188,9 +1227,9 @@ impl BridgeClient {
     /// shorter `read_timeout`: a stalled remote must freeze the sidebar refresh for
     /// the read deadline, not the full 120s write deadline.
     pub fn proc_list(&self, paths: &[String]) -> Result<BTreeMap<String, u64>> {
-        let params = serde_json::to_value(ProcParams {
+        let params = ProcParams {
             paths: paths.to_vec(),
-        })?;
+        };
         let r: ProcResult =
             serde_json::from_value(self.call_within("proc.list", params, self.read_timeout)?)?;
         Ok(r.jiffies)
@@ -1276,11 +1315,11 @@ impl BridgeClient {
         if length == 0 || length > MAX_FS_READ_BYTES {
             bail!("bridge fs.read range must be between 1 and {MAX_FS_READ_BYTES} bytes");
         }
-        let params = serde_json::to_value(ReadParams {
+        let params = ReadParams {
             path: path.to_string(),
             offset,
             length,
-        })?;
+        };
         serde_json::from_value(self.call_within("fs.read", params, self.read_timeout)?)
             .context("decode bridge fs.read result")
     }
@@ -1303,12 +1342,12 @@ impl BridgeClient {
         let chan = self.next_chan.fetch_add(1, Ordering::SeqCst);
         // Register before the request so early output can't race the insert.
         self.procs.lock().unwrap().insert(chan, tx);
-        let params = serde_json::to_value(SpawnParams {
+        let params = SpawnParams {
             chan,
             argv: argv.iter().map(|s| s.to_string()).collect(),
             cwd: cwd.map(str::to_string),
             env: env.to_vec(),
-        })?;
+        };
         if let Err(e) = self.call("proc.spawn", params) {
             self.procs.lock().unwrap().remove(&chan);
             return Err(e);
@@ -1318,10 +1357,10 @@ impl BridgeClient {
 
     /// Write bytes to a streaming process's stdin.
     pub fn proc_stdin(&self, chan: u64, data: &[u8]) -> Result<()> {
-        let params = serde_json::to_value(ChanData {
+        let params = ChanData {
             chan,
             data: B64.encode(data),
-        })?;
+        };
         self.call("proc.stdin", params)?;
         Ok(())
     }
@@ -1331,7 +1370,7 @@ impl BridgeClient {
     /// subscriber is dropped only after the exit event was delivered (or when
     /// the request itself failed to confirm).
     pub fn proc_kill(&self, chan: u64) -> Result<ProcKillOutcome> {
-        let params = serde_json::to_value(ChanRef { chan })?;
+        let params = ChanRef { chan };
         let result = self.call("proc.kill", params)?;
         let outcome: ProcKillOutcome =
             serde_json::from_value(result).context("decode proc.kill outcome")?;
@@ -1972,20 +2011,27 @@ fn serve_with_admission(
                     let req_id = req.id;
                     let expiry_writer = w.clone();
                     let method = req.method.clone();
+                    let owner_cancel = cancel.clone();
                     let result = admission.submit_expiring(
                         cancel.clone(),
                         move || {
                             let response = (|| -> Result<serde_json::Value> {
+                                if method == "git.owner.acquire" {
+                                    // Acquire runs Git and waits for a contended
+                                    // mutation lock, so it takes the owners mutex
+                                    // only around admission and install, and
+                                    // stops waiting once the connection is gone.
+                                    return Ok(serde_json::to_value(git_owner::acquire(
+                                        &owners,
+                                        serde_json::from_value::<git_owner::AcquireParams>(
+                                            req.params,
+                                        )?,
+                                        &owner_cancel,
+                                    )?)?);
+                                }
                                 let mut owners =
                                     owners.lock().unwrap_or_else(PoisonError::into_inner);
                                 match method.as_str() {
-                                    "git.owner.acquire" => {
-                                        Ok(serde_json::to_value(owners.acquire(
-                                            serde_json::from_value::<git_owner::AcquireParams>(
-                                                req.params,
-                                            )?,
-                                        )?)?)
-                                    }
                                     "git.owner.verify" => {
                                         Ok(serde_json::to_value(owners.verify(
                                             serde_json::from_value::<git_owner::VerifyParams>(
@@ -2142,18 +2188,18 @@ fn serve_with_admission(
                     let expiry_writer = w.clone();
                     let result = admission.submit_expiring(
                         worker_cancel.clone(),
-                        move || {
-                            let resp = match req.method.as_str() {
-                                "exec" => exec_response(&req, &worker_cancel),
-                                "exec.batch" => exec_batch_response(
+                        move || match req.method.as_str() {
+                            "exec" => write_frame(&w, &exec_response(&req, &worker_cancel)),
+                            "exec.batch" => write_frame(
+                                &w,
+                                &exec_batch_response(
                                     &req,
                                     &worker_cancel,
                                     batch_end.unwrap_or_else(Instant::now),
                                 ),
-                                "proc.list" => proc_response(&req),
-                                _ => read_response(&req),
-                            };
-                            write_frame(&w, &resp);
+                            ),
+                            "proc.list" => write_frame(&w, &proc_response(&req)),
+                            _ => write_frame(&w, &read_response(&req)),
                         },
                         move || {
                             write_frame(
@@ -2406,10 +2452,10 @@ fn do_spawn(p: SpawnParams, writer: SharedWriter, procs: ProcRegistry) -> Result
                 map.remove(&chan);
             }
         }
-        let note = serde_json::json!({
-            "method": "proc.exit",
-            "params": ProcExitNote { chan, code },
-        });
+        let note = Notification {
+            method: "proc.exit",
+            params: ProcExitNote { chan, code },
+        };
         write_frame(&writer, &note);
         ctl2.set(ProcPhase::Announced(code));
     });
@@ -2459,14 +2505,15 @@ fn spawn_stream_relay(
             match r.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    let note = serde_json::json!({
-                        "method": "proc.out",
-                        "params": ProcOutNote {
+                    let data = B64.encode(&buf[..n]);
+                    let note = Notification {
+                        method: "proc.out",
+                        params: ProcOutEmit {
                             chan,
-                            stream: stream.to_string(),
-                            data: B64.encode(&buf[..n]),
+                            stream,
+                            data: data.as_str(),
                         },
-                    });
+                    };
                     write_frame(&writer, &note);
                 }
             }
@@ -2563,6 +2610,22 @@ fn resp_ok(id: u64, v: impl Serialize) -> Response {
     }
 }
 
+fn typed_resp_ok<T>(id: u64, value: T) -> TypedResponse<T> {
+    TypedResponse {
+        id,
+        ok: Some(value),
+        err: None,
+    }
+}
+
+fn typed_resp_err<T>(id: u64, message: String) -> TypedResponse<T> {
+    TypedResponse {
+        id,
+        ok: None,
+        err: Some(message),
+    }
+}
+
 fn resp_err(id: u64, msg: String) -> Response {
     Response {
         id,
@@ -2581,13 +2644,13 @@ fn write_frame(w: &SharedWriter, msg: &impl Serialize) {
     }
 }
 
-fn exec_response(req: &Request, cancel: &Arc<AtomicBool>) -> Response {
+fn exec_response(req: &Request, cancel: &Arc<AtomicBool>) -> TypedResponse<ExecResult> {
     match serde_json::from_value::<ExecParams>(req.params.clone()) {
         Ok(p) => match do_exec(&p, cancel) {
-            Ok(r) => resp_ok(req.id, r),
-            Err(e) => resp_err(req.id, e.to_string()),
+            Ok(r) => typed_resp_ok(req.id, r),
+            Err(e) => typed_resp_err(req.id, e.to_string()),
         },
-        Err(e) => resp_err(req.id, format!("bad exec params: {e}")),
+        Err(e) => typed_resp_err(req.id, format!("bad exec params: {e}")),
     }
 }
 
@@ -2652,27 +2715,31 @@ fn batch_deadline(req: &Request) -> Instant {
     Instant::now() + budget
 }
 
-fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>, batch_end: Instant) -> Response {
+fn exec_batch_response(
+    req: &Request,
+    cancel: &Arc<AtomicBool>,
+    batch_end: Instant,
+) -> TypedResponse<Vec<ExecResult>> {
     let p: BatchParams = match serde_json::from_value(req.params.clone()) {
         Ok(p) => p,
-        Err(e) => return resp_err(req.id, format!("bad exec.batch params: {e}")),
+        Err(e) => return typed_resp_err(req.id, format!("bad exec.batch params: {e}")),
     };
     if p.cmds.len() > MAX_BATCH_CMDS {
-        return resp_err(req.id, "bad exec.batch params: too many commands".into());
+        return typed_resp_err(req.id, "bad exec.batch params: too many commands".into());
     }
     if let Some(error) = p
         .cmds
         .iter()
         .find_map(|argv| check_command_shape(argv, &p.env).err())
     {
-        return resp_err(req.id, format!("bad exec.batch params: {error}"));
+        return typed_resp_err(req.id, format!("bad exec.batch params: {error}"));
     }
     // The client stops waiting after its own deadline and never cancels us,
     // so the whole batch shares one budget: past it, remaining commands are
     // not started and a running one is killed.
     let budget = batch_end.saturating_duration_since(Instant::now());
     if budget.is_zero() {
-        return resp_err(req.id, "exec.batch exceeded its total deadline".into());
+        return typed_resp_err(req.id, "exec.batch exceeded its total deadline".into());
     }
     exec_batch_commands(req.id, p, cancel, batch_end, budget, |params, until| {
         do_exec_until(params, cancel, until)
@@ -2686,7 +2753,7 @@ fn exec_batch_commands<F>(
     batch_end: Instant,
     budget: Duration,
     mut exec: F,
-) -> Response
+) -> TypedResponse<Vec<ExecResult>>
 where
     F: FnMut(&ExecParams, Instant) -> Result<ExecResult>,
 {
@@ -2708,7 +2775,7 @@ where
         }
         let remaining = batch_end.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return resp_err(
+            return typed_resp_err(
                 req_id,
                 format!(
                     "exec.batch exceeded its {} ms total deadline",
@@ -2734,7 +2801,7 @@ where
     }
     if Instant::now() >= batch_end {
         // The last command ran into the budget (and was killed by it).
-        return resp_err(
+        return typed_resp_err(
             req_id,
             format!(
                 "exec.batch exceeded its {} ms total deadline",
@@ -2742,7 +2809,7 @@ where
             ),
         );
     }
-    let mut response = resp_ok(req_id, results);
+    let mut response = typed_resp_ok(req_id, results);
     shrink_batch_for_frame(&mut response);
     response
 }
@@ -2751,30 +2818,48 @@ where
 /// twice (display `stdout` plus byte-exact `stdout_b64`) and JSON escapes control
 /// bytes sixfold, so five full captures can exceed `MAX_FRAME_LEN` and make the
 /// host drop the whole connection. Measure the complete response, including its
-/// envelope, so batches that fit retain their display output. The client rebuilds
-/// `stdout` from `stdout_b64` if the display copy must be shed.
-fn shrink_batch_for_frame(response: &mut Response) {
-    let exceeds_frame =
-        serde_json::to_string(response).map_or(true, |wire| wire.len() > framing::MAX_FRAME_LEN);
-    if exceeds_frame && let Some(serde_json::Value::Array(results)) = response.ok.as_mut() {
+/// envelope, through a bounded counter that stops once the frame cap is exceeded,
+/// rather than allocating a throwaway copy of the whole reply. Batches that fit
+/// retain their display output; the client rebuilds `stdout` from `stdout_b64` if
+/// the display copy must be shed.
+fn shrink_batch_for_frame(response: &mut TypedResponse<Vec<ExecResult>>) {
+    let mut counter = FrameSizeCounter { len: 0 };
+    let exceeds_frame = serde_json::to_writer(&mut counter, response).is_err()
+        || counter.len > framing::MAX_FRAME_LEN;
+    if exceeds_frame && let Some(results) = response.ok.as_mut() {
         for result in results {
-            if let Some(field) = result
-                .as_object_mut()
-                .and_then(|fields| fields.get_mut("stdout"))
-            {
-                *field = serde_json::Value::String(String::new());
-            }
+            result.stdout.clear();
         }
     }
 }
 
-fn read_response(req: &Request) -> Response {
+/// Counts serialized frame bytes without retaining them and aborts as soon as
+/// the response exceeds the shared frame limit.
+struct FrameSizeCounter {
+    len: usize,
+}
+
+impl Write for FrameSizeCounter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.len = self.len.saturating_add(bytes.len());
+        if self.len > framing::MAX_FRAME_LEN {
+            return Err(std::io::Error::other("bridge frame exceeds limit"));
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn read_response(req: &Request) -> TypedResponse<FsChunk> {
     let params: ReadParams = match serde_json::from_value(req.params.clone()) {
         Ok(params) => params,
-        Err(error) => return resp_err(req.id, format!("bad fs.read params: {error}")),
+        Err(error) => return typed_resp_err(req.id, format!("bad fs.read params: {error}")),
     };
     if params.length == 0 || params.length > MAX_FS_READ_BYTES {
-        return resp_err(
+        return typed_resp_err(
             req.id,
             format!("fs.read length must be between 1 and {MAX_FS_READ_BYTES} bytes"),
         );
@@ -2817,8 +2902,8 @@ fn read_response(req: &Request) -> Response {
         })
     })();
     match result {
-        Ok(chunk) => resp_ok(req.id, chunk),
-        Err(error) => resp_err(req.id, format!("fs.read failed: {error:#}")),
+        Ok(chunk) => typed_resp_ok(req.id, chunk),
+        Err(error) => typed_resp_err(req.id, format!("fs.read failed: {error:#}")),
     }
 }
 
@@ -2993,7 +3078,10 @@ fn flush_watch_events(
 
 fn write_fs_event(writer: &SharedWriter, watch_id: u64, mut note: FsEventNote) {
     note.watch_id = watch_id;
-    let frame = serde_json::json!({ "method": "fs.event", "params": note });
+    let frame = Notification {
+        method: "fs.event",
+        params: note,
+    };
     write_frame(writer, &frame);
 }
 
@@ -3593,6 +3681,51 @@ mod tests {
         client
             .release_git_owner(registration.capability.as_str())
             .unwrap();
+    }
+
+    /// THE-3897: serve teardown must not wait out a contended owner acquire.
+    #[test]
+    fn disconnect_does_not_wait_for_a_contended_owner_acquire() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        let status = thegn_core::util::git_cmd(dir.path())
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // Another thegn holder keeps the repository's mutation lock busy.
+        let busy = thegn_core::util::try_lock_git_mutations(dir.path()).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (served, serve_returned) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((socket, _)) = listener.accept() {
+                serve_with_admission(socket.try_clone().unwrap(), socket, bridge_admission());
+            }
+            let _ = served.send(()); // receiver may have failed the test already
+        });
+        let socket = TcpStream::connect(addr).unwrap();
+        let client =
+            BridgeClient::new(socket.try_clone().unwrap(), socket.try_clone().unwrap()).unwrap();
+        let (answered, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = answered.send(client.acquire_git_owner(&path).is_ok());
+        });
+        // Let the worker inspect the worktree and settle into the lock wait.
+        assert!(
+            answer.recv_timeout(Duration::from_millis(500)).is_err(),
+            "acquire must still be waiting for the busy repository"
+        );
+
+        let disconnected = Instant::now();
+        socket.shutdown(std::net::Shutdown::Both).unwrap();
+        serve_returned
+            .recv_timeout(Duration::from_secs(5))
+            .expect("teardown must not wait out the 20 s owner lock budget");
+        assert!(disconnected.elapsed() < Duration::from_secs(5));
+        assert_eq!(answer.recv_timeout(Duration::from_secs(5)), Ok(false));
+        drop(busy);
     }
 
     #[test]
@@ -4872,7 +5005,8 @@ mod tests {
                 .err
                 .as_deref()
                 .is_some_and(|e| e.contains("total deadline")),
-            "unexpected response: {response:?}"
+            "unexpected response error: {:?}",
+            response.err.as_deref()
         );
     }
 
@@ -4929,6 +5063,46 @@ mod tests {
     }
 
     #[test]
+    fn typed_response_is_serialized_only_when_written() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct Counted(Arc<AtomicUsize>);
+        impl Serialize for Counted {
+            fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                serializer.serialize_str("payload")
+            }
+        }
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let response = typed_resp_ok(7, Counted(count.clone()));
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let writer: SharedWriter = Arc::new(Mutex::new(Box::new(Capture(captured.clone()))));
+        write_frame(&writer, &response);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        let bytes = captured.lock().unwrap().clone();
+        let mut framed = FramedReader::new(std::io::Cursor::new(bytes));
+        assert_eq!(
+            framed.read_message().unwrap().as_deref(),
+            Some(r#"{"id":7,"ok":"payload"}"#)
+        );
+    }
+
+    #[test]
     fn positional_batch_params_preserve_zero_deadline() {
         let marker = std::env::temp_dir().join(format!(
             "tg-batch-positional-deadline-{}",
@@ -4960,7 +5134,8 @@ mod tests {
                 .err
                 .as_deref()
                 .is_some_and(|e| e.contains("total deadline")),
-            "unexpected response: {response:?}"
+            "unexpected response error: {:?}",
+            response.err.as_deref()
         );
         assert!(
             !marker.exists(),
@@ -5019,7 +5194,7 @@ mod tests {
             &Arc::new(AtomicBool::new(false)),
             batch_deadline(&req),
         );
-        let results: Vec<ExecResult> = serde_json::from_value(response.ok.unwrap()).unwrap();
+        let results = response.ok.unwrap();
         assert_eq!(
             results.iter().map(|r| r.exit).collect::<Vec<_>>(),
             vec![0, 1]
@@ -5060,7 +5235,7 @@ mod tests {
             )
         });
         assert!(response.err.is_none(), "{:?}", response.err);
-        let results: Vec<ExecResult> = serde_json::from_value(response.ok.unwrap()).unwrap();
+        let results = response.ok.unwrap();
         assert_eq!(results.len(), MAX_BATCH_CMDS);
         assert!(results.iter().all(|result| result.exit == 0));
         // The loop reuses one ExecParams shell; cloning the shared env per
@@ -5097,11 +5272,43 @@ mod tests {
         let wire = serde_json::to_string(&response).unwrap();
         assert!(wire.len() > framing::MAX_FRAME_LEN / 2);
         assert!(wire.len() < framing::MAX_FRAME_LEN, "{} bytes", wire.len());
-        let results: Vec<ExecResult> = serde_json::from_value(response.ok.unwrap()).unwrap();
+        let results = response.ok.unwrap();
         assert_eq!(results.len(), 3);
         for result in results {
             assert_eq!(result.stdout.len(), 1_048_576);
             assert!(result.stdout.chars().all(|byte| byte == '\0'));
+        }
+    }
+
+    #[test]
+    fn shrink_batch_for_frame_measures_oversized_reply_with_bounded_allocations() {
+        use super::test_alloc::measure;
+        let nul = "\0".repeat(MAX_CAPTURE_BYTES);
+        let b64_len = MAX_CAPTURE_BYTES.div_ceil(3) * 4;
+        let b64 = "A".repeat(b64_len);
+        let results = (0..MAX_BATCH_CMDS)
+            .map(|_| ExecResult {
+                stdout: nul.clone(),
+                stdout_b64: Some(b64.clone()),
+                stderr: nul.clone(),
+                exit: 0,
+                stdout_truncated: false,
+                stderr_truncated: false,
+            })
+            .collect::<Vec<_>>();
+        let mut response = typed_resp_ok(1, results);
+        let ((), counts) = measure(|| shrink_batch_for_frame(&mut response));
+        assert!(
+            counts.requested_bytes < 64 * 1024,
+            "shrinking allocated {} bytes for an oversized reply",
+            counts.requested_bytes
+        );
+        let results = response.ok.take().expect("ok results");
+        assert_eq!(results.len(), MAX_BATCH_CMDS);
+        for result in results {
+            assert!(result.stdout.is_empty());
+            assert_eq!(result.stderr.len(), MAX_CAPTURE_BYTES);
+            assert_eq!(result.stdout_b64.as_deref().map(str::len), Some(b64_len));
         }
     }
 
@@ -5218,6 +5425,151 @@ mod tests {
 
         let byte_limit = vec!["x".repeat(MAX_PROC_PATH_BYTES - 1)];
         assert!(check_proc_paths(&byte_limit).is_ok());
+    }
+
+    /// THE-3876: the client writes typed params straight into the request
+    /// envelope. The frame must stay byte-identical to the old
+    /// params-through-`Value` form, and still decode as a server `Request`.
+    #[test]
+    fn typed_request_envelope_matches_the_value_round_trip_on_the_wire() {
+        let exec = ExecParams {
+            argv: vec!["git".into(), "-C".into(), "/w t".into(), "status".into()],
+            cwd: Some("/work".into()),
+            env: vec![("GIT_OPTIONAL_LOCKS".into(), "0".into())],
+        };
+        let batch = BatchParams {
+            cmds: vec![vec!["git".into(), "status".into()], vec![]],
+            env: vec![("K".into(), "v \"q\"".into())],
+            deadline_ms: Some(1500),
+        };
+        let no_deadline = BatchParams {
+            cmds: vec![],
+            env: vec![],
+            deadline_ms: None,
+        };
+        fn via_value(id: u64, method: &str, params: &impl Serialize) -> String {
+            serde_json::to_string(&Request {
+                id,
+                method: method.to_string(),
+                params: serde_json::to_value(params).unwrap(),
+            })
+            .unwrap()
+        }
+        assert_eq!(
+            encode_request(7, "exec", &exec).unwrap(),
+            via_value(7, "exec", &exec)
+        );
+        assert_eq!(
+            encode_request(8, "exec.batch", &batch).unwrap(),
+            via_value(8, "exec.batch", &batch)
+        );
+        assert_eq!(
+            encode_request(9, "exec.batch", &no_deadline).unwrap(),
+            via_value(9, "exec.batch", &no_deadline)
+        );
+        // An already-built `Value` (fs.watch, tests) passes through unchanged.
+        let value = serde_json::json!({ "path": "/p", "watch_id": 3 });
+        assert_eq!(
+            encode_request(10, "fs.watch", &value).unwrap(),
+            via_value(10, "fs.watch", &value)
+        );
+
+        let decoded: Request =
+            serde_json::from_str(&encode_request(8, "exec.batch", &batch).unwrap()).unwrap();
+        assert_eq!((decoded.id, decoded.method.as_str()), (8, "exec.batch"));
+        let params: BatchParams = serde_json::from_value(decoded.params).unwrap();
+        assert_eq!(params.cmds, batch.cmds);
+        assert_eq!(params.env, batch.env);
+        assert_eq!(params.deadline_ms, Some(1500));
+    }
+
+    /// THE-3876: `exec`/`exec_batch` must not copy argv/env/batch commands into
+    /// an intermediate `Value`. The reference below runs the old pipeline
+    /// (typed params → `Value` → envelope string → frame) on the same payload;
+    /// the real client call, which also builds the typed params, must allocate at
+    /// least half a payload less. Only the calling thread is counted, so the
+    /// in-process server and reader threads do not skew either side.
+    #[test]
+    fn exec_and_exec_batch_do_not_round_trip_params_through_value() {
+        use super::test_alloc::measure;
+        fn old_pipeline(id: u64, method: &str, params: impl Serialize) -> usize {
+            let value = serde_json::to_value(&params).unwrap();
+            drop(params);
+            let request = serde_json::to_string(&Request {
+                id,
+                method: method.to_string(),
+                params: value,
+            })
+            .unwrap();
+            framing::encode(&request).len()
+        }
+
+        let c = connect();
+        let env: Vec<(String, String)> = (0..4)
+            .map(|index| (format!("K{index}"), "e".repeat(15_000)))
+            .collect();
+        let env_bytes: usize = env.iter().map(|(k, v)| k.len() + v.len()).sum();
+
+        // exec: ~190 KB of argv plus the env.
+        let args: Vec<String> = std::iter::once("true".to_string())
+            .chain((0..24).map(|_| "a".repeat(8_000)))
+            .collect();
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        let payload = (args.iter().map(String::len).sum::<usize>() + env_bytes) as u64;
+        let (result, client) = measure(|| c.exec(&argv, Some("/"), &env));
+        assert_eq!(result.unwrap().exit, 0);
+        let ((), reference) = measure(|| {
+            let params = ExecParams {
+                argv: argv.iter().map(|s| s.to_string()).collect(),
+                cwd: Some("/".to_string()),
+                env: env.to_vec(),
+            };
+            old_pipeline(1, "exec", params);
+        });
+        assert!(
+            client.requested_bytes + payload / 2 < reference.requested_bytes,
+            "exec allocated {} bytes; the Value round trip allocates {} (payload {payload})",
+            client.requested_bytes,
+            reference.requested_bytes
+        );
+
+        // exec.batch: five commands of ~56 KB each plus the shared env.
+        let cmds: Vec<Vec<String>> = (0..MAX_BATCH_CMDS)
+            .map(|_| {
+                std::iter::once("true".to_string())
+                    .chain((0..8).map(|_| "b".repeat(7_000)))
+                    .collect()
+            })
+            .collect();
+        let payload = (cmds.iter().flatten().map(String::len).sum::<usize>() + env_bytes) as u64;
+        let (result, client) = measure(|| c.exec_batch(&cmds, &env));
+        assert_eq!(result.unwrap().len(), MAX_BATCH_CMDS);
+        let ((), reference) = measure(|| {
+            let params = BatchParams {
+                cmds: cmds.to_vec(),
+                env: env.to_vec(),
+                deadline_ms: Some(u64::try_from(c.read_timeout.as_millis()).unwrap_or(u64::MAX)),
+            };
+            old_pipeline(1, "exec.batch", params);
+        });
+        assert!(
+            client.requested_bytes + payload / 2 < reference.requested_bytes,
+            "exec_batch allocated {} bytes; the Value round trip allocates {} (payload {payload})",
+            client.requested_bytes,
+            reference.requested_bytes
+        );
+    }
+
+    /// Params that cannot be encoded fail the call up front and leave no
+    /// waiter registered, and the connection keeps serving later calls.
+    #[test]
+    fn unserializable_params_fail_without_leaking_a_pending_waiter() {
+        let c = connect();
+        let bad: BTreeMap<(u8, u8), u8> = BTreeMap::from([((1, 2), 3)]);
+        assert!(c.call("exec", bad).is_err());
+        assert!(c.pending.lock().unwrap().is_empty());
+        let out = c.exec(&["echo", "ok"], None, &[]).unwrap();
+        assert_eq!(out.stdout.trim(), "ok");
     }
 
     #[test]
@@ -5567,6 +5919,82 @@ mod tests {
             }
         }
         assert_eq!(code, Some(0));
+    }
+
+    #[test]
+    fn bridge_notification_emitters_serialize_typed_frames_without_json_values() {
+        let source = include_str!("mod.rs");
+        let marker = "#[cfg(test)]\nmod tests";
+        let test_start = source
+            .find(marker)
+            .expect("test module marker must be present");
+        let production = &source[..test_start];
+        for method in ["proc.out", "proc.exit", "fs.event"] {
+            let legacy_shape = format!("\"method\": \"{method}\"");
+            assert!(
+                !production.contains(&legacy_shape),
+                "{method} notification regressed to a serde_json::Value frame"
+            );
+            let typed_shape = format!("method: \"{method}\"");
+            assert!(
+                production.contains(&typed_shape),
+                "{method} notification must build the typed Notification envelope"
+            );
+        }
+        assert!(
+            !production.contains("stream.to_string()"),
+            "proc.out must borrow its static stream label, not clone it into a String"
+        );
+    }
+
+    #[test]
+    fn bridge_notification_frames_keep_wire_compatibility() {
+        let data = B64.encode(b"chunk");
+        let out = Notification {
+            method: "proc.out",
+            params: ProcOutEmit {
+                chan: 7,
+                stream: "stderr",
+                data: data.as_str(),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&out).unwrap(),
+            serde_json::json!({
+                "method": "proc.out",
+                "params": { "chan": 7, "stream": "stderr", "data": data.as_str() },
+            })
+        );
+        let exit = Notification {
+            method: "proc.exit",
+            params: ProcExitNote { chan: 7, code: -9 },
+        };
+        assert_eq!(
+            serde_json::to_value(&exit).unwrap(),
+            serde_json::json!({
+                "method": "proc.exit",
+                "params": { "chan": 7, "code": -9 },
+            })
+        );
+        let event = Notification {
+            method: "fs.event",
+            params: FsEventNote {
+                watch_id: 42,
+                paths: vec!["/w/a.rs".into()],
+                kind: "modify".into(),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&event).unwrap(),
+            serde_json::json!({
+                "method": "fs.event",
+                "params": {
+                    "watch_id": 42,
+                    "paths": ["/w/a.rs"],
+                    "kind": "modify",
+                },
+            })
+        );
     }
 
     #[test]

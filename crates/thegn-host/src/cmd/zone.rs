@@ -64,10 +64,11 @@ pub fn run(_cfg: &Config, action: Action) -> Result<()> {
         Action::Assign { repo, zone } => {
             let root = repo_root_arg(repo)?;
             if is_unassign(&zone) {
-                assign(&db, &root, None)?;
+                assign(&db, &root, None, None)?;
                 outln!("unassigned {} from its zone", root.display());
             } else {
-                assign(&db, &root, Some(&zone))?;
+                let home = crate::zone_ui::home_dir();
+                assign(&db, &root, Some(&zone), home.as_deref())?;
                 outln!("assigned {} → zone {zone}", root.display());
             }
         }
@@ -92,12 +93,28 @@ fn validate_zone_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Assign `root`'s workspace to `zone` (or unassign with `None`). The zone
-/// lookup and the write share one transaction (see
-/// `zone_ui::write_assignment`), and an existing workspace row keeps
-/// its name.
-fn assign(db: &Db, root: &Path, zone: Option<&str>) -> Result<()> {
+/// The home directory cannot join a zone (the same rule as the zone picker's
+/// `zone_ui::target_for`), even when it is a git repo. Unassigning it stays
+/// allowed so an earlier assignment can be cleared.
+fn refuse_home(root: &Path, home: Option<&Path>) -> Result<()> {
+    let Some(home) = home else {
+        return Ok(());
+    };
+    // An unresolvable `$HOME` can only match by its literal spelling.
+    let canonical_matches = home.canonicalize().is_ok_and(|canonical| canonical == root);
+    if root == home || canonical_matches {
+        bail!("the home directory cannot join a zone: {}", root.display());
+    }
+    Ok(())
+}
+
+/// Assign `root`'s workspace to `zone` (or unassign with `None`). Assigning
+/// refuses the home directory before touching the database; the zone lookup
+/// and the write share one transaction (see `zone_ui::write_assignment`), and
+/// an existing workspace row keeps its name.
+fn assign(db: &Db, root: &Path, zone: Option<&str>, home: Option<&Path>) -> Result<()> {
     if let Some(zone) = zone {
+        refuse_home(root, home)?;
         find_zone(db, zone)?;
     }
     let root_s = root.to_string_lossy();
@@ -156,7 +173,7 @@ mod tests {
         let db = Db::open_memory().unwrap();
         db.create_zone("z1", 1).unwrap();
         db.put_workspace("/w/r", "Custom", "repo").unwrap();
-        assign(&db, Path::new("/w/r"), Some("z1")).unwrap();
+        assign(&db, Path::new("/w/r"), Some("z1"), None).unwrap();
         let row = db
             .workspaces()
             .unwrap()
@@ -166,14 +183,103 @@ mod tests {
         assert_eq!(row.name, "Custom");
         assert_eq!(db.zone_of_workspace("/w/r").unwrap().unwrap().name, "z1");
 
-        assign(&db, Path::new("/w/r"), None).unwrap();
+        assign(&db, Path::new("/w/r"), None, None).unwrap();
         assert!(db.zone_of_workspace("/w/r").unwrap().is_none());
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "test fixture invokes git off the event loop")]
+    fn init_home_repo(home: &Path) {
+        let init = util::git_cmd(home)
+            .args(["-c", "commit.gpgsign=false", "init", "-q"])
+            .output()
+            .unwrap();
+        assert!(
+            init.status.success(),
+            "git init failed: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+    }
+
+    #[test]
+    fn assigning_the_home_repository_is_refused_and_unassignment_clears_membership() {
+        let state = crate::testenv::IsolatedState::new();
+        let home = state.root();
+        init_home_repo(home);
+        let home_arg = home.to_string_lossy().into_owned();
+        let repo_root = repo::main_worktree(home).expect("home git repository");
+        let repo_key = repo_root.to_string_lossy().into_owned();
+        let db = Db::open().unwrap();
+        db.create_zone("z1", 1).unwrap();
+        drop(db);
+
+        let error = run(
+            &Config::default(),
+            Action::Assign {
+                zone: "z1".into(),
+                repo: Some(home_arg.clone()),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("home directory cannot join a zone"),
+            "{error}"
+        );
+        let db = Db::open().unwrap();
+        assert!(db.zone_of_workspace(&home_arg).unwrap().is_none());
+        assert!(db.zone_of_workspace(&repo_key).unwrap().is_none());
+        assert!(db.workspaces().unwrap().is_empty());
+        db.put_workspace(&repo_key, "home", "repo").unwrap();
+        let zone_id = db
+            .list_zones()
+            .unwrap()
+            .into_iter()
+            .find(|zone| zone.name == "z1")
+            .expect("zone row")
+            .zone_id;
+        db.assign_workspace_zone(&repo_key, Some(zone_id)).unwrap();
+        drop(db);
+
+        run(
+            &Config::default(),
+            Action::Assign {
+                zone: "none".into(),
+                repo: Some(home_arg.clone()),
+            },
+        )
+        .unwrap();
+        let db = Db::open().unwrap();
+        assert!(db.zone_of_workspace(&repo_key).unwrap().is_none());
+    }
+
+    #[test]
+    fn assigning_the_home_repository_through_a_different_spelling_is_refused() {
+        let temp = thegn_core::testenv::symlinked_tempdir();
+        let home = temp.real_path();
+        init_home_repo(home);
+        let home_arg = home.to_string_lossy().into_owned();
+        let db = Db::open_memory().unwrap();
+        db.create_zone("z1", 1).unwrap();
+        let error = assign(&db, home, Some("z1"), Some(temp.path()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("home directory cannot join a zone"),
+            "{error}"
+        );
+        assert!(db.zone_of_workspace(&home_arg).unwrap().is_none());
+        assert!(
+            db.workspaces()
+                .unwrap()
+                .iter()
+                .all(|row| row.repo_path.as_str() != home_arg.as_str())
+        );
     }
 
     #[test]
     fn assign_to_a_missing_zone_names_it() {
         let db = Db::open_memory().unwrap();
-        let error = assign(&db, Path::new("/w/r"), Some("nope"))
+        let error = assign(&db, Path::new("/w/r"), Some("nope"), None)
             .unwrap_err()
             .to_string();
         assert!(error.contains("no zone named \"nope\""), "{error}");

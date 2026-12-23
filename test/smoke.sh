@@ -1082,11 +1082,9 @@ sweep_has() {
     return 1
   fi
 }
-# ttl=1, NOT 0: `merge_sweep::due` treats `merged_ttl_secs = 0` as "never sweep"
-# and returns no entries at all, so with 0 a sweep only ever selects anything
-# under --force. Any clock-only assertion would then pass or fail vacuously —
-# nothing is selected, so no message is printed. With ttl=1 a row is genuinely
-# due one second after landing, which is what `sweep_due_expired` waits for.
+# ttl=1, NOT 0: `merge_sweep::due` treats `merged_ttl_secs = 0` as indefinite
+# retention and returns no entries, even with --force. With ttl=1 a row is
+# genuinely due one second after landing, which is what `sweep_due_expired` waits for.
 sweep_fixture_due() {
   PATH="$TMP/sweep-bin" "$SZ" --set sandbox.enabled=false \
     --set sandbox.vpn.provider=none --set merge_queue.merged_ttl_secs=1 \
@@ -2145,6 +2143,8 @@ wnot_out="$("$SZ" dispatch wait --any 2>&1)"
 wnot_rc=$?
 wrow_out="$("$SZ" dispatch wait --row 999999 2>&1)"
 wrow_rc=$?
+wall_out="$("$SZ" dispatch wait --rows "$plain_row",999999 --all --timeout 5 2>&1)"
+wall_rc=$?
 v1_out="$("$SZ" dispatch verify "$plain_row" 2>&1)"
 v1_rc=$?
 set -e
@@ -2161,6 +2161,11 @@ wrow_ok=1
 [[ $wrow_rc -ne 0 ]] && grep -q 999999 <<<"$wrow_out" || wrow_ok=0
 check "dispatch wait --row 999999 exits non-zero naming the id" \
   "[[ $wrow_ok -eq 1 ]]"
+wall_ok=1
+[[ $wall_rc -ne 0 ]] && grep -q 999999 <<<"$wall_out" || wall_ok=0
+if grep -q 'no thegn pane daemon' <<<"$wall_out"; then wall_ok=0; fi
+check "dispatch wait --rows --all refuses an unknown row without a daemon (THE-3907)" \
+  "[[ $wall_ok -eq 1 ]]"
 v1_ok=1
 [[ $v1_rc -eq 0 ]] && grep -q 'ok=yes' <<<"$v1_out" || v1_ok=0
 check "dispatch verify on a row with no artifact reports ok and exits 0" \

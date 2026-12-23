@@ -17,7 +17,8 @@ use thegn_core::proxy::cost::Usage;
 use thegn_core::proxy::translate::map_stop_reason;
 
 use crate::relay::{
-    OpenAiChunk, StreamSink, ToolProposalSignal, ToolProposalTracker, parse_sse_data_line,
+    OpenAiChunk, StreamSink, ToolProposalSignal, ToolProposalTracker, chunk_has_output,
+    parse_sse_data_line,
 };
 
 #[derive(PartialEq)]
@@ -47,6 +48,11 @@ pub struct AnthropicSink {
 }
 
 impl AnthropicSink {
+    /// Most distinct tool-call blocks one stream may open. Upstream chooses the
+    /// `tool_calls[].index` values, so without a cap it could grow the block
+    /// map and the client's content-block list for the whole stream deadline.
+    const MAX_TOOL_BLOCKS: usize = 128;
+
     pub fn new(
         msg_id: impl Into<String>,
         model: impl Into<String>,
@@ -68,16 +74,22 @@ impl AnthropicSink {
         }
     }
 
-    fn event(name: &str, data: Value) -> Vec<u8> {
-        format!(
-            "event: {name}\ndata: {}\n\n",
-            serde_json::to_string(&data).unwrap_or_default()
-        )
-        .into_bytes()
+    /// Appends one framed SSE event directly to `out` without building an
+    /// intermediate string or frame.
+    pub fn push_event(out: &mut Vec<u8>, name: &str, data: Value) {
+        out.extend_from_slice(b"event: ");
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b"\ndata: ");
+        let payload_start = out.len();
+        if serde_json::to_writer(&mut *out, &data).is_err() {
+            out.truncate(payload_start);
+        }
+        out.extend_from_slice(b"\n\n");
     }
 
-    fn message_start(&self) -> Vec<u8> {
-        Self::event(
+    fn push_message_start(&self, out: &mut Vec<u8>) {
+        Self::push_event(
+            out,
             "message_start",
             json!({
                 "type": "message_start",
@@ -92,22 +104,23 @@ impl AnthropicSink {
                     "usage": {"input_tokens": self.input_tokens_estimate, "output_tokens": 0},
                 },
             }),
-        )
+        );
     }
 
     fn close_open_block(&mut self, out: &mut Vec<u8>) {
         if self.block != Block::None {
-            out.extend_from_slice(&Self::event(
+            Self::push_event(
+                out,
                 "content_block_stop",
                 json!({"type": "content_block_stop", "index": self.open_index}),
-            ));
+            );
             self.block = Block::None;
         }
     }
 
     fn ensure_started(&mut self, out: &mut Vec<u8>) {
         if !self.started {
-            out.extend_from_slice(&self.message_start());
+            self.push_message_start(out);
             self.started = true;
         }
     }
@@ -122,29 +135,35 @@ impl AnthropicSink {
                 self.open_index = self.next_index;
                 self.next_index += 1;
                 self.block = Block::Text;
-                out.extend_from_slice(&Self::event(
+                Self::push_event(
+                    out,
                     "content_block_start",
                     json!({
                         "type": "content_block_start",
                         "index": self.open_index,
                         "content_block": {"type": "text", "text": ""},
                     }),
-                ));
+                );
             }
-            out.extend_from_slice(&Self::event(
+            Self::push_event(
+                out,
                 "content_block_delta",
                 json!({
                     "type": "content_block_delta",
                     "index": self.open_index,
                     "delta": {"type": "text_delta", "text": text},
                 }),
-            ));
+            );
         }
 
         // Tool-call deltas → open a tool_use block per OpenAI tool index, then
         // stream its arguments as input_json_delta fragments.
         for tc in chunk.tool_calls {
             let new_block = !self.tool_block.contains_key(&tc.index);
+            if new_block && self.tool_block.len() >= Self::MAX_TOOL_BLOCKS {
+                // Past the cap: open no block and drop this index's fragments.
+                continue;
+            }
             if new_block {
                 self.close_open_block(out);
                 let idx = self.next_index;
@@ -152,7 +171,8 @@ impl AnthropicSink {
                 self.tool_block.insert(tc.index, idx);
                 self.open_index = idx;
                 self.block = Block::Tool;
-                out.extend_from_slice(&Self::event(
+                Self::push_event(
+                    out,
                     "content_block_start",
                     json!({
                         "type": "content_block_start",
@@ -164,19 +184,20 @@ impl AnthropicSink {
                             "input": {},
                         },
                     }),
-                ));
+                );
             }
             let is_open_block = self.block == Block::Tool
                 && self.tool_block.get(&tc.index) == Some(&self.open_index);
             if is_open_block && !tc.args_fragment.is_empty() {
-                out.extend_from_slice(&Self::event(
+                Self::push_event(
+                    out,
                     "content_block_delta",
                     json!({
                         "type": "content_block_delta",
                         "index": self.open_index,
                         "delta": {"type": "input_json_delta", "partial_json": tc.args_fragment},
                     }),
-                ));
+                );
             }
         }
 
@@ -187,6 +208,16 @@ impl AnthropicSink {
             self.usage = u;
         }
     }
+
+    fn process_chunk(&mut self, chunk: Option<OpenAiChunk>) -> Vec<u8> {
+        let Some(chunk) = chunk else {
+            return Vec::new();
+        };
+        self.proposals.observe(&chunk);
+        let mut out = Vec::new();
+        self.handle_chunk(chunk, &mut out);
+        out
+    }
 }
 
 impl StreamSink for AnthropicSink {
@@ -195,13 +226,13 @@ impl StreamSink for AnthropicSink {
     }
 
     fn process(&mut self, line: &[u8]) -> Vec<u8> {
-        let Some(chunk) = parse_sse_data_line(line) else {
-            return Vec::new();
-        };
-        self.proposals.observe(&chunk);
-        let mut out = Vec::new();
-        self.handle_chunk(chunk, &mut out);
-        out
+        self.process_chunk(parse_sse_data_line(line))
+    }
+
+    fn process_line(&mut self, line: &[u8]) -> (Vec<u8>, bool) {
+        let chunk = parse_sse_data_line(line);
+        let has_output = chunk.as_ref().is_some_and(chunk_has_output);
+        (self.process_chunk(chunk), has_output)
     }
 
     fn finish(&mut self) -> Vec<u8> {
@@ -213,18 +244,20 @@ impl StreamSink for AnthropicSink {
         self.ensure_started(&mut out);
         self.close_open_block(&mut out);
         let stop = map_stop_reason(self.finish_reason.as_deref().unwrap_or("stop"));
-        out.extend_from_slice(&Self::event(
+        Self::push_event(
+            &mut out,
             "message_delta",
             json!({
                 "type": "message_delta",
                 "delta": {"stop_reason": stop, "stop_sequence": Value::Null},
                 "usage": {"output_tokens": self.usage.completion_tokens},
             }),
-        ));
-        out.extend_from_slice(&Self::event(
+        );
+        Self::push_event(
+            &mut out,
             "message_stop",
             json!({"type": "message_stop"}),
-        ));
+        );
         out
     }
 
@@ -253,6 +286,25 @@ mod tests {
         }
         out.extend_from_slice(&sink.finish());
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn process_line_reports_usable_output_and_events_escape_payloads() {
+        let mut sink = AnthropicSink::new("msg_1", "claude-x", 10);
+        let (out, has_output) =
+            sink.process_line(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n");
+        assert!(has_output);
+        assert!(String::from_utf8(out).unwrap().contains("text_delta"));
+        let (out, has_output) = sink.process_line(b"\n");
+        assert!(!has_output);
+        assert!(out.is_empty());
+
+        let mut frame = Vec::new();
+        AnthropicSink::push_event(&mut frame, "demo", json!({"text": "a\nb"}));
+        assert_eq!(
+            String::from_utf8(frame).unwrap(),
+            "event: demo\ndata: {\"text\":\"a\\nb\"}\n\n"
+        );
     }
 
     #[test]
@@ -375,6 +427,42 @@ mod tests {
         assert!(events[6].contains("\"index\":1"));
         assert!(events[2].contains("{\\\"a\\\":"));
         assert!(events[5].contains("{\\\"b\\\":"));
+    }
+
+    #[test]
+    fn tool_blocks_are_capped_per_stream() {
+        let mut sink = AnthropicSink::new("msg_1", "claude-x", 10);
+        let mut out = Vec::new();
+        let total = AnthropicSink::MAX_TOOL_BLOCKS as u64 + 50;
+        for index in 0..total {
+            let line = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":{index},\"id\":\"t{index}\",\"function\":{{\"name\":\"f\",\"arguments\":\"{{}}\"}}}}]}}}}]}}\n"
+            );
+            out.extend_from_slice(&sink.process(line.as_bytes()));
+        }
+        assert_eq!(sink.tool_block.len(), AnthropicSink::MAX_TOOL_BLOCKS);
+        // An index admitted before the cap is still known, so a late fragment
+        // for it is not mistaken for a new block.
+        out.extend_from_slice(&sink.process(
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"x\"}}]}}]}\n",
+        ));
+        out.extend_from_slice(
+            &sink.process(b"data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n"),
+        );
+        out.extend_from_slice(&sink.finish());
+        let sse = String::from_utf8(out).unwrap();
+
+        let count = |name: &str| {
+            sse.lines()
+                .filter(|l| l.strip_prefix("event: ") == Some(name))
+                .count()
+        };
+        assert_eq!(count("content_block_start"), AnthropicSink::MAX_TOOL_BLOCKS);
+        assert_eq!(count("content_block_stop"), AnthropicSink::MAX_TOOL_BLOCKS);
+        assert_eq!(count("content_block_delta"), AnthropicSink::MAX_TOOL_BLOCKS);
+        assert!(!sse.contains(&format!("\"id\":\"t{}\"", total - 1)));
+        assert!(sse.contains("\"stop_reason\":\"tool_use\""));
+        assert_eq!(count("message_stop"), 1);
     }
 
     #[test]

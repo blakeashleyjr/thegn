@@ -122,10 +122,19 @@ async fn cached_opts_with(
     } else {
         let reference = reference.clone();
         let result = tokio::task::spawn_blocking(move || resolve(&reference, CONSUMER)).await?;
-        *cached = Some(CachedResolution {
-            key,
-            result: result.clone(),
-        });
+        // A busy or timed-out backend says nothing about the credential:
+        // memoizing it would disable MPD until the next config change.
+        if matches!(
+            result,
+            Err(SecretResolveFailure::Unavailable | SecretResolveFailure::OutcomeUnknown)
+        ) {
+            *cached = None;
+        } else {
+            *cached = Some(CachedResolution {
+                key,
+                result: result.clone(),
+            });
+        }
         result
     };
 
@@ -387,6 +396,53 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// Regression: a transient keyring failure (busy, or a timed-out read
+    /// whose outcome is unknown) was cached for the configuration's lifetime,
+    /// so MPD stayed refused even after the backend recovered.
+    #[tokio::test]
+    async fn transient_resolution_failures_are_retried_not_cached() {
+        for transient in [
+            SecretResolveFailure::Unavailable,
+            SecretResolveFailure::OutcomeUnknown,
+        ] {
+            let cache = ResolutionCache::new(None);
+            let mut cfg = MediaConfig {
+                backend: thegn_core::config::MediaBackendKind::Mpd,
+                ..MediaConfig::default()
+            };
+            cfg.mpd.password = Some("env:TG_MPD_TRANSIENT_TEST".into());
+            let first = cached_opts_with(&cfg, &cache, move |_, _| Err(transient))
+                .await
+                .unwrap();
+            assert!(matches!(first, Err(outcome) if outcome == transient));
+            let retried = cached_opts_with(&cfg, &cache, |_, _| {
+                Ok(Some("recovered-test-password".to_string()))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(retried.mpd_password.is_some(), "{transient}");
+        }
+
+        // A definitive refusal stays cached for the same configuration.
+        let cache = ResolutionCache::new(None);
+        let mut cfg = MediaConfig {
+            backend: thegn_core::config::MediaBackendKind::Mpd,
+            ..MediaConfig::default()
+        };
+        cfg.mpd.password = Some("env:TG_MPD_TRANSIENT_TEST".into());
+        let denied = cached_opts_with(&cfg, &cache, |_, _| Err(SecretResolveFailure::Denied))
+            .await
+            .unwrap();
+        assert!(matches!(denied, Err(SecretResolveFailure::Denied)));
+        let again = cached_opts_with(&cfg, &cache, |_, _| {
+            panic!("a denied credential must not be re-resolved")
+        })
+        .await
+        .unwrap();
+        assert!(matches!(again, Err(SecretResolveFailure::Denied)));
     }
 
     #[test]

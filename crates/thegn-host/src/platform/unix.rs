@@ -19,6 +19,17 @@ pub(crate) fn make_world_readable_for_test(path: &std::path::Path) -> io::Result
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
 }
 
+/// Columns of the terminal attached to stdout, when stdout is a terminal.
+#[cfg(feature = "iroh")]
+pub(crate) fn stdout_columns() -> Option<usize> {
+    // SAFETY: an all-zero `winsize` is a valid value of this plain C struct.
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: TIOCGWINSZ only writes a `winsize` into the live struct we pass;
+    // a non-terminal stdout makes it fail with ENOTTY and leaves `ws` untouched.
+    let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
+    (rc == 0 && ws.ws_col > 0).then_some(usize::from(ws.ws_col))
+}
+
 impl<R: std::io::Read + std::os::fd::AsRawFd> super::GatePipe for R {
     fn set_nonblocking(&self) -> io::Result<()> {
         // SAFETY: fcntl changes only the status flags on our owned pipe descriptor.
@@ -955,6 +966,7 @@ pub fn signal_pid(pid: u32, sig: super::ProcSignal) -> Result<(), String> {
 /// tools, so their `.cast` files must never be group/world readable. Existing
 /// paths are rejected so open readers of an old recording cannot observe new
 /// terminal output through the same inode.
+#[cfg(test)]
 pub fn create_private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
@@ -2478,7 +2490,10 @@ mod paste_image_process_tests {
         let elapsed = started.elapsed();
 
         assert!(outcome.success, "stderr: {}", outcome.stderr);
-        assert_eq!(outcome.stdout.trim(), "/remote/img.png");
+        assert_eq!(
+            String::from_utf8_lossy(&outcome.stdout).trim(),
+            "/remote/img.png"
+        );
         assert!(elapsed < Duration::from_secs(10), "elapsed: {elapsed:?}");
     }
 
@@ -2525,7 +2540,10 @@ mod paste_image_process_tests {
             !outcome.success,
             "a truncated remote file must not be pasted"
         );
-        assert!(outcome.stdout.trim().is_empty(), "no path on failure");
+        assert!(
+            String::from_utf8_lossy(&outcome.stdout).trim().is_empty(),
+            "no path on failure"
+        );
         assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), &payload[..3]);
     }
 }

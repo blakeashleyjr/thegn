@@ -431,7 +431,23 @@ fn git_input_with_pathspec_mode(
     input: Option<String>,
     disable_literal_pathspecs: bool,
 ) -> Result<Vec<u8>, Refusal> {
+    git_probe(root, args, input, disable_literal_pathspecs)
+        .map_err(|error| unsafe_reason(error.to_string()))
+}
+
+fn git_probe(
+    root: &Path,
+    args: &[&str],
+    input: Option<String>,
+    disable_literal_pathspecs: bool,
+) -> Result<Vec<u8>, crate::bounded_git_probe::ProbeError> {
     let mut command = util::git_cmd(root);
+    #[cfg(test)]
+    TEST_GIT_CALLS.with(|calls| {
+        calls
+            .borrow_mut()
+            .push(args.iter().map(|arg| (*arg).to_owned()).collect());
+    });
     #[cfg(test)]
     TEST_GIT_CONFIG.with(|config| {
         if let Some(path) = config.borrow().as_ref() {
@@ -460,7 +476,6 @@ fn git_input_with_pathspec_mode(
         command.env_remove("GIT_LITERAL_PATHSPECS");
     }
     crate::bounded_git_probe::capture(command, input, args.first().copied().unwrap_or("probe"))
-        .map_err(|error| unsafe_reason(error.to_string()))
 }
 
 fn text(root: &Path, args: &[&str]) -> Result<String, Refusal> {
@@ -698,24 +713,30 @@ fn clean_with_authority(
             )));
         }
     }
-    let flags = git(path, &["ls-files", "-v", "-z"])?;
-    if flags.split(|b| *b == 0).any(|entry| {
-        entry
-            .first()
-            .is_some_and(|b| *b == b'S' || b.is_ascii_lowercase())
-    }) {
-        return Err(unsafe_reason(
-            "skip-worktree/assume-unchanged entries make cleanliness unverified",
-        ));
-    }
-    let index = git(path, &["ls-files", "--stage", "-z"])?;
-    if index
-        .split(|b| *b == 0)
-        .any(|entry| entry.starts_with(b"160000 "))
-    {
-        return Err(unsafe_reason(
-            "submodule worktrees require explicit cleanup",
-        ));
+    // One index read answers both questions: `-v` prefixes each `--stage`
+    // record with its one-letter tag (`<tag> <mode> <oid> <stage>\t<path>`).
+    // Two separate `ls-files` children re-read the whole index on every one of
+    // the several cleanliness observations a single cleanup makes. The tag adds
+    // two bytes per record, so near the capture bound fall back to the two
+    // original probes rather than refuse an index that used to be admissible.
+    let combined = ["ls-files", "-v", "--stage", "-z"];
+    match git_probe(path, &combined, None, false) {
+        Ok(index) => {
+            let entries = || index.split(|b| *b == 0).filter(|entry| !entry.is_empty());
+            refuse_hidden_index_entries(entries().filter_map(|entry| entry.first().copied()))?;
+            refuse_gitlinks(entries().filter_map(|entry| entry.get(2..)))?;
+        }
+        Err(error) if error.kind() == crate::bounded_git_probe::ProbeErrorKind::OutputLimit => {
+            let flags = git(path, &["ls-files", "-v", "-z"])?;
+            refuse_hidden_index_entries(
+                flags
+                    .split(|b| *b == 0)
+                    .filter_map(|entry| entry.first().copied()),
+            )?;
+            let index = git(path, &["ls-files", "--stage", "-z"])?;
+            refuse_gitlinks(index.split(|b| *b == 0))?;
+        }
+        Err(error) => return Err(unsafe_reason(error.to_string())),
     }
     let status = git(
         path,
@@ -729,6 +750,31 @@ fn clean_with_authority(
         ],
     )?;
     observe_status_with_authority(status, path, authority)
+}
+
+fn refuse_hidden_index_entries(tags: impl IntoIterator<Item = u8>) -> Result<(), Refusal> {
+    if tags
+        .into_iter()
+        .any(|tag| tag == b'S' || tag.is_ascii_lowercase())
+    {
+        return Err(unsafe_reason(
+            "skip-worktree/assume-unchanged entries make cleanliness unverified",
+        ));
+    }
+    Ok(())
+}
+
+/// Each item is one `--stage` record without any `-v` tag prefix.
+fn refuse_gitlinks<'a>(records: impl IntoIterator<Item = &'a [u8]>) -> Result<(), Refusal> {
+    if records
+        .into_iter()
+        .any(|record| record.starts_with(b"160000 "))
+    {
+        return Err(unsafe_reason(
+            "submodule worktrees require explicit cleanup",
+        ));
+    }
+    Ok(())
 }
 
 fn seeded_file_matches(
@@ -1250,6 +1296,9 @@ mod tests;
 #[cfg(test)]
 thread_local! {
     static TEST_GIT_CONFIG: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    /// Argument vectors of every Git child this module spawned on this thread,
+    /// so tests can pin how many probes one observation costs.
+    static TEST_GIT_CALLS: std::cell::RefCell<Vec<Vec<String>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// An empty, absolute directory used as the default `cfg(test)` PATH so no test

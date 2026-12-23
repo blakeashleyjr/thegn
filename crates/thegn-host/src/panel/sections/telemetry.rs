@@ -4,7 +4,6 @@
 //! gutter, the per-core sparkrow, and humanized net rates.
 
 use thegn_core::pipeline_report::display_cell;
-use thegn_core::remote_health::HealthSource;
 use thegn_core::theme::Hue;
 use thegn_core::viz;
 use unicode_width::UnicodeWidthChar;
@@ -38,14 +37,14 @@ fn all_rows(ctx: &SectionCtx) -> Vec<PanelRow> {
         normal(ctx)
     };
     rows.extend(loop_block(ctx));
-    let key = focused_worktree_path(ctx);
-    let reading = key.and_then(|k| thegn_core::remote_health::global().reading(k));
-    rows.extend(remote_block(
-        ctx.cols,
-        ctx.deep(),
-        reading.as_ref(),
-        now_ms(),
-    ));
+    // Borrow the reading under the cache lock: this runs on every paint (and
+    // again for `row_count`), and a clone would copy the whole sample history.
+    if let Some(remote) = focused_worktree_path(ctx).and_then(|k| {
+        thegn_core::remote_health::global()
+            .with_reading(k, |r| remote_block(ctx.cols, ctx.deep(), Some(r), now_ms()))
+    }) {
+        rows.extend(remote);
+    }
     rows
 }
 

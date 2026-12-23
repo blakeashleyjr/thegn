@@ -20,6 +20,74 @@ fn peer_connection_shares_the_in_memory_state_store() {
 }
 
 #[test]
+fn read_only_handle_yields_a_read_only_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read-only-peer.db");
+    let writer = Db::open_at(&path).unwrap();
+    let reader = Db::open_read_only_wal_at(&path).unwrap().unwrap();
+
+    let peer = reader.open_peer().unwrap();
+    let error = peer
+        .conn()
+        .execute("CREATE TABLE peer_must_not_write(value TEXT)", [])
+        .expect_err("a peer of a read-only handle must not gain write access");
+    assert!(
+        matches!(
+            error,
+            rusqlite::Error::SqliteFailure(code, _)
+                if code.code == rusqlite::ErrorCode::ReadOnly
+        ),
+        "expected a read-only refusal, got {error}"
+    );
+    drop(writer);
+}
+
+#[test]
+fn immutable_read_only_handle_keeps_an_immutable_peer_without_sidecars() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("immutable-peer.db");
+    let writer = Connection::open(&path).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE marker(value TEXT NOT NULL);
+             INSERT INTO marker(value) VALUES ('checkpointed');
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+    drop(writer);
+    let wal = wal_sidecar(&path);
+    let shm = shm_sidecar(&path);
+    for sidecar in [&wal, &shm] {
+        if sidecar.exists() {
+            std::fs::remove_file(sidecar).unwrap();
+        }
+    }
+
+    let reader = Db::open_read_only_at(&path).unwrap().unwrap();
+    let peer = reader.open_peer().unwrap();
+    assert!(peer.conn().is_readonly("main").unwrap());
+    assert!(!wal.exists(), "immutable peer must not create a WAL sidecar");
+    assert!(!shm.exists(), "immutable peer must not create a SHM sidecar");
+    let error = peer
+        .conn()
+        .execute("CREATE TABLE peer_must_not_write(value TEXT)", [])
+        .expect_err("a peer of an immutable read-only handle must not gain write access");
+    assert!(
+        matches!(
+            error,
+            rusqlite::Error::SqliteFailure(code, _)
+                if code.code == rusqlite::ErrorCode::ReadOnly
+        ),
+        "expected a read-only refusal, got {error}"
+    );
+    assert!(!wal.exists(), "immutable peer must not create a WAL sidecar");
+    assert!(!shm.exists(), "immutable peer must not create a SHM sidecar");
+    drop(peer);
+    drop(reader);
+}
+
+#[test]
 fn current_version_open_rejects_lanes_without_attempt_uniqueness() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("missing-lane-key.db");
@@ -1171,6 +1239,118 @@ fn explicit_db_open_restricts_created_state_to_owner() {
     if let Some(mode) = crate::fsperm::mode_bits(&path).unwrap() {
         assert_eq!(mode, 0o600);
     }
+}
+
+#[test]
+fn tolerant_explicit_db_open_restricts_created_state_to_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("profile/state/thegn");
+    std::fs::create_dir_all(&state).unwrap();
+    let path = state.join("thegn.db");
+    #[cfg(unix)]
+    {
+        crate::fsperm::set_mode_for_test(&state, 0o755).unwrap();
+        std::fs::write(&path, b"").unwrap();
+        crate::fsperm::set_mode_for_test(&path, 0o644).unwrap();
+    }
+    drop(Db::open_at_allowing_older_build(&path).unwrap());
+
+    if let Some(mode) = crate::fsperm::mode_bits(&state).unwrap() {
+        assert_eq!(mode, 0o700);
+    }
+    if let Some(mode) = crate::fsperm::mode_bits(&path).unwrap() {
+        assert_eq!(mode, 0o600);
+    }
+}
+
+#[test]
+fn explicit_db_open_restricts_wal_and_shm_to_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile/state/thegn/thegn.db");
+    let writer = Db::open_at(&path).unwrap();
+    writer.set_ui_state("test", "key", "value").unwrap();
+    let wal = wal_sidecar(&path);
+    let shm = shm_sidecar(&path);
+    #[cfg(unix)]
+    {
+        assert!(wal.exists(), "live WAL sidecar must exist");
+        assert!(shm.exists(), "live SHM sidecar must exist");
+        for file in [&path, &wal, &shm] {
+            crate::fsperm::set_mode_for_test(file, 0o644).unwrap();
+        }
+    }
+
+    let db = Db::open_at(&path).unwrap();
+    db.set_ui_state("test", "key", "value-2").unwrap();
+    #[cfg(unix)]
+    {
+        assert!(wal.exists(), "live WAL sidecar must exist");
+        assert!(shm.exists(), "live SHM sidecar must exist");
+    }
+    for (label, file) in [
+        ("database", path.clone()),
+        ("wal", wal.clone()),
+        ("shm", shm.clone()),
+    ] {
+        if let Some(mode) = crate::fsperm::mode_bits(&file).unwrap() {
+            assert_eq!(mode, 0o600, "{label} mode");
+        }
+    }
+    drop(db);
+    drop(writer);
+}
+
+#[test]
+fn existing_write_and_compatible_opens_tighten_wide_database_files() {
+    let (_dir, path) = compatible_v66_fixture();
+    #[cfg(unix)]
+    crate::fsperm::set_mode_for_test(&path, 0o644).unwrap();
+    let existing = Db::open_existing_write_at(&path).unwrap().unwrap();
+    if let Some(mode) = crate::fsperm::mode_bits(&path).unwrap() {
+        assert_eq!(mode, 0o600, "existing write open database mode");
+    }
+    drop(existing);
+    #[cfg(unix)]
+    crate::fsperm::set_mode_for_test(&path, 0o644).unwrap();
+    let compatible = Db::open_compatible_at(&path, SchemaOperation::LandLifecycleBookkeeping)
+        .unwrap()
+        .unwrap();
+    if let Some(mode) = crate::fsperm::mode_bits(&path).unwrap() {
+        assert_eq!(mode, 0o600, "read-write compatible open database mode");
+    }
+    drop(compatible);
+}
+
+#[test]
+fn schema_lock_is_owner_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("thegn.db");
+    let lock_path = schema_lock_path(&database);
+    #[cfg(unix)]
+    {
+        std::fs::write(&lock_path, b"").unwrap();
+        crate::fsperm::set_mode_for_test(&lock_path, 0o644).unwrap();
+    }
+    let lock = open_schema_lock(&database).unwrap();
+
+    if let Some(mode) = crate::fsperm::mode_bits(&lock_path).unwrap() {
+        assert_eq!(mode, 0o600);
+    }
+    drop(lock);
+}
+
+#[cfg(unix)]
+#[test]
+fn schema_lock_refuses_a_planted_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("thegn.db");
+    let victim = dir.path().join("victim");
+    std::fs::write(&victim, b"keep").unwrap();
+    std::os::unix::fs::symlink(&victim, schema_lock_path(&database)).unwrap();
+
+    let error = open_schema_lock(&database).unwrap_err();
+    assert!(error.to_string().contains("schema lease"), "{error:#}");
+    assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
 }
 
 #[test]
@@ -3901,6 +4081,81 @@ fn mark_notifications_read_for_worktree_is_scoped_to_that_path() {
     let unread = db.get_unread_notifications().unwrap();
     assert_eq!(unread.len(), 1);
     assert_eq!(unread[0].worktree_path, "/wt/b");
+}
+
+fn count_commits(db: &mut Db) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let commits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&commits);
+    db.conn_mut()
+        .commit_hook(Some(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            false
+        }))
+        .unwrap();
+    commits
+}
+
+#[test]
+fn ack_attention_many_acks_and_retires_every_target_in_one_commit() {
+    use std::sync::atomic::Ordering;
+    let mut db = db();
+    for (path, session) in [("/wt/a", "sa"), ("/wt/b", "sb"), ("/wt/c", "sc")] {
+        db.put_notification("test_failed", "", "n", path).unwrap();
+        db.put_session_attention(&hand(session, path, "b", 100))
+            .unwrap();
+    }
+    let targets = vec![
+        ("/wt/a".to_string(), "\"x\"".to_string(), Some(1), 1u64),
+        ("/wt/b".to_string(), "\"x\"".to_string(), Some(2), 1u64),
+    ];
+    let commits = count_commits(&mut db);
+    db.ack_attention_many(&targets).unwrap();
+    assert_eq!(
+        commits.load(Ordering::SeqCst),
+        1,
+        "the whole batch commits once, not once per row"
+    );
+    assert_eq!(db.list_attention_acks().unwrap().len(), 2);
+    let unread = db.get_unread_notifications().unwrap();
+    assert_eq!(unread.len(), 1);
+    assert_eq!(unread[0].worktree_path, "/wt/c");
+    let hands: Vec<String> = db
+        .list_session_attention()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.session)
+        .collect();
+    assert_eq!(hands, vec!["sc"], "only the untargeted hand stays up");
+}
+
+#[test]
+fn mark_notifications_read_many_marks_only_the_given_ids_in_one_commit() {
+    use std::sync::atomic::Ordering;
+    let mut db = db();
+    for (msg, path) in [("a", "/wt/a"), ("b", "/wt/b"), ("c", "/wt/c")] {
+        db.put_notification("test_failed", "", msg, path).unwrap();
+    }
+    let all = db.get_unread_notifications().unwrap();
+    assert_eq!(all.len(), 3);
+    let keep = all
+        .iter()
+        .find(|n| n.worktree_path == "/wt/c")
+        .map(|n| n.id)
+        .unwrap();
+    let dismiss: Vec<i64> = all.iter().filter(|n| n.id != keep).map(|n| n.id).collect();
+    assert_eq!(dismiss.len(), 2);
+    let commits = count_commits(&mut db);
+    db.mark_notifications_read_many(&dismiss).unwrap();
+    assert_eq!(
+        commits.load(Ordering::SeqCst),
+        1,
+        "the whole batch commits once, not once per id"
+    );
+    let unread = db.get_unread_notifications().unwrap();
+    assert_eq!(unread.len(), 1);
+    assert_eq!(unread[0].id, keep);
 }
 
 #[test]
@@ -7660,6 +7915,66 @@ fn is_transient_lock_classifies_busy_and_locked() {
     assert!(!is_transient_lock(&anyhow::anyhow!("disk I/O error")));
     assert!(is_transient_lock(&busy.context("wrapped read")));
 }
+/// Capture `thegn::db` warnings emitted while `f` runs.
+fn capture_db_warnings<R>(f: impl FnOnce() -> R) -> (R, String) {
+    #[derive(Clone)]
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = Capture(buf.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let out = tracing::subscriber::with_default(subscriber, f);
+    let log = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    (out, log)
+}
+
+#[test]
+fn undecodable_notification_rows_are_logged_not_silently_dropped() {
+    // THE-3458: a legacy/hand-edited row whose INTEGER column holds text (or
+    // whose TEXT column holds a blob) used to vanish from the inbox, unread
+    // feed and badge counts with nothing logged.
+    let db = db();
+    db.put_notification("status_changed", "good", "m", "/wt-good")
+        .unwrap();
+    db.put_notification("status_changed", "bad", "m", "/wt-bad")
+        .unwrap();
+    db.conn()
+        .execute(
+            "UPDATE notifications SET created_at_ms='not-a-number', worktree_path=X'00ff' \
+             WHERE issue_id='bad'",
+            [],
+        )
+        .unwrap();
+
+    let (list, log) = capture_db_warnings(|| db.get_unread_notifications());
+    assert!(list.is_err(), "an undecodable row must surface as an error");
+    assert!(
+        log.contains("thegn::db") && log.contains("failed to decode"),
+        "undecodable list row must be logged: {log}"
+    );
+
+    let (counts, log) = capture_db_warnings(|| {
+        db.get_unread_counts_by_worktree(&["status_changed"])
+    });
+    assert!(counts.is_err(), "an undecodable count row must surface as an error");
+    assert!(
+        log.contains("thegn::db") && log.contains("unread_counts"),
+        "undecodable count row must be logged: {log}"
+    );
+}
 
 #[test]
 fn recent_repos_propagates_row_errors() {
@@ -7694,4 +8009,204 @@ fn live_handles_count_until_dropped() {
     let db = Db::open_memory().unwrap();
     assert!(live_db_handles() >= 1);
     drop(db);
+}
+/// The startup prune runs inside the first open of a process, so it must not
+/// wait out the busy timeout behind another connection's write lock. Before
+/// it was one non-waiting transaction, each of its statements waited the full
+/// timeout in turn.
+#[test]
+fn startup_prune_does_not_wait_for_a_held_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prune.db");
+    let busy_timeout = std::time::Duration::from_millis(3000);
+    let db = Db::open_at_with_busy_timeout(&path, busy_timeout).unwrap();
+    let stale = db
+        .put_notification("status_changed", "THE-1", "old", "/wt")
+        .unwrap();
+    db.conn()
+        .execute(
+            "UPDATE notifications SET read=1, created_at_ms=1 WHERE id=?1",
+            params![stale],
+        )
+        .unwrap();
+    let count = |db: &Db| -> i64 {
+        db.conn()
+            .query_row("SELECT COUNT(*) FROM notifications", [], |row| row.get(0))
+            .unwrap()
+    };
+
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(
+        db.startup_prune(),
+        0,
+        "a skipped prune deletes nothing and reports no deletions"
+    );
+    let waited = started.elapsed();
+    assert!(
+        waited < busy_timeout / 2,
+        "startup prune waited {waited:?} behind another writer"
+    );
+    assert_eq!(count(&db), 1, "a skipped prune must not delete anything");
+    let restored: i64 = db
+        .conn()
+        .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(restored, 3000, "the connection keeps its busy timeout");
+
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(
+        db.startup_prune(),
+        1,
+        "the prune reports each notification it commits"
+    );
+    assert_eq!(count(&db), 0, "the prune runs once the lock is free");
+}
+
+#[cfg(unix)]
+fn non_utf8_state_path(name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"state-\xff\xfe"));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join(name);
+    assert!(path.to_str().is_none(), "fixture must be non-UTF-8");
+    (root, path)
+}
+
+#[cfg(unix)]
+#[test]
+fn file_path_and_peer_survive_a_non_utf8_state_directory() {
+    let (_root, path) = non_utf8_state_path("thegn.db");
+    let db = Db::open_at(&path).unwrap();
+    db.set_ui_state("peer_probe", "/wt/p", "x").unwrap();
+
+    let reported = db
+        .file_path()
+        .expect("a file-backed database must report its path");
+    assert_eq!(
+        std::fs::canonicalize(&reported).unwrap(),
+        std::fs::canonicalize(&path).unwrap()
+    );
+    let peer = db.open_peer().expect("a peer must open on the same file");
+    assert_eq!(
+        peer.get_ui_state("peer_probe", "/wt/p").unwrap(),
+        Some("x".into())
+    );
+    assert_eq!(Db::open_memory().unwrap().file_path(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn file_path_and_peer_ignore_a_shadowing_pragma_database_list_table() {
+    let (_root, path) = non_utf8_state_path("shadow.db");
+    let original = Db::open_at(&path).unwrap();
+    original
+        .set_ui_state("shadow_probe", "/wt/p", "original")
+        .unwrap();
+    drop(original);
+
+    let decoy_dir = tempfile::tempdir().unwrap();
+    let decoy_path = decoy_dir.path().join("decoy.db");
+    let decoy = Db::open_at(&decoy_path).unwrap();
+    decoy
+        .set_ui_state("shadow_probe", "/wt/p", "decoy")
+        .unwrap();
+    drop(decoy);
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE pragma_database_list (name TEXT, file TEXT)")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO pragma_database_list (name, file) VALUES ('main', ?1)",
+        rusqlite::params![decoy_path.to_str().unwrap()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let db = Db::open_existing_write_at(&path).unwrap().unwrap();
+    let reported = db
+        .file_path()
+        .expect("a file-backed database must report its path");
+    assert_eq!(
+        std::fs::canonicalize(&reported).unwrap(),
+        std::fs::canonicalize(&path).unwrap()
+    );
+    let peer = db.open_peer().expect("a peer must open on the same file");
+    assert_eq!(
+        peer.get_ui_state("shadow_probe", "/wt/p").unwrap(),
+        Some("original".into())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn file_path_and_peer_survive_a_utf16_database_at_a_non_utf8_path() {
+    let (_root, path) = non_utf8_state_path("utf16.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA encoding = 'UTF-16le';
+             CREATE TABLE ui_state (
+               scope TEXT NOT NULL,
+               key   TEXT NOT NULL,
+               value TEXT,
+               PRIMARY KEY (scope, key)
+             );
+             PRAGMA user_version = {SCHEMA_VERSION};"
+        ))
+        .unwrap();
+        let encoding: String = conn
+            .query_row("PRAGMA encoding", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(encoding, "UTF-16le");
+    }
+
+    let db = Db::open_existing_write_at(&path).unwrap().unwrap();
+    db.set_ui_state("utf16_probe", "/wt/p", "utf16").unwrap();
+    let reported = db
+        .file_path()
+        .expect("a file-backed database must report its path");
+    assert_eq!(
+        std::fs::canonicalize(&reported).unwrap(),
+        std::fs::canonicalize(&path).unwrap()
+    );
+    let peer = db.open_peer().expect("a peer must open on the same file");
+    assert_eq!(
+        peer.get_ui_state("utf16_probe", "/wt/p").unwrap(),
+        Some("utf16".into())
+    );
+}
+
+#[test]
+fn write_and_compatible_opens_distinguish_absence_from_a_non_file_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let absent = dir.path().join("absent.db");
+    assert!(Db::open_existing_write_at(&absent).unwrap().is_none());
+    assert!(
+        Db::open_compatible_at(&absent, SchemaOperation::LandRemoteTargetGuard)
+            .unwrap()
+            .is_none()
+    );
+
+    let wrong_type = dir.path().join("thegn.db");
+    std::fs::create_dir(&wrong_type).unwrap();
+    let error = match Db::open_existing_write_at(&wrong_type) {
+        Ok(_) => panic!("a directory at the database path must be rejected"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("not a regular file"), "{error}");
+    let error = match Db::open_compatible_at(&wrong_type, SchemaOperation::LandRemoteTargetGuard) {
+        Ok(_) => panic!("a directory at the database path must be rejected"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("not a regular file"), "{error}");
+    assert!(
+        !schema_lock_path(&wrong_type).exists(),
+        "a refused open must not leave a schema lease file"
+    );
 }

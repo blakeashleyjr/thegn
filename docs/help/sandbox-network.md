@@ -91,7 +91,10 @@ configuration. An unlabelled sidecar from before this check counts as changed.
 
 A WireGuard or OpenVPN `config_path` containing `:` is refused when the
 tunnel is planned: container bind mounts are colon-separated, so such a path
-cannot be mounted. Rename or move the file.
+cannot be mounted. Rename or move the file. Give an absolute path, a path
+starting with `~/`, or an explicit relative path starting with `.` (such as
+`./dev.ovpn`); a bare relative name like `wg0.conf` is refused because the
+runtime would read it as a named volume.
 
 Separately, `[network]` auto-detects when the machine is offline and
 pauses remote refreshes rather than hammering unreachable endpoints;

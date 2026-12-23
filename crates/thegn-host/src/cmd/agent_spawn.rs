@@ -528,7 +528,7 @@ pub(crate) fn sandbox_launch_warning(harness: &str, tail: &str) -> Option<&'stat
         }
         let item = &event["item"];
         if item["type"] != "command_execution"
-            || !item["exit_code"].as_i64().is_some_and(|code| code != 0)
+            || item["exit_code"].as_i64().is_none_or(|code| code == 0)
             || !item["aggregated_output"]
                 .as_str()
                 .is_some_and(|output| output.contains(CODEX_BWRAP_BOOTSTRAP_DIAGNOSTIC))
@@ -1422,11 +1422,13 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         None
     };
     // Fly / machine0: a started machine bills until stopped, so once the run
-    // has exited (and after `--pull`) park it, unless `--keep-running` or
-    // another live session still uses the worktree. A failure never changes
-    // the agent's exit code.
+    // has exited (and after a completed `--pull`) park it, unless
+    // `--keep-running` or another live session still uses the worktree. A
+    // failed pull leaves the safety pull to `stop_after_run` (and refuses the
+    // stop if it still fails). A failure never changes the agent's exit code.
+    let pull_completed = pull_completed_for_stop(pull_outcome.as_ref());
     let stop_outcome = if matches!(status, WaitStatus::Exited(_)) && !keep_running {
-        stop_after_run(cfg, &client, &wt, &info.id, pull).await
+        stop_after_run(cfg, &client, &wt, &info.id, pull_completed).await
     } else {
         None
     };
@@ -1575,6 +1577,13 @@ pub(crate) fn pull_result(res: Result<Option<String>>) -> PullOutcome {
             error: Some(format!("{e:#}")),
         },
     }
+}
+
+/// Whether the run's `--pull` already completed successfully, so the pre-stop
+/// pull can be skipped. A missing or failed pull means the stop must pull
+/// first (or refuse to park the sandbox).
+fn pull_completed_for_stop(pull_outcome: Option<&PullOutcome>) -> bool {
+    pull_outcome.is_some_and(|outcome| outcome.ok)
 }
 
 /// Whether `env down --stop` can park this kind: mirrors
@@ -2322,8 +2331,9 @@ mod tests {
         emit_wait_failure, env_choice, exit_hint, exited_session_observation, fallback_json,
         local_fallback_env, model_credentials_required, other_live_sessions, output_tail,
         pane_refused_outcome, pin_env_for_run, process_exit_code, progress_line,
-        project_wait_result_warning, provider_sandbox_summary, pull_result, quota_retry_gate,
-        refusal_evidence, remembered_consent, run_harness, sandbox_launch_warning,
+        project_wait_result_warning, provider_sandbox_summary, pull_completed_for_stop, pull_result,
+        quota_retry_gate, refusal_evidence, remembered_consent, run_harness,
+        sandbox_launch_warning,
         should_stop_after_run, ssh_cli_preflight_error, stop_result, strip_ansi, tail_lines,
         tracked_exit_status, wait_deadline, wait_failure_json,
     };
@@ -3900,6 +3910,20 @@ mod tests {
             serde_json::json!({"ok": false, "ref": null, "error": "boom"})
         );
         assert_eq!(bad.line(), "[agent run: pull failed: boom]");
+    }
+
+    #[test]
+    fn stop_skips_its_safety_pull_only_after_a_successful_pull() {
+        assert!(!pull_completed_for_stop(None));
+        let failed = pull_result(Err(anyhow::anyhow!("boom")));
+        assert!(
+            !pull_completed_for_stop(Some(&failed)),
+            "a failed --pull must not let the stop skip its safety pull"
+        );
+        let nothing = pull_result(Ok(None));
+        assert!(pull_completed_for_stop(Some(&nothing)));
+        let ok = pull_result(Ok(Some("up to date".into())));
+        assert!(pull_completed_for_stop(Some(&ok)));
     }
 
     /// b162 D5: which kinds `agent run --wait` stops after the exit.
