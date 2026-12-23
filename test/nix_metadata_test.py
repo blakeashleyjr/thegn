@@ -15,6 +15,31 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SPDX_TO_NIX = {"MIT": "mit", "Apache-2.0": "asl20"}
 LICENSE_FILES = {"LICENSE-MIT", "LICENSE-APACHE"}
+RAW_STRING = re.compile(r'(?:br|r)(#*)"')
+# A char literal, never a lifetime: exactly one (possibly escaped) char, then `'`.
+CHAR_LITERAL = re.compile(r"'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^\\'\n])'")
+# `#[cfg(test)]` or `#[cfg(all(test, ...))]`, further attributes, then `mod name`.
+CFG_TEST_MOD = (
+    r"#\[cfg\((?:test|all\(test\b[^\]]*\))\)\]\s*"
+    r"(?P<attributes>(?:#\[[^\]]*\]\s*)*)"
+    r"(?:pub(?:\([^)]*\))?\s+)?mod\s+(?P<name>\w+)\s*"
+)
+CFG_TEST_MOD_FILE = re.compile(CFG_TEST_MOD + ";")
+CFG_TEST_MOD_INLINE = re.compile(CFG_TEST_MOD + r"\{")
+PATH_ATTRIBUTE = re.compile(r'#\[path\s*=\s*"([^"]+)"\s*\]')
+# Package roots that cargo or nix uses without a Rust `include_*!`. Every other root
+# must be included by shipped code, or it only churns the package hash.
+NON_INCLUDE_ROOTS = {
+    ".cargo",
+    "Cargo.lock",
+    "Cargo.toml",
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
+    "crates",
+    "nix/batteries.nix",
+    "vendor/alacritty_terminal",
+    "vendor/termwiz",
+}
 RELEASE_TEMPLATES = {
     "nfpm.yaml.tmpl": ("packaging/nfpm.yaml.tmpl", "@@VERSION@@", "MIT OR Apache-2.0"),
     "scoop/thegn.json.tmpl": ("packaging/scoop/thegn.json.tmpl", "@@VERSION@@", "MIT OR Apache-2.0"),
@@ -53,7 +78,7 @@ def block_after(source: str, marker: str) -> str | None:
 
 
 def mask_rust_comments_and_strings(source: str) -> str:
-    """Replace Rust comments and string literals with spaces, preserving offsets."""
+    """Replace Rust comments, string and char literals with spaces, preserving offsets."""
     masked = list(source)
     index = 0
     while index < len(source):
@@ -73,10 +98,10 @@ def mask_rust_comments_and_strings(source: str) -> str:
                 else:
                     end += 1
         else:
-            raw = re.match(r"(?:br|r)(#*)\"", source[index:])
+            raw = RAW_STRING.match(source, index)
             if raw:
                 terminator = '"' + raw.group(1)
-                found = source.find(terminator, index + raw.end())
+                found = source.find(terminator, raw.end())
                 end = len(source) if found < 0 else found + len(terminator)
             elif source.startswith('b"', index) or source[index] == '"':
                 quote = index + 1 if source.startswith('b"', index) else index
@@ -91,6 +116,9 @@ def mask_rust_comments_and_strings(source: str) -> str:
                         escaped = True
                     elif char == '"':
                         break
+            elif char_literal := CHAR_LITERAL.match(source, index):
+                # `'"'` must not open a string, nor `'{'` a block.
+                end = char_literal.end()
             else:
                 index += 1
                 continue
@@ -122,10 +150,10 @@ def strip_rust_comments(source: str) -> str:
                 else:
                     end += 1
         else:
-            raw = re.match(r"(?:br|r)(#*)\"", source[index:])
+            raw = RAW_STRING.match(source, index)
             if raw:
                 terminator = '"' + raw.group(1)
-                found = source.find(terminator, index + raw.end())
+                found = source.find(terminator, raw.end())
                 index = len(source) if found < 0 else found + len(terminator)
                 continue
             if source.startswith('b"', index) or source[index] == '"':
@@ -177,10 +205,10 @@ def rust_macro_arguments(source: str, macro_match: re.Match[str]) -> str | None:
                 else:
                     index += 1
             continue
-        raw = re.match(r"(?:br|r)(#*)\"", source[index:])
+        raw = RAW_STRING.match(source, index)
         if raw:
             terminator = '"' + raw.group(1)
-            found = source.find(terminator, index + raw.end())
+            found = source.find(terminator, raw.end())
             index = len(source) if found < 0 else found + len(terminator)
             continue
         if source.startswith('b"', index) or source[index] == '"':
@@ -230,21 +258,91 @@ def manifest_dir_for(source_path: str) -> str | None:
     return None
 
 
+def nix_string_list(source: str, name: str) -> set[str] | None:
+    """Return the quoted entries of `name = [ ... ];`, or None when it is missing."""
+    found = re.search(rf"\b{name}\s*=\s*\[(.*?)\];", source, re.DOTALL)
+    return set(re.findall(r'"([^"]+)"', found.group(1))) if found else None
+
+
+def under_any(target: str, roots: set[str]) -> bool:
+    return any(target == item or target.startswith(item + "/") for item in roots)
+
+
+def test_only_files(rust_texts: dict[str, str], masked_sources: dict[str, str]) -> set[str]:
+    """Return the Rust files (repo-relative) that only `cargo test`/`--all-targets` compiles."""
+    module_files: set[str] = set()
+    test_modules: list[str] = []
+    for source_path, code in masked_sources.items():
+        parent, _, filename = source_path.rpartition("/")
+        stem = filename.removesuffix(".rs")
+        directory = parent if stem in {"lib", "main", "mod"} else f"{parent}/{stem}"
+        for module in CFG_TEST_MOD_FILE.finditer(code):
+            # The mask blanked the `#[path = "..."]` literal, so read the original text.
+            attributes = rust_texts[source_path][slice(*module.span("attributes"))]
+            if path := PATH_ATTRIBUTE.search(attributes):
+                module_files.add(posixpath.normpath(posixpath.join(parent, path.group(1))))
+            else:
+                test_modules.append(f"{directory}/{module.group('name')}")
+    module_files |= {f"{module}.rs" for module in test_modules}
+    module_dirs = set(test_modules)
+    return {
+        source_path
+        for source_path in masked_sources
+        # Cargo's own test targets sit directly below crates/<name>/ or vendor/<name>/.
+        if source_path.split("/")[2] in {"tests", "benches", "examples"}
+        or source_path in module_files
+        or under_any(source_path, module_dirs)
+    }
+
+
+def test_spans(code: str) -> list[tuple[int, int]]:
+    """Return the offsets of each inline `#[cfg(test)] mod x { ... }` in masked code."""
+    spans: list[tuple[int, int]] = []
+    for module in CFG_TEST_MOD_INLINE.finditer(code):
+        depth = 1
+        end = module.end()
+        for brace in re.compile(r"[{}]").finditer(code, module.end()):
+            depth += 1 if brace.group() == "{" else -1
+            if depth == 0:
+                end = brace.end()
+                break
+        # An unbalanced module yields an empty body, so its includes count as shipped.
+        spans.append((module.start(), end))
+    return spans
+
+
 def validate_include_source_roots(root: Path) -> list[str]:
-    """Ensure external Rust compile-time includes are present in nix/source.nix."""
+    """Check external Rust compile-time includes against the lists in nix/source.nix.
+
+    Shipped code may only include paths under `roots`. An include reached only from
+    `#[cfg(test)]` code belongs in `testRoots`, so it stays out of the package hash.
+    """
     source = (root / "nix/source.nix").read_text()
     active_source = re.sub(r"(?m)#.*$", "", source)
-    roots_match = re.search(r"roots\s*=\s*\[(.*?)\];", active_source, re.DOTALL)
-    allowed = set(re.findall(r'"([^\"]+)"', roots_match.group(1))) if roots_match else set()
+    roots = nix_string_list(active_source, "roots")
+    allowed = roots or set()
+    test_allowed = nix_string_list(active_source, "testRoots") or set()
     problems: list[str] = []
-    if roots_match is None:
+    if roots is None:
         problems.append("nix/source.nix has no readable roots list")
+    for both in sorted(allowed & test_allowed):
+        problems.append(f"nix/source.nix lists {both} in both roots and testRoots")
     rust_sources = [*root.glob("crates/**/*.rs"), *root.glob("vendor/**/*.rs")]
-    for rust_file in rust_sources:
-        source_path = rust_file.relative_to(root).as_posix()
-        rust_text = rust_file.read_text(errors="replace")
-        code = mask_rust_comments_and_strings(rust_text)
-        pattern = re.compile(r"include_(?:str|bytes)\s*!\s*([\(\[\{])")
+    rust_texts = {
+        rust_file.relative_to(root).as_posix(): rust_file.read_text(errors="replace")
+        for rust_file in rust_sources
+    }
+    masked_sources = {
+        source_path: mask_rust_comments_and_strings(rust_text)
+        for source_path, rust_text in rust_texts.items()
+    }
+    test_files = test_only_files(rust_texts, masked_sources)
+    # (external target, whether only test code includes it there)
+    includes: list[tuple[str, bool]] = []
+    pattern = re.compile(r"include_(?:str|bytes)\s*!\s*([\(\[\{])")
+    for source_path, rust_text in rust_texts.items():
+        code = masked_sources[source_path]
+        spans = test_spans(code)
         for include in pattern.finditer(code):
             argument = rust_macro_arguments(rust_text, include)
             if argument is None:
@@ -275,14 +373,31 @@ def validate_include_source_roots(root: Path) -> list[str]:
                 continue
             if target.startswith("crates/"):
                 continue
-            if not any(
-                target == allowed_root or target.startswith(allowed_root + "/")
-                for allowed_root in allowed
-            ):
+            is_test = source_path in test_files or any(
+                start <= include.start() < end for start, end in spans
+            )
+            includes.append((target, is_test))
+            if under_any(target, allowed) or (is_test and under_any(target, test_allowed)):
+                continue
+            if is_test:
+                problems.append(
+                    f"{source_path} includes external path {target} from test code, which "
+                    "nix/source.nix allowlists in neither roots nor testRoots"
+                )
+            else:
                 problems.append(
                     f"{source_path} includes external path {target}, which nix/source.nix "
                     "does not allowlist"
                 )
+    for item in sorted(allowed - NON_INCLUDE_ROOTS):
+        users = [is_test for target, is_test in includes if under_any(target, {item})]
+        if not users:
+            problems.append(f"nix/source.nix root {item} is not included by any Rust source")
+        elif all(users):
+            problems.append(
+                f"nix/source.nix root {item} is referenced only from #[cfg(test)] code; "
+                "move it to testRoots"
+            )
     return problems
 
 
@@ -488,8 +603,7 @@ def validate_texts(
     ):
         problems.append("nix/package.nix version default does not read ../Cargo.toml")
 
-    roots = re.search(r"roots\s*=\s*\[(.*?)\];", source, re.DOTALL)
-    allowed = set(re.findall(r'"([^"]+)"', roots.group(1))) if roots else set()
+    allowed = nix_string_list(source, "roots") or set()
     for name in LICENSE_FILES:
         if name not in allowed:
             problems.append(f"nix/source.nix does not allowlist {name}")
@@ -716,6 +830,77 @@ def include_source_roots_fixture_problem() -> str | None:
         problems = validate_include_source_roots(fixture_root)
         if len(problems) != 1 or "unresolved compile-time include expression" not in problems[0]:
             return f"allowlisted literal or vendor concat include was rejected: {problems}"
+    return test_only_include_fixture_problem()
+
+
+def test_only_include_fixture_problem() -> str | None:
+    """Includes reached only from test code belong in testRoots, never in roots."""
+    with tempfile.TemporaryDirectory() as temp:
+        fixture_root = Path(temp)
+        source_file = fixture_root / "nix/source.nix"
+        source_file.parent.mkdir(parents=True)
+        lib_file = fixture_root / "crates/demo/src/lib.rs"
+        lib_file.parent.mkdir(parents=True)
+        # The char literals would unbalance the module's braces and strings if unmasked.
+        test_code = (
+            "#[cfg(test)]\nmod tests {\n"
+            "    const OPEN: char = '}';\n    const QUOTE: char = '\"';\n"
+            '    const X: &str = include_str!("../../../fixture.json");\n}\n'
+            "#[cfg(test)]\nmod ratchet;\n"
+            '#[cfg(all(test, unix))]\n#[path = "elsewhere/moved_tests.rs"]\nmod moved;\n'
+        )
+        lib_file.write_text(test_code)
+        (lib_file.parent / "ratchet.rs").write_text(
+            'const X: &str = include_str!("../../../ratchet.txt");\n'
+        )
+        moved = lib_file.parent / "elsewhere/moved_tests.rs"
+        moved.parent.mkdir()
+        moved.write_text('const X: &str = include_str!("../../../../moved.json");\n')
+        integration = fixture_root / "crates/demo/tests/wire.rs"
+        integration.parent.mkdir()
+        integration.write_text('const X: &str = include_str!("../../../wire.json");\n')
+        targets = ("fixture.json", "ratchet.txt", "moved.json", "wire.json")
+        quoted = " ".join(f'"{target}"' for target in targets)
+
+        def check(roots: str, test_roots: str) -> list[str]:
+            # testRoots comes first: reading `roots` must not match inside its name.
+            source_file.write_text(f"testRoots = [ {test_roots} ];\nroots = [ {roots} ];\n")
+            return validate_include_source_roots(fixture_root)
+
+        def mismatch(problems: list[str], phrase: str) -> bool:
+            return len(problems) != len(targets) or not all(
+                any(target in item and phrase in item for item in problems)
+                for target in targets
+            )
+
+        problems = check(f'"crates" {quoted}', "")
+        if mismatch(problems, "is referenced only from #[cfg(test)] code"):
+            return f"test-only package root was not reported: {problems}"
+        problems = check('"crates"', quoted)
+        if problems:
+            return f"testRoots entry was rejected: {problems}"
+        problems = check('"crates"', "")
+        if mismatch(problems, "from test code, which nix/source.nix allowlists in neither"):
+            return f"unlisted test include was not reported: {problems}"
+        problems = check(f'"crates" {quoted}', quoted)
+        if not any("lists fixture.json in both roots and testRoots" in item for item in problems):
+            return f"root in both lists was not reported: {problems}"
+        problems = check('"crates" "unused.txt"', quoted)
+        if problems != ["nix/source.nix root unused.txt is not included by any Rust source"]:
+            return f"unreferenced package root was not reported: {problems}"
+
+        # Shipped code after the test module needs `roots`; testRoots is not enough.
+        lib_file.write_text(
+            test_code + 'const SHIPPED: &str = include_str!("../../../layout.txt");\n'
+        )
+        problems = check('"crates"', f'{quoted} "layout.txt"')
+        if len(problems) != 1 or not problems[0].endswith(
+            "includes external path layout.txt, which nix/source.nix does not allowlist"
+        ):
+            return f"shipped include listed only in testRoots was accepted: {problems}"
+        problems = check('"crates" "layout.txt"', quoted)
+        if problems:
+            return f"shipped include under roots was rejected: {problems}"
     return None
 
 
@@ -898,6 +1083,7 @@ def self_test() -> int:
         print(f"SELF-TEST FAIL: {fixture_problem}")
         return 1
     print("SELF-TEST OK: rejected external include missing from nix/source.nix roots")
+    print("SELF-TEST OK: rejected test-only include listed as a package root")
 
     cases = [fixture("1.0.0"), fixture("1.0.0-alpha.2")]
     for cargo, flake, package, source, files in cases:

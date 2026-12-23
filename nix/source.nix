@@ -21,7 +21,14 @@
 # If you add an `include_str!` that reaches outside `crates/`, add its path here
 # or the sandboxed build fails with a missing file. Prefer whole directories
 # over individual files so a new sibling doesn't silently break the build.
-{lib}: let
+#
+# An `include_*!` reached only from `#[cfg(test)]` code goes in `testRoots`, not
+# `roots` (test/nix_metadata_test.py enforces both).
+{
+  lib,
+  # Also keep `testRoots`, for checks that compile test code.
+  withTests ? false,
+}: let
   roots = [
     "Cargo.toml"
     "Cargo.lock"
@@ -37,24 +44,34 @@
     "docs/help"
     "docs/cli.md"
     "docs/api"
-    "docs/extending/plugin.md"
     "README.md"
-    "delivery/index.json"
-    "delivery/issues.json"
-    "examples/plugins"
-    "test/fixtures/automation/autopilot_issue_matched.json"
-    "test/network-dependency-ratchet.txt"
-    "test/surface-gaps-ratchet.txt"
+    "test/action-routes.tsv" # crates/thegn-proto/src/action_authz.rs include_str!
+    "test/mutating-verbs.tsv" # crates/thegn-svc/src/control/routes.rs include_str!
     "test/api-bypass-ratchet.txt"
     "test/frontend-db-ratchet.txt"
     "test/frontend-git-ratchet.txt"
     "test/cli-direct-connect-ratchet.txt"
     "test/gui-direct-io-ratchet.txt"
     "test/gui-route-literal-ratchet.txt"
-    "test/remote-zones-ratchet.txt"
-    "test/policy-const-ratchet.txt"
     "instance-layout.txt" # crates/thegn-core/src/instance.rs include_str!
   ];
+  # Read only by `#[cfg(test)]` code. The package build (doCheck = false) never
+  # compiles that code, so these stay OUT of the package hash: delivery/*.json
+  # alone changes hundreds of times a month. `checks.clippy` compiles
+  # --all-targets and opts in with `withTests = true`.
+  testRoots = [
+    "delivery/index.json"
+    "delivery/issues.json"
+    "docs/extending/plugin.md"
+    "docs/superpowers/specs/control-api.md"
+    "examples/plugins"
+    "test/fixtures/automation/autopilot_issue_matched.json"
+    "test/network-dependency-ratchet.txt"
+    "test/support" # `#[path]` test modules in thegn-svc and thegn-host
+    "test/surface-gaps-ratchet.txt"
+    "test/view-invalidation-ratchet.txt"
+  ];
+  allRoots = roots ++ lib.optionals withTests testRoots;
   # Keep a path when it IS an allowed root, lives under one, or is a parent on
   # the way to one — nix has to descend `docs/` to reach `docs/help`.
   keep = rel:
@@ -65,7 +82,7 @@
         || lib.hasPrefix (r + "/") rel
         || lib.hasPrefix (rel + "/") r
     )
-    roots;
+    allRoots;
 in
   root:
     lib.cleanSourceWith {

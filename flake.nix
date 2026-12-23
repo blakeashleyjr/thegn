@@ -176,6 +176,14 @@
       # Allowlisted build source — see nix/source.nix for why it is an
       # allowlist and what has to be on it.
       rootSrc = import ./nix/source.nix {inherit (pkgs) lib;} ./.;
+      # Package source plus the test-only include roots; only for checks that
+      # compile tests.
+      testSrc =
+        import ./nix/source.nix {
+          inherit (pkgs) lib;
+          withTests = true;
+        }
+        ./.;
       # The package source is just the filtered repo. This used to splice
       # private `apps/*` submodules in (local flake `self` sources carry only
       # gitlinks), which made the flake unevaluable for anyone without access to
@@ -982,6 +990,8 @@
           '';
         clippy = thegn.overrideAttrs (old: {
           pname = "thegn-clippy";
+          # --all-targets compiles test code, which embeds the test-only roots.
+          src = testSrc;
           nativeBuildInputs = (old.nativeBuildInputs or []) ++ [pkgs.clippy];
           buildPhase = "cargo clippy --all-targets --offline -- -D warnings";
           installPhase = "touch $out";
