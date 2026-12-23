@@ -648,6 +648,9 @@ pub enum Verb {
     BindingsList,
     /// Pin or clear a worktree's account, env bundle or identity binding.
     BindingsSet,
+    /// Apply one confirmed account or agent-access action (reconnect, replace
+    /// credential, disconnect, grant, revoke) through its configured owner.
+    ConnectionsAct,
     /// List the registered workspaces (the project switcher's rows).
     WorkspacesList,
     /// Register a git repository as a workspace.
@@ -678,6 +681,17 @@ pub enum Verb {
     /// Start one refresh pass over a repository's PR queue (talks to the forge;
     /// may request an auto-merge).
     PrQueueRefresh,
+    // --- service-owned shares and forwards (THE-3715) -------------------------
+    /// Start an ingress share the service supervises, so it stays up after
+    /// every client has gone. Exposes a worktree port outside the host.
+    SharesStart,
+    /// Stop service-supervised shares on a worktree (one port, or all).
+    SharesStop,
+    /// Bridge a sandbox port to a host port from the service, so the forward
+    /// outlives the client that asked for it.
+    ForwardsAdd,
+    /// Remove a service-supervised port forward.
+    ForwardsRemove,
 }
 
 impl Verb {
@@ -834,6 +848,7 @@ impl Verb {
         Verb::GitStageLines,
         Verb::BindingsList,
         Verb::BindingsSet,
+        Verb::ConnectionsAct,
         Verb::WorkspacesList,
         Verb::WorkspacesAdd,
         Verb::WorkspacesRemove,
@@ -846,15 +861,22 @@ impl Verb {
         Verb::InfoGet,
         Verb::PrQueueAdd,
         Verb::PrQueueRefresh,
+        Verb::SharesStart,
+        Verb::SharesStop,
+        Verb::ForwardsAdd,
+        Verb::ForwardsRemove,
     ];
 
-    /// Whether this verb produces a *stream* (pane output on attach, the event
-    /// feed) rather than a single request/response. Streaming verbs are not
-    /// dispatchable through the generic request spine that the MCP and plugin
-    /// `host.call` surfaces use — the plugin feed subscription bridges the event
-    /// stream separately.
+    /// Whether this verb produces a *stream* (pane output on attach, the
+    /// semantic layout stream, the event feed, or view topics) rather than a
+    /// single request/response. Streaming verbs are not dispatchable through
+    /// the generic request spine that the MCP and plugin `host.call` surfaces
+    /// use — the plugin feed subscription bridges the event stream separately.
     pub fn is_streaming(self) -> bool {
-        matches!(self, Verb::Attach | Verb::Events | Verb::ViewsSubscribe)
+        matches!(
+            self,
+            Verb::Attach | Verb::Events | Verb::SubscribeLayout | Verb::ViewsSubscribe
+        )
     }
 }
 
@@ -997,6 +1019,9 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::PoolTargetAdjust
         | Verb::NotifyMarkRead
         | Verb::NotifyMarkAllRead
+        // Stopping a share or a forward only withdraws exposure.
+        | Verb::SharesStop
+        | Verb::ForwardsRemove
         | Verb::ActionsInvoke
         // THE-2878: driving an agent-only cloud worker.
         | Verb::WorkersSpawn
@@ -1067,8 +1092,16 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::ApprovalsResolve
         // THE-2197: restarting automations is the operator's call alone.
         | Verb::AutomationsResume
+        // Publishing a worktree port (a public URL, or a host listener into a
+        // sandbox) is a change of exposure: the operator's call.
+        | Verb::SharesStart
+        | Verb::ForwardsAdd
         // b155 (6f): killing sessions is the operator's kill switch.
-        | Verb::AutomationsHalt => Scope::Admin,
+        | Verb::AutomationsHalt
+        // THE-2596: signing an account out and granting or revoking agent
+        // access to one are the operator's calls. No agent door may widen its
+        // own access, so these stay Admin like secret custody and approvals.
+        | Verb::ConnectionsAct => Scope::Admin,
         // THE-2878: operator authorization is checked at the approval
         // boundary; this is a write capability and remains unavailable to MCP.
         Verb::WorkersApprove => Scope::Write,
@@ -1407,6 +1440,27 @@ mod tests {
     }
 
     #[test]
+    fn control_api_scope_table_documents_merge_add_enqueue_and_drain() {
+        let row = include_str!("../../../docs/superpowers/specs/control-api.md")
+            .lines()
+            .find_map(|line| line.strip_prefix("| `merge_add` |"))
+            .and_then(|rest| rest.split('|').next())
+            .expect("control-api.md documents the merge_add scope")
+            .trim();
+        for verb in [Verb::MergeAdd, Verb::MergeDrain] {
+            assert_eq!(required_scope(verb), Scope::MergeAdd, "{verb:?}");
+        }
+        assert!(
+            row.contains("enqueue") && row.contains("drain"),
+            "merge_add scope row must name enqueue and drain: {row}"
+        );
+        assert!(
+            row.contains("route-to-host binding"),
+            "merge_add scope row must name the worktree binding for narrow tokens: {row}"
+        );
+    }
+
+    #[test]
     fn attach_scope_depends_on_the_observer_flag() {
         // An observer is a read-only view; an interactive attach keeps the
         // verb's table row, which is the ceiling the catalog advertises.
@@ -1543,6 +1597,8 @@ mod tests {
             NotifyMarkRead,
             NotifyMarkAllRead,
             ActionsInvoke,
+            SharesStop,
+            ForwardsRemove,
         ];
         let git = [
             SearchReplace,
@@ -1597,6 +1653,11 @@ mod tests {
             // Restarting automations is the operator's call (THE-2197).
             AutomationsResume,
             AutomationsHalt,
+            // Publishing a worktree port is the operator's call (THE-3715).
+            SharesStart,
+            ForwardsAdd,
+            // Account and agent-access controls are the operator's (THE-2596).
+            ConnectionsAct,
         ];
         for v in read {
             assert_eq!(required_scope(v), Scope::Read, "{v:?}");
@@ -1934,6 +1995,29 @@ mod tests {
             format!("thegn://pair?host=good&port=1&t={code}&secure=1&secure=1"),
         ] {
             assert!(PairingUrl::parse(&bad).is_none(), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn stream_routes_are_marked_streaming() {
+        for verb in [
+            Verb::Attach,
+            Verb::Events,
+            Verb::SubscribeLayout,
+            Verb::ViewsSubscribe,
+        ] {
+            assert!(
+                verb.is_streaming(),
+                "{verb:?} produces a stream and must be refused in-process"
+            );
+        }
+        for verb in [
+            Verb::Snapshot,
+            Verb::SessionModel,
+            Verb::Wait,
+            Verb::ListSessions,
+        ] {
+            assert!(!verb.is_streaming(), "{verb:?} is request/response");
         }
     }
 

@@ -90,8 +90,11 @@ impl StderrCapture {
         }
         if self.logged_in_window < STDERR_LOG_LINES_PER_WINDOW {
             self.logged_in_window += 1;
-            let line = framed_stderr_line(&self.partial, self.truncating);
-            tracing::debug!(target: "thegn::plugin", "stderr: {line}");
+            tracing::debug!(
+                target: "thegn::plugin",
+                "stderr: {}",
+                framed_stderr_line(&self.partial, self.truncating)
+            );
         } else {
             self.dropped_lines = self.dropped_lines.saturating_add(1);
             self.dropped_in_window = self.dropped_in_window.saturating_add(1);
@@ -117,11 +120,18 @@ impl StderrCapture {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static RENDERED_STDERR_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Render one captured stderr line for the host debug log. Control characters
 /// (C0, DEL, C1: ANSI/OSC escape introducers and the like) are escaped so a
 /// plugin cannot inject terminal sequences into a log viewer, and the byte
 /// budget applies to the rendered text, after lossy decoding and escaping.
 fn framed_stderr_line(bytes: &[u8], truncated: bool) -> String {
+    #[cfg(test)]
+    RENDERED_STDERR_LINES.with(|count| count.set(count.get().saturating_add(1)));
     let marked_limit = MAX_STDERR_LINE_BYTES - STDERR_TRUNCATION_MARKER.len();
     let mut line = String::with_capacity(MAX_STDERR_LINE_BYTES);
     let mut marked_cut = None;
@@ -367,7 +377,7 @@ async fn cleanup(
     lines: &mut Lines,
     stderr: &mut StderrCapture,
     callback: &impl Fn(SessionEvent),
-    reason: CloseReason,
+    mut reason: CloseReason,
 ) -> SessionOutcome {
     shared.close(reason, Instant::now() + CLOSE_BUDGET);
     shared.discard();
@@ -425,8 +435,19 @@ async fn cleanup(
             biased;
             _ = tokio::time::sleep_until(drain_until) => break,
             result = read(&mut process.stdout, &mut output, stdout_live) => match result {
-                Ok(0) => { stdout_live = false; if callbacks_live && lines.finish(callback).is_err() { callbacks_live = false; } }
-                Ok(len) => if callbacks_live && lines.feed(&output[..len], callback).is_err() { callbacks_live = false; },
+                Ok(0) => {
+                    stdout_live = false;
+                    if callbacks_live && lines.finish(callback).is_err() {
+                        callbacks_live = false;
+                        reason = CloseReason::CallbackPanic;
+                    }
+                }
+                Ok(len) => {
+                    if callbacks_live && lines.feed(&output[..len], callback).is_err() {
+                        callbacks_live = false;
+                        reason = CloseReason::CallbackPanic;
+                    }
+                }
                 Err(_) => stdout_live = false,
             },
             result = read(&mut process.stderr, &mut error, stderr_live) => match result {
@@ -535,8 +556,9 @@ impl Custody {
     fn finish(&mut self, outcome: SessionOutcome) {
         let process = self.process.take();
         if !outcome.settled()
-            && let Some(process) = process
+            && let Some(mut process) = process
         {
+            process.errors = outcome.errors.clone();
             *self.held.lock().unwrap_or_else(|e| e.into_inner()) = Some(HeldProcess {
                 process,
                 stderr: std::mem::replace(&mut self.stderr, StderrCapture::new()),
@@ -577,13 +599,13 @@ impl Drop for Custody {
 
 pub(super) async fn run(mut custody: Custody, callback: impl Fn(SessionEvent) + Send + Sync) {
     let shared = custody.shared.clone();
-    let routed = |event| {
-        if let SessionEvent::Response(response) = &event
-            && shared.route_response(response)
-        {
-            return;
+    let routed = |event| match event {
+        SessionEvent::Response(response) => {
+            if let Some(response) = shared.route_response(response) {
+                callback(SessionEvent::Response(response));
+            }
         }
-        callback(event);
+        event => callback(event),
     };
     let mut lines = Lines::new();
     let process = custody.process.as_mut().expect("owned process");
@@ -638,6 +660,67 @@ mod stderr_tests {
     use crate::plugin::session::{
         MAX_STDERR_LINE_BYTES, MAX_STDERR_TAIL_BYTES, STDERR_LOG_LINES_PER_WINDOW,
     };
+
+    #[test]
+    fn disabled_debug_logging_skips_stderr_rendering() {
+        let _guard = tracing::subscriber::set_default(tracing::subscriber::NoSubscriber::default());
+        let before = super::RENDERED_STDERR_LINES.with(|count| count.get());
+        let mut capture = StderrCapture::new();
+        for _ in 0..STDERR_LOG_LINES_PER_WINDOW {
+            capture.feed(b"hidden line\n");
+        }
+
+        assert_eq!(capture.lines, STDERR_LOG_LINES_PER_WINDOW);
+        assert_eq!(
+            super::RENDERED_STDERR_LINES.with(|count| count.get()),
+            before,
+            "disabled debug logging must not render stderr lines"
+        );
+    }
+
+    #[test]
+    fn field_filtered_subscriber_emits_enabled_stderr_events() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let capture = Capture::default();
+        let _keep_multi = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter("debug,thegn::plugin[{dropped}]=off")
+            .without_time()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+
+        let mut stderr = StderrCapture::new();
+        stderr.feed(b"red\x1b[31m\n");
+
+        let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("stderr: red\\u{1b}[31m"), "{output:?}");
+        assert!(!output.contains('\x1b'), "{output:?}");
+    }
 
     #[test]
     fn newline_free_flood_counts_every_byte_and_keeps_only_the_tail() {
@@ -750,5 +833,129 @@ mod stderr_tests {
             framed_stderr_line("plain ünïcode".as_bytes(), false),
             "plain ünïcode"
         );
+    }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::{
+        CloseReason, Custody, Lines, SessionEvent, SessionOutcome, StderrCapture, TreeGuarantee,
+        cleanup,
+    };
+    use crate::plugin::platform::Prepared;
+    use crate::plugin::session::admission::Shared;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    fn cleanup_reason_after_stdout(script: &str) -> CloseReason {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered = runtime.enter();
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut process = Prepared::new().unwrap().spawn(command).unwrap();
+        drop(entered);
+        let shared = Shared::new();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), process.leader.wait_ready())
+                .await
+                .unwrap()
+                .unwrap();
+            process.leader.reap().unwrap();
+            cleanup(
+                &mut process,
+                &shared,
+                &mut Lines::new(),
+                &mut StderrCapture::new(),
+                &|event| {
+                    if matches!(event, SessionEvent::Junk(_)) {
+                        panic!("fixture callback panic");
+                    }
+                },
+                CloseReason::ProcessExit,
+            )
+            .await
+            .reason
+        })
+    }
+
+    #[test]
+    fn callback_panic_while_draining_newline_frame_reports_callback_panic() {
+        if !cfg!(unix) {
+            return;
+        }
+        assert_eq!(
+            cleanup_reason_after_stdout(r"printf 'drained\n'"),
+            CloseReason::CallbackPanic
+        );
+    }
+
+    #[test]
+    fn callback_panic_on_eof_partial_frame_reports_callback_panic() {
+        if !cfg!(unix) {
+            return;
+        }
+        assert_eq!(
+            cleanup_reason_after_stdout(r"printf 'drained'"),
+            CloseReason::CallbackPanic
+        );
+    }
+
+    #[test]
+    fn unsettled_retry_retains_first_attempt_errors() {
+        if !cfg!(unix) {
+            return;
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered = runtime.enter();
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut process = Prepared::new().unwrap().spawn(command).unwrap();
+        drop(entered);
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), process.leader.wait_ready())
+                .await
+                .unwrap()
+                .unwrap();
+            process.leader.reap().unwrap();
+        });
+        let shared = Shared::new();
+        let held = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut custody = Custody::new(process, shared, held.clone());
+        custody.finish(SessionOutcome {
+            reason: CloseReason::Shutdown,
+            leader_reaped: false,
+            code: None,
+            pipes_settled: false,
+            tree: TreeGuarantee::Unproven,
+            termination_requested: true,
+            errors: vec!["first attempt error".into()],
+            stderr_tail: Vec::new(),
+            stderr_bytes: 0,
+            stderr_lines: 0,
+            stderr_dropped_lines: 0,
+            stderr_truncated_lines: 0,
+        });
+
+        let held = held.lock().unwrap();
+        let errors = &held
+            .as_ref()
+            .expect("unsettled custody retained")
+            .process
+            .errors;
+        assert_eq!(errors, &vec!["first attempt error".to_string()]);
     }
 }

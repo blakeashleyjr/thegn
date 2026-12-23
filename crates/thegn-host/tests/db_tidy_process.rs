@@ -259,6 +259,93 @@ fn vacuum_preview_preserves_expired_rows_that_writable_startup_would_prune() {
 }
 
 #[test]
+fn vacuum_reports_startup_pruned_notifications_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let state_home = temp.path().join("state-home");
+    let db_path = state_home.join("thegn/thegn.db");
+    drop(thegn_core::db::Db::open_at(&db_path).unwrap());
+    let writer = rusqlite::Connection::open(&db_path).unwrap();
+    writer
+        .execute(
+            "INSERT INTO notifications(kind, issue_id, message, created_at_ms, read, worktree_path)
+             VALUES('fixture', 'vacuum-startup', 'old read row', 1, 1, '')",
+            [],
+        )
+        .unwrap();
+    drop(writer);
+
+    let output = isolated_command(&state_home)
+        .args(["db", "vacuum", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "thegn db vacuum failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["pruned_notifications"], 1);
+    let reader = rusqlite::Connection::open(&db_path).unwrap();
+    let rows: i64 = reader
+        .query_row(
+            "SELECT count(*) FROM notifications WHERE issue_id='vacuum-startup'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[test]
+fn vacuum_reports_skipped_startup_prune_notifications_once() {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().unwrap();
+    let state_home = temp.path().join("state-home");
+    let db_path = state_home.join("thegn/thegn.db");
+    drop(thegn_core::db::Db::open_at(&db_path).unwrap());
+    let writer = rusqlite::Connection::open(&db_path).unwrap();
+    writer
+        .execute(
+            "INSERT INTO notifications(kind, issue_id, message, created_at_ms, read, worktree_path)
+             VALUES('fixture', 'vacuum-skipped', 'old read row', 1, 1, '')",
+            [],
+        )
+        .unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let child = isolated_command(&state_home)
+        .args(["db", "vacuum", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Hold the write lock across the child's startup prune, then release it
+    // before the manual vacuum's busy timeout so the manual prune deletes the
+    // row itself. The report must count that deletion once.
+    std::thread::sleep(Duration::from_millis(1500));
+    writer.execute_batch("ROLLBACK").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "thegn db vacuum failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["pruned_notifications"], 1);
+    let reader = rusqlite::Connection::open(&db_path).unwrap();
+    let rows: i64 = reader
+        .query_row(
+            "SELECT count(*) FROM notifications WHERE issue_id='vacuum-skipped'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[test]
 fn tidy_apply_waiting_on_maintenance_lease_leaves_state_unchanged() {
     use std::time::Duration;
 

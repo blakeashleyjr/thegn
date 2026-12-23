@@ -660,6 +660,83 @@ mod tests {
     }
 
     #[test]
+    fn review_cache_clears_legacy_anchors_after_overflowing_hunks() {
+        use crate::forge::model::{DiffFile, DiffHunk, DiffLine, DiffLineKind};
+
+        let db = Db::open_memory().unwrap();
+        let max = u64::MAX;
+        let snapshot = crate::review::PrReviewSnapshot {
+            worktree_key: "/wt/review".into(),
+            branch: "feature".into(),
+            pr_number: 27,
+            head_oid: "abc".into(),
+            diff: crate::forge::model::PrDiff {
+                files: vec![DiffFile {
+                    path: "src/lib.rs".into(),
+                    old_path: None,
+                    is_submodule: false,
+                    hunks: vec![
+                        DiffHunk {
+                            header: format!("@@ -1 +{max} @@"),
+                            lines: vec![
+                                DiffLine {
+                                    kind: DiffLineKind::Add,
+                                    text: "one".into(),
+                                    new_lineno: Some(max),
+                                    old_lineno: None,
+                                },
+                                DiffLine {
+                                    kind: DiffLineKind::Add,
+                                    text: "two".into(),
+                                    new_lineno: Some(0),
+                                    old_lineno: None,
+                                },
+                                DiffLine {
+                                    kind: DiffLineKind::Add,
+                                    text: "three".into(),
+                                    new_lineno: Some(1),
+                                    old_lineno: None,
+                                },
+                            ],
+                        },
+                        DiffHunk {
+                            header: "@@ -2 +2 @@".into(),
+                            lines: vec![DiffLine {
+                                kind: DiffLineKind::Add,
+                                text: "later".into(),
+                                new_lineno: Some(2),
+                                old_lineno: None,
+                            }],
+                        },
+                    ],
+                }],
+            },
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&snapshot).unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO pr_review_cache(worktree,branch,pr_number,head_oid,json,fetched_at)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                params!["/wt/review", "feature", 27_i64, "abc", json, 123_i64],
+            )
+            .unwrap();
+
+        let loaded = db.get_pr_review_cache("/wt/review").unwrap().unwrap();
+        let hunks = &loaded.diff.files[0].hunks;
+        assert_eq!(hunks[0].lines[0].new_lineno, Some(max));
+        assert_eq!(hunks[0].lines[1].old_lineno, None);
+        assert_eq!(hunks[0].lines[1].new_lineno, None);
+        assert_eq!(hunks[0].lines[2].old_lineno, None);
+        assert_eq!(hunks[0].lines[2].new_lineno, None);
+        assert_eq!(hunks[0].lines[2].text, "three");
+        assert_eq!(hunks[1].lines[0].old_lineno, None);
+        assert_eq!(hunks[1].lines[0].new_lineno, Some(2));
+        assert_eq!(hunks[1].lines[0].text, "later");
+        assert_eq!(loaded.fetched_at, 123);
+    }
+
+    #[test]
     fn unchanged_review_snapshot_keeps_its_write_stamp() {
         let db = Db::open_memory().unwrap();
         let snapshot = crate::review::PrReviewSnapshot {

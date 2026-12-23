@@ -297,7 +297,7 @@ fn partial_update(
 
 fn is_definitive_transition_rejection(error: &IssueError) -> bool {
     match error {
-        IssueError::Auth(_) => true,
+        IssueError::Auth(_) | IssueError::PermissionDenied(_) => true,
         IssueError::Api(message) => {
             jira_http_status(message).is_some_and(|status| matches!(status, 400 | 404 | 409 | 422))
         }
@@ -327,8 +327,15 @@ fn map_jira_priority(p: Option<&JiraPriority>) -> IssuePriority {
     }
 }
 
+/// Parse an RFC 3339 timestamp or Jira's `YYYY-MM-DDTHH:MM:SS.sss+HHMM` form.
+fn parse_jira_datetime(s: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .or_else(|| chrono::DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f%z").ok())
+}
+
 fn parse_ms(s: Option<&str>) -> i64 {
-    s.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+    s.and_then(parse_jira_datetime)
         .map(|dt| dt.timestamp_millis())
         .unwrap_or(0)
 }
@@ -380,7 +387,7 @@ fn extract_text(val: &serde_json::Value) -> String {
                         .and_then(|attrs| attrs.get("timestamp"))
                         .and_then(|timestamp| timestamp.as_str())
                     {
-                        if let Ok(date) = chrono::DateTime::parse_from_rfc3339(timestamp) {
+                        if let Some(date) = parse_jira_datetime(timestamp) {
                             return date.format("%Y-%m-%d").to_string();
                         }
                         if let Ok(milliseconds) = timestamp.parse::<i64>()
@@ -513,7 +520,9 @@ fn append_jira_comments(existing: &mut Vec<JiraComment>, incoming: Vec<JiraComme
     }
 }
 
-const JIRA_FIELDS: &str =
+const JIRA_ISSUE_FIELDS: &str =
+    "summary,description,status,priority,assignee,labels,updated,duedate";
+const JIRA_DETAIL_FIELDS: &str =
     "summary,description,status,priority,assignee,labels,updated,duedate,comment";
 const MAX_LIST_PAGES: usize = 20;
 
@@ -562,7 +571,7 @@ async fn collect_jira_pages(
         }
         let path = if backend.api_version == "2" {
             format!(
-                "search?jql={}&fields={JIRA_FIELDS}&startAt={start_at}&maxResults={page_size}",
+                "search?jql={}&fields={JIRA_ISSUE_FIELDS}&startAt={start_at}&maxResults={page_size}",
                 urlencoding_simple(jql)
             )
         } else {
@@ -571,7 +580,7 @@ async fn collect_jira_pages(
                 .map(|token| format!("&nextPageToken={}", urlencoding_simple(token)))
                 .unwrap_or_default();
             format!(
-                "search/jql?jql={}&fields={JIRA_FIELDS}&maxResults={page_size}{token}",
+                "search/jql?jql={}&fields={JIRA_ISSUE_FIELDS}&maxResults={page_size}{token}",
                 urlencoding_simple(jql)
             )
         };
@@ -714,7 +723,7 @@ impl IssueBackend for JiraBackend {
             let mut ji: JiraIssue = self
                 .get(
                     &mut op,
-                    &format!("{}?fields={JIRA_FIELDS}", jira_path(key, "")?),
+                    &format!("{}?fields={JIRA_DETAIL_FIELDS}", jira_path(key, "")?),
                 )
                 .await?;
             let mut comment_section = ji.fields.comment.take().unwrap_or(JiraCommentSection {
@@ -886,7 +895,7 @@ impl IssueBackend for JiraBackend {
             let ji: JiraIssue = self
                 .get(
                     &mut op,
-                    &format!("{}?fields={JIRA_FIELDS}", jira_path(&created.key, "")?),
+                    &format!("{}?fields={JIRA_ISSUE_FIELDS}", jira_path(&created.key, "")?),
                 )
                 .await?;
             checked_jira_key(&ji.key)?;
@@ -1016,7 +1025,7 @@ impl IssueBackend for JiraBackend {
             let ji: JiraIssue = match self
                 .get(
                     &mut op,
-                    &format!("{}?fields={JIRA_FIELDS}", jira_path(key, "")?),
+                    &format!("{}?fields={JIRA_ISSUE_FIELDS}", jira_path(key, "")?),
                 )
                 .await
             {
@@ -1279,6 +1288,16 @@ mod tests {
             1000,
             "one second past the epoch"
         );
+        assert_eq!(
+            parse_ms(Some("1970-01-01T00:00:01.000+0000")),
+            1000,
+            "Jira compact offset form"
+        );
+        assert_eq!(
+            parse_ms(Some("1970-01-01T01:00:01.000+0100")),
+            1000,
+            "Jira compact offset form honors the offset"
+        );
         assert_eq!(parse_ms(Some("not-a-date")), 0);
         assert_eq!(parse_ms(None), 0);
     }
@@ -1368,6 +1387,13 @@ mod tests {
                 "attrs": { "timestamp": "1700000000000" }
             })),
             "2023-11-14"
+        );
+        assert_eq!(
+            extract_text(&json!({
+                "type": "date",
+                "attrs": { "timestamp": "2026-12-16T00:30:00.000+0100" }
+            })),
+            "2026-12-16"
         );
     }
 
@@ -1557,6 +1583,7 @@ mod tests {
     #[derive(Debug, Clone, PartialEq)]
     struct RecordedRequest {
         call: String,
+        uri: String,
         body: serde_json::Value,
         authorization: String,
     }
@@ -1578,6 +1605,7 @@ mod tests {
                 let route_calls = Arc::clone(&route_calls);
                 async move {
                     let route = format!("{} {}", request.method(), request.uri().path());
+                    let uri = request.uri().to_string();
                     let authorization = request
                         .headers()
                         .get(reqwest::header::AUTHORIZATION)
@@ -1593,6 +1621,7 @@ mod tests {
                         let call = calls.len();
                         calls.push(RecordedRequest {
                             call: route,
+                            uri,
                             body,
                             authorization,
                         });
@@ -1862,6 +1891,7 @@ mod tests {
             assert_eq!(comment.body, format!("comment-{index}"));
         }
         assert_eq!(requests.len(), 2);
+        assert!(requests[0].contains("comment"), "{}", requests[0]);
         assert!(
             requests[1].contains("issue/PROJ-1/comment"),
             "{}",
@@ -2061,6 +2091,12 @@ mod tests {
             "{}",
             requests[1]
         );
+        assert!(
+            requests.iter().all(|request| {
+                request.contains("fields=summary") && !request.contains("comment")
+            }),
+            "{requests:?}"
+        );
     }
 
     #[tokio::test]
@@ -2110,6 +2146,12 @@ mod tests {
             "{}",
             requests[1]
         );
+        assert!(
+            requests.iter().all(|request| {
+                request.contains("fields=summary") && !request.contains("comment")
+            }),
+            "{requests:?}"
+        );
     }
 
     #[tokio::test]
@@ -2149,6 +2191,12 @@ mod tests {
             other => panic!("expected capped partial search, got {other:?}"),
         }
         assert_eq!(requests.len(), MAX_LIST_PAGES);
+        assert!(
+            requests.iter().all(|request| {
+                request.contains("fields=summary") && !request.contains("comment")
+            }),
+            "{requests:?}"
+        );
     }
 
     #[tokio::test]
@@ -2258,6 +2306,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_and_search_omit_the_unused_comment_field() {
+        let (listed, list_requests) = run_list(
+            IssueFilter::default(),
+            vec![jira_search_page(0, 1, 1)],
+            "2",
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        listed.expect("list succeeds");
+        assert_eq!(list_requests.len(), 1);
+        assert!(
+            !list_requests[0].contains("comment"),
+            "{}",
+            list_requests[0]
+        );
+        assert!(
+            list_requests[0].contains("fields=summary"),
+            "{}",
+            list_requests[0]
+        );
+
+        let (searched, search_requests) = run_search(
+            "needle",
+            1,
+            vec![jira_search_page(0, 1, 1)],
+            "2",
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        searched.expect("search succeeds");
+        assert_eq!(search_requests.len(), 1);
+        assert!(
+            !search_requests[0].contains("comment"),
+            "{}",
+            search_requests[0]
+        );
+        assert!(
+            search_requests[0].contains("fields=summary"),
+            "{}",
+            search_requests[0]
+        );
+    }
+
+    #[tokio::test]
     async fn cloud_listing_uses_search_jql_without_total() {
         let response = FixtureResponse::new(
             StatusCode::OK,
@@ -2288,6 +2380,11 @@ mod tests {
             requests[0]
         );
         assert!(!requests[0].contains("startAt="), "{}", requests[0]);
+        assert!(
+            requests[0].contains("fields=summary") && !requests[0].contains("comment"),
+            "{}",
+            requests[0]
+        );
     }
 
     #[tokio::test]
@@ -2570,21 +2667,29 @@ mod tests {
             vec![
                 RecordedRequest {
                     call: "PUT /rest/api/3/issue/PROJ-1".into(),
+                    uri: "/rest/api/3/issue/PROJ-1".into(),
                     body: json!({"fields": {"summary": "new title"}}),
                     authorization: "Basic dXNlckBleGFtcGxlLnRlc3Q6amlyYS1zZWNyZXQ=".into(),
                 },
                 RecordedRequest {
                     call: "GET /rest/api/3/issue/PROJ-1/transitions".into(),
+                    uri: "/rest/api/3/issue/PROJ-1/transitions".into(),
                     body: serde_json::Value::Null,
                     authorization: "Basic dXNlckBleGFtcGxlLnRlc3Q6amlyYS1zZWNyZXQ=".into(),
                 },
                 RecordedRequest {
                     call: "POST /rest/api/3/issue/PROJ-1/transitions".into(),
+                    uri: "/rest/api/3/issue/PROJ-1/transitions".into(),
                     body: json!({"transition": {"id": "31"}}),
                     authorization: "Basic dXNlckBleGFtcGxlLnRlc3Q6amlyYS1zZWNyZXQ=".into(),
                 },
                 RecordedRequest {
                     call: "GET /rest/api/3/issue/PROJ-1".into(),
+                    uri: concat!(
+                        "/rest/api/3/issue/PROJ-1?fields=summary,description,status,",
+                        "priority,assignee,labels,updated,duedate"
+                    )
+                    .into(),
                     body: serde_json::Value::Null,
                     authorization: "Basic dXNlckBleGFtcGxlLnRlc3Q6amlyYS1zZWNyZXQ=".into(),
                 },
@@ -2657,6 +2762,12 @@ mod tests {
                 "POST /rest/api/3/issue/PROJ-1/transitions",
                 "GET /rest/api/3/issue/PROJ-1",
             ]
+        );
+        assert!(
+            requests[2].uri.contains("fields=summary")
+                && !requests[2].uri.contains("comment"),
+            "{}",
+            requests[2].uri
         );
     }
 
@@ -2772,6 +2883,9 @@ mod tests {
         assert!(is_definitive_transition_rejection(&IssueError::Auth(
             "jira HTTP 401".into(),
         )));
+        assert!(is_definitive_transition_rejection(
+            &IssueError::PermissionDenied("jira HTTP 403".into())
+        ));
     }
 
     #[tokio::test]
@@ -3058,6 +3172,13 @@ mod tests {
             fields.get("priority").is_none(),
             "an unset priority must not be forced to Medium: {fields}"
         );
+        assert!(
+            calls[1].call == "GET /rest/api/3/issue/PROJ-1"
+                && calls[1].uri.contains("fields=summary")
+                && !calls[1].uri.contains("comment"),
+            "{}",
+            calls[1].uri
+        );
 
         let (_, calls) = run_create_recorded(
             IssueDraft {
@@ -3112,6 +3233,11 @@ mod tests {
         assert_eq!(calls[0].body["fields"]["issuetype"]["name"], "Story");
         assert_eq!(calls[0].body["fields"]["description"], "plain description");
         assert_eq!(calls[1].call, "GET /rest/api/2/issue/PROJ-1");
+        assert!(
+            calls[1].uri.contains("fields=summary") && !calls[1].uri.contains("comment"),
+            "{}",
+            calls[1].uri
+        );
     }
 
     #[tokio::test]
@@ -3162,6 +3288,34 @@ mod tests {
         match &result {
             Err(error) => assert_jira_api_status(error, StatusCode::NOT_FOUND),
             Ok(issue) => panic!("expected stale transition failure, got {issue:?}"),
+        }
+        assert_eq!(
+            calls,
+            vec![
+                "GET /rest/api/3/issue/PROJ-1/transitions",
+                "POST /rest/api/3/issue/PROJ-1/transitions",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn forbidden_transition_post_is_definitive_and_does_not_refetch() {
+        let (result, calls) = run_update(
+            IssuePatch {
+                status: Some(IssueStatus::Done),
+                ..Default::default()
+            },
+            vec![
+                transition_fixture("done"),
+                FixtureResponse::new(StatusCode::FORBIDDEN, "secret-body"),
+            ],
+        )
+        .await;
+
+        match &result {
+            Err(IssueError::PermissionDenied(_)) => {}
+            Ok(issue) => panic!("expected permission denial, got {issue:?}"),
+            Err(error) => panic!("expected permission denial, got {error:?}"),
         }
         assert_eq!(
             calls,

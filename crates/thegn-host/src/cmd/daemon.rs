@@ -155,8 +155,12 @@ fn shutdown_failures(
         .iter()
         .filter_map(|(path, result)| match result {
             ShutdownResult::Stopped => None,
-            ShutdownResult::Refused(error) => Some(format!("{} ({})", label(path), error)),
-            ShutdownResult::StillRunning => Some(label(path)),
+            ShutdownResult::Refused(error) => Some(format!(
+                "{} ({})",
+                single_line(&label(path)),
+                single_line(error)
+            )),
+            ShutdownResult::StillRunning => Some(single_line(&label(path))),
         })
         .collect()
 }
@@ -203,6 +207,10 @@ fn stop_verdict(ours_total: usize, failures: &[String], unknown: &[String]) -> R
     }
     let mut details = Vec::new();
     if !failures.is_empty() {
+        let failures: Vec<String> = failures
+            .iter()
+            .map(|failure| single_line(failure))
+            .collect();
         details.push(format!(
             "{} of {} listeners still live ({})",
             failures.len(),
@@ -211,6 +219,7 @@ fn stop_verdict(ours_total: usize, failures: &[String], unknown: &[String]) -> R
         ));
     }
     if !unknown.is_empty() {
+        let unknown: Vec<String> = unknown.iter().map(|label| single_line(label)).collect();
         details.push(format!(
             "{} not confirmed ({})",
             unknown.len(),
@@ -288,7 +297,10 @@ fn stop(cfg: &Config) -> Result<()> {
         let mut unknown = Vec::new();
         match registry_error {
             Some(Some(error)) => {
-                outln!("unknown: listener registry could not be read ({})", error);
+                outln!(
+                    "unknown: listener registry could not be read ({})",
+                    single_line(&error)
+                );
                 unknown.push("listener registry".to_string());
             }
             Some(None) => {
@@ -320,24 +332,31 @@ fn stop(cfg: &Config) -> Result<()> {
         let ours = classified.ours;
         for (path, reason) in classified.unverified {
             let client = ControlClient::new(ControlAddr::Unix(path.clone()));
-            let label = crate::daemon::client::socket_label(&client);
-            outln!("unverified {}: {}", label, reason);
+            let label = single_line(&crate::daemon::client::socket_label(&client));
+            outln!("{}", peer_line("unverified", &label, &reason));
             unknown.push(label);
         }
         for (path, scope) in classified.foreign {
             let client = ControlClient::new(ControlAddr::Unix(path));
             outln!(
-                "skipped {}: belongs to a different state directory (scope {})",
-                crate::daemon::client::socket_label(&client),
-                scope
+                "{}",
+                peer_line(
+                    "skipped",
+                    &crate::daemon::client::socket_label(&client),
+                    &format!("belongs to a different state directory (scope {scope})"),
+                )
             );
         }
         for path in classified.unknown {
             let client = ControlClient::new(ControlAddr::Unix(path));
-            let label = crate::daemon::client::socket_label(&client);
+            let label = single_line(&crate::daemon::client::socket_label(&client));
             outln!(
-                "unknown {}: stop deadline reached before it was checked",
-                label
+                "{}",
+                peer_line(
+                    "unknown",
+                    &label,
+                    "stop deadline reached before it was checked"
+                )
             );
             unknown.push(label);
         }
@@ -350,11 +369,11 @@ fn stop(cfg: &Config) -> Result<()> {
             &ours,
             stop_deadline,
             |path| async move {
-                ControlClient::new(ControlAddr::Unix(path))
-                    .call_raw("POST", "/v1/daemon/shutdown", None)
-                    .await
-                    .map(|_| ())
-                    .map_err(|error| error.to_string())
+                shutdown_request_outcome(
+                    ControlClient::new(ControlAddr::Unix(path))
+                        .call_raw("POST", "/v1/daemon/shutdown", None)
+                        .await,
+                )
             },
             |path| async move {
                 let health = ControlClient::new(ControlAddr::Unix(path)).health().await;
@@ -364,19 +383,24 @@ fn stop(cfg: &Config) -> Result<()> {
         .await;
         for (path, result) in &results {
             let client = ControlClient::new(ControlAddr::Unix(path.clone()));
-            let label = crate::daemon::client::socket_label(&client);
+            let label = single_line(&crate::daemon::client::socket_label(&client));
             match result {
                 ShutdownResult::Refused(error) => {
-                    outln!("shutdown refused for {}: {}", label, error);
+                    outln!("{}", peer_line("shutdown refused for", &label, error));
                 }
                 ShutdownResult::StillRunning => {
                     outln!(
-                        "still running after {}s: {}",
-                        crate::daemon::service::SHUTDOWN_TOTAL_DEADLINE.as_secs(),
-                        label
+                        "{}",
+                        status_line(
+                            &format!(
+                                "still running after {}s:",
+                                crate::daemon::service::SHUTDOWN_TOTAL_DEADLINE.as_secs()
+                            ),
+                            &label
+                        )
                     );
                 }
-                ShutdownResult::Stopped => outln!("stopped {}", label),
+                ShutdownResult::Stopped => outln!("{}", status_line("stopped", &label)),
             }
         }
         let failures = shutdown_failures(&results, |path| {
@@ -385,6 +409,37 @@ fn stop(cfg: &Config) -> Result<()> {
         });
         stop_verdict(ours.len(), &failures, &unknown)
     })
+}
+
+/// Neutralize terminal controls and line breaks so one untrusted value cannot
+/// forge an extra status or diagnostic line.
+fn single_line(text: &str) -> String {
+    thegn_core::terminal_text::display_text(text).into_owned()
+}
+
+/// One `<verb> <label>: <detail>` status line. The detail (an error reply or a reported scope) comes from whatever
+/// answers at the socket, which is not yet a verified thegn daemon, so terminal controls and line breaks in it are
+/// neutralized before it reaches stdout.
+fn peer_line(verb: &str, label: &str, detail: &str) -> String {
+    format!("{verb} {}: {}", single_line(label), single_line(detail))
+}
+
+/// One ordinary `<prefix> <label>` status line (stopped or still running).
+fn status_line(prefix: &str, label: &str) -> String {
+    format!("{prefix} {}", single_line(label))
+}
+
+/// What one shutdown request means for its listener. A request that proves
+/// nothing is listening any more (the daemon exited between classification and
+/// this request, e.g. a second `daemon stop` racing this one) is not a
+/// refusal: the listener goes on to the wait, whose health probe confirms it
+/// is gone.
+fn shutdown_request_outcome<T>(reply: anyhow::Result<T>) -> std::result::Result<(), String> {
+    match reply {
+        Ok(_) => Ok(()),
+        Err(error) if crate::daemon::client::proves_no_listener(&error) => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 fn still_live(health: &anyhow::Result<()>) -> bool {
@@ -404,14 +459,96 @@ async fn probe_before_deadline<F: Future>(
 #[cfg(test)]
 mod tests {
     use super::{
-        Classified, ShutdownResult, classify_targets, probe_before_deadline, shutdown_failures,
-        shutdown_ours, still_live, stop_targets, stop_verdict, wait_until_stopped,
+        Classified, ShutdownResult, classify_targets, peer_line, probe_before_deadline,
+        shutdown_failures, shutdown_ours, shutdown_request_outcome, single_line, status_line,
+        still_live, stop_targets, stop_verdict, wait_until_stopped,
     };
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use thegn_core::config::{Config, DaemonConfig};
+
+    #[test]
+    fn stop_status_lines_neutralize_text_reported_by_the_listener() {
+        // A listener that is not a verified daemon chooses its error text and its reported scope.
+        let hostile = "x\nstopped /run/user/1000/thegn/daemon.sock\u{1b}[2J\u{202e}";
+        for line in [
+            peer_line("unverified", "/tmp/d.sock", hostile),
+            peer_line("shutdown refused for", "/tmp/d.sock", hostile),
+            peer_line(
+                "skipped",
+                "/tmp/d.sock",
+                &format!("belongs to a different state directory (scope {hostile})"),
+            ),
+            peer_line("unverified", hostile, "scope probe timed out"),
+        ] {
+            assert_eq!(line.lines().count(), 1, "{line:?}");
+            assert!(
+                !line
+                    .chars()
+                    .any(thegn_core::terminal_text::is_terminal_sensitive),
+                "{line:?}"
+            );
+        }
+        assert_eq!(
+            peer_line("unverified", "/tmp/d.sock", "scope probe timed out"),
+            "unverified /tmp/d.sock: scope probe timed out"
+        );
+    }
+
+    #[test]
+    fn stop_status_and_verdict_neutralize_hostile_labels_and_refusals() {
+        let hostile_path = "/run/daemon\nstopped /self\u{1b}[2J\u{202e}";
+        let hostile_error = "refused\nstopped /run/user/1000/thegn/daemon.sock\u{1b}[2J";
+        for line in [
+            status_line("stopped", hostile_path),
+            status_line("still running after 5s:", hostile_path),
+            peer_line(
+                "unknown",
+                hostile_path,
+                "stop deadline reached before it was checked",
+            ),
+        ] {
+            assert_eq!(line.lines().count(), 1, "{line:?}");
+            assert!(
+                !line
+                    .chars()
+                    .any(thegn_core::terminal_text::is_terminal_sensitive),
+                "{line:?}"
+            );
+        }
+        assert_eq!(single_line("ok"), "ok");
+
+        let results = vec![
+            (
+                PathBuf::from(hostile_path),
+                ShutdownResult::Refused(hostile_error.to_string()),
+            ),
+            (PathBuf::from("legacy"), ShutdownResult::StillRunning),
+        ];
+        let failures = shutdown_failures(&results, |path| path.display().to_string());
+        assert_eq!(failures.len(), 2);
+        for failure in &failures {
+            assert_eq!(failure.lines().count(), 1, "{failure:?}");
+            assert!(
+                !failure
+                    .chars()
+                    .any(thegn_core::terminal_text::is_terminal_sensitive),
+                "{failure:?}"
+            );
+        }
+        let error = stop_verdict(3, &failures, &[hostile_path.to_string()])
+            .expect_err("failures and unknown listeners fail the stop");
+        let message = error.to_string();
+        assert_eq!(message.lines().count(), 1, "{message:?}");
+        assert!(
+            !message
+                .chars()
+                .any(thegn_core::terminal_text::is_terminal_sensitive),
+            "{message:?}"
+        );
+    }
 
     #[test]
     fn stop_discovery_falls_back_to_read_only_when_schema_migration_is_blocked() {
@@ -568,6 +705,45 @@ mod tests {
         assert!(still_live(&healthy));
         assert!(still_live(&timeout));
         assert!(!still_live(&refused));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_listener_that_vanished_before_its_shutdown_request_counts_as_stopped() {
+        let gone = PathBuf::from("gone");
+        let refusing = PathBuf::from("refusing");
+        let ours = vec![gone.clone(), refusing.clone()];
+        let results = shutdown_ours(
+            &ours,
+            tokio::time::Instant::now() + Duration::from_secs(3),
+            |path| async move {
+                shutdown_request_outcome::<()>(Err(if path.as_os_str() == "gone" {
+                    anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+                        .context("connect to the pane daemon")
+                } else {
+                    anyhow::Error::new(
+                        thegn_svc::control::client::ControlBoundError::RequestTimeout,
+                    )
+                }))
+            },
+            |path| async move {
+                let health: anyhow::Result<()> = Err(anyhow::Error::new(std::io::Error::from(
+                    if path.as_os_str() == "gone" {
+                        std::io::ErrorKind::ConnectionRefused
+                    } else {
+                        std::io::ErrorKind::TimedOut
+                    },
+                )));
+                still_live(&health)
+            },
+        )
+        .await;
+
+        assert_eq!(results[0], (gone, ShutdownResult::Stopped));
+        assert!(
+            matches!(&results[1], (path, ShutdownResult::Refused(_)) if *path == refusing),
+            "a request that failed against a present listener stays a refusal: {results:?}"
+        );
+        assert_eq!(shutdown_request_outcome(Ok(())), Ok(()));
     }
 
     #[tokio::test(start_paused = true)]

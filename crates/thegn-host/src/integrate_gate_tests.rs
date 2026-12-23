@@ -610,6 +610,39 @@ fn native_gate_unchanged_tracked_tree_passes_snapshot() {
 }
 
 #[test]
+fn workspace_input_check_walks_the_worktree_once_and_sees_untracked_and_ignored() {
+    let f = Fixture::new();
+    let mut calls = 0;
+    let mut counted = |root: &Path, args: &[&str]| {
+        calls += 1;
+        probe(root, args)
+    };
+    verify_no_workspace_inputs_with(&f.repo, &mut counted).unwrap();
+    assert_eq!(calls, 1, "a clean worktree must cost one ls-files walk");
+
+    std::fs::create_dir_all(f.repo.join(".git/info")).unwrap();
+    std::fs::write(f.repo.join(".git/info/exclude"), "/cache\n").unwrap();
+    std::fs::write(f.repo.join("cache"), "warm").unwrap();
+    let error = verify_no_workspace_inputs_with(&f.repo, probe).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("untracked or ignored workspace inputs"),
+        "ignored input must be refused: {error:#}"
+    );
+    std::fs::remove_file(f.repo.join("cache")).unwrap();
+
+    std::fs::write(f.repo.join("stray"), "new").unwrap();
+    let error = verify_no_workspace_inputs_with(&f.repo, probe).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("untracked or ignored workspace inputs"),
+        "untracked input must be refused: {error:#}"
+    );
+}
+
+#[test]
 fn native_gate_ignored_file_write_does_not_fail_snapshot() {
     let f = Fixture::new();
     if !posix_shell_gate_only() {
@@ -2396,4 +2429,83 @@ fn windows_host_gate_resolves_shell_commands_and_preserves_spawn_verdicts() {
         gate_tip(&f.repo, &f.first, &failed).unwrap(),
         GateVerdict::Failed { .. }
     ));
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_checkout_never_runs_repository_hooks() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    if !posix_shell_gate_only() {
+        return;
+    }
+    // A relative `core.hooksPath` (husky-style) resolves inside the candidate
+    // checkout; an absolute one is the operator's. Neither may fire from the
+    // host-automatic gate checkout (THE-225).
+    let hooks = f.root.path().join("gate-hooks");
+    std::fs::create_dir(&hooks).unwrap();
+    let marker = f.root.path().join("gate-hook-fired");
+    let hook = hooks.join("post-checkout");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\necho fired >> {}\n",
+            util::sh_quote(marker.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    git(
+        &f.repo,
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+
+    for reuse in [true, false] {
+        let mut config = f.config.clone();
+        config.gate_reuse_worktree = reuse;
+        // Reuse: the first run registers the worktree, the second re-checks it out.
+        for oid in [&f.first, &f.second] {
+            assert!(gate_tip(&f.repo, oid, &config).unwrap().passed());
+            if reuse {
+                let wt = gate_base_for_repo(&f.repo).join("wt");
+                assert!(
+                    wt.is_dir(),
+                    "reusable gate checkout should exist after preparation"
+                );
+                assert_eq!(git(&wt, &["rev-parse", "HEAD"]), oid.as_str());
+            }
+        }
+    }
+
+    let relative_hooks = f.repo.join("gate-hooks");
+    std::fs::create_dir(&relative_hooks).unwrap();
+    let relative_hook = relative_hooks.join("post-checkout");
+    std::fs::write(
+        &relative_hook,
+        format!(
+            "#!/bin/sh\necho fired >> {}\n",
+            util::sh_quote(marker.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&relative_hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    git(&f.repo, &["add", "gate-hooks/post-checkout"]);
+    git(&f.repo, &["commit", "-qm", "candidate repository hook"]);
+    let relative_oid = git(&f.repo, &["rev-parse", "HEAD"]);
+    git(&f.repo, &["config", "core.hooksPath", "gate-hooks"]);
+
+    let mut reusable = f.config.clone();
+    assert!(gate_tip(&f.repo, &f.first, &reusable).unwrap().passed());
+    let wt = gate_base_for_repo(&f.repo).join("wt");
+    assert!(
+        wt.is_dir(),
+        "reusable gate checkout should exist after initial preparation"
+    );
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), f.first);
+    assert!(gate_tip(&f.repo, &relative_oid, &reusable).unwrap().passed());
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), relative_oid);
+
+    reusable.gate_reuse_worktree = false;
+    assert!(gate_tip(&f.repo, &relative_oid, &reusable).unwrap().passed());
+    assert!(!marker.exists(), "gate checkout fired a repository hook");
 }

@@ -106,6 +106,9 @@ pub struct UiEngine {
     forms: BTreeMap<FormKey, FormState>,
     selection: BTreeMap<(String, String), SelectionState>,
     scroll: BTreeMap<String, u16>,
+    text_line_counts: BTreeMap<String, (u16, usize)>,
+    #[cfg(test)]
+    wrapped_line_computations: usize,
     layout: BTreeMap<String, Rect>,
     viewports: BTreeMap<String, (u16, u16)>,
     area: Rect,
@@ -138,6 +141,9 @@ impl UiEngine {
             forms: BTreeMap::new(),
             selection: BTreeMap::new(),
             scroll: BTreeMap::new(),
+            text_line_counts: BTreeMap::new(),
+            #[cfg(test)]
+            wrapped_line_computations: 0,
             layout: BTreeMap::new(),
             viewports: BTreeMap::new(),
             area: Rect::default(),
@@ -221,6 +227,11 @@ impl UiEngine {
     }
     pub fn recovery_count(&self) -> usize {
         self.recoveries().len()
+    }
+    /// The inspector's record index clamped to `len` records, so a shrunken
+    /// recovery list never leaves the cursor past its last entry.
+    fn recovery_cursor(&self, len: usize) -> usize {
+        self.recovery_index.min(len.saturating_sub(1))
     }
     pub fn recoveries(&self) -> Vec<(String, String, String)> {
         let current = self.current_form_fields();
@@ -310,6 +321,7 @@ impl UiEngine {
         let old_scope = self.view.as_ref().map(|v| v.state_scope.as_str());
         let same_scope = old_scope == Some(view.state_scope.as_str());
         self.view = Some(view);
+        self.text_line_counts.clear();
         let widgets = widgets(self.view.as_ref());
         let current = self.current_form_keys();
         self.forms.retain(|k, v| current.contains(k) || v.dirty());
@@ -383,6 +395,11 @@ impl UiEngine {
                         .get(&f.id)
                         .is_none_or(|e| state.baseline.get(&f.id).is_some_and(|b| b == e.text()));
                     if clean {
+                        // A local validation error describes the text it was
+                        // raised against; a refreshed value invalidates it.
+                        if state.fields.get(&f.id).is_none_or(|e| e.text() != f.value) {
+                            state.errors.remove(&f.id);
+                        }
                         state
                             .fields
                             .insert(f.id.clone(), Editor::new(f.value.clone()));
@@ -394,7 +411,15 @@ impl UiEngine {
                     fields.iter().any(|f| &f.id == id)
                         || state.baseline.get(id).is_none_or(|v| v != e.text())
                 });
-                state.baseline.retain(|id, _| state.fields.contains_key(id));
+                // Errors for dropped fields must not reappear if the id returns.
+                let FormState {
+                    fields: kept,
+                    baseline,
+                    errors,
+                    ..
+                } = state;
+                errors.retain(|id, _| kept.contains_key(id));
+                baseline.retain(|id, _| kept.contains_key(id));
                 state.field = state.field.min(fields.len().saturating_sub(1));
             }
             let key = self.selection_key(w.id());
@@ -448,6 +473,8 @@ impl UiEngine {
             );
         }
         self.trim_history();
+        // A refresh can make a removed draft current again, shrinking the list.
+        self.recovery_index = self.recovery_cursor(self.recovery_count());
         Ok(())
     }
     /// Acknowledge only the original form instance/scope and submitted version.
@@ -524,6 +551,15 @@ impl UiEngine {
         self.layout.clear();
         self.cursor = None;
         let widgets = widgets(self.view.as_ref());
+        let text_ids: BTreeSet<_> = widgets
+            .iter()
+            .filter_map(|&widget| match widget {
+                Widget::Text { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        self.text_line_counts
+            .retain(|id, _| text_ids.contains(id.as_str()));
         let focus = widgets.get(self.focus).copied().map(|w| w.id().to_string());
         if let Some(view) = &self.view {
             layout(&view.root, area, focus.as_deref(), &mut self.layout);
@@ -536,13 +572,25 @@ impl UiEngine {
             {
                 let viewport = inner(viewport);
                 if viewport.width > 0 && viewport.height > 0 {
-                    let lines = text
-                        .lines()
-                        .map(|line| Line::raw(display_safe(line).into_owned()))
-                        .collect::<Vec<_>>();
-                    let line_count = Paragraph::new(lines)
-                        .wrap(Wrap { trim: false })
-                        .line_count(viewport.width);
+                    let line_count = match self.text_line_counts.get(id).copied() {
+                        Some((width, count)) if width == viewport.width => count,
+                        _ => {
+                            #[cfg(test)]
+                            {
+                                self.wrapped_line_computations += 1;
+                            }
+                            let lines = text
+                                .lines()
+                                .map(|line| Line::raw(display_safe(line).into_owned()))
+                                .collect::<Vec<_>>();
+                            let count = Paragraph::new(lines)
+                                .wrap(Wrap { trim: false })
+                                .line_count(viewport.width);
+                            self.text_line_counts
+                                .insert(id.clone(), (viewport.width, count));
+                            count
+                        }
+                    };
                     let max_scroll = line_count.saturating_sub(viewport.height as usize);
                     let scroll = self.scroll.entry(id.clone()).or_default();
                     *scroll = (*scroll as usize).min(max_scroll) as u16;
@@ -599,11 +647,10 @@ impl UiEngine {
                                         let input_width = inner
                                             .width
                                             .saturating_sub(if f.multiline { 2 } else { label });
-                                        e.follow_caret(
+                                        let (line, col) = e.follow_caret(
                                             input_width as usize,
                                             if f.multiline { 3 } else { 1 },
                                         );
-                                        let (line, col) = e.line_column();
                                         let x = inner
                                             .x
                                             .saturating_add(if f.multiline { 2 } else { label })
@@ -647,8 +694,7 @@ impl UiEngine {
         {
             let area = inner(*rect);
             let width = area.width.saturating_sub(8);
-            popup.query.follow_caret(width as usize, 1);
-            let (_, column) = popup.query.line_column();
+            let (_, column) = popup.query.follow_caret(width as usize, 1);
             let x = area
                 .x
                 .saturating_add(8)
@@ -698,6 +744,7 @@ impl UiEngine {
         }
         if self.recovery_open {
             let entries = self.recoveries();
+            self.recovery_index = self.recovery_cursor(entries.len());
             if let InputEvent::Key { key, modifiers } = event {
                 match key {
                     Key::Escape => self.recovery_open = false,

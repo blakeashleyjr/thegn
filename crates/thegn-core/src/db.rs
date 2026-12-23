@@ -282,7 +282,9 @@ mod db_open_memo;
 /// v144: value-free credential inventory, leases and audit history (THE-3718).
 /// v145: pairings.allow_topics, the user-level view topics a pairing may read (default none).
 /// v146: control_idempotency, durable exactly-once claims and replay responses for control API mutations.
-pub const SCHEMA_VERSION: i64 = 146;
+/// v147: index remote_events.at_ms so the global age trim is an indexed range delete
+/// instead of a full journal scan on every append (HUNT2-perf-core-38).
+pub const SCHEMA_VERSION: i64 = 147;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -747,12 +749,7 @@ fn schema_lock_path(database: &Path) -> PathBuf {
 
 fn open_schema_lock(database: &Path) -> Result<std::fs::File> {
     let path = schema_lock_path(database);
-    std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)
+    crate::fsperm::open_or_create_owner_only_lock(&path)
         .map_err(|e| anyhow::anyhow!("open schema lease {}: {e}", path.display()))
 }
 
@@ -1097,9 +1094,15 @@ pub struct Db {
     conn: Connection,
     /// On-disk `user_version` when newer than [`SCHEMA_VERSION`] (a newer build wrote this shared file), else `None`.
     pub(crate) schema_mismatch: Option<i64>,
+    /// Expired read notifications deleted by this handle's startup prune.
+    /// Zero unless this handle's open actually committed a prune.
+    startup_pruned_notifications: usize,
     /// Shared-cache URI of a named in-memory database, so [`Db::open_peer`]
     /// can reach it (SQLite reports an empty filename for memory databases).
     memory_uri: Option<String>,
+    /// True when this read-only handle used SQLite's immutable URI mode, so a
+    /// peer keeps the same no-write, no-sidecar contract.
+    immutable_read_only: bool,
     /// Counts this handle in [`live_db_handles`] until it is dropped.
     _live: LiveHandle,
     /// Gate slot held for the connection's lifetime when opened via [`Db::open`]; declared
@@ -1219,9 +1222,11 @@ fn spawn_semantic_sweep(path: PathBuf) -> std::io::Result<std::thread::JoinHandl
                 let sweep_db = Db {
                     conn,
                     schema_mismatch: None,
+                    startup_pruned_notifications: 0,
                     _live: LiveHandle::new(),
                     _slot: None,
                     memory_uri: None,
+                    immutable_read_only: false,
                 };
                 if let Err(error) = sweep_missing_semantic_files(&sweep_db, 512) {
                     tracing::warn!(%error, "semantic prune sweep failed");
@@ -1232,6 +1237,24 @@ fn spawn_semantic_sweep(path: PathBuf) -> std::io::Result<std::thread::JoinHandl
             }
         }
     })
+}
+
+/// Keep a decoded notification row, or log and return its decode error. A
+/// legacy or hand-edited row with an unexpected NULL or type must not vanish
+/// from the inbox, unread feed or badge counts without a trace.
+fn log_undecodable_notification_row<T>(row: rusqlite::Result<T>, query: &str) -> Result<T> {
+    match row {
+        Ok(row) => Ok(row),
+        Err(error) => {
+            tracing::warn!(
+                target: "thegn::db",
+                query,
+                %error,
+                "notification row failed to decode"
+            );
+            Err(error.into())
+        }
+    }
 }
 
 impl Db {
@@ -1270,6 +1293,8 @@ impl Db {
     /// Open another connection to the same backing store as this handle.
     /// Named in-memory databases stay alive while the original handle is held,
     /// which lets daemon workers release the service mutex before resolution.
+    /// A read-only handle yields a read-only peer with the same immutable or
+    /// WAL-aware mode.
     pub fn open_peer(&self) -> Result<Db> {
         if let Some(uri) = &self.memory_uri {
             let conn = Connection::open_with_flags(
@@ -1283,12 +1308,17 @@ impl Db {
             peer.memory_uri = Some(uri.clone());
             Ok(peer)
         } else {
-            let path = self
-                .conn
-                .path()
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from)
+            let path = connection_file(&self.conn)
                 .ok_or_else(|| anyhow::anyhow!("database connection has no backing path"))?;
+            if self.conn.is_readonly("main")? {
+                let peer = if self.immutable_read_only {
+                    Self::open_read_only_at(&path)?
+                } else {
+                    Self::open_read_only_wal_at(&path)?
+                };
+                return peer
+                    .ok_or_else(|| anyhow::anyhow!("database backing file disappeared"));
+            }
             Self::open_existing_write_at(&path)?
                 .ok_or_else(|| anyhow::anyhow!("database backing file disappeared"))
         }
@@ -1298,9 +1328,13 @@ impl Db {
     /// changing journal mode, or running startup pruning. Callers must hold the
     /// shared maintenance lease before using the returned handle.
     pub fn open_existing_write_at(path: &std::path::Path) -> Result<Option<Db>> {
-        if !path.is_file() {
+        refuse_real_state_write(path);
+        // Only a missing file is absence. A directory, a dangling link or a
+        // path that cannot be inspected is an error, not an empty store.
+        if !Self::read_only_file_exists(path)? {
             return Ok(None);
         }
+        restrict_database_files_to_owner(path);
         let conn = Connection::open_with_flags(
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1325,8 +1359,10 @@ impl Db {
         Ok(Some(Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
+            startup_pruned_notifications: 0,
             _slot: None,
             memory_uri: None,
+            immutable_read_only: false,
             _live: LiveHandle::new(),
         }))
     }
@@ -1425,6 +1461,31 @@ impl Db {
     pub(crate) fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
     }
+}
+
+/// The main database file behind `conn`, or `None` for an in-memory or
+/// temporary database.
+///
+/// SQLite's narrow filename API returns the original native path bytes even
+/// when the path is not UTF-8 or the database uses a UTF-16 schema encoding;
+/// reading them directly also cannot be redirected by a shadowing table.
+fn connection_file(conn: &Connection) -> Option<PathBuf> {
+    // SAFETY: `conn` keeps the SQLite handle alive for this call, `c"main"` is
+    // a valid NUL-terminated database name, and `sqlite3_db_filename` returns
+    // either NULL or a connection-owned NUL-terminated filename that stays
+    // valid until the connection closes. Copy it into an owned buffer before
+    // releasing the connection borrow.
+    let bytes = unsafe {
+        let filename = rusqlite::ffi::sqlite3_db_filename(conn.handle(), c"main".as_ptr());
+        if filename.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(filename).to_bytes().to_vec()
+    };
+    if bytes.is_empty() {
+        return None;
+    }
+    util::path_from_native_bytes(&bytes)
 }
 
 fn checkout_folder_absent(worktree: &str) -> bool {
@@ -1921,26 +1982,29 @@ impl Db {
         let conn = Self::open_connection(&path, busy_timeout)
             .map_err(|error| add_open_context(error, &path))?;
         let shared = shared_db_path(&path);
-        let db = Self::init_shared(conn, &shared, &path, busy_timeout)
+        let mut db = Self::init_shared(conn, &shared, &path, busy_timeout)
             .map_err(|error| add_open_context(error, &path))?;
-        let _ = crate::fsperm::restrict_to_owner(&path); // best-effort: hardening: a failed chmod must never block DB open
+        restrict_database_files_to_owner(&path);
         // The common fast-path init (user_version already current) skips the
         // startup prunes so a plain open takes NO write lock. Run them once
-        // per process here. The semantic sweep starts only in processes that
-        // opted in (the compositor and daemon), so a short CLI never leaves a
-        // second SQLite connection open at exit. (A full init also prunes
-        // inline; the overlap on the first open after a migration is an
-        // idempotent no-op.)
+        // per process here. A skip under write contention still consumes this
+        // once, so only a later process retries the prune. The semantic sweep
+        // starts only in processes that opted in (the compositor and daemon),
+        // so a short CLI never leaves a second SQLite connection open at exit.
+        // (A full init also prunes inline; the overlap on the first open after
+        // a migration is an idempotent no-op.)
         static PRUNE_ONCE: std::sync::Once = std::sync::Once::new();
         if db.schema_mismatch.is_none() {
+            let mut pruned_notifications = 0;
             PRUNE_ONCE.call_once(|| {
-                db.startup_prune();
+                pruned_notifications = db.startup_prune();
                 if SEMANTIC_SWEEP_PATH.set(path.clone()).is_err() {
                     tracing::debug!("semantic sweep database path was already recorded");
                 }
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
                 maybe_start_semantic_sweep();
             });
+            db.startup_pruned_notifications += pruned_notifications;
         }
         Ok(db)
     }
@@ -1985,7 +2049,7 @@ impl Db {
         if let Some(shared) = canonical_shared_database(path) {
             let db = Self::init_shared(conn, &shared, path, busy_timeout)
                 .map_err(|error| add_open_context(error, path))?;
-            let _ = crate::fsperm::restrict_to_owner(path); // best-effort: hardening: a failed chmod must never block DB open
+            restrict_database_files_to_owner(path);
             Ok(db)
         } else {
             let db = Self::init_with(
@@ -1996,7 +2060,7 @@ impl Db {
                 busy_timeout,
             )
             .map_err(|error| add_open_context(error, path))?;
-            let _ = crate::fsperm::restrict_to_owner(path); // best-effort: hardening: a failed chmod must never block DB open
+            restrict_database_files_to_owner(path);
             Ok(db)
         }
     }
@@ -2014,10 +2078,7 @@ impl Db {
 
     /// File path used by the merge drain's lease heartbeat to open its own connection.
     pub fn file_path(&self) -> Option<PathBuf> {
-        self.conn()
-            .path()
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
+        connection_file(self.conn())
     }
 
     /// Open the canonical state DB for one explicitly cataloged operation,
@@ -2040,7 +2101,8 @@ impl Db {
         if operation.access() == SchemaRequirementAccess::ReadWrite {
             refuse_real_state_write(path);
         }
-        if !path.is_file() {
+        // `None` is reserved for a missing file: callers bootstrap on it.
+        if !Self::read_only_file_exists(path)? {
             return Ok(None);
         }
 
@@ -2053,6 +2115,9 @@ impl Db {
         let lease = open_schema_lock(&database)?;
         try_shared_lock(&lease, &database)?;
 
+        if operation.access() == SchemaRequirementAccess::ReadWrite {
+            restrict_database_files_to_owner(path);
+        }
         let flags = match operation.access() {
             SchemaRequirementAccess::Read => rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
             SchemaRequirementAccess::ReadWrite => rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
@@ -2077,9 +2142,11 @@ impl Db {
             db: Db {
                 conn,
                 schema_mismatch: None,
+                startup_pruned_notifications: 0,
                 _live: LiveHandle::new(),
                 _slot: None,
                 memory_uri: None,
+                immutable_read_only: false,
             },
             operation,
             _schema_lease: lease,
@@ -2109,9 +2176,11 @@ impl Db {
         Ok(Some(Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
+            startup_pruned_notifications: 0,
             _live: LiveHandle::new(),
             _slot: None,
             memory_uri: None,
+            immutable_read_only: false,
         }))
     }
 
@@ -2144,9 +2213,11 @@ impl Db {
         Ok(Some(Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
+            startup_pruned_notifications: 0,
             _live: LiveHandle::new(),
             _slot: None,
             memory_uri: None,
+            immutable_read_only: true,
         }))
     }
 
@@ -2221,6 +2292,7 @@ impl Db {
         path: &std::path::Path,
         busy_timeout: std::time::Duration,
     ) -> Result<Connection> {
+        restrict_database_files_to_owner(path);
         let conn = Connection::open(path)?;
         conn.busy_timeout(busy_timeout)?;
         let ver = query_user_version(&conn).with_context(|| {
@@ -2274,13 +2346,16 @@ impl Db {
         refuse_real_state_write(path);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|error| add_open_context(error.into(), path))?;
+            let _ = crate::fsperm::restrict_dir_to_owner(dir); // best-effort: hardening: a failed chmod must never block DB open
         }
         let busy_timeout = std::time::Duration::from_millis(5000);
         let conn = Self::open_connection(path, busy_timeout)
             .map_err(|error| add_open_context(error, path))?;
         let shared = canonical_shared_database(path);
-        Self::init_with(conn, true, shared.as_deref(), Some(path), busy_timeout)
-            .map_err(|error| add_open_context(error, path))
+        let db = Self::init_with(conn, true, shared.as_deref(), Some(path), busy_timeout)
+            .map_err(|error| add_open_context(error, path))?;
+        restrict_database_files_to_owner(path);
+        Ok(db)
     }
 
     fn init_with(
@@ -2334,8 +2409,17 @@ impl Db {
         // Schema verification can be memoized, but `quick_check` must run on
         // every open: another process can corrupt a data page in place while
         // leaving the schema stamp readable.
-        let verification_key = shared_path
-            .and_then(|path| db_open_memo::VerificationKey::for_path(path, SCHEMA_VERSION));
+        let verification_key = if open_mode(ver, SCHEMA_VERSION) == OpenMode::Fast
+            && ver == SCHEMA_VERSION
+            && shared_path.is_some()
+        {
+            let schema_cookie: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
+            shared_path.and_then(|path| {
+                db_open_memo::VerificationKey::for_path(path, SCHEMA_VERSION, schema_cookie)
+            })
+        } else {
+            None
+        };
         let schema_verified = open_mode(ver, SCHEMA_VERSION) == OpenMode::Fast
             && ver == SCHEMA_VERSION
             && verification_key
@@ -2409,9 +2493,11 @@ impl Db {
             return Ok(Db {
                 conn,
                 schema_mismatch: Some(ver),
+                startup_pruned_notifications: 0,
                 _live: LiveHandle::new(),
                 _slot: None,
                 memory_uri: None,
+                immutable_read_only: false,
             });
         }
 
@@ -2517,6 +2603,7 @@ impl Db {
                     crate::db_migrate::verify_v144_schema(&conn)?;
                     crate::db_control::verify_pairing_allow_topics_schema(&conn)?;
                     crate::db_control::verify_control_idempotency_schema(&conn)?;
+                    crate::db_migrate::verify_v147_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -2528,9 +2615,11 @@ impl Db {
             return Ok(Db {
                 conn,
                 schema_mismatch: None,
+                startup_pruned_notifications: 0,
                 _live: LiveHandle::new(),
                 _slot: None,
                 memory_uri: None,
+                immutable_read_only: false,
             });
         }
         // Forward migration of an existing database: keep a verified, rotated copy
@@ -3295,6 +3384,7 @@ impl Db {
         }
         crate::db_control::migrate_pairing_allow_topics(&conn)?;
         crate::db_control::migrate_control_idempotency(&conn)?;
+        crate::db_migrate::migrate_v147(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -3434,21 +3524,25 @@ impl Db {
             crate::db_migrate::verify_v144_schema(&conn)?;
             crate::db_control::verify_pairing_allow_topics_schema(&conn)?;
             crate::db_control::verify_control_idempotency_schema(&conn)?;
+            crate::db_migrate::verify_v147_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {
             guard.finish(&conn)?;
         }
-        let db = Db {
+        let mut db = Db {
             conn,
             schema_mismatch,
+            startup_pruned_notifications: 0,
             _live: LiveHandle::new(),
             _slot: None,
             memory_uri: None,
+            immutable_read_only: false,
         };
         // Full inits (fresh DB / migration) prune inline; the common fast-path
         // open skips this and relies on the once-per-process prune in `open()`.
-        db.startup_prune();
+        let pruned_notifications = db.startup_prune();
+        db.startup_pruned_notifications = pruned_notifications;
         Ok(db)
     }
 
@@ -3468,26 +3562,55 @@ impl Db {
     /// - Session attention: a raised hand is lowered by an answer or by the
     ///   session ending, so a row still up a week later belongs to a session
     ///   that went away without either — a leak, not a demand.
-    fn startup_prune(&self) {
-        let _ = self.prune_notifications(30 * 24 * 3600); // best-effort: startup prune: growth bound on a disposable table; failure never fails an open
-        {
-            use crate::store::NotificationStore as _;
-            let _ = self.prune_attention_acks(90 * 24 * 3600); // best-effort: startup prune: growth bound on a disposable table; failure never fails an open
+    ///
+    /// The whole prune is one immediate write transaction that gives up at
+    /// once when another connection holds the write lock. Each statement used
+    /// to wait out the connection's busy timeout on its own, so the first open
+    /// of a process could stall for several timeouts in a row behind one
+    /// writer. Skipping is still best-effort: the once-per-process flag is
+    /// consumed even by a skipped attempt, so this process does not retry it;
+    /// the next process to open the database tries again.
+    ///
+    /// Returns the number of expired read notifications the commit deleted,
+    /// or zero when the prune was skipped or could not commit.
+    fn startup_prune(&self) -> usize {
+        let pruned = self.transaction_immediate_nowait(|db| {
+            let pruned_notifications = db.prune_notifications(30 * 24 * 3600).unwrap_or_default();
+            {
+                use crate::store::NotificationStore as _;
+                let _ = db.prune_attention_acks(90 * 24 * 3600); // best-effort: startup prune: growth bound on a disposable table; failure never fails an open
+            }
+            // A raised hand outliving its session by a week is a leak, not a demand.
+            {
+                use crate::store::NotificationStore as _;
+                // best-effort: a growth bound on a disposable cache table, never a
+                // reason to fail an open.
+                let _ = db.prune_session_attention(7 * 24 * 3600);
+            }
+            // One-shot events that ended over a year ago go; recurrence masters
+            // never do, since an old DTSTART still generates today's occurrences.
+            {
+                use crate::store::CalendarStore as _;
+                let cutoff_ms = (crate::util::now() - 365 * 24 * 3600) * 1000;
+                let _ = db.prune_calendar_events(cutoff_ms); // best-effort: startup prune: growth bound on a disposable table; failure never fails an open
+            }
+            Ok(pruned_notifications)
+        });
+        match pruned {
+            Ok(pruned_notifications) => pruned_notifications,
+            Err(error) => {
+                // best-effort: the write lock was held, or the commit failed;
+                // the tables are disposable caches and the next process prunes
+                // them.
+                tracing::debug!(target: "thegn::db", %error, "startup prune skipped");
+                0
+            }
         }
-        // A raised hand outliving its session by a week is a leak, not a demand.
-        {
-            use crate::store::NotificationStore as _;
-            // best-effort: a growth bound on a disposable cache table, never a
-            // reason to fail an open.
-            let _ = self.prune_session_attention(7 * 24 * 3600);
-        }
-        // One-shot events that ended over a year ago go; recurrence masters
-        // never do, since an old DTSTART still generates today's occurrences.
-        {
-            use crate::store::CalendarStore as _;
-            let cutoff_ms = (crate::util::now() - 365 * 24 * 3600) * 1000;
-            let _ = self.prune_calendar_events(cutoff_ms); // best-effort: startup prune: growth bound on a disposable table; failure never fails an open
-        }
+    }
+
+    /// Expired read notifications deleted by this handle's startup prune.
+    pub fn startup_pruned_notifications(&self) -> usize {
+        self.startup_pruned_notifications
     }
 
     pub(crate) fn map_share_row(r: &rusqlite::Row) -> rusqlite::Result<ShareRow> {
@@ -3586,16 +3709,12 @@ impl Db {
             ))
         })?;
         let mut out = Vec::new();
-        // Propagate decode/step errors: silently skipping a bad row would
-        // return a short inbox with no indication anything was lost.
         for row in rows {
-            let row = row?;
+            let row = log_undecodable_notification_row(row, "list")?;
             if out.len() >= limit {
                 break;
             }
-            let kind: crate::notification::NotificationKind =
-                serde_json::from_str(&format!("\"{}\"", row.1))
-                    .unwrap_or(crate::notification::NotificationKind::StatusChanged);
+            let kind = crate::db_notification::decode_notification_kind(&row.1);
             out.push(crate::notification::Notification {
                 id: row.0,
                 kind,
@@ -3633,9 +3752,8 @@ impl Db {
         let rows = stmt.query_map(rusqlite::params_from_iter(kinds.iter()), |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         })?;
-        // Propagate decode/step errors rather than under-counting the badge.
         for row in rows {
-            let row = row?;
+            let row = log_undecodable_notification_row(row, "unread_counts")?;
             counts.insert(row.0, row.1 as usize);
         }
         Ok(counts)
@@ -3786,6 +3904,16 @@ fn shm_sidecar(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push("-shm");
     PathBuf::from(name)
+}
+
+/// Tighten the database file and any already-existing WAL/SHM sidecars to
+/// owner-only. Missing files are ignored, and a symlink at a sidecar path is
+/// not followed.
+fn restrict_database_files_to_owner(path: &Path) {
+    let _ = crate::fsperm::restrict_to_owner(path); // best-effort: hardening: a failed chmod must never block DB open
+    for sidecar in [wal_sidecar(path), shm_sidecar(path)] {
+        let _ = crate::fsperm::restrict_existing_regular_to_owner(&sidecar); // best-effort: hardening: a failed chmod must never block DB open
+    }
 }
 
 /// Run the bounded semantic-file prune until it reaches the terminal slice.

@@ -17,7 +17,7 @@
 //! response-code word.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
@@ -416,27 +416,44 @@ async fn connect_tls(host: &str, port: u16) -> Result<Box<dyn ImapStream>, Inbox
     let name = rustls::pki_types::ServerName::try_from(host)
         .map(|name| name.to_owned())
         .map_err(|_| InboxError::Network("invalid TLS server name".into()))?;
-    let roots: rustls::RootCertStore = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
-    // Ring is pinned explicitly (ring-only policy: never aws-lc). rustls 0.23.48 deprecates the ring constructor
-    // because ring lacks post-quantum key exchange; there is no non-deprecated ring entry point.
-    #[expect(
-        deprecated,
-        reason = "ring-only policy; rustls deprecates ring::default_provider for lacking post-quantum KEMs"
-    )]
-    let provider = rustls::crypto::ring::default_provider();
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| InboxError::Network(format!("TLS setup: {e}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let config = tls_config()?;
     let tcp = tokio::net::TcpStream::connect((host, port))
         .await
         .map_err(|e| InboxError::Network(format!("connect: {}", e.kind())))?;
-    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+    let tls = tokio_rustls::TlsConnector::from(config)
         .connect(name, tcp)
         .await
         .map_err(|e| InboxError::Network(format!("TLS handshake: {e}")))?;
     Ok(Box::new(tls))
+}
+
+/// The TLS client configuration every IMAP connection uses, built once per
+/// process: the root store is not copied again for each poll, and the
+/// configuration's session cache lets a later poll resume instead of running
+/// a full handshake.
+fn tls_config() -> Result<Arc<tokio_rustls::rustls::ClientConfig>, InboxError> {
+    use tokio_rustls::rustls;
+    static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let roots: rustls::RootCertStore =
+                webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
+            // Ring is pinned explicitly (ring-only policy: never aws-lc). rustls 0.23.48 deprecates the ring constructor
+            // because ring lacks post-quantum key exchange; there is no non-deprecated ring entry point.
+            #[expect(
+                deprecated,
+                reason = "ring-only policy; rustls deprecates ring::default_provider for lacking post-quantum KEMs"
+            )]
+            let provider = rustls::crypto::ring::default_provider();
+            let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("TLS setup: {e}"))?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Ok(Arc::new(config))
+        })
+        .clone()
+        .map_err(InboxError::Network)
 }
 
 fn proto_error(e: ProtoError) -> InboxError {
@@ -473,6 +490,8 @@ impl Reply {
 struct Session {
     stream: Box<dyn ImapStream>,
     buf: Vec<u8>,
+    /// Where the last incomplete parse of `buf` stopped.
+    resume: proto::Resume,
     next_tag: u32,
 }
 
@@ -481,6 +500,7 @@ impl Session {
         Session {
             stream,
             buf: Vec::new(),
+            resume: proto::Resume::default(),
             next_tag: 0,
         }
     }
@@ -489,7 +509,9 @@ impl Session {
     /// current command; past [`proto::MAX_RESPONSE`] it is a `BodyLimit`.
     async fn read_response(&mut self, budget: &mut usize) -> Result<Response, InboxError> {
         loop {
-            if let Some((response, used)) = proto::parse_response(&self.buf).map_err(proto_error)? {
+            if let Some((response, used)) =
+                proto::parse_response_resume(&self.buf, &mut self.resume).map_err(proto_error)?
+            {
                 self.buf.drain(..used);
                 return Ok(response);
             }

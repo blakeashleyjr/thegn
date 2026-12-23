@@ -172,6 +172,7 @@ fn rule(verb: Verb) -> DeviceRule {
         | Verb::GitStageLines
         | Verb::BindingsList
         | Verb::BindingsSet
+        | Verb::ConnectionsAct
         | Verb::WorkspacesList
         | Verb::WorkspacesAdd
         | Verb::WorkspacesRemove
@@ -183,7 +184,11 @@ fn rule(verb: Verb) -> DeviceRule {
         | Verb::NotifyMarkAllRead
         | Verb::InfoGet
         | Verb::PrQueueAdd
-        | Verb::PrQueueRefresh => DeviceRule::CapabilityOnly,
+        | Verb::PrQueueRefresh
+        | Verb::SharesStart
+        | Verb::SharesStop
+        | Verb::ForwardsAdd
+        | Verb::ForwardsRemove => DeviceRule::CapabilityOnly,
     }
 }
 

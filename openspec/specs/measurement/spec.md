@@ -34,3 +34,24 @@ roots containing non-UTF-8 components.
   path separators and a Unix worktree root contains non-UTF-8 bytes
 - **THEN** the exact submodule directory and its descendants remain excluded
   while other source remains measurable
+
+### Requirement: Scan lanes bound rows examined per round without overriding the walk budget
+
+thegn SHALL size each scan lane's per-round examine cap from the registry
+size, capped at 512 rows, and SHALL raise that cap to the configured walk
+budget (`max_scan_per_round`) when the budget is larger, so the budget keeps
+meaning "walks per round". The effective TTL SHALL be stretched only when the
+effective cap cannot cover the registry within half a TTL window. A walk
+budget of `0` means unlimited and SHALL leave the cap unlimited and the TTL
+unchanged.
+
+#### Scenario: A default budget keeps the 512-row bound
+
+- **WHEN** a lane with a walk budget of 4 tracks 1,000 rows
+- **THEN** it examines at most 512 rows a round and stretches its effective
+  TTL to cover the registry
+
+#### Scenario: A large walk budget raises the cap
+
+- **WHEN** a lane's walk budget is 1,000 and it tracks 1,000 rows
+- **THEN** it examines up to 1,000 rows a round and does not stretch the TTL

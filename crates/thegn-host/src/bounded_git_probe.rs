@@ -1,6 +1,6 @@
 //! Shared bounded capture for fixed local Git and capability probes, not gates.
-//! Git retains its two-slot budget; capability probes have a separate one-slot
-//! budget. Each capture runs on `thegn_proc` (own process group, pipes read on
+//! Git retains its two-slot budget; capability probes have a separate
+//! eight-slot budget. Each capture runs on `thegn_proc` (own process group, pipes read on
 //! the calling thread, leader reaped before return); a slot is consumed for the
 //! process lifetime only when a child or group member could not be confirmed gone.
 //! OS spawn/filesystem calls are not interruptible; this is not a general command sandbox or cancellation lease.
@@ -103,8 +103,9 @@ pub(crate) fn capture_capability_with_input(
             "capability capture exceeds its fixed safety policy",
         ));
     }
-    // Parallel test threads share the one process-wide slot; wait for it
-    // instead of failing with "capacity held" (see the lock's docs).
+    // Parallel test threads share the capability lane's eight process-wide
+    // slots; wait for the lane instead of failing with "capacity held" (see
+    // the lock's docs).
     #[cfg(test)]
     let _lane = capability_lane_test_lock();
     capture_output_with(
@@ -291,9 +292,9 @@ fn map_capture(
     })
 }
 
-/// Test-only serialization of the one-slot capability lane.
+/// Test-only serialization of the capability lane.
 ///
-/// `capture_capability` refuses rather than queues when its single slot is
+/// `capture_capability` refuses rather than queues when its slots are all
 /// taken, so tests in one `cargo test` binary that run a capability probe in
 /// parallel (devcontainer startup fixtures' `--version` probe on their owner
 /// threads, the probe cache, the capture tests) failed spuriously with
