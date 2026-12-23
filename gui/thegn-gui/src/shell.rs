@@ -1226,18 +1226,20 @@ impl Shell {
     }
 
     fn refresh_rate(&mut self) {
-        if let Some(g) = &self.gfx {
-            let mhz = g
-                .window
-                .current_monitor()
-                .and_then(|m| m.refresh_rate_millihertz());
-            self.core.pacer.set_refresh_millihertz(mhz);
-        }
+        let Some(g) = &self.gfx else { return };
+        // Keep the last known rate while no output is attached to the window.
+        let Some(m) = g.window.current_monitor() else {
+            return;
+        };
+        self.core.pacer.set_refresh_millihertz(m.refresh_rate_millihertz());
     }
 
+    /// Re-reads the current monitor's refresh rate. Wayland sends no `Moved`
+    /// event, so this is how a window moved to another output learns its rate.
     /// `upcoming`: frames about to be presented, counted in (the status bar
     /// built for a frame includes that frame).
     fn refresh_facts(&mut self, upcoming: u64) -> bool {
+        self.refresh_rate();
         let Some(g) = &mut self.gfx else { return false };
         let s = g.recorder.summary();
         let c = self.core.counters();
@@ -2317,6 +2319,7 @@ impl ApplicationHandler<UserEvent> for Shell {
                 if let Some(g) = &mut self.gfx {
                     g.surface.resize(&g.gpu, size.width, size.height);
                 }
+                self.refresh_rate();
                 self.update(
                     UiEvent::Resized {
                         width: size.width,

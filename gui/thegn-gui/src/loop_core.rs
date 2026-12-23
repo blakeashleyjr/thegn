@@ -1000,6 +1000,37 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_60hz_rate_halves_144hz_vsync_until_the_rate_is_re_read() {
+        let mut p = FramePacer::default();
+        p.set_refresh_millihertz(Some(60_000));
+        let mut c = LoopCore::new(p);
+        c.clock = FrameClock::Vsync;
+        let mut m = Mock::default();
+        let tick = Duration::from_secs_f64(1.0 / 144.0);
+        let t0 = Instant::now();
+        c.damage_panes([1]);
+        c.schedule(t0);
+        c.frame(t0, &mut m);
+        let mut now = t0;
+        let run_callbacks = |c: &mut LoopCore, m: &mut Mock, now: &mut Instant, n: u32| {
+            for _ in 0..n {
+                *now += tick;
+                c.damage_panes([1]);
+                assert_eq!(c.schedule(*now), Pace::Now);
+                c.frame(*now, m);
+            }
+        };
+        let before = m.presents;
+        run_callbacks(&mut c, &mut m, &mut now, 20);
+        assert_eq!(m.presents - before, 10, "60 Hz presents every other callback");
+        assert_eq!(c.counters().deferred, 10);
+        c.pacer.set_refresh_millihertz(Some(144_000));
+        let before = m.presents;
+        run_callbacks(&mut c, &mut m, &mut now, 20);
+        assert_eq!(m.presents - before, 20, "144 Hz presents every callback");
+    }
+
+    #[test]
     fn wake_plan_blocks_with_no_damage_and_no_deadline() {
         let mut c = core();
         let now = Instant::now();
