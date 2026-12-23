@@ -3003,6 +3003,8 @@ mod tests {
     #[test]
     fn on_missing_fail_refuses_the_terminal_tab_instead_of_exiting() {
         // An empty chain never probes, so this does not depend on host runtimes.
+        // The wrapper reads `$HOME` before resolving, so provide one.
+        let _state = crate::testenv::IsolatedState::new();
         let cfg = thegn_core::config::Config {
             sandbox: thegn_core::config::SandboxConfig {
                 backend_chain: vec![],

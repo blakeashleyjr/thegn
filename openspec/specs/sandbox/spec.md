@@ -183,6 +183,25 @@ NOT authorize host execution. Every fallback MUST be reported truthfully: the
 containment reported for a launch MUST describe what that launch actually
 entered, never what was requested.
 
+`on_missing = "fail"` SHALL apply only after the explicit backend and every
+chain candidate have been tried. When only the host remains, including through a
+`host`/`none` chain entry, the affected launch or command MUST be refused with a
+message naming the policy. The process MUST NOT exit because of the refusal.
+
+#### Scenario: Missing policy refuses the launch, not the process
+
+- **WHEN** no runtime is available and `on_missing = "fail"`
+- **THEN** that launch or command is refused, even if `backend_chain` names
+  `host` and `isolation_floor = "off"`
+- **AND** thegn keeps running, and `doctor` completes and reports the
+  stage-worker row as `sandbox-refused` with the reason
+
+#### Scenario: Later candidate satisfies the missing policy
+
+- **WHEN** the explicit backend is unavailable, a later `backend_chain` entry is
+  available, and `on_missing = "fail"`
+- **THEN** the miss is warned and the launch uses the later backend
+
 #### Scenario: Preferred runtime missing
 
 - **WHEN** podman is not installed but docker is
@@ -204,8 +223,8 @@ entered, never what was requested.
 
 #### Scenario: No runtime available
 
-- **WHEN** no runtime is available, `backend_chain` names `host`, and
-  `isolation_floor = "off"`
+- **WHEN** no runtime is available, `backend_chain` names `host`,
+  `isolation_floor = "off"`, and `on_missing` is not `fail`
 - **THEN** the process runs with backend `none` on the host and the worktree is
   still usable
 

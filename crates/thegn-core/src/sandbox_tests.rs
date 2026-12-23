@@ -7016,9 +7016,38 @@ fn universal_block_lowers_to_network_none() {
 }
 
 /// `on_missing = "fail"` with nothing usable is an error the caller handles, not
-/// a process exit. An empty chain never probes, so this is host-independent.
+/// a process exit. Run in a child test process, so a regression to exiting fails
+/// this test instead of killing the runner.
 #[test]
 fn resolve_placed_fail_with_empty_chain_errs() {
+    // `module_path!` carries the crate name; libtest's filter does not.
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("{module}::resolve_placed_fail_child"),
+            "--nocapture",
+        ])
+        .env("THEGN_SANDBOX_FAIL_CHILD_TEST", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // The marker proves the child ran the case: a filter that matches nothing
+    // also exits successfully.
+    assert!(
+        output.status.success() && stdout.contains("sandbox-fail-child-refused"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The child half of [`resolve_placed_fail_with_empty_chain_errs`]. An empty
+/// chain never probes, so this is host-independent.
+#[test]
+fn resolve_placed_fail_child() {
+    if std::env::var_os("THEGN_SANDBOX_FAIL_CHILD_TEST").is_none() {
+        return;
+    }
     let cfg = crate::config::SandboxConfig {
         enabled: true,
         backend: crate::config::SandboxBackend::Auto,
@@ -7039,6 +7068,7 @@ fn resolve_placed_fail_with_empty_chain_errs() {
         error.to_string().contains("on_missing = \"fail\""),
         "{error}"
     );
+    crate::outln!("sandbox-fail-child-refused");
 }
 
 /// The exact resolver leaves the `fail` decision to its caller: "not usable".

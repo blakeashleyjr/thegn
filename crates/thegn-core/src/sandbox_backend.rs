@@ -1881,6 +1881,34 @@ mod tests {
         );
     }
 
+    /// The same case through the production notice sink, which is what used to
+    /// exit on the explicit miss before `bwrap` was ever probed.
+    #[test]
+    fn fail_policy_reaches_later_backend_with_production_sink() {
+        let cfg = SandboxConfig {
+            enabled: true,
+            backend: crate::config::SandboxBackend::Podman,
+            backend_chain: vec!["bwrap".to_string()],
+            on_missing: OnMissing::Fail,
+            ..SandboxConfig::default()
+        };
+        let picked = pick_backend_with_notice_on(
+            &cfg,
+            &Placement::Local,
+            Fallthrough::Chain,
+            warn_missing,
+            HostOs::Linux,
+            |_, b| {
+                if b == Backend::Bwrap {
+                    RuntimeProbe::Present
+                } else {
+                    RuntimeProbe::Absent
+                }
+            },
+        );
+        assert_eq!(picked, Ok(Some(Backend::Bwrap)));
+    }
+
     #[test]
     fn fail_policy_refuses_host_fallback_with_error() {
         use crate::progress::{SandboxPhase, scoped};

@@ -104,6 +104,7 @@ and the array is empty when the database cannot be read. See
 
 `doctor --json` also carries a `stage_worker` object with the same readiness the
 text report's worker line prints: `state`, `ready`, `proven`, `backend`,
+`reason` (null, or the refusal message when `state` is `sandbox-refused`),
 `provider_home` (null, or `{stage, path}`) and `unsafe_full_access` (an array of
 `{stage, agent}`). `ready` is true only for a ready worker, and `proven` is
 false when containment could not be judged at all (no stages, no worktree, an
