@@ -455,26 +455,77 @@ fn paths_overlap_with_work(
     if a.len() > MAX_PATTERNS || b.len() > MAX_PATTERNS {
         return Err(MatchError::OverBudget);
     }
+    if a.is_empty() || b.is_empty() {
+        return Ok(Vec::new());
+    }
+    let a = prepare_patterns(a);
+    let b = prepare_patterns(b);
+    overlap_prepared(&a, &b, work)
+}
+
+/// One scope pattern, validated, split and ASCII-case-folded once. The pair
+/// loop in [`paths_overlap`] visits every pattern `len(other side)` times, so
+/// re-validating and re-splitting there multiplied that work by up to
+/// `MAX_PATTERNS` per pattern.
+struct PreparedPattern<'a> {
+    raw: &'a String,
+    canonical: bool,
+    /// Lowercased segments; empty when the pattern is not canonical (it is
+    /// never matched then).
+    segments: Vec<Vec<u8>>,
+}
+
+/// Prepare a scope's patterns. Callers enforce the `MAX_PATTERNS` limit first
+/// and skip empty scopes, so no allocations happen when no pair can exist.
+fn prepare_patterns(patterns: &[String]) -> Vec<PreparedPattern<'_>> {
+    patterns
+        .iter()
+        .map(|raw| {
+            let canonical = canonical_pattern(raw);
+            let segments = if canonical {
+                raw.split('/')
+                    .map(|segment| segment.bytes().map(|c| c.to_ascii_lowercase()).collect())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            PreparedPattern {
+                raw,
+                canonical,
+                segments,
+            }
+        })
+        .collect()
+}
+
+fn overlap_prepared(
+    a: &[PreparedPattern<'_>],
+    b: &[PreparedPattern<'_>],
+    work: &mut usize,
+) -> Result<Vec<(String, String)>, MatchError> {
     let mut pairs = Vec::new();
     for pa in a {
         for pb in b {
-            if pa.len() > MAX_PATTERN_BYTES || pb.len() > MAX_PATTERN_BYTES {
+            if pa.raw.len() > MAX_PATTERN_BYTES || pb.raw.len() > MAX_PATTERN_BYTES {
                 return Err(MatchError::OverBudget);
             }
-            if patterns_intersect(pa, pb, work)? {
-                pairs.push((pa.clone(), pb.clone()));
+            if !pa.canonical || !pb.canonical {
+                return Err(MatchError::UnsupportedPattern);
+            }
+            if patterns_intersect(&pa.segments, &pb.segments, work)? {
+                pairs.push((pa.raw.clone(), pb.raw.clone()));
             }
         }
     }
     Ok(pairs)
 }
 
-fn patterns_intersect(a: &str, b: &str, total_work: &mut usize) -> Result<bool, MatchError> {
-    if !canonical_pattern(a) || !canonical_pattern(b) {
-        return Err(MatchError::UnsupportedPattern);
-    }
-    let a: Vec<&str> = a.split('/').collect();
-    let b: Vec<&str> = b.split('/').collect();
+fn patterns_intersect(
+    a: &[Vec<u8>],
+    b: &[Vec<u8>],
+    total_work: &mut usize,
+) -> Result<bool, MatchError> {
+    const GLOBSTAR: &[u8] = b"**";
     let mut seen = StateSet::new();
     let mut pending = vec![(0usize, 0usize)];
     let mut pair_work = 0usize;
@@ -483,8 +534,8 @@ fn patterns_intersect(a: &str, b: &str, total_work: &mut usize) -> Result<bool, 
             continue;
         }
         charge_match_work(&mut pair_work, total_work)?;
-        if i < a.len() && j < b.len() && a[i] != "**" && b[j] != "**" {
-            if segment_intersects(a[i], b[j], &mut pair_work, total_work)? {
+        if i < a.len() && j < b.len() && a[i] != GLOBSTAR && b[j] != GLOBSTAR {
+            if segment_intersects(&a[i], &b[j], &mut pair_work, total_work)? {
                 pending.push((i + 1, j + 1));
             }
             continue;
@@ -492,18 +543,18 @@ fn patterns_intersect(a: &str, b: &str, total_work: &mut usize) -> Result<bool, 
         if i == a.len() && j == b.len() {
             return Ok(true);
         }
-        if i < a.len() && a[i] == "**" {
+        if i < a.len() && a[i] == GLOBSTAR {
             pending.push((i + 1, j));
         }
-        if j < b.len() && b[j] == "**" {
+        if j < b.len() && b[j] == GLOBSTAR {
             pending.push((i, j + 1));
         }
         if i < a.len() && j < b.len() {
-            if a[i] == "**" && b[j] == "**" {
+            if a[i] == GLOBSTAR && b[j] == GLOBSTAR {
                 pending.push((i, j));
-            } else if a[i] == "**" {
+            } else if a[i] == GLOBSTAR {
                 pending.push((i, j + 1));
-            } else if b[j] == "**" {
+            } else if b[j] == GLOBSTAR {
                 pending.push((i + 1, j));
             }
         }
@@ -525,26 +576,32 @@ fn charge_match_work(pair_work: &mut usize, total_work: &mut usize) -> Result<()
 }
 
 fn windows_reserved_component(segment: &str) -> bool {
-    let base = segment.split('.').next().unwrap_or(segment);
-    ["CON", "PRN", "AUX", "NUL"]
-        .iter()
-        .any(|name| base.eq_ignore_ascii_case(name))
-        || ["COM", "LPT"].iter().any(|prefix| {
-            (1..=9).any(|digit| base.eq_ignore_ascii_case(&format!("{prefix}{digit}")))
-        })
+    // Byte comparisons, no allocation: this runs for every segment of every
+    // pattern validated, which used to cost 18 `format!` calls per segment.
+    let base = segment.split('.').next().unwrap_or(segment).as_bytes();
+    match base {
+        [_, _, _] => [b"CON", b"PRN", b"AUX", b"NUL"]
+            .iter()
+            .any(|name| base.eq_ignore_ascii_case(*name)),
+        [p0, p1, p2, digit] => {
+            let prefix = [*p0, *p1, *p2];
+            (prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT"))
+                && matches!(digit, b'1'..=b'9')
+        }
+        _ => false,
+    }
 }
 
 // Product traversal of two epsilon NFAs. `*` has an epsilon edge to the next
 // token and a consuming self-loop; ASCII case folding is conservative for
 // repositories shared with case-insensitive filesystems.
+// Both segments arrive already lowercased by `prepare_patterns`.
 fn segment_intersects(
-    a: &str,
-    b: &str,
+    a: &[u8],
+    b: &[u8],
     pair_work: &mut usize,
     total_work: &mut usize,
 ) -> Result<bool, MatchError> {
-    let a: Vec<u8> = a.bytes().map(|c| c.to_ascii_lowercase()).collect();
-    let b: Vec<u8> = b.bytes().map(|c| c.to_ascii_lowercase()).collect();
     let mut pending = vec![(0usize, 0usize)];
     let mut seen = StateSet::new();
     while let Some((i, j)) = pending.pop() {
@@ -578,9 +635,14 @@ fn segment_intersects(
 /// gate. Order-preserving and deduplicated, so a refusal names each unmet
 /// chunk once, in the order the chunk file listed it.
 pub fn after_unmet(after: &[String], done: &HashSet<String>) -> Vec<String> {
+    // A set for the dedupe: `after:` is worker-authored and unbounded (an
+    // inline list can carry ~500k names in the 1 MiB frontmatter), and this
+    // runs inside the dispatch admission transaction, so a linear
+    // `Vec::contains` per entry made a long list quadratic under the lock.
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut unmet = Vec::new();
     for name in after {
-        if !done.contains(name) && !unmet.contains(name) {
+        if !done.contains(name) && seen.insert(name.as_str()) {
             unmet.push(name.clone());
         }
     }
@@ -743,8 +805,19 @@ pub enum ScopeVerdict {
 pub fn verdict(new: &ChunkScope, active: &[ActiveScope], done: &HashSet<String>) -> ScopeVerdict {
     let mut overlaps = Vec::new();
     let mut work = 0usize;
+    // The new scope is validated and split once, on the first comparison that
+    // can produce a pair, not for empty scopes or once per sibling.
+    let mut new_files: Option<Vec<PreparedPattern<'_>>> = None;
     for (i, sib) in active.iter().enumerate() {
-        let pairs = match paths_overlap_with_work(&new.files, &sib.files, &mut work) {
+        if new.files.len() > MAX_PATTERNS || sib.files.len() > MAX_PATTERNS {
+            return ScopeVerdict::Unknown(MatchError::OverBudget);
+        }
+        if new.files.is_empty() || sib.files.is_empty() {
+            continue;
+        }
+        let prepared_new = new_files.get_or_insert_with(|| prepare_patterns(&new.files));
+        let sib_files = prepare_patterns(&sib.files);
+        let pairs = match overlap_prepared(prepared_new.as_slice(), &sib_files, &mut work) {
             Ok(pairs) => pairs,
             Err(error) => return ScopeVerdict::Unknown(error),
         };
@@ -1159,7 +1232,16 @@ mod tests {
         assert!(work <= (p.len() + 1) * (s.len() + 1));
         let repeated = std::iter::repeat_n("**", 30).collect::<Vec<_>>().join("/");
         let mut intersection_work = 0;
-        assert!(patterns_intersect(&repeated, &repeated, &mut intersection_work).unwrap());
+        let prepared = prepare_patterns(std::slice::from_ref(&repeated));
+        assert!(prepared[0].canonical);
+        assert!(
+            patterns_intersect(
+                &prepared[0].segments,
+                &prepared[0].segments,
+                &mut intersection_work
+            )
+            .unwrap()
+        );
         assert!(intersection_work < MAX_PAIR_MATCH_WORK);
     }
 
@@ -1276,6 +1358,104 @@ mod tests {
         assert!(after_unmet(&s(&["chunk-1"]), &d).is_empty());
         assert!(after_unmet(&[], &d).is_empty());
         assert_eq!(after_unmet(&s(&["chunk-9"]), &d), s(&["chunk-9"]));
+    }
+
+    #[test]
+    fn after_unmet_is_linear_in_a_huge_worker_authored_list() {
+        // An inline `after:` list fits ~100k names in the 1 MiB frontmatter
+        // cap. The old `Vec::contains` dedupe did ~5e9 string compares here
+        // inside the admission transaction; the set keeps it instant.
+        let mut after: Vec<String> = (0..100_000).map(|n| format!("c{n}")).collect();
+        after.push("c7".to_string());
+        after.push("done-1".to_string());
+        let started = std::time::Instant::now();
+        let unmet = after_unmet(&after, &done(&["done-1"]));
+        // Linear: milliseconds even in debug. The quadratic version took ~45 s
+        // here, so this bound is two orders of magnitude of slack either way.
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "after_unmet took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(unmet.len(), 100_000);
+        assert_eq!(unmet.first().map(String::as_str), Some("c0"));
+        assert_eq!(unmet.last().map(String::as_str), Some("c99999"));
+    }
+
+    #[test]
+    fn windows_device_names_are_matched_without_allocation_and_exactly() {
+        for reserved in [
+            "CON",
+            "con",
+            "Prn",
+            "aux",
+            "NUL",
+            "nul.txt",
+            "COM1",
+            "com9",
+            "LPT1",
+            "lpt9.rs",
+            "Com5.tar.gz",
+        ] {
+            assert!(windows_reserved_component(reserved), "{reserved}");
+        }
+        for allowed in [
+            "",
+            "CO",
+            "CONS",
+            "COM",
+            "COM0",
+            "COM10",
+            "LPT",
+            "LPTA",
+            "xCON",
+            "auxiliary",
+            "console.rs",
+            "COMé",
+            "ÇON",
+        ] {
+            assert!(!windows_reserved_component(allowed), "{allowed}");
+        }
+    }
+
+    #[test]
+    fn prepared_overlap_keeps_error_precedence_and_case_folding() {
+        // Pair order decides which refusal is reported: the first pair checks
+        // lengths before canonical form, so an overlong sibling pattern wins
+        // over a non-canonical new one at the same pair…
+        let long = "a".repeat(MAX_PATTERN_BYTES + 1);
+        assert_eq!(
+            paths_overlap(&s(&["src/../x"]), std::slice::from_ref(&long)),
+            Err(MatchError::OverBudget)
+        );
+        // …while a non-canonical pattern met at an earlier pair wins over an
+        // overlong one met later.
+        assert_eq!(
+            paths_overlap(&s(&["src/../x"]), &[String::from("ok.rs"), long]),
+            Err(MatchError::UnsupportedPattern)
+        );
+        // Folding is still conservative and the reported pair keeps the
+        // spelling each scope used.
+        assert_eq!(
+            paths_overlap(&s(&["SRC/**/Lib.RS"]), &s(&["src/*.rs", "docs/x.md"])),
+            Ok(vec![("SRC/**/Lib.RS".to_string(), "src/*.rs".to_string())])
+        );
+        // The new scope is prepared once for many siblings; each sibling is
+        // still judged independently.
+        let siblings = [
+            active(1, "chunk-1", &["docs/a.md"]),
+            active(2, "chunk-2", &["Src/Main.rs"]),
+        ];
+        let scope = ChunkScope {
+            files: s(&["src/*.rs"]),
+            ..ChunkScope::default()
+        };
+        assert_eq!(
+            verdict(&scope, &siblings, &done(&[])),
+            ScopeVerdict::Conflict {
+                overlaps: vec![(1, vec![("src/*.rs".into(), "Src/Main.rs".into())])]
+            }
+        );
     }
 
     #[test]
