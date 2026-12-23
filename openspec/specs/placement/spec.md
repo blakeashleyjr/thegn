@@ -181,6 +181,22 @@ remaining ties. The auto-mode empty-host fallback SHALL use the same order.
 - **THEN** the 4-core host is selected and the 16-core host is the first
   alternate
 
+An empty host that passes the state, architecture and occupancy gates and whose
+effective capacity (declared or probe-derived spec, times overcommit, minus any
+headroom limit and safety haircut) cannot hold the request's floor SHALL be
+ineligible for a dedicated placement with reason `NoCapacity`, because its
+reservation is guarded by those same ceilings. A host with no capacity spec
+remains eligible. A provisioned host for a dedicated request SHALL be reserved
+with dedicated tenancy, so a later packed request cannot share it.
+
+#### Scenario: A declared host too small for the floor is skipped
+
+- **WHEN** overcommit is 100%, the only empty host declares 4 cores, the
+  request's floor is 6 cores, and an enabled, available autoscale template lane
+  with 8 cores is open
+- **THEN** the host is ineligible with reason `NoCapacity` and the broker
+  provisions from the template lane instead of choosing the host
+
 ### Requirement: Autoscale creates Managed hosts through ordered template lanes with fail-back
 
 thegn SHALL, when no eligible host exists and autoscale is enabled and

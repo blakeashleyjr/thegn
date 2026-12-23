@@ -209,8 +209,9 @@ work at all. In steady state, with the default settings:
 
 `max_scan_per_round` still bounds the walks in a round; how many worktrees a
 round may _look at_ adapts to how many you have, so the scanners always reach
-an idle state. Past about 1,000 worktrees the refresh interval is stretched
-rather than examining more per round. A chip that is absent means "not
+an idle state. Past about 1,000 worktrees (more if you raise `max_scan_per_round`
+above the 512-row examine bound, which then becomes the bound) the refresh
+interval is stretched rather than examining more per round. A chip that is absent means "not
 measured" — remote and provider worktrees are deliberately never measured on the
 host (their checkout lives in the env, so the host path would be a stub), and
 neither widget ever prints a placeholder zero. Turn either off with
