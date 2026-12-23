@@ -281,6 +281,7 @@ pub(crate) fn visit(
         let terminated = target.state.as_deref().is_some_and(|state| {
             state.trim().eq_ignore_ascii_case("failed")
                 || state.trim().eq_ignore_ascii_case("aborted")
+                || state.trim().eq_ignore_ascii_case("errored")
         });
         if !terminated {
             schedule.saw_cold(&key);
@@ -607,6 +608,50 @@ mod tests {
             restart_warning("sandbox", &events).as_deref(),
             Some("sandbox restarted (cause unknown)")
         );
+        assert_eq!(*fake.calls.borrow(), 2);
+    }
+
+    #[test]
+    fn machine0_errored_vm_is_skipped_without_becoming_an_idle_sleep_clue() {
+        let db = Db::open_memory().unwrap();
+        let fake = Fake::new(vec![probe("boot-a", 1_000), probe("boot-b", 1_000)]);
+        let mut schedule = Schedule::default();
+        let running = Target {
+            provider: "machine0".into(),
+            ..target("running")
+        };
+        assert!(matches!(
+            visit(&db, &fake, &mut schedule, &running, true, NOW),
+            Visit::Sampled(_)
+        ));
+
+        let errored = Target {
+            provider: "machine0".into(),
+            ..target("errored")
+        };
+        assert_eq!(
+            visit(&db, &fake, &mut schedule, &errored, true, NOW + 30_000),
+            Visit::Skipped
+        );
+        assert_eq!(*fake.calls.borrow(), 1);
+
+        let Visit::Sampled(events) = visit(
+            &db,
+            &fake,
+            &mut schedule,
+            &running,
+            true,
+            NOW + 300_000,
+        ) else {
+            panic!("expected a sample");
+        };
+        assert!(matches!(
+            events.as_slice(),
+            [HealthEvent::Restarted {
+                cause: RestartCause::Unknown,
+                ..
+            }]
+        ));
         assert_eq!(*fake.calls.borrow(), 2);
     }
 
