@@ -589,10 +589,20 @@ pub fn parse_pull_markers(out: &str) -> Result<PullMarkers, String> {
     for line in out.lines() {
         let line = line.trim();
         if let Some(stage) = line.strip_prefix("TG-PULL-ERROR:") {
-            return Err(format!(
-                "pull-back failed in the sandbox at {}",
-                stage.trim()
-            ));
+            // The sandbox writes this text and the host shows it: only a plain
+            // stage token passes, never escape sequences or other bytes.
+            let stage = stage.trim();
+            let stage = if !stage.is_empty()
+                && stage.len() <= 32
+                && stage
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                stage
+            } else {
+                "an unrecognized stage"
+            };
+            return Err(format!("pull-back failed in the sandbox at {stage}"));
         } else if let Some(rest) = line.strip_prefix("TG-PULL-HEAD ") {
             let oid = rest.trim();
             if !is_hex_oid(oid) {
@@ -912,6 +922,17 @@ mod tests {
         );
         let err = parse_pull_markers("TG-PULL-ERROR:bundle\n").unwrap_err();
         assert!(err.contains("bundle"), "{err}");
+    }
+
+    #[test]
+    fn parse_pull_markers_never_echoes_sandbox_control_bytes() {
+        // A hostile sandbox controls this output; the error reaches the
+        // host's terminal and logs, so escape sequences must not pass through.
+        let err = parse_pull_markers("TG-PULL-ERROR:\u{1b}]0;owned\u{7}\u{1b}[2J\n").unwrap_err();
+        assert!(!err.contains('\u{1b}') && !err.contains('\u{7}'), "{err:?}");
+        assert!(err.contains("an unrecognized stage"), "{err}");
+        let err = parse_pull_markers("TG-PULL-ERROR:head\n").unwrap_err();
+        assert!(err.ends_with("at head"), "{err}");
     }
 
     #[test]

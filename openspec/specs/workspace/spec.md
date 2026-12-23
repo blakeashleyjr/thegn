@@ -375,7 +375,10 @@ implicitly recursing repo-controlled submodule URLs during the clone itself.
 Remote/provider creation SHALL provide the same accepted/pending/degraded
 outcome semantics. Initialization SHALL reject unsupported per-submodule
 options because the approval covers paths and URLs, while LOC boundary reads
-may ignore options that do not alter those paths.
+may ignore options that do not alter those paths. Both readers SHALL refuse
+`.gitmodules` text that Git reads differently from its literal form: quoted or
+backslash-escaped names and path/URL values, inline `#`/`;` comments in those
+values, and a repeated submodule name.
 
 When a staged clone is promoted, its directory mode SHALL match a directory
 created normally in the same parent under the current umask, including setgid
@@ -387,6 +390,13 @@ or sticky bits inherited by `mkdir` on that platform.
   update fails
 - **THEN** the workspace remains registered and the initialization failure is
   surfaced for recovery
+
+#### Scenario: Metadata Git would read differently is refused
+
+- **WHEN** a root `.gitmodules` declares `path = "../outside"`, a URL followed
+  by an inline comment, or the same submodule name twice
+- **THEN** initialization refuses the metadata instead of approving or running
+  a path or URL other than the one Git would use
 
 #### Scenario: Promoted clone preserves the parent’s normal directory mode
 

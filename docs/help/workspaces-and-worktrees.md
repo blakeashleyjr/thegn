@@ -83,7 +83,10 @@ submodules were not initialized. Set the mode to `"off"` to skip recursive
 clone, initialization, and deeper state reads.
 
 Before initialization, thegn normalizes the configured path/URL pairs and uses
-the repository-trust approval flow for a distinct submodule request. Denial or
+the repository-trust approval flow for a distinct submodule request. A
+`.gitmodules` that quotes or backslash-escapes a name, path or URL, puts an
+inline `#` or `;` comment after a path or URL, or repeats a submodule name is
+refused: Git would read it differently from the text you are asked to approve. Denial or
 an unavailable approval never enables `protocol.file.allow` and never blocks
 the checkout itself. The mode is trusted user/workspace configuration; a repo
 cannot turn it on through its own `.thegn.toml`.
