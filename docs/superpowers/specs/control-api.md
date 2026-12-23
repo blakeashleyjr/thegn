@@ -539,6 +539,16 @@ bytes, `seq`), `Activity` (JSON), `Lease` (opened/refreshed/released/reaped),
 `Pairing` (requested/approved/revoked), `Sessions` (re-list), `SessionExit`,
 and opt-in `Lagged { missed }`.
 
+`Hello.limits` advertises the caps this daemon enforces, so a client can respect
+them instead of being refused: `attach_streams_per_pairing`,
+`attach_streams_total`, `feed_streams_per_pairing`, `feed_streams_total`,
+`event_stream_connections`, `request_body_bytes`, `attach_input_bytes`,
+`paste_bytes`, `ws_tickets_per_pairing`, `idempotency_ttl_secs` and
+`idempotency_keys` (per principal), and `input_idempotency_ttl_secs` and
+`input_idempotency_keys` (the separate session input store). A missing field, or
+a missing `limits`, means the daemon did not advertise that cap, never that it is
+unlimited. gRPC does not carry `limits`.
+
 The generic event subscription parser accepts only the bounded `kinds`
 vocabulary (`activity`, `lease`, `pairing`, `sessions`, `exit`) and an optional
 session id. Pane kinds such as `snapshot` and `delta` are rejected as

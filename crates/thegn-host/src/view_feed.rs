@@ -822,7 +822,10 @@ async fn connect_once(
 }
 
 fn restart_daemon_status(missing: &[String]) -> String {
-    let feature = missing.first().map(String::as_str).unwrap_or("views.v1");
+    let feature = missing
+        .first()
+        .map(String::as_str)
+        .unwrap_or(FEATURE_VIEWS_V1);
     format!(
         "daemon is too old for views ({feature} missing); restart the daemon (sessions migrate)"
     )

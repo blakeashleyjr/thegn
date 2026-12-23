@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{SinkExt as _, StreamExt as _};
+use thegn_proto::client_timeouts;
 use thegn_proto::control_wire::MAX_WIRE_FRAME;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::time::Instant;
@@ -29,15 +30,15 @@ use crate::transport::{
 };
 
 /// Default connect (and handshake) bound.
-pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = client_timeouts::CONNECT;
 /// Default bound on one whole HTTP exchange.
-pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = client_timeouts::REQUEST;
 /// Default cap on one HTTP response.
 pub const DEFAULT_MAX_RESPONSE: usize = 8 * 1024 * 1024;
 /// Remote liveness: ping this often…
-const PING_EVERY: Duration = Duration::from_secs(15);
+const PING_EVERY: Duration = client_timeouts::PING_EVERY;
 /// …and give up when nothing arrives for this long.
-const READ_IDLE: Duration = Duration::from_secs(45);
+const READ_IDLE: Duration = client_timeouts::READ_IDLE;
 
 pub(super) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}

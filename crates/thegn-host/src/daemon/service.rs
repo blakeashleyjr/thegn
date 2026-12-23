@@ -7716,23 +7716,25 @@ impl ControlApi for DaemonService {
     }
 
     fn features(&self) -> Vec<String> {
+        use thegn_core::features as feature;
+
         let mut features = super::views::features();
         // `paste` message on the attach upstream (bracketed + sanitised by the
         // daemon per the session's mode), and the typed `pending_approval`
         // error code for a token awaiting operator approval.
-        features.push("attach-paste".to_owned());
+        features.push(feature::FEATURE_ATTACH_PASTE.to_owned());
         // `resize=keep` on the attach query: a reconnect never resizes the
         // shared PTY, and a re-attach of a held subscription never does either.
-        features.push("attach-keep-size".to_owned());
-        features.push("error-pending-approval".to_owned());
+        features.push(feature::FEATURE_ATTACH_KEEP_SIZE.to_owned());
+        features.push(feature::FEATURE_ERROR_PENDING_APPROVAL.to_owned());
         // `OpenSpec.program = "tui"` and the `parent_session` marker.
-        features.push("session-program-tui".to_owned());
-        features.push("session-parent".to_owned());
-        features.push("git-index.v1".to_owned());
-        features.push("git-discard.v1".to_owned());
-        features.push("ci-control.v1".to_owned());
-        features.push("search.v1".to_owned());
-        features.push("launch.v1".to_owned());
+        features.push(feature::FEATURE_SESSION_PROGRAM_TUI.to_owned());
+        features.push(feature::FEATURE_SESSION_PARENT.to_owned());
+        features.push(feature::FEATURE_GIT_INDEX_V1.to_owned());
+        features.push(feature::FEATURE_GIT_DISCARD_V1.to_owned());
+        features.push(feature::FEATURE_CI_CONTROL_V1.to_owned());
+        features.push(feature::FEATURE_SEARCH_V1.to_owned());
+        features.push(feature::FEATURE_LAUNCH_V1.to_owned());
         features
     }
 

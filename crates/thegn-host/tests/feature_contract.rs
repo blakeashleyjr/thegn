@@ -33,7 +33,7 @@ fn hello_features_and_gui_feature_checks_are_pinned_and_documented() {
     let root = root();
     let mut daemon = BTreeSet::new();
     for relative in [
-        "crates/thegn-proto/src/view.rs",
+        "crates/thegn-proto/src/features.rs",
         "crates/thegn-host/src/daemon/views.rs",
         "crates/thegn-host/src/daemon/service.rs",
     ] {
