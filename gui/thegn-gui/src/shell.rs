@@ -40,6 +40,7 @@ mod config;
 #[cfg(not(target_arch = "wasm32"))]
 mod files;
 mod outbound;
+mod power;
 // Streams the desktop asciicast to disk: file I/O belongs to the shell.
 #[cfg(not(target_arch = "wasm32"))]
 mod recorder;
@@ -178,6 +179,8 @@ pub enum UserEvent {
     Wake,
     /// Browser: asynchronous GPU setup finished.
     GfxReady,
+    /// The machine went onto or off battery power (Linux: UPower or sysfs).
+    OnBattery(bool),
     /// Browser DOM composition events from the hidden mobile/IME input.
     #[cfg(target_arch = "wasm32")]
     ImePreedit { session: u64, text: String },
@@ -752,6 +755,8 @@ impl Shell {
         };
         #[cfg(not(target_arch = "wasm32"))]
         let media_tx = spawn_media_worker(proxy.clone());
+        #[cfg(target_os = "linux")]
+        power::spawn_battery_probe(proxy.clone());
         Self {
             core: LoopCore::new(FramePacer::new(opts.latency)),
             opts,
@@ -2182,6 +2187,8 @@ impl ApplicationHandler<UserEvent> for Shell {
                 self.update(UiEvent::MediaSnapshot(result), event_loop)
             }
             UserEvent::HelpPages(result) => self.update(UiEvent::HelpPages(result), event_loop),
+            // `about_to_wait` re-reads the pacer's deadline; no redraw needed.
+            UserEvent::OnBattery(on) => self.core.pacer.set_on_battery(on),
             #[cfg(target_arch = "wasm32")]
             UserEvent::ImePreedit { session, text }
                 if self.web_ime.as_ref().is_some_and(|input| {

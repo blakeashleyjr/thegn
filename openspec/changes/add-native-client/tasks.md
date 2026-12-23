@@ -230,7 +230,7 @@ workspace = true` is already enforced for every member; hook landed in A1 with
       change), budget derived from it, present-mode policy from surface
       capabilities behind `LatencyMode`, one frame of swapchain latency, wake
       coalescing per refresh interval, down-clocking when unfocused or on
-      battery, no presents when occluded. Unit tests on the pure pacing policy. (done on parity `cf3435a3d2`; lands in G2).
+      battery, no presents when occluded. Unit tests on the pure pacing policy. (done on parity `cf3435a3d2`; lands in G2). (Linux battery probe: THE-4505.)
 - [ ] 2.12 Frame-stats recorder and work-shape tests: zero uploads for an
       unchanged scene, one row's bytes for one dirty row, one instanced draw
       per pipeline per batch, scrolling by transform. Loud report when the
