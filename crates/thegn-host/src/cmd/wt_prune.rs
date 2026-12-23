@@ -71,7 +71,7 @@ const MAX_CHERRY_COMMITS: usize = 256;
 const STATUS_STDOUT_CAP: usize = 8 * 1024 * 1024;
 
 /// Read complete porcelain records without text trimming or output truncation.
-fn read_status(git: &GitLoc) -> Result<String> {
+pub(crate) fn read_status(git: &GitLoc) -> Result<String> {
     let status = run_raw_status_command(
         git,
         &[
