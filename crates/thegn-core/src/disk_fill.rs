@@ -72,7 +72,7 @@ pub fn project(points: &[(f64, f64)]) -> Option<DiskFillEta> {
         max_x = max_x.max(x);
     }
     let span = max_x - min_x;
-    if span < MIN_SPAN_SECS {
+    if !span.is_finite() || span < MIN_SPAN_SECS {
         return None;
     }
 
@@ -89,10 +89,11 @@ pub fn project(points: &[(f64, f64)]) -> Option<DiskFillEta> {
     if sxx <= 0.0 {
         return None;
     }
-    // Bytes/second: negative while filling. `slope` is finite (finite inputs,
-    // `sxx > 0`), so a plain `>= 0` cleanly rejects flat and growing disks.
+    // Bytes/second: negative while filling. Extreme finite inputs can still
+    // overflow the sums above into non-finite values, so require a finite
+    // fitted slope before using it.
     let slope = sxy / sxx;
-    if slope >= 0.0 {
+    if !slope.is_finite() || slope >= 0.0 {
         return None;
     }
     let bytes_per_sec = -slope;
@@ -112,11 +113,15 @@ pub fn project(points: &[(f64, f64)]) -> Option<DiskFillEta> {
     // Gate 3: the modeled decline across the window must be a real fraction of
     // free space, not noise. `bytes_per_sec * span` is how much the fit says was
     // consumed over the observed window.
-    if bytes_per_sec * span < MIN_TREND_FRACTION * free_now {
+    let decline = bytes_per_sec * span;
+    if !decline.is_finite() || decline < MIN_TREND_FRACTION * free_now {
         return None;
     }
 
     let hours = free_now / bytes_per_sec / 3600.0;
+    if !hours.is_finite() {
+        return None;
+    }
     Some(DiskFillEta {
         hours,
         bytes_per_sec,
@@ -196,6 +201,24 @@ mod tests {
             project(&pts).is_none(),
             "noise-driven micro-slope must be declined"
         );
+    }
+
+    #[test]
+    fn overflowing_sample_scale_never_projects_a_non_finite_eta() {
+        // Finite samples whose arithmetic overflows f64 must be declined, not
+        // returned as a NaN/inf projection that poisons the alert comparison.
+        let wild_x: Vec<(f64, f64)> = (0..8)
+            .map(|i| {
+                let x = if i % 2 == 0 { -1.0e308 } else { 1.0e308 };
+                (x, 1.0e308)
+            })
+            .collect();
+        assert!(project(&wild_x).is_none());
+
+        let huge_free: Vec<(f64, f64)> = (0..=8)
+            .map(|i| (i as f64 * 100.0, 1.0e308))
+            .collect();
+        assert!(project(&huge_free).is_none());
     }
 
     #[test]
