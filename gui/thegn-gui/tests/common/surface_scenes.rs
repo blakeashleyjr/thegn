@@ -1044,6 +1044,7 @@ pub fn shares_open(r: &mut Rig) {
                 url: Some("https://preview.example.test/app".into()),
                 expires_at_ms: Some(1_800_000_060_000),
                 worktree: "/work/merry-stream".into(),
+                ..Default::default()
             },
             thegn_proto::view::ShareViewItem {
                 kind: "forward".into(),
@@ -1051,6 +1052,7 @@ pub fn shares_open(r: &mut Rig) {
                 url: None,
                 expires_at_ms: None,
                 worktree: "/work/quiet-river".into(),
+                ..Default::default()
             },
             thegn_proto::view::ShareViewItem {
                 kind: "share".into(),
@@ -1060,6 +1062,7 @@ pub fn shares_open(r: &mut Rig) {
                 ),
                 expires_at_ms: Some(1_800_003_600_000),
                 worktree: "/work/bright-field".into(),
+                ..Default::default()
             },
         ],
         truncated: false,

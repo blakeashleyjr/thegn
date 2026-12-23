@@ -7,6 +7,7 @@
 //! for a "10 minutes before" reminder.
 
 use chrono::{DateTime, Utc};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::{CalEvent, GapPolicy, event_status_policy};
@@ -146,11 +147,17 @@ where
         } else {
             &e.reminders[..]
         };
+        // A feed may repeat the same VALARM lead thousands of times within the
+        // event budget. Collapse identical leads before cloning the payload.
+        let mut seen_leads = BTreeSet::new();
         for r in reminders {
             // Beyond the supported horizon the host never even loads the
             // occurrence, so honouring it only when it happens to be cached
             // would make it fire intermittently.
             if r.minutes_before > MAX_LEAD_MINS {
+                continue;
+            }
+            if !seen_leads.insert(r.minutes_before) {
                 continue;
             }
             let trigger = start_ms.saturating_sub(i64::from(r.minutes_before) * 60_000);

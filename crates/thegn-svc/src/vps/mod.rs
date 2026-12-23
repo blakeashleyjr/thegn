@@ -22,7 +22,7 @@ pub mod ssh_shim;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -761,8 +761,10 @@ pub struct VpsProvider {
     credential_ref: Option<String>,
     /// Resolved public IPs keyed by instance name (registry, then API). Keyed
     /// by name because every lifecycle/exec call takes the target id.
-    ips: Mutex<HashMap<String, String>>,
-    resolve_epochs: Mutex<HashMap<String, u64>>,
+    /// Shared (`Arc`) so the cold-resolve cache write can publish under the
+    /// epoch fence from the blocking pool.
+    ips: Arc<Mutex<HashMap<String, String>>>,
+    resolve_epochs: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl VpsProvider {
@@ -772,8 +774,8 @@ impl VpsProvider {
             client: crate::provider::provider_http_client(),
             owner: None,
             credential_ref: None,
-            ips: Mutex::new(HashMap::new()),
-            resolve_epochs: Mutex::new(HashMap::new()),
+            ips: Arc::new(Mutex::new(HashMap::new())),
+            resolve_epochs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -929,9 +931,18 @@ impl VpsProvider {
             .map_err(|error| crate::provider::redacted_transport_error("vps", "POST", &error))?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(crate::provider::lifecycle_status_error(
-                "vps", "POST", status,
-            ));
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                return Err(crate::provider::lifecycle_status_error(
+                    "vps", "POST", status,
+                ));
+            }
+            // Keep the status as data so `create` can tell a definite refusal
+            // from an ambiguous one without parsing the rendered message.
+            return Err(crate::provider::ProviderHttpStatusError::new(
+                "vps: POST failed".to_owned(),
+                status,
+            )
+            .into());
         }
         crate::provider::response_json(resp, "vps", "POST").await
     }
@@ -1130,7 +1141,13 @@ impl VpsProvider {
         {
             return Ok(ip);
         }
-        let existing = registry::read_checked(name).with_context(|| {
+        // Ledger I/O stays off the async runtime (as create and destroy do).
+        let read_name = name.to_owned();
+        let existing = off_runtime("resolve ledger read", move || {
+            registry::read_checked(&read_name)
+        })
+        .await
+        .with_context(|| {
             format!(
                 "vps: the ledger record for {name} is unreadable; refusing to resolve or rewrite it"
             )
@@ -1177,29 +1194,41 @@ impl VpsProvider {
             account: account.clone(),
             worktree: String::new(),
         };
-        let epochs = self.resolve_epochs.lock().unwrap();
-        if epochs.get(name).copied().unwrap_or_default() != resolve_epoch {
-            anyhow::bail!("vps: instance {name} was destroyed while resolving its address");
-        }
-        let cache_write = registry::update_locked_at(&registry::dir(), name, |current| {
-            let compatible = current.as_ref().is_none_or(|record| {
-                record.provider == self.spec.kind.as_str()
-                    && may_write_resolve_cache(Some(record), &account)
-            });
-            Ok(compatible.then_some(cache_record))
-        });
-        if let Err(error) = cache_write {
-            tracing::debug!(
-                target: "thegn::vps",
-                %error,
-                "registry cache write failed"
-            );
-        }
-        self.ips
-            .lock()
-            .unwrap()
-            .insert(name.to_string(), ip.clone());
-        drop(epochs);
+        // The cache write takes the ledger flock and fsyncs, so it runs on the
+        // blocking pool. The epoch fence is held across the write and the
+        // in-memory publish, exactly as before, so a destroy that started
+        // meanwhile still wins.
+        let epochs = Arc::clone(&self.resolve_epochs);
+        let ips = Arc::clone(&self.ips);
+        let kind = self.spec.kind.as_str();
+        let write_name = name.to_owned();
+        let cache_ip = ip.clone();
+        off_runtime("resolve cache write", move || {
+            let epochs = epochs.lock().unwrap();
+            if epochs.get(&write_name).copied().unwrap_or_default() != resolve_epoch {
+                anyhow::bail!(
+                    "vps: instance {write_name} was destroyed while resolving its address"
+                );
+            }
+            let cache_write =
+                registry::update_locked_at(&registry::dir(), &write_name, |current| {
+                    let compatible = current.as_ref().is_none_or(|record| {
+                        record.provider == kind && may_write_resolve_cache(Some(record), &account)
+                    });
+                    Ok(compatible.then_some(cache_record))
+                });
+            if let Err(error) = cache_write {
+                tracing::debug!(
+                    target: "thegn::vps",
+                    %error,
+                    "registry cache write failed"
+                );
+            }
+            ips.lock().unwrap().insert(write_name, cache_ip);
+            drop(epochs);
+            Ok(())
+        })
+        .await?;
         Ok(ip)
     }
 
@@ -1659,6 +1688,19 @@ where
         .with_context(|| format!("vps: {what} worker failed"))?
 }
 
+/// Whether a failed create POST proves no instance was created: an expired
+/// credential, or a non-transient 4xx. A transport error, a 5xx, a 408 or a
+/// 429 is ambiguous: the provider may have accepted the create, so the intent
+/// stays for the reaper to reconcile.
+fn create_definitely_refused(error: &anyhow::Error) -> bool {
+    crate::provider::is_provider_auth_expired(error)
+        || error
+            .downcast_ref::<crate::provider::ProviderHttpStatusError>()
+            .is_some_and(|error| {
+                error.status.is_client_error() && !crate::provider::transient_status(error.status)
+            })
+}
+
 fn poll_stopped(parsed_running: Option<bool>) -> bool {
     matches!(parsed_running, Some(false))
 }
@@ -1748,9 +1790,7 @@ impl RemoteProvider for VpsProvider {
                     // A definite API rejection means no instance exists — clear the
                     // intent record. A transport error is ambiguous: keep the record
                     // for the reaper to reconcile.
-                    if crate::provider::is_provider_auth_expired(&e)
-                        || e.to_string().contains("failed (4")
-                    {
+                    if create_definitely_refused(&e) {
                         let expected = intent_guard.record().cloned();
                         if let Err(cleanup) = off_runtime("intent cleanup", move || {
                             if let Some(expected) = expected {
@@ -1888,14 +1928,15 @@ impl RemoteProvider for VpsProvider {
                     )
                     .await;
             };
-            // Retry transient statuses: a leaked VPS bills forever (same policy as
-            // the sprites destroy).
+            // Retry transient statuses and transport failures: a leaked VPS bills
+            // forever, and DELETE is idempotent (a repeat answers 404, which the
+            // absence check handles).
             let base = self.spec.validated_api_base()?;
             let authority = crate::provider::authority_key(&base)?;
             let url = self.shaper().server_url(&base, &iid);
             let mut last_status = None;
             for attempt in 0..DESTROY_ATTEMPTS {
-                let status = {
+                let sent = {
                     let _permit = crate::provider::CONTROL_GATE
                         .acquire_priority(&authority)
                         .await?;
@@ -1905,10 +1946,30 @@ impl RemoteProvider for VpsProvider {
                         .timeout(crate::provider::CONTROL_TIMEOUT)
                         .send()
                         .await
-                        .map_err(|error| {
-                            crate::provider::redacted_transport_error("vps", "DELETE", &error)
-                        })?
-                        .status()
+                };
+                let status = match sent {
+                    Ok(response) => response.status(),
+                    // A dropped connection or timeout is as transient as a 5xx.
+                    // A reset after connect surfaces as a request-send error, so
+                    // include that category in this bounded retry budget.
+                    Err(error)
+                        if (crate::provider::transient_err(&error) || error.is_request())
+                            && attempt + 1 < DESTROY_ATTEMPTS =>
+                    {
+                        tracing::debug!(
+                            target: "thegn::vps",
+                            error = %crate::provider::redacted_transport_error("vps", "DELETE", &error),
+                            attempt,
+                            "retrying VPS destroy after a transport error"
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        continue;
+                    }
+                    Err(error) => {
+                        return Err(crate::provider::redacted_transport_error(
+                            "vps", "DELETE", &error,
+                        ));
+                    }
                 };
                 if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
                     self.confirm_absent(
@@ -3749,6 +3810,62 @@ mod tests {
         assert!(registry::read(name).is_none());
     }
 
+    /// Regression: a cold `resolve_ip` wrote the ledger cache row (ledger
+    /// flock + fsync) on the async runtime thread while holding the resolve
+    /// epoch mutex, so a contended ledger lock stalled every task on that
+    /// worker until the other holder let go.
+    #[tokio::test(flavor = "current_thread")]
+    async fn resolve_ip_cache_write_does_not_block_the_runtime_thread() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-destroy-proof";
+        // No ledger row: resolve falls through to the inventory, then writes
+        // the cache row under the ledger lock.
+        let (base, _server, requests) = fake_hetzner_server(200, true, 42, 200).await;
+        let provider = destroy_test_provider(name, base);
+
+        // Hold the ledger lock from another thread, as a concurrent thegn
+        // process would, for longer than the runtime probe waits.
+        let lock = registry::open_lock_at(&registry::dir(), registry::RESERVE_LOCK).unwrap();
+        lock.lock().unwrap();
+        let released = Arc::new(AtomicBool::new(false));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let released = Arc::clone(&released);
+            std::thread::spawn(move || {
+                if release_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_err()
+                {
+                    tracing::debug!("resolve ledger-lock test watchdog released the lock");
+                }
+                released.store(true, Ordering::SeqCst);
+                drop(lock);
+            })
+        };
+
+        // The runtime is single-threaded: if resolve flocks on it, the probe's
+        // timer cannot fire until the holder (watchdog) lets go.
+        let (resolved, probe_saw_lock_held) = tokio::join!(provider.resolve_ip(name), async {
+            while requests.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let held = !released.load(Ordering::SeqCst);
+            if release_tx.send(()).is_err() {
+                tracing::debug!("resolve ledger-lock test holder already released");
+            }
+            held
+        });
+        holder.join().unwrap();
+        assert_eq!(resolved.unwrap(), "192.0.2.42");
+        assert!(
+            probe_saw_lock_held,
+            "resolve_ip blocked the runtime thread on the ledger lock"
+        );
+        assert_eq!(registry::read(name).unwrap().ip, "192.0.2.42");
+    }
+
     async fn fake_json_server(
         route: fn(&str, &str) -> (u16, String),
     ) -> (String, tokio::task::JoinHandle<()>) {
@@ -3863,5 +3980,158 @@ mod tests {
                 .contains("snapshot action 5 not complete after"),
             "{error:#}"
         );
+    }
+
+    /// A Hetzner fixture that already holds the managed key and answers the
+    /// create POST with `create_status`.
+    fn create_route(method: &str, path: &str, create_status: u16) -> (u16, String) {
+        if method == "GET" && path.starts_with("/ssh_keys?") {
+            (
+                200,
+                serde_json::json!({
+                    "ssh_keys": [{"id": 7, "public_key": TEST_PUBKEY}],
+                    "meta": {"pagination": {"page": 1, "next_page": null, "total_entries": 1}}
+                })
+                .to_string(),
+            )
+        } else if method == "POST" && path == "/servers" {
+            (create_status, "{}".to_owned())
+        } else {
+            (500, "{}".to_owned())
+        }
+    }
+
+    fn create_route_429(method: &str, path: &str) -> (u16, String) {
+        create_route(method, path, 429)
+    }
+
+    fn create_route_422(method: &str, path: &str) -> (u16, String) {
+        create_route(method, path, 422)
+    }
+
+    #[test]
+    fn create_refusal_classification_uses_the_status_not_the_message() {
+        let status = |code: u16| -> anyhow::Error {
+            crate::provider::ProviderHttpStatusError::new(
+                "vps: POST failed".to_owned(),
+                reqwest::StatusCode::from_u16(code).unwrap(),
+            )
+            .into()
+        };
+        assert!(create_definitely_refused(&status(422)));
+        assert!(create_definitely_refused(&status(409)));
+        assert!(create_definitely_refused(
+            &crate::provider::lifecycle_status_error(
+                "vps",
+                "POST",
+                reqwest::StatusCode::UNAUTHORIZED,
+            )
+        ));
+        // Ambiguous: the request may have been acted on.
+        assert!(!create_definitely_refused(&status(408)));
+        assert!(!create_definitely_refused(&status(429)));
+        assert!(!create_definitely_refused(&status(503)));
+        assert!(!create_definitely_refused(&anyhow!(
+            "vps: POST provider endpoint timed out"
+        )));
+        // A message that merely reads like a 4xx is not a status.
+        assert!(!create_definitely_refused(&anyhow!(
+            "vps: POST failed (404 Not Found)"
+        )));
+    }
+
+    #[tokio::test]
+    async fn create_keeps_the_intent_after_an_ambiguous_429() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-create-429";
+        let (base, _server) = fake_json_server(create_route_429).await;
+        let provider = destroy_test_provider(name, base);
+
+        let error = match provider.create().await {
+            Ok(handle) => panic!("create must fail on a 429, got {}", handle.id),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("429"), "{error:#}");
+        let row = registry::read(name).expect("an ambiguous create keeps its intent row");
+        assert_eq!(row.state, "creating");
+    }
+
+    #[tokio::test]
+    async fn create_clears_the_intent_after_a_definite_422() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-create-422";
+        let (base, _server) = fake_json_server(create_route_422).await;
+        let provider = destroy_test_provider(name, base);
+
+        let error = match provider.create().await {
+            Ok(handle) => panic!("create must fail on a 422, got {}", handle.id),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("422"), "{error:#}");
+        assert!(registry::read(name).is_none());
+    }
+
+    #[tokio::test]
+    async fn destroy_retries_a_transport_error_on_delete() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-destroy-proof";
+        write_destroy_test_record(name);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let provider = destroy_test_provider(name, base);
+        let delete_requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let server_deletes = std::sync::Arc::clone(&delete_requests);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let deletes = std::sync::Arc::clone(&server_deletes);
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let first = request.lines().next().unwrap_or_default();
+                    if first.starts_with("DELETE ") {
+                        let count = deletes.fetch_add(1, Ordering::SeqCst);
+                        if count == 0 {
+                            // Close the first DELETE without a response. reqwest
+                            // reports a request-send error, not connect or timeout.
+                            return;
+                        }
+                        let body = "{}";
+                        let response = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if let Err(error) = sock.write_all(response.as_bytes()).await {
+                            tracing::debug!(%error, "best-effort test server response write");
+                        }
+                        return;
+                    }
+                    let body = if first.starts_with("GET /servers?") {
+                        r#"{"servers":[],"meta":{"pagination":{"next_page":null,"total_entries":0}}}"#
+                    } else {
+                        "{}"
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if let Err(error) = sock.write_all(response.as_bytes()).await {
+                        tracing::debug!(%error, "best-effort test server response write");
+                    }
+                });
+            }
+        });
+
+        let result = provider.destroy(name).await;
+        server.abort();
+        result.expect("a dropped first DELETE is retried");
+        assert_eq!(delete_requests.load(Ordering::SeqCst), 2);
+        assert!(registry::read(name).is_none());
     }
 }

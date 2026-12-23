@@ -103,6 +103,51 @@ impl std::fmt::Display for CalendarViewError {
     }
 }
 
+/// Drop only the buckets inside `covered`, leaving previously visited months
+/// outside it untouched. The snapshot keeps every visited month, so a whole-map
+/// `retain` would rescan them all on each authoritative delivery.
+fn clear_covered_dates(
+    events: &mut BTreeMap<NaiveDate, Vec<Arc<CalEvent>>>,
+    covered: (NaiveDate, NaiveDate),
+) {
+    let (start, end) = covered;
+    if start > end {
+        return;
+    }
+    let stale: Vec<NaiveDate> = events
+        .range(start..=end)
+        .map(|(date, _)| {
+            #[cfg(test)]
+            scan_probe::record_scan();
+            *date
+        })
+        .collect();
+    for date in stale {
+        events.remove(&date);
+    }
+}
+
+#[cfg(test)]
+mod scan_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static SCANNED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn reset_scan() {
+        SCANNED.with(|count| count.set(0));
+    }
+
+    pub(super) fn record_scan() {
+        SCANNED.with(|count| count.set(count.get() + 1));
+    }
+
+    pub(super) fn scans() -> usize {
+        SCANNED.with(|count| count.get())
+    }
+}
+
 /// Fold one delivered month into a snapshot (the docs cache or an open popup).
 ///
 /// Events land only when the month was actually produced, and only then is
@@ -121,7 +166,7 @@ pub(crate) fn fold_month(
     }
     if let Some(month) = &payload.events {
         if payload.error.is_none() {
-            events.retain(|date, _| *date < payload.covered.0 || *date > payload.covered.1);
+            clear_covered_dates(events, payload.covered);
         }
         for (date, evs) in month {
             events.insert(*date, evs.clone());
@@ -237,7 +282,7 @@ impl CalendarDocs {
                 show_agenda: cfg.show_agenda,
                 agenda_rows: cfg.agenda_rows.max(1),
                 show_markers: cfg.show_event_markers,
-                has_sources: !cfg.active_accounts().is_empty(),
+                has_sources: cfg.has_active_accounts(),
             },
             clocks,
             home,
@@ -384,6 +429,35 @@ mod tests {
         assert!(!docs.events.contains_key(&stale_in_slack));
         assert!(docs.events.contains_key(&outside_coverage));
         assert!(docs.loaded.contains(&(2026, 8)));
+    }
+
+    #[test]
+    fn authoritative_delivery_scans_only_covered_buckets() {
+        let mut docs = CalendarDocs::default();
+        let mut day = NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
+        for _ in 0..400 {
+            docs.events.insert(day, vec![event()]);
+            day = day.succ_opt().unwrap();
+        }
+        let stale = NaiveDate::from_ymd_opt(2026, 8, 15).unwrap();
+        let outside = NaiveDate::from_ymd_opt(2026, 7, 20).unwrap();
+        docs.events.insert(stale, vec![event()]);
+        docs.events.insert(outside, vec![event()]);
+
+        scan_probe::reset_scan();
+        docs.merge(&payload(Some(Vec::new()), None));
+
+        assert_eq!(
+            scan_probe::scans(),
+            1,
+            "only the stale bucket inside the covered range may be scanned"
+        );
+        assert!(!docs.events.contains_key(&stale));
+        assert!(docs.events.contains_key(&outside));
+        assert!(
+            docs.events
+                .contains_key(&NaiveDate::from_ymd_opt(2020, 1, 1).unwrap())
+        );
     }
 
     #[test]

@@ -7,10 +7,16 @@ pub struct LogBuffer {
     capacity: usize,
 }
 
+/// Most entries [`LogBuffer::new`] allocates up front. The capacity comes from
+/// config (`[diagnostics] ring_size`), so preallocating all of it would panic
+/// ("capacity overflow") or abort on an absurd value; past this the deque
+/// grows on demand, still bounded by `capacity`.
+const PREALLOC_LIMIT: usize = 1024;
+
 impl LogBuffer {
     pub fn new(capacity: usize) -> Self {
         Self {
-            buffer: VecDeque::with_capacity(capacity),
+            buffer: VecDeque::with_capacity(capacity.min(PREALLOC_LIMIT)),
             capacity,
         }
     }
@@ -72,5 +78,17 @@ mod tests {
             b.push("line");
         }
         assert!(b.is_empty());
+    }
+
+    /// `[diagnostics] ring_size` is an unvalidated `usize`: a huge value used
+    /// to be preallocated in full and panicked with "capacity overflow" when
+    /// the first WARN event built the ring.
+    #[test]
+    fn huge_capacity_does_not_preallocate() {
+        let mut b = LogBuffer::new(usize::MAX);
+        b.push("a");
+        b.push("b");
+        assert_eq!(b.len(), 2);
+        assert!(b.buffer.capacity() < 1 << 20);
     }
 }

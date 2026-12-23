@@ -681,6 +681,14 @@ impl HealthCache {
         self.lock().remove(key);
     }
 
+    /// Run `f` on a sandbox's reading under the lock, without cloning it: the
+    /// per-paint read for surfaces that only format the reading (cloning it
+    /// would copy the whole [`HISTORY_LEN`]-sample history every frame).
+    /// Keep `f` short; the sampler waits on the same lock.
+    pub fn with_reading<R>(&self, key: &str, f: impl FnOnce(&HealthReading) -> R) -> Option<R> {
+        self.lock().get(key).map(f)
+    }
+
     /// The level and note only: what the sidebar needs, without cloning the
     /// history.
     pub fn badge(&self, key: &str) -> Option<(HealthLevel, Option<String>)> {
@@ -1183,6 +1191,25 @@ oom [  812.1] Out of memory: Killed process 4242 (rustc) total-vm:5000000kB, ano
         assert_eq!(
             c.reading("w").unwrap().lifetime_left_at(10_000_000),
             Some(0)
+        );
+    }
+
+    /// HUNT2-perf-core-85: the panel paint reads through `with_reading`, which
+    /// borrows the stored reading instead of cloning its sample history.
+    #[test]
+    fn with_reading_borrows_the_stored_reading() {
+        let c = HealthCache::default();
+        assert_eq!(c.with_reading("w", |r| r.history.len()), None);
+        for i in 0..3 {
+            c.record("w", sample_lm(0.1, 10), i, None, None);
+        }
+        let stored = c.with_reading("w", |r| r.history.as_ptr()).unwrap();
+        let again = c.with_reading("w", |r| r.history.as_ptr()).unwrap();
+        assert_eq!(stored, again, "the same stored history, not a copy");
+        assert_eq!(c.with_reading("w", |r| r.history.len()), Some(3));
+        assert_eq!(
+            c.with_reading("w", HealthReading::level),
+            Some(c.reading("w").unwrap().level())
         );
     }
 

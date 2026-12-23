@@ -429,6 +429,20 @@ pub fn merge_db_hosts(cfg: &mut Config) {
     }
 }
 
+/// Describe why a destination component is unsafe to pass to ssh or
+/// dumbpipe: a leading `-` is read as an option, and whitespace or control
+/// characters break argv or terminal output. The problem text carries no
+/// component value, so callers can report it without leaking a ticket.
+fn target_component_problem(value: &str) -> Option<&'static str> {
+    if value.starts_with('-') {
+        Some("must not start with '-'")
+    } else if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        Some("must not contain whitespace or control characters")
+    } else {
+        None
+    }
+}
+
 /// Parse an "add host" target string into a [`HostConfig`]:
 /// `user@host[:port]` ⇒ ssh reach; `dumbpipe:<ticket>` (+ `user`) ⇒ iroh.
 /// The name defaults to a slug of the hostname when the caller passes none.
@@ -441,17 +455,34 @@ pub fn parse_host_target(
         return Err("empty host target".into());
     }
     if let Some(ticket) = t.strip_prefix("dumbpipe:") {
-        if ticket.trim().is_empty() {
+        let ticket = ticket.trim();
+        if ticket.is_empty() {
             return Err("iroh host needs a ticket after \"dumbpipe:\"".into());
+        }
+        // The ticket is a positional argument to `dumbpipe connect-tcp`.
+        // Secret references are validated after expansion at binding time;
+        // their spelling is never passed to dumbpipe (and a `file:` path may
+        // legitimately contain spaces).
+        let is_secret_ref = ticket.starts_with("env:") || ticket.starts_with("file:");
+        if !is_secret_ref
+            && let Some(problem) = target_component_problem(ticket)
+        {
+            return Err(format!("bad iroh ticket ({problem})"));
         }
         let user = iroh_user
             .map(str::trim)
             .filter(|u| !u.is_empty())
             .ok_or("iroh host needs a user (user@ prefix is not part of a ticket)")?;
+        if let Some(problem) = target_component_problem(user) {
+            return Err(format!("bad iroh user ({problem})"));
+        }
+        if user.contains('@') {
+            return Err("bad iroh user (must not contain '@')".into());
+        }
         let hc = HostConfig {
             reach: HostReach::Iroh,
             iroh: HostIrohConfig {
-                ticket: ticket.trim().to_string(),
+                ticket: ticket.to_string(),
                 user: user.to_string(),
                 ..HostIrohConfig::default()
             },
@@ -501,6 +532,14 @@ pub fn parse_host_target(
     };
     if host.is_empty() {
         return Err(format!("bad ssh target {t:?} (want user@host[:port])"));
+    }
+    if let Some(user) = user_prefix
+        && let Some(problem) = target_component_problem(user)
+    {
+        return Err(format!("bad ssh target {t:?} (user {problem})"));
+    }
+    if let Some(problem) = target_component_problem(host) {
+        return Err(format!("bad ssh target {t:?} (host {problem})"));
     }
     // Keep brackets in the persisted spelling. SSH accepts the bracketed
     // destination, and file-transfer tools need them to separate IPv6 from
@@ -587,20 +626,44 @@ impl Config {
                     ));
                     return None;
                 };
-                if hc.iroh.user.trim().is_empty() {
+                let ticket = ticket.trim();
+                if ticket.is_empty() {
+                    config_warn(&format!(
+                        "[host.{name}] reach = \"iroh\" needs a non-empty ticket"
+                    ));
+                    return None;
+                }
+                if let Some(problem) = target_component_problem(ticket) {
+                    config_warn(&format!(
+                        "[host.{name}] bad iroh ticket ({problem})"
+                    ));
+                    return None;
+                }
+                let user = hc.iroh.user.trim();
+                if user.is_empty() {
                     config_warn(&format!(
                         "[host.{name}] reach = \"iroh\" needs [host.{name}.iroh] user"
                     ));
                     return None;
                 }
+                if let Some(problem) = target_component_problem(user) {
+                    config_warn(&format!("[host.{name}] bad iroh user ({problem})"));
+                    return None;
+                }
+                if user.contains('@') {
+                    config_warn(&format!(
+                        "[host.{name}] bad iroh user (must not contain '@')"
+                    ));
+                    return None;
+                }
                 Reach::Iroh(IrohReach {
-                    ticket,
+                    ticket: ticket.to_string(),
                     ssh_port: if hc.iroh.ssh_port == 0 {
                         22
                     } else {
                         hc.iroh.ssh_port
                     },
-                    user: hc.iroh.user.trim().to_string(),
+                    user: user.to_string(),
                 })
             }
             HostReach::Cloud => {
@@ -1241,6 +1304,146 @@ mod tests {
     fn parse_host_target_rejects_empty_iroh_ticket() {
         assert!(parse_host_target("dumbpipe:", Some("me")).is_err());
         assert!(parse_host_target("dumbpipe:   ", Some("me")).is_err());
+    }
+
+    /// Regression: an option-shaped destination was accepted and persisted;
+    /// the control plane places the destination before `--`, so
+    /// `ssh … -oProxyCommand=… --` ran a local command. The iroh user lands
+    /// in `<user>@127.0.0.1` and the ticket is a positional dumbpipe argument.
+    #[test]
+    fn parse_host_target_rejects_option_shaped_destinations() {
+        for bad in [
+            "-oProxyCommand=touch$IFS/tmp/x",
+            "-oProxyCommand=x@box",
+            "me@-oProxyCommand=x",
+            "me@box\tx",
+            "me@bo\u{1b}x",
+            "me x@box",
+        ] {
+            assert!(parse_host_target(bad, None).is_err(), "accepted {bad:?}");
+        }
+        assert!(parse_host_target("dumbpipe:ticket", Some("-oProxyCommand=x")).is_err());
+        assert!(parse_host_target("dumbpipe:ticket", Some("me@evil")).is_err());
+        assert!(parse_host_target("dumbpipe:--help", Some("me")).is_err());
+        // Component errors must not echo an otherwise valid ticket.
+        let leaked_user = parse_host_target("dumbpipe:nodeabc123", Some("-invalid")).unwrap_err();
+        assert!(
+            !leaked_user.contains("nodeabc123"),
+            "error leaked ticket: {leaked_user}"
+        );
+        let leaked_ticket =
+            parse_host_target("dumbpipe:--help-nodeabc123", Some("me")).unwrap_err();
+        assert!(
+            !leaked_ticket.contains("nodeabc123"),
+            "error leaked ticket: {leaked_ticket}"
+        );
+        // Secret-reference spellings are resolved and validated at binding
+        // time; a `file:` path with spaces is valid add-host input.
+        assert!(parse_host_target("dumbpipe:file:/tmp/host ticket", Some("me")).is_ok());
+        assert!(parse_host_target("dumbpipe:env:THEGN_TEST_IROH_TICKET", Some("me")).is_ok());
+        // Ordinary targets keep working.
+        assert!(parse_host_target("me@build-host-1:2222", None).is_ok());
+        assert!(parse_host_target("me-2@build-host-1", None).is_ok());
+        assert!(parse_host_target("dumbpipe:nodeabc", Some("me")).is_ok());
+    }
+
+    /// Regression: declarative and DB/persisted Iroh definitions bypass
+    /// `parse_host_target`; the resolved ticket and user must be validated at
+    /// binding time, and diagnostics must never echo the ticket.
+    #[test]
+    fn iroh_binding_validates_resolved_ticket_and_user_with_redacted_errors() {
+        let _env = crate::testenv::EnvGuard::mutate_pairs(&[
+            ("THEGN_TEST_IROH_BAD_FLAG", Some("--help")),
+            ("THEGN_TEST_IROH_BAD_WS", Some("nodeabc123 --bad")),
+            ("THEGN_TEST_IROH_GOOD", Some("nodeabc123")),
+        ]);
+        let cfg = cfg_from(
+            r#"
+            [host.flag]
+            reach = "iroh"
+            [host.flag.iroh]
+            ticket = "env:THEGN_TEST_IROH_BAD_FLAG"
+            user = "blake"
+            [host.ws]
+            reach = "iroh"
+            [host.ws.iroh]
+            ticket = "env:THEGN_TEST_IROH_BAD_WS"
+            user = "blake"
+            [host.baduser]
+            reach = "iroh"
+            [host.baduser.iroh]
+            ticket = "nodeabc123"
+            user = "-oProxyCommand=x"
+            [host.good]
+            reach = "iroh"
+            [host.good.iroh]
+            ticket = "env:THEGN_TEST_IROH_GOOD"
+            user = "blake"
+            "#,
+        );
+        let (binding, warnings, _) =
+            crate::config_diagnostics::capture_quiet(|| cfg.host_binding("flag"));
+        assert!(binding.is_none());
+        assert!(
+            warnings.iter().all(|w| !w.contains("--help")),
+            "resolved ticket leaked in warning: {warnings:?}"
+        );
+        let (binding, warnings, _) =
+            crate::config_diagnostics::capture_quiet(|| cfg.host_binding("ws"));
+        assert!(binding.is_none());
+        assert!(
+            warnings.iter().all(|w| !w.contains("nodeabc123")),
+            "resolved ticket leaked in warning: {warnings:?}"
+        );
+        let (binding, warnings, _) =
+            crate::config_diagnostics::capture_quiet(|| cfg.host_binding("baduser"));
+        assert!(binding.is_none());
+        assert!(
+            warnings.iter().all(|w| !w.contains("nodeabc123")),
+            "ticket leaked in user error: {warnings:?}"
+        );
+        let (binding, _, _) =
+            crate::config_diagnostics::capture_quiet(|| cfg.host_binding("good"));
+        let b = binding.expect("valid env ticket resolves");
+        let Reach::Iroh(i) = &b.reach else { panic!() };
+        assert_eq!(i.ticket, "nodeabc123");
+
+        let mut cfg = Config::default();
+        let persisted = HostConfig {
+            reach: HostReach::Iroh,
+            iroh: HostIrohConfig {
+                ticket: "nodeabc123".into(),
+                user: "--help".into(),
+                ..HostIrohConfig::default()
+            },
+            ..HostConfig::default()
+        };
+        merge_host_defs(&mut cfg, &[("old".into(), persisted)]);
+        let (binding, warnings, _) =
+            crate::config_diagnostics::capture_quiet(|| cfg.host_binding("old"));
+        assert!(binding.is_none());
+        assert!(
+            warnings.iter().all(|w| !w.contains("nodeabc123")),
+            "ticket leaked in warning: {warnings:?}"
+        );
+    }
+
+    /// A supported `file:` ticket reference can live at a path containing a
+    /// space; only the resolved ticket is passed to dumbpipe.
+    #[test]
+    fn iroh_binding_expands_valid_file_reference_with_space_in_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host ticket");
+        std::fs::write(&path, "nodeabc123\n").unwrap();
+        crate::fsperm::restrict_to_owner(&path).unwrap();
+        let (name, hc) = parse_host_target(&format!("dumbpipe:file:{}", path.display()), Some("me"))
+            .expect("file reference with a spaced path parses");
+        let mut cfg = Config::default();
+        cfg.host.insert(name.clone(), hc);
+        let b = cfg.host_binding(&name).expect("valid file reference binds");
+        let Reach::Iroh(i) = &b.reach else { panic!() };
+        assert_eq!(i.ticket, "nodeabc123");
+        assert_eq!(i.user, "me");
     }
 
     #[test]

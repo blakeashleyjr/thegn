@@ -96,7 +96,16 @@ The activity scan SHALL compare CPU counters per process between samples. A
 process observed for the first time contributes no advance and only establishes
 a baseline; a process that has disappeared contributes nothing rather than a
 negative or saturated delta; and a counter that has decreased for a known
-process identifier MUST be treated as reuse and re-baselined.
+process identifier MUST be treated as reuse and re-baselined. The configured
+CPU busy threshold SHALL be clamped to a usable band, and a NaN threshold
+(`cpu_percent = nan` loads with a warning) MUST fall back to the default 3%
+rather than disabling CPU-based busy detection.
+
+#### Scenario: A NaN CPU threshold falls back to the default
+
+- **WHEN** the activity CPU threshold is configured as `cpu_percent = nan`
+- **THEN** the busy threshold uses the default 3% and CPU advances still
+  register as busy
 
 #### Scenario: A short-lived command is invisible
 
@@ -126,9 +135,18 @@ NOT act as a prefix matching every process working directory.
 ### Requirement: Persisted activity dots recover from a missing or corrupt snapshot
 
 Activity snapshot publication SHALL sync each temporary snapshot file before
-atomic replacement and sync the containing directory after replacement. Before
-replacing a valid snapshot, the writer SHALL publish a separately synced backup
-containing the exact validated previous bytes. Readers SHALL try that backup
+atomic replacement. A write that changes any worktree's dot (its tab, state,
+quiet-since or busy-since mark, or the set of tracked worktrees) SHALL also
+sync the containing directory after replacement and, before replacing a valid
+snapshot, publish a separately synced backup containing the exact validated
+previous bytes. A poll that changes no dot (only the poll time, CPU baselines
+or last-active time) SHALL verify that the backup is readable, matches the
+live dots and carries the current recovery timestamp for every active or
+running worktree (its last-active time, or the poll time when it has none).
+When that backup is missing, unreadable or stale, the poll SHALL publish a
+synced matching backup and sync the containing directory before replacing the
+live snapshot; when it is current, the poll SHALL skip rewriting the backup
+and the live directory sync. Readers SHALL try that backup
 when the live snapshot is missing or unreadable; when both files are absent,
 the reader SHALL treat the state as a first run and return the default snapshot.
 
@@ -142,6 +160,22 @@ the reader SHALL treat the state as a first run and return the default snapshot.
 
 - **WHEN** the live activity snapshot disappears while its backup remains
 - **THEN** the persisted activity state is read from the backup
+
+#### Scenario: A poll that changes no dot does not rewrite a current backup
+
+- **WHEN** an activity poll leaves every worktree's dot unchanged and the
+  backup is readable, matches the live dots and carries the current recovery
+  timestamp for every active or running worktree
+- **THEN** the live snapshot records the new poll time and the backup is left
+  as it was
+
+#### Scenario: A stable poll repairs a stale or missing backup
+
+- **WHEN** an activity poll leaves every worktree's dot unchanged but the
+  backup is missing, unreadable, has different dots or has a stale recovery
+  timestamp for an active or running worktree
+- **THEN** a synced matching backup is published before the refreshed live
+  snapshot
 
 #### Scenario: Both activity snapshots are absent on first run
 
@@ -205,7 +239,11 @@ control parameters for compatibility; recognized multi-digit ConEmu command
 IDs `10`, `11`, and `12` SHALL also remain reserved. Other numeric text, such as
 `42`, SHALL be treated as notification text. An abandoned OSC payload that
 encounters a fresh `ESC ]` introducer SHALL be discarded and scanning SHALL
-resume at that new introducer.
+resume at that new introducer. CAN (`0x18`) or SUB (`0x1a`) SHALL cancel an OSC
+payload that has not yet been dispatched, discarding any attention signal it
+would have raised and returning to normal scanning. Other C0 controls inside an
+otherwise valid OSC attention payload SHALL be discarded rather than recorded
+as notification text.
 
 #### Scenario: A raised hand marks the worktree needs-you and leaves the inbox empty
 
@@ -231,6 +269,20 @@ resume at that new introducer.
 - **WHEN** an unterminated OSC payload is followed by a fresh `ESC ]` and a
   complete attention signal
 - **THEN** the abandoned payload is discarded and the fresh signal is recorded
+
+#### Scenario: CAN or SUB cancels an OSC attention payload and scanning recovers
+
+- **WHEN** an unterminated OSC attention payload encounters CAN or SUB, is
+  followed by ordinary output ending in `BEL`, and then a complete attention
+  signal
+- **THEN** the cancelled payload raises no attention signal, and the later
+  complete signal is recorded
+
+#### Scenario: C0 controls inside an attention payload are dropped
+
+- **WHEN** a complete OSC attention payload contains other C0 control bytes
+  such as `\r` or `\n`
+- **THEN** those bytes are discarded from the recorded notification body
 
 #### Scenario: Answering the agent lowers the hand
 

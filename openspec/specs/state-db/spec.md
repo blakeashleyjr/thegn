@@ -55,8 +55,12 @@ event loop.
 The background DB writer SHALL contain panics from individual jobs, report a
 failed best-effort job through the dropped-write count and a failed critical
 job through the required-write loss count and notice, then reopen the
-connection before continuing to drain later jobs. A shutdown flush SHALL
-report these losses even when the failed job has already left the queue.
+connection before continuing to drain later jobs. A critical write sent to a
+disconnected writer SHALL restart the writer once and be retried before it is
+counted lost. Replacing a disconnected writer SHALL carry the session's
+accumulated dropped-write and required-write loss totals into the new writer
+so earlier losses remain reported. A shutdown flush SHALL report these losses
+even when the failed job has already left the queue.
 
 #### Scenario: Critical write panics before committing
 
@@ -65,6 +69,13 @@ report these losses even when the failed job has already left the queue.
 - **THEN** shutdown reports one required write lost and the writer continues
   draining the queued jobs and accepting later writes
 
+#### Scenario: Critical write restarts a disconnected writer
+
+- **WHEN** a critical write is sent to a disconnected writer after an earlier
+  required write was already counted lost
+- **THEN** the writer restarts, the retried write is saved, and a drained
+  shutdown still reports the earlier required write lost
+
 ### Requirement: Single versioned SQLite store
 
 Persistent state SHALL live in a single SQLite database at
@@ -72,6 +83,13 @@ Persistent state SHALL live in a single SQLite database at
 via SQLite `user_version`, and any schema change MUST bump `user_version` and
 provide a forward migration. On Unix, an empty or relative
 `XDG_STATE_HOME` MUST be ignored in favor of `$HOME/.local/state`.
+
+The state database, any live WAL/SHM sidecars, and the schema lease lock SHALL
+be owner-private where the platform supports file permissions. A write open
+SHALL restrict the database file before SQLite can create sidecars and SHALL
+tighten any already-existing wider-mode sidecars. Opening or creating the
+schema lease SHALL NOT follow a final-component symlink and SHALL refuse a
+non-regular or foreign-owned target.
 
 #### Scenario: Forward migration on open
 
@@ -89,6 +107,18 @@ provide a forward migration. On Unix, an empty or relative
 - **WHEN** a legacy `tab_layout` row cannot be decoded during the v6 migration
 - **THEN** the migration warns, preserves the entire legacy table, and database
   initialization continues with a fresh layout
+
+#### Scenario: Write open tightens a legacy wide-mode database
+
+- **WHEN** a write open finds an existing database or WAL/SHM sidecar with
+  wider permissions
+- **THEN** the database file is restricted before SQLite can create sidecars
+  and existing sidecars are tightened to owner-only
+
+#### Scenario: Schema lease path is a symlink
+
+- **WHEN** the schema lease path is a symbolic link
+- **THEN** opening the lease is refused without modifying the link target
 
 ### Requirement: State database open failures are recoverable
 
@@ -151,6 +181,10 @@ command's first-run behavior; an existing database that cannot be read SHALL
 remain distinguishable from absence and SHALL not be treated as an empty local
 store. Static CLI help SHALL complete before state startup.
 
+A read-only handle SHALL only produce read-only peers, preserving whether the
+handle used the immutable or WAL-aware view. A peer of an immutable handle
+SHALL NOT create WAL or SHM sidecars or write the database.
+
 #### Scenario: Read-only reports use state mounted read-only
 
 - **WHEN** `info`, `env show`, or `wt list` runs with an initialized state
@@ -176,6 +210,48 @@ store. Static CLI help SHALL complete before state startup.
 - **THEN** its diagnostic identifies the sandbox restriction and directs the
   caller to retry through the allowed host or daemon path
 - **AND** the diagnostic does not expose the database path
+
+#### Scenario: A read-only handle opens a peer
+
+- **WHEN** a caller obtains a peer connection from a read-only handle
+- **THEN** the peer refuses writes
+- **AND** a peer of an immutable handle creates neither WAL nor SHM sidecars
+
+### Requirement: Existing-only database opens reject non-file paths
+
+Existing-only writable and compatibility opens SHALL return absence only when
+the database path does not exist. A directory, dangling symlink, or
+uninspectable path at the configured database location SHALL fail with an
+error instead of being reported as an absent store, and SHALL NOT create a
+schema lease or initialize state.
+
+#### Scenario: A non-file path is not absence for existing-only opens
+
+- **WHEN** an existing-only writable or compatibility open targets a
+  directory, dangling symlink, or uninspectable path at the database location
+- **THEN** the open fails with an error and leaves no schema lease behind
+
+#### Scenario: An absent database remains bootstrap-eligible
+
+- **WHEN** the database path does not exist
+- **THEN** an existing-only writable or compatibility open reports absence
+  without creating the database or its schema lease
+
+### Requirement: Peer connections preserve the native backing path
+
+A file-backed database SHALL preserve the original native backing path for
+`file_path` reporting and peer connections, including databases whose path is
+not valid UTF-8 and databases using a UTF-16 schema encoding. Peer connections
+SHALL open the same backing file without lossy conversion or by consulting
+database contents.
+
+#### Scenario: Non-UTF-8 and UTF-16 databases keep the same peer store
+
+- **WHEN** a state database at a non-UTF-8 path, including one encoded as
+  UTF-16, reports its backing path and opens a peer connection
+- **THEN** the reported path is the original backing file and the peer reads
+  and writes that same store rather than another file named by database
+  contents
 
 ### Requirement: DB is a cache, not the source of truth
 
@@ -466,7 +542,7 @@ these values through the typed status model. `landed` MAY follow `running`,
 `done`, `pr_open`, or legacy `merged`; `superseded` and `keep` MAY close an
 active, `done`, `failed`, or `merged` row. These statuses SHALL not be treated
 as active or eligible for redispatch. A `keep` row SHALL hold its worktree from
-pruning and cleanup.
+pruning and cleanup, and dispatch retention SHALL NOT delete a `keep` row.
 
 #### Scenario: A landed lane remains identifiable after restart
 
@@ -563,6 +639,32 @@ whose old start dates still generate current occurrences.
 - **WHEN** the prune runs
 - **THEN** non-recurring events that ended long ago are removed and recurring
   events are kept
+
+### Requirement: Startup pruning is best-effort under write contention
+
+The once-per-process startup prune SHALL run as a single immediate write
+transaction that gives up at once, without waiting out the SQLite busy
+timeout, when another connection holds the write lock. A skipped prune SHALL
+NOT fail the database open or delete any rows. The once-per-process flag SHALL
+still be consumed by a skipped attempt, so the same process does not retry it;
+a later process opening the database SHALL attempt the prune again. The growth
+bounds for expired read notifications, attention rows, and the event cache
+therefore remain best-effort: under sustained write contention expired rows may
+persist until a later open, but startup never stalls behind a writer. The
+retention predicates and recurrence-master protection are unchanged.
+
+#### Scenario: Another connection holds the write lock during startup
+
+- **WHEN** a process opens the state database while another connection holds
+  the write lock
+- **THEN** the startup prune returns without waiting, the open succeeds, and
+  the prune deletes nothing
+
+#### Scenario: A later process tries the skipped prune again
+
+- **WHEN** the next process opens the database after the write lock is released
+- **THEN** it attempts the startup prune again and removes expired rows within
+  the growth bounds
 
 ### Requirement: The PR queue is persisted in the state database
 
@@ -792,10 +894,13 @@ operation SHALL declare minimum readable/writable schema requirements and its
 required tables/columns, distinct from migration authority. A client MAY use a
 compatible older schema without permission to migrate it.
 Compatibility access SHALL join the schema lease and SHALL NOT initialize,
-migrate, prune, or advance `user_version`. If a required table, column, guard,
-or side effect is unavailable, the operation SHALL refuse before issuing
-incompatible SQL or return an explicit degraded result; it SHALL NOT silently
-report ordinary success.
+migrate, prune, or advance `user_version`. The schema lease SHALL be opened or
+created owner-private without following a final-component symlink, and a
+read-write compatibility open SHALL restrict the database file and any existing
+sidecars before SQLite opens them. If a required table, column, guard, or side
+effect is unavailable, the operation SHALL refuse before issuing incompatible
+SQL or return an explicit degraded result; it SHALL NOT silently report
+ordinary success.
 
 #### Scenario: A git-only operation is compatible with the older schema
 
@@ -816,6 +921,13 @@ report ordinary success.
 
 - **WHEN** a controller migration and a client compatibility open overlap
 - **THEN** the client observes one lease-protected schema version, executes only declared-compatible operations, and never advances the schema
+
+#### Scenario: A compatibility open uses owner-private state files
+
+- **WHEN** a read-write compatibility operation opens an existing database with
+  wider file permissions or an existing wider-mode sidecar
+- **THEN** the schema lease is created or opened owner-only without following a
+  symlink, and the database and sidecars are tightened before SQLite opens them
 
 ### Requirement: CI job logs are cached bounded and pre-redacted
 

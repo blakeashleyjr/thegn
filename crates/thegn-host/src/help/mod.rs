@@ -80,6 +80,38 @@ pub fn heading_for_section(headings: &[(usize, String)], key: &str, label: &str)
     })
 }
 
+/// The loop's shared registry once it has loaded, else a fresh build for
+/// `cfg`. Building parses and validates every embedded page, so event-loop
+/// callers reuse the registry they already hold (rebuilt on config reload)
+/// instead of building their own copy on each palette open or topic jump.
+pub fn loaded_or_build(
+    reg: &Arc<HelpRegistry>,
+    cfg: &thegn_core::config::Config,
+) -> Arc<HelpRegistry> {
+    if reg.page("index").is_some() {
+        Arc::clone(reg)
+    } else {
+        Arc::new(pages::registry_logged(cfg))
+    }
+}
+
+/// Resolve a palette `help:<page>` selection into the overlay to open. A loaded
+/// loop registry is reused; before startup finishes, fall back to a build for
+/// `cfg`. Returns `None` when the page does not exist.
+pub fn open_palette_topic(
+    reg: &Arc<HelpRegistry>,
+    cfg: &thegn_core::config::Config,
+    page: &str,
+    mode: crate::keymap::Mode,
+    layers: &[thegn_core::config::KeybindConfig],
+) -> Option<HelpOverlay> {
+    let registry = loaded_or_build(reg, cfg);
+    registry.page(page)?;
+    let badge = crate::keymap::chord_hint_for_mode_with_layers("help", mode, layers)
+        .unwrap_or_else(|| "help".to_string());
+    Some(HelpOverlay::new(registry, page.to_string(), badge))
+}
+
 /// Open the overlay at the page for whatever has focus right now.
 pub fn open(
     reg: &Arc<HelpRegistry>,
@@ -171,6 +203,74 @@ mod tests {
             7
         );
         assert_eq!(anchor_at(&headings, 1), None);
+    }
+
+    #[test]
+    fn loaded_registry_is_reused_instead_of_rebuilt() {
+        let cfg = thegn_core::config::Config::default();
+        let (reg, errors) =
+            HelpRegistry::build(&["---\nid: index\ntitle: Probe\n---\n# Probe\n"], &[]);
+        assert!(errors.is_empty(), "{errors:?}");
+        let loaded = Arc::new(reg);
+        let reused = loaded_or_build(&loaded, &cfg);
+        assert!(Arc::ptr_eq(&reused, &loaded), "a loaded registry is shared");
+        assert!(reused.page("keybindings").is_none(), "no rebuild happened");
+
+        let empty = Arc::new(HelpRegistry::default());
+        let built = loaded_or_build(&empty, &cfg);
+        assert!(!Arc::ptr_eq(&built, &empty));
+        assert!(built.page("index").is_some() && built.page("keybindings").is_some());
+    }
+
+    #[test]
+    fn palette_topic_dispatch_reuses_loaded_registry_and_falls_back_before_loading() {
+        let cfg = thegn_core::config::Config::default();
+        let layers = cfg.effective_keybinds(None, None);
+        let (probe, errors) =
+            HelpRegistry::build(&["---\nid: index\ntitle: Probe\n---\n# Probe\n"], &[]);
+        assert!(errors.is_empty(), "{errors:?}");
+        let loaded = Arc::new(probe);
+
+        let overlay = open_palette_topic(
+            &loaded,
+            &cfg,
+            "index",
+            crate::keymap::Mode::Normal,
+            &layers,
+        )
+        .expect("probe topic opens");
+        assert_eq!(overlay.page_id(), "index");
+        assert!(
+            Arc::ptr_eq(overlay.registry_for_test(), &loaded),
+            "the topic dispatch must use the loop's loaded registry"
+        );
+        assert!(
+            open_palette_topic(
+                &loaded,
+                &cfg,
+                "keybindings",
+                crate::keymap::Mode::Normal,
+                &layers,
+            )
+            .is_none(),
+            "a loaded registry is not rebuilt to fill a missing page"
+        );
+
+        let unloaded = Arc::new(HelpRegistry::default());
+        let built = open_palette_topic(
+            &unloaded,
+            &cfg,
+            "keybindings",
+            crate::keymap::Mode::Normal,
+            &layers,
+        )
+        .expect("fallback builds before startup finishes");
+        assert_eq!(built.page_id(), "keybindings");
+        assert!(
+            !Arc::ptr_eq(built.registry_for_test(), &unloaded),
+            "the fallback builds a fresh registry instead of using the empty one"
+        );
+        assert!(built.registry_for_test().page("index").is_some());
     }
 
     #[test]

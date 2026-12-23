@@ -12,7 +12,9 @@ pub enum TrackerAction {
     Create {
         #[arg(long)]
         title: Option<String>,
-        #[arg(long)]
+        /// The body of the `--title` issue. Without `--title` there is no
+        /// issue to attach it to, so the flag is refused rather than dropped.
+        #[arg(long, requires = "title")]
         body_file: Option<std::path::PathBuf>,
         #[arg(long)]
         children_file: Option<std::path::PathBuf>,
@@ -88,7 +90,6 @@ pub(crate) enum Op {
 
 /// What the router answered.
 pub(crate) enum Outcome {
-    Created(Issue),
     Detail(IssueDetail),
     Updated(Issue),
     Commented(IssueRef),
@@ -240,12 +241,6 @@ pub(crate) fn render_text(outcome: &Outcome) -> Vec<String> {
             }
             lines
         }
-        Outcome::Created(issue) => vec![format!(
-            "Created {} {} ({})",
-            safe(&issue.number),
-            safe(&issue.title),
-            safe(&issue.url)
-        )],
         Outcome::Updated(issue) => vec![format!(
             "Updated {} {} [{}]",
             safe(&issue.number),
@@ -258,6 +253,44 @@ pub(crate) fn render_text(outcome: &Outcome) -> Vec<String> {
             safe(&issue_ref.account)
         )],
     }
+}
+
+fn render_created(issue: &Issue) -> Vec<String> {
+    let safe = |value: &str| msg::terminal_safe(value).into_owned();
+    vec![format!(
+        "Created {} {} ({})",
+        safe(&issue.number),
+        safe(&issue.title),
+        safe(&issue.url)
+    )]
+}
+
+fn prepare_create_drafts(
+    parent_draft: Option<&IssueDraft>,
+    children: Vec<IssueDraft>,
+    parent_id: Option<&str>,
+    priority: IssuePriority,
+    prepare: impl Fn(&IssueDraft) -> std::result::Result<IssueDraft, IssueError>,
+) -> std::result::Result<(bool, Vec<IssueDraft>), IssueError> {
+    let prepared_parent = match parent_draft {
+        Some(draft) => Some(prepare(draft)?),
+        None => None,
+    };
+    let has_parent = prepared_parent.is_some();
+    let mut drafts = Vec::with_capacity(children.len() + if has_parent { 1 } else { 0 });
+    if let Some(draft) = prepared_parent {
+        drafts.push(draft);
+    }
+    for mut child in children {
+        child.parent_id = parent_id.map(str::to_owned);
+        child.priority = if child.priority == IssuePriority::None {
+            priority
+        } else {
+            child.priority
+        };
+        drafts.push(prepare(&child)?);
+    }
+    Ok((has_parent, drafts))
 }
 
 pub fn run(
@@ -297,7 +330,7 @@ pub fn run(
                 labels: labels.clone(),
             }
         });
-        let mut children: Vec<IssueDraft> = children_file
+        let children: Vec<IssueDraft> = children_file
             .as_deref()
             .map(|path| {
                 let raw = read_bounded_body(path, 1024 * 1024).unwrap_or_else(|error| {
@@ -323,30 +356,14 @@ pub fn run(
         if labels.iter().any(|label| label.trim().is_empty()) {
             msg::die("issue tracker create label names may not be empty");
         }
-        if let Some(parent_draft) = parent_draft.as_ref() {
-            thegn_svc::issue::prepare_issue_draft(parent_draft)
-                .unwrap_or_else(|error| msg::die(&format!("issue tracker create failed: {error}")));
-        }
-        for child in &mut children {
-            child.parent_id = parent.clone();
-            child.priority = if child.priority == IssuePriority::None {
-                priority
-            } else {
-                child.priority
-            };
-            *child = thegn_svc::issue::prepare_issue_draft(child)
-                .unwrap_or_else(|error| msg::die(&format!("issue tracker create failed: {error}")));
-        }
-        let prepared_parent = parent_draft
-            .as_ref()
-            .map(thegn_svc::issue::prepare_issue_draft)
-            .transpose()
-            .unwrap_or_else(|error| msg::die(&format!("issue tracker create failed: {error}")));
-        let mut drafts = Vec::new();
-        if let Some(draft) = prepared_parent.clone() {
-            drafts.push(draft);
-        }
-        drafts.extend(children.clone());
+        let (has_parent, drafts) = prepare_create_drafts(
+            parent_draft.as_ref(),
+            children,
+            parent.as_deref(),
+            priority,
+            thegn_svc::issue::prepare_issue_draft,
+        )
+        .unwrap_or_else(|error| msg::die(&format!("issue tracker create failed: {error}")));
         if drafts.is_empty() {
             msg::die("issue tracker create has no issues to create");
         }
@@ -370,22 +387,21 @@ pub fn run(
         }
         let runtime = tokio::runtime::Runtime::new()?;
         let mut created = Vec::new();
-        let mut parent_id = parent.clone();
-        for (index, draft) in drafts.iter().enumerate() {
-            let mut draft = draft.clone();
+        let mut parent_id = parent;
+        for (index, mut draft) in drafts.into_iter().enumerate() {
             if index > 0 {
                 draft.parent_id = parent_id.clone();
             }
             match runtime.block_on(router.create_issue_on(&target, &draft)) {
                 Ok(issue) => {
-                    if index == 0 && prepared_parent.is_some() {
+                    if index == 0 && has_parent {
                         parent_id = Some(issue.id.clone());
                     }
                     created.push(issue);
                 }
                 Err(error) => {
                     for issue in &created {
-                        for line in render_text(&Outcome::Created(issue.clone())) {
+                        for line in render_created(issue) {
                             outln!("{line}");
                         }
                     }
@@ -400,7 +416,7 @@ pub fn run(
             super::emit_json(&created)
         } else {
             for issue in &created {
-                for line in render_text(&Outcome::Created(issue.clone())) {
+                for line in render_created(issue) {
                     outln!("{line}");
                 }
             }
@@ -535,16 +551,24 @@ pub fn run(
 fn read_bounded_body(path: &std::path::Path, limit: usize) -> std::io::Result<String> {
     use std::io::Read;
     let file = std::fs::File::open(path)?;
-    let mut body = String::new();
+    // Read bytes and judge the size before decoding: the cap can fall inside
+    // a multi-byte character, and decoding the cut read would report an
+    // oversized file as invalid UTF-8.
+    let mut body = Vec::new();
     file.take(limit.saturating_add(1) as u64)
-        .read_to_string(&mut body)?;
+        .read_to_end(&mut body)?;
     if body.len() > limit {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("issue body exceeds {limit} bytes"),
         ));
     }
-    Ok(body)
+    String::from_utf8(body).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "issue body is not valid UTF-8",
+        )
+    })
 }
 
 fn current_dir_optional() -> Option<std::path::PathBuf> {
@@ -596,6 +620,57 @@ mod tests {
         assert_eq!(read_bounded_body(&path, 4).unwrap(), "1234");
     }
 
+    /// The size cap can land inside a multi-byte character. The cut read then
+    /// failed UTF-8 decoding, so an oversized body was reported as "stream did
+    /// not contain valid UTF-8" instead of as too large.
+    #[test]
+    fn an_oversized_body_cut_inside_a_character_reports_the_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("body.txt");
+        // 3 + 3 bytes: a 4-byte cap reads 5, ending mid-character.
+        std::fs::write(&path, "123\u{20ac}").unwrap();
+        let error = read_bounded_body(&path, 4).unwrap_err();
+        assert!(error.to_string().contains("exceeds 4 bytes"), "{error}");
+        assert_eq!(read_bounded_body(&path, 6).unwrap(), "123\u{20ac}");
+        // Bytes that are not UTF-8 at all still say so.
+        std::fs::write(&path, [b'a', 0xff, b'b']).unwrap();
+        let error = read_bounded_body(&path, 16).unwrap_err();
+        assert!(error.to_string().contains("not valid UTF-8"), "{error}");
+    }
+
+    /// `--body-file` belongs to the `--title` issue. In a children-only batch
+    /// it was parsed and then silently dropped, so the body never reached the
+    /// tracker.
+    #[test]
+    fn body_file_without_a_title_is_refused() {
+        let error = Wrapper::try_parse_from([
+            "issue",
+            "create",
+            "--children-file",
+            "children.json",
+            "--parent",
+            "linear:THE-1",
+            "--body-file",
+            "body.md",
+        ])
+        .err()
+        .expect("--body-file without --title must be refused");
+        assert!(error.to_string().contains("--title"), "{error}");
+        assert!(
+            Wrapper::try_parse_from([
+                "issue",
+                "create",
+                "--title",
+                "Parent",
+                "--body-file",
+                "body.md",
+                "--children-file",
+                "children.json",
+            ])
+            .is_ok()
+        );
+    }
+
     #[test]
     fn parser_accepts_children_batches_and_close_comments() {
         let batch = Wrapper::try_parse_from([
@@ -631,6 +706,70 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn create_batch_prepares_the_parent_once_and_keeps_child_order() {
+        let parent = IssueDraft {
+            title: "Parent".into(),
+            priority: IssuePriority::High,
+            labels: vec!["bug".into()],
+            ..Default::default()
+        };
+        let child_a = IssueDraft {
+            title: "Child A".into(),
+            ..Default::default()
+        };
+        let child_b = IssueDraft {
+            title: "Child B".into(),
+            priority: IssuePriority::Low,
+            ..Default::default()
+        };
+        let calls = std::cell::RefCell::new(Vec::new());
+        let (has_parent, drafts) = prepare_create_drafts(
+            Some(&parent),
+            vec![child_a, child_b],
+            Some("linear:THE-1"),
+            IssuePriority::Urgent,
+            |draft| {
+                calls.borrow_mut().push(draft.title.clone());
+                Ok(draft.clone())
+            },
+        )
+        .unwrap();
+        assert!(has_parent);
+        assert_eq!(
+            calls.into_inner(),
+            vec!["Parent".to_owned(), "Child A".to_owned(), "Child B".to_owned()]
+        );
+        assert_eq!(drafts.len(), 3);
+        assert_eq!(drafts[0].title, "Parent");
+        assert_eq!(drafts[1].parent_id.as_deref(), Some("linear:THE-1"));
+        assert_eq!(drafts[1].priority, IssuePriority::Urgent);
+        assert_eq!(drafts[2].priority, IssuePriority::Low);
+    }
+
+    #[test]
+    fn invalid_parent_is_rejected_before_any_child_is_prepared() {
+        let calls = std::cell::Cell::new(0);
+        let result = prepare_create_drafts(
+            Some(&IssueDraft {
+                title: "  ".into(),
+                ..Default::default()
+            }),
+            vec![IssueDraft {
+                title: "Child".into(),
+                ..Default::default()
+            }],
+            None,
+            IssuePriority::None,
+            |draft| {
+                calls.set(calls.get() + 1);
+                thegn_svc::issue::prepare_issue_draft(draft)
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 1);
     }
 
     struct RecordingBackend {

@@ -669,7 +669,10 @@ pub fn inside_thegn_slice() -> bool {
 fn cgroup_in_thegn_slice(cgroup: &str) -> bool {
     cgroup.lines().any(|line| {
         // v2: `0::/user.slice/…/thegn.slice/run-x.scope`; v1: `n:ctrl:/path`.
-        let path = line.rsplit(':').next().unwrap_or("");
+        // The path is everything after the SECOND colon: systemd unit names may
+        // themselves contain `:`, so splitting on the last one would drop the
+        // leading segments (and the slice with them).
+        let path = line.splitn(3, ':').nth(2).unwrap_or("");
         path.split('/').any(|seg| seg == CPU_SLICE)
     })
 }
@@ -1147,19 +1150,55 @@ pub fn wrap_provider_pane_argv(
 /// already begins with `systemd-run`, so a `--scope` in this position can only
 /// be ours. Stripping therefore can never erase a real systemd sandbox.
 pub fn strip_pane_cap(argv: &[String]) -> &[String] {
-    if argv.first().map(String::as_str) != Some("systemd-run") {
+    // `keep_bus_for_scope_only` hands the outer `systemd-run --user` client the
+    // user-manager variables through an `env VAR=… systemd-run …` prefix and
+    // unsets them again inside the scope (`env -u … -u … <inner>`). That is the
+    // shape every scope-capped pane takes when a user manager is reachable, so
+    // it must peel exactly like the bare form — otherwise `observed` stops at
+    // `systemd-run` and a bwrap pane reads as a degraded `systemd` fallback.
+    let bus_prefix = scope_bus_prefix_len(argv);
+    let capped = &argv[bus_prefix..];
+    if capped.first().map(String::as_str) != Some("systemd-run") {
         return argv;
     }
-    let Some(sep) = argv.iter().position(|w| w == "--") else {
+    let Some(sep) = capped.iter().position(|w| w == "--") else {
         return argv;
     };
-    if !argv[..sep].iter().any(|w| w == "--scope") {
+    if !capped[..sep].iter().any(|w| w == "--scope") {
         return argv;
     }
-    let inner = &argv[sep + 1..];
+    let mut inner = &capped[sep + 1..];
+    if bus_prefix > 0
+        && inner.len() > SCOPE_INNER_UNSET.len()
+        && inner
+            .iter()
+            .zip(SCOPE_INNER_UNSET)
+            .all(|(word, unset)| word == unset)
+    {
+        inner = &inner[SCOPE_INNER_UNSET.len()..];
+    }
     // Defensive: a prefix with nothing after it is not something we produced,
     // and returning an empty argv would read as "no containment".
     if inner.is_empty() { argv } else { inner }
+}
+
+/// Length of the `env XDG_RUNTIME_DIR=… DBUS_SESSION_BUS_ADDRESS=…` prefix that
+/// `keep_bus_for_scope_only` puts in front of `systemd-run`, or 0 when `argv`
+/// does not start with exactly that shape.
+fn scope_bus_prefix_len(argv: &[String]) -> usize {
+    if argv.first().map(String::as_str) != Some("env") {
+        return 0;
+    }
+    let assignments = argv[1..]
+        .iter()
+        .take_while(|word| {
+            word.starts_with("XDG_RUNTIME_DIR=") || word.starts_with("DBUS_SESSION_BUS_ADDRESS=")
+        })
+        .count();
+    if assignments == 0 || argv.get(1 + assignments).map(String::as_str) != Some("systemd-run") {
+        return 0;
+    }
+    1 + assignments
 }
 
 /// Peel the [`CpuCap::NiceSoft`] prefix back off a capped argv, yielding the
@@ -3468,6 +3507,22 @@ mod tests {
         ));
     }
 
+    /// systemd unit names may contain `:`, and `/proc/self/cgroup` does not
+    /// escape it: the path is everything after the second colon, not after the
+    /// last one. Splitting on the last colon lost `thegn.slice` here.
+    #[test]
+    fn nested_instance_detection_survives_colons_in_the_cgroup_path() {
+        assert!(cgroup_in_thegn_slice(
+            "0::/user.slice/user-1000.slice/user@1000.service/thegn.slice/app-a:b.scope\n"
+        ));
+        assert!(cgroup_in_thegn_slice(
+            "1:cpu,cpuacct:/user.slice/thegn.slice/run-x:y.scope\n"
+        ));
+        assert!(!cgroup_in_thegn_slice(
+            "0::/user.slice/app.slice/thegn.slice:other.scope\n"
+        ));
+    }
+
     /// Hermeticity: a process that never published a policy (every unit test)
     /// gets no wrapping at all, so nothing here spawns a real scope.
     #[test]
@@ -3587,6 +3642,66 @@ mod tests {
         assert_eq!(capped.first().map(String::as_str), Some("systemd-run"));
         assert!(capped.len() > inner.len(), "the cap must actually wrap");
         assert_eq!(strip_pane_cap(&capped), inner.as_slice());
+    }
+
+    #[test]
+    fn strip_pane_cap_peels_the_bus_wrapped_scope_form() {
+        // With a reachable user manager every scope cap is re-spelled by
+        // `keep_bus_for_scope_only` as `env XDG_RUNTIME_DIR=… systemd-run …
+        // -- env -u … -u … <inner>`. Observation must still see the bwrap
+        // boundary (and a bare host shell must still read as uncontained).
+        let limits = SandboxLimits {
+            cpu: Some("8".into()),
+            memory: Some("24G".into()),
+            ..SandboxLimits::default()
+        };
+        let bus_env = ScopeBusEnv {
+            runtime_dir: Some("/run/user/1000".into()),
+            bus_address: Some("unix:path=/run/user/1000/bus".into()),
+        };
+        let bwrap = sv(&["bwrap", "--bind", "/wt", "/wt", "--", "zsh"]);
+        let capped = keep_bus_for_scope_only(
+            cap_prefix(
+                Backend::Bwrap,
+                true,
+                &limits,
+                bwrap.clone(),
+                CpuCap::ScopeHard,
+                CapRole::Pane,
+            ),
+            &bus_env,
+        );
+        assert_eq!(capped.first().map(String::as_str), Some("env"));
+        assert_eq!(strip_pane_cap(&capped), bwrap.as_slice());
+        assert_eq!(strip_cap(&capped), bwrap.as_slice());
+        assert_eq!(crate::sandbox_truth::observed(&capped), Backend::Bwrap);
+
+        let host = sv(&["bash", "-lc", "cargo build"]);
+        let capped_host = keep_bus_for_scope_only(
+            cap_prefix(
+                Backend::None,
+                true,
+                &limits,
+                host.clone(),
+                CpuCap::ScopeHard,
+                CapRole::Pane,
+            ),
+            &bus_env,
+        );
+        assert_eq!(strip_pane_cap(&capped_host), host.as_slice());
+        assert_eq!(crate::sandbox_truth::observed(&capped_host), Backend::None);
+
+        // Only the exact bus assignments count as our prefix.
+        let foreign = sv(&[
+            "env",
+            "FOO=1",
+            "systemd-run",
+            "--user",
+            "--scope",
+            "--",
+            "zsh",
+        ]);
+        assert_eq!(strip_pane_cap(&foreign), foreign.as_slice());
     }
 
     #[test]

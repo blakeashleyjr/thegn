@@ -276,6 +276,22 @@ fn install_mcp_auth(from: &Path, state_home: &Path) -> anyhow::Result<bool> {
     Ok(installed)
 }
 
+/// The MCP login's command: the configured argv as is (no shell), with its
+/// env overlay, run from the fresh login dir `cwd` like the agent login, so a
+/// project `.npmrc`, `node_modules/.bin`, `uv.toml` or `pyproject.toml` in the
+/// operator's cwd (a worker's worktree, the Lead's notes dir) never steers
+/// the package runner that resolves and starts the server on the host.
+fn mcp_login_command(
+    argv: &[String],
+    env: BTreeMap<String, String>,
+    cwd: &Path,
+) -> anyhow::Result<std::process::Command> {
+    let (prog, rest) = argv.split_first().context("no MCP server command")?;
+    let mut cmd = std::process::Command::new(prog);
+    cmd.args(rest).envs(env).current_dir(cwd);
+    Ok(cmd)
+}
+
 /// Inherit stdin/stdout/stderr so an OAuth URL or a login prompt reaches the
 /// operator.
 fn inherit_stdio(cmd: &mut std::process::Command) {
@@ -330,10 +346,7 @@ pub(crate) fn run(cfg: &Config, mcp: Option<&str>) -> anyhow::Result<()> {
         }
         Some(server) => {
             let (argv, env, tmp) = mcp_login(cfg, server)?;
-            let (prog, rest) = argv.split_first().context("no MCP server command")?;
-            // No shell: the configured argv as is.
-            let mut cmd = std::process::Command::new(prog);
-            cmd.args(rest).envs(env);
+            let mut cmd = mcp_login_command(&argv, env, tmp.path())?;
             inherit_stdio(&mut cmd);
             tracing::info!(target: "thegn::lead", server, "lead login: running the Lead MCP server on the host");
             thegn_core::outln!(
@@ -536,6 +549,27 @@ mod tests {
             assert!(v.starts_with(tmp.path()), "{var}: {}", v.display());
         }
         assert!(!env.contains_key("THEGN_LEAD_MCP_HOME"));
+    }
+
+    #[test]
+    fn login_mcp_runs_from_the_fresh_login_dir_not_the_operator_cwd() {
+        let mut cfg = lead_cfg();
+        let profile = cfg.lead.as_ref().unwrap().mcp_profile.clone();
+        cfg.mcp_servers.insert(
+            "todoist".into(),
+            toml::from_str("command = [\"npx\"]\nargs = [\"-y\", \"todoist-mcp\"]").unwrap(),
+        );
+        cfg.mcp_proxy
+            .profiles
+            .insert(profile, vec!["todoist".into()]);
+        let (argv, env, tmp) = mcp_login(&cfg, "todoist").unwrap();
+        let cmd = mcp_login_command(&argv, env, tmp.path()).unwrap();
+        assert_eq!(cmd.get_program(), "npx");
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-y", "todoist-mcp"]);
+        // `npx` reads a project `.npmrc` and prefers `node_modules/.bin` in
+        // its cwd: the login must never inherit the operator's.
+        assert_eq!(cmd.get_current_dir(), Some(tmp.path()));
+        assert!(mcp_login_command(&[], BTreeMap::new(), tmp.path()).is_err());
     }
 
     #[test]

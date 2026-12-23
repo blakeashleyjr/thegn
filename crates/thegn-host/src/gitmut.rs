@@ -73,9 +73,9 @@ pub enum GitOp {
         indices: Vec<(usize, usize)>,
         target: StageTarget,
     },
-    /// First line-stage operation on an untracked file. Intent-to-add and
-    /// validation against the read-only synthesized diff happen atomically on
-    /// the mutation worker before selected lines enter the index.
+    /// First line-stage operation on an untracked file. The worktree is
+    /// checked against the read-only synthesized diff and the selected lines
+    /// enter the index in one cached apply that refuses an existing entry.
     StageUntrackedLines {
         path: String,
         synth_diff: String,
@@ -673,8 +673,7 @@ fn execute_at_with_db(
             indices,
         } => {
             let res = (|| -> Result<()> {
-                g.intent_to_add(loc, &path)?;
-                let current = g.unstaged_diff(loc, &path)?;
+                let current = g.untracked_diff(loc, &path)?;
                 let body = |diff: &str| {
                     crate::panel::staging::build(&path, diff)
                         .lines
@@ -686,6 +685,10 @@ fn execute_at_with_db(
                 if body(&current) != body(&synth_diff) {
                     anyhow::bail!("file changed while staging; review and stage again");
                 }
+                // One cached apply adds the selected lines: git refuses a
+                // path that already has an index entry, so a file staged
+                // after the preview keeps its staged blob and the index is
+                // never left half-added by a failed cleanup.
                 g.stage_lines(loc, &current, &selection_of(&indices))
             })();
             match res {
@@ -715,9 +718,14 @@ fn execute_at_with_db(
         GitOp::DiscardFiles { paths } => {
             let n = paths.len();
             let mut err = None;
-            for (path, untracked) in &paths {
+            for (done_count, (path, untracked)) in paths.iter().enumerate() {
                 if let Err(e) = g.discard_file(loc, path, *untracked) {
-                    err = Some(first_line(&e));
+                    // Earlier paths are already discarded and cannot come
+                    // back: say how far the batch got, not just the error.
+                    err = Some(format!(
+                        "rolled back {done_count} of {n} file(s); {path}: {}",
+                        first_line(&e)
+                    ));
                     break;
                 }
             }
@@ -1776,15 +1784,10 @@ mod tests {
     }
 
     #[test]
-    fn execute_stage_untracked_lines_intent_adds_then_stages_selected() {
+    fn execute_stage_untracked_lines_stages_selected_and_refuses_stale() {
         let repo = tempfile::tempdir().unwrap();
         let dir = repo.path();
-        git_out(dir, &["init", "-q", "-b", "main"]);
-        git_out(dir, &["config", "user.name", "test"]);
-        git_out(dir, &["config", "user.email", "t@example.invalid"]);
-        std::fs::write(dir.join("base.txt"), "base\n").unwrap();
-        git_out(dir, &["add", "base.txt"]);
-        git_out(dir, &["commit", "-q", "-m", "base"]);
+        init_repo(dir);
 
         std::fs::write(dir.join("x[1].txt"), "a\nb\nc\n").unwrap();
         std::fs::write(dir.join("x1.txt"), "a\nb\nc\n").unwrap();
@@ -1842,6 +1845,211 @@ mod tests {
             ),
             GitOpResult::Err(message) if message.contains("file changed while staging; review and stage again")
         ));
+        // The refused stage must not leave an index entry behind: the file
+        // is still untracked and nothing of it is in the index.
+        assert!(
+            git_out(dir, &["status", "--porcelain"]).contains("?? changed.txt"),
+            "{}",
+            git_out(dir, &["status", "--porcelain"])
+        );
+        assert!(git_out(dir, &["ls-files", "--", "changed.txt"]).is_empty());
+    }
+
+    #[test]
+    fn execute_stage_untracked_lines_refuses_over_a_staged_blob() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        init_repo(dir);
+        let loc = GitLoc::Local(dir.to_path_buf());
+        std::fs::write(dir.join("staged.txt"), "one\ntwo\n").unwrap();
+        let synth_diff = CliGit.untracked_diff(&loc, "staged.txt").unwrap();
+
+        // Another writer stages the file after the preview was captured, then
+        // the worktree changes before the stale operation runs.
+        git_out(dir, &["add", "--", "staged.txt"]);
+        let staged_before = git_out(dir, &["ls-files", "--stage", "--", "staged.txt"]);
+        std::fs::write(dir.join("staged.txt"), "one\nchanged\n").unwrap();
+
+        let result = execute(
+            GitOp::StageUntrackedLines {
+                path: "staged.txt".into(),
+                synth_diff,
+                indices: vec![(0, 0)],
+            },
+            &loc,
+            false,
+        );
+        assert!(
+            matches!(
+                &result,
+                GitOpResult::Err(message)
+                    if message.contains("file changed while staging")
+            ),
+            "{result:?}"
+        );
+        assert_eq!(
+            git_out(dir, &["ls-files", "--stage", "--", "staged.txt"]),
+            staged_before,
+            "the externally staged blob must survive"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("staged.txt")).unwrap(),
+            "one\nchanged\n"
+        );
+        let cached = git_out(dir, &["diff", "--cached", "--", "staged.txt"]);
+        assert!(cached.contains("+two"), "{cached}");
+        assert!(!cached.contains("+changed"), "{cached}");
+    }
+
+    #[test]
+    fn execute_stage_untracked_lines_refuses_an_existing_index_entry() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        init_repo(dir);
+        let loc = GitLoc::Local(dir.to_path_buf());
+        std::fs::write(dir.join("same.txt"), "one\ntwo\n").unwrap();
+        let synth_diff = CliGit.untracked_diff(&loc, "same.txt").unwrap();
+        git_out(dir, &["add", "--", "same.txt"]);
+        let staged_before = git_out(dir, &["ls-files", "--stage", "--", "same.txt"]);
+
+        let result = execute(
+            GitOp::StageUntrackedLines {
+                path: "same.txt".into(),
+                synth_diff,
+                indices: vec![(0, 0)],
+            },
+            &loc,
+            false,
+        );
+        assert!(
+            matches!(
+                &result,
+                GitOpResult::Err(message)
+                    if message.contains("already exists in index")
+            ),
+            "{result:?}"
+        );
+        assert_eq!(
+            git_out(dir, &["ls-files", "--stage", "--", "same.txt"]),
+            staged_before,
+            "a single cached apply must refuse the existing entry"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("same.txt")).unwrap(),
+            "one\ntwo\n"
+        );
+    }
+
+    #[test]
+    fn execute_stage_untracked_lines_refusal_preserves_an_unborn_index() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        git_out(dir, &["init", "-q", "-b", "main"]);
+        git_out(dir, &["config", "user.name", "test"]);
+        git_out(dir, &["config", "user.email", "t@example.invalid"]);
+        let loc = GitLoc::Local(dir.to_path_buf());
+        std::fs::write(dir.join("new.txt"), "one\n").unwrap();
+        let synth_diff = CliGit.untracked_diff(&loc, "new.txt").unwrap();
+        std::fs::write(dir.join("new.txt"), "two\n").unwrap();
+
+        let result = execute(
+            GitOp::StageUntrackedLines {
+                path: "new.txt".into(),
+                synth_diff,
+                indices: vec![(0, 0)],
+            },
+            &loc,
+            false,
+        );
+        assert!(
+            matches!(
+                &result,
+                GitOpResult::Err(message)
+                    if message.contains("file changed while staging")
+            ),
+            "{result:?}"
+        );
+        assert!(git_out(dir, &["ls-files", "--", "new.txt"]).is_empty());
+        assert_eq!(git_out(dir, &["status", "--porcelain"]), "?? new.txt");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("new.txt")).unwrap(),
+            "two\n"
+        );
+    }
+
+    #[test]
+    fn execute_stage_untracked_lines_refusal_preserves_a_staged_deletion() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        init_repo(dir);
+        let loc = GitLoc::Local(dir.to_path_buf());
+        std::fs::write(dir.join("f.txt"), "two\n").unwrap();
+        git_out(dir, &["rm", "-q", "--cached", "--", "f.txt"]);
+        let synth_diff = CliGit.untracked_diff(&loc, "f.txt").unwrap();
+        std::fs::write(dir.join("f.txt"), "three\n").unwrap();
+
+        let result = execute(
+            GitOp::StageUntrackedLines {
+                path: "f.txt".into(),
+                synth_diff,
+                indices: vec![(0, 0)],
+            },
+            &loc,
+            false,
+        );
+        assert!(
+            matches!(
+                &result,
+                GitOpResult::Err(message)
+                    if message.contains("file changed while staging")
+            ),
+            "{result:?}"
+        );
+        assert!(git_out(dir, &["ls-files", "--", "f.txt"]).is_empty());
+        let status = git_out(dir, &["status", "--porcelain"]);
+        assert!(status.lines().any(|line| line == "D  f.txt"), "{status}");
+        assert!(status.lines().any(|line| line == "?? f.txt"), "{status}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("f.txt")).unwrap(),
+            "three\n"
+        );
+    }
+
+    #[test]
+    fn execute_stage_untracked_lines_refusal_handles_a_newline_path() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        init_repo(dir);
+        let loc = GitLoc::Local(dir.to_path_buf());
+        let path = "a\nb.txt";
+        std::fs::write(dir.join(path), "one\n").unwrap();
+        let synth_diff = CliGit.untracked_diff(&loc, path).unwrap();
+        std::fs::write(dir.join(path), "two\n").unwrap();
+
+        let result = execute(
+            GitOp::StageUntrackedLines {
+                path: path.into(),
+                synth_diff,
+                indices: vec![(0, 0)],
+            },
+            &loc,
+            false,
+        );
+        assert!(
+            matches!(
+                &result,
+                GitOpResult::Err(message)
+                    if message == "file changed while staging; review and stage again"
+            ),
+            "{result:?}"
+        );
+        assert!(git_out(dir, &["ls-files", "-z", "--", path]).is_empty());
+        let status = git_out(dir, &["status", "--porcelain", "-z"]);
+        assert!(status.contains(&format!("?? {path}")), "{status:?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(path)).unwrap(),
+            "two\n"
+        );
     }
 
     #[test]
@@ -2106,6 +2314,42 @@ mod tests {
         // Tracked file restored to HEAD; untracked file deleted.
         assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), "one\n");
         assert!(!dir.join("new.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn discard_files_failure_reports_how_far_the_batch_got() {
+        // A batch that fails part-way has already discarded the earlier
+        // paths irreversibly; the error must say so, not read as if nothing
+        // happened.
+        let dir = tmp_repo("rollback-partial");
+        let loc = GitLoc::Local(dir.clone());
+        std::fs::write(dir.join("f.txt"), "dirty\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "scratch\n").unwrap();
+        let result = execute(
+            GitOp::DiscardFiles {
+                paths: vec![
+                    ("f.txt".into(), false),
+                    ("missing.txt".into(), false),
+                    ("new.txt".into(), true),
+                ],
+            },
+            &loc,
+            false,
+        );
+        assert!(
+            matches!(
+                &result,
+                GitOpResult::Err(message)
+                    if message.starts_with("rolled back 1 of 3 file(s); missing.txt: ")
+            ),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), "one\n");
+        assert!(
+            dir.join("new.txt").exists(),
+            "the batch stopped at the failure"
+        );
         let _ = std::fs::remove_dir_all(&dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
 
