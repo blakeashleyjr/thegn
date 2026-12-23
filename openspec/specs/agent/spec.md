@@ -401,6 +401,13 @@ from plain shell/tool panes.
 - **THEN** resurrection selects the newest matching session from the effective
   harness used to render the resume command
 
+#### Scenario: Resurrection never resumes an option-shaped session id
+
+- **WHEN** the newest matching transcript's session id begins with `-` (for
+  example a store file named `--dangerously-skip-permissions.jsonl`)
+- **THEN** resurrection launches the remembered agent cold, and the id never
+  reaches the harness argv where it would parse as a flag
+
 ### Requirement: Agent logins sync into sandboxes
 
 When a worktree's interactive process runs in a provider sandbox, thegn SHALL
