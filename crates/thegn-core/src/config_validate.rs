@@ -3475,9 +3475,11 @@ mod tests {
         // - OpenAI Agents worker network mode.
         // 130 -> 131 (THE-3700): `[sidebar] inactive_workspaces` folds
         // inactive workspace rows to the main worktree.
+        // 131 -> 132 (THE-4027): `[clipboard] copy_pane` selects screen or
+        // scrollback text.
         assert_eq!(
             defs.len(),
-            131,
+            132,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );

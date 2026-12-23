@@ -22694,7 +22694,7 @@ async fn event_loop<T: Terminal>(
                             }
                         }
                     }
-                    // Keep the copied text for one CopyPane dispatch, but do
+                // Keep the copied text for one CopySelection dispatch, but do
                     // not paint the released absolute coordinates over later
                     // live output.
                     mouse_sel = None;
@@ -23526,20 +23526,20 @@ async fn event_loop<T: Terminal>(
                     && search_walk.is_some()
                     && matches!(k.key, KeyCode::Char('n') | KeyCode::Char('N'))
                     && (k.modifiers.is_empty() || k.modifiers == Modifiers::SHIFT);
-                // Keep the selection available to the eventual CopyPane arm.
+                // Keep the selection available to the eventual CopySelection arm.
                 // The action is resolved later by the keymap (and may be
                 // rebound), while every other key still clears the highlight
                 // immediately as before.
                 let cleared_mouse_sel = take_mouse_selection_for_dispatch(&mut mouse_sel);
                 // A released mouse selection is copied from its frozen text
-                // exactly once on the next CopyPane dispatch. Any other key
+                // exactly once on the next CopySelection dispatch. Any other key
                 // retires that cached selection as the normal highlight clears.
                 let saved_mouse_selection_text = mouse_selection_text.take();
                 if cleared_mouse_sel.is_some() {
                     dirty = true;
                 }
                 // A key cancels any still-armed or active pointer gesture. The
-                // released text remains available to the CopyPane key below.
+                // released text remains available to the CopySelection key below.
                 mouse_press = None;
                 mouse_freeze = None;
                 mouse_selecting = false;
@@ -33706,55 +33706,71 @@ async fn event_loop<T: Terminal>(
                                     }
                                 }
                             }
-                            Action::CopyPane => {
+                            Action::CopyPane | Action::CopySelection => {
                                 // Copy the focused pane's visible text to the system
                                 // clipboard via OSC 52 (out-of-band to the outer term).
                                 if let Some(p) = panes.table.get(&focused) {
                                     let emu = p.emulator();
-                                    let has_mouse_selection = saved_mouse_selection_text
+                                    let selection = mouse_sel
                                         .as_ref()
-                                        .is_some_and(|(id, _)| *id == focused)
-                                        || mouse_sel
-                                            .as_ref()
-                                            .or(cleared_mouse_sel.as_ref())
-                                            .is_some_and(|(id, _)| *id == focused);
-                                    let text = saved_mouse_selection_text
+                                        .or(cleared_mouse_sel.as_ref())
+                                        .copied();
+                                    let saved_text = saved_mouse_selection_text
                                         .as_ref()
-                                        .filter(|(id, _)| has_mouse_selection && *id == focused)
-                                        .map(|(_, text)| text.clone())
-                                        .unwrap_or_else(|| {
-                                            copy_pane_text(
-                                                emu,
-                                                focused,
-                                                mouse_sel
-                                                    .as_ref()
-                                                    .or(cleared_mouse_sel.as_ref())
-                                                    .copied(),
-                                            )
-                                        });
-                                    if !text.trim().is_empty() {
-                                        pending_clipboard_oob
-                                            .offer(crate::copymode::osc52(&text), |bytes| {
-                                                writer.try_submit_host_clipboard(bytes)
-                                            });
-                                        let copy_result = crate::clipboard::copy(&text);
-                                        store_yank(
-                                            &mut registers,
-                                            thegn_core::registers::DEFAULT,
-                                            text,
-                                            keymap.config().clipboard.persist_registers,
-                                        );
-                                        match copy_result {
-                                            Ok(()) => toasts.info(
-                                                "Copying text to clipboard…",
-                                                std::time::Instant::now(),
-                                            ),
-                                            Err(error) => toasts.info_ttl(
-                                                format!("Clipboard copy failed: {error}"),
+                                        .filter(|(id, _)| *id == focused)
+                                        .map(|(_, text)| text.as_str());
+                                    let text = copy_action_text(
+                                        &action,
+                                        emu,
+                                        focused,
+                                        selection,
+                                        saved_text,
+                                        keymap.config().clipboard.copy_pane,
+                                    );
+                                    if let Some(text) = text {
+                                        if text.len() > crate::clipboard::MAX_PAYLOAD_BYTES {
+                                            toasts.info_ttl(
+                                                format!(
+                                                    "Copy refused: text is {} bytes; maximum is {} bytes",
+                                                    text.len(),
+                                                    crate::clipboard::MAX_PAYLOAD_BYTES
+                                                ),
                                                 std::time::Instant::now(),
                                                 std::time::Duration::from_secs(5),
-                                            ),
+                                            );
+                                        } else if text.trim().is_empty() {
+                                            if action == Action::CopySelection {
+                                                toasts.info(
+                                                    "nothing selected",
+                                                    std::time::Instant::now(),
+                                                );
+                                            }
+                                        } else {
+                                            pending_clipboard_oob
+                                                .offer(crate::copymode::osc52(&text), |bytes| {
+                                                    writer.try_submit_host_clipboard(bytes)
+                                                });
+                                            let copy_result = crate::clipboard::copy(&text);
+                                            store_yank(
+                                                &mut registers,
+                                                thegn_core::registers::DEFAULT,
+                                                text,
+                                                keymap.config().clipboard.persist_registers,
+                                            );
+                                            match copy_result {
+                                                Ok(()) => toasts.info(
+                                                    "Copying text to clipboard…",
+                                                    std::time::Instant::now(),
+                                                ),
+                                                Err(error) => toasts.info_ttl(
+                                                    format!("Clipboard copy failed: {error}"),
+                                                    std::time::Instant::now(),
+                                                    std::time::Duration::from_secs(5),
+                                                ),
+                                            }
                                         }
+                                    } else {
+                                        toasts.info("nothing selected", std::time::Instant::now());
                                     }
                                 }
                             }
@@ -34860,6 +34876,7 @@ fn action_allowed_during_schema_refusal(action: &crate::keymap::Action) -> bool 
             | Action::ScrollUp
             | Action::ScrollDown
             | Action::CopyPane
+            | Action::CopySelection
             | Action::SearchPane
             | Action::SearchGlobal
             | Action::EnterReplay
@@ -34912,6 +34929,47 @@ fn copy_pane_text(
 ) -> String {
     let selection = copy_pane_selection(emu, focused, selection);
     crate::copymode::extract(emu, &selection)
+}
+
+fn copy_pane_contents(
+    emu: &dyn crate::emulator::PaneEmulator,
+    focused: u32,
+    mode: thegn_core::config::CopyPaneMode,
+) -> String {
+    if mode == thegn_core::config::CopyPaneMode::Scrollback {
+        emu.scrollback_text(usize::MAX, true)
+            .map(|lines| lines.join("\n"))
+            .unwrap_or_else(|| copy_pane_text(emu, focused, None))
+    } else {
+        copy_pane_text(emu, focused, None)
+    }
+}
+
+fn copy_selection_text(
+    emu: &dyn crate::emulator::PaneEmulator,
+    focused: u32,
+    selection: Option<(u32, crate::copymode::Selection)>,
+) -> Option<String> {
+    selection
+        .filter(|(id, _)| *id == focused)
+        .map(|(_, selection)| crate::copymode::extract(emu, &selection))
+}
+
+fn copy_action_text(
+    action: &crate::keymap::Action,
+    emu: &dyn crate::emulator::PaneEmulator,
+    focused: u32,
+    selection: Option<(u32, crate::copymode::Selection)>,
+    saved_text: Option<&str>,
+    mode: thegn_core::config::CopyPaneMode,
+) -> Option<String> {
+    if action == &crate::keymap::Action::CopySelection {
+        saved_text
+            .map(str::to_owned)
+            .or_else(|| copy_selection_text(emu, focused, selection))
+    } else {
+        Some(copy_pane_contents(emu, focused, mode))
+    }
 }
 
 fn take_mouse_selection_for_dispatch(
@@ -35047,7 +35105,7 @@ mod drain_budget_tests {
 
 #[cfg(test)]
 mod copy_pane_selection_tests {
-    use super::copy_pane_text;
+    use super::{copy_action_text, copy_pane_contents, copy_pane_text};
     use crate::copymode::Selection;
     use crate::emulator::{AlacrittyEmulator, PaneEmulator};
     use crate::keymap::{self, Action, Mode};
@@ -35055,39 +35113,91 @@ mod copy_pane_selection_tests {
     use termwiz::input::{KeyCode, Modifiers};
 
     #[test]
-    fn copy_chords_dispatch_and_copy_the_active_selection() {
+    fn copy_chords_dispatch_to_separate_actions_in_every_mode() {
         let source = include_str!("run.rs");
         let copy_arm = source
-            .split_once("Action::CopyPane =>")
+            .split_once("Action::CopyPane | Action::CopySelection =>")
             .and_then(|(_, rest)| rest.split_once("Action::SearchPane =>").map(|(arm, _)| arm))
             .expect("copy-pane event-loop arm");
-        assert!(copy_arm.contains("copy_pane_text("));
-        assert!(copy_arm.contains("cleared_mouse_sel.as_ref()"));
+        assert!(copy_arm.contains("copy_action_text("));
+        assert!(copy_arm.contains("nothing selected"));
 
-        for modifiers in [
-            Modifiers::CTRL | Modifiers::ALT,
-            Modifiers::CTRL | Modifiers::SHIFT,
-        ] {
-            let mut emu = AlacrittyEmulator::new(1, 24, 0);
-            emu.advance(b"selected text and more");
-            let mut mouse_sel = Some((
-                7,
-                Selection {
-                    anchor: (0, 0),
-                    cursor: (0, 12),
-                },
-            ));
-            let cleared_mouse_sel = super::take_mouse_selection_for_dispatch(&mut mouse_sel);
-            assert!(mouse_sel.is_none());
-
-            let mut keymap = keymap::default_keymap();
-            let dispatch =
-                keymap.dispatch(Mode::Normal, Key::modified(KeyCode::Char('c'), modifiers));
-            assert_eq!(dispatch, MatchResult::Matched(Action::CopyPane));
-
-            let text = copy_pane_text(&emu, 7, cleared_mouse_sel);
-            assert_eq!(text, "selected text");
+        for mode in [Mode::Normal, Mode::VimNormal, Mode::VimInsert, Mode::Emacs] {
+            for (modifiers, expected) in [
+                (Modifiers::CTRL | Modifiers::ALT, Action::CopyPane),
+                (Modifiers::CTRL | Modifiers::SHIFT, Action::CopySelection),
+                (
+                    Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT,
+                    Action::CopySelection,
+                ),
+            ] {
+                let mut keymap = keymap::default_keymap();
+                let dispatch =
+                    keymap.dispatch(mode, Key::modified(KeyCode::Char('c'), modifiers));
+                assert_eq!(dispatch, MatchResult::Matched(expected));
+            }
         }
+    }
+
+    #[test]
+    fn copy_pane_ignores_saved_or_live_selection() {
+        let mut emu = AlacrittyEmulator::new(1, 24, 0);
+        emu.advance(b"whole visible screen");
+
+        assert_eq!(
+            copy_action_text(
+                &Action::CopyPane,
+                &emu,
+                7,
+                None,
+                Some("stale selection"),
+                thegn_core::config::CopyPaneMode::Screen,
+            ),
+            Some("whole visible screen".into())
+        );
+    }
+
+    #[test]
+    fn copy_selection_extracts_only_the_selected_text() {
+        let mut emu = AlacrittyEmulator::new(1, 24, 0);
+        emu.advance(b"selected text and more");
+        let selection = Some((
+            7,
+            Selection {
+                anchor: (0, 0),
+                cursor: (0, 12),
+            },
+        ));
+
+        assert_eq!(
+            copy_action_text(
+                &Action::CopySelection,
+                &emu,
+                7,
+                selection,
+                None,
+                thegn_core::config::CopyPaneMode::Screen,
+            ),
+            Some("selected text".into())
+        );
+    }
+
+    #[test]
+    fn copy_selection_without_a_selection_returns_none() {
+        let mut emu = AlacrittyEmulator::new(1, 24, 0);
+        emu.advance(b"whole visible screen");
+
+        assert_eq!(
+            copy_action_text(
+                &Action::CopySelection,
+                &emu,
+                7,
+                None,
+                None,
+                thegn_core::config::CopyPaneMode::Screen,
+            ),
+            None
+        );
     }
 
     #[test]
@@ -35097,6 +35207,20 @@ mod copy_pane_selection_tests {
 
         let text = copy_pane_text(&emu, 7, None);
         assert_eq!(text, "whole visible screen");
+    }
+
+    #[test]
+    fn scrollback_mode_copies_history_and_live_lines() {
+        let mut emu = AlacrittyEmulator::new(10, 80, 100);
+        for i in 1..=30 {
+            let ending = if i == 30 { "" } else { "\r\n" };
+            emu.advance(format!("line{i}{ending}").as_bytes());
+        }
+
+        let text =
+            copy_pane_contents(&emu, 7, thegn_core::config::CopyPaneMode::Scrollback);
+        assert!(text.starts_with("line1\n"));
+        assert!(text.ends_with("line30"));
     }
 }
 

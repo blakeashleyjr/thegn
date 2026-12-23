@@ -6,28 +6,46 @@ TBD - created by archiving change add-remote-image-paste. Update Purpose after a
 
 ## Requirements
 
-### Requirement: Copy keys use the active selection
+### Requirement: Copy selection and pane contents have separate actions
 
-The `copy-pane` action SHALL copy the current mouse selection when it belongs
-to the focused pane. When there is no selection for the focused pane, it SHALL
-copy that pane's visible screen. The selection highlight SHALL clear after the
-copy action, and any other keypress SHALL continue to clear it before the key
-action runs, except `n`/`N` during an active search walk, which SHALL move the
-highlight to the next or previous search hit.
+`copy-selection` SHALL copy a saved or live selection belonging to the focused
+pane and SHALL report “Nothing selected” without copying when none exists.
+`copy-pane` SHALL ignore selections and copy the whole pane. Its
+`[clipboard] copy_pane` setting SHALL select `screen` (default) or `scrollback`.
+Scrollback copies SHALL include retained history and the live screen, and SHALL
+be refused when larger than `MAX_PAYLOAD_BYTES`. The selection highlight SHALL
+clear after either action, and any other keypress SHALL continue to clear it
+before the key action runs, except `n`/`N` during an active search walk, which
+SHALL move the highlight to the next or previous search hit.
 An oversized copy request SHALL supersede pending and in-flight native
 clipboard work, and its refusal SHALL remain the reported outcome if older
 work completes afterward.
 
 #### Scenario: Copy a selected range with a key binding
 
-- **WHEN** the user selects text in the focused pane and invokes `copy-pane`
+- **WHEN** the user selects text in the focused pane and invokes `copy-selection`
 - **THEN** the selected text is sent through the normal copy destinations,
   including OSC 52, the system clipboard, and the default register
 
 #### Scenario: Copy the visible screen without a selection
 
-- **WHEN** the user invokes `copy-pane` with no selection in the focused pane
+- **WHEN** the user invokes `copy-pane` while a selection exists
 - **THEN** the pane's visible screen is sent through the normal copy destinations
+
+#### Scenario: Copy selection with no selection
+
+- **WHEN** the user invokes `copy-selection` without a focused-pane selection
+- **THEN** no copy occurs and the status reports “nothing selected”
+
+#### Scenario: Copy the configured scrollback scope
+
+- **WHEN** `[clipboard] copy_pane` is `scrollback` and the user invokes `copy-pane`
+- **THEN** retained history and the live screen are sent through the normal copy destinations
+
+#### Scenario: Refuse scrollback larger than the clipboard limit
+
+- **WHEN** the configured scrollback copy exceeds `MAX_PAYLOAD_BYTES`
+- **THEN** no copy occurs and the status reports the size refusal
 
 ### Requirement: Pasting a clipboard image drops a file and pastes its path
 

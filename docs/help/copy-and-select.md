@@ -6,6 +6,7 @@ parent: terminal-and-panes
 actions:
   [
     copy-pane,
+    copy-selection,
     search-pane,
     search-global,
     scroll-up,
@@ -21,9 +22,11 @@ Getting text out of a pane, and finding it in the first place.
 
 ## Copying
 
-| Key                           | Copies                                                                  |
-| ----------------------------- | ----------------------------------------------------------------------- |
-| `Ctrl-Alt-c` / `Ctrl-Shift-c` | the current selection, or the whole visible pane if nothing is selected |
+| Key                            | Copies                                      |
+| ------------------------------ | ------------------------------------------- |
+| `Ctrl-Shift-c`                 | the current selection                      |
+| `Ctrl-Alt-Shift-c`             | the current selection (fallback)           |
+| `Ctrl-Alt-c`                   | the whole pane, ignoring any selection     |
 
 Drag with the mouse to select; the drag itself copies on release. A pane press
 never moves the viewport. Once a press becomes a drag, the pane's visible cells
@@ -34,8 +37,11 @@ freeze and resumes live autoscroll. A quick press and release within one cell
 per direction focuses the pane without selecting or copying. Use `PageDown` or
 `Shift-PageDown` to scroll toward the live tail.
 
-If there is no selection, the copy key takes the pane's **visible screen** —
-including what you have scrolled back to, not just the live tail.
+If there is no selection, `Ctrl-Shift-c` reports “nothing selected”.
+`Ctrl-Alt-c` copies the visible screen by default. Set
+`[clipboard] copy_pane = "scrollback"` to copy retained history and the live
+screen; the existing 1 MiB clipboard limit applies and oversized copies are
+refused.
 
 Text goes out two ways at once, so it works whether or not you are over
 ssh: an **OSC 52** sequence to the outer terminal, and the local system

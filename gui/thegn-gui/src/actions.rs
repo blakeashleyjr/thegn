@@ -860,7 +860,7 @@ pub fn id_table() -> Vec<(&'static str, UiAction)> {
         ("scroll-down", A::ScrollDown),
         ("gui-scroll-top", A::ScrollTop),
         ("gui-scroll-bottom", A::ScrollBottom),
-        ("gui-copy-selection", A::CopySelection),
+        ("copy-selection", A::CopySelection),
         ("copy-pane", A::CopyPane),
         ("search-pane", A::SearchPane),
         ("search-global", A::SearchGlobal),

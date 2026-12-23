@@ -354,6 +354,12 @@ config_enum! {
         Auto = "auto", Gum = "gum", Fzf = "fzf", Select = "select",
     } default = Auto;
 }
+config_enum! {
+    /// Content copied by the `copy-pane` action.
+    pub enum CopyPaneMode: "copy pane mode" {
+        Screen = "screen", Scrollback = "scrollback",
+    } default = Screen;
+}
 // `FailoverMode` + its deserializers live in `config_placement` (re-exported).
 pub use crate::config_placement::AgentFailover;
 pub use crate::config_placement::FailoverMode;
@@ -1798,6 +1804,9 @@ mod recording_config_tests {
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct ClipboardConfig {
+    /// Text included by the `copy-pane` action: the visible screen or full
+    /// retained scrollback history. Scrollback copies use the clipboard payload cap.
+    pub copy_pane: CopyPaneMode,
     /// Master switch for image paste. `false` ⇒ `paste-image` is inert and the
     /// `"+` register never falls back to an image read. Text paste is unchanged.
     pub image_paste: bool,
@@ -1827,6 +1836,7 @@ pub struct ClipboardConfig {
 impl Default for ClipboardConfig {
     fn default() -> Self {
         Self {
+            copy_pane: CopyPaneMode::default(),
             image_paste: true,
             max_image_bytes: 10 * 1024 * 1024,
             remote_dir: "~/.cache/thegn/paste".to_string(),

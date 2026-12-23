@@ -20,6 +20,7 @@ close-tab	Session	CloseTab
 close-worktree	Catalog	worktrees.remove
 connect-root	CatalogMissing	workspaces.resolve_root
 copy-pane	Local	-
+copy-selection	Local	-
 cycle-theme	Local	-
 delete-project	Catalog	workspaces.remove
 detach	Local	-
