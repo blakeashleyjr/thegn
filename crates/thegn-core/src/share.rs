@@ -65,7 +65,10 @@ const FALLBACK_LABEL: &str = "worktree";
 /// ignored. Repaired labels carry a stable suffix from the full worktree path
 /// so fallback and truncated names remain distinct.
 pub fn label_for(worktree: &str) -> String {
-    let base = crate::util::basename(worktree.trim_end_matches(['/', '\\']));
+    // Hash the same separator-trimmed path the basename comes from, so
+    // `/wt/x/` and `/wt/x` get one label even when it carries the suffix.
+    let worktree = worktree.trim_end_matches(['/', '\\']);
+    let base = crate::util::basename(worktree);
     let s: String = base
         .chars()
         .map(|c| {
@@ -723,6 +726,16 @@ mod tests {
         assert_eq!(label_for("/wt/app/feat/"), "feat");
         assert!(label_for("/wt/日本語").starts_with("worktree-"));
         assert!(label_for(&long).starts_with("feature-feature"));
+    }
+
+    #[test]
+    fn label_for_ignores_a_trailing_separator_in_repaired_labels() {
+        let long = format!("/wt/{}", "feature-".repeat(12));
+        for worktree in ["/wt/日本語", long.as_str()] {
+            let label = label_for(worktree);
+            assert_eq!(label_for(&format!("{worktree}/")), label, "{worktree:?}");
+            assert_eq!(label_for(&format!("{worktree}\\")), label, "{worktree:?}");
+        }
     }
 
     #[test]

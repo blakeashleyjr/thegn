@@ -32,6 +32,40 @@ A profile SHALL run as its own OS process rooted at a profile scope resolved fro
 - **THEN** the non-blocking `flock` fails and the second process does not open the
   profile's DB, with no CPU spin
 
+### Requirement: Persisted profile names resolve predictably
+
+A newly created named profile SHALL use an on-disk directory name bounded to 32
+bytes, with a deterministic hash suffix of the full selector keeping distinct
+long names distinct. That capped name SHALL be a fixed point of selector
+normalization so a child process that inherits it through `THEGN_PROFILE`
+resolves to the same profile root. Existing profile directories SHALL keep
+their names: a long selector whose own directory exists keeps it, and an
+existing directory created by an older build for a selector whose truncation
+boundary fell after a dash (`head--hash`) SHALL remain selected for its
+original full selector. When both the legacy `head--hash` directory and the
+re-normalized `head-hash` directory exist, the original full selector SHALL
+keep the legacy directory while the short capped selector SHALL use its own
+re-normalized directory. A retained legacy startup marker SHALL satisfy
+capture profile binding when the raw marker names the resolved legacy profile
+and normalizes to the selected short name; any other selector/resolved-profile
+mismatch MUST still be refused.
+
+#### Scenario: A capped selector round-trips through the inherited marker
+
+- **WHEN** a new profile selector exceeds 32 bytes and a dash falls at the
+  truncation boundary
+- **THEN** its capped directory name carries the full-name hash without a
+  doubled dash, and a child process reading that capped name from
+  `THEGN_PROFILE` resolves to the same profile root
+
+#### Scenario: An existing legacy profile directory stays selected
+
+- **WHEN** a full long selector is resolved and its legacy `head--hash`
+  directory exists
+- **THEN** that directory is selected even if a re-normalized child process has
+  also created `head--hash`'s single-dash counterpart; the single-dash short
+  selector continues to resolve to the single-dash directory
+
 ### Requirement: Shared base config plus per-profile overlay
 
 Configuration SHALL layer defaults → shared base config (loaded from the real `XDG_CONFIG_HOME`) → per-profile overlay → per-subprofile overlay → the existing per-workspace/env/`--set` layers, with more specific layers winning.
@@ -59,6 +93,14 @@ that references no identity SHALL resolve exactly the profile-root paths as befo
 - **WHEN** a shell pane is spawned under a profile
 - **THEN** tokens/keys the launching shell exported are absent and `git config
 user.email` resolves to the profile's identity
+
+#### Scenario: Allowlisted name families do not carry secrets
+
+- **WHEN** the launching shell exports a credential-shaped name inside an
+  allowlisted family, such as `THEGN_INBOX_SECRET` or `THEGN_SIGNING_KEY`
+- **THEN** a spawned pane does not inherit it, while instance-routing variables
+  (`THEGN_CONTROL_TOKEN`, `THEGN_ROUTE_TOKEN`) and names the operator re-admits
+  explicitly still pass
 
 #### Scenario: Per-tool identity resolution with fallback
 
@@ -185,6 +227,10 @@ when referenced sessions cannot be disproved. Imported pane_sessions and
 dispatch session_id values MUST be cleared; target resurrection creates fresh
 target-profile daemon sessions.
 
+The resolved on-disk source and target profile roots MUST differ; a target
+selector alias that resolves to the source's own root (such as a legacy capped
+directory) MUST be refused before either store is opened.
+
 #### Scenario: A cold move carries all selected state
 
 - **WHEN** a worktree has no live source daemon sessions and is moved to an
@@ -209,6 +255,12 @@ target-profile daemon sessions.
 
 - **WHEN** another interactive instance owns the source profile
 - **THEN** the move refuses before opening either migration store
+
+#### Scenario: A legacy alias of the source profile is refused
+
+- **WHEN** the active source is a legacy capped directory and the target
+  selector resolves to that same directory
+- **THEN** the move is refused before either migration store is opened
 
 #### Scenario: Credentials remain within each process profile
 

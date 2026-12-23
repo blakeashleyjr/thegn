@@ -175,6 +175,25 @@ impl SidebarPrefs {
         }
     }
 
+    /// Replace the pinned keys in one pass, preserving order while enforcing
+    /// the same key-validity, uniqueness and size bounds as [`Self::set_key`].
+    /// Used by bulk pin updates so they do not rebuild the list with one
+    /// linear scan per key.
+    pub fn replace_pins(&mut self, pins: impl IntoIterator<Item = String>) {
+        let mut seen = BTreeSet::new();
+        let mut kept = Vec::new();
+        for key in pins {
+            if !key_ok(&key) || !seen.insert(key.clone()) {
+                continue;
+            }
+            kept.push(key);
+            if kept.len() == MAX_KEYS {
+                break;
+            }
+        }
+        self.pins = kept;
+    }
+
     /// Enforce the size bounds on a document that came from outside (a file
     /// edited by hand, or written by another version).
     pub(super) fn normalize(&mut self) {
@@ -268,6 +287,24 @@ mod tests {
         assert_eq!(s.pins, ["b", "c"]);
         s.clear_key("pin:never-pinned");
         assert_eq!(s.pins, ["b", "c"]);
+    }
+
+    #[test]
+    fn replace_pins_keeps_order_bounds_and_drops_duplicates() {
+        let mut s = SidebarPrefs::default();
+        s.replace_pins(
+            ["b", "a", "b", "", "c"]
+                .into_iter()
+                .map(str::to_string),
+        );
+        assert_eq!(s.pins, ["b", "a", "c"]);
+
+        let long = "x".repeat(MAX_KEY_LEN + 1);
+        s.replace_pins(
+            std::iter::once(long).chain((0..MAX_KEYS + 5).map(|i| format!("p{i}"))),
+        );
+        assert_eq!(s.pins.len(), MAX_KEYS);
+        assert_eq!(s.pins[0], "p0");
     }
 
     #[test]

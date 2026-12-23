@@ -1189,25 +1189,34 @@ pub(crate) fn spawn_media_sources(
     waker: TerminalWaker,
 ) {
     let handle = tokio::spawn(async move {
-        let sources: Result<Vec<String>, String> = match crate::media_secret::client_for(&cfg).await
-        {
-            Err(error) => {
-                tracing::debug!(target: "thegn::media", %error, "media sources unavailable");
-                Err(error.to_string())
-            }
-            Ok(client) => match within_media_budget(client.players()).await {
-                Some(Ok(sources)) => Ok(sources),
-                Some(Err(error)) => {
-                    tracing::debug!(target: "thegn::media", %error, "media source listing failed");
-                    Err(error.to_string())
-                }
-                None => Err("media source listing timed out".to_string()),
-            },
-        };
+        let sources = list_sources(crate::media_secret::client_for(&cfg)).await;
         slot.put(MediaSourcesDelivery { request, sources });
         let _ = waker.wake();
     });
     replace_in_flight(&MEDIA_SOURCES_IN_FLIGHT, handle);
+}
+
+/// Connect and list sources under one media budget, so a connect that never
+/// answers (credential lookup, session bus) still delivers a timeout.
+async fn list_sources<C>(connect: C) -> Result<Vec<String>, String>
+where
+    C: Future<Output = Result<thegn_media::MediaClient, crate::media_secret::MediaClientError>>,
+{
+    within_media_budget(async {
+        let client = match connect.await {
+            Ok(client) => client,
+            Err(error) => {
+                tracing::debug!(target: "thegn::media", %error, "media sources unavailable");
+                return Err(error.to_string());
+            }
+        };
+        client.players().await.map_err(|error| {
+            tracing::debug!(target: "thegn::media", %error, "media source listing failed");
+            error.to_string()
+        })
+    })
+    .await
+    .unwrap_or_else(|| Err("media source listing timed out".to_string()))
 }
 
 #[cfg(test)]
@@ -1216,11 +1225,11 @@ mod tests {
         Latest, MEDIA_OP_BUDGET, MEDIA_READ_BUDGET, MEDIA_TRANSPORT_BUDGET, MediaGeneration,
         MediaOp, MediaOpChain, MediaOpOutcome, MediaOpTail, MediaPick, MediaPreflightError,
         MediaShutdown, PlaylistLease, ReadFailure, cancel_op_chain, chain_op, chain_op_inner,
-        chain_op_with_outcome, delivery_from_read, generation_is_current, loop_target,
-        media_pick_is_current, op_supported, parse_playlist_key, pick_note, pick_palette,
-        playlist_activation_check, playlist_key, playlist_lease_check, queue_lease_check,
-        record_refusal, replace_in_flight, run_transport_op, shuffle_target, shutdown_media_parts,
-        take_outcome, within_media_budget,
+        chain_op_with_outcome, delivery_from_read, generation_is_current, list_sources,
+        loop_target, media_pick_is_current, op_supported, parse_playlist_key, pick_note,
+        pick_palette, playlist_activation_check, playlist_key, playlist_lease_check,
+        queue_lease_check, record_refusal, replace_in_flight, run_transport_op, shuffle_target,
+        shutdown_media_parts, take_outcome, within_media_budget,
     };
     use crate::panel::media::QueueItemLease;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -1381,6 +1390,29 @@ mod tests {
                 Ok(()) | Err(_) => {}
             }
         }
+    }
+
+    /// Regression: the sources listing awaited the client connect outside
+    /// the media budget, so a connect that never answered left the panel's
+    /// sources request undelivered forever.
+    #[tokio::test(start_paused = true)]
+    async fn sources_listing_bounds_a_hanging_connect() {
+        let result = tokio::time::timeout(
+            MEDIA_OP_BUDGET * 2,
+            list_sources(std::future::pending::<
+                Result<thegn_media::MediaClient, crate::media_secret::MediaClientError>,
+            >()),
+        )
+        .await
+        .expect("a hanging connect must still deliver within the media budget");
+        assert_eq!(result, Err("media source listing timed out".to_string()));
+
+        let (client, _) = scripted_client(
+            Script::Answer(None),
+            Script::Answer(None),
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(list_sources(async { Ok(client) }).await, Ok(Vec::new()));
     }
 
     #[tokio::test]

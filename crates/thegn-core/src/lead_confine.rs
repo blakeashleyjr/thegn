@@ -117,6 +117,8 @@ const NO_OPERATOR_UI: &str = "operator UI state (sidebar order, tray read marks)
 const NO_BINDINGS: &str =
     "account bindings choose which credentials a worktree uses; operator-only";
 const NO_POOL: &str = "resizes the remote pool the operator pays for";
+const NO_EXPOSURE: &str =
+    "changes which worktree ports are reachable from outside; the operator's call";
 const NO_INFO: &str = "the Info report describes the effective sandbox, backend and overrides the Lead is confined by; the Lead reads worktrees.list and me";
 
 /// The confinement table: one explicit row per verb. No wildcard arm, so a new
@@ -278,8 +280,13 @@ pub fn rule(verb: Verb) -> Rule {
         Verb::SidebarReorder | Verb::NotifyMarkRead | Verb::NotifyMarkAllRead => {
             Rule::Refuse(NO_OPERATOR_UI)
         }
-        Verb::BindingsList | Verb::BindingsSet => Rule::Refuse(NO_BINDINGS),
+        Verb::BindingsList | Verb::BindingsSet | Verb::ConnectionsAct => {
+            Rule::Refuse(NO_BINDINGS)
+        }
         Verb::PoolTargetAdjust => Rule::Refuse(NO_POOL),
+        Verb::SharesStart | Verb::SharesStop | Verb::ForwardsAdd | Verb::ForwardsRemove => {
+            Rule::Refuse(NO_EXPOSURE)
+        }
         Verb::SearchReplace | Verb::SkillsSeed | Verb::ProjectNewFeature => {
             Rule::Refuse(NO_HOST_WRITE)
         }
@@ -317,6 +324,10 @@ pub struct AgentShape<'a> {
     pub name: &'a str,
     pub prompt_len: usize,
     pub widen_permissions: bool,
+    /// `AgentLaunch::permissions` is non-empty: a launch-specific grant the
+    /// Lead does not supply (an entry with no configured grants would accept
+    /// the list as its complete allow-list).
+    pub permissions_set: bool,
     pub fork: bool,
     pub native_session_id: bool,
     /// `AgentLaunch::resume` is set: resume a named harness session in place.
@@ -524,6 +535,9 @@ fn check_open(open: &OpenShape<'_>) -> Result<(), ConfineRefusal> {
     }
     if agent.widen_permissions {
         return Err(ConfineRefusal::Field("widen_permissions"));
+    }
+    if agent.permissions_set {
+        return Err(ConfineRefusal::Field("permissions"));
     }
     if agent.fork || agent.native_session_id {
         return Err(ConfineRefusal::Field("fork"));
@@ -890,6 +904,7 @@ mod tests {
         (Verb::GitStageLines, Refuse),
         (Verb::BindingsList, Refuse),
         (Verb::BindingsSet, Refuse),
+        (Verb::ConnectionsAct, Refuse),
         (Verb::WorkspacesAdd, Refuse),
         (Verb::WorkspacesRemove, Refuse),
         (Verb::WorktreeRemove, Refuse),
@@ -901,6 +916,10 @@ mod tests {
         (Verb::InfoGet, Refuse),
         (Verb::PrQueueAdd, Refuse),
         (Verb::PrQueueRefresh, Refuse),
+        (Verb::SharesStart, Refuse),
+        (Verb::SharesStop, Refuse),
+        (Verb::ForwardsAdd, Refuse),
+        (Verb::ForwardsRemove, Refuse),
     ];
 
     fn kind(r: Rule) -> Kind {
@@ -1285,6 +1304,11 @@ mod tests {
             AgentShape {
                 name: "coder",
                 widen_permissions: true,
+                ..AgentShape::default()
+            },
+            AgentShape {
+                name: "coder",
+                permissions_set: true,
                 ..AgentShape::default()
             },
             AgentShape {

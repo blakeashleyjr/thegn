@@ -112,9 +112,12 @@ fn row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, HostRow)> {
         name: r.get(1)?,
         reach_kind: r.get(2)?,
         state: HostState::from_durable_tag(&state_tag, failure),
-        caps: caps_json
-            .as_deref()
-            .and_then(|j| serde_json::from_str::<HostCaps>(j).ok()),
+        caps: caps_json.as_deref().and_then(|j| {
+            serde_json::from_str::<HostCaps>(j).ok().map(|mut caps| {
+                caps.sanitize();
+                caps
+            })
+        }),
         arch: arch.as_deref().and_then(Arch::parse),
         install_consent: consent.as_deref().and_then(|c| match c {
             "granted" => Some(true),
@@ -942,6 +945,50 @@ mod tests {
         let row = db.host_get(&id).unwrap().unwrap();
         assert_eq!(row.state, HostState::Ready);
         assert!(row.caps.is_some(), "caps preserved via COALESCE");
+    }
+
+    /// Regression: caps persisted before probe validation existed must be
+    /// sanitized when read back, while a legitimate persisted socket survives.
+    #[test]
+    fn persisted_caps_are_sanitized_on_read() {
+        let db = db();
+        let id = HostId::named("legacy");
+        db.host_checkpoint(&id, "legacy", "ssh", &HostState::Ready, None, 1)
+            .unwrap();
+        let legacy = r#"{"arch":"amd64","os":"lin\u001bux","runtime":{"kind":"podman","version":"5.0\u001b[2J","rootless":true,"socket":"@attacker.example/run/podman.sock"},"delivery":["ssh-stream"],"egress":"full","can_install_runtime":true,"disk_free_bytes":null,"has_nix":false}"#;
+        db.conn()
+            .execute(
+                "UPDATE hosts SET caps_json = ?1 WHERE host_id = ?2",
+                params![legacy, id.as_str()],
+            )
+            .unwrap();
+        let row = db.host_get(&id).unwrap().unwrap();
+        let caps = row.caps.as_ref().expect("legacy caps load");
+        assert_eq!(caps.os, "linux");
+        let rt = caps.runtime.as_ref().unwrap();
+        assert_eq!(rt.version, "5.0[2J");
+        assert!(!rt.version.contains('\u{1b}'));
+        assert_eq!(rt.socket, None);
+
+        let valid = r#"{"arch":"amd64","os":"linux","runtime":{"kind":"podman","version":"5.0","rootless":true,"socket":"/run/user/1000/podman/podman.sock"},"delivery":["ssh-stream"],"egress":"full","can_install_runtime":false,"disk_free_bytes":null,"has_nix":false}"#;
+        db.conn()
+            .execute(
+                "UPDATE hosts SET caps_json = ?1 WHERE host_id = ?2",
+                params![valid, id.as_str()],
+            )
+            .unwrap();
+        let row = db.host_get(&id).unwrap().unwrap();
+        assert_eq!(
+            row.caps
+                .as_ref()
+                .unwrap()
+                .runtime
+                .as_ref()
+                .unwrap()
+                .socket
+                .as_deref(),
+            Some("/run/user/1000/podman/podman.sock")
+        );
     }
 
     #[test]
