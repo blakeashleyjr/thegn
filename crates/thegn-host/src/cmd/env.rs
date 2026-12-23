@@ -4675,7 +4675,7 @@ mod set_location_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod ssh_down_tests {
     use super::down_ssh;
     use std::path::Path;

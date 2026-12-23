@@ -26,13 +26,36 @@ pre-tag CI jobs SHALL use this gate with their release candidate.
 `just check-host-cross` SHALL typecheck every `thegn-host` target for
 `aarch64-apple-darwin` and `x86_64-pc-windows-gnu`. It SHALL fail when it
 cannot check one of them, unless the caller names that target in
-`THEGN_CROSS_COVERED_ELSEWHERE`.
+`THEGN_CROSS_COVERED_ELSEWHERE`. The Darwin check SHALL name
+`--target aarch64-apple-darwin` explicitly.
+
+A caller that names a target as covered elsewhere SHALL only do so when a job
+in the same required workflow run, on the same commit and on the same triggers
+as the caller, successfully runs that target's host check. A covering job that
+is skipped, opt-in or allowed to fail does not count. `just check-cross-gate`,
+which the full `just ci` gate runs, SHALL run `check-cross` with
+`THEGN_CROSS_STRICT=1`, which fails when the Darwin leg checked only leaf
+crates and the caller did not name Darwin as covered elsewhere, and then
+`check-host-cross`.
 
 #### Scenario: A platform arm does not compile
 
 - **WHEN** a `cfg(windows)` or `cfg(target_os = "macos")` arm of `thegn-host`
   has a type error
 - **THEN** `release-gate` fails, or names the target as covered elsewhere
+
+#### Scenario: Darwin is covered by a separate CI job
+
+- **WHEN** the Linux cross job names `aarch64-apple-darwin` as covered elsewhere
+- **THEN** a routine macOS job on the same triggers has typechecked
+  `thegn-host` for that target on the same commit, and the workflow fails if it
+  did not run or did not pass
+
+#### Scenario: The full gate has only partial cross coverage
+
+- **WHEN** `just ci` runs on a host with no mingw cc, or on Linux with no Darwin
+  host coverage named
+- **THEN** `check-cross-gate` fails instead of passing on the leaf crates
 
 #### Scenario: A cross toolchain is missing
 

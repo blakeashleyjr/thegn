@@ -168,6 +168,14 @@ check-cross:
       for crate in $leaves; do
         cargo check -p "$crate" --target aarch64-apple-darwin
       done
+      # Only the leaves above were checked. thegn-host needs an Apple SDK, so
+      # complete coverage means a Mac ran `check-host-cross`; strict mode will
+      # not call the leaves a pass unless the caller says that happened.
+      if [ "$(uname -s)" != Darwin ] && [[ " ${THEGN_CROSS_COVERED_ELSEWHERE:-} " != *" aarch64-apple-darwin "* ]]; then
+        echo "check-cross: aarch64-apple-darwin — leaves only." >&2
+        echo "  NOT covered: thegn-host (name it in THEGN_CROSS_COVERED_ELSEWHERE once 'check-host-cross' ran on a Mac)." >&2
+        strict_fail
+      fi
     else
       echo "check-cross: SKIP aarch64-apple-darwin — no rust-std for that target." >&2
       echo "  Use 'nix develop' — the flake toolchain declares it." >&2
@@ -198,22 +206,29 @@ check-cross:
     # The Android leg: the crates the Android client links (see `check-android`).
     just check-android
 
+# `check-cross` in gate mode plus the host typecheck: a missing toolchain, or a
+# Darwin leg that checked only the leaves, fails instead of passing partially.
+# `just check-cross` stays the partial developer recipe.
+check-cross-gate:
+    THEGN_CROSS_STRICT=1 just check-cross
+    just check-host-cross
+
 # Typecheck thegn-host (and through it -core/-svc) for macOS and Windows, so a
 # cfg(target_os = "macos") or cfg(windows) arm cannot land uncompiled (THE-4084;
 # the alpha.179 FromRawFd break). Part of `release-gate`. A target this host has
 # no toolchain for FAILS; a caller that checks it in another job names it in
 # THEGN_CROSS_COVERED_ELSEWHERE (space-separated target triples).
 #
-# The darwin leg is the native check on an Apple-silicon Mac: ring and bundled
-# sqlite need an Apple SDK, so Linux cannot run it. It passes no `--target`,
-# which would only build a second target directory.
+# The darwin leg runs on a Mac only: ring and bundled sqlite need an Apple SDK,
+# so Linux cannot run it. It names `--target aarch64-apple-darwin` explicitly, so
+# an Intel Mac or a configured `build.target` cannot check some other target.
 check-host-cross:
     #!/usr/bin/env bash
     set -euo pipefail
     covered=" ${THEGN_CROSS_COVERED_ELSEWHERE:-} "
     missing=()
     if [ "$(uname -s)" = Darwin ]; then
-      cargo check --locked -p thegn-host --all-targets
+      cargo check --locked -p thegn-host --all-targets --target aarch64-apple-darwin
     elif [[ "$covered" == *" aarch64-apple-darwin "* ]]; then
       echo "check-host-cross: aarch64-apple-darwin covered elsewhere (THEGN_CROSS_COVERED_ELSEWHERE)." >&2
     else
@@ -787,7 +802,7 @@ contract-ratchets:
 
 # The full gate. `lint` now runs the treefmt fail-on-change check first, so the
 # formatting gate lives there (no separate `fmt-check` stage needed here).
-ci: lint deps-audit build check-cross check-features check-msrv test test-doc doc-check openspec-validate coverage smoke sandbox-e2e-db term-check nix-build
+ci: lint deps-audit build check-cross-gate check-features check-msrv test test-doc doc-check openspec-validate coverage smoke sandbox-e2e-db term-check nix-build
     @echo "ci: all green"
 
 # The local superset: everything `ci` gates plus the muse e2e suite, which is

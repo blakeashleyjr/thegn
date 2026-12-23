@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -410,10 +411,11 @@ class ReleaseGateInvocationTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("just"), "just is required to exercise the recipes")
 class CheckHostCrossTests(unittest.TestCase):
-    NATIVE_CHECK = ["cargo", "check", "--locked", "-p", "thegn-host", "--all-targets"]
-    WINDOWS_CHECK = [*NATIVE_CHECK, "--target", "x86_64-pc-windows-gnu"]
+    HOST_CHECK = ["cargo", "check", "--locked", "-p", "thegn-host", "--all-targets"]
+    DARWIN_CHECK = [*HOST_CHECK, "--target", "aarch64-apple-darwin"]
+    WINDOWS_CHECK = [*HOST_CHECK, "--target", "x86_64-pc-windows-gnu"]
 
-    def _run(self, recipe, *, system, mingw=False, covered=None, strict=False, fail_target=None, rust_std=()):
+    def _run(self, recipe, *, system, mingw=False, covered=None, strict=False, fail_target=None, rust_std=(), real_just=False):
         with tempfile.TemporaryDirectory() as temp_root:
             root = Path(temp_root)
             checkout = root / "checkout"
@@ -436,7 +438,7 @@ class CheckHostCrossTests(unittest.TestCase):
             scripts = {
                 "cargo": logger,
                 # Nested recipes (check-wasm, check-android) are not under test.
-                "just": logger,
+                **({} if real_just else {"just": logger}),
                 "uname": f"#!/bin/sh\nprintf '{system}\\n'\n",
                 "rustc": f"#!/bin/sh\nprintf '%s\\n' '{root / 'sysroot'}'\n",
             }
@@ -498,7 +500,7 @@ class CheckHostCrossTests(unittest.TestCase):
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("CC_x86_64_pc_windows_gnu", result.stderr)
-        self.assertEqual(commands, [self.NATIVE_CHECK])
+        self.assertEqual(commands, [self.DARWIN_CHECK])
 
     def test_darwin_with_windows_covered_elsewhere_passes(self):
         result, commands = self._run(
@@ -506,16 +508,16 @@ class CheckHostCrossTests(unittest.TestCase):
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(commands, [self.NATIVE_CHECK])
+        self.assertEqual(commands, [self.DARWIN_CHECK])
 
     def test_darwin_with_mingw_checks_both(self):
         result, commands = self._run("check-host-cross", system="Darwin", mingw=True)
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(commands, [self.NATIVE_CHECK, self.WINDOWS_CHECK])
+        self.assertEqual(commands, [self.DARWIN_CHECK, self.WINDOWS_CHECK])
 
     def test_a_type_error_on_either_target_fails(self):
-        for target in ("native", "x86_64-pc-windows-gnu"):
+        for target in ("aarch64-apple-darwin", "x86_64-pc-windows-gnu"):
             with self.subTest(target=target):
                 result, _ = self._run(
                     "check-host-cross", system="Darwin", mingw=True, fail_target=target
@@ -536,16 +538,91 @@ class CheckHostCrossTests(unittest.TestCase):
                     )
                     self.assertEqual(result.returncode != 0, strict, result.stderr)
 
+    def test_strict_check_cross_requires_darwin_host_coverage(self):
+        darwin, windows = "aarch64-apple-darwin", "x86_64-pc-windows-gnu"
+        leaves_only, _ = self._run(
+            "check-cross", system="Linux", mingw=True, strict=True, rust_std=(darwin, windows)
+        )
+        covered, _ = self._run(
+            "check-cross",
+            system="Linux",
+            mingw=True,
+            strict=True,
+            covered=darwin,
+            rust_std=(darwin, windows),
+        )
+
+        self.assertNotEqual(leaves_only.returncode, 0)
+        self.assertIn("NOT covered: thegn-host", leaves_only.stderr)
+        self.assertEqual(covered.returncode, 0, covered.stderr)
+
+    def test_check_cross_gate_fails_without_host_toolchains(self):
+        darwin, windows = "aarch64-apple-darwin", "x86_64-pc-windows-gnu"
+        for gap, system, mingw, covered in (
+            ("no mingw cc", "Darwin", False, None),
+            ("no darwin host coverage", "Linux", True, None),
+        ):
+            with self.subTest(gap=gap):
+                result, _ = self._run(
+                    "check-cross-gate",
+                    system=system,
+                    mingw=mingw,
+                    covered=covered,
+                    rust_std=(darwin, windows),
+                    real_just=True,
+                )
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+        result, _ = self._run(
+            "check-cross-gate",
+            system="Darwin",
+            mingw=True,
+            rust_std=(darwin, windows),
+            real_just=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_full_gate_runs_the_strict_cross_gate(self):
+        justfile = (REPO_ROOT / "justfile").read_text()
+        ci = next(line for line in justfile.splitlines() if line.startswith("ci:"))
+        self.assertIn(" check-cross-gate ", ci)
+        self.assertNotIn(" check-cross ", ci)
+
+    @staticmethod
+    def _workflow_job(workflow, job):
+        body = workflow.split(f"\n  {job}:\n", 1)[1]
+        return re.split(r"\n  [A-Za-z0-9_-]+:\n", body, maxsplit=1)[0]
+
+    @staticmethod
+    def _job_condition(job):
+        lines = job.split("    if: ", 1)[1].splitlines()
+        kept = [lines[0]]
+        for line in lines[1:]:
+            if not line.startswith("      "):
+                break
+            kept.append(line)
+        return "\n".join(kept)
+
     def test_ci_covers_each_target_some_job_declares_covered_elsewhere(self):
         workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertIn("run: nix develop --command just check-host-cross", workflow)
-        self.assertIn('THEGN_CROSS_STRICT: "1"', workflow)
-        linux, macos = (
-            workflow.split(f"\n  {job}:\n", 1)[1].split("\n  sandbox-e2e:\n", 1)[0].split("\n  windows:\n", 1)[0]
-            for job in ("release-smoke-linux", "macos")
-        )
+        cross = self._workflow_job(workflow, "check-cross")
+        darwin = self._workflow_job(workflow, "check-host-darwin")
+        self.assertIn("run: nix develop --command just check-host-cross", cross)
+        self.assertIn('THEGN_CROSS_STRICT: "1"', cross)
+        self.assertIn("THEGN_CROSS_COVERED_ELSEWHERE: aarch64-apple-darwin\n", cross)
+
+        # The job that covers Darwin runs whenever the routine cross gate does,
+        # fails the workflow on error, and really executes the host check.
+        self.assertEqual(self._job_condition(darwin), self._job_condition(cross))
+        self.assertNotIn("extras", self._job_condition(darwin))
+        self.assertIn("github.event_name != 'pull_request'", self._job_condition(darwin))
+        self.assertNotIn("continue-on-error", darwin)
+        self.assertIn("runs-on: macos-15", darwin)
+        self.assertIn("just check-host-cross", darwin)
+        self.assertIn("THEGN_CROSS_COVERED_ELSEWHERE: x86_64-pc-windows-gnu\n", darwin)
+
+        # The release jobs' own claims stay accurate.
+        linux = self._workflow_job(workflow, "release-smoke-linux")
         self.assertIn("THEGN_CROSS_COVERED_ELSEWHERE: aarch64-apple-darwin\n", linux)
-        self.assertIn("THEGN_CROSS_COVERED_ELSEWHERE: x86_64-pc-windows-gnu\n", macos)
 
 
 if __name__ == "__main__":

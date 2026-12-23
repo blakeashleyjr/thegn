@@ -91,6 +91,7 @@ Anything that compiles runs on the Mac (see the guard note below).
 | `build`                 |         | Debug build of the whole workspace, plus `cargo check -p thegn-host --features dev`.                                                            | Mac   | OK      |
 | `quick`                 | `[pkg]` | Inner loop: clippy on lib/bin only, optionally one crate.                                                                                       | Mac   | OK      |
 | `check-cross`           |         | Typecheck macOS, Windows, wasm32 and Android targets; each leg skips loudly without its toolchain.                                              | Mac   | OK      |
+| `check-cross-gate`      |         | `check-cross` in strict mode plus `check-host-cross`; a missing toolchain or leaves-only Darwin fails. Used by `ci`.                            | Mac   | OK      |
 | `check-host-cross`      |         | Typecheck `thegn-host` for macOS (natively, on a Mac) and Windows; fails on an uncovered target. Part of `release-gate`.                        | Mac   | OK      |
 | `check-wasm`            |         | Typecheck the shared client crates for wasm32-unknown-unknown (PORTABLE_CRATES list); skips loudly without the target. Called by `check-cross`. | Mac   | OK      |
 | `check-android`         |         | Typecheck thegn-proto, thegn-term, thegn-client for aarch64-linux-android; no NDK; skips loudly. Called by `check-cross`.                       | Mac   | OK      |
