@@ -5397,6 +5397,51 @@ on_blocked = "escalate"
         );
     }
 
+    /// THE-4045: `entry = true` parses through the schema walk, makes a stage a
+    /// root, and a genuinely orphaned stage still warns in `config validate`.
+    #[test]
+    fn entry_stage_is_a_root_and_an_orphan_still_warns() {
+        let body = r#"
+[[agents]]
+name = "worker"
+command = "worker --run"
+
+[[pipeline.stages]]
+name = "first"
+agent = "worker"
+prompt = "do {stage}"
+
+[[pipeline.stages]]
+name = "maintenance-chain"
+agent = "worker"
+prompt = "do {stage}"
+entry = true
+
+[[pipeline.stages]]
+name = "orphan"
+agent = "worker"
+prompt = "do {stage}"
+"#;
+        let diagnostics = validate_diagnostics(body);
+        let orphan_warnings = diagnostics
+            .iter()
+            .filter(|d| d.severity == ValidationSeverity::Warning && d.message.contains("\"orphan\""))
+            .count();
+        assert_eq!(orphan_warnings, 1, "{diagnostics:#?}");
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| d.message.contains("maintenance-chain")),
+            "{diagnostics:#?}"
+        );
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| d.message.contains("entry") && d.message.contains("unknown")),
+            "{diagnostics:#?}"
+        );
+    }
+
     /// Pins the published-schema fix: `config schema` / the MCP feed now
     /// advertise the canonical strings `from_str_validated` accepts, not the
     /// Rust variant identifiers.

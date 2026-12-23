@@ -1225,6 +1225,39 @@ fn theme_set_writes_the_selected_config_file() {
     fixture.close();
 }
 
+#[test]
+fn json_verb_stderr_is_empty_for_a_config_with_soft_warnings() {
+    let mut fixture = Fixture::new();
+    let config = fixture.path("soft-warnings.toml");
+    // An orphaned second stage is a soft warning (THE-4045).
+    fs::write(
+        &config,
+        r#"
+[[agents]]
+name = "worker"
+command = "worker --run"
+
+[[pipeline.stages]]
+name = "first"
+agent = "worker"
+prompt = "do {stage}"
+
+[[pipeline.stages]]
+name = "orphan"
+agent = "worker"
+prompt = "do {stage}"
+"#,
+    )
+    .unwrap();
+    let output = fixture.run(&["api", "list", "--json"], Some(&config), false);
+    success(&output);
+    assert!(
+        output.stderr.is_empty(),
+        "soft config warnings must not reach stderr: {}",
+        output.stderr
+    );
+}
+
 #[cfg(unix)]
 #[path = "static_cli_support/unix.rs"]
 mod unix;

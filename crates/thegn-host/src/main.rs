@@ -2972,7 +2972,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         .chain(thegn_core::config_pipeline::pipeline_warnings(&cfg))
         .collect();
     if !soft_warnings.is_empty() {
-        tracing::warn!(count = soft_warnings.len(), first = ?soft_warnings.first(),
+        tracing::warn!(count = soft_warnings.len(),
             "config has soft warnings; run `thegn config validate` for the full list");
     }
     crate::forge_handle::install(&cfg);
