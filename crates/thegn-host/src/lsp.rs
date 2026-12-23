@@ -379,9 +379,8 @@ fn teardown_off_loop_with_probe(
 /// repository code (build scripts, proc macros), so this uses the op-grade
 /// lookup: a state DB that exists but cannot be read refuses instead of
 /// assuming local.
-fn root_is_off_host(root: &Path) -> Result<bool, String> {
-    thegn_core::remote::GitLoc::for_worktree_op(root, "language server start")
-        .map(|loc| loc.is_remote())
+pub(crate) fn root_is_off_host(root: &Path) -> Result<bool, String> {
+    crate::hydrate::worktree_is_off_host(root)
 }
 
 impl LspInner {
@@ -482,7 +481,7 @@ impl LspInner {
         root: &Path,
         key: &str,
         cancel: Option<&CancelToken>,
-        off_host: impl FnOnce(&Path) -> Result<bool, String>,
+        off_host: impl Fn(&Path) -> Result<bool, String>,
         start: impl FnOnce(&Path, &str, DiagnosticsSender, u64) -> Result<Arc<LspClient>, LspError>,
     ) -> Result<AdmittedClient, LspError> {
         // Disabled LSP is not a remote-worktree problem, and needs no DB read.
@@ -494,7 +493,7 @@ impl LspInner {
             Ok(false) => {}
             Err(error) => return Err(LspError::Spawn(error)),
         }
-        self.admitted_with(root, key, cancel, start)
+        self.admitted_with(root, key, cancel, off_host, start)
     }
 
     fn start_local_client(
@@ -558,11 +557,17 @@ impl LspInner {
         root: &Path,
         key: &str,
         cancel: Option<&CancelToken>,
+        off_host: impl Fn(&Path) -> Result<bool, String>,
         start: impl FnOnce(&Path, &str, DiagnosticsSender, u64) -> Result<Arc<LspClient>, LspError>,
     ) -> Result<AdmittedClient, LspError> {
         let permit = self.admission.admit(root, cancel)?;
         if cancel.is_some_and(CancelToken::is_cancelled) {
             return Err(LspError::Cancelled);
+        }
+        match off_host(root) {
+            Ok(true) => return Err(LspError::RemoteWorktree),
+            Ok(false) => {}
+            Err(error) => return Err(LspError::Spawn(error)),
         }
         let client = self.client_with_inner(root, key, cancel, start)?;
         Ok(AdmittedClient::new(permit, client))
@@ -1058,6 +1063,20 @@ impl LspInner {
         }
         teardown_off_loop(teardown);
         released
+    }
+
+    /// Retire clients for roots that are no longer local, including roots
+    /// whose path stayed the same while their effective placement changed.
+    pub(crate) fn reconcile_placements(
+        &self,
+        epoch: u64,
+        placements: HashMap<PathBuf, bool>,
+    ) -> usize {
+        let local_roots = placements
+            .into_iter()
+            .filter_map(|(root, off_host)| (!off_host).then_some(root))
+            .collect();
+        self.reconcile_roots(epoch, local_roots)
     }
 
     /// Applies epochs in order, retiring changed or disabled slots, including
@@ -2714,6 +2733,46 @@ mod tests {
     }
 
     #[test]
+    fn placement_change_after_admission_refuses_before_creating_a_slot() {
+        let (inner, _rx) = enabled_inner();
+        let root = Path::new("/placement-change");
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let started = AtomicBool::new(false);
+        let err = inner
+            .located_client(
+                root,
+                "rust",
+                None,
+                |_| Ok(checks.fetch_add(1, Ordering::SeqCst) > 0),
+                |root, key, diagnostics, generation| {
+                    started.store(true, Ordering::SeqCst);
+                    fake_client(root, key, diagnostics, generation)
+                },
+            )
+            .err()
+            .expect("a root that becomes remote while queued must be refused");
+        assert_eq!(err, LspError::RemoteWorktree);
+        assert!(!started.load(Ordering::SeqCst));
+        assert!(inner.clients.lock().unwrap().map.is_empty());
+    }
+
+    #[test]
+    fn placement_reconciliation_retires_slots_when_root_path_is_unchanged() {
+        let (inner, _rx) = enabled_inner();
+        let root = PathBuf::from("/same-root");
+        let client = inner
+            .client_with(&root, "rust", live_fake_client)
+            .expect("local root starts");
+        drop(client);
+        assert_eq!(inner.slot_counts(&root).unwrap().total_clients, 1);
+        assert_eq!(
+            inner.reconcile_placements(1, HashMap::from([(root.clone(), true)])),
+            1
+        );
+        assert_eq!(inner.slot_counts(&root).unwrap().total_clients, 0);
+    }
+
+    #[test]
     fn local_root_still_starts_through_the_located_gate() {
         let (inner, _rx) = enabled_inner();
         let starts = std::sync::atomic::AtomicUsize::new(0);
@@ -3043,9 +3102,13 @@ mod tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
             let result = waiter_inner
-                .admitted_with(root, "rust", Some(&waiter_cancel), |_, _, _, _| {
-                    panic!("coalesced waiter must not start another client")
-                })
+                .admitted_with(
+                    root,
+                    "rust",
+                    Some(&waiter_cancel),
+                    |_| Ok(false),
+                    |_, _, _, _| panic!("coalesced waiter must not start another client"),
+                )
                 .map(|_| ());
             done_tx.send(result).unwrap();
         });
@@ -3095,9 +3158,13 @@ mod tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
             let result = waiter_inner
-                .admitted_with(root, "rust", Some(&waiter_cancel), |_, _, _, _| {
-                    panic!("coalesced waiter must not start another client")
-                })
+                .admitted_with(
+                    root,
+                    "rust",
+                    Some(&waiter_cancel),
+                    |_| Ok(false),
+                    |_, _, _, _| panic!("coalesced waiter must not start another client"),
+                )
                 .map(|_| ());
             done_tx.send(result).unwrap();
         });
@@ -4681,7 +4748,7 @@ mod tests {
         let (inner, _rx) = enabled_inner();
         let root = Path::new("/admitted");
         let client = inner
-            .admitted_with(root, "rust", None, fake_client)
+            .admitted_with(root, "rust", None, |_| Ok(false), fake_client)
             .unwrap();
         assert_eq!(inner.admission.in_flight(root), 1);
         drop(client);

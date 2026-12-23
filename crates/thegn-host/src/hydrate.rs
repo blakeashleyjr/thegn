@@ -1437,6 +1437,38 @@ pub(crate) fn row_is_remote_effective(
     row_is_remote(location, Some(&effective), cfg)
 }
 
+/// Resolve whether a worktree's effective placement runs away from this host.
+/// This is a blocking state/config lookup and must be called off the event loop.
+pub(crate) fn worktree_is_off_host(root: &std::path::Path) -> Result<bool, String> {
+    let db = thegn_core::db::Db::open().map_err(|error| error.to_string())?;
+    let location = thegn_core::remote::GitLoc::for_worktree_op_in(
+        &db,
+        root,
+        "language server start",
+    )?;
+    if location.is_remote() {
+        return Ok(true);
+    }
+    let root_text = root.to_string_lossy();
+    let repo_root = thegn_core::db::retry_transient(|| db.repo_root_for(&root_text))
+        .map_err(|error| error.to_string())?
+        .filter(|repo| !repo.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| thegn_core::repo::main_worktree(root))
+        .unwrap_or_else(|| root.to_path_buf());
+    let repo_text = repo_root.to_string_lossy();
+    let selected = thegn_core::db::retry_transient(|| {
+        db.effective_env_selection(&root_text, &repo_text)
+    })
+    .map_err(|error| error.to_string())?;
+    let cfg = thegn_core::config::Config::load_layered(&thegn_core::config::ProcessEnv, &[], None);
+    let environment = cfg.resolve_env(&repo_root, &location, root, &selected);
+    if environment.unresolved_selection {
+        return Err("selected execution environment could not be resolved".into());
+    }
+    Ok(environment.is_remote())
+}
+
 /// Whether git still lists `worktree` as a worktree of `repo_root` — the ONLY
 /// evidence that licenses reaping a local registry row. git is the source of
 /// truth for worktrees; "the directory is not readable right now" is not "git no

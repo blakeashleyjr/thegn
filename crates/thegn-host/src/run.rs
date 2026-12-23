@@ -9103,10 +9103,8 @@ async fn event_loop<T: Terminal>(
     let _lsp_bus_shutdown = crate::lsp::BusShutdown::new(lsp_diag_rx.clone());
     // Queue timestamps are collected only while perf diagnostics are enabled.
     lsp_diag_rx.set_timing(crate::perf::enabled());
-    // The worktree-root set the supervisor was last reconciled against.
-    let mut lsp_reconciled_roots: std::collections::HashSet<std::path::PathBuf> =
-        std::collections::HashSet::new();
-    // Bumped per root-set change; orders the off-loop reconcile tasks.
+    // Bumped per hydration; effective placement can change while root paths
+    // stay fixed, so reconciliation must re-read placement off-loop.
     let mut lsp_reconcile_epoch: u64 = 0;
     let mut lsp_config_epoch: u64 = 0;
     let mut lsp_evict_due = std::time::Instant::now();
@@ -15446,21 +15444,28 @@ async fn event_loop<T: Terminal>(
                 .collect();
             live_roots.insert(active_root.clone());
             retain_lsp_diagnostics_roots(&mut lsp_diags, live_roots.iter().cloned(), &active_root);
-            // Retire language servers whose worktree is gone: frees their
+            // Retire language servers whose worktree is gone or remote: frees their
             // registry slots and negative cache, and tears the subprocesses
-            // down. Only when the root set changed, and off-loop — the
+            // down. Recheck placement every hydration, off-loop — the
             // supervisor's client map can be held by a spawn in progress.
             // The active root is included even when it is the `current_dir()`
             // fallback (no local worktree path), so its server is not churned.
-            if live_roots != lsp_reconciled_roots {
-                lsp_reconciled_roots = live_roots.clone();
-                lsp_reconcile_epoch += 1;
-                let epoch = lsp_reconcile_epoch;
-                let lsp = lsp_supervisor.handle();
-                tokio::task::spawn_blocking(move || {
-                    let _ = lsp.reconcile_roots(epoch, live_roots); // best-effort: released-slot count is informational
-                });
-            }
+            lsp_reconcile_epoch += 1;
+            let epoch = lsp_reconcile_epoch;
+            let lsp = lsp_supervisor.handle();
+            tokio::task::spawn_blocking(move || {
+                let placements = live_roots
+                    .into_iter()
+                    .map(|root| {
+                        let off_host = matches!(
+                            crate::lsp::root_is_off_host(&root),
+                            Ok(true) | Err(_)
+                        );
+                        (root, off_host)
+                    })
+                    .collect();
+                let _ = lsp.reconcile_placements(epoch, placements); // released-slot count is informational
+            });
             let now = std::time::Instant::now();
             if now >= lsp_evict_due {
                 lsp_evict_due = now + crate::lsp::LSP_EVICT_CHECK_EVERY;
