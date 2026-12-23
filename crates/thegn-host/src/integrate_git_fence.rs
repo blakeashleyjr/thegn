@@ -1,5 +1,6 @@
 //! Shared command fence for host-automatic Git in merge-queue fold paths.
 
+use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Command;
 
@@ -35,6 +36,18 @@ pub(super) fn out(dir: &Path, args: &[&str]) -> Option<String> {
 )]
 pub(super) fn out_allow_empty(dir: &Path, args: &[&str]) -> Option<String> {
     let output = cmd(dir).args(args).output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "fold paths run off the UI loop (CLI or spawn_blocking)"
+)]
+pub(super) fn out_with_env(dir: &Path, envs: &[(&str, &OsStr)], args: &[&str]) -> Option<String> {
+    let output = cmd(dir).envs(envs.iter().copied()).args(args).output().ok()?;
     output
         .status
         .success()

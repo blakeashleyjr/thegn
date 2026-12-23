@@ -743,6 +743,7 @@ def cmd_stable(ctx: Ctx, version: str | None, dry_run: bool, force: bool, no_att
         finally:
             if swap.exists():
                 swap.unlink()
+        dev_live.mark_root(ctx.stable_state, "stable")
         ctx.say(f"stable is now thegn {previous_version}")
         return restart_after_update(ctx, "stable", yes, no_launch)
 
@@ -754,6 +755,8 @@ def cmd_stable(ctx: Ctx, version: str | None, dry_run: bool, force: bool, no_att
             raise Refusal(f"{tag} is older than the installed {current_version}; refusing to downgrade (use --force, or --rollback for the previous binary)")
         if order == 0 and not force:
             ctx.say(f"stable is already at {current_version}; nothing to install (--force reinstalls)")
+            if not dry_run:
+                dev_live.mark_root(ctx.stable_state, "stable")
             return 0 if dry_run else restart_after_update(ctx, "stable", yes, no_launch)
     archive_name, _ = asset_names(tag)
     source = f"local archive {from_file}" if from_file is not None else f"GitHub ({REPO})"
@@ -775,6 +778,7 @@ def cmd_stable(ctx: Ctx, version: str | None, dry_run: bool, force: bool, no_att
         if current.exists():
             _keep_previous(current, prev)
         _atomic_copy(binary, current)
+    dev_live.mark_root(ctx.stable_state, "stable")
     ctx.say(f"stable is now thegn {target_version} at {current}")
     return restart_after_update(ctx, "stable", yes, no_launch)
 
@@ -890,6 +894,9 @@ def _install_dev(ctx: Ctx, target: str, dry_run: bool, no_attest: bool, passthro
                 )
             if order == 0 and not force:
                 ctx.say(f"dev is already at {installed}; nothing to install (--force reinstalls)")
+                if not dry_run:
+                    dev_live.mark_root(ctx.dev_state, "dev")
+                    dev_live.install_launchers(ctx.home, dev_live.dev_paths(ctx.home))
                 return 0
         source = (
             f"local archive {from_file}"

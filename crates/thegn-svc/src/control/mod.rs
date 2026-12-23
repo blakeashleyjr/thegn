@@ -40,6 +40,8 @@ pub use thegn_core::harness::SessionRecord;
 pub mod action_authz;
 pub mod auth;
 pub mod client;
+#[cfg(feature = "iroh")]
+pub mod direct_peer;
 pub mod http;
 pub mod http_ci;
 pub mod http_lead;

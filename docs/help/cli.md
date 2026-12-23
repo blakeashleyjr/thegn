@@ -387,10 +387,14 @@ accessible to other users or with extra hard links. Its message names the file
 and tells you to run `chmod 600` on it, or remove the extra link and store the
 secret again.
 
-Set `[secrets].key_source` to `env:THEGN_SEAL_KEY` or `file:PATH` to encrypt
-managed file entries with authenticated encryption. The environment variable
-is removed from the host process during startup; the key file must be
-owner-only. `thegn secret seal` encrypts existing managed file entries. Keep
+Set `[secrets].key_source` to `env:THEGN_SEAL_KEY`, `file:PATH` or
+`keychain:ACCOUNT` to encrypt managed file entries with authenticated
+encryption. The environment variable is removed from the host process during
+startup; the key file must be owner-only. On macOS, `keychain:ACCOUNT` reads the
+`thegn-seal` item for that account from the login Keychain through
+`/usr/bin/security`. If it cannot be read, the key source is unavailable and
+the message says whether the item is missing or the Keychain is locked or
+refused access. `thegn secret seal` encrypts existing managed file entries. Keep
 the key source available to resolve sealed entries after restart.
 
 Remote calendar account tokens appear in `thegn secret list` and `audit` as
@@ -501,8 +505,16 @@ on the dev channel only. Supply at least one `--address` or `--relay-url`.
 Set `[serve.iroh] listen = "relay"` to select the same mode without the flag.
 The repeatable `--relay-url` option puts relay URLs in the invitation; redeem
 may use only those relays, plus any direct IP addresses supplied in the
-invitation, and saves the relay URLs in the profile. Invitations are versioned
-JSON (v2), and older files without `v` still redeem.
+invitation. In relay mode, startup prints a `pair direct new` command that
+includes each relay URL. An invitation with `--relay-url` and no `--address`
+is relay-only: redeem and `me` reach the peer through its relays alone.
+Redeem saves the relay policy in the profile, either direct-only or exactly
+the invitation's relay URLs, and reports which. `me` dials under that saved
+policy, so it never uses a relay the invitation did not list. Relay URLs must
+be HTTPS without credentials, a query or a fragment. `pair direct new`,
+redeem and `me` all refuse any other URL, and their errors name only the
+URL's position. Profiles saved by older releases still load. Invitations are
+versioned JSON (v2), and older files without `v` still redeem.
 
 ## Which worktree am I acting on?
 
@@ -1169,6 +1181,9 @@ worktree's environment pin (the same pin changed by `env set`), and
 `--track <ISSUE>` to record the
 run in the dispatch roster under an issue id. `--account <name>` qualifies the
 tracked identity with a configured tracker account and requires `--track`.
+A `waiting_human` row whose worker has exited does not block a re-run; it is
+abandoned as `superseded by dispatch N`. `--supersede` (needs `--track`) does the
+same for a live row, but does not stop the old worker session.
 
 Add `--wait` to block for completion and print the output tail. The default
 wait limit is 3600 seconds; an explicit `--timeout <SECS>` requires `--wait`
