@@ -486,7 +486,10 @@ fn dns_name_lower(name: &str) -> Option<String> {
 /// case-insensitively, tolerating one trailing dot on either side. Empty
 /// `suffixes` means [`DEFAULT_INTERACTIVE_HOST_SUFFIXES`]. `vercel.app` and
 /// names under it are refused whatever `suffixes` says (anyone can deploy
-/// there).
+/// there). A suffix that fails the admission rule
+/// ([`crate::vercel::admit::valid_host_suffix`] after lowercasing: e.g. a bare
+/// TLD such as `com`, an empty label or an IP-like tail) admits nothing, so a
+/// config that skipped admission cannot widen the pin to a whole TLD.
 pub fn interactive_host_allowed(host: &str, suffixes: &[String]) -> bool {
     let Some(h) = dns_name_lower(host) else {
         return false;
@@ -496,7 +499,8 @@ pub fn interactive_host_allowed(host: &str, suffixes: &[String]) -> bool {
     }
     let matches = |s: &str| {
         dns_name_lower(s).is_some_and(|s| {
-            !crate::vercel::admit::under_untrusted_suffix(&s)
+            crate::vercel::admit::valid_host_suffix(&s)
+                && !crate::vercel::admit::under_untrusted_suffix(&s)
                 && (h == s
                     || h.strip_suffix(s.as_str())
                         .is_some_and(|rest| rest.ends_with('.')))
@@ -1120,6 +1124,23 @@ mod tests {
         }
         let dotted = ["vx.example.".to_string()];
         assert!(interactive_host_allowed("a.vx.example", &dotted));
+    }
+
+    /// The runtime provider build does not run config admission, so the pin
+    /// itself must refuse a suffix admission would refuse: a bare TLD would
+    /// otherwise hand the interactive ticket to any host under it.
+    #[test]
+    fn interactive_host_ignores_suffixes_admission_refuses() {
+        for bad in ["com", "run", "Example", "a..example", "x.0", "-a.example"] {
+            let custom = [bad.to_string()];
+            assert!(!interactive_host_allowed("attacker.com", &custom), "{bad}");
+            assert!(!interactive_host_allowed("a.vercel.run", &custom), "{bad}");
+            assert!(!interactive_host_allowed("b.a..example", &custom), "{bad}");
+        }
+        // A valid suffix alongside a refused one still works.
+        let mixed = ["com".to_string(), "vx.example".to_string()];
+        assert!(interactive_host_allowed("a.vx.example", &mixed));
+        assert!(!interactive_host_allowed("attacker.com", &mixed));
     }
 
     #[test]
