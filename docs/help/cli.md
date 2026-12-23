@@ -1171,7 +1171,8 @@ tracked identity with a configured tracker account and requires `--track`.
 Add `--wait` to block for completion and print the output tail. The default
 wait limit is 3600 seconds; an explicit `--timeout <SECS>` requires `--wait`
 and changes it. A timeout leaves
-the agent session running. `--pull` fetches the agent's commits from a provider
+the agent session running; on Fly or machine0 the machine is stopped once that
+session exits (unless `--keep-running`). `--pull` fetches the agent's commits from a provider
 sandbox after exit, and `--keep-running` leaves Fly or machine0 running after
 the agent exits; both require `--wait`. `--json` emits the run/session result
 as JSON. If `--track` is refused because the issue already has an active row,

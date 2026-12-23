@@ -635,7 +635,9 @@ inspect --probe` counts lifetime left the same way). It refuses a record
   stops the machine and prints `stopped <name> (it bills while started)`.
   `--keep-running` (needs `--wait`) skips the stop. Sprites and Vercel
   self-suspend and are untouched. A stop is skipped while another live session
-  is bound to the worktree. Pulls of one worktree are serialised across
+  is bound to the worktree. A `--timeout` that expires leaves the session
+  running; on Fly or machine0 the machine is then stopped once that session
+  exits. Pulls of one worktree are serialised across
   processes by a lock; a second caller waits up to 120 seconds, then reports
   `up to date` or "another pull of <worktree> is running".
 - **Land.** A worktree has a sandbox when its stored location is a provider
