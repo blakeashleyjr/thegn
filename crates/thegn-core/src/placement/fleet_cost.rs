@@ -626,12 +626,15 @@ fn reaches(hourly: f64, limit: f64) -> bool {
     limit_set(limit) && hourly + BUDGET_EPSILON >= limit
 }
 
-/// A provider's estimated burn (an unlisted or unpriced provider burns 0).
+/// A provider's estimated burn (an unlisted or unpriced provider burns 0;
+/// NaN is treated as unpriced). A sum of rates that overflowed to `+inf` is
+/// the largest burn there is, so it is kept and reaches every set limit: it
+/// must never read as no burn and slip past `max_hourly`.
 fn provider_hourly(cost: &FleetCost, provider: &str) -> f64 {
     cost.per_provider_hourly
         .get(provider)
         .copied()
-        .filter(|h| h.is_finite())
+        .filter(|h| h.is_finite() || *h == f64::INFINITY)
         .unwrap_or(0.0)
 }
 
@@ -1555,5 +1558,38 @@ mod tests {
                 .unwrap_err()
                 .contains("$3.20/h")
         );
+    }
+
+    /// HUNT2-sec-core-76: a provider burn that overflowed to `+inf` (huge
+    /// summed rates, or Sprites usage readings from the network) used to be
+    /// filtered to 0, so `admit_new` admitted a new sandbox and
+    /// `apply_budgets` reported no breach. It must fail closed.
+    #[test]
+    fn overflowed_burn_fails_closed_against_budget() {
+        let b = budgets(&[("fly", 1.0, 3.0)]);
+        let cost = burn(&[("fly", f64::INFINITY)]);
+        assert!(admit_new(&cost, "fly", &b).is_err());
+        let mut cost = cost;
+        apply_budgets(&mut cost, &b);
+        assert_eq!(
+            cost.budget
+                .first()
+                .map(|breach| (breach.level, breach.limit)),
+            Some((BudgetLevel::Max, 3.0))
+        );
+
+        // End to end: finite usage readings whose spend overflows.
+        let view = FleetView::default();
+        let mut cost = fleet_cost(&view, BUNDLED_PRICES, &BTreeMap::new(), 0);
+        let huge = SpritesAccountUsage {
+            recent_cpu_hours: f64::MAX,
+            recent_gb_hours: f64::MAX,
+            recent_window_hours: 1e-300,
+            ..SpritesAccountUsage::default()
+        };
+        apply_sprites_usage(&mut cost, &view, &[huge]);
+        assert_eq!(cost.per_provider_hourly["sprites"], f64::INFINITY);
+        let sprites = budgets(&[("sprites", 0.0, 5.0)]);
+        assert!(admit_new(&cost, "sprites", &sprites).is_err());
     }
 }
