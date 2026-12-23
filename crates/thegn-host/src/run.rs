@@ -23494,14 +23494,17 @@ async fn event_loop<T: Terminal>(
                             .map(|_| (key, g.path.clone()))
                     })
                 {
-                    // Pin to host by BOTH worktree path (provision path honors
-                    // it via `agent::force_host_requested`) and group name (the
-                    // terminal path keys on the name, whose worktree path may be
-                    // empty) so the retry degrades to a plain shell either way.
-                    if !wt.is_empty() {
+                    // Pin to host by worktree path (the provision path honors
+                    // it via `agent::force_host_requested`) or, for a path-less
+                    // terminal group, by group name (the terminal path keys on
+                    // the name): so the retry degrades to a plain shell either
+                    // way, without leaking a name pin onto a same-named
+                    // terminal.
+                    if wt.is_empty() {
+                        crate::agent::request_force_host_name(&key.0);
+                    } else {
                         crate::agent::request_force_host(&wt);
                     }
-                    crate::agent::request_force_host(&key.0);
                     materialize_inflight.remove(&key);
                     panes.materialize_owners.insert(key.clone(), None);
                     loading_state.remove(&key);
