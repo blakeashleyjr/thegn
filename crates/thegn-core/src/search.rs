@@ -366,6 +366,12 @@ pub struct SearchEngine {
     refine: Option<RefineCache>,
     #[cfg(test)]
     scanned: usize,
+    /// History lines walked while flattening sources in the last scan.
+    #[cfg(test)]
+    flattened: usize,
+    /// Fuzzy matchers compiled in the last scan.
+    #[cfg(test)]
+    matchers_built: usize,
 }
 
 /// Category selected in the history search overlay. Command filtering requires
@@ -422,6 +428,10 @@ impl SearchEngine {
             refine: None,
             #[cfg(test)]
             scanned: 0,
+            #[cfg(test)]
+            flattened: 0,
+            #[cfg(test)]
+            matchers_built: 0,
         }
     }
 
@@ -676,6 +686,8 @@ impl SearchEngine {
         #[cfg(test)]
         {
             self.scanned = 0;
+            self.flattened = 0;
+            self.matchers_built = 0;
         }
         let trimmed = self.query.trim().to_string();
         let empty = trimmed.is_empty();
@@ -687,29 +699,12 @@ impl SearchEngine {
             .map(|&(id, _, buf)| (id, buf.total_pushed(), buf.len()))
             .collect();
 
-        // Flatten every source line, keeping back-references.
+        // Flatten every source line, keeping back-references. The command
+        // category searches captured runs only, so it never walks history.
         let filter = self.filter;
         let agent_panes = &self.agent_panes;
-        let mut flat: Vec<FlatLine<'_>> = sources
-            .iter()
-            .flat_map(|&(pane_id, label, buf)| {
-                let n = buf.len();
-                buf.iter().enumerate().filter_map(move |(idx, line)| {
-                    if !filter.allows(pane_id, line, agent_panes) {
-                        return None;
-                    }
-                    // `line_times` is kept parallel to `lines`, so the stamp is
-                    // there for every index this iterator yields; falling back
-                    // to `now` rather than skipping keeps a real line from
-                    // vanishing out of the results.
-                    let captured_at = buf.captured_at(idx).unwrap_or_else(SystemTime::now);
-                    Some((pane_id, idx, line, label, n - 1 - idx, captured_at, None, 0))
-                })
-            })
-            .collect();
-        if filter == SearchFilter::Commands {
-            flat = self
-                .commands
+        let flat: Vec<FlatLine<'_>> = if filter == SearchFilter::Commands {
+            self.commands
                 .iter()
                 .map(|command| {
                     (
@@ -723,8 +718,30 @@ impl SearchEngine {
                         command.pane_instance,
                     )
                 })
-                .collect();
-        }
+                .collect()
+        } else {
+            #[cfg(test)]
+            {
+                self.flattened = sources.iter().map(|&(_, _, buf)| buf.len()).sum();
+            }
+            sources
+                .iter()
+                .flat_map(|&(pane_id, label, buf)| {
+                    let n = buf.len();
+                    buf.iter().enumerate().filter_map(move |(idx, line)| {
+                        if !filter.allows(pane_id, line, agent_panes) {
+                            return None;
+                        }
+                        // `line_times` is kept parallel to `lines`, so the stamp is
+                        // there for every index this iterator yields; falling back
+                        // to `now` rather than skipping keeps a real line from
+                        // vanishing out of the results.
+                        let captured_at = buf.captured_at(idx).unwrap_or_else(SystemTime::now);
+                        Some((pane_id, idx, line, label, n - 1 - idx, captured_at, None, 0))
+                    })
+                })
+                .collect()
+        };
 
         let mk = |f: &FlatLine<'_>, score: u32, span, repeat| SearchMatch {
             pane_id: f.0,
@@ -873,14 +890,22 @@ impl SearchEngine {
                         self.scanned = flat.len();
                     }
                     // Score in cancellation-sized chunks so a superseded query
-                    // stops mid-corpus instead of after every line.
+                    // stops mid-corpus instead of after every line. The matcher
+                    // holds no per-call state, so one compiled pattern and one
+                    // haystack buffer serve every chunk.
+                    let mut matcher = Matcher::new(trimmed.as_str(), &Config::default());
+                    #[cfg(test)]
+                    {
+                        self.matchers_built += 1;
+                    }
+                    let mut hay: Vec<&str> = Vec::with_capacity(CANCEL_STRIDE);
                     for (chunk, lines) in flat.chunks(CANCEL_STRIDE).enumerate() {
                         if cancelled() {
                             return false;
                         }
-                        let hay: Vec<&str> = lines.iter().map(|f| f.2).collect();
+                        hay.clear();
+                        hay.extend(lines.iter().map(|f| f.2));
                         let base = chunk * CANCEL_STRIDE;
-                        let mut matcher = Matcher::new(trimmed.as_str(), &Config::default());
                         for m in matcher.match_list(&hay) {
                             hits.push((base + m.index as usize, m.score as u32, None));
                         }
@@ -1867,6 +1892,53 @@ mod tests {
         assert!(eng.recompute_cancellable(&sources, &|| false));
         assert_eq!(eng.scanned, 3, "only the previous hits are re-filtered");
         assert_eq!(eng.total(), 2);
+    }
+
+    #[test]
+    fn fuzzy_scan_compiles_the_query_once_across_chunks() {
+        let lines: Vec<String> = (0..1_000).map(|i| format!("shell line {i}")).collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let buf = buf_from(&refs);
+        let sources: Vec<SearchSource<'_>> = vec![(1, "p", &buf)];
+        let mut eng = SearchEngine::new(SearchScope::Pane(1), 2_000);
+        eng.set_mode(MatchMode::Fuzzy, &sources);
+        eng.set_query("shl", &sources);
+        // 1_000 lines span four cancellation chunks; one matcher serves them all.
+        assert_eq!(eng.matchers_built, 1, "one compiled pattern per scan");
+        assert_eq!(
+            eng.matches(),
+            reference_matches("shl", MatchMode::Fuzzy, 2_000, &sources).as_slice(),
+            "chunked scoring keeps whole-corpus indices and scores"
+        );
+    }
+
+    #[test]
+    fn command_filter_never_walks_history_lines() {
+        let lines: Vec<String> = (0..500).map(|i| format!("output {i}")).collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let buf = buf_from(&refs);
+        let sources: Vec<SearchSource<'_>> = vec![(7, "shell", &buf)];
+        let commands = [SearchCommand {
+            pane_id: 7,
+            pane_instance: 1,
+            run_id: 1,
+            line_idx: Some(0),
+            from_tail: Some(499),
+            command: "cargo test".into(),
+            pane_label: "shell".into(),
+            captured_at: std::time::UNIX_EPOCH,
+        }];
+        let mut eng = engine(SearchScope::Pane(7));
+        eng.set_query("cargo", &sources);
+        assert_eq!(eng.flattened, buf.len(), "other categories walk history");
+
+        eng.queue_commands(&commands);
+        eng.set_filter(SearchFilter::Commands, &[], &sources);
+        assert_eq!(eng.flattened, 0, "commands search captured runs only");
+        assert_eq!(lines_of(&eng), ["cargo test"]);
+        eng.push_char(' ', &sources);
+        assert_eq!(eng.flattened, 0);
+        assert_eq!(eng.total(), 1);
     }
 
     fn next_random(state: &mut u64) -> u32 {
