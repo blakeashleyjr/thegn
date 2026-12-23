@@ -28,7 +28,7 @@ workspace = true
 # `platform::IrohTransport`: the control API over an Iroh QUIC connection
 # (dialed by endpoint id, direct or through the invitation's relay). Native
 # only: the dependency is target-gated, so enabling it on wasm32 links nothing.
-iroh = ["dep:iroh"]
+iroh = ["dep:iroh", "thegn-svc/iroh"]
 
 [dependencies]
 thegn-proto.workspace = true
@@ -76,6 +76,6 @@ tempfile.workspace = true
 # The integration test serves the real control router over a temp unix socket.
 # `iroh`: with this crate's own `iroh` feature, the integration tests serve the
 # same router over a direct Iroh endpoint as well as the unix socket.
-thegn-svc = { workspace = true, features = ["iroh"] }
+thegn-svc.workspace = true
 thegn-core.workspace = true
 axum.workspace = true

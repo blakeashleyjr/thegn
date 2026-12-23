@@ -81,15 +81,13 @@ pub async fn serve(via: Via, state: ControlState) -> Served {
                 None,
                 1_000,
             );
-            state
-                .store
-                .lock()
-                .unwrap()
-                .put_pairing(&minted.row)
-                .unwrap();
             let mut secret = [0u8; 32];
             getrandom::fill(&mut secret).unwrap();
             let endpoint = iroh::bind_direct(secret).await.unwrap();
+            let client_key = iroh::SecretKey::from_bytes(&[23; 32]);
+            let mut row = minted.row;
+            row.bound_peer = Some(client_key.public().to_string());
+            state.store.lock().unwrap().put_pairing(&row).unwrap();
             let addr = iroh::direct_address(&endpoint).unwrap();
             let server = tokio::spawn(async move {
                 if let Err(e) = iroh::serve(endpoint, state).await {
@@ -103,6 +101,7 @@ pub async fn serve(via: Via, state: ControlState) -> Served {
                         addr.clone(),
                         token.clone(),
                         thegn_client::platform::IrohRelay::Disabled,
+                        client_key.clone(),
                     )
                     .unwrap()
                 }),

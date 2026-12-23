@@ -207,6 +207,7 @@ check-wasm:
     for crate in "${crates[@]}"; do
       cargo check -p "$crate" --target wasm32-unknown-unknown
     done
+    cargo check -p thegn-client --features iroh --target wasm32-unknown-unknown
 
 # Regression check for check-wasm's outside-dev-shell SKIP path. Uses a rustc
 # stub that fails if the recipe probes for a toolchain before deciding to skip.

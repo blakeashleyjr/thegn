@@ -2694,6 +2694,13 @@
       "changes": [
         "harden-remote-sprites-journey"
       ]
+    },
+    {
+      "issue": "THE-3728",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "gui-client-iroh-transport"
+      ]
     }
   ]
 }

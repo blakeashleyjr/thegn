@@ -1888,18 +1888,6 @@
       "summary": "Classify active Ethernet, Wi-Fi, and generic network fallback semantics truthfully."
     },
     {
-      "change": "device-session-target-fence",
-      "lifecycle": "active",
-      "disposition": "alpha-delivery",
-      "owners": [
-        {
-          "issue": "THE-3146",
-          "project": "Client API & Remote Access"
-        }
-      ],
-      "summary": "Device snapshot, wait and input targets are fenced to allowed worktrees, with agent-pane input and bounded waits; remote verification remains open."
-    },
-    {
       "change": "device-list-filter",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -1910,6 +1898,18 @@
         }
       ],
       "summary": "Filter device session and overview list replies to the paired worktree allowlist; remote verification remains open."
+    },
+    {
+      "change": "device-session-target-fence",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3146",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Device snapshot, wait and input targets are fenced to allowed worktrees, with agent-pane input and bounded waits; remote verification remains open."
     },
     {
       "change": "device-token-peer-binding",
@@ -2449,6 +2449,18 @@
         }
       ],
       "summary": "Recognize and group harness-owned worktrees, protect work that needs attention, and add branch-preserving cleanup; sidebar and prune integration remain open."
+    },
+    {
+      "change": "gui-client-iroh-transport",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-3728",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "The native GUI Iroh transport supports caller-persisted peer identity and static stream classes; RT-5 session integration, timed-out upgrade and deadline regression coverage, and central verification remain pending."
     },
     {
       "change": "harden-git-control-pins",

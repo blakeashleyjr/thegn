@@ -13,6 +13,13 @@ or header-unsafe token, an address with no concrete IP socket address when
 relays are disabled, a relay URL unless relays are allowed, a relay URL that
 carries credentials, and any custom or unknown address transport. The browser
 (wasm32) build SHALL NOT link the Iroh dependency.
+The transport SHALL require a caller-provided Iroh secret key and use it to
+bind its local endpoint, preserving client peer identity across transport
+recreation. It SHALL assign priority 10 to control requests and `/v1/views`
+streams, 0 to `/v1/events`, and -10 to attach streams. Request deadline
+cleanup SHALL not wait beyond the deadline or invalidate a different
+connection that replaced the one used by the expired exchange. A timed-out
+WebSocket upgrade SHALL invalidate the connection that carried the upgrade.
 
 #### Scenario: Attach and view streams run over Iroh
 

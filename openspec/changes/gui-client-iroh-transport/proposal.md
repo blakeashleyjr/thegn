@@ -13,6 +13,9 @@ bidirectional stream per HTTP exchange or WebSocket, and the bearer token on
 every request. The browser (wasm32) build is unaffected: the dependency is
 native-only.
 
-The plan's RT-5 (THE-3720, a persistent Iroh session for the TUI client in
-`thegn-svc`) had not landed, so this change keeps its own persistent
-connection inside the transport rather than sharing one with `thegn-svc`.
+RT-5 (THE-3720) owns the per-profile secret-key store and the TUI's persistent
+Iroh session. This transport accepts that persisted secret key explicitly and
+uses it when binding its native endpoint, so a peer-bound bearer remains valid
+when a transport is recreated. The transport still owns its endpoint and
+connection until the RT-5 native session interface is integrated; that
+integration and peer-bound recreation proof remain pending.
