@@ -394,28 +394,34 @@ pub(crate) fn handle_session_fallback(ctx: &mut crate::pty_drain::DrainCtx<'_>, 
     );
 }
 
+/// Replace a fresh daemon pane whose local daemon could not be ensured.
 pub(crate) fn handle_daemon_open_failed(
     ctx: &mut crate::pty_drain::DrainCtx<'_>,
     backlog: &mut crate::pty_drain::PtyBacklog,
     id: u32,
     reason: &str,
 ) {
+    let reason_line = crate::panes::spawn_failure_line(&anyhow::anyhow!("{reason}"));
     tracing::warn!(
         target: "thegn::daemon",
         pane = id,
         "daemon unreachable; respawning pane in-process: {}",
-        crate::panes::spawn_failure_line(&anyhow::anyhow!("{reason}"))
+        &reason_line
     );
     match ctx.panes.respawn_in_process_after_daemon_failure(id) {
         Ok(worktree) => {
-            crate::panes::note_daemon_spawn_fallback(&worktree, reason);
+            crate::panes::note_daemon_spawn_fallback(
+                &crate::panes::DAEMON_FALLBACK_NOTED,
+                &worktree,
+                reason,
+            );
             ctx.dirty_panes.insert(id);
             *ctx.dirty = true;
         }
         Err(error) => {
             backlog.push(
                 id,
-                format!("\r\n[native exec failed: {reason}]\r\n").into_bytes(),
+                format!("\r\n[native exec failed: {reason_line}]\r\n").into_bytes(),
             );
             backlog.queue_exit_if_live(id, Some(1), true);
             tracing::warn!(

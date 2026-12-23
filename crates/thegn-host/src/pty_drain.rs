@@ -349,7 +349,7 @@ impl PtyBacklog {
     /// Admit an exit only while its pane is live, or while an earlier exit is
     /// still draining. Once retirement removes both states, a late duplicate
     /// cannot re-enter the lifecycle without a lifetime tombstone set.
-    fn queue_exit_if_live(&mut self, id: u32, code: Option<i32>, pane_live: bool) {
+    pub(crate) fn queue_exit_if_live(&mut self, id: u32, code: Option<i32>, pane_live: bool) {
         if pane_live || self.pending_exits.contains_key(&id) {
             self.pending_exit(id, code);
         }
@@ -802,9 +802,7 @@ pub(crate) fn drain<T: Terminal>(
     }
 
     for (id, reason) in daemon_failed {
-        crate::handlers::daemon_lifecycle::handle_daemon_open_failed(
-            ctx, backlog, id, &reason,
-        );
+        crate::handlers::daemon_lifecycle::handle_daemon_open_failed(ctx, backlog, id, &reason);
     }
 
     // A warm reattach degraded to a fresh session: repaint the persisted

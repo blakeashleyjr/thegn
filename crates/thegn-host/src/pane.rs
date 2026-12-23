@@ -1980,10 +1980,7 @@ async fn relay_exec_owned(
             // Mark the provider unhealthy so `exec=auto` panes fall back to the
             // CLI during the cooldown; surface the failure + a non-zero exit.
             source.report_health(false);
-            if !is_attach
-                && e.downcast_ref::<crate::daemon::client::DaemonUnreachable>()
-                    .is_some()
-            {
+            if !is_attach && e.downcast_ref::<crate::daemon::client::DaemonUnreachable>().is_some() {
                 // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                 let _ = tx
                     .send(PaneEvent::DaemonOpenFailed(id, format!("{e:#}")))
@@ -4527,6 +4524,47 @@ mod tests {
                 if reason.contains("pane daemon unreachable")
         ));
         assert!(rx.try_recv().is_err(), "no Exit follows the typed event");
+    }
+
+    #[tokio::test]
+    async fn selected_peer_health_failure_emits_output_and_exit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        let source = Arc::new(crate::daemon::client::LazyDaemonSource {
+            cfg: thegn_core::config::Config::default().daemon,
+            control_addr: Some(thegn_svc::control::client::ControlAddr::Tcp {
+                addr,
+                token: "fixture-token".into(),
+            }),
+            worktree: None,
+            pane_request_id: None,
+            admission_root: None,
+            secret_env_file_path: None,
+            secret_env_file: None,
+            attached_once: Default::default(),
+            gap_streak: Default::default(),
+            last_client: Default::default(),
+            client_id: crate::daemon::client::pane_client_id(),
+        });
+        let (events, mut rx) = tokio_mpsc::channel(8);
+        let (_controls, ctrl_rx) = tokio_mpsc::channel(8);
+        relay_exec(
+            9,
+            source,
+            "test".into(),
+            "local".into(),
+            ExecOpen::Open(sh_spec()),
+            events,
+            None,
+            ctrl_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        )
+        .await;
+        assert!(matches!(rx.recv().await, Some(PaneEvent::Output(9, _))));
+        assert!(matches!(rx.recv().await, Some(PaneEvent::Exit(9, Some(1)))));
     }
 
     #[tokio::test]
