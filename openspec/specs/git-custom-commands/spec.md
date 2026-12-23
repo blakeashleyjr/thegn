@@ -12,10 +12,24 @@ Custom Git commands SHALL compile into typed argument data or validated shell te
 
 Config writes MAY retain existing legacy command definitions while validating every added or edited definition. In shell templates with placeholders, carriage return and form feed SHALL NOT delimit safe words.
 
+In argv and quoted shell expansion, a selected file path that begins an argument and starts with `-` SHALL be passed as `./<path>`, and a branch name or upstream that begins an argument and starts with `-` SHALL fail closed, so neither is read as an option; the explicit `dangerously_unquoted_shell` raw opt-in is unchanged. Free text (commit subject and author, stash message, prompt answers) SHALL be passed unchanged.
+
+An empty commit id, branch name, upstream, selected file or worktree path SHALL count as a missing value. Free text (a commit subject or author, a stash message, a prompt answer) MAY be empty; in argv templates and safe shell templates it SHALL stay one argument. An explicitly unsafe raw unquoted shell expansion MAY drop an empty free-text value, because raw expansion keeps ordinary shell word splitting.
+
+#### Scenario: Empty checked-out branch name
+
+- **WHEN** a command references the checked-out branch name while the panel has no branch name to offer
+- **THEN** compilation refuses instead of passing an empty argument
+
 #### Scenario: Hostile commit subject
 
 - **WHEN** a selected subject contains quotes, newlines, backticks, redirections or command substitutions
 - **THEN** safe expansion passes it as one argument and executes no embedded shell syntax
+
+#### Scenario: Selected file named like an option
+
+- **WHEN** the selected file is `--output=x` and a template passes `{{.SelectedFile}}` as a whole argument
+- **THEN** the program receives `./--output=x`, and the same value embedded after literal text is unchanged
 
 #### Scenario: Legacy or quoted placeholder
 

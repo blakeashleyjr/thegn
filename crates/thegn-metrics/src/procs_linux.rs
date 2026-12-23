@@ -1,6 +1,7 @@
 //! Native Linux process table backed by held `/proc/<pid>/stat` descriptors.
 
 use std::ffi::CString;
+use std::fmt;
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -35,8 +36,52 @@ impl RealProcFs {
         Ok(Self { root, root_path })
     }
 
-    fn process_path(&self, pid: u32, name: &str) -> PathBuf {
-        self.root_path.join(pid.to_string()).join(name)
+    /// Open `<pid>/<name>` relative to the held root descriptor, so every
+    /// per-process read comes from the tree opened by [`RealProcFs::at`] even
+    /// if its path is later renamed or replaced. The PID directory and the
+    /// file are opened without following symlinks, and `name` must be a single
+    /// normal path component.
+    fn open_in_root(&self, pid: u32, name: &str) -> io::Result<File> {
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "process file name must be a single path component",
+            ));
+        }
+        let pid_name = CString::new(pid.to_string())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let file_name = CString::new(name)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        // SAFETY: `root` owns a valid directory fd and `pid_name` is a live,
+        // NUL-terminated path component for the duration of the call.
+        let pid_fd = unsafe {
+            libc::openat(
+                self.root.as_raw_fd(),
+                pid_name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if pid_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `openat` returned a new fd, and ownership is transferred to
+        // exactly one `File` here, which closes it when this function returns.
+        let pid_dir = unsafe { File::from_raw_fd(pid_fd) };
+        // SAFETY: `pid_dir` owns a valid directory fd and `file_name` is a
+        // live, NUL-terminated path component for the duration of the call.
+        let fd = unsafe {
+            libc::openat(
+                pid_dir.as_raw_fd(),
+                file_name.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `openat` returned a new fd, and ownership is transferred to
+        // exactly one `File` here.
+        Ok(unsafe { File::from_raw_fd(fd) })
     }
 }
 
@@ -59,23 +104,7 @@ impl ProcFs for RealProcFs {
     }
 
     fn open_stat(&mut self, pid: u32) -> io::Result<Self::Stat> {
-        let relative = CString::new(format!("{pid}/stat"))
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        // SAFETY: `root` owns a valid directory fd and `relative` is a live,
-        // NUL-terminated path for the duration of the call.
-        let fd = unsafe {
-            libc::openat(
-                self.root.as_raw_fd(),
-                relative.as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `openat` returned a new fd, and ownership is transferred to
-        // exactly one `File` here.
-        Ok(unsafe { File::from_raw_fd(fd) })
+        self.open_in_root(pid, "stat")
     }
 
     fn read_stat(&mut self, stat: &mut Self::Stat, buf: &mut [u8]) -> io::Result<usize> {
@@ -83,7 +112,7 @@ impl ProcFs for RealProcFs {
     }
 
     fn read_small(&mut self, pid: u32, name: &str, buf: &mut [u8]) -> io::Result<usize> {
-        fs::File::open(self.process_path(pid, name))?.read_at(buf, 0)
+        self.open_in_root(pid, name)?.read_at(buf, 0)
     }
 
     fn uid_of(&mut self, stat: &Self::Stat) -> io::Result<u32> {
@@ -104,7 +133,10 @@ pub struct CpuDelta {
 }
 
 /// One cached process row. Ghost rows have no live stat descriptor.
-#[derive(Debug)]
+///
+/// `Debug` reports only the length of `cmdline`: a command line can carry
+/// secrets (tokens, passwords in arguments) of any process on the host, and a
+/// debug print of the table must not copy them into logs.
 pub struct ProcEntry<S> {
     pub id: ProcId,
     pub stat: Stat,
@@ -116,6 +148,23 @@ pub struct ProcEntry<S> {
     pub last_seen: Duration,
     pub last_visible: Duration,
     handle: Option<S>,
+}
+
+impl<S> fmt::Debug for ProcEntry<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProcEntry")
+            .field("id", &self.id)
+            .field("stat", &self.stat)
+            .field("uid", &self.uid)
+            .field("cmdline_len", &self.cmdline.len())
+            .field("cgroup", &self.cgroup)
+            .field("cpu_delta", &self.cpu_delta)
+            .field("ghost", &self.ghost)
+            .field("last_seen", &self.last_seen)
+            .field("last_visible", &self.last_visible)
+            .field("has_kept_fd", &self.handle.is_some())
+            .finish()
+    }
 }
 
 impl<S> ProcEntry<S> {
@@ -542,13 +591,25 @@ fn initial_metadata<F: ProcFs>(
 /// rather than an error: the stat and cmdline reads that precede it have
 /// already established that the process exists, and a process that did exit
 /// in between is pruned by the next pass's stat read.
+///
+/// A read that fills the whole buffer may have cut the last line short. The
+/// unified `0::` line is printed last, so that partial line is dropped rather
+/// than reported as a truncated (wrong) path.
 fn read_cgroup<F: ProcFs>(fs: &mut F, pid: u32) -> io::Result<Option<Vec<u8>>> {
     let bytes = match read_small_capped(fs, pid, "cgroup") {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    Ok(crate::procs_parse::unified_cgroup_path(&bytes).map(<[u8]>::to_vec))
+    let complete = if bytes.len() >= SMALL_FILE_CAP {
+        bytes
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(&bytes[..0], |newline| &bytes[..newline])
+    } else {
+        &bytes[..]
+    };
+    Ok(crate::procs_parse::unified_cgroup_path(complete).map(<[u8]>::to_vec))
 }
 
 fn is_process_gone(error: &io::Error) -> bool {

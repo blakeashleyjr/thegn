@@ -12,10 +12,13 @@
 //!    taken down explicitly.
 //! 4. [`KeepReason::Locked`] — Git has locked the worktree.
 //! 5. [`KeepReason::DetachedHead`] — no branch to prove merged.
-//! 6. [`KeepReason::NotMerged`] — the branch is neither an ancestor nor an
-//!    enabled patch-equivalent or empty branch (or Git could not say).
-//! 7. [`KeepReason::NoWork`] — the branch tip equals the target tip and the
-//!    cherry-aware mode is disabled.
+//! 6. [`KeepReason::NotMerged`] — the branch is not accepted by the selected
+//!    mode: ancestor of the target (including a `--contained` branch),
+//!    ancestor of a selected `--merged-into` base, or, with `--cherry`,
+//!    patch-equivalent or empty (or Git could not say).
+//! 7. [`KeepReason::NoWork`] — the branch tip equals the target tip, it is not
+//!    merged into a selected `--merged-into` base, and `--cherry` is not
+//!    enabled with the branch classified as empty.
 //! 8. [`KeepReason::Dirty`] — uncommitted or untracked files other than
 //!    explicitly ignored untracked `.thegn/` metadata.
 //! 9. [`KeepReason::QueuedLane`] — a queued or running fleet lane uses it.
@@ -113,16 +116,15 @@ pub fn only_thegn_dirt(status: &str, ignore_thegn_metadata: bool) -> bool {
 /// Parse porcelain status records, preserving path whitespace. In `-z` mode
 /// rename and copy records carry a second source path.
 fn parse_status(status: &str) -> Option<Vec<(&str, String)>> {
-    let content = if status.is_empty() {
-        ""
-    } else {
-        status.strip_suffix('\0')?
-    };
+    if status.is_empty() {
+        return Some(Vec::new());
+    }
+    let content = status.strip_suffix('\0')?;
+    if content.is_empty() {
+        return None;
+    }
     let mut records = Vec::new();
     let mut fields = content.split('\0');
-    if content.is_empty() {
-        return Some(records);
-    }
     while let Some(record) = fields.next() {
         if record.is_empty() {
             return None;
@@ -388,6 +390,46 @@ mod tests {
     }
 
     #[test]
+    fn no_work_exemptions_match_module_docs() {
+        // Tip equal to the target: kept without cherry, even when the merge
+        // class is empty.
+        let mut f = removable();
+        f.tip_equals_target = true;
+        f.empty = true;
+        assert_eq!(decide(&f), PruneDecision::Keep(KeepReason::NoWork));
+        // Cherry mode exempts only an empty branch.
+        f.cherry_enabled = true;
+        assert!(matches!(decide(&f), PruneDecision::Remove { .. }));
+        f.empty = false;
+        assert_eq!(decide(&f), PruneDecision::Keep(KeepReason::NoWork));
+        // A selected `--merged-into` base exempts it regardless of cherry.
+        f.cherry_enabled = false;
+        f.merged_into_any = true;
+        assert!(matches!(decide(&f), PruneDecision::Remove { .. }));
+    }
+
+    #[test]
+    fn prune_help_and_module_docs_describe_eligibility_modes() {
+        let help = include_str!("../../../docs/help/workspaces-and-worktrees.md")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let module_docs = include_str!("wt_prune.rs")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        assert!(help.contains(
+            "--contained` also accepts branches whose changes are already present"
+        ));
+        assert!(help.contains("unless it is merged into a selected `--merged-into` base"));
+        assert!(help.contains("--cherry` is enabled and classifies it as `empty`"));
+        assert!(module_docs.contains("including a `--contained` branch"));
+        assert!(module_docs.contains("merged into a selected `--merged-into` base"));
+        assert!(module_docs.contains("enabled with the branch classified as empty"));
+    }
+
+    #[test]
     fn plan_removes_worktree_with_only_thegn_metadata_untracked() {
         let status = "?? .thegn/state.json\0?? .thegn/cache/item\0";
         let dirty_path = status_dirty_path(status, true);
@@ -509,6 +551,17 @@ mod tests {
             Some("[malformed Git status]")
         );
         assert!(!only_thegn_dirt("R  .thegn/new\0", true));
+    }
+
+    #[test]
+    fn nul_porcelain_lone_delimiter_is_malformed_and_dirty() {
+        assert!(!status_is_well_formed("\0"));
+        assert_eq!(
+            status_dirty_path("\0", true).as_deref(),
+            Some("[malformed Git status]")
+        );
+        assert!(status_is_well_formed(""));
+        assert_eq!(status_dirty_path("", true), None);
     }
 
     #[test]

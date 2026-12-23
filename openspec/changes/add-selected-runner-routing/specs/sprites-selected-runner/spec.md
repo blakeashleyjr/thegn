@@ -68,6 +68,15 @@ of the ledger's own proof, because the route cannot tell what the runner did.
   cleanup stays pending until accepted writes have settled and the checkout
   has been removed
 
+#### Scenario: A ledger row names paths this binding does not own
+
+- **WHEN** recovery or reattach reads a ledger row whose key is not the
+  canonical `<attempt>-<epoch>-<nonce>` for that row, whose checkout is not
+  derived from that key, or whose hold is not the hold derived for that key
+- **THEN** no kill exec, recursive delete, output read or provider attach is
+  issued for those paths, cleanup stays pending, and reattach refuses the row
+  with a diagnostic without modifying it
+
 ### Requirement: The Sprite checkout is the pinned source and nothing more
 
 The runner MUST materialize the snapshot into a unique per-attempt checkout

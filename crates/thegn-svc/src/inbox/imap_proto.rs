@@ -41,6 +41,39 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
+/// Response codes the client recognizes by name (RFC 3501 section 7.1 and
+/// the RFC 5530 extension codes). A server-controlled word outside this list
+/// is never rendered in an error: it could be an echoed credential.
+const RESPONSE_CODES: [&str; 27] = [
+    "ALERT",
+    "ALREADYEXISTS",
+    "AUTHENTICATIONFAILED",
+    "AUTHORIZATIONFAILED",
+    "BADCHARSET",
+    "CANNOT",
+    "CAPABILITY",
+    "CLIENTBUG",
+    "CONTACTADMIN",
+    "CORRUPTION",
+    "EXPIRED",
+    "EXPUNGEISSUED",
+    "INUSE",
+    "LIMIT",
+    "NONEXISTENT",
+    "OVERQUOTA",
+    "PARSE",
+    "PERMANENTFLAGS",
+    "PRIVACYREQUIRED",
+    "READ-ONLY",
+    "READ-WRITE",
+    "SERVERBUG",
+    "TRYCREATE",
+    "UIDNEXT",
+    "UIDVALIDITY",
+    "UNAVAILABLE",
+    "UNSEEN",
+];
+
 /// Why bytes could not be parsed or a command could not be built. Never
 /// carries server or credential bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +124,21 @@ fn find_crlf(b: &[u8]) -> Option<usize> {
     b.windows(2).position(|w| w == b"\r\n")
 }
 
+#[cfg(test)]
+thread_local! {
+    static CRLF_SCAN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_crlf_scan_bytes() {
+    CRLF_SCAN_BYTES.with(|bytes| bytes.set(0));
+}
+
+#[cfg(test)]
+fn crlf_scan_bytes() -> usize {
+    CRLF_SCAN_BYTES.with(|bytes| bytes.get())
+}
+
 /// If `segment` ends with a literal announcement `{n}` (or `{n+}`), its
 /// length. `Ok(None)` when it does not end with one.
 fn trailing_literal(segment: &[u8]) -> Result<Option<usize>, ProtoError> {
@@ -122,6 +170,18 @@ fn literal_len(digits: &[u8]) -> Result<usize, ProtoError> {
     Ok(n as usize)
 }
 
+/// Where an incomplete [`parse_response_resume`] stopped. The next call over
+/// the same buffer (with more bytes appended) carries on from here, so a
+/// reply that arrives in many small reads is scanned once, not once per read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Resume {
+    /// Where the segment being scanned starts: past every literal already
+    /// announced, so it may lie beyond the bytes buffered so far.
+    pos: usize,
+    /// No CRLF starts before this offset of the current segment.
+    scanned: usize,
+}
+
 /// Read one complete response from the front of `buf`. `Ok(None)` when more
 /// bytes are needed; on success, the response and the bytes it used.
 ///
@@ -129,26 +189,52 @@ fn literal_len(digits: &[u8]) -> Result<usize, ProtoError> {
 /// buffered: a segment longer than [`MAX_LINE`] with no CRLF yet, a literal
 /// announced larger than [`MAX_LITERAL`], or a response past [`MAX_RESPONSE`].
 pub fn parse_response(buf: &[u8]) -> Result<Option<(Response, usize)>, ProtoError> {
-    let mut pos = 0usize;
+    parse_response_resume(buf, &mut Resume::default())
+}
+
+/// [`parse_response`] for a buffer that grows between calls. `resume` must be
+/// the state the previous call left for the same bytes (more may have been
+/// appended, none removed); it is reset when a response is returned.
+pub fn parse_response_resume(
+    buf: &[u8],
+    resume: &mut Resume,
+) -> Result<Option<(Response, usize)>, ProtoError> {
+    let mut pos = resume.pos;
+    let mut scanned = resume.scanned.max(pos);
     loop {
-        let Some(rel) = find_crlf(&buf[pos..]) else {
+        if buf.len() < pos {
+            // Still inside an announced literal: nothing to scan yet.
+            *resume = Resume { pos, scanned: pos };
+            return Ok(None);
+        }
+        let from = scanned.min(buf.len());
+        #[cfg(test)]
+        CRLF_SCAN_BYTES.with(|bytes| bytes.set(bytes.get() + (buf.len() - from)));
+        let Some(found) = find_crlf(&buf[from..]) else {
             if buf.len() - pos > MAX_LINE {
                 return Err(ProtoError::BodyLimit("line"));
             }
+            // The last byte may be the CR of a CRLF split across reads.
+            *resume = Resume {
+                pos,
+                scanned: buf.len().saturating_sub(1).max(pos),
+            };
             return Ok(None);
         };
-        if rel > MAX_LINE {
+        let seg_end = from + found;
+        if seg_end - pos > MAX_LINE {
             return Err(ProtoError::BodyLimit("line"));
         }
-        let seg_end = pos + rel;
         if seg_end + 2 > MAX_RESPONSE {
             return Err(ProtoError::BodyLimit("response"));
         }
         // A continuation is a complete request line even when its text ends
-        // in braces. Literal announcements apply to server data responses,
-        // not to `+` continuation text (RFC 3501 section 9).
-        if pos == 0 && buf[pos..seg_end].starts_with(b"+") {
+        // in braces, and so is a status response. Literal announcements
+        // apply to server data responses, not to `+` continuation text or
+        // to `OK`/`NO`/`BAD`/`BYE`/`PREAUTH` text (RFC 3501 section 9).
+        if pos == 0 && (buf[..seg_end].starts_with(b"+") || is_status_line(&buf[..seg_end])) {
             let response = split_tag(&buf[..seg_end])?;
+            *resume = Resume::default();
             return Ok(Some((response, seg_end + 2)));
         }
         match trailing_literal(&buf[pos..seg_end])? {
@@ -157,17 +243,26 @@ pub fn parse_response(buf: &[u8]) -> Result<Option<(Response, usize)>, ProtoErro
                 if next > MAX_RESPONSE {
                     return Err(ProtoError::BodyLimit("response"));
                 }
-                if buf.len() < next {
-                    return Ok(None);
-                }
                 pos = next;
+                scanned = next;
             }
             None => {
                 let response = split_tag(&buf[..seg_end])?;
+                *resume = Resume::default();
                 return Ok(Some((response, seg_end + 2)));
             }
         }
     }
+}
+
+/// Whether `line` (a tag, then the response) is a status response: its
+/// first word after the tag is `OK`, `NO`, `BAD`, `BYE` or `PREAUTH`.
+fn is_status_line(line: &[u8]) -> bool {
+    let (_tag, rest) = first_word(line);
+    let (word, _text) = first_word(rest);
+    [b"OK".as_slice(), b"NO", b"BAD", b"BYE", b"PREAUTH"]
+        .iter()
+        .any(|kind| word.eq_ignore_ascii_case(kind))
 }
 
 fn split_tag(line: &[u8]) -> Result<Response, ProtoError> {
@@ -375,20 +470,17 @@ pub struct Status {
 }
 
 impl Status {
-    /// The response code's first word, uppercased and reduced to
-    /// `[A-Z0-9-]` (at most 32 chars): safe to put in an error message.
+    /// The response code's first word, uppercased, only when it is one of
+    /// the recognized protocol constants: safe to put in an error message.
+    /// Server free text is never returned.
     pub fn code_word(&self) -> Option<String> {
         let code = self.code.as_deref()?;
-        let word: String = code
+        let word = code
             .split(' ')
             .next()
             .unwrap_or_default()
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .take(32)
-            .collect::<String>()
             .to_ascii_uppercase();
-        (!word.is_empty()).then_some(word)
+        RESPONSE_CODES.contains(&word.as_str()).then_some(word)
     }
 }
 
@@ -631,12 +723,15 @@ pub fn parse_headers(raw: &[u8]) -> Headers {
             *slot = Some(value.trim().to_owned());
         }
     }
-    out.message_id = out.message_id.map(|id| {
+    out.message_id = out.message_id.and_then(|id| {
         let id = id.trim();
-        match (id.find('<'), id.find('>')) {
-            (Some(open), Some(close)) if open < close => id[open + 1..close].trim().to_owned(),
-            _ => id.to_owned(),
-        }
+        let inner = if let Some(open) = id.find('<') {
+            let close = id[open + 1..].find('>')?;
+            id[open + 1..open + 1 + close].trim()
+        } else {
+            id
+        };
+        (!inner.is_empty()).then(|| inner.to_owned())
     });
     out
 }
@@ -1086,10 +1181,23 @@ pub fn cmd_uid_search_since(tag: &str, since: chrono::NaiveDate) -> Zeroizing<Ve
     )
 }
 
+/// The most header bytes asked of one message (the `<0.n>` partial in
+/// [`FETCH_ITEMS`]). The sender chooses how long a Subject is, so without the
+/// partial one message could exceed [`MAX_LITERAL`], or a batch
+/// [`MAX_RESPONSE`], and fail every poll that names it.
+pub const FETCH_HEADER_BYTES: usize = 8 * 1024;
+
+// One partial header fits a literal. A full MAX_UIDS batch of header
+// literals plus 1 KiB reserved per response for the fixed FETCH fields (UID,
+// short FLAGS, INTERNALDATE) fits one command's reply; longer FLAGS or many
+// unsolicited responses can still reach MAX_RESPONSE.
+const _: () = assert!(FETCH_HEADER_BYTES <= MAX_LITERAL);
+const _: () = assert!(MAX_UIDS * (FETCH_HEADER_BYTES + 1024) <= MAX_RESPONSE);
+
 /// The only FETCH the client sends: headers via `BODY.PEEK`, which never sets
-/// `\Seen`.
+/// `\Seen`, and at most [`FETCH_HEADER_BYTES`] of them per message.
 pub const FETCH_ITEMS: &str =
-    "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID)])";
+    "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID)]<0.8192>)";
 
 /// `UID FETCH <uids> (UID FLAGS INTERNALDATE BODY.PEEK[...])`; 1 to
 /// [`MAX_UIDS`] UIDs.

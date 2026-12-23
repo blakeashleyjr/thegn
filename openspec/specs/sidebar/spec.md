@@ -982,6 +982,17 @@ than blind-cycling.
   presses `n`
 - **THEN** the new-worktree wizard opens rooted at that workspace's repo
 
+#### Scenario: Plain-directory projects refuse repo creation and queue actions
+
+- **WHEN** the cursor is on a `dir` (plain-directory) project, including a
+  directory nested inside a Git checkout, and the user presses `n` or `b`, or
+  picks "New worktree" or "Branch from this…" from a row menu
+- **THEN** no wizard opens and the status says the project is a plain
+  directory, not a Git repository
+- **AND** the project menu omits "Open merge queue" and the project-wide queue
+  controls, and stale menu entries refuse dispatch without reaching the
+  enclosing repository
+
 #### Scenario: Creation retains its folder context
 
 - **WHEN** the user starts a worktree from a folder row or a worktree filed in
@@ -1112,12 +1123,13 @@ still render at the workspace root, never vanish from the tree.
 - **THEN** the folder disappears and its worktrees reappear at the
   workspace root
 
-#### Scenario: A folder cannot be deleted while its creation is pending
+#### Scenario: A folder cannot be deleted or renamed while its creation is pending
 
-- **WHEN** the user attempts to delete a folder that still has an optimistic
-  negative id
-- **THEN** the folder remains visible until its persisted id is available and
-  the user can retry the deletion
+- **WHEN** the user attempts to delete or rename a folder that still has an
+  optimistic negative id
+- **THEN** the folder remains visible with its pending name: deletion and
+  rename are refused before any optimistic edit or durable write, and the
+  user can retry once its persisted id is available
 
 #### Scenario: Folder names stay unique after concurrent sidebar changes
 

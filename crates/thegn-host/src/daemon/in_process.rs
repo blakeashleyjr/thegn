@@ -101,6 +101,7 @@ impl DaemonService {
             // are told nothing rather than an unbound path.
             endpoint: std::sync::RwLock::new(String::new()),
             workers: Default::default(),
+            shares: Default::default(),
         });
         // The view publisher builds topics through the service it lives in.
         svc.views

@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader, Write};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -145,20 +145,7 @@ impl Upstream {
                 // Utility: this pump's lag lands on deadline-enforced MCP tool calls (a
                 // miss is a breaker-feeding transport failure), not on background scrapes.
                 crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
-                let reader = BufReader::new(stdout);
-                for line in reader.lines() {
-                    let Ok(line) = line else { break };
-                    let t = line.trim();
-                    if t.is_empty() {
-                        continue;
-                    }
-                    if let Ok(v) = serde_json::from_str::<Value>(t) {
-                        // best-effort: the receiver is gone once the upstream is dropped.
-                        if tx.send(v).is_err() {
-                            break;
-                        }
-                    }
-                }
+                pump_responses(stdout, &tx);
             })
             .map_err(|e| e.to_string())
         })?;
@@ -343,6 +330,38 @@ impl Upstream {
     }
 }
 
+/// The reader thread's loop: parse the child's stdout one JSON message per
+/// line and forward only *responses* (an `id` and no `method`). Upstream
+/// notifications and server-to-client requests are never read by
+/// `Upstream::rpc`, so queueing them would grow the unbounded channel for as
+/// long as the agent stays idle; a server request could also share a pending
+/// request's id and be taken for its reply. Returns at EOF, on a read error,
+/// or once the receiver is gone.
+fn pump_responses(stdout: impl std::io::Read, tx: &Sender<Value>) {
+    for line in BufReader::new(stdout).lines() {
+        let Ok(line) = line else { break };
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(t) else {
+            continue;
+        };
+        if !is_response(&v) {
+            continue;
+        }
+        // best-effort: the receiver is gone once the upstream is dropped.
+        if tx.send(v).is_err() {
+            break;
+        }
+    }
+}
+
+/// Whether `msg` is a JSON-RPC response (carries an `id`, no `method`).
+fn is_response(msg: &Value) -> bool {
+    msg.get("id").is_some() && msg.get("method").is_none()
+}
+
 fn start_reader_owned(
     child: Child,
     start_reader: impl FnOnce(ChildStdout) -> Result<std::thread::JoinHandle<()>, String>,
@@ -427,6 +446,14 @@ pub(super) fn upstream_with_reply(reply: Value) -> Upstream {
         exposure: vec!["*".into()],
         health_checked_at: None,
     }
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn upstream_with_tools(name: &str, tools: Value) -> Upstream {
+    let mut upstream = upstream_with_reply(Value::Null);
+    upstream.name = name.to_string();
+    upstream.tools = tools;
+    upstream
 }
 
 #[cfg(test)]
@@ -627,6 +654,31 @@ mod tests {
         let started = std::time::Instant::now();
         upstream.cancel_request(1);
         assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn reader_forwards_only_responses_not_notifications_or_server_requests() {
+        let stdout = concat!(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n",
+            "\n",
+            "not json\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"roots/list\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":1,\"message\":\"x\"}}\n",
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::pump_responses(std::io::Cursor::new(stdout), &tx);
+        drop(tx);
+        let queued: Vec<serde_json::Value> = rx.try_iter().collect();
+        assert_eq!(
+            queued,
+            vec![
+                json!({ "jsonrpc": "2.0", "id": 1, "result": { "ok": true } }),
+                json!({ "jsonrpc": "2.0", "id": 2, "error": { "code": 1, "message": "x" } }),
+            ],
+            "notifications and server requests must not queue for rpc()"
+        );
     }
 
     #[test]

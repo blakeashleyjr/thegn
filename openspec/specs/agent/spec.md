@@ -401,6 +401,13 @@ from plain shell/tool panes.
 - **THEN** resurrection selects the newest matching session from the effective
   harness used to render the resume command
 
+#### Scenario: Resurrection never resumes an option-shaped session id
+
+- **WHEN** the newest matching transcript's session id begins with `-` (for
+  example a store file named `--dangerously-skip-permissions.jsonl`)
+- **THEN** resurrection launches the remembered agent cold, and the id never
+  reaches the harness argv where it would parse as a flag
+
 ### Requirement: Agent logins sync into sandboxes
 
 When a worktree's interactive process runs in a provider sandbox, thegn SHALL
@@ -417,6 +424,22 @@ members) and each `[[accounts]]` credential home — MUST land owner-only
 If an account-home write fails after any write was attempted, including a
 first write that times out, thegn MUST make a bounded best-effort attempt to
 discard the staging directory, even when the upload step budget has expired.
+Thegn MUST likewise remove the temporary archive stage created to ship an
+account archive when the extraction exec fails, times out, or never runs its
+cleanup script.
+Account homes MUST be read and uploaded one at a time under a per-account byte
+cap and file-count cap (an oversized home is refused and its previous sandbox
+generation kept), packed into archives with a bounded-concurrency per-file
+fallback, and the upload step budget MUST include the host-side walks, reads
+and packing. A file read MUST stop at the remaining byte allowance plus one
+sentinel byte, and stripped settings JSON MUST be charged its retained size.
+
+#### Scenario: Large account homes stay bounded
+
+- **WHEN** an authed account's home holds thousands of files
+- **THEN** thegn buffers only that account's files, ships them as archives
+  rather than one write per file, and refuses a home over the byte cap
+  without publishing a partial generation
 
 #### Scenario: Account credential homes stay owner-only
 
@@ -1467,6 +1490,23 @@ prompt SHALL use that form with the prompt inside it.
 - **WHEN** an agent launch carries `resume` with a valid session id,
   `headless: true` and an empty or whitespace prompt
 - **THEN** the launch is refused and no interactive resume command is rendered
+
+### Requirement: Option-shaped native session ids are refused before command construction
+
+Any explicit resume id, recorded native session id, or fork source id SHALL
+satisfy the harness session-id shape before a resume or fork command is
+constructed: non-empty, at most 256 characters, only ASCII alphanumerics and
+`-`, `_`, `.`, and no leading `-`. An id with a leading `-` SHALL be refused as
+invalid rather than passed to a vendor CLI, whose option parser treats it as a
+flag even when the shell quotes it as one word. Real ids (UUIDs and ISO-stamp
+ids with interior dashes) SHALL remain admitted.
+
+#### Scenario: Option-shaped session id is refused before command construction
+
+- **WHEN** an explicit resume, a recorded native session id, or a fork source
+  carries an id such as `--dangerously-bypass-approvals-and-sandbox` or `-c`
+- **THEN** the launch or fork is refused with an invalid-session-id error and
+  no resume or fork command is rendered
 
 ### Requirement: Pi lifecycle reporting extension is managed by MCP wire
 

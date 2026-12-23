@@ -14,9 +14,10 @@ pub fn tmp_paths_in(text: &str) -> Vec<String> {
         let start = offset + relative;
         let after_prefix = start + "/tmp".len();
         let previous = text[..start].chars().next_back();
-        if previous
-            .is_some_and(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/'))
-        {
+        // `~/tmp` and `${HOME}/tmp` are home-relative, not the root `/tmp`.
+        if previous.is_some_and(|ch| {
+            ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '~' | '}')
+        }) {
             offset = after_prefix;
             continue;
         }
@@ -121,6 +122,14 @@ mod tests {
     #[test]
     fn tmp_paths_in_returns_none_when_no_tmp_path_is_named() {
         assert!(tmp_paths_in("use /tmpfoo and /var/tmp/report").is_empty());
+    }
+
+    #[test]
+    fn tmp_paths_in_ignores_home_relative_tmp_directories() {
+        // Regression: `~/tmp/out` and `${HOME}/tmp/out` were reported as the
+        // root `/tmp/out`, warning about a private /tmp that never hides them.
+        assert!(tmp_paths_in("save to ~/tmp/out and ${HOME}/tmp/out").is_empty());
+        assert_eq!(tmp_paths_in("~/tmp/a then /tmp/b"), vec!["/tmp/b"]);
     }
 
     #[test]
