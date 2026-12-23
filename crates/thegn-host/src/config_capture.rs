@@ -329,6 +329,8 @@ struct RawCachingEnv<F> {
     read: F,
     values: RefCell<BTreeMap<String, Option<String>>>,
     bytes: Cell<usize>,
+    /// Variables that are set; absent names do not use the entry budget.
+    present: Cell<usize>,
     error: Cell<Option<CaptureInputError>>,
 }
 
@@ -338,6 +340,7 @@ impl<F: Fn(&str) -> Option<OsString>> RawCachingEnv<F> {
             read,
             values: RefCell::new(BTreeMap::new()),
             bytes: Cell::new(0),
+            present: Cell::new(0),
             error: Cell::new(None),
         }
     }
@@ -350,7 +353,7 @@ impl<F: Fn(&str) -> Option<OsString>> RawCachingEnv<F> {
             return None;
         }
         if key.len() > thegn_core::config_budget::MAX_CONTEXT_BYTES
-            || self.values.borrow().len() >= thegn_core::config_budget::MAX_ENV_ENTRIES
+            || self.present.get() >= thegn_core::config_budget::MAX_ENV_ENTRIES
         {
             self.error.set(Some(CaptureInputError::Bounds));
             return None;
@@ -373,6 +376,7 @@ impl<F: Fn(&str) -> Option<OsString>> RawCachingEnv<F> {
                 }
                 self.bytes
                     .set(total.expect("checked environment aggregate"));
+                self.present.set(self.present.get() + 1);
                 match raw.into_string() {
                     Ok(value) => Some(value),
                     Err(_) => {
@@ -582,6 +586,9 @@ impl ConfigCaptureSeed {
         // process state a second time.
         let env_profile = env.raw("THEGN_PROFILE");
         drop(thegn_core::config::env_overlay(&env));
+        // Without this probe the frozen environment has no generic names and
+        // admission never sees them.
+        drop(thegn_core::env_contract::generic_env_pairs(&env));
         if let Some(error) = env.error.get() {
             return Err(error);
         }

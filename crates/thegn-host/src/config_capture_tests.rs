@@ -113,6 +113,15 @@ fn host_capture_resolves_captured_home_binding_before_overlay_lookup() {
     ));
 }
 
+/// The frozen environment only answers for names the capture probed, so the
+/// daemon and compositor see a generic variable only because of that probe.
+#[test]
+fn generic_env_names_survive_the_frozen_environment() {
+    let seed = seed(&[("THEGN__THEME__ACCENT", "cyan")], &[]);
+    let admitted = load_empty(&seed, &Sources::empty()).unwrap();
+    assert_eq!(admitted.config().theme.accent, "cyan");
+}
+
 #[test]
 fn frozen_profile_environment_paths_and_cli_are_not_reread() {
     let cwd = std::env::temp_dir().join("thegn-capture-frozen-cwd");

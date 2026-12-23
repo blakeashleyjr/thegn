@@ -93,9 +93,11 @@ auto_suspend_secs = 300
 
 # ── Overriding any setting at runtime ─────────────────────────────────────────
 # Precedence (low → high): built-in defaults < this file < THEGN_* env vars
-#   < CLI flags. Override any key for one run with THEGN_<SECTION>_<KEY>, e.g.
-#     THEGN_PICKER=fzf        THEGN_SANDBOX_BACKEND=docker
-#     THEGN_LOG_LEVEL=debug   THEGN_PR_TTL=10
+#   < CLI flags. Override a key for one run with THEGN__SECTION__KEY, e.g.
+#     THEGN__PICKER=fzf       THEGN__LOG__LEVEL=debug
+#     THEGN__PR__TTL_SECS=10  THEGN__THEME__ACCENT=cyan
+# Trust, credential, isolation and spending keys are refused there: use this
+# file or --set. Older names such as THEGN_SANDBOX_BACKEND still work.
 # `thegn config show` prints the effective merged config; `thegn config
 # get <dotted.key>` prints one value; `thegn config validate` checks it.
 

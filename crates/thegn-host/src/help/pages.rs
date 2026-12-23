@@ -97,6 +97,7 @@ pub fn build_registry(cfg: &thegn_core::config::Config) -> (HelpRegistry, Vec<Va
         .collect();
     sources.push(super::gen_pages::keybindings_page(cfg));
     sources.push(thegn_core::help::config_ref::page(EXAMPLE_CONFIG));
+    sources.push(thegn_core::help::env_ref::page());
     let refs: Vec<&str> = sources.iter().map(String::as_str).collect();
     let vocab = super::context::vocabulary();
     let vocab_refs: Vec<&str> = vocab.iter().map(String::as_str).collect();
@@ -134,6 +135,10 @@ mod tests {
         );
         assert!(
             reg.page("config-reference").is_some(),
+            "generated page registered"
+        );
+        assert!(
+            reg.page("environment-variables").is_some(),
             "generated page registered"
         );
     }

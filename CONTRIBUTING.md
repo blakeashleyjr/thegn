@@ -259,7 +259,7 @@ which also holds the hardware and accounts checklist. THE-791 (owner decision
   ```text
   config-reference / help ratchet
   config_example test
-  test/env-overlay-ratchet.txt  (pin with a reason or a knob; secrets pinned OUT of the overlay)
+  env_contract GENERIC_DENY     (only for a trust, credential, isolation or spending key; give the reason)
   hm_module_drift disposition   (rendered or OMITTED)
   marked_definition_count_is_pinned  (each new config_enum!)
   capability::CATALOG row + required_scope + cli_control_caps()  (every control/daemon op)

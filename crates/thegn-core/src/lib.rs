@@ -207,6 +207,7 @@ pub mod egress;
 pub mod egress_nft;
 pub mod egress_ranges;
 pub mod env;
+pub mod env_contract;
 pub mod envbuild;
 pub mod envplan;
 pub mod event_bus;

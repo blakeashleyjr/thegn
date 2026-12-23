@@ -230,17 +230,17 @@ and optional line/column, never parser messages or source snippets.
 
 ### Requirement: Environment overrides are complete and exercised
 
-Every top-level scalar key and every `section.key` one level deep SHALL either have a `THEGN_<SECTION>_<KEY>` override in `Config::env_overlay` or be pinned in `test/env-overlay-ratchet.txt` (shrink-only); every override that exists MUST be exercised by the env coverage unit test.
+Every config key that the default configuration can address SHALL either be settable as `THEGN__<SECTION>__<KEY>` through the generic environment layer or be covered by its deny list, `GENERIC_DENY` in `thegn-core`'s `env_contract`. The hand-written `THEGN_<SECTION>_<KEY>` lines in `Config::env_overlay` are frozen compatibility names: the set MUST NOT grow, and each one MUST be exercised by the env coverage unit test.
 
-#### Scenario: New key without a knob
+#### Scenario: New key that is neither settable nor denied
 
-- **WHEN** a shallow key is added with neither an env line nor a ratchet entry
+- **WHEN** a key that is unset by default is added without listing it as settable or denied
 - **THEN** `env_overlay_coverage` fails naming the key
 
-#### Scenario: Knob without a test
+#### Scenario: New hand-written override
 
-- **WHEN** an env line is added to `env_overlay` but not to `env_overlay_covers_every_knob`
-- **THEN** the coverage test fails naming the knob
+- **WHEN** a `THEGN_<SECTION>_<KEY>` line is added to `env_overlay`
+- **THEN** the coverage test fails and points to `THEGN__SECTION__KEY`
 
 #### Scenario: Worktree auto-suspend can be configured or disabled
 

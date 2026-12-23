@@ -1235,6 +1235,7 @@ pub(crate) fn session_identity_env(
         .filter(|(k, _)| {
             k != "THEGN_SESSION_ID"
                 && k != "THEGN_CONTROL_SOCKET"
+                && k != thegn_core::env_contract::CONTRACT_ENV
                 && k != super::stage_launch::STAGE_LAUNCH_ENV
                 && k != super::stage_launch::STAGE_RUN_GEN_ENV
                 && k != thegn_core::pipeline_launch_digest::STAGE_CONFIG_DIGEST_ENV
@@ -1242,6 +1243,10 @@ pub(crate) fn session_identity_env(
         .cloned()
         .collect();
     out.push(("THEGN_SESSION_ID".into(), id.to_string()));
+    out.push((
+        thegn_core::env_contract::CONTRACT_ENV.into(),
+        thegn_core::env_contract::CONTRACT_VERSION.into(),
+    ));
     // An unbound endpoint is not exported: a session must never be handed a
     // path nothing listens on (a `thegn` there would conclude the daemon is
     // gone and start a second one).
@@ -18756,8 +18761,11 @@ mod identity_env_tests {
         let env = vec![
             ("FOO".to_string(), "bar".to_string()),
             ("THEGN_SESSION_ID".to_string(), "spoofed".to_string()),
+            ("THEGN_CONTRACT".to_string(), "spoofed".to_string()),
         ];
         let out = session_identity_env("abc123", "/run/x/daemon.sock", &env);
+        let contract: Vec<_> = out.iter().filter(|(k, _)| k == "THEGN_CONTRACT").collect();
+        assert_eq!(contract, [&("THEGN_CONTRACT".into(), "1".into())]);
         assert!(out.contains(&("FOO".into(), "bar".into())));
         assert!(out.contains(&("THEGN_SESSION_ID".into(), "abc123".into())));
         assert!(out.contains(&("THEGN_CONTROL_SOCKET".into(), "/run/x/daemon.sock".into())));

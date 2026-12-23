@@ -8,11 +8,11 @@
 2. **Document it** in `config/config.toml.example` under its `[section]` as
    `# key = default  # what it does`. The config-reference help page is
    generated from this file at runtime.
-3. **Env knob (optional but preferred for anything a CI job would flip):**
-   one line in `Config::env_overlay` (`crates/thegn-core/src/config.rs`),
-   named `THEGN_<SECTION>_<KEY>`, and a pair in the
-   `env_overlay_covers_every_knob` test. Otherwise pin the key in
-   `test/env-overlay-ratchet.txt` with a reason.
+3. **Environment:** the key is settable as `THEGN__SECTION__KEY` with no code.
+   If it decides trust, isolation or spending, or holds credentials, add it to
+   `GENERIC_DENY` in `crates/thegn-core/src/env_contract.rs` with the reason. If
+   the default config leaves it unset, add it to `UNSET_BY_DEFAULT` there. Do
+   not add a line to `Config::env_overlay`: it is frozen.
 4. **home-manager:** expose stable user-owned keys in `nix/hm-module.nix`, or
    add a reasoned omission to the tested `OMITTED` ledger in
    `crates/thegn-core/tests/hm_module_drift.rs`. Secret-bearing values need
@@ -21,7 +21,7 @@
 5. **Tests** for any logic (thegn-core is 95%-line gated).
 
 **Gates:** `config_example` (undocumented key), `env_overlay_coverage`
-(no knob and not pinned; knob not exercised), `hm_module_drift` (nix renders
+(neither settable nor denied; a new line in the frozen overlay), `hm_module_drift` (nix renders
 a key the schema lacks, or offers an enum value the binary rejects),
 `marked_definition_count_is_pinned` (a new `config_enum!` bumps the pin
 deliberately), `config validate --strict` (reserved / unknown keys).

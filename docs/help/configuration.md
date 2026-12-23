@@ -782,8 +782,9 @@ lists them as unavailable with the reason.
 ## Layers, env vars, unknown keys
 
 Settings resolve in a fixed order: built-in defaults → your `config.toml` →
-the active profile overlay → `THEGN_<SECTION>_<KEY>` environment variables →
-`--set key=value` on the command line. A repo's selected `.thegn.*` overlays
+the active profile overlay → older `THEGN_<SECTION>_<KEY>` environment
+variables → `THEGN__SECTION__KEY` environment variables → `--set key=value` on
+the command line. A repo's selected `.thegn.*` overlays
 `[sandbox]`, `[keybinds]`, `[notifications]`, `[issues]`, the `env` selector,
 and trust-gated `[hooks]`; a metrics table is recognized for the existing
 refusal diagnostic.
@@ -863,12 +864,30 @@ never blocks the launch. Bundle names and inheritance references
 are validated before secret resolvers or HOME preparation; aliases, cycles,
 unknown parents, and cross-zone inheritance are rejected.
 
-Env overrides exist for the knobs a CI job or launcher would flip —
-`THEGN_BASE_BRANCH`, `THEGN_SANDBOX_BACKEND`, `THEGN_THEME_COLOR`,
-`THEGN_LOG_LEVEL`, … (`thegn config explain <key>` shows whether an env var
-set it). Not every key has one; the full list is the `env_overlay` table in
-the source, and a new key either gets a knob or is deliberately recorded as
-not having one.
+Any ordinary config key can be set from the environment as
+`THEGN__SECTION__KEY`. Two underscores separate the parts of the key, so
+`THEGN__THEME__ACCENT=cyan` sets `theme.accent` and
+`THEGN__STATS__ALERTS__ENABLED=false` sets `stats.alerts.enabled`. The value
+has the same form as with `--set`; write a list as `["a", "b"]`. An empty
+variable counts as unset. A value that does not fit the key stops the launch,
+and the message names the variable but not its value.
+
+Keys that decide trust, isolation or spending, or that hold credentials, cannot
+be set this way, because a repository's shell could set them without you seeing
+it. thegn ignores a `THEGN__…` variable for one of these: use the config file or
+`--set`. They are `[client]`, `[credentials]`, `[hooks]`, `[inbox]`, `[lead]`,
+`[merge_queue]`, `[model_proxy]`, `[pipeline]`, `[placement]`, `[pr_queue]`,
+`[privacy]`, `[sandbox]`, `[secrets]`, `[serve]`, `[share]`, `[voice]`,
+`[workers]`, `[workflow]`, `[autopilot]`, `[automations]`, the lists of agents,
+tools, accounts, actions, commands, forges, pins, plugins, presets, tasks and
+worktree templates, and single keys such as `jobs.runner`. Entries you name
+yourself, such as `[env.<name>]`, also need the file or `--set`.
+
+About 90 older names, such as `THEGN_BASE_BRANCH`, `THEGN_SANDBOX_BACKEND` and
+`THEGN_LOG_LEVEL`, keep working. If both forms set the same key, the
+`THEGN__SECTION__KEY` form wins. `thegn config explain <key>` shows whether the
+environment set a key, and [[environment-variables]] lists every variable
+thegn reads or sets.
 
 Unknown keys depend on where they are. In a **security-relevant** table they
 refuse the launch, because "ignored" there can mean a policy you wrote is
@@ -1127,7 +1146,8 @@ check.
 
 The complete key-by-key documentation is the generated
 [[config-reference]] — schema/example coverage and generated-key coverage keep
-it from drifting from the shipped example.
+it from drifting from the shipped example. The `THEGN_*` variables are listed in
+[[environment-variables]].
 
 ## Built-in floors
 

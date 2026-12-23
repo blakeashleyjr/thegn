@@ -6599,11 +6599,8 @@ impl ConfigOverlay {
     }
 }
 
-/// Read the `THEGN_<SECTION>_<KEY>` env layer. Each knob is one line here —
-/// this is the single place to extend when a new setting becomes env-settable.
-/// Deprecated `TG_*` names are honored as a fallback with a one-time warning.
 /// The `[log]` block as the environment alone resolves it: defaults plus the
-/// `THEGN_LOG_*` overrides, with no config file read.
+/// `THEGN_LOG_*` and `THEGN__LOG__*` overrides, with no config file read.
 ///
 /// For the compositor, which installs logging BEFORE loading the config so the
 /// startup waterfall is itself captured. It used to pass hardcoded defaults
@@ -6614,9 +6611,34 @@ impl ConfigOverlay {
 pub fn log_config_from_env(env: &dyn EnvSource) -> LogConfig {
     let mut cfg = Config::default();
     env_overlay(env).apply(&mut cfg);
+    apply_generic_env(&mut cfg, env);
     cfg.log
 }
 
+/// Apply the generic `THEGN__SECTION__KEY` layer (see
+/// [`crate::env_contract`]). An invalid value is reported by variable name,
+/// never by value, and skipped.
+pub(crate) fn apply_generic_env(cfg: &mut Config, env: &dyn EnvSource) {
+    for pair in crate::env_contract::generic_env_pairs(env) {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if Config::apply_override_str(cfg, key, value).is_err() {
+            crate::config_diagnostics::warn_supplied(
+                &crate::env_contract::generic_env_name(key),
+                "override",
+            );
+        }
+    }
+}
+
+/// Read the hand-written `THEGN_<SECTION>_<KEY>` env layer.
+///
+/// FROZEN: these names are kept for compatibility and no line may be added
+/// (`tests/env_overlay_coverage.rs` pins the set). Every new config key is
+/// settable as `THEGN__SECTION__KEY` through [`crate::env_contract`] without
+/// any code here. Deprecated `TG_*` names are honored as a fallback with a
+/// one-time warning.
 pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
     let mut o = ConfigOverlay::default();
 
@@ -6842,8 +6864,8 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
     }
 
     // [diagnostics] — crash reporting knobs a CI job / sandbox launcher flips.
-    // `crash_sink` has no knob (reserved, no runtime forwarding); it is pinned
-    // in test/env-overlay-ratchet.txt.
+    // `crash_sink` has no knob (reserved, no runtime forwarding); see
+    // `env_contract::GENERIC_DENY`.
     if let Some(v) = env.get("THEGN_DIAGNOSTICS_CRASH_REPORTS") {
         o.diagnostics_crash_reports = parse_bool(&v, "THEGN_DIAGNOSTICS_CRASH_REPORTS");
     }
@@ -7261,6 +7283,7 @@ impl Config {
         }
 
         let update_check_env = apply_env_duration_checked(&mut cfg, env);
+        apply_generic_env(&mut cfg, env);
 
         // Apply dot-notation overrides
         for ov in cli_overrides {
@@ -7301,6 +7324,7 @@ impl Config {
                 config_warn(&format!("parse error: {e}; using defaults"));
                 let mut cfg = Config::default();
                 let update_check_env = apply_env_duration_checked(&mut cfg, env);
+                apply_generic_env(&mut cfg, env);
                 for ov in cli_overrides {
                     let Some((key, val)) = ov.split_once('=') else {
                         if let Some(key) = Self::known_cli_override_key(ov) {
