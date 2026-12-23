@@ -1168,7 +1168,6 @@ fn consume_stop_after_exit(cfg: &Config, worktree: &str, session: &str, pulled: 
 /// The blocking body of the session-exit pull-back. `true` only when a
 /// provider pull-back completed.
 fn exit_pull_back_blocking(boot: &Arc<Config>, worktree: &str) -> bool {
-    let other_live_sessions = 0;
     let worktree = worktree.to_string();
     {
         use thegn_core::store::WorkspaceStore;
@@ -1178,11 +1177,7 @@ fn exit_pull_back_blocking(boot: &Arc<Config>, worktree: &str) -> bool {
             .is_ok_and(|stored| {
                 crate::provider_git::is_provider_location(&worktree, stored.as_deref())
             });
-        if !crate::provider_git::should_pull_on_exit(
-            location_is_provider,
-            other_live_sessions,
-            flight.is_none(),
-        ) {
+        if !crate::provider_git::should_pull_on_exit(location_is_provider, 0, flight.is_none()) {
             return false;
         }
         // The currently admitted config (hot reloads included), else boot.
@@ -1668,6 +1663,42 @@ mod tests {
             schedule: None,
             autonomy: thegn_core::automation_autonomy::Autonomy::Review,
         }
+    }
+
+    /// THE-4128 consumer half: a recorded intent is claimed once, by its own
+    /// session only. A non-remote worktree resolves no stop target, so no
+    /// provider call runs; there is no fake provider hook to assert a single
+    /// `suspend`, so this pins the claim-once / clear-intent contract.
+    #[test]
+    fn consume_stop_after_exit_claims_recorded_intent_once() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = thegn_core::db::Db::open().expect("open db");
+        db.set_ui_state(
+            crate::cmd::agent_spawn::STOP_AFTER_EXIT_SCOPE,
+            "/wt/a",
+            "s1",
+        )
+        .expect("record intent");
+        let cfg = Config::default();
+        assert!(
+            !consume_stop_after_exit(&cfg, "/wt/a", "s2", true),
+            "another session's exit must not claim the intent"
+        );
+        assert!(
+            db.get_ui_state(crate::cmd::agent_spawn::STOP_AFTER_EXIT_SCOPE, "/wt/a")
+                .expect("get")
+                .is_some()
+        );
+        assert!(consume_stop_after_exit(&cfg, "/wt/a", "s1", true));
+        assert!(
+            db.get_ui_state(crate::cmd::agent_spawn::STOP_AFTER_EXIT_SCOPE, "/wt/a")
+                .expect("get")
+                .is_none()
+        );
+        assert!(
+            !consume_stop_after_exit(&cfg, "/wt/a", "s1", true),
+            "the intent has a single consumer"
+        );
     }
 
     #[test]

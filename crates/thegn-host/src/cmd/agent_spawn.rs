@@ -1910,6 +1910,8 @@ enum StopAfterExit {
 
 /// `ui_state` scope holding the durable "stop once this session exits" intent
 /// (THE-4128): key = normalized worktree, value = the timed-out session id.
+/// An intent whose session exits while another session is still live is left
+/// unclaimed until the next timeout overwrites it; that is expected.
 pub(crate) const STOP_AFTER_EXIT_SCOPE: &str = "agent_run_stop_after_exit";
 
 /// The intent key for a worktree (same normalization as `other_live_sessions`).
@@ -4064,7 +4066,7 @@ mod tests {
         assert!(pull_completed_for_stop(Some(&ok)));
     }
 
-    /// b162 D5: which kinds `agent run --wait` stops after the exit.
+    /// THE-4128: which kinds record a stop-after-exit intent on timeout.
     #[test]
     fn should_record_stop_after_exit_table() {
         for kind in [EnvProviderKind::Fly, EnvProviderKind::Machine0] {
@@ -4114,6 +4116,7 @@ mod tests {
         assert!(!claim_stop_after_exit(&db, "/wt/a", "s1").expect("second claim"));
     }
 
+    /// b162 D5: which kinds `agent run --wait` stops after the exit.
     #[test]
     fn should_stop_after_run_table() {
         use EnvProviderKind as K;
