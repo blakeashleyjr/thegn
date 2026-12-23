@@ -220,14 +220,14 @@ pub fn parse_log_line(line: &[u8]) -> Result<LogLine, ApiParseError> {
     if line.len() > MAX_LOG_LINE_BYTES {
         return Err(bad("vercel: log line too long"));
     }
-    let v: serde_json::Value =
+    let mut v: serde_json::Value =
         serde_json::from_slice(line).map_err(|_| bad("vercel: malformed log line"))?;
     if !v.is_object() {
         return Err(bad("vercel: malformed log line"));
     }
     match v.get("stream").and_then(|s| s.as_str()) {
-        Some("stdout") => Ok(LogLine::Stdout(data_bytes(&v)?)),
-        Some("stderr") => Ok(LogLine::Stderr(data_bytes(&v)?)),
+        Some("stdout") => Ok(LogLine::Stdout(take_data_bytes(&mut v)?)),
+        Some("stderr") => Ok(LogLine::Stderr(take_data_bytes(&mut v)?)),
         Some("error") => {
             let d = v.get("data").unwrap_or(&serde_json::Value::Null);
             Ok(LogLine::Error {
@@ -248,11 +248,14 @@ pub fn parse_log_line(line: &[u8]) -> Result<LogLine, ApiParseError> {
     }
 }
 
-fn data_bytes(v: &serde_json::Value) -> Result<Vec<u8>, ApiParseError> {
-    v.get("data")
-        .and_then(|d| d.as_str())
-        .map(|s| s.as_bytes().to_vec())
-        .ok_or_else(|| bad("vercel: log line has no text data"))
+/// Move the `data` text out of a parsed line. Output chunks run up to
+/// [`MAX_LOG_LINE_BYTES`] per line, so the parsed string is handed over rather
+/// than copied.
+fn take_data_bytes(v: &mut serde_json::Value) -> Result<Vec<u8>, ApiParseError> {
+    match v.get_mut("data").map(serde_json::Value::take) {
+        Some(serde_json::Value::String(s)) => Ok(s.into_bytes()),
+        _ => Err(bad("vercel: log line has no text data")),
+    }
 }
 
 fn has_nul(s: &str) -> bool {
@@ -811,6 +814,42 @@ mod tests {
             parse_log_line(br#"{"stream":"stdout","data":"aGk="}"#).unwrap(),
             LogLine::Stdout(b"aGk=".to_vec())
         );
+    }
+
+    /// A near-cap output chunk comes through byte for byte (the payload is
+    /// moved out of the parsed line, not copied), and a non-text `data` is
+    /// still refused.
+    #[test]
+    fn ndjson_large_output_round_trips() {
+        let payload = "é".repeat((MAX_LOG_LINE_BYTES - 64) / 2);
+        let line = format!(r#"{{"stream":"stderr","data":"{payload}"}}"#);
+        assert!(line.len() <= MAX_LOG_LINE_BYTES);
+        assert_eq!(
+            parse_log_line(line.as_bytes()).unwrap(),
+            LogLine::Stderr(payload.into_bytes())
+        );
+        assert!(parse_log_line(br#"{"stream":"stdout","data":5}"#).is_err());
+        assert!(parse_log_line(br#"{"stream":"stderr","data":null}"#).is_err());
+    }
+
+    #[test]
+    fn take_data_bytes_reuses_the_string_buffer() {
+        let mut value = json!({"data": "a nonempty output payload"});
+        let original_ptr = value
+            .get("data")
+            .and_then(serde_json::Value::as_str)
+            .unwrap()
+            .as_ptr();
+        let expected = value
+            .get("data")
+            .and_then(serde_json::Value::as_str)
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+
+        let bytes = take_data_bytes(&mut value).unwrap();
+        assert_eq!(bytes.as_ptr(), original_ptr);
+        assert_eq!(bytes, expected);
     }
 
     #[test]
