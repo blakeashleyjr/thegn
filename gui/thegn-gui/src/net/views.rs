@@ -24,7 +24,7 @@ use thegn_client::SessionInfo;
 use thegn_proto::control_dto::WorktreeInfo;
 use thegn_proto::view::{PipelineView, SharesView};
 
-use super::facts::{MetricsFacts, UsageFacts, WeatherFacts};
+use super::facts::{MetricsFacts, PluginsFacts, UsageFacts, WeatherFacts};
 use super::{CiRun, GitStatus, NetEvent, PanelData, PanelErr, PrInfo};
 use crate::sidebar_state::SidebarDetail;
 
@@ -74,6 +74,8 @@ pub enum Topic {
     Notifications,
     /// The daemon's normal keybinding overrides.
     Config,
+    /// The plugin runtime's counters and status-bar segments (`plugins.v1`).
+    Plugins,
     /// One worktree's panel (or one section of it).
     Panel {
         /// The worktree (its path; an opaque id once the daemon has them).
@@ -123,6 +125,7 @@ impl std::fmt::Display for Topic {
             Self::Shares => f.write_str("shares"),
             Self::Notifications => f.write_str("notifications"),
             Self::Config => f.write_str("config"),
+            Self::Plugins => f.write_str("plugins"),
             Self::Panel { worktree, section } => write!(f, "panel:{worktree}:{section:?}"),
             Self::Other(raw) => f.write_str(raw),
         }
@@ -184,6 +187,8 @@ pub enum ViewBody {
     Notifications(NotificationsData),
     /// Full daemon keybinding projection.
     Config(ConfigData),
+    /// Plugin status-bar segments.
+    Plugins(PluginsFacts),
     /// Rich PR review details for one worktree.
     PanelReview(Box<crate::net::review::ReviewSnapshot>),
     /// A body of a topic this build does not know; never stored.

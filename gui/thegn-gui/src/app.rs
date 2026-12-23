@@ -2007,7 +2007,10 @@ impl App {
                     self.daemon_features.calendar_v1 && self.daemon_features.views_v1;
                 let pipeline_new = f.pipeline_v1 && !self.daemon_features.pipeline_v1;
                 let shares_new = f.shares_v1 && !self.daemon_features.shares_v1;
+                let plugins_new = f.plugins_v1 && !self.daemon_features.plugins_v1;
                 let search_new = f.search_v1 && !self.daemon_features.search_v1;
+                let plugins_were_served =
+                    self.daemon_features.plugins_v1 && self.daemon_features.views_v1;
                 self.daemon_features = f;
                 let mut arm_calendar = false;
                 if let Some(crate::surfaces::Overlay::Search(state)) = &mut self.surfaces.overlay {
@@ -2025,6 +2028,7 @@ impl App {
                 if first {
                     self.follow_widget_topics(fx);
                 }
+                self.on_plugins_feature(first, plugins_new, plugins_were_served, fx);
                 if review_new && let Some(worktree) = &self.subscribed_panel {
                     fx.push(Effect::Net(NetCmd::Subscribe(Topic::Panel {
                         worktree: worktree.clone(),
@@ -2384,7 +2388,7 @@ impl App {
                 }
                 self.on_widget_view();
             }
-            Topic::Weather => self.on_widget_view(),
+            Topic::Weather | Topic::Plugins => self.on_widget_view(),
             Topic::Notifications => self.on_notification_view(),
             Topic::Pipeline => {
                 self.refused_topics.remove(&Topic::Pipeline);
@@ -2756,6 +2760,7 @@ impl App {
             | UiAction::OpenMonitor
             | UiAction::OpenPipelineBoard
             | UiAction::OpenShares
+            | UiAction::OpenPluginGallery
             | UiAction::OpenCalendar
             | UiAction::SetupWizard
             | UiAction::ThemeBuilderOpen
@@ -3243,6 +3248,7 @@ impl App {
             UiAction::OpenMonitor,
             UiAction::OpenPipelineBoard,
             UiAction::OpenShares,
+            UiAction::OpenPluginGallery,
             UiAction::OpenCalendar,
             UiAction::SetupWizard,
             UiAction::ThemeBuilderOpen,

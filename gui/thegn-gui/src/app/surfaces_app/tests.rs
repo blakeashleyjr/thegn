@@ -220,6 +220,7 @@ fn each_surface_opens_from_its_action_toggles_closed_and_only_one_is_open() {
         (UiAction::OpenMonitor, Kind::Monitor),
         (UiAction::OpenPipelineBoard, Kind::Pipeline),
         (UiAction::OpenShares, Kind::Shares),
+        (UiAction::OpenPluginGallery, Kind::Gallery),
         (UiAction::OpenCalendar, Kind::Calendar),
         (UiAction::SetupWizard, Kind::SetupWizard),
     ] {
@@ -2042,6 +2043,161 @@ fn the_daemon_serving_views_makes_the_app_follow_the_widget_topics_once() {
         subs(&a.update(UiEvent::Net(feat(true)))).is_empty(),
         "a repeat greeting does not resubscribe"
     );
+}
+
+#[test]
+fn a_daemon_with_plugins_v1_makes_the_app_follow_the_plugins_topic() {
+    let subs = |fx: &[Effect]| -> Vec<Topic> {
+        fx.iter()
+            .filter_map(|e| match e {
+                Effect::Net(NetCmd::Subscribe(t)) => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let feat = |views_v1, plugins_v1| {
+        UiEvent::Net(NetEvent::Features(DaemonFeatures {
+            views_v1,
+            plugins_v1,
+            ..DaemonFeatures::default()
+        }))
+    };
+    // Advertised in the first streaming greeting: followed with the widgets.
+    let mut a = app();
+    assert!(subs(&a.update(feat(true, true))).contains(&Topic::Plugins));
+    assert!(
+        !subs(&a.update(feat(true, true))).contains(&Topic::Plugins),
+        "a repeat greeting does not resubscribe"
+    );
+    // Gained by a later greeting: followed then, once.
+    let mut a = app();
+    assert!(!subs(&a.update(feat(true, false))).contains(&Topic::Plugins));
+    assert_eq!(subs(&a.update(feat(true, true))), [Topic::Plugins]);
+    // Without the view stream there is nothing to subscribe to.
+    let mut a = app();
+    assert!(subs(&a.update(feat(false, true))).is_empty());
+}
+
+#[test]
+fn plugin_segments_reach_the_chips_and_go_with_their_topic() {
+    let mut a = app();
+    a.update(UiEvent::Net(NetEvent::View {
+        topic: Topic::Plugins,
+        epoch: 1,
+        rev: 1,
+        stale: None,
+        stale_since_ms: None,
+        body: ViewBody::Plugins(demo::widgets::plugins()),
+    }));
+    let texts: Vec<String> = a
+        .widget_chips()
+        .into_iter()
+        .filter(|c| c.kind == widgets::Kind::Plugin)
+        .map(|c| c.text)
+        .collect();
+    assert_eq!(texts, ["\u{23f1} 09:41", "builds 3/3 green"]);
+    a.update(UiEvent::Net(NetEvent::ViewGone {
+        topic: Topic::Plugins,
+    }));
+    assert!(
+        a.widget_chips()
+            .iter()
+            .all(|c| c.kind != widgets::Kind::Plugin),
+        "a topic that ends takes its segments"
+    );
+}
+
+/// The gallery through the app's front door: the action opens it, the
+/// keyboard and the pointer reach the renderer, and Esc closes it.
+#[test]
+fn the_plugin_gallery_answers_the_keyboard_and_the_pointer_through_the_app() {
+    let mut a = app();
+    a.apply_change(
+        crate::surfaces::settings::Change::ReducedMotion(true),
+        &mut Vec::new(),
+    );
+    let last = |a: &App| match a.overlay() {
+        Some(Overlay::Gallery(g)) => g.last_event(),
+        _ => None,
+    };
+    act(&mut a, UiAction::OpenPluginGallery);
+    assert_eq!(kind(&a), Some(Kind::Gallery));
+    // The frame the shell draws first: it records where the controls are.
+    assert!(!crate::view::View::dry_hit_map(&a).is_empty());
+    assert_eq!(last(&a), None);
+    // Keyboard: down to Berlin, Space selects it.
+    key(&mut a, Key::Down, Mods::NONE);
+    key(&mut a, Key::Char(' '), Mods::NONE);
+    assert_eq!(last(&a).as_deref(), Some("navigation: selected [berlin]"));
+    // Pointer: a press on the first row selects it (the group), at the
+    // pointer, on what the last frame drew.
+    assert!(!crate::view::View::dry_hit_map(&a).is_empty());
+    let Some(Overlay::Gallery(g)) = a.overlay() else {
+        panic!("the gallery is open");
+    };
+    let (x, y) = g.first_row_point().expect("the frame recorded its rows");
+    a.update(UiEvent::PointerMoved { x, y });
+    a.update(UiEvent::Button {
+        button: PointerButton::Left,
+        pressed: true,
+    });
+    a.update(UiEvent::Button {
+        button: PointerButton::Left,
+        pressed: false,
+    });
+    assert_eq!(
+        last(&a).as_deref(),
+        Some("navigation: selected [group, berlin]")
+    );
+    assert_eq!(kind(&a), Some(Kind::Gallery), "a press in the body stays");
+    key(&mut a, Key::Escape, Mods::NONE);
+    assert_eq!(kind(&a), None, "Esc closes the gallery");
+}
+
+#[test]
+fn losing_plugin_views_clears_the_segments_and_regaining_them_follows_again() {
+    let feat = |views_v1, plugins_v1| {
+        UiEvent::Net(NetEvent::Features(DaemonFeatures {
+            views_v1,
+            plugins_v1,
+            ..DaemonFeatures::default()
+        }))
+    };
+    let has = |fx: &[Effect], want: fn(&NetCmd) -> bool| {
+        fx.iter().any(|e| matches!(e, Effect::Net(c) if want(c)))
+    };
+    let subscribes = |c: &NetCmd| matches!(c, NetCmd::Subscribe(Topic::Plugins));
+    let unsubscribes = |c: &NetCmd| matches!(c, NetCmd::Unsubscribe(Topic::Plugins));
+    let segments = |a: &App| {
+        a.widget_chips()
+            .iter()
+            .filter(|c| c.kind == widgets::Kind::Plugin)
+            .count()
+    };
+    // Which feature is lost: plugins alone, or the whole view stream.
+    for (lost_views, lost_plugins) in [(true, false), (false, true)] {
+        let mut a = app();
+        a.update(feat(true, true));
+        a.update(UiEvent::Net(NetEvent::View {
+            topic: Topic::Plugins,
+            epoch: 1,
+            rev: 1,
+            stale: None,
+            stale_since_ms: None,
+            body: ViewBody::Plugins(demo::widgets::plugins()),
+        }));
+        assert_eq!(segments(&a), 2, "segments are visible to start with");
+        let fx = a.update(feat(lost_views, lost_plugins));
+        assert_eq!(
+            segments(&a),
+            0,
+            "views {lost_views}, plugins {lost_plugins}: the old segments are gone"
+        );
+        assert!(has(&fx, unsubscribes), "and the topic is unfollowed");
+        let fx = a.update(feat(true, true));
+        assert!(has(&fx, subscribes), "regaining the feature follows again");
+        assert_eq!(segments(&a), 0, "until the daemon publishes fresh ones");
+    }
 }
 
 #[test]

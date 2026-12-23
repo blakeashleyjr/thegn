@@ -69,6 +69,7 @@ pub(super) fn topic_from_wire(t: &TopicId) -> Topic {
         TopicId::Shares => Topic::Shares,
         TopicId::Notifications => Topic::Notifications,
         TopicId::Config => Topic::Config,
+        TopicId::Plugins => Topic::Plugins,
         TopicId::Panel(worktree) => Topic::panel(worktree.clone()),
         TopicId::PanelSection { worktree, section } => Topic::Panel {
             worktree: worktree.clone(),
@@ -102,6 +103,7 @@ pub(super) fn topic_to_wire(t: &Topic) -> Option<TopicId> {
         Topic::Shares => Some(TopicId::Shares),
         Topic::Notifications => Some(TopicId::Notifications),
         Topic::Config => Some(TopicId::Config),
+        Topic::Plugins => Some(TopicId::Plugins),
         Topic::Sidebar => Some(TopicId::Sidebar),
         Topic::Panel { .. } | Topic::Other(_) => None,
     }
@@ -303,6 +305,7 @@ pub(super) fn body_from_wire(d: &ViewData) -> ViewBody {
         }
         ViewData::Metrics(v) => ViewBody::Metrics(widgets::metrics_from_wire(v)),
         ViewData::Usage(v) => ViewBody::Usage(widgets::usage_from_wire(v)),
+        ViewData::Plugins(v) => ViewBody::Plugins(widgets::plugins_from_wire(v)),
         ViewData::Calendar(v) => ViewBody::Calendar(Box::new(v.clone())),
         ViewData::Pipeline(v) => ViewBody::Pipeline(v.clone()),
         ViewData::Shares(v) => ViewBody::Shares(v.clone()),
@@ -950,6 +953,7 @@ mod tests {
             Topic::Sidebar,
             Topic::Notifications,
             Topic::Config,
+            Topic::Plugins,
             Topic::Calendar {
                 year: 2026,
                 month: 3,
@@ -962,6 +966,11 @@ mod tests {
             Topic::Other("pins".into())
         );
         assert_eq!(topic_from_wire(&TopicId::Weather), Topic::Weather);
+        assert_eq!(
+            topic_from_wire(&TopicId::Plugins),
+            Topic::Plugins,
+            "the plugins topic is known, not Other"
+        );
         assert_eq!(topic_to_wire(&Topic::Usage), Some(TopicId::Usage));
         assert_eq!(topic_to_wire(&Topic::Config), Some(TopicId::Config));
         assert_eq!(
@@ -1190,6 +1199,35 @@ mod tests {
         assert!(
             matches!(body_from_wire(&notifications), ViewBody::Notifications(v)
             if v.unread == 1 && v.items[0].id == 7 && v.items[0].url.as_deref() == Some("https://example.com/review"))
+        );
+    }
+
+    #[test]
+    fn the_plugins_topic_becomes_segments_and_a_gone_runtime_shows_none() {
+        let live = ViewData::parse(
+            &TopicId::Plugins,
+            br#"{"published":true,"live":true,"segments":[{"plugin":"clock","label":"time","text":"12:04\u001b[31m"},{"plugin":"blank","label":"b","text":"  "},{"plugin":"ci","label":"ci","text":"ci green"}]}"#,
+        )
+        .expect("a plugins body parses");
+        let ViewBody::Plugins(p) = body_from_wire(&live) else {
+            panic!("the plugins topic is a body the GUI draws");
+        };
+        let texts: Vec<_> = p.segments.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["12:04[31m", "ci green"],
+            "control characters are removed and a blank segment is dropped, in order"
+        );
+        assert_eq!(p.segments[0].plugin, "clock");
+        let gone = ViewData::parse(
+            &TopicId::Plugins,
+            br#"{"published":true,"live":false,"segments":[{"plugin":"clock","label":"time","text":"12:04"}]}"#,
+        )
+        .expect("a plugins body parses");
+        assert_eq!(
+            body_from_wire(&gone),
+            ViewBody::Plugins(crate::net::facts::PluginsFacts::default()),
+            "a runtime that is gone draws nothing"
         );
     }
 }
