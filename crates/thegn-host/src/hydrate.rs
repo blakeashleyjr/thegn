@@ -7039,6 +7039,14 @@ pub(crate) fn config_source_path() -> Option<std::path::PathBuf> {
     CONFIG_SOURCE.get().and_then(|(_, path)| path.clone())
 }
 
+/// The `--set` overrides this process started with (empty before startup).
+pub(crate) fn config_source_overrides() -> Vec<String> {
+    CONFIG_SOURCE
+        .get()
+        .map(|(overrides, _)| overrides.clone())
+        .unwrap_or_default()
+}
+
 /// The one config every off-loop hydration path uses. In a process that ran
 /// startup admission this is the latest **admitted** generation — the exact
 /// snapshot the loop published (hosts included), with no reparse and no

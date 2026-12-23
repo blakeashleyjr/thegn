@@ -225,14 +225,15 @@ pub(crate) fn check_daemon(f: &DaemonFacts) -> Check {
     )
 }
 
-/// `addr`: the result of reading and parsing `control-addr.json`.
+/// `addr`: the daemon-vouched, answering Lead listener address, or why there
+/// is none (`lead::setup::lead_listener_blocking`).
 pub(crate) fn check_listener(addr: Result<std::net::SocketAddr, String>) -> Check {
     match addr {
         Ok(a) => check("listener", Level::Ok, format!("Lead listener at {a}"), None),
         Err(e) => check(
             "listener",
             Level::Fail,
-            format!("Lead listener address unusable: {e}"),
+            format!("Lead listener not usable: {e}"),
             Some("restart the daemon from the Lead setup (Alt i), then reopen thegn"),
         ),
     }
@@ -762,16 +763,12 @@ pub(crate) fn inspect(cfg: &Config) -> LeadReadiness {
         // the slow checks below.
         daemon_slot = Some(checks.len());
         let state = thegn_core::util::xdg_state_home();
-        let addr_path = state
-            .join(crate::lead::mcp::CONTROL_DIR_REL)
-            .join(crate::lead::mcp::CONTROL_ADDR_FILE);
-        checks.push(check_listener(
-            std::fs::read(&addr_path)
-                .map_err(|e| format!("{}: {e}", addr_path.display()))
-                .and_then(|b| {
-                    crate::lead::mcp::parse_control_addr(&b).map_err(|e| format!("{e:#}"))
-                }),
-        ));
+        // The same readiness source the in-app setup uses: the verified daemon
+        // must vouch for the published address, and it must answer.
+        checks.push(check_listener(crate::lead::setup::lead_listener_blocking(
+            &state,
+            &cfg.daemon,
+        )));
         let harness_id = harness.as_deref().unwrap_or("claude");
         checks.push(check_login(crate::lead::login::logged_in(
             harness_id,

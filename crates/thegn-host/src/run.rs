@@ -1274,8 +1274,16 @@ pub async fn main(
                     // the loop) and publish by CAS. A failure keeps the prior
                     // generation (display-only) and is reported once per
                     // distinct failure; repeats coalesce silently.
+                    let outcome = crate::config_startup::reload();
+                    // A published generation: Lead-setup probes that began
+                    // before it describe the old config. Say so now, from this
+                    // thread, so none can be delivered as current in the time
+                    // the loop takes to see the new config.
+                    if matches!(outcome, crate::config_startup::ReloadOutcome::Published(_)) {
+                        crate::lead::setup::FACTS.invalidate();
+                    }
                     let Some(update) = crate::config_startup::loop_update(
-                        crate::config_startup::reload(),
+                        outcome,
                         crate::config_startup::display,
                     ) else {
                         continue;
@@ -9619,6 +9627,9 @@ async fn event_loop<T: Terminal>(
 
     let mut current_config = keymap.config().clone();
     let mut lead_login = crate::lead::setup::LoginWait::default();
+    // When the Lead jump's probe started: a key press while it is pending
+    // joins it instead of starting another.
+    let mut lead_jump_probe: Option<std::time::Instant> = None;
     let mut voice = crate::voice::VoiceController::new(current_config.voice.clone());
     let mut theme_builder: Option<crate::theme_builder::ThemeBuilder> = None;
     panel_ui
@@ -10197,7 +10208,11 @@ async fn event_loop<T: Terminal>(
             match outcome {
                 crate::lead::group::JumpOutcome::Probe => {
                     model.status = crate::lead::setup::CHECKING.into();
-                    lead_job!(crate::lead::setup::Job::Probe(crate::lead::setup::Then::Jump));
+                    let now = std::time::Instant::now();
+                    if !crate::lead::setup::jump_probe_pending(lead_jump_probe, now) {
+                        lead_jump_probe = Some(now);
+                        lead_job!(crate::lead::setup::Job::Probe(crate::lead::setup::Then::Jump));
+                    }
                 }
                 crate::lead::group::JumpOutcome::Setup => {
                     // Not configured or not ready: the guided in-app setup.
@@ -10226,7 +10241,11 @@ async fn event_loop<T: Terminal>(
                 crate::lead::group::JumpOutcome::Created => {
                     focus.zone = crate::focus::Zone::Center;
                     refresh_tab_model(&mut model, &session, &mut sb);
-                    persist_session_layout(&mut session, &panes);
+                    // The Lead jump never probes live panes on the loop (no
+                    // `/proc` reads): the new group has none to snapshot, and
+                    // the other panes' cached hints are good enough for this
+                    // best-effort layout write.
+                    persist_session_layout_cached(&session);
                     need_relayout = true;
                 }
             }
@@ -17749,18 +17768,29 @@ async fn event_loop<T: Terminal>(
                 }
                 // A Lead-setup background job finished: reopen the flow's menu.
                 RefreshKind::LeadSetup(done) => {
-                    if model.status == crate::lead::setup::CHECKING {
-                        model.status.clear();
-                    }
-                    let next = crate::lead::setup::deliver(*done);
-                    if let Some(status) = next.status {
-                        model.status = status;
-                    }
-                    if let Some(menu) = next.menu {
-                        active_menu = Some(menu);
-                    }
-                    if let Some(jump) = next.jump {
-                        jump_lead!(jump);
+                    // Probed before a config reload or setup change landed:
+                    // probe again instead of acting on (or drawing from) facts
+                    // about a config that is no longer the running one. A
+                    // pending jump stays pending until its answer is current.
+                    if let Some(job) =
+                        crate::lead::setup::superseded(&done, &crate::lead::setup::FACTS)
+                    {
+                        lead_job!(job);
+                    } else {
+                        if model.status == crate::lead::setup::CHECKING {
+                            model.status.clear();
+                        }
+                        let next = crate::lead::setup::deliver(*done);
+                        if let Some(status) = next.status {
+                            model.status = status;
+                        }
+                        if let Some(menu) = next.menu {
+                            active_menu = Some(menu);
+                        }
+                        if let Some(jump) = next.jump {
+                            lead_jump_probe = None;
+                            jump_lead!(jump);
+                        }
                     }
                     dirty = true;
                 }

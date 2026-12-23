@@ -65,7 +65,9 @@ lead login --mcp <server>` in a tab), and **open the Lead**.
 Pressing `Alt i` again at any point resumes from what is true now. A ready Lead
 opens at once from facts gathered in the background; otherwise the status line
 says "checking the Lead…" while thegn probes again. The listener counts as up
-only when the daemon runs and the listener answers. The final
+only when the running daemon itself reports that listener and it answers; a
+stale address file, or another service answering at that address, does not
+count (`thegn doctor` uses the same check). The final
 screen also has a **disable** row that removes the `[lead]` section after a
 confirm; `[daemon] enabled` and the saved login are left alone.
 
@@ -84,6 +86,13 @@ When `config.toml` is a link or read-only, the config step shows the exact TOML
 to add instead of offering a write. Add it where the file is generated, apply
 it (for example `home-manager switch`), then choose **check again**. The disable
 row cannot edit such a file either: remove `[lead]` at its source.
+
+thegn never loads a `config.toml` that is itself a link, a home-manager one
+included: startup and reload refuse it, and setup shows that refusal instead of
+guessing. Install the generated file as a regular file (a copy, not a link), or
+start thegn with `--config` pointing at one. Setup reads the same admitted
+config the running thegn uses, re-reads it on **check again**, and passes your
+`--config` and `--set` values on to the login and daemon-stop it runs.
 
 thegn's own home-manager module has no `[lead]` option yet. Set
 `programs.thegn.manageConfig = false` and provide the file yourself, for example

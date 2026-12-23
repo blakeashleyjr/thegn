@@ -315,6 +315,47 @@ mod tests {
         assert!(matches!(press(&Known::Fresh(&unready)), JumpOutcome::Setup));
     }
 
+    /// The loop's real creation effect (push the registered Lead group) run
+    /// through the jump, with the layout snapshot the loop then writes: that
+    /// snapshot is built from the session alone (cached pane hints), so the
+    /// jump's persistence cannot read a live pane's cwd or command from
+    /// `/proc`. Nothing else in the jump touches a file.
+    #[test]
+    fn creating_the_lead_runs_the_real_effect_and_snapshots_without_live_panes() {
+        let cfg = thegn_core::config::Config {
+            lead: Some(thegn_core::config_lead::LeadConfig::default()),
+            ..Default::default()
+        };
+        let mut session = crate::session::Session {
+            id: "s".into(),
+            worktrees: vec![],
+            active: 0,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut panes = crate::panes::Panes::new(tx);
+        let outcome = jump(
+            &cfg,
+            &mut session,
+            &mut panes,
+            &[],
+            &Known::Cached(Some(&ready_facts())),
+            |session, panes| {
+                crate::handlers::terminal::push_terminal_group(session, panes, &lead_choice());
+            },
+        );
+        assert!(matches!(outcome, JumpOutcome::Created));
+        assert_eq!(session.worktrees.len(), 1);
+        assert!(is_lead_group(&session.worktrees[0].name));
+        // Takes no `Panes`: nothing live can be probed to build it.
+        let snapshot = session.layout_snapshot(&session.id, 0);
+        assert!(
+            snapshot
+                .groups
+                .iter()
+                .any(|group| is_lead_group(&group.name))
+        );
+    }
+
     fn ready_facts() -> super::super::setup::Facts {
         super::super::setup::Facts {
             dev_channel: true,
@@ -445,6 +486,7 @@ mod tests {
             logged_in: true,
             mcp_servers: vec![],
             config_read_only: false,
+            ..Default::default()
         };
         assert_eq!(
             plan_with_facts(&cfg, &session, &[], &facts),
@@ -476,6 +518,7 @@ mod tests {
             logged_in: true,
             mcp_servers: vec![],
             config_read_only: false,
+            ..Default::default()
         };
         assert_eq!(
             plan_with_facts(&cfg, &session, &[], &facts),
