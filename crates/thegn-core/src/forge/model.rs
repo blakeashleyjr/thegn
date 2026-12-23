@@ -1095,18 +1095,19 @@ fn parse_hunk_header(line: &str) -> Option<(u64, u64)> {
 /// [`PrConversation`]. Accepts either the full `{data:{repository:{pullRequest}}}`
 /// envelope or a bare `pullRequest` object (for tests).
 pub fn parse_conversation(v: &serde_json::Value) -> PrConversation {
-    let pr = v.pointer("/data/repository/pullRequest").unwrap_or(v);
-    let node_array = |ptr: &str| {
+    // Borrow the node lists: every field is copied out by the `*_from_node`
+    // mappers, so cloning whole comment/review bodies first was pure waste.
+    fn node_array<'a>(pr: &'a serde_json::Value, ptr: &str) -> &'a [serde_json::Value] {
         pr.pointer(ptr)
-            .and_then(|n| n.as_array())
-            .cloned()
-            .unwrap_or_default()
-    };
-    let comments = node_array("/comments/nodes")
+            .and_then(serde_json::Value::as_array)
+            .map_or(&[], Vec::as_slice)
+    }
+    let pr = v.pointer("/data/repository/pullRequest").unwrap_or(v);
+    let comments = node_array(pr, "/comments/nodes")
         .iter()
         .map(comment_from_node)
         .collect();
-    let reviews = node_array("/reviews/nodes")
+    let reviews = node_array(pr, "/reviews/nodes")
         .iter()
         .filter_map(review_from_node)
         .collect();
