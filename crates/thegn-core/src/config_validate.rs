@@ -1197,6 +1197,14 @@ pub(crate) enum SemanticMode {
 }
 
 pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<String> {
+    typed_semantic_errors_with_paths(cfg, mode, &crate::config::PathExpansionContext::captured())
+}
+
+pub(crate) fn typed_semantic_errors_with_paths(
+    cfg: &Config,
+    mode: SemanticMode,
+    paths: &crate::config::PathExpansionContext,
+) -> Vec<String> {
     #[cfg(test)]
     semantic_observation::record("semantic_start");
     let mut errs = Vec::new();
@@ -1436,7 +1444,10 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     // THE-515: trusted `[workspace.<key>]` keys must be unambiguous slugs —
     // a non-normalized or colliding key is refused by the runtime selector,
     // so admission must refuse it visibly before any repo-scoped effect.
-    batch!(crate::workspace_overlay::validate(&cfg.workspace));
+    batch!(crate::workspace_overlay::validate_with_paths(
+        &cfg.workspace,
+        paths,
+    ));
     // IANA zone names can't be a `config_enum!` (~600 of them, and the
     // list rots with each tzdb release), so `[calendar]` is checked
     // against the bundled database here instead — with a did-you-mean.

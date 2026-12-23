@@ -450,6 +450,7 @@ pub struct AdmittedLayers {
     env_digest: [u8; 32],
     overrides_digest: [u8; 32],
     path_context_digest: [u8; 32],
+    paths: PathExpansionContext,
     first_run_default: bool,
 }
 
@@ -621,14 +622,14 @@ pub fn admit_layers(inputs: LayerInputs<'_>) -> Result<AdmittedLayers, ConfigAdm
     // a schema-range violation into the typed candidate, so the full-candidate
     // walk runs only when one of them contributed.
     let supplied_runtime_values = !env_values.is_empty() || !inputs.overrides.is_empty();
-    check_final_config(&cfg, supplied_runtime_values)?;
+    check_final_config(&cfg, supplied_runtime_values, inputs.paths)?;
     check_path_expansion_budget(&cfg, inputs.paths)?;
     cfg.post_process_pure(inputs.paths);
     // The EFFECTIVE candidate — tilde expansion, injected default
     // agents/tools/actions, clamped values, dropped metrics targets — is what
     // the runtime uses and what `config validate` judges, so it is validated
     // too (semantics and durations; the typed shape cannot change here).
-    check_final_config(&cfg, false)?;
+    check_final_config(&cfg, false, inputs.paths)?;
     let normalized_bytes = check_normalized_candidate(&cfg)?;
     Ok(AdmittedLayers {
         config: cfg,
@@ -638,6 +639,7 @@ pub fn admit_layers(inputs: LayerInputs<'_>) -> Result<AdmittedLayers, ConfigAdm
         env_digest: env_identity.content_digest,
         overrides_digest: override_identity.content_digest,
         path_context_digest,
+        paths: inputs.paths.clone(),
         first_run_default,
     })
 }
@@ -742,9 +744,10 @@ pub fn rejection_detail(inputs: &LayerInputs<'_>) -> Option<String> {
             )));
         }
     }
-    if let Some(error) = config_validate::typed_semantic_errors(
+    if let Some(error) = config_validate::typed_semantic_errors_with_paths(
         &cli_candidate,
         config_validate::SemanticMode::StopOnError,
+        inputs.paths,
     )
     .first()
     {
@@ -836,6 +839,7 @@ impl AdmittedLayers {
             env_digest,
             overrides_digest,
             path_context_digest,
+            paths,
             first_run_default,
         } = self;
         // Host composition revalidates schema + semantics after its bounded
@@ -844,12 +848,15 @@ impl AdmittedLayers {
             (config, normalized_bytes)
         } else {
             let composed =
-                crate::host_config_checked::compose_host_definitions_checked(&config, hosts)
-                    .map_err(|_| ConfigAdmissionError::HostInvalid)?;
+                crate::host_config_checked::compose_host_definitions_checked_with_paths(
+                    &config, hosts, &paths,
+                )
+                .map_err(|_| ConfigAdmissionError::HostInvalid)?;
             let cfg = composed.config().clone();
             // compose_host_definitions_checked already schema-walked and
             // semantically validated the merged candidate.
-            check_final_config(&cfg, false).map_err(|_| ConfigAdmissionError::HostInvalid)?;
+            check_final_config(&cfg, false, &paths)
+                .map_err(|_| ConfigAdmissionError::HostInvalid)?;
             let bytes = bounded_serialized_config(&cfg)?;
             (cfg, bytes)
         };
@@ -1675,7 +1682,11 @@ fn json_string_content_len(value: &str) -> Result<usize, ConfigAdmissionError> {
     })
 }
 
-fn check_final_config(cfg: &Config, schema_walk: bool) -> Result<(), ConfigAdmissionError> {
+fn check_final_config(
+    cfg: &Config,
+    schema_walk: bool,
+    paths: &PathExpansionContext,
+) -> Result<(), ConfigAdmissionError> {
     if schema_walk {
         // `bounded_json_value` bounds the serialization itself; the strict
         // host structure limits are enforced by `check_normalized_candidate`.
@@ -1690,7 +1701,13 @@ fn check_final_config(cfg: &Config, schema_walk: bool) -> Result<(), ConfigAdmis
     if !crate::config_duration::errors_for_config(cfg).is_empty() {
         return Err(ConfigAdmissionError::SchemaInvalid);
     }
-    if !config_validate::typed_semantic_errors(cfg, SemanticMode::StopOnError).is_empty() {
+    if !config_validate::typed_semantic_errors_with_paths(
+        cfg,
+        SemanticMode::StopOnError,
+        paths,
+    )
+    .is_empty()
+    {
         return Err(ConfigAdmissionError::SemanticInvalid);
     }
     Ok(())

@@ -198,6 +198,49 @@ fn path_context() -> PathExpansionContext {
 }
 
 #[test]
+fn workspace_repo_path_admission_uses_captured_home_for_validity_and_collisions() {
+    let env = TestEnv::default();
+    let captured_home = tempfile::tempdir().unwrap();
+    let captured_home = captured_home.path().to_path_buf();
+    let ambient_home = crate::util::home();
+    let distinct = format!(
+        "[workspace.foo]\nrepo_path = \"~/x\"\n\
+         [workspace.bar]\nrepo_path = {:?}\n",
+        ambient_home.join("x").to_string_lossy().as_ref(),
+    );
+    let admitted = admit_layers(LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes("base", false, distinct.as_bytes()),
+        profile: None,
+        env: &env,
+        overrides: &[],
+        paths: &PathExpansionContext::from_home(captured_home.clone()),
+    });
+    assert!(
+        admitted.is_ok(),
+        "distinct captured bindings should admit: {admitted:?}"
+    );
+
+    let colliding = format!(
+        "[workspace.foo]\nrepo_path = \"~/x\"\n\
+         [workspace.bar]\nrepo_path = {:?}\n",
+        captured_home.join("x").to_string_lossy().as_ref(),
+    );
+    let rejected = admit_layers(LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes("base", false, colliding.as_bytes()),
+        profile: None,
+        env: &env,
+        overrides: &[],
+        paths: &PathExpansionContext::from_home(captured_home),
+    });
+    assert!(matches!(
+        rejected,
+        Err(ConfigAdmissionError::SemanticInvalid)
+    ));
+}
+
+#[test]
 fn ordinary_base_and_profile_workflow_layers_are_admitted() {
     let env = TestEnv::default();
     let base = SourceInput::bytes("base", false, b"[workflow]\npaused = true\n");
