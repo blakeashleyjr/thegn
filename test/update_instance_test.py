@@ -697,6 +697,22 @@ class DetectionTests(Base):
         got = ip.thegn_processes(dev_state, dev_bin, proc)
         self.assertEqual([(p.pid, p.kind, p.replaced) for p in got], [(11, "daemon", True), (12, "client", False)])
 
+    def test_instance_owned_state_dir_outranks_xdg_state_home(self):
+        ip = upd.instance_procs
+        dev_state, stable = Path("/d/state"), Path("/s/state")
+        proc = proc_tree(self.root, [
+            (31, stable, "/d/bin/thegn", b"thegn\0daemon\0"),
+            (32, dev_state, "/d/bin/thegn", b"thegn\0daemon\0"),
+        ])
+        # 31: XDG at dev, owned root at stable ⇒ stable's process, never dev's.
+        env31 = proc / "31" / "environ"
+        env31.write_bytes(b"XDG_STATE_HOME=/d/state\0THEGN_STATE_DIR=/s/state\0")
+        # 32: XDG at stable, owned root at dev ⇒ dev's process.
+        env32 = proc / "32" / "environ"
+        env32.write_bytes(b"XDG_STATE_HOME=/s/state\0THEGN_STATE_DIR=/d/state\0")
+        got = ip.thegn_processes(dev_state, Path("/d/bin/thegn"), proc)
+        self.assertEqual([p.pid for p in got], [32])
+
     def test_unset_state_counts_as_default_only_when_allowed(self):
         proc = proc_tree(self.root, [(21, None, "/s/thegn", b"thegn\0daemon\0"),
                                      (22, Path("/d/state"), "/s/thegn", b"thegn\0daemon\0")])

@@ -33,6 +33,8 @@ const OWNERS: &[(&str, &[&str])] = &[
             "thegn-svc",
             "thegn-proxy",
             "thegn-media",
+            // The native GUI transport; its manifest target-gates tokio off wasm.
+            "thegn-gui",
             // The graphical client's native transport (target-gated: not on wasm32).
             "thegn-client",
         ],
@@ -45,6 +47,11 @@ const OWNERS: &[(&str, &[&str])] = &[
     ("gix", &["thegn-svc"]),
     ("cpal", &["thegn-voice"]),
     ("whisper-rs", &["thegn-voice"]),
+    ("wgpu", &["thegn-gfx", "thegn-gui"]),
+    ("winit", &["thegn-gui"]),
+    ("cosmic-text", &["thegn-gfx"]),
+    // Browser transport only; the native transport has separate dependencies.
+    ("web-sys", &["thegn-client"]),
 ];
 
 /// Crates that must stay substrate-free entirely (beyond `OWNERS`): the
@@ -111,42 +118,108 @@ fn workspace_root() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// `(crate name, direct non-dev dependency names)` for every member.
+/// `(crate name, direct non-dev dependency names)` for root and GUI members.
 fn members() -> BTreeMap<String, Vec<String>> {
     let root = workspace_root();
-    let ws: toml::Value =
-        toml::from_str(&std::fs::read_to_string(root.join("Cargo.toml")).unwrap()).unwrap();
     let mut out = BTreeMap::new();
-    for m in ws["workspace"]["members"].as_array().unwrap() {
-        let dir = root.join(m.as_str().unwrap());
-        let manifest: toml::Value =
-            toml::from_str(&std::fs::read_to_string(dir.join("Cargo.toml")).unwrap()).unwrap();
-        let name = manifest["package"]["name"].as_str().unwrap().to_string();
-        let mut deps = Vec::new();
-        let mut take = |tbl: Option<&toml::Value>| {
-            if let Some(t) = tbl.and_then(|t| t.as_table()) {
-                for (k, v) in t {
-                    // `foo = { package = "bar" }` renames; use the real crate.
-                    let real = v
-                        .get("package")
-                        .and_then(|p| p.as_str())
-                        .unwrap_or(k)
-                        .to_string();
-                    deps.push(real);
+    for workspace in [root.clone(), root.join("gui")] {
+        let ws: toml::Value = toml::from_str(
+            &std::fs::read_to_string(workspace.join("Cargo.toml")).unwrap(),
+        )
+        .unwrap();
+        for member in ws["workspace"]["members"].as_array().unwrap() {
+            let dir = workspace.join(member.as_str().unwrap());
+            let manifest: toml::Value =
+                toml::from_str(&std::fs::read_to_string(dir.join("Cargo.toml")).unwrap())
+                    .unwrap();
+            let name = manifest["package"]["name"].as_str().unwrap().to_string();
+            let mut deps = Vec::new();
+            let mut take = |tbl: Option<&toml::Value>| {
+                if let Some(t) = tbl.and_then(|t| t.as_table()) {
+                    for (k, v) in t {
+                        // `foo = { package = "bar" }` renames; use the real crate.
+                        let real = v
+                            .get("package")
+                            .and_then(|p| p.as_str())
+                            .unwrap_or(k)
+                            .to_string();
+                        deps.push(real);
+                    }
+                }
+            };
+            take(manifest.get("dependencies"));
+            take(manifest.get("build-dependencies"));
+            if let Some(targets) = manifest.get("target").and_then(|t| t.as_table()) {
+                for (_, t) in targets {
+                    take(t.get("dependencies"));
+                    take(t.get("build-dependencies"));
                 }
             }
-        };
-        take(manifest.get("dependencies"));
-        take(manifest.get("build-dependencies"));
-        if let Some(targets) = manifest.get("target").and_then(|t| t.as_table()) {
-            for (_, t) in targets {
-                take(t.get("dependencies"));
-                take(t.get("build-dependencies"));
-            }
+            out.insert(name, deps);
         }
-        out.insert(name, deps);
     }
     out
+}
+
+fn shared_lock_version_mismatches(root_lock: &toml::Value, gui_lock: &toml::Value) -> Vec<String> {
+    let mut mismatches = Vec::new();
+    for name in ["serde", "serde_json", "tokio"] {
+        let versions = |lock: &toml::Value| {
+            lock["package"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|package| package["name"].as_str() == Some(name))
+                .filter_map(|package| package["version"].as_str())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let root_versions = versions(root_lock);
+        let gui_versions = versions(gui_lock);
+        if root_versions != gui_versions {
+            mismatches.push(format!(
+                "{name}: root lock {root_versions:?}, GUI lock {gui_versions:?}"
+            ));
+        }
+    }
+    mismatches
+}
+
+#[test]
+fn gui_lock_shared_dependencies_match_root_lock() {
+    let root = workspace_root();
+    let root_lock: toml::Value =
+        toml::from_str(&std::fs::read_to_string(root.join("Cargo.lock")).unwrap()).unwrap();
+    let gui_lock: toml::Value =
+        toml::from_str(&std::fs::read_to_string(root.join("gui/Cargo.lock")).unwrap()).unwrap();
+    let mismatches = shared_lock_version_mismatches(&root_lock, &gui_lock);
+    assert!(
+        mismatches.is_empty(),
+        "shared dependency versions must match across workspace locks: {}",
+        mismatches.join("; ")
+    );
+}
+
+#[test]
+fn shared_lock_version_mismatch_is_reported() {
+    let root_lock: toml::Value = toml::from_str(
+        "[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\n\
+         [[package]]\nname = \"serde_json\"\nversion = \"1.0.0\"\n\
+         [[package]]\nname = \"tokio\"\nversion = \"1.0.0\"",
+    )
+    .unwrap();
+    let gui_lock: toml::Value = toml::from_str(
+        "[[package]]\nname = \"serde\"\nversion = \"1.0.1\"\n\
+         [[package]]\nname = \"serde_json\"\nversion = \"1.0.0\"\n\
+         [[package]]\nname = \"tokio\"\nversion = \"1.0.0\"",
+    )
+    .unwrap();
+    assert_eq!(
+        shared_lock_version_mismatches(&root_lock, &gui_lock),
+        vec![String::from(
+            "serde: root lock [\"1.0.0\"], GUI lock [\"1.0.1\"]"
+        )]
+    );
 }
 
 /// The GUI workspace is deliberately excluded from the root workspace, so
@@ -222,6 +295,53 @@ fn gui_crates_depend_only_on_frontend_crates() {
         problems.is_empty(),
         "GUI crate boundary violations:\n{}",
         problems.join("\n")
+    );
+}
+
+#[test]
+fn gui_workspace_version_matches_root() {
+    let root = workspace_root();
+    let root_manifest: toml::Value =
+        toml::from_str(&std::fs::read_to_string(root.join("Cargo.toml")).unwrap()).unwrap();
+    let gui_manifest: toml::Value =
+        toml::from_str(&std::fs::read_to_string(root.join("gui/Cargo.toml")).unwrap()).unwrap();
+    assert_eq!(
+        gui_manifest["workspace"]["package"]["version"],
+        root_manifest["workspace"]["package"]["version"],
+        "owner decision 9: bump the GUI and root workspace versions together"
+    );
+}
+
+#[test]
+fn root_lock_has_no_gpu_or_windowing_crates() {
+    let lock = std::fs::read_to_string(workspace_root().join("Cargo.lock")).unwrap();
+    for forbidden in ["name = \"wgpu\"", "name = \"winit\"", "name = \"cosmic-text\""] {
+        assert!(
+            !lock.lines().any(|line| line == forbidden),
+            "{forbidden} belongs in gui/Cargo.lock only"
+        );
+    }
+    assert!(
+        !lock.lines().any(|line| line.starts_with("name = \"wgpu-")),
+        "wgpu helper crates belong in gui/Cargo.lock only"
+    );
+}
+
+#[test]
+fn gui_patch_mirrors_root_alacritty_patch() {
+    let root = workspace_root();
+    let root_manifest: toml::Value =
+        toml::from_str(&std::fs::read_to_string(root.join("Cargo.toml")).unwrap()).unwrap();
+    let gui_manifest: toml::Value =
+        toml::from_str(&std::fs::read_to_string(root.join("gui/Cargo.toml")).unwrap()).unwrap();
+    assert_eq!(
+        root_manifest["patch"]["crates-io"]["alacritty_terminal"]["path"].as_str(),
+        Some("vendor/alacritty_terminal")
+    );
+    assert_eq!(
+        gui_manifest["patch"]["crates-io"]["alacritty_terminal"]["path"].as_str(),
+        Some("../vendor/alacritty_terminal"),
+        "a root [patch] does not reach gui/"
     );
 }
 
@@ -356,6 +476,33 @@ fn proto_depends_only_on_wire_leaf_deps() {
         )),
         "thegn-proto normal dependencies must stay within the wire leaf set: {deps:?}"
     );
+}
+
+/// The Android client links `thegn-proto`, `thegn-term` and `thegn-client`
+/// (`just check-android`). `members()` reads every target table, so this walk
+/// is a superset of the `aarch64-linux-android` normal-dependency graph: no
+/// path from those crates, through any target table, may reach core, svc or host.
+#[test]
+fn android_crates_never_reach_core_svc_host() {
+    let members = members();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut stack: Vec<&str> = vec!["thegn-proto", "thegn-term", "thegn-client"];
+    while let Some(krate) = stack.pop() {
+        if !seen.insert(krate) {
+            continue;
+        }
+        // External crates are not workspace members; nothing to walk.
+        let Some(deps) = members.get(krate) else {
+            continue;
+        };
+        for dep in deps {
+            assert!(
+                !matches!(dep.as_str(), "thegn-core" | "thegn-svc" | "thegn-host"),
+                "{krate} depends on `{dep}`; the Android client crates must not reach core, svc or host"
+            );
+            stack.push(dep);
+        }
+    }
 }
 
 #[test]

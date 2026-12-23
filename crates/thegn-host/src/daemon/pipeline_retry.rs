@@ -653,13 +653,15 @@ async fn handle_exit_rows(
                     let artifact = row.artifact_path.clone().unwrap_or_default();
                     let id = row.id;
                     let session_id = info.id.clone();
+                    let epoch = svc.dispatch_epoch().map(str::to_owned);
                     let published = svc
                         .with_db(move |db| {
-                            db.compare_and_set_dispatch_retry_run(
+                            db.compare_and_set_dispatch_retry_run_in_epoch(
                                 id,
                                 AgentDispatchStatus::Spawning,
                                 &session_id,
                                 &artifact,
+                                epoch.as_deref(),
                             )
                         })
                         .await;

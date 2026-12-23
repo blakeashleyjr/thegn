@@ -2002,13 +2002,21 @@ pub struct UsageConfig {
     /// Show the statusbar badge. The badge is the always-on affordance; turn it
     /// off to keep the overlay and panel section without spending bar width.
     pub statusbar: bool,
+    /// Which Claude window drives the statusbar gauge: `"general"` selects
+    /// the all-model window, `"worst"` considers every window, and any other
+    /// value selects a window by its exact provider label.
+    pub statusbar_window: String,
+    /// Account label to pin for the statusbar gauge. Empty prefers the Claude
+    /// account matching the running profile name, then the first Claude account.
+    pub statusbar_account: String,
     /// Percent used at which a window turns amber.
     pub warn_percent: f32,
     /// Percent used at which a window turns red.
     pub crit_percent: f32,
     /// Scan the profile roots for additional credential homes, so several logins
     /// are tracked without configuring each one. `false` ⇒ only the harness's
-    /// own default home and explicit `[[usage.accounts]]` / `[[accounts]]`.
+    /// own default homes, explicit `[usage] codex_homes` and
+    /// `[[usage.accounts]]` / `[[accounts]]`.
     pub discover_profiles: bool,
     /// Aggregate token counts from the harnesses' local transcripts.
     ///
@@ -2033,6 +2041,10 @@ pub struct UsageConfig {
     /// when it contains the provider's auth marker, at the child itself or one
     /// level in (so both `<root>/work` and `<root>/work/.claude` are found).
     pub profile_roots: Vec<String>,
+    /// Extra Codex credential homes (`CODEX_HOME` directories) to track, `~`
+    /// expanded. Added to both `$CODEX_HOME` and `~/.codex` (each is tracked when
+    /// it exists); a home with no `auth.json` is reported as signed out.
+    pub codex_homes: Vec<String>,
     /// Extra credential homes to track, and overrides for discovered ones.
     /// See [`crate::usage::UsageAccount`].
     pub accounts: Vec<crate::usage::UsageAccount>,
@@ -2047,6 +2059,8 @@ impl Default for UsageConfig {
             allow_network: false,
             hidden: Vec::new(),
             statusbar: true,
+            statusbar_window: "general".into(),
+            statusbar_account: String::new(),
             warn_percent: crate::usage::DEFAULT_WARN_PERCENT,
             crit_percent: crate::usage::DEFAULT_CRIT_PERCENT,
             discover_profiles: true,
@@ -2056,6 +2070,7 @@ impl Default for UsageConfig {
             providers: vec!["codex".into(), "claude".into(), "antigravity".into()],
             // Claude Code's own multi-account convention. Harmless when absent.
             profile_roots: vec!["~/.claude-profiles".into()],
+            codex_homes: Vec::new(),
             accounts: Vec::new(),
             alerts: crate::usage::UsageAlertsConfig::default(),
         }
@@ -4018,10 +4033,6 @@ pub use crate::config_loc::LocConfig;
 pub use crate::config_pipeline::{OnBlocked, Pipeline, PipelineStage};
 pub use crate::config_presets::{Preset, PresetCommand, PresetMode};
 pub use crate::config_push::{PushConfig, PushInboxConfig, PushKind};
-pub use crate::config_workflow::{
-    Condition, Next, Step, Transition, Workflow, WorkflowConfig, WorkflowSelection,
-    WorkflowStepKind, Workflows,
-};
 
 pub use crate::config_calendar::{
     CalendarAccount, CalendarConfig, CalendarProviderKind, TimeFormat, WeekStart, WorldClock,
@@ -6037,17 +6048,13 @@ pub struct Config {
     /// `[jobs]` — the explicitly selected build/test runner (`thegn job run`):
     /// an `[env.<name>]` whose provider is `sprites` or `vercel`.
     pub jobs: JobsConfig,
-    /// `[pipeline]` — the declarative `[[pipeline.stages]]` org chart a
+    /// `[pipeline]` — the configured declarative `[[pipeline.stages]]` chart a
     /// supervising agent reads (`thegn config get pipeline --json`) to run a
     /// multi-stage pipeline. **Structure, not judgment**: thegn validates and
-    /// displays it and never advances a stage itself. Empty by default; its
-    /// workflow projection uses the shipped minimal chart when no stages exist.
+    /// displays it and never advances a stage itself. Empty by default, with no
+    /// stages configured.
     /// See [`crate::config_pipeline`].
     pub pipeline: Pipeline,
-    /// `[workflow]` selection policy and named `[workflows.<name>]` charts.
-    pub workflow: WorkflowConfig,
-    #[serde(serialize_with = "crate::config_workflow::serialize_user_workflows")]
-    pub workflows: Workflows,
     /// `[skills]` — embedded and configured agent recipes seeded into native
     /// per-project harness layouts. Discovery and path access are host-owned.
     pub skills: SkillsConfig,
@@ -6285,14 +6292,6 @@ impl Default for Config {
             autopilot: AutopilotConfig::default(),
             jobs: JobsConfig::default(),
             pipeline: Pipeline::default(),
-            workflow: WorkflowConfig {
-                default: Some("pipeline".to_string()),
-                ..WorkflowConfig::default()
-            },
-            workflows: std::collections::BTreeMap::from([(
-                "pipeline".to_string(),
-                crate::config_workflow::default_pipeline_workflow(),
-            )]),
             skills: SkillsConfig::default(),
             replay: ReplayConfig::default(),
             recording: RecordingConfig::default(),
@@ -7080,10 +7079,6 @@ pub(crate) fn apply_json_overlay(
     cfg: &mut Config,
     overlay: serde_json::Value,
 ) -> Result<(), String> {
-    let explicitly_overlays_pipeline_chart = overlay
-        .get("workflows")
-        .and_then(serde_json::Value::as_object)
-        .is_some_and(|workflows| workflows.contains_key("pipeline"));
     let explicit_model_credentials: Vec<String> = cfg
         .env
         .iter()
@@ -7098,9 +7093,6 @@ pub(crate) fn apply_json_overlay(
     let explicit = overlay.clone();
     deep_merge_json(&mut base, overlay);
     *cfg = serde_json::from_value(base).map_err(|e| e.to_string())?;
-    if !explicitly_overlays_pipeline_chart {
-        crate::config_workflow::install_pipeline_workflow(cfg);
-    }
     for name in explicit_model_credentials {
         if let Some(env) = cfg.env.get_mut(&name) {
             env.provider.mark_model_credentials_explicit();
@@ -7228,7 +7220,15 @@ impl Config {
             if let Ok(raw) = toml::from_str::<toml::Value>(&normalized.body) {
                 for key in crate::config_validate::LEGACY_KEYS {
                     if raw.get(key).is_some() {
-                        config_warn(&format!("[{key}] is no longer supported and is ignored"));
+                        // THE-4024: a static fact about the file, not worth a
+                        // line on every CLI invocation. `thegn config doctor`
+                        // lists it per file until the section is removed;
+                        // `THEGN_LOG=debug` shows it here.
+                        tracing::debug!(
+                            target: "thegn::config",
+                            "[{key}] is no longer supported and is ignored \
+                             (`thegn config doctor` lists it)"
+                        );
                     }
                 }
             }
@@ -7483,9 +7483,8 @@ impl Config {
             }
         }
 
-        let mut new_cfg: Config =
+        let new_cfg: Config =
             serde_json::from_value(tree).map_err(|e| format!("Type error on {}: {}", key, e))?;
-        crate::config_workflow::preserve_internal_pipeline(cfg, &mut new_cfg, &key);
         // Reject a typo'd LEAF key: serde silently drops an unknown struct field,
         // so the override would vanish without a word. Re-serialize and confirm
         // the path survived the round-trip. A known leaf (including an optional
@@ -7555,7 +7554,6 @@ impl Config {
     }
 
     fn post_process_inner(&mut self, emit_runtime_effects: bool, paths: &PathExpansionContext) {
-        crate::config_workflow::install_pipeline_workflow(self);
         if emit_runtime_effects {
             crate::config_drawer::warn_policy_issues(self);
         }
@@ -7676,7 +7674,6 @@ impl Config {
                 },
             ];
         }
-        crate::config_workflow::install_pipeline_workflow(self);
 
         if emit_runtime_effects {
             for diagnostic in crate::custom_cmd::validate_commands(&self.git_commands) {

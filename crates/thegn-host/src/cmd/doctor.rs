@@ -76,6 +76,198 @@ fn keyboard_remedy(in_tmux: bool) -> Vec<&'static str> {
     out
 }
 
+#[derive(Clone, Copy)]
+enum CopyTerminal {
+    Ghostty,
+    Kitty,
+    WezTerm,
+}
+
+fn copy_terminal(name: &str) -> Option<CopyTerminal> {
+    let name = name.to_ascii_lowercase();
+    if name.contains("ghostty") {
+        Some(CopyTerminal::Ghostty)
+    } else if name.contains("kitty") {
+        Some(CopyTerminal::Kitty)
+    } else if name.contains("wezterm") {
+        Some(CopyTerminal::WezTerm)
+    } else {
+        None
+    }
+}
+
+fn copy_binding_status(terminal: CopyTerminal) -> &'static str {
+    let text = std::fs::read_to_string(terminal_config_path(terminal)).unwrap_or_default();
+    match terminal {
+        CopyTerminal::Ghostty if ghostty_has_performable_copy_rebind(&text) => {
+            "performable copy binding found"
+        }
+        CopyTerminal::Ghostty => "default binding may consume the key; add performable: rebind",
+        CopyTerminal::Kitty if kitty_has_copy_or_noop(&text) => "copy_or_noop binding found",
+        CopyTerminal::Kitty => "copy binding not confirmed; use copy_or_noop",
+        CopyTerminal::WezTerm if wezterm_has_safe_copy_rebind(&text) => {
+            "conditional copy binding found"
+        }
+        CopyTerminal::WezTerm => {
+            "copy binding not confirmed; use a selection test and SendKey fallback"
+        }
+    }
+}
+
+fn ghostty_has_performable_copy_rebind(config: &str) -> bool {
+    config.lines().any(|line| {
+        let line = line.trim();
+        !line.starts_with('#')
+            && line.starts_with("keybind = performable:ctrl+shift+c=copy_to_clipboard")
+    })
+}
+
+fn kitty_has_copy_or_noop(config: &str) -> bool {
+    config.lines().any(|line| {
+        let line = line.trim();
+        !line.starts_with('#') && line.starts_with("map ctrl+shift+c copy_or_noop")
+    })
+}
+
+fn wezterm_has_safe_copy_rebind(config: &str) -> bool {
+    config.contains("key = 'c'")
+        && config.contains("mods = 'CTRL|SHIFT'")
+        && config.contains("action_callback")
+        && config.contains("CopyTo('Clipboard')")
+        && config.contains("get_selection_text_for_pane")
+        && config.contains("SendKey")
+}
+
+const WEZTERM_REPAIR: &str = concat!(
+    "-- thegn: copy selection, or pass Ctrl+Shift+C through when empty\n",
+    "config.keys = config.keys or {}\n",
+    "table.insert(config.keys, {\n",
+    "  key = 'c', mods = 'CTRL|SHIFT',\n",
+    "  action = wezterm.action_callback(function(window, pane)\n",
+    "    local selection = window:get_selection_text_for_pane(pane)\n",
+    "    if selection and selection ~= '' then\n",
+    "      window:perform_action(wezterm.action.CopyTo('Clipboard'), pane)\n",
+    "    else\n",
+    "      window:perform_action(wezterm.action.SendKey({ key = 'c', mods = 'CTRL|SHIFT' }), pane)\n",
+    "    end\n",
+    "  end),\n",
+    "})\n",
+    "config.bypass_mouse_reporting_modifiers = 'ALT'\n",
+);
+
+fn terminal_mouse_guidance(terminal: CopyTerminal) -> &'static [&'static str] {
+    match terminal {
+        CopyTerminal::Ghostty => &["Shift drag is passed through by XTSHIFTESCAPE."],
+        CopyTerminal::Kitty => {
+            &["remove kitty's grabbed Shift+left press mapping: mouse_map shift+left press grabbed"]
+        }
+        CopyTerminal::WezTerm => {
+            &["set bypass_mouse_reporting_modifiers = 'ALT' so Shift drag reaches the host"]
+        }
+    }
+}
+
+fn terminal_config_path(terminal: CopyTerminal) -> std::path::PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    match terminal {
+        CopyTerminal::Ghostty => config.join("ghostty/config"),
+        CopyTerminal::Kitty => config.join("kitty/kitty.conf"),
+        CopyTerminal::WezTerm => {
+            let xdg = config.join("wezterm/wezterm.lua");
+            if xdg.exists() {
+                xdg
+            } else {
+                home.join(".wezterm.lua")
+            }
+        }
+    }
+}
+
+fn fix_terminal_copy_binding(probe: Option<&thegn_core::termcaps::ProbeResult>) -> Result<()> {
+    let Some(terminal) = probe
+        .and_then(|probe| probe.terminal_name.as_deref())
+        .and_then(copy_terminal)
+    else {
+        anyhow::bail!("terminal probe did not identify Ghostty, kitty, or WezTerm");
+    };
+    let path = terminal_config_path(terminal);
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let (already_fixed, remedy) = match terminal {
+        CopyTerminal::Ghostty => (
+            ghostty_has_performable_copy_rebind(&existing),
+            "keybind = performable:ctrl+shift+c=copy_to_clipboard\n",
+        ),
+        CopyTerminal::Kitty => (
+            kitty_has_copy_or_noop(&existing)
+                && existing.contains("mouse_map shift+left press grabbed"),
+            "map ctrl+shift+c copy_or_noop\nmouse_map shift+left press grabbed\n",
+        ),
+        CopyTerminal::WezTerm => (wezterm_has_safe_copy_rebind(&existing), WEZTERM_REPAIR),
+    };
+    if already_fixed {
+        outln!(
+            "terminal copy binding already appears configured in {}",
+            path.display()
+        );
+        return Ok(());
+    }
+    outln!("Terminal repair for {}:\n{}", path.display(), remedy);
+    if !super::confirm("Append this terminal configuration repair?") {
+        outln!("terminal repair cancelled");
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if matches!(terminal, CopyTerminal::WezTerm) {
+        if !existing.trim().is_empty()
+            && (!existing.contains("local config") || !existing.contains("local wezterm"))
+        {
+            anyhow::bail!(
+                "WezTerm config does not expose the expected local config and wezterm values; add the shown binding manually"
+            );
+        }
+        let template = if existing.trim().is_empty() {
+            "local wezterm = require 'wezterm'\nlocal config = {}\n"
+        } else {
+            ""
+        };
+        let suffix = if existing.trim().is_empty() {
+            "return config\n"
+        } else {
+            ""
+        };
+        let insertion = existing.rfind("return config").unwrap_or(existing.len());
+        let updated = format!(
+            "{}{}{}{}{}",
+            template,
+            &existing[..insertion],
+            remedy,
+            &existing[insertion..],
+            suffix,
+        );
+        std::fs::write(&path, updated)?;
+        outln!("inserted terminal repair in {}", path.display());
+        return Ok(());
+    }
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        file.write_all(b"\n")?;
+    }
+    file.write_all(remedy.as_bytes())?;
+    outln!("appended terminal repair to {}", path.display());
+    Ok(())
+}
+
 /// The honest boundary class a named backend resolves to at `Local` placement,
 /// under the configured OCI runtime (`runsc`/`krun` raise it only for engines
 /// that accept `--runtime`).
@@ -1607,7 +1799,6 @@ fn remote_control_transport_json(cfg: &Config) -> serde_json::Value {
             "advertised_origin": policy.advertised_origin(policy.bind.port()),
             "http": policy.http_scheme(),
             "websocket": policy.websocket_scheme(),
-            "grpc": policy.grpc_scheme(),
             "scoped_tokens_required": true,
             "unsafe_opt_in": cfg.serve.unsafe_allow_plaintext_non_loopback,
         }),
@@ -1665,10 +1856,9 @@ fn control_surface_report(cfg: &Config) {
         );
     } else {
         outln!(
-            "  advertised    {} · WebSocket {} · gRPC {}",
+            "  advertised    {} · WebSocket {}",
             remote["advertised_origin"].as_str().unwrap_or("unknown"),
             remote["websocket"].as_str().unwrap_or("unknown"),
-            remote["grpc"].as_str().unwrap_or("unknown"),
         );
     }
 }
@@ -2936,10 +3126,7 @@ fn resolved_serve_ceiling_with_worktree(
     )
 }
 
-fn mcp_serve_scopes_lines_with_worktree(
-    cfg: &Config,
-    worktree: &std::path::Path,
-) -> Vec<String> {
+fn mcp_serve_scopes_lines_with_worktree(cfg: &Config, worktree: &std::path::Path) -> Vec<String> {
     let (eff, clamp) = resolved_serve_ceiling_with_worktree(cfg, worktree);
     let csv = eff.to_csv();
     vec![
@@ -4892,6 +5079,7 @@ pub fn run(
     json: bool,
     strict: bool,
     fix: bool,
+    fix_terminal: bool,
     full: bool,
     config_path: std::path::PathBuf,
     repo_context: Option<std::path::PathBuf>,
@@ -4974,6 +5162,9 @@ pub fn run(
     // contradict the compositor over ssh/tmux — the one case the probe exists for.
     let probe = crate::probe::probe_outer_terminal_cli();
     let probed = crate::run::resolve_termcaps_with_probe(cfg, probe.as_ref());
+    if fix_terminal {
+        fix_terminal_copy_binding(probe.as_ref())?;
+    }
 
     let show = |k: &str, v: Option<&String>| {
         outln!("  {k:<13} {}", v.map(String::as_str).unwrap_or("(unset)"));
@@ -5171,6 +5362,15 @@ pub fn run(
                 "  terminal      {}",
                 p.terminal_name.as_deref().unwrap_or("(unnamed)")
             );
+            if let Some(terminal) = p.terminal_name.as_deref().and_then(copy_terminal) {
+                outln!("  Ctrl+Shift+C  {}", copy_binding_status(terminal));
+                for line in terminal_mouse_guidance(terminal) {
+                    outln!("                {line}");
+                }
+                if !fix_terminal {
+                    outln!("                repair: thegn doctor --fix-terminal");
+                }
+            }
             outln!("  known-modern  {}", yn(p.modern));
         }
     }
@@ -11424,8 +11624,44 @@ mod tests {
             ("GITHUB_TOKEN", ""),
         ]);
         let cfg = Config::default();
-        assert!(run(&cfg, false, false, false, false, Config::path(), None, &[]).is_ok());
-        assert!(run(&cfg, true, false, false, false, Config::path(), None, &[]).is_ok());
+        assert!(
+            run(
+                &cfg,
+                false,
+                false,
+                false,
+                false,
+                false,
+                Config::path(),
+                None,
+                &[]
+            )
+            .is_ok()
+        );
+        assert!(
+            run(
+                &cfg,
+                true,
+                false,
+                false,
+                false,
+                false,
+                Config::path(),
+                None,
+                &[]
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn ghostty_copy_rebind_parser_requires_performable_prefix() {
+        assert!(!ghostty_has_performable_copy_rebind(
+            "keybind = ctrl+shift+c=copy_to_clipboard\n"
+        ));
+        assert!(ghostty_has_performable_copy_rebind(
+            "keybind = performable:ctrl+shift+c=copy_to_clipboard\n"
+        ));
     }
 
     /// THE-70. The three states must read differently — "unknown" in
@@ -11631,7 +11867,6 @@ mod tests {
         assert_eq!(safe["status"], "safe-loopback");
         assert_eq!(safe["http"], "http");
         assert_eq!(safe["websocket"], "ws");
-        assert_eq!(safe["grpc"], "grpc");
 
         let mut secure_cfg = Config::default();
         secure_cfg.serve.topology = thegn_core::config::ServeTopology::TlsTerminated;
@@ -11640,7 +11875,6 @@ mod tests {
         assert_eq!(secure["status"], "tls-terminated");
         assert_eq!(secure["http"], "https");
         assert_eq!(secure["websocket"], "wss");
-        assert_eq!(secure["grpc"], "grpcs");
 
         secure_cfg.serve.advertise_host.clear();
         let incomplete = remote_control_transport_json(&secure_cfg);

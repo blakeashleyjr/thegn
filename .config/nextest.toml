@@ -14,7 +14,7 @@ experimental = ["setup-scripts"]
 command = [
   "sh",
   "-c",
-  "{ find \"${TMPDIR:-/tmp}\" -maxdepth 1 -name 'thegn-nextest-state.*' -mmin +1440 -exec rm -rf {} + 2>/dev/null || true; }; d=$(mktemp -d \"${TMPDIR:-/tmp}/thegn-nextest-state.XXXXXX\") && printf 'XDG_STATE_HOME=%s\\nTHEGN_SANDBOX_BACKEND=none\\nRUST_MIN_STACK=8388608\\n' \"$d\" >> \"$NEXTEST_ENV\"",
+  "{ find \"${TMPDIR:-/tmp}\" -maxdepth 1 -name 'thegn-nextest-state.*' -mmin +1440 -exec rm -rf {} + 2>/dev/null || true; }; d=$(mktemp -d \"${TMPDIR:-/tmp}/thegn-nextest-state.XXXXXX\") && printf 'XDG_STATE_HOME=%s\\nTHEGN_STATE_DIR=%s\\nTHEGN_SANDBOX_BACKEND=none\\nRUST_MIN_STACK=8388608\\n' \"$d\" \"$d\" >> \"$NEXTEST_ENV\"",
 ]
 
 # RUST_MIN_STACK: debug-build clap parsing of the full `thegn` command tree

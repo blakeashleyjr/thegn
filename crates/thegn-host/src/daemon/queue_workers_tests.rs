@@ -364,3 +364,45 @@ fn sweep_candidates_are_local_registered_landed_rows_with_no_hold_or_pending_ret
     assert_eq!(picked[Path::new("/r1")][0].landed_at, 100);
     assert!(sweep_candidates(&[], registry, now).is_empty());
 }
+
+/// THE-4109: a reload that stops `on_landed` expiring keeps the daemon's sweep
+/// from collecting a landed worktree, and switching back resumes it.
+#[test]
+fn a_reload_to_off_stops_the_sweep_collecting_a_landed_worktree() {
+    let (state, root, feature) = queued_repo();
+    let mut expire = queue_config();
+    // No container runtime in the fixture: collect a plain local worktree.
+    expire.sandbox.enabled = false;
+    expire.merge_queue.organize_folders = true;
+    expire.merge_queue.on_landed = OnLanded::Expire;
+    expire.merge_queue.merged_ttl_secs = 3600;
+    let mut keep = expire.clone();
+    keep.merge_queue.on_landed = OnLanded::Off;
+    let svc = DaemonService::new_in_process(crate::daemon::in_process::InProcessSeed {
+        config: Arc::new(expire.clone()),
+        db: Arc::new(Mutex::new(Db::open_memory().unwrap())),
+        socket: state.root().join("ctl").join("c.sock"),
+        profile_root: state.root().join("profile"),
+    });
+    assert!(matches!(
+        run(&WorkerCtx::of(&svc), Job::Fold, &root),
+        Finished::Fold { landed: 1, .. }
+    ));
+    let aged_at = thegn_core::util::now() - 3601;
+    Db::open()
+        .unwrap()
+        .conn_for_test()
+        .execute(
+            "UPDATE merge_queue SET updated_at = ?1 WHERE worktree = ?2",
+            rusqlite::params![aged_at, feature.to_str().unwrap()],
+        )
+        .unwrap();
+
+    crate::daemon::view_config::apply(&svc, Arc::new(keep));
+    assert_eq!(sweep_due(&WorkerCtx::of(&svc)), 0);
+    assert!(feature.exists(), "the worktree survives after a reload");
+
+    crate::daemon::view_config::apply(&svc, Arc::new(expire));
+    assert_eq!(sweep_due(&WorkerCtx::of(&svc)), 1);
+    assert!(!feature.exists(), "expire collects it again");
+}

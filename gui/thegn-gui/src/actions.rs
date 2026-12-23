@@ -435,6 +435,9 @@ pub enum UiAction {
     OpenPipelineBoard,
     /// Open active shares and port forwards.
     OpenShares,
+    /// Open the plugin app gallery: the widget fixture, drawn and driven by
+    /// the app-view renderer.
+    OpenPluginGallery,
     /// Open the current pull request detail.
     OpenPr,
     /// Fetch remotes for the active worktree.
@@ -498,6 +501,7 @@ impl UiAction {
             Self::NewWorktree => "worktree thegn wt new",
             Self::OpenHelp => "help thegn help",
             Self::OpenSettings => "config thegn config",
+            Self::OpenPluginGallery => "plugin app view widgets preview",
             Self::SearchReplaceOpen => "search replace thegn search",
             _ => "",
         };
@@ -709,6 +713,7 @@ impl UiAction {
             Self::OpenCalendar => "Calendar and world clocks".into(),
             Self::OpenPipelineBoard => "Pipeline board".into(),
             Self::OpenShares => "Open shares panel".into(),
+            Self::OpenPluginGallery => "Plugin app gallery".into(),
             Self::OpenPr => "Pull request details".into(),
             Self::GitFetch => "Fetch git remotes".into(),
             Self::GitPull => "Pull current branch".into(),
@@ -986,6 +991,7 @@ pub fn id_table() -> Vec<(&'static str, UiAction)> {
         ("open-calendar", A::OpenCalendar),
         ("open-pipeline-board", A::OpenPipelineBoard),
         ("open-shares", A::OpenShares),
+        ("gui-plugin-gallery", A::OpenPluginGallery),
         ("gui-open-pr", A::OpenPr),
         ("git-fetch", A::GitFetch),
         ("git-pull", A::GitPull),

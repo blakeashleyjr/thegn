@@ -5,6 +5,9 @@ A separate cargo workspace (excluded from the root one, with its own
 TUI's build or `just ci`. Spec: `openspec/changes/add-native-client/design.md`,
 "The UI layer" and "Performance contract".
 
+Its workspace version follows the root workspace version; `just lint` checks
+that `gui/Cargo.lock` resolves cleanly with `just gui-lock-check`.
+
 | crate       | what                                                                                                                                                                                                                                                                                                                                                                                        |
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `thegn-gfx` | renderer library: device/surface/offscreen setup, glyph atlas (grows, then evicts), four WGSL pipelines (free + 16-byte cell instances), retained `Scene`, `TextSystem` (cosmic-text), terminal `GridRenderer` (procedural box drawing, attributes, highlights, row ring), animation clock, frame pacing policy, frame-stats recorder, optional software renderer. No windowing dependency. |
@@ -371,7 +374,8 @@ bindings grouped by context for the palette / a future F1 overlay.
 | leader < / leader >                                                           | narrow / widen the sidebar                                                                                        |
 | Shift+PageUp/PageDown · wheel / touchpad                                      | local scrollback (see the wheel rules below)                                                                      |
 | Ctrl+Shift+V · Shift+Insert · Cmd+V · leader v                                | paste (bracketed when the program asked; interactive panes only)                                                  |
-| Ctrl+Shift+C · Cmd+C · leader c                                               | copy the selection (`copy-selection`); never reaches the program as ^C                                            |
+| Ctrl+Shift+C · Cmd+C · leader c                                               | copy the selection (`gui-copy-selection`); never reaches the program as ^C                                        |
+| Ctrl+Alt+C                                                                    | copy the focused pane's visible screen, selection or not (`copy-pane`)                                            |
 | Ctrl+Shift+S · Ctrl+Alt+/ · Cmd+F · leader /                                  | search the pane (`search-pane`): Enter / Shift+Enter next / previous, Esc closes and restores the scroll position |
 | Ctrl+Shift+Home / End                                                         | scroll to the oldest line / the live tail                                                                         |
 | Ctrl+Shift+= / - / 0 · Ctrl+= / - / 0 (observer, sidebar) · leader = / \_ / 0 | terminal font zoom in / out / reset                                                                               |

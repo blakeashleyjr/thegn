@@ -66,7 +66,7 @@ media-select-playlist	HostOnly	-
 media-shuffle-toggle	Local	-
 media-volume-down	Local	-
 media-volume-up	Local	-
-merge-drain	CatalogMissing	merge.drain
+merge-drain	Catalog	merge.drain
 mode-emacs	Local	-
 mode-normal	Local	-
 mode-vim-insert	Local	-
@@ -178,5 +178,5 @@ voice-toggle	HostOnly	-
 warm-pool-decrement	Catalog	pool.target_adjust
 warm-pool-increment	Catalog	pool.target_adjust
 yazi	Session	SetDrawer
-zone-assign	CatalogMissing	zones.assign
+zone-assign	Catalog	zones.assign
 zoom	Session	SetGrow

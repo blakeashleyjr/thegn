@@ -21,6 +21,36 @@ An oversized copy request SHALL supersede pending and in-flight native
 clipboard work, and its refusal SHALL remain the reported outcome if older
 work completes afterward.
 
+When the compositor enables mouse reporting, it SHALL enable XTSHIFTESCAPE so
+terminals that support the mode, including Ghostty, pass Shift-modified mouse
+events to host selection handling. It SHALL reset XTSHIFTESCAPE during normal
+and panic teardown. Kitty and WezTerm require their respective mouse reporting
+configuration to pass Shift-drag through: grabbed Shift+left mouse mappings in
+kitty and a non-Shift `bypass_mouse_reporting_modifiers` value in WezTerm. A
+Shift drag over a mouse-reporting pane SHALL select pane text instead of being
+forwarded to the pane application when the outer terminal passes the gesture
+through.
+
+#### Scenario: Shift drag selects text in a mouse-aware pane
+
+- **WHEN** the user Shift-drags inside a pane whose application requested mouse
+  reporting and the outer terminal supports or is configured to pass the
+  gesture through
+- **THEN** the host creates or extends its pane text selection
+
+#### Scenario: Shift escape mode is restored at exit
+
+- **WHEN** the compositor starts and later exits, including through panic
+  restoration
+- **THEN** it emits `CSI > 1 s` on startup and `CSI > 0 s` on teardown
+
+#### Scenario: Repair terminal copy binding after confirmation
+
+- **WHEN** doctor identifies Ghostty, kitty, or WezTerm and the user confirms
+  `thegn doctor --fix-terminal`
+- **THEN** it appends a binding that copies a terminal selection and passes
+  Ctrl+Shift+C through when the terminal selection is empty
+
 #### Scenario: Copy a selected range with a key binding
 
 - **WHEN** the user selects text in the focused pane and invokes `copy-selection`
