@@ -1368,7 +1368,17 @@ when exactly one configured VPS/Fly environment can own that name. Endpoint,
 managed SSH custody, and the host-key pin MUST use the selected environment's
 provider authority, account, and controller identity. Secrets MUST NOT appear
 on any command line (host or remote); provisioning env rides the ssh
-transport's stdin.
+transport's stdin. Strict config admission SHALL validate a configured
+`api_base` for Hetzner and DigitalOcean: it MUST use `https` unless its host
+is loopback (`localhost`, `127.0.0.0/8`, or `[::1]`); an empty endpoint
+selects the provider default and SHALL be accepted.
+
+#### Scenario: A VPS env configures a remote plain-HTTP endpoint
+
+- **WHEN** a Hetzner or DigitalOcean env sets `api_base = "http://api.example.com/v1"`
+- **THEN** strict validation rejects the config before provider dispatch
+- **AND** a loopback `http://127.0.0.1:8080` or `https://api.example.com/v1`
+  endpoint, or an empty endpoint, is accepted
 
 #### Scenario: Provisioning a VPS env yields an interactive pane
 
@@ -1774,7 +1784,17 @@ Fly CLI (`flyctl`) is required; secrets MUST NOT appear on any command line.
 A 409 or 422 from app creation SHALL require a confirming app GET before
 provisioning proceeds. A confirmed 404 permits local intent and custody
 retirement; an inconclusive GET SHALL preserve both records for reconciliation
-and stop before IPv4 allocation.
+and stop before IPv4 allocation. Strict config admission SHALL validate
+configured `api_base` and `graphql_url` for Fly: each MUST use `https` unless
+its host is loopback (`localhost`, `127.0.0.0/8`, or `[::1]`); an empty
+endpoint selects the provider default and SHALL be accepted.
+
+#### Scenario: A Fly env configures a remote plain-HTTP endpoint
+
+- **WHEN** a Fly env sets `api_base` or `graphql_url` to `http://api.example.com/v1`
+- **THEN** strict validation rejects the config before provider dispatch
+- **AND** a loopback `http://127.0.0.1:8080` or `https://api.example.com/v1`
+  endpoint, or an empty endpoint, is accepted
 
 #### Scenario: Provisioning a Fly env yields an interactive pane over ssh
 
