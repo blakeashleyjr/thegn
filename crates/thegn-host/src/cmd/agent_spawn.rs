@@ -1339,10 +1339,10 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                 thegn_core::msg::info(&format!(
                     "agent run: quota limit on backend {current}; retrying once on {next_backend}"
                 ));
-                let retry_open = crate::cmd::session::open_plain(
+                let mut launcher = ClientRetryLauncher {
                     cfg,
-                    &client,
-                    crate::cmd::session::PlainOpen {
+                    client: &client,
+                    open: Some(crate::cmd::session::PlainOpen {
                         agent: Some(agent.clone()),
                         backend: Some(next_backend.clone()),
                         stage: None,
@@ -1354,49 +1354,18 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                         track: None,
                         permissions: Vec::new(),
                         widen_permissions: false,
-                    },
-                )
-                .await;
-                let (retry_info, _) = match retry_open {
-                    Ok(opened) => opened,
-                    Err(error) => {
-                        if let Some(run) = reserved {
-                            release_quota_retry(run, &next_backend).await;
-                        }
-                        return emit_wait_failure(json, &error);
-                    }
+                    }),
                 };
-                if let Some(run) = reserved {
-                    let row = run.id;
-                    let session = retry_info.id.clone();
-                    let published =
-                        with_blocking_db(move |db| publish_quota_retry(db, row, &session)).await;
-                    if !matches!(published, Ok(true)) {
-                        // The retry session has no roster ownership: stop it.
-                        if let Err(error) = client.kill(&retry_info.id).await {
-                            tracing::warn!(%error, session = %retry_info.id, "could not stop the unpublished quota retry session");
-                        }
-                        let error = match published {
-                            Err(error) => {
-                                release_quota_retry(run, &next_backend).await;
-                                error.context(format!(
-                                    "dispatch {row} could not be published to the quota retry session"
-                                ))
-                            }
-                            Ok(_) => anyhow::anyhow!(
-                                "dispatch {row} changed while the quota retry was opening; the retry session was stopped"
-                            ),
-                        };
-                        return emit_wait_failure(json, &error);
-                    }
-                    tracked_session = retry_info.id.clone();
-                    match with_blocking_db(move |db| db.dispatch_run_ref(row)).await {
-                        Ok(run) => dispatch_run = run,
-                        Err(error) => {
-                            tracing::warn!(%error, row, "could not re-read the dispatch run after the quota retry");
-                        }
-                    }
+                let retry = match start_quota_retry(&mut launcher, reserved, &next_backend).await
+                {
+                    Ok(retry) => retry,
+                    Err(error) => return emit_wait_failure(json, &error),
+                };
+                tracked_session = retry.tracked_session;
+                if retry.dispatch_run.is_some() {
+                    dispatch_run = retry.dispatch_run;
                 }
+                let retry_info = retry.info;
                 info = retry_info;
                 backend = Some(next_backend);
                 provider_sandbox = provider_sandbox_summary(&info);
@@ -1770,6 +1739,16 @@ pub(crate) fn close_tracked_row(
         Some(&tracked_exit_note(code)),
     )?;
     Ok(if closed {
+        // Persist the exit this run observed against the exact run it closed,
+        // so `agent result --row` can still recover it once the daemon's
+        // tombstone is gone (a fast retry may have exited before anything
+        // else stamped it). The stamp is fenced on session and generation: a
+        // replacement published since matches nothing and keeps its own
+        // evidence. The row is already closed, so a stamp failure only costs
+        // that recovery and never the verdict.
+        if let Err(error) = db.stamp_dispatch_exit(&run, code.map(i64::from)) {
+            tracing::warn!(%error, row, "could not persist the observed exit on the closed dispatch row");
+        }
         TrackedClose::Closed(target)
     } else {
         TrackedClose::Kept(kept_status(db, row)?)
@@ -1777,10 +1756,16 @@ pub(crate) fn close_tracked_row(
 }
 
 /// Reserve a tracked row for an `agent run --wait` quota retry, fenced on the
-/// first run: `running` → `spawning` (THE-4115). The reaper's running pass
-/// skips `spawning` rows, so the first session's exit cannot classify the row
-/// while the retry opens. `None` when the row is missing, was republished to
-/// another session, or its status moved (a newer verdict). Blocking.
+/// first run (THE-4115): `running` → `spawning`, with the dead session and its
+/// exit evidence cleared and the next `run_gen` taken in the same write. The
+/// reaper's running pass skips `spawning` rows, `dispatch wait --row` and
+/// `agent result --row` find no session to follow, and the daemon holds an
+/// exit that races the publication back instead of attributing it to the dead
+/// run. Returns the reservation's run reference — the only fence the
+/// publication (`Db::publish_dispatch_reserved_run`) and `settle_quota_retry`
+/// accept. `None` when the row is missing, was
+/// republished to another session, or its status moved (a newer verdict).
+/// Blocking.
 pub(crate) fn reserve_quota_retry(
     db: &Db,
     row: i64,
@@ -1792,29 +1777,9 @@ pub(crate) fn reserve_quota_retry(
     if run.session_id.as_str() != first_session {
         return Ok(None);
     }
-    let reserved = db.compare_and_set_dispatch_status_run(
+    db.reserve_dispatch_run_for_retry(
         &run,
-        AgentDispatchStatus::Running,
-        AgentDispatchStatus::Spawning,
-        Some("agent run --wait: quota limit; retrying on another backend"),
-    )?;
-    Ok(reserved.then_some(run))
-}
-
-/// Publish the retry session on a reserved row: `spawning` → `running`, the
-/// new session id, `run_gen + 1` and a cleared exit stamp — the same
-/// publication a transport-retry relaunch uses. `false` when the reservation
-/// was taken away meanwhile. Blocking.
-pub(crate) fn publish_quota_retry(db: &Db, row: i64, retry_session: &str) -> Result<bool> {
-    let artifact = db
-        .get_dispatch(row)?
-        .and_then(|dispatch| dispatch.artifact_path)
-        .unwrap_or_default();
-    db.compare_and_set_dispatch_retry_run(
-        row,
-        AgentDispatchStatus::Spawning,
-        retry_session,
-        &artifact,
+        "agent run --wait: quota limit; retrying on another backend",
     )
 }
 
@@ -1831,11 +1796,144 @@ pub(crate) fn settle_quota_retry(db: &Db, run: &DispatchRunRef, note: &str) -> R
 
 /// [`settle_quota_retry`] off the async task, best effort: the caller is
 /// already reporting the failure that stopped the retry.
-async fn release_quota_retry(run: DispatchRunRef, next_backend: &str) {
+async fn release_quota_retry(run: DispatchRunRef, note: String) {
     let row = run.id;
-    let note = format!("agent run --wait: quota retry on {next_backend} could not start");
     if let Err(error) = with_blocking_db(move |db| settle_quota_retry(db, &run, &note)).await {
         tracing::warn!(%error, row, "could not settle the dispatch row after a failed quota retry");
+    }
+}
+
+/// The three daemon interactions of a quota retry's open, behind a seam so the
+/// reserve → open → publish orchestration can be driven without a daemon.
+trait QuotaRetryLauncher {
+    /// Open the replacement session; returns the daemon's identity for it.
+    async fn open(&mut self) -> Result<thegn_svc::control::SessionInfo>;
+    /// Confirm the daemon lists the opened session.
+    async fn confirm(&mut self, session: &str) -> Result<()>;
+    /// Stop a session this retry opened but could not publish.
+    async fn kill(&mut self, session: &str) -> Result<()>;
+}
+
+/// The daemon-backed launcher `agent run` uses.
+struct ClientRetryLauncher<'a> {
+    cfg: &'a Config,
+    client: &'a ControlClient,
+    open: Option<crate::cmd::session::PlainOpen<'static>>,
+}
+
+impl QuotaRetryLauncher for ClientRetryLauncher<'_> {
+    async fn open(&mut self) -> Result<thegn_svc::control::SessionInfo> {
+        let open = self
+            .open
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("the quota retry was already opened"))?;
+        crate::cmd::session::open_plain_unconfirmed(self.cfg, self.client, open).await
+    }
+
+    async fn confirm(&mut self, session: &str) -> Result<()> {
+        crate::cmd::session::confirm_opened(self.client, session).await
+    }
+
+    async fn kill(&mut self, session: &str) -> Result<()> {
+        self.client.kill(session).await
+    }
+}
+
+/// A started quota retry: the replacement session and, for a tracked row, the
+/// exact run published for it.
+struct QuotaRetryRun {
+    info: thegn_svc::control::SessionInfo,
+    /// The session the row's close follows (the replacement, never the dead
+    /// first session).
+    tracked_session: String,
+    /// The published run, as returned by the publication itself; `None` for
+    /// an untracked run.
+    dispatch_run: Option<DispatchRunRef>,
+}
+
+/// Open the quota retry's replacement session and publish it on the reserved
+/// row the moment the daemon returns its identity, before the roster
+/// confirmation. A failed open settles the reservation; a publication that
+/// loses (the reservation moved, or the write failed) stops the replacement
+/// and reports what the teardown actually did, leaving the session id on the
+/// row's notes when the teardown fails so it can be recovered. A confirmation
+/// failure after a successful publication keeps the tracked identity and
+/// names the session in the error.
+async fn start_quota_retry<L: QuotaRetryLauncher>(
+    launcher: &mut L,
+    reserved: Option<DispatchRunRef>,
+    next_backend: &str,
+) -> Result<QuotaRetryRun> {
+    let info = match launcher.open().await {
+        Ok(info) => info,
+        Err(error) => {
+            if let Some(run) = reserved {
+                let note =
+                    format!("agent run --wait: quota retry on {next_backend} could not start");
+                release_quota_retry(run, note).await;
+            }
+            return Err(error);
+        }
+    };
+    let mut dispatch_run = None;
+    if let Some(reserved) = reserved {
+        let (fence, session) = (reserved.clone(), info.id.clone());
+        let published =
+            with_blocking_db(move |db| db.publish_dispatch_reserved_run(&fence, &session)).await;
+        match published {
+            Ok(Some(run)) => dispatch_run = Some(run),
+            lost => return Err(abandon_quota_retry(launcher, &reserved, &info.id, lost).await),
+        }
+    }
+    launcher.confirm(&info.id).await?;
+    Ok(QuotaRetryRun {
+        tracked_session: info.id.clone(),
+        info,
+        dispatch_run,
+    })
+}
+
+/// The publication lost: stop the replacement session, record the outcome on
+/// the row and build the error naming what happened to the session.
+async fn abandon_quota_retry<L: QuotaRetryLauncher>(
+    launcher: &mut L,
+    reserved: &DispatchRunRef,
+    session: &str,
+    lost: Result<Option<DispatchRunRef>>,
+) -> anyhow::Error {
+    let row = reserved.id;
+    let shown = display_cell(session);
+    let teardown = match launcher.kill(session).await {
+        Ok(()) => format!("the retry session {shown} was stopped"),
+        Err(error) => {
+            tracing::warn!(%error, session = %shown, "could not stop the unpublished quota retry session");
+            format!(
+                "stopping the retry session {shown} failed ({error:#}); it may still be running: \
+                 stop it with `thegn session close {shown}`"
+            )
+        }
+    };
+    let note = format!("agent run --wait: quota retry session could not be published; {teardown}");
+    let (fence, text) = (reserved.clone(), note);
+    let recorded = with_blocking_db(move |db| {
+        // A reservation we still own is closed failed; a row that moved keeps
+        // its own state and only gains the note.
+        if !settle_quota_retry(db, &fence, &text)? {
+            db.append_dispatch_note(fence.id, &text)?;
+        }
+        Ok(())
+    })
+    .await;
+    if let Err(error) = recorded {
+        tracing::warn!(%error, row, "could not record the abandoned quota retry on the dispatch row");
+    }
+    match lost {
+        Err(error) => error.context(format!(
+            "dispatch {row} could not be published to the quota retry session; {teardown}"
+        )),
+        Ok(_) => anyhow::anyhow!(
+            "dispatch {row} changed while the quota retry was opening; {teardown}"
+        ),
     }
 }
 
@@ -2226,18 +2324,66 @@ async fn first_output(client: &ControlClient, session: &str) -> Result<Vec<u8>, 
     }
 }
 
+/// The session and run `agent result --row` follows: whatever the row
+/// currently names. A row with no session (a reservation whose launch is still
+/// opening) has nothing to follow yet. Blocking (roster read).
+fn row_result_target(db: &Db, row: i64) -> Result<(String, DispatchRunRef)> {
+    let run = db
+        .dispatch_run_ref(row)?
+        .ok_or_else(|| anyhow::anyhow!("no dispatch row {row}"))?;
+    if run.session_id.is_empty() {
+        anyhow::bail!("dispatch {row} has no session");
+    }
+    Ok((run.session_id.clone(), run))
+}
+
+/// Fold the tracked row's durable evidence into a roster `status`: while the
+/// row still names `run` and `session`, its exit stamp outranks the roster
+/// (the daemon's tombstone may be gone). `None` evidence when the row moved to
+/// another run. Blocking (roster read).
+fn dispatch_run_evidence(
+    db: &Db,
+    run: &DispatchRunRef,
+    session: &str,
+    status: ResultStatus,
+) -> Result<(ResultStatus, Option<serde_json::Value>)> {
+    let current_run = db.dispatch_run_ref(run.id)?;
+    let dispatch = db.get_dispatch(run.id)?;
+    if current_run.as_ref() != Some(run)
+        || !dispatch
+            .as_ref()
+            .is_some_and(|dispatch| dispatch.session_id.as_deref() == Some(session))
+    {
+        return Ok((status, None));
+    }
+    let mut status = status;
+    if let Some(dispatch) = dispatch.as_ref()
+        && dispatch.exited_at_ms.is_some()
+    {
+        status =
+            ResultStatus::Exited(dispatch.exit_code.and_then(|code| i32::try_from(code).ok()));
+    }
+    Ok((
+        status,
+        Some(serde_json::json!({
+            "row": run.id,
+            "issue": run.issue_id,
+            "session": run.session_id,
+            "run_generation": run.run_gen,
+            "status": dispatch.as_ref().map(|row| row.status.as_str()),
+            "exit_code": dispatch.as_ref().and_then(|row| row.exit_code),
+            "exited_at_ms": dispatch.as_ref().and_then(|row| row.exited_at_ms),
+        })),
+    ))
+}
+
 async fn result_async(cfg: &Config, args: ResultArgs) -> Result<i32> {
     let ResultArgs { row, session, json } = args;
     let db = Db::open()?;
     let (session, tracked_run) = match (row, session) {
         (Some(row), _) => {
-            let run = db
-                .dispatch_run_ref(row)?
-                .ok_or_else(|| anyhow::anyhow!("no dispatch row {row}"))?;
-            if run.session_id.is_empty() {
-                anyhow::bail!("dispatch {row} has no session");
-            }
-            (run.session_id.clone(), Some(run))
+            let (session, run) = row_result_target(&db, row)?;
+            (session, Some(run))
         }
         (None, Some(session)) => {
             let matching = db
@@ -2271,35 +2417,13 @@ async fn result_async(cfg: &Config, args: ResultArgs) -> Result<i32> {
             Some(format!("daemon roster lookup failed: {error:#}")),
         ),
     };
-    let dispatch_evidence = if let Some(run) = tracked_run.as_ref() {
-        let current_run = db.dispatch_run_ref(run.id)?;
-        let dispatch = db.get_dispatch(run.id)?;
-        if current_run.as_ref() == Some(run)
-            && dispatch
-                .as_ref()
-                .is_some_and(|dispatch| dispatch.session_id.as_deref() == Some(session.as_str()))
-        {
-            if let Some(dispatch) = dispatch.as_ref()
-                && dispatch.exited_at_ms.is_some()
-            {
-                status = ResultStatus::Exited(
-                    dispatch.exit_code.and_then(|code| i32::try_from(code).ok()),
-                );
-            }
-            Some(serde_json::json!({
-                "row": run.id,
-                "issue": run.issue_id,
-                "session": run.session_id,
-                "run_generation": run.run_gen,
-                "status": dispatch.as_ref().map(|row| row.status.as_str()),
-                "exit_code": dispatch.as_ref().and_then(|row| row.exit_code),
-                "exited_at_ms": dispatch.as_ref().and_then(|row| row.exited_at_ms),
-            }))
-        } else {
-            None
+    let dispatch_evidence = match tracked_run.as_ref() {
+        Some(run) => {
+            let (resolved, evidence) = dispatch_run_evidence(&db, run, &session, status)?;
+            status = resolved;
+            evidence
         }
-    } else {
-        None
+        None => None,
     };
     let (tail, tail_note) = if status == ResultStatus::Unknown {
         (
@@ -2454,17 +2578,18 @@ fn exited_session_observation(
 #[cfg(test)]
 mod tests {
     use super::{
-        CliCheck, DEFAULT_TIMEOUT_SECS, EnvChoice, PIPELINE_ENV, PROGRESS_EVERY, ResultStatus,
-        TAIL_BYTES, TAIL_LINES, TailRing, TrackedClose, WaitStatus, add_pane_refusal_json,
-        agent_program, cli_check_argv, cli_check_outcome, cli_missing_warning, close_result,
-        close_tracked_row, credential_refusal, credential_refusal_blocking,
-        effective_agent_program, emit_wait_failure, env_choice, exit_hint,
-        exited_session_observation, fallback_json, local_fallback_env, model_credentials_required,
-        other_live_sessions, output_tail, pane_refused_outcome, pin_env_for_run, process_exit_code,
-        progress_line, project_wait_result_warning, provider_sandbox_summary, publish_quota_retry,
-        pull_completed_for_stop, pull_result, quota_retry_gate, refusal_evidence,
-        remembered_consent, reserve_quota_retry, resolve_row_session, run_harness,
-        sandbox_launch_warning, settle_quota_retry, should_stop_after_run, ssh_cli_preflight_error,
+        CliCheck, DEFAULT_TIMEOUT_SECS, EnvChoice, PIPELINE_ENV, PROGRESS_EVERY, QuotaRetryLauncher,
+        ResultStatus, TAIL_BYTES, TAIL_LINES, TailRing, TrackedClose, WaitStatus,
+        add_pane_refusal_json, agent_program, cli_check_argv, cli_check_outcome,
+        cli_missing_warning, close_result, close_tracked_row, credential_refusal,
+        credential_refusal_blocking, dispatch_run_evidence, effective_agent_program,
+        emit_wait_failure, env_choice, exit_hint, exited_session_observation, fallback_json,
+        local_fallback_env, model_credentials_required, other_live_sessions, output_tail,
+        pane_refused_outcome, pin_env_for_run, process_exit_code, progress_line,
+        project_wait_result_warning, provider_sandbox_summary, pull_completed_for_stop, pull_result,
+        quota_retry_gate, refusal_evidence, remembered_consent, reserve_quota_retry,
+        resolve_row_session, row_result_target, run_harness, sandbox_launch_warning,
+        settle_quota_retry, should_stop_after_run, ssh_cli_preflight_error, start_quota_retry,
         status_from_sessions, stop_result, strip_ansi, tail_lines, tracked_exit_status,
         wait_deadline, wait_failure_json,
     };
@@ -4255,26 +4380,147 @@ mod tests {
         assert_eq!(read.status, AgentDispatchStatus::Running);
     }
 
-    #[test]
-    fn quota_retry_rebinds_the_tracked_row_to_the_retry_session() {
+    /// A daemon-free [`QuotaRetryLauncher`]: while its open is "in flight" it
+    /// performs the row lookups an observer would, so a test sees what the row
+    /// advertises during the replacement open.
+    struct FakeRetryLauncher {
+        row: i64,
+        session: &'static str,
+        open_fails: bool,
+        confirm_fails: bool,
+        kill_fails: bool,
+        during_open: Option<Box<dyn FnOnce()>>,
+        killed: Vec<String>,
+        pending_checked: bool,
+    }
+
+    impl FakeRetryLauncher {
+        fn new(row: i64, session: &'static str) -> Self {
+            Self {
+                row,
+                session,
+                open_fails: false,
+                confirm_fails: false,
+                kill_fails: false,
+                during_open: None,
+                killed: Vec::new(),
+                pending_checked: false,
+            }
+        }
+    }
+
+    impl QuotaRetryLauncher for FakeRetryLauncher {
+        async fn open(&mut self) -> anyhow::Result<thegn_svc::control::SessionInfo> {
+            use thegn_core::pipeline_run::{WaitSelectError, wait_candidates};
+            use thegn_core::store::NotificationStore;
+            let db = Db::open()?;
+            let pending = row_result_target(&db, self.row)
+                .expect_err("a reserved row has no session to follow");
+            assert_eq!(
+                format!("{pending:#}"),
+                format!("dispatch {} has no session", self.row)
+            );
+            let rows = db.list_dispatches()?;
+            match wait_candidates(&rows, Some(self.row)) {
+                Err(error) => assert_eq!(error, WaitSelectError::NoSession(self.row)),
+                Ok(_) => panic!("a reserved row must not be a wait target"),
+            }
+            self.pending_checked = true;
+            if let Some(hook) = self.during_open.take() {
+                hook();
+            }
+            if self.open_fails {
+                anyhow::bail!("daemon refused the open");
+            }
+            Ok(thegn_svc::control::SessionInfo {
+                id: self.session.to_string(),
+                ..Default::default()
+            })
+        }
+
+        async fn confirm(&mut self, session: &str) -> anyhow::Result<()> {
+            if self.confirm_fails {
+                anyhow::bail!("the daemon does not list session {session}");
+            }
+            Ok(())
+        }
+
+        async fn kill(&mut self, session: &str) -> anyhow::Result<()> {
+            self.killed.push(session.to_string());
+            if self.kill_fails {
+                anyhow::bail!("daemon unreachable");
+            }
+            Ok(())
+        }
+    }
+
+    /// An isolated state db with a running tracked row bound to `session-1`
+    /// whose exit the daemon already stamped as a quota failure (exit 1).
+    fn quota_exited_row() -> (Db, i64, thegn_core::issue::DispatchRunRef) {
+        use thegn_core::issue::ExitStamp;
+        let db = Db::open().expect("db");
+        let row = running_tracked_row(&db, "session-1");
+        let first = db.dispatch_run_ref(row).expect("run").expect("row");
+        assert_eq!(
+            db.stamp_dispatch_exit(&first, Some(1)).expect("stamp"),
+            ExitStamp::Stamped
+        );
+        (db, row, first)
+    }
+
+    /// What `agent result --row` reports for `row` when the daemon only still
+    /// lists the first session's tombstone.
+    fn row_result(db: &Db, row: i64) -> (String, ResultStatus, Option<serde_json::Value>) {
+        let tombstone = thegn_svc::control::SessionInfo {
+            id: "session-1".to_string(),
+            exited_at_ms: Some(1),
+            exit_code: Some(1),
+            ..Default::default()
+        };
+        let (session, run) = row_result_target(db, row).expect("row target");
+        let roster = status_from_sessions(&[tombstone], &session);
+        let (status, evidence) =
+            dispatch_run_evidence(db, &run, &session, roster).expect("row evidence");
+        (session, status, evidence)
+    }
+
+    #[tokio::test]
+    async fn quota_retry_rebinds_the_tracked_row_to_the_retry_session() {
         use thegn_core::store::NotificationStore;
         let _state = IsolatedState::new();
-        let db = Db::open_memory().expect("db");
-        let row = running_tracked_row(&db, "session-1");
-        let status = || db.get_dispatch(row).expect("read").expect("row").status;
-        let before = db.dispatch_run_ref(row).expect("run").expect("row");
-
+        let (db, row, first) = quota_exited_row();
         let reserved = reserve_quota_retry(&db, row, "session-1")
             .expect("reserve")
             .expect("the first run still owns the row");
-        assert_eq!(reserved.run_gen, before.run_gen);
-        assert_eq!(status(), AgentDispatchStatus::Spawning);
+        let held = db.get_dispatch(row).expect("read").expect("row");
+        assert_eq!(held.status, AgentDispatchStatus::Spawning);
+        assert!(held.session_id.is_none(), "the dead session is not advertised");
+        assert_eq!((held.exit_code, held.exited_at_ms), (None, None));
 
-        assert!(publish_quota_retry(&db, row, "session-2").expect("publish"));
-        let after = db.dispatch_run_ref(row).expect("run").expect("row");
-        assert_eq!(after.session_id.as_str(), "session-2");
-        assert!(after.run_gen > before.run_gen);
-        assert_eq!(status(), AgentDispatchStatus::Running);
+        let mut launcher = FakeRetryLauncher::new(row, "session-2");
+        let retry = start_quota_retry(&mut launcher, Some(reserved), "backend-b")
+            .await
+            .expect("retry");
+        assert!(launcher.pending_checked, "the row was inspected mid-open");
+        assert!(launcher.killed.is_empty());
+
+        // The row, the JSON identities and the close all name the retry run.
+        let published = retry.dispatch_run.clone().expect("published run");
+        assert_eq!(retry.info.id, "session-2");
+        assert_eq!(retry.tracked_session, "session-2");
+        assert_eq!(published.session_id, "session-2");
+        assert_eq!(published.run_gen, first.run_gen + 2);
+        assert_eq!(
+            db.dispatch_run_ref(row).expect("run"),
+            Some(published.clone()),
+            "the returned run is the row's run"
+        );
+        let running = db.get_dispatch(row).expect("read").expect("row");
+        assert_eq!(running.status, AgentDispatchStatus::Running);
+        assert!(
+            running.artifact_path.is_none(),
+            "a plain row keeps its NULL artifact path"
+        );
 
         assert_eq!(
             close_tracked_row(&db, row, "session-1", Some(1)).expect("stale close"),
@@ -4282,23 +4528,198 @@ mod tests {
             "the dead first session cannot close the row"
         );
         assert_eq!(
-            close_tracked_row(&db, row, "session-2", Some(0)).expect("close"),
+            close_tracked_row(&db, row, &retry.tracked_session, Some(0)).expect("close"),
             TrackedClose::Closed(AgentDispatchStatus::Done)
         );
 
-        // `agent result --row`: the row's session, then its roster exit.
-        let exited = |id: &str, code| thegn_svc::control::SessionInfo {
-            id: id.to_string(),
-            exited_at_ms: Some(1),
-            exit_code: Some(code),
-            ..Default::default()
-        };
-        let session = resolve_row_session(&db, row).expect("row session");
+        // `agent result --row` follows the retry and reports its exit.
+        let (session, status, evidence) = row_result(&db, row);
         assert_eq!(session, "session-2");
+        assert_eq!(status, ResultStatus::Exited(Some(0)));
+        let evidence = evidence.expect("the row still names the retry run");
+        assert_eq!(evidence["session"], "session-2");
+        assert_eq!(evidence["run_generation"], published.run_gen);
+        assert_eq!(evidence["status"], "done");
+    }
+
+    #[tokio::test]
+    async fn quota_retry_exit_is_persisted_against_the_retry_run() {
+        use thegn_core::store::NotificationStore;
+        let _state = IsolatedState::new();
+        let (db, row, _first) = quota_exited_row();
+        let reserved = reserve_quota_retry(&db, row, "session-1")
+            .expect("reserve")
+            .expect("reserved");
+        let mut launcher = FakeRetryLauncher::new(row, "session-2");
+        let retry = start_quota_retry(&mut launcher, Some(reserved), "backend-b")
+            .await
+            .expect("retry");
+        // The old exit stamp did not survive into the replacement run.
+        let fresh = db.get_dispatch(row).expect("read").expect("row");
+        assert_eq!((fresh.exit_code, fresh.exited_at_ms), (None, None));
+
+        // The retry exited before anything stamped it, and its tombstone is
+        // gone: the close is the only durable record of the exit.
         assert_eq!(
-            status_from_sessions(&[exited("session-1", 1), exited("session-2", 0)], &session),
-            ResultStatus::Exited(Some(0))
+            close_tracked_row(&db, row, &retry.tracked_session, Some(7)).expect("close"),
+            TrackedClose::Closed(AgentDispatchStatus::Failed)
         );
+        let closed = db.get_dispatch(row).expect("read").expect("row");
+        assert_eq!(closed.exit_code, Some(7));
+        assert!(closed.exited_at_ms.is_some());
+        let (session, status, _) = row_result(&db, row);
+        assert_eq!(session, "session-2");
+        assert_eq!(status, ResultStatus::Exited(Some(7)));
+    }
+
+    #[test]
+    fn a_stale_quota_retry_publication_cannot_overwrite_a_newer_reservation() {
+        use thegn_core::store::NotificationStore;
+        let _state = IsolatedState::new();
+        let db = Db::open_memory().expect("db");
+        let row = running_tracked_row(&db, "session-1");
+        let stale = reserve_quota_retry(&db, row, "session-1")
+            .expect("reserve")
+            .expect("reserved");
+        // A supervisor publishes another run on the reservation, and a second
+        // quota retry reserves that run again while the first open is pending.
+        let other = db
+            .publish_dispatch_reserved_run(&stale, "session-x")
+            .expect("publish")
+            .expect("the reservation was still ours");
+        assert_eq!(other.session_id, "session-x");
+        let newer = reserve_quota_retry(&db, row, "session-x")
+            .expect("reserve")
+            .expect("second reservation");
+
+        assert!(
+            db.publish_dispatch_reserved_run(&stale, "session-2")
+                .expect("publish")
+                .is_none(),
+            "the stale open lost its reservation"
+        );
+        let held = db.get_dispatch(row).expect("read").expect("row");
+        assert_eq!(held.status, AgentDispatchStatus::Spawning);
+        assert!(held.session_id.is_none());
+        assert_eq!(db.dispatch_run_ref(row).expect("run"), Some(newer.clone()));
+
+        let published = db
+            .publish_dispatch_reserved_run(&newer, "session-3")
+            .expect("publish")
+            .expect("the newer reservation publishes");
+        assert_eq!(published.session_id, "session-3");
+    }
+
+    #[tokio::test]
+    async fn quota_retry_open_failure_settles_the_reservation() {
+        use thegn_core::store::NotificationStore;
+        let _state = IsolatedState::new();
+        let (db, row, _first) = quota_exited_row();
+        let reserved = reserve_quota_retry(&db, row, "session-1")
+            .expect("reserve")
+            .expect("reserved");
+        let mut launcher = FakeRetryLauncher::new(row, "session-2");
+        launcher.open_fails = true;
+        let error = start_quota_retry(&mut launcher, Some(reserved), "backend-b")
+            .await
+            .map(|_| ())
+            .expect_err("the open failed");
+        assert!(format!("{error:#}").contains("daemon refused the open"));
+        let read = db.get_dispatch(row).expect("read").expect("row");
+        assert_eq!(read.status, AgentDispatchStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn quota_retry_publication_loss_stops_the_replacement_and_says_so() {
+        use thegn_core::store::NotificationStore;
+        let _state = IsolatedState::new();
+        let (db, row, _first) = quota_exited_row();
+        let reserved = reserve_quota_retry(&db, row, "session-1")
+            .expect("reserve")
+            .expect("reserved");
+        let mut launcher = FakeRetryLauncher::new(row, "session-2");
+        launcher.during_open = Some(Box::new(move || {
+            let db = Db::open().expect("db");
+            db.set_dispatch_status_checked(
+                row,
+                AgentDispatchStatus::Spawning,
+                AgentDispatchStatus::Failed,
+                None,
+            )
+            .expect("human verdict");
+        }));
+        let error = start_quota_retry(&mut launcher, Some(reserved), "backend-b")
+            .await
+            .map(|_| ())
+            .expect_err("the publication lost");
+        let message = format!("{error:#}");
+        assert!(message.contains("changed while the quota retry was opening"));
+        assert!(message.contains("session-2 was stopped"), "{message}");
+        assert_eq!(launcher.killed, vec!["session-2".to_string()]);
+        let read = db.get_dispatch(row).expect("read").expect("row");
+        assert_eq!(read.status, AgentDispatchStatus::Failed, "the verdict wins");
+        assert!(read.session_id.as_deref().is_none_or(str::is_empty));
+    }
+
+    #[tokio::test]
+    async fn quota_retry_reports_a_failed_teardown_and_keeps_the_session_id() {
+        use thegn_core::store::NotificationStore;
+        let _state = IsolatedState::new();
+        let (db, row, _first) = quota_exited_row();
+        let reserved = reserve_quota_retry(&db, row, "session-1")
+            .expect("reserve")
+            .expect("reserved");
+        let mut launcher = FakeRetryLauncher::new(row, "session-2");
+        launcher.kill_fails = true;
+        launcher.during_open = Some(Box::new(move || {
+            let db = Db::open().expect("db");
+            db.set_dispatch_status_checked(
+                row,
+                AgentDispatchStatus::Spawning,
+                AgentDispatchStatus::Failed,
+                None,
+            )
+            .expect("human verdict");
+        }));
+        let error = start_quota_retry(&mut launcher, Some(reserved), "backend-b")
+            .await
+            .map(|_| ())
+            .expect_err("the publication lost");
+        let message = format!("{error:#}");
+        assert!(message.contains("failed"), "{message}");
+        assert!(message.contains("may still be running"), "{message}");
+        assert!(!message.contains("was stopped"), "{message}");
+        let note = db
+            .dispatch_notes(row, None, 0)
+            .expect("notes")
+            .last()
+            .expect("recovery note")
+            .text
+            .clone();
+        assert!(note.contains("session-2"), "{note}");
+        assert!(note.contains("may still be running"), "{note}");
+    }
+
+    #[tokio::test]
+    async fn quota_retry_confirmation_failure_keeps_the_published_identity() {
+        use thegn_core::store::NotificationStore;
+        let _state = IsolatedState::new();
+        let (db, row, _first) = quota_exited_row();
+        let reserved = reserve_quota_retry(&db, row, "session-1")
+            .expect("reserve")
+            .expect("reserved");
+        let mut launcher = FakeRetryLauncher::new(row, "session-2");
+        launcher.confirm_fails = true;
+        let error = start_quota_retry(&mut launcher, Some(reserved), "backend-b")
+            .await
+            .map(|_| ())
+            .expect_err("the confirmation failed");
+        assert!(format!("{error:#}").contains("session-2"));
+        let run = db.dispatch_run_ref(row).expect("run").expect("row");
+        assert_eq!(run.session_id, "session-2", "the opened session is tracked");
+        let read = db.get_dispatch(row).expect("read").expect("row");
+        assert_eq!(read.status, AgentDispatchStatus::Running);
+        assert!(launcher.killed.is_empty());
     }
 
     #[test]
@@ -4352,7 +4773,11 @@ mod tests {
         assert!(settle_quota_retry(&db, &run, "could not start").expect("settle"));
         let read = db.get_dispatch(row).expect("read").expect("row exists");
         assert_eq!(read.status, AgentDispatchStatus::Failed);
-        assert!(!publish_quota_retry(&db, row, "session-2").expect("publish"));
+        assert!(
+            db.publish_dispatch_reserved_run(&run, "session-2")
+                .expect("publish")
+                .is_none()
+        );
     }
 
     #[test]
@@ -4361,7 +4786,7 @@ mod tests {
         let _state = IsolatedState::new();
         let db = Db::open_memory().expect("db");
         let row = running_tracked_row(&db, "session-1");
-        reserve_quota_retry(&db, row, "session-1")
+        let reserved = reserve_quota_retry(&db, row, "session-1")
             .expect("reserve")
             .expect("reserved");
         db.set_dispatch_status_checked(
@@ -4371,10 +4796,14 @@ mod tests {
             None,
         )
         .expect("human verdict");
-        assert!(!publish_quota_retry(&db, row, "session-2").expect("publish"));
+        assert!(
+            db.publish_dispatch_reserved_run(&reserved, "session-2")
+                .expect("publish")
+                .is_none()
+        );
         let read = db.get_dispatch(row).expect("read").expect("row exists");
         assert_eq!(read.status, AgentDispatchStatus::Failed);
-        assert_eq!(read.session_id.as_deref(), Some("session-1"));
+        assert!(read.session_id.as_deref().is_none_or(str::is_empty));
     }
 
     #[test]

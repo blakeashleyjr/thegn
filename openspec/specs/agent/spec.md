@@ -105,6 +105,12 @@ remain parked for human review.
 - **THEN** the dispatch row names the retry session and a newer run generation
 - **AND** the row closes from the retry's exit
 - **AND** a row that already has a newer verdict is kept and no retry starts
+- **AND** while the retry session opens the row advertises no session, so
+  `dispatch wait --row` and `agent result --row` do not follow the dead one
+- **AND** the retry session is published on the reservation that open acquired
+  and only on it, and the row's observed exit is persisted against that run
+- **AND** a retry session that cannot be published is stopped, and the report
+  says whether the stop succeeded
 
 #### Scenario: An unverified daemon roster proves nothing
 

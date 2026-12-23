@@ -1536,6 +1536,74 @@ pub(crate) async fn open_plain(
     client: &ControlClient,
     open: PlainOpen<'_>,
 ) -> Result<(thegn_svc::control::SessionInfo, Option<i64>)> {
+    let (spec, wt, agent, track) = plain_open_spec(cfg, open)?;
+    // Claim the issue before spawning. The database transaction makes a
+    // concurrent same-issue launch observe this reservation and refuse. Keep
+    // this connection through the open, publication and any compensation so a
+    // reopen failure can never strand the opened session.
+    let tracked = match track {
+        Some(track_issue) => {
+            let db = Db::open()?;
+            let row_id = crate::cmd::session_track::reserve_track(&db, track_issue, &wt, &agent)?;
+            Some((db, row_id))
+        }
+        None => None,
+    };
+    let info = match client.open(&spec).await {
+        Ok(info) => info,
+        Err(error) => {
+            if let Some((db, row_id)) = &tracked {
+                match crate::cmd::session_track::fail_reservation(
+                    db,
+                    *row_id,
+                    "daemon refused to open the reserved tracked session",
+                ) {
+                    Ok(()) => return Err(error),
+                    Err(cleanup) => {
+                        return Err(error.context(format!(
+                            "tracked session reservation {row_id} could not be failed after open error: {cleanup:#}"
+                        )));
+                    }
+                }
+            }
+            return Err(error);
+        }
+    };
+    if let Some((db, row_id)) = &tracked {
+        publish_tracked_open(db, client, *row_id, &info.id).await?;
+    }
+    // Preserve the daemon's returned identity before consulting its roster.
+    // Native opens can briefly be absent from that snapshot; for tracked runs
+    // the durable dispatch row prevents a retry from opening duplicate work.
+    confirm_opened(client, &info.id).await?;
+    Ok((info, tracked.map(|(_, row_id)| row_id)))
+}
+
+/// Open a plain session with no dispatch tracking and return the daemon's
+/// identity for it *before* the roster confirmation ([`confirm_opened`]), so a
+/// caller that publishes the identity itself (`agent run`'s quota retry) can do
+/// so as soon as the daemon has it, and still owns the session if the
+/// confirmation then fails. `open.track` is ignored.
+pub(crate) async fn open_plain_unconfirmed(
+    cfg: &Config,
+    client: &ControlClient,
+    open: PlainOpen<'_>,
+) -> Result<thegn_svc::control::SessionInfo> {
+    let (spec, ..) = plain_open_spec(cfg, open)?;
+    client.open(&spec).await
+}
+
+/// The daemon `OpenSpec` of a plain open, plus the resolved worktree path, the
+/// resolved agent and the `track` issue the caller may reserve.
+fn plain_open_spec<'a>(
+    cfg: &Config,
+    open: PlainOpen<'a>,
+) -> Result<(
+    thegn_svc::control::OpenSpec,
+    String,
+    String,
+    Option<&'a str>,
+)> {
     use thegn_svc::control::{AgentLaunch, OpenSpec};
     let PlainOpen {
         agent,
@@ -1599,46 +1667,7 @@ pub(crate) async fn open_plain(
         already_capped: false,
         pane_request_id: None,
     };
-    // Claim the issue before spawning. The database transaction makes a
-    // concurrent same-issue launch observe this reservation and refuse. Keep
-    // this connection through the open, publication and any compensation so a
-    // reopen failure can never strand the opened session.
-    let tracked = match track {
-        Some(track_issue) => {
-            let db = Db::open()?;
-            let row_id = crate::cmd::session_track::reserve_track(&db, track_issue, &wt, &agent)?;
-            Some((db, row_id))
-        }
-        None => None,
-    };
-    let info = match client.open(&spec).await {
-        Ok(info) => info,
-        Err(error) => {
-            if let Some((db, row_id)) = &tracked {
-                match crate::cmd::session_track::fail_reservation(
-                    db,
-                    *row_id,
-                    "daemon refused to open the reserved tracked session",
-                ) {
-                    Ok(()) => return Err(error),
-                    Err(cleanup) => {
-                        return Err(error.context(format!(
-                            "tracked session reservation {row_id} could not be failed after open error: {cleanup:#}"
-                        )));
-                    }
-                }
-            }
-            return Err(error);
-        }
-    };
-    if let Some((db, row_id)) = &tracked {
-        publish_tracked_open(db, client, *row_id, &info.id).await?;
-    }
-    // Preserve the daemon's returned identity before consulting its roster.
-    // Native opens can briefly be absent from that snapshot; for tracked runs
-    // the durable dispatch row prevents a retry from opening duplicate work.
-    confirm_opened(client, &info.id).await?;
-    Ok((info, tracked.map(|(_, row_id)| row_id)))
+    Ok((spec, wt, agent, track))
 }
 
 /// The `session open` refusals that are answerable before `connect` — both are
@@ -3409,7 +3438,7 @@ impl std::fmt::Display for SessionRequestError {
 impl std::error::Error for SessionRequestError {}
 
 /// Refuse an id the daemon does not list (live or tombstone).
-async fn confirm_opened(client: &ControlClient, id: &str) -> Result<()> {
+pub(crate) async fn confirm_opened(client: &ControlClient, id: &str) -> Result<()> {
     if client.sessions().await?.iter().any(|info| info.id == id) {
         return Ok(());
     }
