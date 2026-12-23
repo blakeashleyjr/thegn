@@ -474,7 +474,7 @@ fn draw_splash_with_mascot(
             // function of the PLAN, not of tick-by-tick state, so the anchor
             // never bounces); idle reserves the constant hint block.
             let content_rows = if loading {
-                crate::loading::screen::reserved_rows(&model.load_steps, &model.load_context)
+                crate::loading::screen::reserved_rows(rect, &model.load_steps, &model.load_context)
             } else {
                 IDLE_BODY_ROWS
             };
@@ -630,15 +630,26 @@ fn draw_idle_body(
     let key_w = 10;
     let block_w = key_w + 2 + 18;
     let hx = rect.x + rect.cols.saturating_sub(block_w) / 2;
+    // The Large variant admits an 11-row center, one short of header + body;
+    // the anchor then pins to the top and the last body row has no room.
+    // Clip rows to the rect instead of painting into the chrome below it.
+    let bottom = rect.y + rect.rows;
     // Row 0: worktree identity (blank when unknown — the height is constant).
-    if !model.worktree.is_empty() {
+    if !model.worktree.is_empty() && y0 < bottom {
         centered_parts(surface, y0, &[(model.worktree.as_str(), col(S::Dim))]);
     }
     // Row 1: rule · rows 2..4: hints · row 5: rule.
     let rule = g.box_h.repeat(block_w);
-    chrome::draw_text(surface, hx, y0 + 1, &rule, col(S::Ghost), bg, block_w);
+    for y in [y0 + 1, y0 + 5] {
+        if y < bottom {
+            chrome::draw_text(surface, hx, y, &rule, col(S::Ghost), bg, block_w);
+        }
+    }
     for (i, h) in hints.iter().enumerate() {
         let y = y0 + 2 + i;
+        if y >= bottom {
+            break;
+        }
         chrome::draw_text(
             surface,
             hx,
@@ -659,7 +670,6 @@ fn draw_idle_body(
             (rect.x + rect.cols).saturating_sub(lx),
         );
     }
-    chrome::draw_text(surface, hx, y0 + 5, &rule, col(S::Ghost), bg, block_w);
 }
 
 #[cfg(test)]
@@ -1068,6 +1078,31 @@ mod tests {
             let outside: String = line.chars().skip(rect.cols).collect();
             assert_eq!(outside.trim(), "", "drew past the rect: {line:?}");
         }
+    }
+
+    /// An 11-row center is Large, but header (6) + idle body (6) needs 12:
+    /// the bottom rule must be clipped, not painted on the row below the rect.
+    #[test]
+    fn idle_splash_at_the_large_row_threshold_stays_inside_the_rect() {
+        let mut s = Surface::new(40, 13);
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 40,
+            rows: 11,
+        };
+        assert_eq!(splash_variant(rect.cols, rect.rows), SplashVariant::Large);
+        let model = splash_model(crate::chrome::FrameModel::default());
+        draw_splash(&mut s, rect, &model);
+        let l = lines(&mut s);
+        for (row, line) in l.iter().enumerate().skip(rect.rows) {
+            assert_eq!(line.trim(), "", "row {row} is below the rect: {line:?}");
+        }
+        assert!(
+            l[7].contains(crate::caps::active_glyphs().box_h),
+            "top rule still drawn: {:?}",
+            l[7]
+        );
     }
 
     #[test]

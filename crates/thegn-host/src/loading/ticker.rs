@@ -60,10 +60,9 @@ impl SplashTicker {
 
     #[cfg(test)]
     fn with_period(tick: impl Fn() + Send + Sync + 'static, period: Duration) -> Self {
-        Self {
-            period,
-            ..Self::new(tick)
-        }
+        let mut ticker = Self::new(tick);
+        ticker.period = period;
+        ticker
     }
 
     /// Declare whether any splash is currently visible. Cheap and idempotent —
@@ -97,6 +96,16 @@ impl SplashTicker {
             .map(|_| ())
             .unwrap_or_else(|_| self.running.store(false, Ordering::SeqCst));
         }
+    }
+}
+
+impl Drop for SplashTicker {
+    /// The thread holds its own clones of the flags, so dropping the owner
+    /// while a splash is visible would otherwise leave it ticking (sending on
+    /// a dead channel and pulsing a dead waker) every period for the rest of
+    /// the process. Hiding on drop lets it exit within one period.
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::SeqCst);
     }
 }
 
@@ -281,6 +290,34 @@ mod tests {
         t.active.store(false, Ordering::SeqCst);
         assert!(!release_or_reclaim(&t.active, &t.running));
         assert!(!t.running.load(Ordering::SeqCst));
+    }
+
+    /// Dropping the owner while visible must stop the thread: nothing else
+    /// can ever call `set_visible(false)` once the ticker is gone.
+    #[test]
+    fn dropping_a_visible_ticker_stops_its_thread() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let c = count.clone();
+        let t = SplashTicker::with_period(
+            move || {
+                c.fetch_add(1, Ordering::Relaxed);
+            },
+            Duration::from_millis(5),
+        );
+        let running = t.running.clone();
+        t.set_visible(true);
+        wait_for("ticking", || count.load(Ordering::Relaxed) >= 2);
+        drop(t);
+        wait_for("thread exits after the owner is dropped", || {
+            !running.load(Ordering::SeqCst)
+        });
+        let settled = count.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            settled,
+            "no ticks after drop"
+        );
     }
 
     #[test]
