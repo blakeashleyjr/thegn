@@ -279,12 +279,15 @@ lifecycle.cost_per_warm_hour
 lifecycle.eager
 lifecycle.enabled
 lifecycle.hibernate_after_secs
+lifecycle.hibernate_retry_secs
 lifecycle.idle_ttl_secs
 lifecycle.keep_active_warm
 lifecycle.keep_busy_warm
 lifecycle.max_warm
+lifecycle.reaper_interval_secs
 lifecycle.serve_cached_glyphs
 lifecycle.snapshot.conditional_create
+lifecycle.stale_create_secs
 limits.discover_timeout_secs
 limits.isolated_target_dir
 limits.test_cpu_quota

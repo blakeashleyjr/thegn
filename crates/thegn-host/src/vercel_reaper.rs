@@ -6,7 +6,7 @@
 //!
 //! - Every remote read is `VercelProvider::reaper_view` (a GET that never
 //!   resumes), so a pass never buys compute.
-//! - A `creating` record older than `CREATING_STALE_SECS` is a crashed create:
+//! - A `creating` record older than `[lifecycle] stale_create_secs` is a crashed create:
 //!   best-effort delete of whatever landed, then drop the record.
 //! - Records stamped for another provider account (or whose account cannot be
 //!   computed) are quarantined before any provider call.
@@ -29,9 +29,6 @@ use thegn_core::vercel::policy::{self, ReapAction};
 use thegn_svc::vps::registry;
 
 const KIND: &str = "vercel";
-const TICK_INTERVAL: Duration = Duration::from_secs(300);
-/// Mirrors the fly/VPS reapers' stale-`creating` threshold.
-const CREATING_STALE_SECS: u64 = 10 * 60;
 /// The ledger state a record gets once its sandbox is stopped at the ceiling.
 const STATE_EXPIRED: &str = "expired";
 /// A tag-proven sandbox whose remote delete/snapshot cleanup must be retried.
@@ -39,6 +36,11 @@ const STATE_DELETING: &str = "deleting";
 
 fn is_vercel_env(pc: &EnvProviderConfig) -> bool {
     pc.provider.trim() == KIND
+}
+
+/// Reaper tick interval from `[lifecycle] reaper_interval_secs` (floored).
+pub(crate) fn tick_interval(cfg: &Config) -> Duration {
+    cfg.lifecycle.reaper_interval()
 }
 
 /// Throttled entry: schedule one reconcile pass when due. Cheap (and free) when
@@ -71,8 +73,8 @@ pub fn tick(cfg: &Config) {
     if !has_vercel_work(&view) {
         return;
     }
-    static GATE: crate::reaper_policy::ReaperGate = crate::reaper_policy::ReaperGate::new();
-    let Some(token) = GATE.try_begin(TICK_INTERVAL) else {
+    static GATE: crate::reaper_policy::ReaperGate = crate::reaper_policy::ReaperGate::new("vercel_reaper");
+    let Some(token) = GATE.try_begin(tick_interval(cfg)) else {
         if let Some(elapsed) =
             GATE.stalled_for(Instant::now(), crate::reaper_policy::STALL_WARN_AFTER)
         {
@@ -81,14 +83,15 @@ pub fn tick(cfg: &Config) {
         }
         return;
     };
+    let stale_create_secs = cfg.lifecycle.stale_create_secs();
     if !crate::reaper_policy::spawn_pass(token, "thegn-vx-reap", move || {
-        reap(&envs);
+        reap(&envs, stale_create_secs);
     }) {
         tracing::warn!(target: "thegn::lifecycle", "vercel reaper thread could not start");
     }
 }
 
-fn reap(envs: &[EnvProviderConfig]) {
+fn reap(envs: &[EnvProviderConfig], stale_create_secs: u64) {
     let mut kept = crate::reaper_policy::KeptReport::default();
     let lease = match crate::reaper_policy::try_reaper_lease(KIND) {
         Ok(Some(lease)) => lease,
@@ -108,9 +111,9 @@ fn reap(envs: &[EnvProviderConfig]) {
         }
     };
     let _lease = lease;
-    if let Err(reason) =
-        crate::reaper_policy::with_unambiguous(envs, |pc| reap_unambiguous(pc, &mut kept))
-    {
+    if let Err(reason) = crate::reaper_policy::with_unambiguous(envs, |pc| {
+        reap_unambiguous(pc, &mut kept, stale_create_secs)
+    }) {
         kept.keep(KIND, format!(
             "vercel reaper: quarantined provider kind: {reason}; no provider or ledger actions attempted"
         ));
@@ -118,7 +121,11 @@ fn reap(envs: &[EnvProviderConfig]) {
     kept.publish(KIND);
 }
 
-fn reap_unambiguous(pc: &EnvProviderConfig, kept: &mut crate::reaper_policy::KeptReport) {
+fn reap_unambiguous(
+    pc: &EnvProviderConfig,
+    kept: &mut crate::reaper_policy::KeptReport,
+    stale_create_secs: u64,
+) {
     let view = match registry::list_checked() {
         Ok(view) => view,
         Err(error) => {
@@ -196,6 +203,7 @@ fn reap_unambiguous(pc: &EnvProviderConfig, kept: &mut crate::reaper_policy::Kep
             &live,
             &mut ledger,
             &controller_tag,
+            stale_create_secs,
         );
         match outcome {
             Outcome::Idle => {}
@@ -456,11 +464,19 @@ fn reconcile_record(
     remote: &impl VercelRemote,
     ledger: &mut impl VercelLedger,
     controller_tag: &str,
+    stale_create_secs: u64,
 ) -> Outcome {
     let name = rec.name.as_str();
     let kept = |why: String| Outcome::Kept(format!("vercel reaper: kept {name}: {why}"));
     if rec.state == "creating" {
-        return reconcile_creating(rec, now_secs, remote, ledger, controller_tag);
+        return reconcile_creating(
+            rec,
+            now_secs,
+            remote,
+            ledger,
+            controller_tag,
+            stale_create_secs,
+        );
     }
     if rec.state == STATE_DELETING {
         if !ledger.unchanged(rec) {
@@ -550,7 +566,7 @@ fn reconcile_record(
     }
 }
 
-/// A crashed create (`creating` past `CREATING_STALE_SECS` by the local
+/// A crashed create (`creating` past `stale_create_secs` by the local
 /// intent clock): delete whatever landed, then drop the record. A sandbox that
 /// is confirmed absent is dropped without a delete.
 fn reconcile_creating(
@@ -559,6 +575,7 @@ fn reconcile_creating(
     remote: &impl VercelRemote,
     ledger: &mut impl VercelLedger,
     controller_tag: &str,
+    stale_create_secs: u64,
 ) -> Outcome {
     let name = rec.name.as_str();
     let kept = |why: String| Outcome::Kept(format!("vercel reaper: kept {name}: {why}"));
@@ -566,7 +583,7 @@ fn reconcile_creating(
         return kept("creating record has an unknown intent time; no action attempted".into());
     }
     let age = u64::try_from(now_secs - rec.created_at).unwrap_or(0);
-    if age < CREATING_STALE_SECS {
+    if age < stale_create_secs {
         return Outcome::Idle;
     }
     if !ledger.unchanged(rec) {
@@ -653,6 +670,7 @@ mod tests {
     use thegn_core::vercel::api::SessionStatus;
 
     const NOW: i64 = 1_000_000;
+    const STALE: u64 = 600;
 
     fn record(state: &str, account: &str) -> registry::VpsRecord {
         registry::VpsRecord {
@@ -745,7 +763,16 @@ mod tests {
 
     fn run(rec: &registry::VpsRecord, fake: &Fake, owner_alive: bool) -> Outcome {
         let mut ledger = fake;
-        reconcile_record(rec, NOW, 600, owner_alive, fake, &mut ledger, "ctl-1")
+        reconcile_record(
+            rec,
+            NOW,
+            600,
+            owner_alive,
+            fake,
+            &mut ledger,
+            "ctl-1",
+            STALE,
+        )
     }
 
     #[test]
@@ -853,10 +880,10 @@ mod tests {
     #[test]
     fn a_stale_creating_record_is_deleted_then_dropped() {
         let mut rec = record("creating", "");
-        rec.created_at = NOW - CREATING_STALE_SECS as i64 - 1;
+        rec.created_at = NOW - STALE as i64 - 1;
         let fake = Fake::new(Ok(Some(sandbox(
             SessionStatus::Pending,
-            Some((NOW - CREATING_STALE_SECS as i64 - 1) * 1000),
+            Some((NOW - STALE as i64 - 1) * 1000),
         ))));
         assert_eq!(run(&rec, &fake, true), Outcome::Dropped);
         assert_eq!(
@@ -868,6 +895,21 @@ mod tests {
         let fake = Fake::new(Ok(None));
         assert_eq!(run(&rec, &fake, true), Outcome::Dropped);
         assert_eq!(fake.calls(), ["view", "revoke", "retire"]);
+    }
+
+    #[test]
+    fn stale_creating_flips_at_the_configured_threshold() {
+        let mut rec = record("creating", "");
+        let stale = 900;
+        let at = |rec: &registry::VpsRecord| {
+            let fake = Fake::new(Ok(None));
+            let mut ledger = &fake;
+            reconcile_record(rec, NOW, 600, true, &fake, &mut ledger, "ctl-1", stale)
+        };
+        rec.created_at = NOW - 899;
+        assert_eq!(at(&rec), Outcome::Idle);
+        rec.created_at = NOW - 901;
+        assert_eq!(at(&rec), Outcome::Dropped);
     }
 
     #[test]
@@ -1060,7 +1102,7 @@ mod tests {
         }
 
         let mut rec = record("creating", "");
-        rec.created_at = NOW - CREATING_STALE_SECS as i64 - 1;
+        rec.created_at = NOW - STALE as i64 - 1;
         let mut view = sandbox(SessionStatus::Running, Some(rec.created_at * 1000));
         view.tags
             .insert("thegn-controller".to_string(), "other".to_string());

@@ -8,17 +8,17 @@
 //!   authorize deletion;
 //! - legacy `tg-host`-only orphans are quarantined because their owner is
 //!   ambiguous;
-//! - ledger record stuck `creating` past [`CREATING_STALE_SECS`] with no live
+//! - ledger record stuck `creating` past `[lifecycle] stale_create_secs` with no live
 //!   instance ⇒ drop the record (the POST never landed);
 //! - `ready` record whose instance is gone ⇒ drop the record (destroyed
 //!   out-of-band — heals the attach bridge's IP cache);
 //! - records stamped for another provider account are quarantined and retained;
 //! - instance older than the env's `max_lifetime_secs` (when set) ⇒ destroy
 //!   (the hard spend ceiling); bake sources also expire at
-//!   [`BAKE_MAX_AGE_SECS`] even when that policy is disabled.
+//!   `BAKE_MAX_AGE_SECS` even when that policy is disabled.
 //!
-//! Runs from the hydration thread ([`tick`] self-throttles to
-//! [`TICK_INTERVAL`]) and does all network work on its own spawned thread. A
+//! Runs from the hydration thread (`tick` self-throttles to
+//! `[lifecycle] reaper_interval_secs`) and does all network work on its own spawned thread. A
 //! pass is single-flight across processes per provider kind.
 
 use std::path::Path;
@@ -28,12 +28,16 @@ use thegn_core::config::Config;
 use thegn_core::store::PoolStore;
 use thegn_svc::vps::{self, registry};
 
-const TICK_INTERVAL: Duration = Duration::from_secs(300);
-const CREATING_STALE_SECS: u64 = 10 * 60;
 /// Two 1,800 s bake steps plus 180 s to wait for running, 120 s to power off,
 /// and 600 s to snapshot take about 75 minutes. Three hours is more than twice
 /// that worst case; a bake source past this age is a leak by construction.
+// mechanism: a bake source past this age is a leak by construction, not a policy knob
 const BAKE_MAX_AGE_SECS: u64 = 3 * 60 * 60;
+
+/// Reaper tick interval from `[lifecycle] reaper_interval_secs` (floored).
+pub(crate) fn tick_interval(cfg: &Config) -> Duration {
+    cfg.lifecycle.reaper_interval()
+}
 
 /// Throttled entry: schedule one reconcile pass when due. Cheap when not due
 /// or when no VPS env is configured; network work runs on its own thread.
@@ -49,8 +53,8 @@ pub fn tick(cfg: &Config) {
     if envs.is_empty() {
         return;
     }
-    static GATE: crate::reaper_policy::ReaperGate = crate::reaper_policy::ReaperGate::new();
-    let Some(token) = GATE.try_begin(TICK_INTERVAL) else {
+    static GATE: crate::reaper_policy::ReaperGate = crate::reaper_policy::ReaperGate::new("vps_reaper");
+    let Some(token) = GATE.try_begin(tick_interval(cfg)) else {
         if let Some(elapsed) =
             GATE.stalled_for(Instant::now(), crate::reaper_policy::STALL_WARN_AFTER)
         {
@@ -59,8 +63,9 @@ pub fn tick(cfg: &Config) {
         }
         return;
     };
+    let stale_create_secs = cfg.lifecycle.stale_create_secs();
     if !crate::reaper_policy::spawn_pass(token, "thegn-vps-reap", move || {
-        reap(&envs);
+        reap(&envs, stale_create_secs);
     }) {
         tracing::warn!(target: "thegn::lifecycle", "vps reaper thread could not start");
     }
@@ -68,7 +73,7 @@ pub fn tick(cfg: &Config) {
 
 /// Reconcile each provider kind only when its environment account references
 /// and lifetime policy agree. The ledger cannot resolve which env minted it.
-fn reap(envs: &[(String, thegn_core::config::EnvProviderConfig)]) {
+fn reap(envs: &[(String, thegn_core::config::EnvProviderConfig)], stale_create_secs: u64) {
     let kinds: std::collections::BTreeSet<&str> =
         envs.iter().map(|(_, pc)| pc.provider.trim()).collect();
     for kind in kinds {
@@ -92,7 +97,7 @@ fn reap(envs: &[(String, thegn_core::config::EnvProviderConfig)]) {
             envs.iter()
                 .filter(|(_, pc)| pc.provider.trim() == kind)
                 .map(|(_, pc)| pc),
-            |pc| reap_unambiguous(pc, &mut kept),
+            |pc| reap_unambiguous(pc, &mut kept, stale_create_secs),
         ) {
             kept.keep(kind, format!(
                 "vps reaper: quarantined {kind}: {reason}; no provider or ledger actions attempted"
@@ -123,6 +128,7 @@ fn inventory_gate<T>(kind: &str, inventory: vps::Inventory<T>) -> Result<Vec<T>,
 fn reap_unambiguous(
     pc: &thegn_core::config::EnvProviderConfig,
     kept: &mut crate::reaper_policy::KeptReport,
+    stale_create_secs: u64,
 ) {
     let kind = pc.provider.trim();
     // The outer gate permits exactly one account/policy per provider kind.
@@ -309,7 +315,7 @@ fn reap_unambiguous(
             Vec::new()
         }
     };
-    cleanup_ledger(&records, &live_anywhere, kept);
+    cleanup_ledger(&records, &live_anywhere, kept, stale_create_secs);
 }
 
 /// True only when the ledger entry is provably the same record (or still
@@ -453,13 +459,14 @@ fn should_drop_record(
     rec: &registry::VpsRecord,
     live: &std::collections::HashSet<String>,
     now: i64,
+    stale_create_secs: u64,
 ) -> bool {
     if live.contains(&rec.name) {
         return false;
     }
     let stale_creating = rec.state == "creating"
         && thegn_core::time_policy::age_seconds(now, rec.created_at)
-            .is_some_and(|age| age >= CREATING_STALE_SECS);
+            .is_some_and(|age| age >= stale_create_secs);
     let gone_ready = rec.state == "ready";
     stale_creating || gone_ready
 }
@@ -471,6 +478,7 @@ fn cleanup_ledger(
     records: &[registry::VpsRecord],
     live: &std::collections::HashSet<String>,
     kept: &mut crate::reaper_policy::KeptReport,
+    stale_create_secs: u64,
 ) {
     let now = thegn_core::util::now();
     for rec in records {
@@ -482,7 +490,7 @@ fn cleanup_ledger(
                 rec.name
             ));
         }
-        if !should_drop_record(rec, live, now) {
+        if !should_drop_record(rec, live, now, stale_create_secs) {
             continue;
         }
         tracing::debug!(
@@ -520,6 +528,8 @@ fn retire_record_at(directory: &Path, expected: &registry::VpsRecord) -> anyhow:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const STALE: u64 = 600;
 
     #[test]
     fn inventory_gate_complete_returns_rows() {
@@ -839,7 +849,7 @@ mod tests {
         live.insert("tg-work-live".to_string()); // seen live under account 2
         let r = rec("tg-work-live", "ready", now - 10_000);
         assert!(
-            !should_drop_record(&r, &live, now),
+            !should_drop_record(&r, &live, now, STALE),
             "a live sibling-account VPS must never be reaped from the ledger"
         );
     }
@@ -874,6 +884,25 @@ mod tests {
     }
 
     #[test]
+    fn stale_creating_flips_at_the_configured_threshold() {
+        let now = 2_000_000_000;
+        let live = std::collections::HashSet::new();
+        let stale = 900;
+        assert!(!should_drop_record(
+            &rec("a", "creating", now - 899),
+            &live,
+            now,
+            stale
+        ));
+        assert!(should_drop_record(
+            &rec("b", "creating", now - 901),
+            &live,
+            now,
+            stale
+        ));
+    }
+
+    #[test]
     fn gone_ready_and_stale_creating_are_dropped() {
         let now = 2_000_000_000;
         let live = std::collections::HashSet::new(); // nothing live anywhere
@@ -881,19 +910,22 @@ mod tests {
         assert!(should_drop_record(
             &rec("gone", "ready", now - 10_000),
             &live,
-            now
+            now,
+            STALE
         ));
         // creating older than the stale threshold ⇒ drop.
         assert!(should_drop_record(
-            &rec("stuck", "creating", now - CREATING_STALE_SECS as i64 - 1),
+            &rec("stuck", "creating", now - STALE as i64 - 1),
             &live,
-            now
+            now,
+            STALE
         ));
         // creating but still fresh ⇒ keep (create may be in flight).
         assert!(!should_drop_record(
             &rec("fresh", "creating", now - 1),
             &live,
-            now
+            now,
+            STALE
         ));
     }
 }

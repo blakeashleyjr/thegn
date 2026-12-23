@@ -1408,7 +1408,22 @@ pub struct StatusView {
     pub proto: u32,
     /// `Hello.features` this daemon advertises.
     pub features: Vec<String>,
+    /// Last and next run of each self-throttled maintenance pass the daemon has
+    /// started since it booted. A pass that has not run yet is absent.
+    pub maintenance: Vec<MaintenancePassView>,
     pub truncated: bool,
+}
+
+/// One self-throttled maintenance pass (provider reaper, DB maintenance) in the daemon process.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct MaintenancePassView {
+    pub name: String,
+    /// Unix ms the last pass started.
+    pub last_run_ms: i64,
+    /// Earliest unix ms the next pass may start.
+    pub next_run_ms: i64,
+    pub in_flight: bool,
 }
 
 /// Full normal action-to-chord projection from the daemon's effective
@@ -1655,7 +1670,7 @@ impl ViewBody for CalendarView {
 
 impl ViewBody for StatusView {
     fn shrink(&mut self) -> bool {
-        halve(&mut self.features)
+        halve(&mut self.features) || halve(&mut self.maintenance)
     }
     fn mark_truncated(&mut self) {
         self.truncated = true;
@@ -2360,6 +2375,7 @@ mod tests {
         assert_eq!(p.pr, Section::NotConfigured);
         let st: StatusView = serde_json::from_str(r#"{"session_count":3}"#).unwrap();
         assert_eq!(st.session_count, 3);
+        assert!(st.maintenance.is_empty());
         let w: WorktreesView = serde_json::from_str(r#"{"worktrees":[]}"#).unwrap();
         assert!(w.worktrees.is_empty());
     }
@@ -2412,6 +2428,7 @@ mod tests {
             "accepting":true,
             "proto":7,
             "features":["views.v1","sidebar.v1"],
+            "maintenance":[{"name":"vps_reaper","last_run_ms":1000,"next_run_ms":301000,"in_flight":true}],
             "truncated":true
         }"#;
 
@@ -2472,6 +2489,12 @@ mod tests {
                 accepting: true,
                 proto: 7,
                 features: vec!["views.v1".into(), "sidebar.v1".into()],
+                maintenance: vec![MaintenancePassView {
+                    name: "vps_reaper".into(),
+                    last_run_ms: 1000,
+                    next_run_ms: 301_000,
+                    in_flight: true,
+                }],
                 truncated: true,
             }
         );

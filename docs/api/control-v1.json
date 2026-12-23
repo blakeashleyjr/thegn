@@ -6427,12 +6427,46 @@
           "description": "`Hello.features` this daemon advertises.",
           "default": []
         },
+        "maintenance": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/MaintenancePassView"
+          },
+          "description": "Last and next run of each self-throttled maintenance pass the daemon has\nstarted since it booted. A pass that has not run yet is absent.",
+          "default": []
+        },
         "truncated": {
           "type": "boolean",
           "default": false
         }
       },
       "description": "`status`: daemon identity and counters."
+    },
+    "MaintenancePassView": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "default": ""
+        },
+        "last_run_ms": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Unix ms the last pass started.",
+          "default": 0
+        },
+        "next_run_ms": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Earliest unix ms the next pass may start.",
+          "default": 0
+        },
+        "in_flight": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "description": "One self-throttled maintenance pass (provider reaper, DB maintenance) in the daemon process."
     },
     "CalendarView": {
       "type": "object",

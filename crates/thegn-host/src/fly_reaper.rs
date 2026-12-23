@@ -5,7 +5,7 @@
 //!
 //! - a record past the env's `max_lifetime_secs` ⇒ destroy the app (the hard
 //!   spend ceiling — a running machine bills);
-//! - a `creating` record older than `CREATING_STALE_SECS` ⇒ the create crashed
+//! - a `creating` record older than `[lifecycle] stale_create_secs` ⇒ the create crashed
 //!   between the intent write and finalize: best-effort destroy + drop it.
 //!
 //! Ready records use a read-only Machines inventory reconciliation to verify
@@ -17,7 +17,8 @@
 //! Records stamped for another provider account, or whose account cannot be
 //! computed, are quarantined before any provider call.
 //!
-//! Runs from the hydration thread (`tick` self-throttles to `TICK_INTERVAL`);
+//! Runs from the hydration thread (`tick` self-throttles to
+//! `[lifecycle] reaper_interval_secs`);
 //! network work runs on its own spawned thread. A pass is single-flight across
 //! processes per provider kind.
 
@@ -28,9 +29,10 @@ use anyhow::{Context, Result};
 use thegn_core::config::{Config, EnvProviderConfig};
 use thegn_svc::vps::registry;
 
-const TICK_INTERVAL: Duration = Duration::from_secs(300);
-/// Mirrors the VPS reaper's stale-`creating` threshold.
-const CREATING_STALE_SECS: u64 = 10 * 60;
+/// Reaper tick interval from `[lifecycle] reaper_interval_secs` (floored).
+pub(crate) fn tick_interval(cfg: &Config) -> Duration {
+    cfg.lifecycle.reaper_interval()
+}
 
 /// Throttled entry: schedule one reconcile pass when due. Cheap (and free) when
 /// no `provider = "fly"` env is configured or the ledger has no Fly records.
@@ -62,8 +64,8 @@ pub fn tick(cfg: &Config) {
     if !has_fly_work(&view) {
         return;
     }
-    static GATE: crate::reaper_policy::ReaperGate = crate::reaper_policy::ReaperGate::new();
-    let Some(token) = GATE.try_begin(TICK_INTERVAL) else {
+    static GATE: crate::reaper_policy::ReaperGate = crate::reaper_policy::ReaperGate::new("fly_reaper");
+    let Some(token) = GATE.try_begin(tick_interval(cfg)) else {
         if let Some(elapsed) =
             GATE.stalled_for(Instant::now(), crate::reaper_policy::STALL_WARN_AFTER)
         {
@@ -72,8 +74,9 @@ pub fn tick(cfg: &Config) {
         }
         return;
     };
+    let stale_create_secs = cfg.lifecycle.stale_create_secs();
     if !crate::reaper_policy::spawn_pass(token, "thegn-fly-reap", move || {
-        reap(&envs);
+        reap(&envs, stale_create_secs);
     }) {
         tracing::warn!(target: "thegn::lifecycle", "fly reaper thread could not start");
     }
@@ -81,7 +84,7 @@ pub fn tick(cfg: &Config) {
 
 /// The ledger lacks an environment/account binding. Refuse ambiguous policies
 /// before provider construction, inventory access or local ledger retirement.
-fn reap(envs: &[EnvProviderConfig]) {
+fn reap(envs: &[EnvProviderConfig], stale_create_secs: u64) {
     let mut kept = crate::reaper_policy::KeptReport::default();
     let lease = match crate::reaper_policy::try_reaper_lease("fly") {
         Ok(Some(lease)) => lease,
@@ -101,9 +104,9 @@ fn reap(envs: &[EnvProviderConfig]) {
         }
     };
     let _lease = lease;
-    if let Err(reason) =
-        crate::reaper_policy::with_unambiguous(envs, |pc| reap_unambiguous(pc, &mut kept))
-    {
+    if let Err(reason) = crate::reaper_policy::with_unambiguous(envs, |pc| {
+        reap_unambiguous(pc, &mut kept, stale_create_secs)
+    }) {
         kept.keep("fly", format!(
             "fly reaper: quarantined provider kind: {reason}; no provider or ledger actions attempted"
         ));
@@ -123,7 +126,11 @@ fn fly_record_unchanged(snapshot: &registry::VpsRecord, fresh: &registry::Ledger
         .any(|r| r.name == snapshot.name && r == snapshot)
 }
 
-fn reap_unambiguous(pc: &EnvProviderConfig, kept: &mut crate::reaper_policy::KeptReport) {
+fn reap_unambiguous(
+    pc: &EnvProviderConfig,
+    kept: &mut crate::reaper_policy::KeptReport,
+    stale_create_secs: u64,
+) {
     let view = match registry::list_checked() {
         Ok(view) => view,
         Err(error) => {
@@ -183,7 +190,13 @@ fn reap_unambiguous(pc: &EnvProviderConfig, kept: &mut crate::reaper_policy::Kep
                 continue;
             }
         };
-        let decision = expiry_decision(&rec, now, created, pc.max_lifetime_secs);
+        let decision = expiry_decision(
+            &rec,
+            now,
+            created,
+            pc.max_lifetime_secs,
+            stale_create_secs,
+        );
         match decision {
             thegn_core::time_policy::ResourceExpiry::Keep => continue,
             thegn_core::time_policy::ResourceExpiry::Quarantine(reason) => {
@@ -254,12 +267,13 @@ fn expiry_decision(
     now: i64,
     created: i64,
     max_lifetime_secs: u64,
+    stale_create_secs: u64,
 ) -> thegn_core::time_policy::ResourceExpiry {
     thegn_core::time_policy::resource_expiry(
         now,
         Some(created),
         max_lifetime_secs,
-        (record.state == "creating").then_some(CREATING_STALE_SECS),
+        (record.state == "creating").then_some(stale_create_secs),
     )
 }
 
@@ -303,6 +317,8 @@ fn complete_reap<P>(
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    const STALE: u64 = 600;
 
     fn account_record(account: &str) -> registry::VpsRecord {
         registry::VpsRecord {
@@ -433,9 +449,18 @@ mod tests {
     }
 
     #[test]
+    fn stale_creating_flips_at_the_configured_threshold() {
+        let mut rec = account_record("acct");
+        rec.state = "creating".into();
+        let keep = thegn_core::time_policy::ResourceExpiry::Keep;
+        assert_eq!(expiry_decision(&rec, 10_899, 10_000, 0, 900), keep);
+        assert_ne!(expiry_decision(&rec, 10_901, 10_000, 0, 900), keep);
+    }
+
+    #[test]
     fn fly_orphan_deleted_after_grace() {
         let now = 10_000;
-        let grace = CREATING_STALE_SECS;
+        let grace = STALE;
         let inventory = serde_json::json!([{
             "id": "machine-1",
             "name": "tg-sbx",
@@ -453,9 +478,9 @@ mod tests {
         let mut rec = account_record("acct");
         rec.state = "creating".into();
         rec.instance_id.clear();
-        let before_grace = expiry_decision(&rec, now + grace as i64 - 1, created, 0);
+        let before_grace = expiry_decision(&rec, now + grace as i64 - 1, created, 0, STALE);
         assert_eq!(before_grace, thegn_core::time_policy::ResourceExpiry::Keep);
-        let after_grace = expiry_decision(&rec, now + grace as i64, created, 0);
+        let after_grace = expiry_decision(&rec, now + grace as i64, created, 0, STALE);
         assert_eq!(
             after_grace,
             thegn_core::time_policy::ResourceExpiry::Expired

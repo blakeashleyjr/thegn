@@ -559,8 +559,6 @@ mod sprites {
     use super::{Ask, Listing, Opts, cell, safe_text};
 
     pub(super) const KIND: &str = "sprites";
-    /// A `creating` record with no sprite older than this is stale.
-    const STALE_CREATING_SECS: i64 = 3600;
 
     /// Test-only semantic observations of the reap pass's work: ledger-wide
     /// set builds, per-account index builds and apply-target lookups.
@@ -673,6 +671,9 @@ mod sprites {
         pub name: String,
         pub api: Option<Box<dyn SpritesReapApi>>,
         pub max_lifetime_secs: u64,
+        /// `[lifecycle] stale_create_secs` (floored), the same threshold the
+        /// background Sprites reaper applies.
+        pub stale_create_secs: u64,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -801,6 +802,7 @@ mod sprites {
                 name: name.clone(),
                 api,
                 max_lifetime_secs: envc.provider.max_lifetime_secs,
+                stale_create_secs: cfg.lifecycle.stale_create_secs(),
             });
         }
         if envs.is_empty() {
@@ -949,6 +951,14 @@ mod sprites {
         bound: &crate::sprites_reaper::BoundSet,
         now_ms: i64,
     ) -> Result<SpritesReport> {
+        // A `creating` record with no sprite older than this is stale.
+        let stale_create_secs = i64::try_from(
+            envs.iter()
+                .map(|env| env.stale_create_secs)
+                .max()
+                .unwrap_or(0),
+        )
+        .unwrap_or(i64::MAX);
         // 1. Group envs by account (an env with no scope is its own group).
         struct Group<'a> {
             envs: Vec<String>,
@@ -1106,7 +1116,7 @@ mod sprites {
                         let created = record_ms(record);
                         let class = if record.state == "creating" {
                             let age_secs = (now_ms / 1000).saturating_sub(record.created_at);
-                            if age_secs <= STALE_CREATING_SECS {
+                            if age_secs <= stale_create_secs {
                                 continue; // a create in flight
                             }
                             Class::StaleCreating
@@ -1618,6 +1628,7 @@ mod sprites {
                 name: "sx".into(),
                 api: Some(Box::new(fake.clone()) as Box<dyn SpritesReapApi>),
                 max_lifetime_secs: lifetime,
+                stale_create_secs: 3600,
             }]
         }
 
@@ -2348,6 +2359,7 @@ mod sprites {
                     name: env_name.into(),
                     api: Some(Box::new(api_fake.clone()) as Box<dyn SpritesReapApi>),
                     max_lifetime_secs: 3600,
+                    stale_create_secs: 3600,
                 }];
                 let mut report = reap(
                     &sprites_envs,
@@ -2566,11 +2578,13 @@ mod sprites {
                     name: "sa".into(),
                     api: Some(Box::new(a.clone()) as Box<dyn SpritesReapApi>),
                     max_lifetime_secs: 3600,
+                    stale_create_secs: 3600,
                 },
                 SpritesEnv {
                     name: "sb".into(),
                     api: Some(Box::new(b.clone()) as Box<dyn SpritesReapApi>),
                     max_lifetime_secs: 3600,
+                    stale_create_secs: 3600,
                 },
             ];
             let report = reap(
@@ -2650,6 +2664,7 @@ mod sprites {
                     name: format!("env-{ai}"),
                     api: Some(Box::new(fake.clone()) as Box<dyn SpritesReapApi>),
                     max_lifetime_secs: 3600,
+                    stale_create_secs: 3600,
                 });
             }
             let (report, events) = super::semantic_observation::capture(|| {

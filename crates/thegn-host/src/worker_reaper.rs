@@ -29,7 +29,6 @@ use thegn_svc::worker::reap::{ReapDecision, ReapOutcome, ReapPlanRow};
 use thegn_svc::worker::{WorkerLedger, WorkerProvider, WorkerRuntime};
 
 const KIND: &str = "workers";
-const TICK_INTERVAL: Duration = Duration::from_secs(300);
 
 static PASSES_STARTED: AtomicUsize = AtomicUsize::new(0);
 
@@ -84,6 +83,12 @@ fn registered_worktrees(db: &thegn_core::db::Db) -> Result<HashSet<String>> {
         .collect())
 }
 
+/// Reaper tick interval from `[lifecycle] reaper_interval_secs` (floored).
+/// Workers have no stale-create concept, so `stale_create_secs` is not read here.
+pub(crate) fn tick_interval(cfg: &Config) -> Duration {
+    cfg.lifecycle.reaper_interval()
+}
+
 /// Throttled entry from the hydration thread. Returns whether a pass started.
 pub fn tick(cfg: &Config) -> bool {
     let envs = agent_only_envs(cfg);
@@ -94,8 +99,8 @@ pub fn tick(cfg: &Config) -> bool {
     if idle == 0 {
         return false;
     }
-    static GATE: crate::reaper_policy::ReaperGate = crate::reaper_policy::ReaperGate::new();
-    let Some(token) = GATE.try_begin(TICK_INTERVAL) else {
+    static GATE: crate::reaper_policy::ReaperGate = crate::reaper_policy::ReaperGate::new("worker_reaper");
+    let Some(token) = GATE.try_begin(tick_interval(cfg)) else {
         if let Some(elapsed) =
             GATE.stalled_for(Instant::now(), crate::reaper_policy::STALL_WARN_AFTER)
         {

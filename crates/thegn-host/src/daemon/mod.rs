@@ -2154,6 +2154,7 @@ async fn run(
         }
         tokio::spawn(server_maintenance(
             cfg.clone(),
+            svc.clone(),
             shutdown.clone(),
             queue_workers::WorkerCtx::of(&svc),
         ));
@@ -2831,10 +2832,11 @@ fn effective_lease_grace_secs(configured_secs: u64, serve_mode: bool) -> u64 {
 /// launching alongside covers with its own launch sweep.
 async fn server_maintenance(
     cfg: Config,
+    svc: Arc<DaemonService>,
     shutdown: tokio_util::sync::CancellationToken,
     queue_workers: queue_workers::WorkerCtx,
 ) {
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
+    let mut tick = tokio::time::interval(cfg.lifecycle.reaper_interval());
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut startup_tick = true;
     let mut disk_tick = tokio::time::interval(std::time::Duration::from_secs(
@@ -2864,6 +2866,7 @@ async fn server_maintenance(
                 if let Err(error) = pass {
                     tracing::warn!(target: "thegn::daemon", %error, "provider maintenance worker failed");
                 }
+                svc.views.poke(&thegn_core::view::TopicId::Status);
             }
             _ = disk_tick.tick() => {
                 crate::measure::disk::spawn_scan(
@@ -2877,6 +2880,7 @@ async fn server_maintenance(
                     None,
                     None,
                 );
+                svc.views.poke(&thegn_core::view::TopicId::Status);
             }
             _ = loc_tick.tick() => {
                 crate::measure::loc::spawn_scan(

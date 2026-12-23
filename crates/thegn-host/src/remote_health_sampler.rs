@@ -372,7 +372,7 @@ pub fn tick(cfg: &Config) {
     }) {
         return;
     }
-    static GATE: crate::reaper_policy::ReaperGate = crate::reaper_policy::ReaperGate::new();
+    static GATE: crate::reaper_policy::ReaperGate = crate::reaper_policy::ReaperGate::new("remote_health");
     // Hydration only runs inside an attached client.
     let attached = true;
     let Some(token) = GATE.try_begin(cadence(attached)) else {

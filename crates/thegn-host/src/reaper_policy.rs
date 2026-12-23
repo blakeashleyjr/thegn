@@ -17,6 +17,7 @@ pub(crate) const STALL_WARN_AFTER: Duration = Duration::from_secs(15 * 60);
 /// across processes; this gate keeps a slow provider call from allowing the
 /// hydration ticker to pile up passes in this process.
 pub(crate) struct ReaperGate {
+    name: &'static str,
     last: Mutex<Option<Instant>>,
     started: Mutex<Option<Instant>>,
     in_flight: AtomicBool,
@@ -24,8 +25,9 @@ pub(crate) struct ReaperGate {
 }
 
 impl ReaperGate {
-    pub(crate) const fn new() -> Self {
+    pub(crate) const fn new(name: &'static str) -> Self {
         Self {
+            name,
             last: Mutex::new(None),
             started: Mutex::new(None),
             in_flight: AtomicBool::new(false),
@@ -68,6 +70,7 @@ impl ReaperGate {
         *started = Some(now);
         drop(started);
         self.stall_warned.store(false, Ordering::Release);
+        crate::maintenance_status::record_start(self.name, interval);
         Some(PassToken { gate: self })
     }
 
@@ -110,6 +113,7 @@ impl Drop for PassToken {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *started = None;
         drop(started);
+        crate::maintenance_status::record_end(self.gate.name);
         self.gate.in_flight.store(false, Ordering::Release);
     }
 }
@@ -495,7 +499,7 @@ mod tests {
 
     #[test]
     fn reaper_gate_is_single_flight_and_interval_throttled() {
-        static GATE: ReaperGate = ReaperGate::new();
+        static GATE: ReaperGate = ReaperGate::new("reaper_policy_test");
         let start = Instant::now();
         let interval = Duration::from_secs(10);
         let token = GATE.try_begin_at(start, interval).expect("first pass");
@@ -510,7 +514,7 @@ mod tests {
 
     #[test]
     fn reaper_gate_releases_after_a_panic() {
-        static GATE: ReaperGate = ReaperGate::new();
+        static GATE: ReaperGate = ReaperGate::new("reaper_policy_test");
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _token = GATE
                 .try_begin_at(Instant::now(), Duration::from_secs(1))
@@ -523,7 +527,7 @@ mod tests {
 
     #[test]
     fn reaper_gate_stalled_for_table() {
-        static GATE: ReaperGate = ReaperGate::new();
+        static GATE: ReaperGate = ReaperGate::new("reaper_policy_test");
         let start = Instant::now();
         let limit = Duration::from_secs(10);
         assert_eq!(
@@ -648,6 +652,38 @@ mod tests {
             .as_deref(),
             Some("digitalocean reaper kept 1 resource for review: single line")
         );
+    }
+
+    #[test]
+    fn all_five_reapers_read_shared_lifecycle_keys() {
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.lifecycle.reaper_interval_secs = 120;
+        cfg.lifecycle.stale_create_secs = 900;
+        let want = Duration::from_secs(120);
+        assert_eq!(crate::worker_reaper::tick_interval(&cfg), want);
+        assert_eq!(crate::vps_reaper::tick_interval(&cfg), want);
+        assert_eq!(crate::vercel_reaper::tick_interval(&cfg), want);
+        assert_eq!(crate::sprites_reaper::tick_interval(&cfg), want);
+        assert_eq!(crate::fly_reaper::tick_interval(&cfg), want);
+        // The stale threshold every reaper's `tick` passes down; each module's
+        // own tests flip its decision at that boundary.
+        assert_eq!(cfg.lifecycle.stale_create_secs(), 900);
+    }
+
+    #[test]
+    fn gate_begin_records_maintenance_status() {
+        static GATE: ReaperGate = ReaperGate::new("gate_status_test");
+        let token = GATE
+            .try_begin_at(Instant::now(), Duration::from_secs(10))
+            .expect("pass starts");
+        let row = |name: &str| {
+            crate::maintenance_status::snapshot()
+                .into_iter()
+                .find(|row| row.name == name)
+        };
+        assert!(row("gate_status_test").is_some_and(|row| row.in_flight));
+        drop(token);
+        assert!(row("gate_status_test").is_some_and(|row| !row.in_flight));
     }
 
     #[test]
