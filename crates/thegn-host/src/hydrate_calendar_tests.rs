@@ -694,6 +694,47 @@ fn a_recurrence_master_is_flagged_so_the_range_query_keeps_it() {
 }
 
 #[test]
+fn a_moved_override_survives_the_cache_and_suppresses_its_original_slot() {
+    let t = TmpDb::new("moved-override-cache");
+    let from = d(2026, 10, 5);
+    let to = d(2026, 10, 18);
+    let doc = "BEGIN:VCALENDAR\n\
+BEGIN:VEVENT\nUID:weekly\nSUMMARY:Sync\nDTSTART:20261005T090000Z\nDTEND:20261005T093000Z\nRRULE:FREQ=WEEKLY\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:weekly\nSUMMARY:Sync (moved)\nRECURRENCE-ID:20261012T090000Z\nDTSTART:20261120T090000Z\nDTEND:20261120T093000Z\nEND:VEVENT\n\
+END:VCALENDAR";
+    let mut meter = thegn_core::calendar::AdmissionMeter::isolated(
+        thegn_core::calendar::AdmissionBudget::default(),
+    );
+    let mut events = Vec::new();
+    thegn_core::calendar::parse_ics_window(doc, "UTC", Some((from, to)), &mut meter, &mut events)
+        .unwrap();
+    let rows: Vec<CalendarRow> = events.iter().map(|event| row_of(event, None)).collect();
+    t.db.replace_calendar_account("work", &rows).unwrap();
+
+    let october = expand_month(&t.db, from, to, chrono_tz::Tz::UTC);
+    assert_eq!(october.error, None);
+    let october = october.events.expect("October expands");
+    assert_eq!(
+        october.iter().map(|(date, _)| *date).collect::<Vec<_>>(),
+        vec![from],
+        "only the 5 Oct master occurrence remains; the 12 Oct slot stays empty"
+    );
+
+    let destination = d(2026, 11, 20);
+    let november = expand_month(&t.db, destination, destination, chrono_tz::Tz::UTC);
+    assert_eq!(november.error, None);
+    let november = november.events.expect("destination expands");
+    assert_eq!(
+        november
+            .iter()
+            .map(|(_, bucket)| bucket.len())
+            .sum::<usize>(),
+        1,
+        "the moved override is visible at its destination"
+    );
+}
+
+#[test]
 fn an_undeserializable_row_is_skipped_not_fatal() {
     // A row written by a newer schema must cost that one event, not the month.
     let t = TmpDb::new("corrupt");
@@ -740,6 +781,57 @@ fn an_undeserializable_row_is_skipped_not_fatal() {
     );
     let events = view.events.expect("the readable rows still show");
     assert_eq!(events.len(), 1);
+}
+
+#[test]
+fn a_blob_calendar_row_keeps_readable_events_and_reminders() {
+    let t = TmpDb::new("corrupt-blob");
+    let (from, to) = window();
+    let mut good = event("good");
+    good.reminders = vec![thegn_core::calendar::Reminder { minutes_before: 10 }];
+    let mut bad = event("bad");
+    bad.reminders = vec![thegn_core::calendar::Reminder { minutes_before: 10 }];
+    assert!(apply_page(
+        &t.db,
+        "work",
+        "ics",
+        &page(vec![good, bad], vec![], ""),
+        from,
+        to,
+    ));
+    t.db.conn_for_test()
+        .execute(
+            "UPDATE calendar_events SET json = X'00' \
+             WHERE account = 'work' AND uid = 'bad'",
+            [],
+        )
+        .unwrap();
+
+    let cached = load_cached(&t.db, from, to).unwrap();
+    assert_eq!(cached.events.len(), 1);
+    assert_eq!(cached.events[0].uid, "good");
+    assert_eq!(cached.skipped, 1);
+
+    let view = expand_month(&t.db, from, to, chrono_tz::Tz::UTC);
+    assert_eq!(
+        view.error,
+        Some(CalendarViewError::MalformedCache(CacheSkips {
+            undecodable: 1,
+            ..Default::default()
+        }))
+    );
+    let events = view.events.expect("the readable rows still show");
+    assert!(
+        events
+            .iter()
+            .any(|(_, evs)| evs.iter().any(|e| e.uid == "good"))
+    );
+
+    let w = reminder_window(0, utc_ms(2026, 8, 21, 8, 49), utc_ms(2026, 8, 21, 8, 51));
+    let due = due_reminders(&t.db, &reminder_cfg(), w).unwrap();
+    assert_eq!(due.reminders.len(), 1, "the good event still fires");
+    assert_eq!(due.reminders[0].event_id, "/good");
+    assert_eq!(due.skipped, 1, "and the loss is reported");
 }
 
 #[test]

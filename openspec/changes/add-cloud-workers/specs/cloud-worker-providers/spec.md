@@ -54,7 +54,9 @@ It SHALL be metered and SHALL require a finite positive `budget_usd`. When
 `allowed_domains` is supplied, the list SHALL contain 1–100 exact hostnames and
 SHALL NOT accept wildcard entries. Omitting the list is valid.
 `network = "enabled"` SHALL require the explicit
-`allow_unrestricted_egress = true` opt-in.
+`allow_unrestricted_egress = true` opt-in. A configured `api_base` SHALL use
+`https` unless its host is loopback (`localhost`, `127.0.0.0/8`, or `[::1]`);
+an empty `api_base` selects the provider default and SHALL be accepted.
 
 #### Scenario: Metered worker lacks a budget
 
@@ -70,3 +72,10 @@ SHALL NOT accept wildcard entries. Omitting the list is valid.
 
 - **WHEN** `allowed_domains` contains a wildcard host pattern
 - **THEN** strict validation rejects the config
+
+#### Scenario: OpenAI Agents configures a remote plain-HTTP api_base
+
+- **WHEN** an OpenAI Agents env sets `api_base = "http://api.example.com/v1"`
+- **THEN** strict validation rejects the config before provider dispatch
+- **AND** a loopback `http://127.0.0.1:8080` or `https://api.example.com/v1`
+  endpoint, or an empty endpoint, is accepted

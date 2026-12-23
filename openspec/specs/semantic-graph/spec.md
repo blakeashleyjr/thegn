@@ -105,6 +105,34 @@ re-parsed, and entities that vanished from a re-parsed file MUST be removed.
 - **THEN** the graph pass completes with no edges written and is recorded as
   done, so later refreshes do not re-run the same oversized diff
 
+### Requirement: Source reads are bounded regular files inside the local worktree
+
+The blast-radius builder SHALL read changed and caller files only for a local
+worktree, opening each path relative to the pinned worktree root through a
+nonblocking, symlink-refusing lookup that resolves every component beneath that
+root. A file MUST be a regular file of at most 8 MiB; a path that is absolute or
+escapes the root, a symlink or concurrent swap to one, a FIFO, device, or other
+non-regular file, or a file over 8 MiB MUST be rejected. A rejected path MUST be
+skipped without parsing, persisting a source hash, or sending its contents to a
+language server, while the remaining eligible changed files still build so the
+footer degrades gracefully to the intra-diff summary. A diff from a remote or
+managed-provider worktree MUST complete as an empty graph pass before running
+the diff, with no local source read against the host-side worktree path.
+
+#### Scenario: A hostile or oversized changed path is skipped
+
+- **WHEN** a diff names a path outside the local worktree, a symlink or FIFO,
+  a file larger than 8 MiB, or a path replaced by one after validation
+- **THEN** the builder does not parse, persist, or query that file and indexes
+  the other eligible changed files
+
+#### Scenario: A remote or provider diff does no local source read
+
+- **WHEN** the worktree location is SSH or managed-provider and a changed path
+  names an existing file under the host-side worktree path
+- **THEN** the graph pass completes with no edges and that host file is not read
+  or indexed
+
 ### Requirement: Blast-radius, coverage, and risk are computed by pure tested logic
 
 thegn SHALL compute the blast-radius summary — caller count, distinct caller
@@ -159,10 +187,11 @@ thegn SHALL expose the blast-radius as a `semantic.blast_radius`
 capability-catalog row projected as a read-scope tool on thegn's MCP server
 (`thegn mcp serve`), taking a worktree argument, returning the changed
 entities with their callers, the untested set, and the risk band in a
-serializable form any external consumer can use. The row MUST be gated by
-`required_scope` and hidden when the serving scopes exclude reads. When no
-graph is available for the worktree the tool MUST return a "graph
-unavailable" result, per the degradation requirement.
+serializable form any external consumer can use. Each caller entity MUST be
+reported once even when multiple edge kinds connect it to the same callee. The
+row MUST be gated by `required_scope` and hidden when the serving scopes
+exclude reads. When no graph is available for the worktree the tool MUST
+return a "graph unavailable" result, per the degradation requirement.
 The tool MUST read caller data through the read-only state opener and MUST NOT
 create state database sidecars or write index rows in the mounted state
 directory.
@@ -277,14 +306,19 @@ tree-sitter, and edges remain LSP-sourced and optional.
   I/O error rather than "not found")
 - **THEN** the file's rows are kept; only a positively absent file is pruned,
   and the unreadable worktree remains protected
+- **AND** the global missing-file sweep resolves canonical worktree roots and
+  preserves files whose stored lexical spelling is owned by an unavailable
+  nested registration
 
 #### Scenario: Equivalent worktree roots share semantic index ownership
 
-- **WHEN** a semantic crawl uses a symlinked or trailing-slash spelling of a
-  registered worktree root
+- **WHEN** a semantic crawl or the global missing-file sweep uses a symlinked
+  or trailing-slash spelling of a registered worktree root
 - **THEN** indexed rows under its canonical spelling are selected and stale
-  rows owned by that worktree are pruned
-- **AND** stale rows owned by a nested registered worktree are preserved
+  rows owned by that live worktree are pruned
+- **AND** stale rows owned by a nested registered worktree are preserved,
+  including an unavailable nested owner whose lexically stored path resolves
+  through a symlink into the live outer root
 
 ### Requirement: The repo map is rendered by pure ranked logic
 

@@ -702,20 +702,25 @@ impl SessionActor {
                         }
                         self.on_detach(&principal, &client_id, subscription);
                     }
+                    // best-effort: Full (child not reading) or Closed (child's
+                    // PTY died) drops the input — `StdinTx` warns once per
+                    // congestion episode under the daemon's log target. Only
+                    // input the writer accepted counts as an answer: a dropped
+                    // keystroke must not lower a raised hand the child never
+                    // saw answered (the sequenced path applies the same rule).
                     Some(SessionMsg::Paste { text }) => {
-                        self.on_input();
                         let bytes = crate::pane_writer::build_paste_bytes(
                             &text,
                             self.emulator.bracketed_paste(),
                         );
-                        let _ = stdin_tx.send(bytes); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                        if stdin_tx.send(bytes).is_ok() {
+                            self.on_input();
+                        }
                     }
-                    // best-effort: Full (child not reading) or Closed (child's
-                    // PTY died) drops the input — `StdinTx` warns once per
-                    // congestion episode under the daemon's log target.
                     Some(SessionMsg::Stdin(bytes)) => {
-                        self.on_input();
-                        let _ = stdin_tx.send(bytes); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                        if stdin_tx.send(bytes).is_ok() {
+                            self.on_input();
+                        }
                         #[cfg(test)]
                         self.record_fairness_turn("input");
                     }
@@ -1174,7 +1179,10 @@ impl SessionActor {
             }
             if sub.tx.capacity().saturating_sub(EXIT_CHANNEL_RESERVE) >= self.sub_cap.div_ceil(2) {
                 sub.lagged = false;
-                recovered.push(sub.client_id.clone());
+                // The attachment id, not the client id: two principals may
+                // hold subscriptions under the same client id, and only the
+                // one that recovered is owed a resync.
+                recovered.push(sub.attachment_id);
             }
             true
         });
@@ -1192,7 +1200,7 @@ impl SessionActor {
         for sub in self
             .subs
             .iter()
-            .filter(|sub| recovered.iter().any(|client| client == &sub.client_id))
+            .filter(|sub| recovered.contains(&sub.attachment_id))
         {
             if sub.tx.capacity() > EXIT_CHANNEL_RESERVE {
                 let _ = sub.tx.try_send(frame.clone()); // best-effort: consumer may have gone away
@@ -4103,6 +4111,72 @@ mod tests {
         let _ = h.msg_tx.send(SessionMsg::Kill).await;
     }
 
+    /// Regression: lag recovery picked its resync targets by client id alone,
+    /// so a healthy subscriber of ANOTHER principal that happened to use the
+    /// same client id got a spurious full-screen snapshot whenever the lagged
+    /// one recovered. Only the recovered attachment is owed the resync.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lag_recovery_resyncs_only_the_recovered_attachment() {
+        let h = spawn_actor("cat", Some(2));
+        let mut slow = attach_as(&h, "t:a", "shared", AttachKind::Observer)
+            .await
+            .expect("slow observer attaches");
+        let mut healthy = attach_as(&h, "t:b", "shared", AttachKind::Observer)
+            .await
+            .expect("healthy observer attaches");
+
+        // Feed one chunk at a time; the healthy subscriber drains each delta
+        // while the slow one reads nothing and lags on the third.
+        for (n, bytes) in [b"first".as_slice(), b"second", b"final"]
+            .into_iter()
+            .enumerate()
+        {
+            h.pane_tx
+                .send(PaneEvent::Output(0, bytes.to_vec()))
+                .await
+                .expect("session accepts PTY output");
+            let frame =
+                tokio::time::timeout(std::time::Duration::from_secs(2), healthy.frames.recv())
+                    .await
+                    .expect("healthy subscriber receives each delta");
+            assert!(
+                matches!(frame, Some(EventFrame::PaneDelta { seq, .. }) if seq == n as u64 + 1),
+                "healthy subscriber gets delta {}, got {frame:?}",
+                n + 1
+            );
+        }
+
+        // Drain the slow subscriber's two queued deltas; its recovery resync
+        // follows on the actor timer.
+        for _ in 0..2 {
+            assert!(matches!(
+                slow.frames.recv().await,
+                Some(EventFrame::PaneDelta { .. })
+            ));
+        }
+        let recovered = tokio::time::timeout(std::time::Duration::from_secs(1), slow.frames.recv())
+            .await
+            .expect("lagged subscriber recovers within the timer bound");
+        assert!(matches!(
+            recovered,
+            Some(EventFrame::PaneSnapshot { seq: 3, .. })
+        ));
+
+        // The actor sends the slow subscriber its snapshot first; probe as a
+        // mailbox barrier so the recovery turn finishes before we check the
+        // healthy receiver for an unwanted second snapshot.
+        probe(&h).await;
+        assert!(
+            matches!(
+                healthy.frames.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ),
+            "a healthy subscriber sharing the client id must not be resynced"
+        );
+
+        let _ = h.msg_tx.send(SessionMsg::Kill).await;
+    }
+
     /// A PTY flood in one session must not hold another session's actor away
     /// from interactive input or its lagged-subscriber snapshot resync. Each
     /// consumed flood chunk is one session-loop turn; sampling the flooder's
@@ -4978,6 +5052,104 @@ mod tests {
             cleared = probe(&h).await.state != PaneAgentState::Blocked;
         }
         assert!(cleared, "stdin answers the raised hand");
+    }
+
+    /// A PTY writer that blocks every write until the test releases it, and
+    /// signals once it has entered its first `write`.
+    struct GatedWriter {
+        gate: std::sync::mpsc::Receiver<()>,
+        entered: Option<oneshot::Sender<()>>,
+    }
+
+    impl std::io::Write for GatedWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+            }
+            self.gate
+                .recv()
+                .map_err(|_| std::io::Error::other("writer gate closed"))?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Regression: raw `Stdin` and `Paste` lowered a raised hand before the
+    /// PTY writer had accepted the bytes. When the writer queue was full (the
+    /// child not reading), the input was dropped but the session still left
+    /// `blocked`, so a supervisor waiting on it saw the agent as answered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropped_input_does_not_lower_a_raised_hand() {
+        let BuiltActor {
+            mut actor,
+            pane_rx,
+            msg_rx,
+            harness: h,
+        } = build_actor_cfg("sleep 30", None, "claude", Config::default());
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        actor.pty.writer = Box::new(GatedWriter {
+            gate: gate_rx,
+            entered: Some(entered_tx),
+        });
+        tokio::spawn(actor.run(pane_rx, msg_rx));
+
+        // One chunk parks the writer thread inside `write`. Wait until it has
+        // actually entered that write so the queue starts empty before the
+        // fillers are enqueued; then fill every slot behind it.
+        h.msg_tx
+            .send(SessionMsg::Stdin(b"x".to_vec()))
+            .await
+            .expect("actor alive");
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+            .await
+            .expect("writer enters its first write")
+            .expect("writer entry signal");
+        for _ in 0..crate::pane_writer::STDIN_CHANNEL_CAP {
+            h.msg_tx
+                .send(SessionMsg::Stdin(b"x".to_vec()))
+                .await
+                .expect("actor alive");
+        }
+        // The mailbox is FIFO: once this probe answers, every filler above
+        // has been handed to the writer, so none can land after the raise.
+        probe(&h).await;
+
+        h.pane_tx
+            .send(PaneEvent::Output(0, b"\x1b]9;pick a branch\x07".to_vec()))
+            .await
+            .expect("actor accepts output");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while probe(&h).await.state != PaneAgentState::Blocked {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "OSC 9 never raised the hand"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        // The writer queue is full, so both of these are dropped.
+        h.msg_tx
+            .send(SessionMsg::Stdin(b"main\n".to_vec()))
+            .await
+            .expect("actor alive");
+        h.msg_tx
+            .send(SessionMsg::Paste {
+                text: "main".into(),
+            })
+            .await
+            .expect("actor alive");
+        assert_eq!(
+            probe(&h).await.state,
+            PaneAgentState::Blocked,
+            "input the writer refused must not answer the raised hand"
+        );
+
+        drop(gate_tx);
+        let _ = h.msg_tx.send(SessionMsg::Kill).await;
     }
 
     /// Count this harness's `session_attention` rows and unread inbox rows.

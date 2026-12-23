@@ -12,6 +12,7 @@
 //! presses and rebuild the overlay's row list.
 
 use std::collections::{BTreeMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 use termwiz::input::KeyCode;
 
@@ -26,6 +27,79 @@ pub(crate) const STALE_AFTER_SECS: i64 = 24 * 60 * 60;
 
 /// Key of the collapsed "Older" group.
 const OLDER_KEY: &str = "older";
+
+/// Test-only work counters that pin the cost of notification rebuilds.
+#[cfg(test)]
+mod work_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static KEY_COMPARES: Cell<usize> = const { Cell::new(0) };
+        static ROW_BUILDS: Cell<usize> = const { Cell::new(0) };
+        static LAYOUTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn reset() {
+        KEY_COMPARES.with(|c| c.set(0));
+        ROW_BUILDS.with(|c| c.set(0));
+        LAYOUTS.with(|c| c.set(0));
+    }
+
+    pub(super) fn key_compares() -> usize {
+        KEY_COMPARES.with(|c| c.get())
+    }
+
+    pub(super) fn row_builds() -> usize {
+        ROW_BUILDS.with(|c| c.get())
+    }
+
+    pub(super) fn layouts() -> usize {
+        LAYOUTS.with(|c| c.get())
+    }
+
+    pub(super) fn bump_key_compare() {
+        KEY_COMPARES.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
+    pub(super) fn bump_row_build() {
+        ROW_BUILDS.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
+    pub(super) fn bump_layout() {
+        LAYOUTS.with(|c| c.set(c.get().saturating_add(1)));
+    }
+}
+
+/// A borrowed key in a batch dismissal's lookup set. Equality is counted in
+/// test builds so the inbox-scale regression can assert the lookup stays
+/// linear rather than scanning every dismissed key per leaf.
+#[derive(Clone, Copy)]
+struct LookupKey<'a>(&'a str);
+
+impl PartialEq for LookupKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(test)]
+        work_count::bump_key_compare();
+        self.0 == other.0
+    }
+}
+
+impl Eq for LookupKey<'_> {}
+
+impl Hash for LookupKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+/// Which leaves have a key in `keys`. One set-backed membership check per leaf.
+fn dismissed_flags<'a>(leaves: &'a [Leaf], keys: &'a [String]) -> Vec<bool> {
+    let gone: HashSet<LookupKey<'a>> = keys.iter().map(|k| LookupKey(k.as_str())).collect();
+    leaves
+        .iter()
+        .map(|l| gone.contains(&LookupKey(l.key.as_str())))
+        .collect()
+}
 
 /// Whether a signal first raised at `ts` (epoch seconds) is stale at `now`.
 /// A signal with no timestamp is never stale.
@@ -202,6 +276,8 @@ fn newest_first(leaves: &[Leaf], members: &mut [usize]) {
 /// substring; while one is set every group is shown expanded so matches are
 /// visible. Pure.
 pub(crate) fn layout(leaves: &[Leaf], expanded: &HashSet<String>, filter: &str) -> Vec<Entry> {
+    #[cfg(test)]
+    work_count::bump_layout();
     let needle = filter.trim().to_lowercase();
     let filtering = !needle.is_empty();
     let vis: Vec<usize> = (0..leaves.len())
@@ -327,15 +403,33 @@ impl NotifTree {
         }
     }
 
-    /// Rows + parallel entries for the current state.
-    fn build(&self) -> (Vec<DetailRow>, Vec<Entry>) {
+    /// The entries for the current state, without materialising their rows
+    /// (a position lookup needs only these).
+    fn entries(&self) -> Vec<Entry> {
         let mut entries = layout(&self.leaves, &self.expanded, &self.filter);
         entries.extend((0..self.tail.len()).map(Entry::Static));
+        entries
+    }
+
+    /// Rows + parallel entries for the current state.
+    fn build(&self) -> (Vec<DetailRow>, Vec<Entry>) {
+        let entries = self.entries();
         let rows = entries.iter().map(|e| self.row_for(e)).collect();
         (rows, entries)
     }
 
+    /// Drop every leaf whose key is in `keys`. The keys go into a set first,
+    /// so a `D` over thousands of stale leaves (the inbox holds up to 2000
+    /// unread rows) costs leaves + keys, not leaves × keys, on the loop.
+    fn remove_keys(&mut self, keys: &[String]) {
+        let drop_leaf = dismissed_flags(&self.leaves, keys);
+        let mut drop_leaf = drop_leaf.into_iter();
+        self.leaves.retain(|_| !drop_leaf.next().unwrap_or(false));
+    }
+
     fn row_for(&self, e: &Entry) -> DetailRow {
+        #[cfg(test)]
+        work_count::bump_row_build();
         match e {
             Entry::Summary(s) => DetailRow::header(s.clone()),
             Entry::KindHeader(k, n) => DetailRow::header(format!("{} ({n})", k.heading())),
@@ -547,17 +641,10 @@ impl DetailOverlay {
                 };
                 let t = self.notif.as_mut()?;
                 t.expanded.remove(&group);
-                // Land on the (now collapsed) group row itself.
-                let anchor = format!("g:{group}");
-                let pos = t
-                    .build()
-                    .1
-                    .iter()
-                    .position(|e| t.entry_id(e).as_deref() == Some(anchor.as_str()));
-                if let Some(p) = pos {
-                    self.sel = p;
-                }
-                self.rebuild_notif();
+                // Land on the (now collapsed) group row; resolving the anchor
+                // in `rebuild_notif_from` reuses the rebuilt layout instead of
+                // computing it a second time here.
+                self.rebuild_notif_from(Some(format!("g:{group}")));
                 Some(DetailOutcome::Pending)
             }
             _ => None,
@@ -568,7 +655,7 @@ impl DetailOverlay {
     pub(crate) fn remove_notif_leaves(&mut self, keys: &[String]) {
         let anchor = self.notif_anchor();
         if let Some(t) = self.notif.as_mut() {
-            t.leaves.retain(|l| !keys.contains(&l.key));
+            t.remove_keys(keys);
             self.rebuild_notif_from(anchor);
         }
     }
@@ -591,7 +678,7 @@ impl DetailOverlay {
             }
             Some(Entry::Group { members, .. }) => {
                 let keys: Vec<String> = members.iter().map(|&i| t.leaves[i].key.clone()).collect();
-                t.leaves.retain(|l| !keys.contains(&l.key));
+                t.remove_keys(&keys);
             }
             Some(Entry::Static(j)) => {
                 t.tail.remove(j);
@@ -763,6 +850,105 @@ mod tests {
         );
         assert_eq!(e.len(), 5, "summary, header, group, two members");
         assert!(layout(&leaves, &HashSet::new(), "zzz").is_empty());
+    }
+
+    /// A `D` over a full inbox of stale leaves removes exactly the dismissed
+    /// keys (every leaf sharing a dismissed key, none other) through the
+    /// set-backed `remove_keys`, at the inbox's 2000-row fetch cap.
+    #[test]
+    fn remove_keys_prunes_exactly_the_dismissed_keys_at_inbox_scale() {
+        let n = 2000;
+        let mut leaves: Vec<Leaf> = (0..n)
+            .map(|i| {
+                leaf(
+                    &format!("n{i}"),
+                    NKind::Info,
+                    "Pipeline b1",
+                    STALE_AFTER_SECS + 1 + i,
+                )
+            })
+            .collect();
+        // A second leaf under an already-used key goes with it, as before.
+        leaves.push(leaf("n7", NKind::Info, "", 5));
+        leaves.push(leaf("keep", NKind::Failed, "", 5));
+        let mut tree = NotifTree::new(leaves, Vec::new());
+        let stale: Vec<usize> = tree.stale_members();
+        assert_eq!(stale.len(), usize::try_from(n).unwrap());
+        let DetailAction::DismissBatch { keys, .. } = dismissal(&tree.leaves, &stale) else {
+            panic!("batch");
+        };
+        let matching = usize::try_from(n).unwrap() + 1;
+        work_count::reset();
+        tree.remove_keys(&keys);
+        let compares = work_count::key_compares();
+        assert!(
+            compares >= matching,
+            "every dismissed leaf must go through the key lookup: {compares}"
+        );
+        assert!(
+            compares <= keys.len() * 8,
+            "dismissal must not rescan every key per leaf: {compares}"
+        );
+        let left: Vec<&str> = tree.leaves.iter().map(|l| l.key.as_str()).collect();
+        assert_eq!(left, ["keep"]);
+        tree.remove_keys(&[]);
+        assert_eq!(tree.leaves.len(), 1, "an empty batch removes nothing");
+    }
+
+    /// Collapsing `←` from a child of an expanded group lands the cursor back
+    /// on the group row and materialises only the final rows, with one layout
+    /// pass rather than a row-building lookup plus the rebuild.
+    #[test]
+    fn left_arrow_collapse_builds_rows_once_and_returns_to_group() {
+        use termwiz::input::Modifiers;
+
+        let leaves: Vec<Leaf> = (0..160)
+            .map(|i| {
+                leaf(
+                    &format!("p{i}"),
+                    NKind::NeedsInput,
+                    "Pipeline b1",
+                    10 + i as i64,
+                )
+            })
+            .collect();
+        let mut ov = DetailOverlay::notif_overlay(
+            "Notifications",
+            leaves,
+            vec![DetailRow::header("Logs")],
+            100,
+            40,
+        );
+        assert_eq!(
+            ov.handle_key(&KeyCode::RightArrow, Modifiers::NONE),
+            DetailOutcome::Pending
+        );
+        assert_eq!(
+            ov.handle_key(&KeyCode::DownArrow, Modifiers::NONE),
+            DetailOutcome::Pending
+        );
+        let child_sel = ov.sel;
+        work_count::reset();
+        assert_eq!(
+            ov.handle_key(&KeyCode::LeftArrow, Modifiers::NONE),
+            DetailOutcome::Pending
+        );
+        let DetailContent::List(l) = &ov.content else {
+            panic!("expected a list");
+        };
+        let group = l
+            .rows
+            .iter()
+            .position(|r| r.text.starts_with("Pipeline b1"))
+            .expect("group row");
+        assert_eq!(ov.sel, group, "collapse returns the cursor to the group");
+        assert_ne!(child_sel, group, "started on a child row");
+        assert_eq!(
+            work_count::row_builds(),
+            l.rows.len(),
+            "collapse materialises only the final rows"
+        );
+        assert_eq!(work_count::layouts(), 1, "collapse lays out once");
     }
 
     #[test]

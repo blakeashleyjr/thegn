@@ -477,17 +477,77 @@ pub struct GateEvidence {
 /// A prose match would have read that as gate evidence and blessed the very
 /// report that admits it has none. So the worker states it explicitly or it
 /// does not count.
+///
+/// The first meaningful `gate:` line is returned, but any `gate:` line whose
+/// result records an explicit failure vetoes the report: a later scoped
+/// success cannot erase a failed gate the same report admits to.
 pub fn gate_evidence(report: &str) -> Option<GateEvidence> {
-    report.lines().find_map(|l| {
+    let mut evidence = None;
+    for l in report.lines() {
         let t = l.trim();
-        let rest = t
+        let Some(rest) = t
             .strip_prefix("gate:")
             .or_else(|| t.strip_prefix("Gate:"))
-            .or_else(|| t.strip_prefix("GATE:"))?;
+            .or_else(|| t.strip_prefix("GATE:"))
+        else {
+            continue;
+        };
         let cited = rest.trim();
-        meaningful_gate_citation(cited).then(|| GateEvidence {
-            cited: cited.to_string(),
-        })
+        if gate_citation_records_failure(cited) {
+            return None;
+        }
+        if evidence.is_none() && meaningful_gate_citation(cited) {
+            evidence = Some(GateEvidence {
+                cited: cited.to_string(),
+            });
+        }
+    }
+    evidence
+}
+
+/// The non-overlapping command/result separator spans of a lowercased
+/// citation, or `None` when two separators overlap (for example `-- —`
+/// sharing a space). A line with overlapping delimiters cannot be split
+/// reliably into a command and a result.
+fn gate_separator_spans(lower: &str) -> Option<Vec<(usize, usize)>> {
+    let mut split = Vec::new();
+    for sep in [" -- ", " — "] {
+        for (at, _) in lower.match_indices(sep) {
+            split.push((at, sep.len()));
+        }
+    }
+    split.sort_unstable_by_key(|(at, _)| *at);
+    if split
+        .windows(2)
+        .any(|pair| pair[0].0 + pair[0].1 > pair[1].0)
+    {
+        return None;
+    }
+    Some(split)
+}
+
+/// Whether a citation records an explicit failure after its first
+/// command/result separator. Text before the first separator is the command,
+/// whose words (`cargo test failure_modes`) are not a result.
+fn gate_citation_records_failure(cited: &str) -> bool {
+    let lower = cited.to_ascii_lowercase();
+    let Some(split) = gate_separator_spans(&lower) else {
+        // Malformed overlapping delimiters still cannot launder a failure.
+        let start = [" -- ", " — "]
+            .iter()
+            .filter_map(|sep| lower.find(sep).map(|at| at + sep.len()))
+            .min();
+        return start.is_some_and(|start| is_explicit_gate_failure(&lower[start..]));
+    };
+    if split.is_empty() {
+        return is_explicit_gate_failure(&lower);
+    }
+    split.iter().enumerate().any(|(i, (at, separator_len))| {
+        let start = at + separator_len;
+        let end = split
+            .get(i + 1)
+            .map_or(lower.len(), |(next_at, _)| *next_at);
+        start <= end && is_explicit_gate_failure(&lower[start..end])
     })
 }
 
@@ -502,14 +562,9 @@ fn meaningful_gate_citation(cited: &str) -> bool {
     // not evidence: there is no command/result boundary to audit. The result
     // follows the LAST separator of either spelling, so a command that itself
     // contains ` -- ` (passing runner args) still splits at its result.
-    let separators = [" -- ", " — "];
-    let mut split = Vec::new();
-    for sep in separators {
-        for (at, _) in lower.match_indices(sep) {
-            split.push((at, sep.len()));
-        }
-    }
-    split.sort_unstable_by_key(|(at, _)| *at);
+    let Some(split) = gate_separator_spans(&lower) else {
+        return false;
+    };
     let Some(&(last_separator, last_separator_len)) = split.last() else {
         return false;
     };
@@ -582,9 +637,27 @@ fn meaningful_gate_citation(cited: &str) -> bool {
 }
 
 fn is_explicit_gate_failure(result: &str) -> bool {
-    ["not run", "did not run", "failed", "failure", " red"]
-        .iter()
-        .any(|bad| result.contains(bad))
+    let lower = result.to_ascii_lowercase();
+    let result = lower.trim();
+    if result == "red" {
+        return true;
+    }
+    let words: Vec<&str> = result
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|word| !word.is_empty())
+        .collect();
+    let has_word = |bad: &str| words.contains(&bad);
+    let has_phrase = |phrase: &[&str]| words.windows(phrase.len()).any(|window| window == phrase);
+    has_word("failed")
+        || has_word("failure")
+        || has_phrase(&["not", "run"])
+        || has_phrase(&["did", "not", "run"])
+        || words.windows(2).any(|pair| {
+            pair[0] == "exit"
+                && pair[1]
+                    .parse::<u64>()
+                    .is_ok_and(|code| code != 0)
+        })
 }
 
 /// A report claiming PASS while citing no gate result.
@@ -1235,6 +1308,76 @@ mod tests {
         assert!(pass_without_gate_evidence(
             "PASS\ngate: just ci -- exit 1 (gate failed) — 12 passed\n"
         ));
+    }
+
+    #[test]
+    fn an_explicitly_failed_gate_line_is_not_erased_by_a_later_passing_one() {
+        // Regression: `gate_evidence` returned the first meaningful line and
+        // skipped the failed one, so a report admitting a red full gate was
+        // blessed by a later scoped run.
+        let report = "PASS\ngate: just ci -- failed\ngate: cargo test -p thegn-core -- 3 passed\n";
+        assert_eq!(gate_evidence(report), None);
+        assert!(pass_without_gate_evidence(report));
+        let report = "PASS\ngate: cargo test -p thegn-core -- 3 passed\ngate: just ci — not run\n";
+        assert_eq!(gate_evidence(report), None);
+        // A failure-shaped word in the command alone is not a failure, and
+        // a malformed extra line without a recorded failure does not veto.
+        let report = "PASS\ngate: cargo test failure_modes — 12 passed\ngate: see artifact\n";
+        assert_eq!(
+            gate_evidence(report).map(|g| g.cited),
+            Some("cargo test failure_modes — 12 passed".to_string())
+        );
+    }
+
+    #[test]
+    fn explicit_negative_gate_forms_veto_in_either_order() {
+        // Regression: a nonzero exit code, a red result, and a separator-free
+        // `not run` all escaped the failure veto, so a later passing scoped
+        // citation blessed a report admitting the full gate did not pass.
+        let passing = "gate: cargo test -p thegn-core -- 3 passed";
+        for failed in [
+            "gate: just ci -- exit 1",
+            "gate: just ci — exit 2",
+            "gate: just ci -- red",
+            "gate: just ci — red",
+            "gate: not run",
+            "gate: did not run",
+        ] {
+            for report in [
+                format!("PASS\n{failed}\n{passing}\n"),
+                format!("PASS\n{passing}\n{failed}\n"),
+            ] {
+                assert_eq!(gate_evidence(&report), None, "report: {report:?}");
+                assert!(pass_without_gate_evidence(&report), "report: {report:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn failure_words_in_runner_arguments_do_not_veto_gate_evidence() {
+        // Regression: `failure_modes` after ` -- ` is a test-binary argument,
+        // not a recorded failure, so a valid earlier gate citation survives.
+        let report = "PASS\ngate: just ci -- exit 0\ngate: cargo test -- failure_modes\n";
+        assert_eq!(
+            gate_evidence(report).map(|g| g.cited),
+            Some("just ci -- exit 0".to_string())
+        );
+        assert!(!pass_without_gate_evidence(report));
+    }
+
+    #[test]
+    fn overlapping_gate_delimiters_are_rejected_without_panicking() {
+        // Regression: ` -- — ` shared a space so slicing the segment between
+        // the two separators panicked on a worker-authored report.
+        let report = "PASS\ngate: cargo test -- — 12 passed\n";
+        assert_eq!(gate_evidence(report), None);
+        assert!(pass_without_gate_evidence(report));
+        let report = "PASS\ngate: cargo test -- — 12 passed\ngate: just ci -- exit 0\n";
+        assert_eq!(
+            gate_evidence(report).map(|g| g.cited),
+            Some("just ci -- exit 0".to_string())
+        );
+        assert!(!pass_without_gate_evidence(report));
     }
 
     #[test]

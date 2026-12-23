@@ -141,6 +141,13 @@ pub(crate) fn spawn_graph_build(
         return;
     };
     tokio::task::spawn_blocking(move || {
+        // Released on unwind too: a panicking build must not leave its live
+        // token in `BUILD_CANCEL`, which would refuse every later build of
+        // this root.
+        let _slot = BuildSlot {
+            root: root.clone(),
+            generation,
+        };
         if let Ok(db) = Db::open() {
             // `None` = the diff could not be read: not a completed pass, so it is
             // not recorded and the next tick retries.
@@ -151,8 +158,19 @@ pub(crate) fn spawn_graph_build(
                 }
             }
         }
-        finish_build(&root, generation);
     });
+}
+
+/// One spawned build's claim on `BUILD_CANCEL`; dropping it finishes the build.
+struct BuildSlot {
+    root: std::path::PathBuf,
+    generation: u64,
+}
+
+impl Drop for BuildSlot {
+    fn drop(&mut self) {
+        finish_build(&self.root, self.generation);
+    }
 }
 
 fn invalidate_file_hash(db: &Db, root: &str, file: &str, entities: &[Entity]) {
@@ -174,6 +192,79 @@ fn invalidate_cancelled_file(
     }
     invalidate_file_hash(db, root, file, entities);
     true
+}
+
+/// The caller rows one changed file contributes, with repeats folded away.
+///
+/// A caller that references a callee N times (or several changed callees of
+/// the file) comes back from the server as N locations. Each entity upsert is
+/// its own SQLite transaction, so writing one per location made a hot symbol's
+/// build cost one commit per reference instead of one per caller.
+///
+/// Upserts are folded per `(file, name, kind)` declaration group, keeping each
+/// change of declaration id. `Db::upsert_entity` remaps and deletes the sole
+/// other id in that group, so folding distinct same-named declarations by id
+/// alone would change which declaration survives and can drop its edges.
+#[derive(Default)]
+struct CallerRows {
+    upserts: Vec<SemEntityRow>,
+    edges: Vec<SemEdgeRow>,
+    last_caller_by_decl: HashMap<(String, String, &'static str), String>,
+    seen_edges: std::collections::HashSet<(String, String)>,
+}
+
+impl CallerRows {
+    /// Record one `caller → callee` reference found in `caller_file`.
+    fn record(
+        &mut self,
+        root: &str,
+        caller_file: &str,
+        caller: &Entity,
+        caller_hash: &str,
+        callee_id: &str,
+    ) {
+        let caller_id = entity_id_at(
+            root,
+            caller_file,
+            &caller.name,
+            caller.kind,
+            caller.start_line,
+        );
+        let decl_key = (
+            caller_file.to_string(),
+            caller.name.clone(),
+            caller.kind.as_db_str(),
+        );
+        if self
+            .last_caller_by_decl
+            .get(&decl_key)
+            .map(String::as_str)
+            != Some(caller_id.as_str())
+        {
+            self.upserts.push(SemEntityRow {
+                id: caller_id.clone(),
+                file: caller_file.to_string(),
+                name: caller.name.clone(),
+                kind: caller.kind,
+                start_line: caller.start_line,
+                end_line: caller.end_line,
+                source_hash: caller_hash.to_string(),
+            });
+            self.last_caller_by_decl.insert(decl_key, caller_id.clone());
+        }
+        if !self
+            .seen_edges
+            .insert((caller_id.clone(), callee_id.to_string()))
+        {
+            return;
+        }
+        let is_test = is_test_entity(caller_file, &caller.name);
+        self.edges.push(SemEdgeRow {
+            src_id: caller_id,
+            dst_id: callee_id.to_string(),
+            kind: if is_test { "test" } else { "ref" }.to_string(),
+        });
+    }
 }
 
 /// A parsed source file: its content hash + tree-sitter entities (full 1-based
@@ -209,6 +300,12 @@ fn build_graph_with_loc_and_file_persist_hook(
     cancel: &CancelToken,
     mut after_file_persist: impl FnMut(),
 ) -> Option<bool> {
+    // The diff's changed paths name files on the location's machine; joining
+    // them to the host-side root would read unrelated local source. A remote
+    // or provider worktree completes as an empty graph pass.
+    if !matches!(loc, GitLoc::Local(_)) {
+        return Some(false);
+    }
     let root_s = root.to_string_lossy().into_owned();
     let diff = head_diff_text(loc)?;
     let files = thegn_core::patch::parse_patch(&diff);
@@ -230,7 +327,9 @@ fn build_graph_with_loc_and_file_persist_hook(
         };
         let abs = root.join(&f.new_path);
         let abs_s = abs.to_string_lossy().into_owned();
-        let Ok(src) = std::fs::read_to_string(&abs) else {
+        // The path comes from the diff of a repository we do not trust: a
+        // tracked link (or a special file) must not be read through.
+        let Some(src) = read_worktree_source(root, &abs, MAX_SOURCE_BYTES) else {
             continue;
         };
         let hash = source_hash(&src);
@@ -244,7 +343,9 @@ fn build_graph_with_loc_and_file_persist_hook(
         }
 
         let file_entities = semantic::parse_entities(&src, lang);
-        let changed = semantic::entities_for_diff(&src, lang, &f.hunks);
+        // Attribute the diff over the entities just parsed: one tree-sitter
+        // parse per changed file, not two.
+        let changed = semantic::entities_for_diff_in(&file_entities, &f.hunks);
 
         // Persist entities with an incomplete marker. The completed hash is
         // recorded only after all outgoing edges have been reconciled.
@@ -325,8 +426,7 @@ fn build_graph_with_loc_and_file_persist_hook(
         };
 
         let mut callee_ids: Vec<String> = Vec::new();
-        let mut edges: Vec<SemEdgeRow> = Vec::new();
-        let mut caller_upserts: Vec<SemEntityRow> = Vec::new();
+        let mut callers = CallerRows::default();
         let mut file_overloaded = false;
 
         for ch in &changed {
@@ -380,28 +480,7 @@ fn build_graph_with_loc_and_file_persist_hook(
                 let Some(caller) = parse.entities.iter().rev().find(|e| e.contains(cline)) else {
                     continue;
                 };
-                let caller_id = entity_id_at(
-                    &root_s,
-                    &cfile,
-                    &caller.name,
-                    caller.kind,
-                    caller.start_line,
-                );
-                let is_test = is_test_entity(&cfile, &caller.name);
-                caller_upserts.push(SemEntityRow {
-                    id: caller_id.clone(),
-                    file: cfile.clone(),
-                    name: caller.name.clone(),
-                    kind: caller.kind,
-                    start_line: caller.start_line,
-                    end_line: caller.end_line,
-                    source_hash: parse.hash.clone(),
-                });
-                edges.push(SemEdgeRow {
-                    src_id: caller_id,
-                    dst_id: callee_id.clone(),
-                    kind: if is_test { "test" } else { "ref" }.to_string(),
-                });
+                callers.record(&root_s, &cfile, caller, &parse.hash, &callee_id);
             }
         }
 
@@ -409,10 +488,10 @@ fn build_graph_with_loc_and_file_persist_hook(
             tracing::debug!(target: "thegn::lsp", file = %f.new_path, "blast radius skipped overloaded references in an LSP file");
         }
 
-        for c in &caller_upserts {
+        for c in &callers.upserts {
             let _ = db.upsert_entity(c); // best-effort: cache write: the symbol graph is derived state; the DB is a cache
         }
-        let _ = db.replace_edges_for_dsts(&callee_ids, &edges); // best-effort: cache write: the symbol graph is derived state; the DB is a cache
+        let _ = db.replace_edges_for_dsts(&callee_ids, &callers.edges); // best-effort: cache write: the symbol graph is derived state; the DB is a cache
         let rows = entity_rows(&root_s, &abs_s, &file_entities, &completed_hash);
         // A zero-entity file still records its hash so it is skipped while unchanged.
         let persisted = if rows.is_empty() {
@@ -517,6 +596,7 @@ fn head_diff_text(loc: &GitLoc) -> Option<String> {
             "diff",
             "--no-color",
             "--no-ext-diff",
+            "--no-textconv",
             "--no-renames",
             "-U3",
             "HEAD",
@@ -546,24 +626,80 @@ fn head_diff_text(loc: &GitLoc) -> Option<String> {
     }
 }
 
+/// Largest source file the graph reads. A changed path names whatever the
+/// worktree holds there, so the read is bounded like every other probe.
+const MAX_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Read a source file for the graph only if it is a regular file that
+/// resolves inside the worktree and is at most `max_bytes` long. The path is
+/// repository-controlled (a diff's changed path, or a caller location): a
+/// link out of the worktree, a device or FIFO, or an oversized file yields
+/// `None`, so nothing outside the worktree is parsed, persisted or sent to the
+/// language server and one path cannot exhaust memory or block the build.
+fn read_worktree_source(root: &Path, abs: &Path, max_bytes: u64) -> Option<String> {
+    read_worktree_source_with(root, abs, max_bytes, || {})
+}
+
+fn read_worktree_source_with(
+    root: &Path,
+    abs: &Path,
+    max_bytes: u64,
+    before_open: impl FnOnce(),
+) -> Option<String> {
+    let rel = abs.strip_prefix(root).ok()?;
+    before_open();
+    let file = match crate::platform::open_beneath::open_regular_beneath(root, rel) {
+        Ok(file) => file,
+        // Non-Unix targets have no pinned beneath-root lookup yet; keep local
+        // graph reads working with the canonical containment check and the
+        // nonblocking final-component open.
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+            return read_worktree_source_path_fallback(root, abs, max_bytes);
+        }
+        Err(_) => return None,
+    };
+    read_source_file(file, max_bytes)
+}
+
+fn read_worktree_source_path_fallback(
+    root: &Path,
+    abs: &Path,
+    max_bytes: u64,
+) -> Option<String> {
+    let canonical_root = std::fs::canonicalize(root).ok()?;
+    let canonical_file = std::fs::canonicalize(abs).ok()?;
+    if !canonical_file.starts_with(&canonical_root) {
+        return None;
+    }
+    let file = crate::platform::open_read_nonblocking_nofollow(&canonical_file).ok()?;
+    read_source_file(file, max_bytes)
+}
+
+fn read_source_file(file: std::fs::File, max_bytes: u64) -> Option<String> {
+    use std::io::Read;
+    // Checked on the opened handle, so a swap cannot turn the read into an
+    // endless or oversized one.
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut src = String::new();
+    let read = file
+        .take(max_bytes.saturating_add(1))
+        .read_to_string(&mut src)
+        .ok()?;
+    (read as u64 <= max_bytes).then_some(src)
+}
+
 /// Ensure `abs` (an absolute path) is parsed into the cache. Best-effort: an
 /// unreadable / unsupported-language file simply leaves no entry.
 fn ensure_parsed(cache: &mut HashMap<std::path::PathBuf, FileParse>, root: &Path, abs: &Path) {
     if cache.contains_key(abs) {
         return;
     }
-    let Ok(canonical_root) = std::fs::canonicalize(root) else {
-        return;
-    };
-    let Ok(canonical_file) = std::fs::canonicalize(abs) else {
-        return;
-    };
-    if !canonical_file.starts_with(&canonical_root) {
-        return;
-    }
     let abs_display = abs.to_string_lossy();
     if let Some(lang) = Lang::from_path(&abs_display)
-        && let Ok(src) = std::fs::read_to_string(&canonical_file)
+        && let Some(src) = read_worktree_source(root, abs, MAX_SOURCE_BYTES)
     {
         let entities = semantic::parse_entities(&src, lang);
         cache.insert(
@@ -707,8 +843,16 @@ fn symbol_pos(
 mod tests {
     use super::*;
 
+    fn build_slot_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn a_same_root_build_does_not_cancel_an_in_flight_build() {
+        let _lock = build_slot_test_lock();
         let root = Path::new("/wt/same-root");
         let (previous, generation) = supersede_build(root).unwrap();
         assert!(supersede_build(root).is_none());
@@ -718,6 +862,7 @@ mod tests {
 
     #[test]
     fn a_different_root_build_cancels_the_previous_token() {
+        let _lock = build_slot_test_lock();
         let previous_root = Path::new("/wt/previous-root");
         let current_root = Path::new("/wt/current-root");
         let (previous, _) = supersede_build(previous_root).unwrap();
@@ -725,6 +870,25 @@ mod tests {
         assert!(previous.is_cancelled());
         assert!(!current.is_cancelled());
         finish_build(current_root, generation);
+    }
+
+    /// Regression: a build that panicked never reached `finish_build`, so its
+    /// un-cancelled token stayed current and no build of that root ran again.
+    #[test]
+    fn a_panicking_build_releases_its_root_for_the_next_build() {
+        let _lock = build_slot_test_lock();
+        let root = Path::new("/wt/panicking-root");
+        let (_token, generation) = supersede_build(root).unwrap();
+        let unwound = std::panic::catch_unwind(|| {
+            let _slot = BuildSlot {
+                root: root.to_path_buf(),
+                generation,
+            };
+            panic!("injected build panic");
+        });
+        assert!(unwound.is_err());
+        let (_next, generation) = supersede_build(root).expect("the root is buildable again");
+        finish_build(root, generation);
     }
 
     #[test]
@@ -795,6 +959,99 @@ mod tests {
         assert!(build_graph(repo.path(), &lsp, &db, &live).is_some());
     }
 
+    /// Perf regression: every reference location used to become its own entity
+    /// upsert (one SQLite transaction each) and its own edge row.
+    #[test]
+    fn repeated_references_from_one_caller_write_one_upsert_and_one_edge() {
+        let root = "/wt/repo";
+        let file = "/wt/repo/src/a.rs";
+        let src = "fn caller() {\n    g();\n    g();\n}\nfn other() {\n    g();\n}\n";
+        let entities = semantic::parse_entities(src, Lang::from_path(file).unwrap());
+        let caller = entities.iter().find(|e| e.name == "caller").unwrap();
+        let other = entities.iter().find(|e| e.name == "other").unwrap();
+        let g = entity_id(root, "/wt/repo/src/b.rs", "g", caller.kind);
+        let h = entity_id(root, "/wt/repo/src/b.rs", "h", caller.kind);
+
+        let mut rows = CallerRows::default();
+        // 200 reference locations inside the same caller body.
+        for _ in 0..200 {
+            rows.record(root, file, caller, "hash", &g);
+        }
+        assert_eq!(rows.upserts.len(), 1, "one upsert per caller entity");
+        assert_eq!(rows.edges.len(), 1, "one edge per (caller, callee)");
+
+        // A second callee of the same caller adds an edge, not an upsert; a
+        // second caller adds both.
+        rows.record(root, file, caller, "hash", &h);
+        rows.record(root, file, other, "hash", &g);
+        rows.record(root, file, other, "hash", &g);
+        assert_eq!(rows.upserts.len(), 2);
+        let edges: Vec<(&str, &str)> = rows
+            .edges
+            .iter()
+            .map(|e| (e.src_id.as_str(), e.dst_id.as_str()))
+            .collect();
+        let caller_id = rows.upserts[0].id.as_str();
+        let other_id = rows.upserts[1].id.as_str();
+        assert_eq!(
+            edges,
+            vec![
+                (caller_id, g.as_str()),
+                (caller_id, h.as_str()),
+                (other_id, g.as_str())
+            ]
+        );
+        assert_eq!(rows.upserts[0].name, "caller");
+        assert_eq!(rows.upserts[0].source_hash, "hash");
+        assert!(rows.edges.iter().all(|e| e.kind == "ref"));
+    }
+
+    /// Regression: `Db::upsert_entity` remaps and deletes the sole other id
+    /// sharing `(file, name, kind)`. Folding same-named callers by id alone can
+    /// change which declaration survives and drop a caller that the original
+    /// upsert sequence kept.
+    #[test]
+    fn interleaved_same_named_callers_keep_the_original_upsert_sequence() {
+        let root = "/wt/repo";
+        let file = "/wt/repo/src/a.rs";
+        let src = "impl First { fn new() {} }\nimpl Second { fn new() {} }\n";
+        let entities = semantic::parse_entities(src, Lang::from_path(file).unwrap());
+        let methods: Vec<_> = entities.iter().filter(|e| e.name == "new").collect();
+        assert_eq!(methods.len(), 2);
+        let a = methods[0];
+        let b = methods[1];
+        let callee_file = "/wt/repo/src/b.rs";
+        let g = entity_id_at(root, callee_file, "g", a.kind, 1);
+        let h = entity_id_at(root, callee_file, "h", a.kind, 1);
+
+        let mut rows = CallerRows::default();
+        // g's references are [A]; h's are [B, A], so the original builder
+        // upserted A, B, A (leaving A's row present).
+        rows.record(root, file, a, "hash", &g);
+        rows.record(root, file, b, "hash", &h);
+        rows.record(root, file, a, "hash", &h);
+        assert_eq!(rows.upserts.len(), 3, "A, B, A transitions are preserved");
+
+        let db = Db::open_memory().unwrap();
+        for c in &rows.upserts {
+            db.upsert_entity(c).unwrap();
+        }
+        db.replace_edges_for_dsts(&[g.clone(), h.clone()], &rows.edges)
+            .unwrap();
+
+        let expected_id = entity_id_at(root, file, &a.name, a.kind, a.start_line);
+        let callers = db.callers_of(&g).unwrap();
+        assert_eq!(callers.len(), 1, "A remains visible as g's caller");
+        assert_eq!(callers[0].id, expected_id);
+        let h_callers: Vec<String> = db
+            .callers_of(&h)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(h_callers, vec![expected_id]);
+    }
+
     #[test]
     fn source_hash_is_stable_and_sensitive() {
         assert_eq!(source_hash("abc"), source_hash("abc"));
@@ -835,6 +1092,150 @@ mod tests {
         assert!(
             !cache.contains_key(&linked_file),
             "an in-tree link must not cause an outside file to be read"
+        );
+    }
+
+    /// Regression: a changed path was read with a plain `read_to_string`, so a
+    /// tracked link out of the worktree had its target parsed into the graph
+    /// (and opened in the language server).
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_link_to_an_outside_file_is_not_read_into_the_graph() {
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("outside.rs");
+        std::fs::write(&outside_file, "pub fn outside_secret() {}\n").unwrap();
+        let repo = committed_repo(&[("src/lib.rs", "pub fn inside() {}\n")]);
+        let linked = repo.path().join("src/leak.rs");
+        std::os::unix::fs::symlink(&outside_file, &linked).unwrap();
+        fixture_git(repo.path(), &["add", "src/leak.rs"]);
+        std::fs::write(
+            repo.path().join("src/lib.rs"),
+            "pub fn inside() { let _ = 1; }\n",
+        )
+        .unwrap();
+
+        let config = thegn_core::config::Config {
+            lsp: thegn_core::config::LspConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let supervisor = crate::lsp::LspSupervisor::from_config(&config);
+        let lsp = supervisor.handle();
+        let db = Db::open_memory().unwrap();
+        assert!(
+            build_graph_with_loc_and_file_persist_hook(
+                repo.path(),
+                &GitLoc::Local(repo.path().to_path_buf()),
+                &lsp,
+                &db,
+                &CancelToken::new(),
+                || {},
+            )
+            .is_some()
+        );
+
+        let inside = repo.path().join("src/lib.rs");
+        assert!(
+            db.file_source_hash(&inside.to_string_lossy())
+                .unwrap()
+                .is_some(),
+            "the regular changed file is still indexed"
+        );
+        assert_eq!(
+            db.file_source_hash(&linked.to_string_lossy()).unwrap(),
+            None,
+            "a link out of the worktree must not be indexed"
+        );
+    }
+
+    #[test]
+    fn read_worktree_source_is_bounded_and_takes_regular_files_only() {
+        let worktree = tempfile::tempdir().unwrap();
+        let file = worktree.path().join("a.rs");
+        std::fs::write(&file, "pub fn a() {}\n").unwrap();
+        assert_eq!(
+            read_worktree_source(worktree.path(), &file, 64).as_deref(),
+            Some("pub fn a() {}\n")
+        );
+        assert_eq!(
+            read_worktree_source(worktree.path(), &file, 14).map(|s| s.len()),
+            Some(14)
+        );
+        assert_eq!(read_worktree_source(worktree.path(), &file, 13), None);
+        // A directory named like a source file is not a regular file.
+        let dir = worktree.path().join("d.rs");
+        std::fs::create_dir(&dir).unwrap();
+        assert_eq!(read_worktree_source(worktree.path(), &dir, 64), None);
+        assert_eq!(
+            read_worktree_source(worktree.path(), &worktree.path().join("gone.rs"), 64),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_worktree_source_rejects_a_file_swapped_after_the_path_check() {
+        let worktree = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("outside.rs");
+        std::fs::write(&outside_file, "pub fn outside() {}\n").unwrap();
+        let file = worktree.path().join("a.rs");
+        std::fs::write(&file, "pub fn inside() {}\n").unwrap();
+        let swapped = read_worktree_source_with(worktree.path(), &file, 64, || {
+            std::fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink(&outside_file, &file).unwrap();
+        });
+        assert_eq!(swapped, None);
+
+        let dir = worktree.path().join("src");
+        std::fs::create_dir(&dir).unwrap();
+        let nested = dir.join("b.rs");
+        std::fs::write(&nested, "pub fn nested() {}\n").unwrap();
+        let outside_dir = outside.path().join("src");
+        std::fs::create_dir(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("b.rs"), "pub fn outside() {}\n").unwrap();
+        let ancestor_swapped = read_worktree_source_with(worktree.path(), &nested, 64, || {
+            std::fs::rename(&dir, worktree.path().join("src.orig")).unwrap();
+            std::os::unix::fs::symlink(&outside_dir, &dir).unwrap();
+        });
+        assert_eq!(ancestor_swapped, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_worktree_source_does_not_block_on_a_fifo_swapped_after_the_path_check() {
+        let worktree = tempfile::tempdir().unwrap();
+        let file = worktree.path().join("pipe.rs");
+        std::fs::write(&file, "pub fn a() {}\n").unwrap();
+        let root = worktree.path().to_path_buf();
+        let target = file.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = read_worktree_source_with(&root, &target, 64, || {
+                std::fs::remove_file(&target).unwrap();
+                nix::unistd::mkfifo(&target, nix::sys::stat::Mode::from_bits_truncate(0o600))
+                    .unwrap();
+            });
+            let _ = tx.send(result);
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(result.ok(), Some(None), "a FIFO open must not block the read");
+    }
+
+    /// Regression: `x.rs -> /dev/zero` in a diff was read without a bound.
+    #[cfg(unix)]
+    #[test]
+    fn read_worktree_source_refuses_an_endless_device_behind_a_link() {
+        let worktree = tempfile::tempdir().unwrap();
+        let link = worktree.path().join("zero.rs");
+        std::os::unix::fs::symlink("/dev/zero", &link).unwrap();
+        assert_eq!(read_worktree_source(worktree.path(), &link, 64), None);
+        // Even were the device inside the root, it is not a regular file.
+        assert_eq!(
+            read_worktree_source(Path::new("/dev"), Path::new("/dev/zero"), 64),
+            None
         );
     }
 
@@ -987,6 +1388,83 @@ mod tests {
             &["-c", "commit.gpgsign=false", "commit", "-qm", "seed"],
         );
         repo
+    }
+
+    #[test]
+    fn head_diff_text_never_runs_a_repository_textconv() {
+        let repo = committed_repo(&[
+            ("sample.rs", "pub fn before() {}\n"),
+            (".gitattributes", "*.rs diff=canary\n"),
+        ]);
+        let marker = repo.path().join("textconv-ran");
+        let driver = repo.path().join("textconv.sh");
+        std::fs::write(
+            &driver,
+            format!("#!/bin/sh\ntouch '{}'\ncat \"$1\"\n", marker.display()),
+        )
+        .unwrap();
+        let textconv = format!("sh '{}'", driver.display());
+        fixture_git(repo.path(), &["config", "diff.canary.textconv", &textconv]);
+        std::fs::write(repo.path().join("sample.rs"), "pub fn after() {}\n").unwrap();
+
+        fixture_git(repo.path(), &["diff", "--textconv", "HEAD"]);
+        assert!(marker.exists(), "explicit textconv is the positive control");
+        std::fs::remove_file(&marker).unwrap();
+
+        let diff = head_diff_text(&GitLoc::Local(repo.path().to_path_buf())).expect("diff");
+        assert!(diff.contains("pub fn after"), "{diff}");
+        assert!(!marker.exists(), "head_diff_text must disable textconv");
+    }
+
+    #[test]
+    fn a_provider_diff_does_not_index_a_host_file_at_the_same_path() {
+        let env_repo = committed_repo(&[("src/lib.rs", "pub fn env_before() {}\n")]);
+        std::fs::write(
+            env_repo.path().join("src/lib.rs"),
+            "pub fn env_after() {}\n",
+        )
+        .unwrap();
+        let host_dir = tempfile::tempdir().unwrap();
+        let host_source = host_dir.path().join("src/lib.rs");
+        std::fs::create_dir_all(host_source.parent().unwrap()).unwrap();
+        std::fs::write(&host_source, "pub fn host_only() {}\n").unwrap();
+        let env_git = env_repo.path().join(".git");
+        let loc = GitLoc::provider(
+            vec![
+                "env".into(),
+                format!("GIT_DIR={}", env_git.display()),
+                format!("GIT_WORK_TREE={}", env_repo.path().display()),
+                "GIT_CONFIG_GLOBAL=/dev/null".into(),
+                "GIT_CONFIG_SYSTEM=/dev/null".into(),
+            ],
+            host_dir.path().to_string_lossy().into_owned(),
+        );
+        let config = thegn_core::config::Config {
+            lsp: thegn_core::config::LspConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let supervisor = crate::lsp::LspSupervisor::from_config(&config);
+        let lsp = supervisor.handle();
+        let db = Db::open_memory().unwrap();
+        assert_eq!(
+            build_graph_with_loc_and_file_persist_hook(
+                host_dir.path(),
+                &loc,
+                &lsp,
+                &db,
+                &CancelToken::new(),
+                || {},
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            db.file_source_hash(&host_source.to_string_lossy()).unwrap(),
+            None,
+            "a remote diff must not read the host's same-named file"
+        );
     }
 
     /// Regression (THE-3373): a `git diff HEAD` over the 2 MiB probe bound used

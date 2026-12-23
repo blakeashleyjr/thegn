@@ -197,7 +197,8 @@ values do not yet share this lock.
   outside the slice in best-effort mode. thegn logs one warning per run that
   aggregate containment could not be applied. To refuse such a launch, set
   `[lsp] require_containment = true`; the request reports why, and a config
-  reload applies the setting to the next start.
+  reload applies the setting to the next start. A reload that turns it on also
+  cancels server starts still in flight, so none lands uncontained.
   `thegn doctor` shows whether containment is required or best-effort; JSON
   includes `require_containment`.
 - `[sandbox.limits] heavy_slots` and `max_load` serialize heavyweight merge
@@ -223,11 +224,15 @@ values do not yet share this lock.
   128-bit random generation suffix, even when captures share a HEAD and second.
   A relative local `dir` resolves against `$XDG_STATE_HOME/thegn`, never the
   working directory; if `XDG_STATE_HOME` is not absolute, the host falls back
-  to `$HOME/.local/state`. Stray non-directory entries in a snapshot prefix
-  (including names that are not valid snapshot IDs) are skipped with a warning;
-  symlinked entries are refused. Before upgrading with an existing relative
-  `dir`, set it to the absolute path of the old store or move that store to the
-  new state-relative location before restarting the host. Otherwise restore
+  to `$HOME/.local/state`. Stray non-directory entries and directories whose
+  names are not valid snapshot IDs in a snapshot prefix are skipped with a
+  warning; symlinked entries are refused. A published local snapshot file
+  remains readable while its only extra link is the exact in-flight publication
+  staging alias (`.tmp-<name>-<32 lowercase hex digits>` in the same directory
+  with the same device and inode); any unrelated hard link is refused. Before
+  upgrading with an existing relative `dir`, set it to the absolute path of
+  the old store or move that store to the new state-relative location before
+  restarting the host. Otherwise restore
   looks for saved IDs under the newly resolved root.
   Snapshot authority keys are versioned and scoped to the controller database
   and canonical repository/worktree paths. Older lossy snapshot prefixes are
@@ -241,6 +246,19 @@ values do not yet share this lock.
   when it cannot read it completely. `thegn config validate` refuses a
   negative or non-finite limit and warns on an unknown provider key or a
   `warn_hourly` above `max_hourly`.
+- `[placement] max_monthly_spend` and `[placement.price]` — the monthly
+  compute cap and the hourly rates it is metered with. `thegn config validate`
+  refuses a negative or non-finite value in either: such a cap would read as
+  uncapped, and such a rate would meter a paid host at $0.
+- `[[placement.autoscale.managed]]` — the ordered lanes autoscale creates
+  hosts from. `thegn config validate` warns about a lane that can never
+  create a host (a provider that is not a sizable VPS kind, a `size` that is
+  not a valid plan slug, or a `cpu`/`memory` that does not parse), warns when
+  `size` is omitted or `"auto"` (the provider's default plan is created, the
+  declared `cpu`/`memory` is still used for capacity accounting, and no
+  concrete `provider:size` price entry can match), and warns about two entries
+  with the same provider and size, which count as one lane and share its host
+  count and create-failure cooldown even when their `region` differs.
 
 ### Issue autopilot
 
@@ -1008,7 +1026,7 @@ The `[activity]` float keys `cpu_percent`, `runaway_core_fraction`,
 `activityUnsolicitedGapSecs` and `activityOutputHintTtlSecs`, each a bounded
 `numbers.between` option. thegn warns about a CPU percentage outside 0 through
 100 or a runaway core fraction outside 0.0 through 1.0, or any non-finite
-value, and still loads it. The six seconds keys are durations: a negative,
+value, and still loads it; a `cpu_percent` of `nan` is treated as the default 3. The six seconds keys are durations: a negative,
 non-finite or over-ten-year value is rejected, as before.
 
 The `[disk]` scalar keys are exposed as `diskShowSizes`, `diskWarnThresholdGb`,
@@ -1099,6 +1117,13 @@ and refuses `api_key_env`. OpenAI Agents accepts `api_key_env` as a SecretRef,
 requires the explicit `allow_unrestricted_egress = true` opt-in. Domain entries
 must be exact hostnames without wildcards. `allowed_domains` may be omitted;
 when specified, it must contain 1–100 entries.
+Strict config validation applies an endpoint rule to OpenAI Agents
+(`api_base`), Fly (`api_base` and `graphql_url`), Hetzner, and DigitalOcean
+(`api_base`): a configured endpoint must use `https`, and plain `http` is
+refused except for a loopback host (`localhost`, `127.0.0.0/8`, or `[::1]`),
+since the endpoint receives the provider API token. An empty endpoint selects
+the provider default and is accepted. Only those four providers run this
+check.
 
 The complete key-by-key documentation is the generated
 [[config-reference]] — schema/example coverage and generated-key coverage keep

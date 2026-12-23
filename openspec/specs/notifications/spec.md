@@ -45,7 +45,9 @@ active helper has remained live through the helper deadline, the dispatcher
 SHALL attempt to terminate and reap that owned helper before resuming delivery
 from its queue. The deadline starts the termination attempt;
 it does not guarantee bounded completion if the platform termination request
-fails while the child remains live.
+fails while the child remains live. If the owned helper has already been reaped
+and only the process-group cleanup signal fails, the dispatcher SHALL treat
+termination as complete and resume delivery instead of quarantining itself.
 
 #### Scenario: Helper exits after the delivery deadline
 
@@ -53,6 +55,13 @@ fails while the child remains live.
   termination succeeds
 - **THEN** the dispatcher reaps it and resumes delivery of the next queued
   notification
+
+#### Scenario: Cleanup signal fails after the helper was reaped
+
+- **WHEN** an overdue desktop helper has been reaped but its process-group
+  cleanup signal fails
+- **THEN** the dispatcher treats termination as complete and resumes delivery
+  of the next queued notification
 
 ### Requirement: Notification age classification
 
@@ -132,6 +141,13 @@ MAY override the effective priority, restrict the delivery channels, mute the
 ephemeral channels, drop the notification entirely, or set a sound. Rules with
 no matching selector are wildcards; evaluation MUST stop after a rule marked
 `stop`.
+A rule's `min_priority` and `set_priority` SHALL each be `info`, `notice`, or
+`alert`, matched case-insensitively with surrounding whitespace trimmed (the
+`Priority::parse` contract); any other value MUST fail config validation for
+global, profile, and repo-overlay rules, because an unparsed `min_priority`
+selector would otherwise match every priority. A tolerant loader SHALL treat a
+present but unparseable `min_priority` as a non-match rather than a wildcard,
+so an invalid rule never silently widens to every priority.
 
 #### Scenario: Mute by worktree
 
@@ -139,10 +155,23 @@ no matching selector are wildcards; evaluation MUST stop after a rule marked
 - **THEN** notifications from that worktree record in the inbox but raise no
   desktop toast, in-app toast, or sound
 
+#### Scenario: A later route rule does not undo a mute
+
+- **WHEN** a muted worktree's notification also matches a later rule whose
+  `route` lists `desktop`, `toast`, `push`, or `sound`
+- **THEN** the route still decides whether the inbox records it, but the
+  ephemeral channels stay muted
+
 #### Scenario: Message regex drops noise
 
 - **WHEN** a rule matches a `message` regex with `drop = true`
 - **THEN** the matching notification is neither recorded nor delivered
+
+#### Scenario: Misspelled rule priority
+
+- **WHEN** a rule sets `min_priority = "allert"` with `drop = true`
+- **THEN** config validation reports the rule index and the value; the rule
+  does not silently apply to every priority
 
 #### Scenario: Rule promotes priority
 
@@ -378,7 +407,8 @@ Slack payloads SHALL obey their text bounds and present effective priority;
 Discord payloads MUST suppress automatic mention parsing. Push message text
 rendered for generic webhooks SHALL escape CommonMark raw HTML and entity
 syntax, and Discord text SHALL escape masked-link bracket syntax before the
-provider applies its payload bound. `telegram`,
+provider applies its payload bound. Rendered push text SHALL drop bidi
+formatting controls and treat a CRLF pair as a single line break. `telegram`,
 `gotify`, and `pushover` SHALL remain reserved until separately implemented.
 
 #### Scenario: A queue alert reaches Slack
@@ -398,6 +428,28 @@ provider applies its payload bound. `telegram`,
   contains `[label](url)`
 - **THEN** CommonMark HTML/entity syntax and Discord masked-link syntax remain
   escaped in the rendered `message`, including at the Discord payload limit
+
+### Requirement: Ntfy token refs fail closed
+
+An ntfy sink with a non-empty `token` SecretRef that cannot be resolved in the
+current environment SHALL fail closed: no provider is built, no unauthenticated
+POST is sent, and the sink's messages count as dead letters (logged by name,
+never by endpoint or secret value). An intentionally empty token SHALL remain a
+valid public topic for ordinary notifications, but MUST NOT carry approval
+nonces.
+
+#### Scenario: Unresolved ntfy token ref refuses delivery
+
+- **WHEN** an ntfy sink configures `token = "env:UNSET_TOKEN"` and the
+  environment variable is unset
+- **THEN** provider construction fails, no authorization-less notification is
+  sent, and phone approvals publish no nonce
+
+#### Scenario: Public topic remains usable for ordinary notifications
+
+- **WHEN** an ntfy sink has an empty token
+- **THEN** ordinary delivery still uses the public topic without an
+  Authorization header, while approval pushes skip it
 
 ### Requirement: Webhook endpoints remain secret
 
@@ -603,6 +655,9 @@ file. Bare pack names, relative paths, and commands SHALL be rejected for
 per-kind values. `always_kinds` and `per_kind` selectors SHALL exactly match
 catalog names; padded, unknown, or otherwise invalid names SHALL fail
 validation, with a did-you-mean suggestion for unknown names when applicable.
+`per_priority` keys SHALL exactly match `info`, `notice`, or `alert`; any
+other key SHALL fail validation because command-mode routing would never
+select it.
 
 #### Scenario: Two kinds, two sounds
 
@@ -683,7 +738,8 @@ completion slot, capability-catalog row, or SQLite state.
 An approval request SHALL be stored as an `agent_attention` notification row
 without a schema change. The Lead MUST NOT be able to resolve it.
 Phone approval pushes SHALL use only topics with `env:` or `file:` token
-references across both legacy push fields and named sinks. A public topic MAY
+references that resolve in the current environment, across both legacy push
+fields and named sinks. A public topic or an unresolved/refused token ref MAY
 remain configured for ordinary notifications, while `thegn doctor` warns that
 it cannot carry phone approvals.
 

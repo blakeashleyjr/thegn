@@ -259,6 +259,20 @@ pub(crate) fn open_or_reconcile(
     // record the wizard's host choice against it — the splash context resolves
     // this pick instead of the (not-yet-written) DB env. See `set_env`.
     let key = (tab.clone(), 0);
+    // The authoritative name may arrive for B while A still owns an optimistic
+    // placeholder with that name. Move A's provisional splash aside intact
+    // BEFORE B claims the name — on both paths: B renaming its own placeholder
+    // in place would otherwise land a second group on the same name, sharing
+    // A's `creating_tabs`/`loading_state` key.
+    displace_other_placeholder(
+        session,
+        sb,
+        loading_state,
+        creating_tabs,
+        gen_tab,
+        generation,
+        &key,
+    );
     if reconcile_name(
         session,
         sb,
@@ -271,40 +285,6 @@ pub(crate) fn open_or_reconcile(
     ) {
         refresh_tab_model(model, session, sb);
     } else {
-        // The authoritative name may arrive for B while A still owns an
-        // optimistic placeholder with that name. Move A's provisional splash
-        // aside intact, then let B own the authoritative name and path.
-        if let Some(owner) = gen_tab.iter().find_map(|(owner, mapped)| {
-            (mapped == &key && *owner != generation && creating_tabs.contains(mapped))
-                .then_some(*owner)
-        }) {
-            let old_key = key.clone();
-            let mut displaced = format!("{} [creating-{owner}]", key.0);
-            let mut suffix = 1usize;
-            while session
-                .worktrees
-                .iter()
-                .any(|group| group.name == displaced)
-            {
-                displaced = format!("{} [creating-{owner}-{suffix}]", key.0);
-                suffix += 1;
-            }
-            if let Some(group) = session
-                .worktrees
-                .iter_mut()
-                .find(|group| group.name == key.0)
-            {
-                group.name = displaced.clone();
-            }
-            creating_tabs.remove(&old_key);
-            let new_key = (displaced.clone(), old_key.1);
-            creating_tabs.insert(new_key.clone());
-            loading_state.rename(&old_key, new_key.clone());
-            if sb.creating.remove(&old_key.0) {
-                sb.creating.insert(displaced.clone());
-            }
-            gen_tab.insert(owner, new_key);
-        }
         open_tab(
             session,
             model,
@@ -322,6 +302,53 @@ pub(crate) fn open_or_reconcile(
     if gen_tab.get(&generation) == Some(&key) {
         loading_state.set_env(key, &env);
     }
+}
+
+/// When another in-flight generation owns the placeholder at `key`, rename that
+/// placeholder (group, `creating_tabs`/`loading_state` key, sidebar dot and
+/// `gen_tab` entry) to a free `"<name> [creating-<owner>]"` name so
+/// `generation` can take `key` for its authoritative tab. The owner's own later
+/// `TabOpened` reconciles the displaced placeholder to its deduped name.
+#[allow(clippy::too_many_arguments)]
+fn displace_other_placeholder(
+    session: &mut Session,
+    sb: &mut SidebarState,
+    loading_state: &mut LoadingState,
+    creating_tabs: &mut HashSet<Key>,
+    gen_tab: &mut GenTab,
+    generation: u64,
+    key: &Key,
+) {
+    let Some(owner) = gen_tab.iter().find_map(|(owner, mapped)| {
+        (mapped == key && *owner != generation && creating_tabs.contains(mapped)).then_some(*owner)
+    }) else {
+        return;
+    };
+    let mut displaced = format!("{} [creating-{owner}]", key.0);
+    let mut suffix = 1usize;
+    while session
+        .worktrees
+        .iter()
+        .any(|group| group.name == displaced)
+    {
+        displaced = format!("{} [creating-{owner}-{suffix}]", key.0);
+        suffix += 1;
+    }
+    if let Some(group) = session
+        .worktrees
+        .iter_mut()
+        .find(|group| group.name == key.0)
+    {
+        group.name = displaced.clone();
+    }
+    creating_tabs.remove(key);
+    let new_key = (displaced.clone(), key.1);
+    creating_tabs.insert(new_key.clone());
+    loading_state.rename(key, new_key.clone());
+    if sb.creating.remove(&key.0) {
+        sb.creating.insert(displaced);
+    }
+    gen_tab.insert(owner, new_key);
 }
 
 /// Mirror the latest accumulated creation steps into the open tab's splash
@@ -1193,6 +1220,123 @@ mod tests {
             "/wt/a-final"
         );
         assert!(!session.worktrees.iter().any(|g| g.name == a_key.0));
+    }
+
+    /// B owns its OWN placeholder (`repo/y`) when its authoritative name lands on
+    /// A's still-creating placeholder (`repo/x`). Renaming B in place must not
+    /// leave two groups named `repo/x` sharing A's creation key: A's splash is
+    /// displaced intact, exactly like the no-placeholder path.
+    #[test]
+    fn reconcile_onto_another_generations_placeholder_displaces_it() {
+        let _isolated = crate::testenv::IsolatedState::new();
+        let mut session = Session::default();
+        let mut model = FrameModel::default();
+        let mut sb = SidebarState::default();
+        let mut loading = LoadingState::default();
+        let mut creating_tabs: HashSet<Key> = HashSet::new();
+        let mut gen_tab: GenTab = HashMap::new();
+        seed_placeholder(
+            &mut session,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut gen_tab,
+            1,
+            "repo/x",
+            "/wt/a-provisional",
+        );
+        seed_placeholder(
+            &mut session,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut gen_tab,
+            2,
+            "repo/y",
+            "/wt/b-provisional",
+        );
+
+        open_or_reconcile(
+            &mut session,
+            &mut model,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut gen_tab,
+            None,
+            2,
+            "repo/x".into(),
+            "/wt/b-authoritative".into(),
+            "env-b".into(),
+            true,
+        );
+
+        assert_eq!(
+            session
+                .worktrees
+                .iter()
+                .filter(|g| g.name == "repo/x")
+                .count(),
+            1,
+            "group names stay unique"
+        );
+        assert_eq!(session.worktrees.len(), 2, "no group added or lost");
+        let b_key = ("repo/x".to_string(), 0);
+        assert_eq!(gen_tab.get(&2), Some(&b_key));
+        let a_key = gen_tab.get(&1).cloned().expect("A keeps a splash");
+        assert_ne!(a_key, b_key);
+        assert!(creating_tabs.contains(&a_key));
+        assert!(creating_tabs.contains(&b_key));
+        assert!(loading.contains_key(&a_key));
+        assert!(sb.creating.contains(&a_key.0));
+        fn path_of(session: &Session, name: &str) -> Option<String> {
+            session
+                .worktrees
+                .iter()
+                .find(|g| g.name == name)
+                .map(|g| g.path.clone())
+        }
+        assert_eq!(
+            path_of(&session, "repo/x").as_deref(),
+            Some("/wt/b-authoritative")
+        );
+        assert_eq!(
+            path_of(&session, &a_key.0).as_deref(),
+            Some("/wt/a-provisional")
+        );
+
+        // B finishing settles only B; A later reconciles to its own name.
+        adopt(
+            &mut session,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut gen_tab,
+            2,
+            "repo/x",
+            "/wt/b-authoritative",
+            None,
+        );
+        assert!(creating_tabs.contains(&a_key), "A's creation key survives");
+        open_or_reconcile(
+            &mut session,
+            &mut model,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut gen_tab,
+            None,
+            1,
+            "repo/x-1".into(),
+            "/wt/a-final".into(),
+            "env-a".into(),
+            true,
+        );
+        assert_eq!(session.worktrees.len(), 2);
+        assert_eq!(
+            path_of(&session, "repo/x-1").as_deref(),
+            Some("/wt/a-final")
+        );
     }
 
     #[test]

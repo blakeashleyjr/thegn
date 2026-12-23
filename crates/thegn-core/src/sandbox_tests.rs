@@ -2336,6 +2336,46 @@ fn systemd_readonly_pin_overrides_nested_writable_agent_config_carve() {
 }
 
 #[test]
+fn systemd_carveout_snapshot_pin_stays_read_only_beside_writable_state() {
+    let mut s = spec(Backend::Systemd);
+    s.read_only_root = true;
+    s.mounts.clear();
+    let carveouts = [
+        Mount {
+            host: "/home/user/.codex/shell_snapshots".into(),
+            dest: "/home/user/.codex/shell_snapshots".into(),
+            ro: true,
+            cache: false,
+        },
+        Mount {
+            host: "/home/user/.codex/sessions".into(),
+            dest: "/home/user/.codex/sessions".into(),
+            ro: false,
+            cache: false,
+        },
+    ];
+    let props = systemd_mount_props_with_carveouts(&s, &carveouts).unwrap();
+    assert!(
+        props
+            .iter()
+            .any(|p| p == "ReadOnlyPaths=/home/user/.codex/shell_snapshots"),
+        "{props:?}"
+    );
+    assert!(
+        !props
+            .iter()
+            .any(|p| p == "ReadWritePaths=/home/user/.codex/shell_snapshots"),
+        "{props:?}"
+    );
+    assert!(
+        props
+            .iter()
+            .any(|p| p == "ReadWritePaths=/home/user/.codex/sessions"),
+        "{props:?}"
+    );
+}
+
+#[test]
 fn bwrap_and_oci_keep_agent_exec_config_pins_after_writable_parent() {
     let config_dir = "/home/user/.claude";
     let settings = format!("{config_dir}/settings.json");
@@ -4022,6 +4062,41 @@ fn owned_containers_bind_the_backend_and_fail_closed() {
         let unproven = OwnedContainers::new("default", [("/wt/feat", observed)]);
         assert!(!unproven.owns(&name, "podman"));
     }
+}
+
+#[test]
+fn owned_containers_skip_worktrees_that_cannot_prove_ownership() {
+    // The host rebuilds this set on the event loop for every hydrate and
+    // container refresh. Worktrees without an observed OCI backend can never
+    // own a listed container, so they must not cost three name digests each.
+    let mut worktrees: Vec<(String, Option<&str>)> = (0..200)
+        .map(|i| (format!("/wt/unsandboxed-{i}"), None))
+        .collect();
+    worktrees.push(("/wt/bwrap".into(), Some("bwrap")));
+    worktrees.push(("/wt/feat".into(), Some("podman")));
+    worktrees.push(("/wt/both".into(), Some("docker")));
+    let owned = OwnedContainers::new(
+        "default",
+        worktrees
+            .iter()
+            .map(|(path, backend)| (path.as_str(), *backend)),
+    );
+    assert_eq!(owned.identity_count(), 6);
+    let feat = container_name("/wt/feat");
+    assert!(owned.owns(&feat, "podman"));
+    assert!(owned.owns(&agent_container_name(&feat), "podman"));
+    assert!(!owned.owns(&feat, "docker"));
+    assert!(owned.owns(&container_name("/wt/both"), "docker"));
+    assert!(!owned.owns(&container_name("/wt/bwrap"), "podman"));
+    assert!(!owned.owns(&container_name("/wt/unsandboxed-0"), "podman"));
+
+    // The same worktree observed on two engines stays proven on both.
+    let twice = OwnedContainers::new(
+        "default",
+        [("/wt/feat", Some("podman")), ("/wt/feat", Some("docker"))],
+    );
+    assert!(twice.owns(&feat, "podman"));
+    assert!(twice.owns(&feat, "docker"));
 }
 
 #[test]
@@ -5722,6 +5797,52 @@ fn stderr_redaction_skips_short_common_values() {
     assert_eq!(stderr, "CI=1 TERM=xterm token=[REDACTED]");
 }
 
+#[test]
+fn payload_redaction_short_value_cannot_split_a_longer_secret() {
+    // A short delivered value (`DEBUG=1`) that occurs inside a longer one must
+    // not cut it into pieces the longer value no longer matches.
+    let stderr = redact_payload_stderr(
+        "error: bad token ghp_a1b2c3d4 rejected".into(),
+        &["1".into(), "ghp_a1b2c3d4".into()],
+    );
+    assert_eq!(stderr, "error: bad token [REDACTED] rejected");
+    assert!(
+        !stderr.contains("b2c3d4"),
+        "secret remainder leaked: {stderr}"
+    );
+}
+
+#[test]
+fn payload_redaction_covers_overlapping_and_repeated_values() {
+    // Two values overlapping in the text, and a value overlapping itself.
+    let stderr = redact_payload_stderr(
+        "x=abcdef y=ababa z=é".into(),
+        &["abcd".into(), "cdef".into(), "aba".into(), "é".into()],
+    );
+    assert_eq!(stderr, "x=[REDACTED] y=[REDACTED] z=[REDACTED]");
+    // Nothing to redact leaves the text untouched.
+    assert_eq!(
+        redact_payload_stderr("plain".into(), &["".into(), "zz".into()]),
+        "plain"
+    );
+}
+
+#[test]
+fn payload_redaction_bounds_work_on_repetitive_near_limit_payload() {
+    use std::time::Instant;
+
+    let secret = "a".repeat(60 * 1024);
+    let stderr = format!("head {} tail", "a".repeat(256 * 1024));
+    let started = Instant::now();
+    let redacted = redact_payload_stderr(stderr, std::slice::from_ref(&secret));
+    assert_eq!(redacted, "head [REDACTED] tail");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "repetitive near-limit redaction took {:?}",
+        started.elapsed()
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn secret_env_file_replaces_a_planted_symlink_without_touching_its_target() {
@@ -6404,6 +6525,39 @@ fn split_image_line_survives_docker_double_trailing_newline() {
     // A missing image line still yields no id, never a guessed one.
     let (_, none) = split_image_line("RUNNING\n0\nfp\n/wt\n\n");
     assert_eq!(none, None);
+}
+
+#[test]
+fn sealed_view_judges_each_mount_once() {
+    // The verdict canonicalizes paths, so a dropped mount must not make every
+    // mount's filesystem checks run a second time.
+    let mut s = spec(Backend::Podman);
+    s.seal_home = Some("/home/u".into());
+    s.mounts = ["/wt/feat", "/home/u/.gnupg", "/srv/data"]
+        .into_iter()
+        .map(|path| Mount {
+            host: path.into(),
+            dest: path.into(),
+            ro: false,
+            cache: false,
+        })
+        .collect();
+    let mut judged = Vec::new();
+    let view = sealed_view_with(&s, |m| {
+        judged.push(m.host.clone());
+        m.host != "/home/u/.gnupg"
+    });
+    assert_eq!(judged, ["/wt/feat", "/home/u/.gnupg", "/srv/data"]);
+    let kept: Vec<&str> = view.mounts.iter().map(|m| m.host.as_str()).collect();
+    assert_eq!(kept, ["/wt/feat", "/srv/data"]);
+
+    let mut calls = 0;
+    let view = sealed_view_with(&s, |_| {
+        calls += 1;
+        true
+    });
+    assert_eq!(calls, 3);
+    assert!(matches!(view, std::borrow::Cow::Borrowed(_)));
 }
 
 #[test]

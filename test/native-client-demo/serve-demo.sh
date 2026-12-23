@@ -40,11 +40,13 @@ command -v curl >/dev/null || {
 # Never inherit a surrounding thegn's identity: this shell may itself be a
 # thegn pane, and THEGN_* (session, socket, token, profile…) would point the
 # demo binary at the real daemon.
-while IFS= read -r var; do unset "$var"; done < <(compgen -e | grep '^THEGN_' || true)
+# shellcheck source=test/lib/env_scrub.sh disable=SC1091
+. "$repo/test/lib/env_scrub.sh"
+env_scrub_matching '^THEGN_' || exit 1
 # Likewise git: run from a hook or another git-driven tool, GIT_DIR and friends
 # would make the `git init/add/commit` and `thegn wt new` below act on the
 # REAL repository. GIT_CONFIG_* (count/key/value injection) goes too.
-while IFS= read -r var; do unset "$var"; done < <(compgen -e | grep -E '^GIT_(DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|COMMON_DIR|NAMESPACE|PREFIX|CEILING_DIRECTORIES|CONFIG.*)$' || true)
+env_scrub_matching '^GIT_(DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|COMMON_DIR|NAMESPACE|PREFIX|CEILING_DIRECTORIES|CONFIG.*)$' || exit 1
 export GIT_CONFIG_NOSYSTEM=1
 # The demo shells are typed into from a web page: they must not inherit the
 # user's agents.
