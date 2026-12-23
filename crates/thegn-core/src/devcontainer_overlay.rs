@@ -533,7 +533,7 @@ fn resolve_under(dir: &Path, p: &str) -> Result<String, &'static str> {
             }
         }
     }
-    Ok(resolved.to_string_lossy().into_owned())
+    resolved.to_str().map(str::to_owned).ok_or("is not valid UTF-8")
 }
 
 fn repository_root(dir: &Path) -> PathBuf {
@@ -1960,6 +1960,41 @@ mod tests {
     }
 
     #[test]
+    fn container_env_exports_precede_poststart_commands() {
+        let dc = parse(
+            r#"{ "image": "x",
+                "containerEnv": { "TZ": "UTC" },
+                "postStartCommand": "echo tz" }"#,
+        )
+        .unwrap();
+        let mut sb = SandboxConfig::default();
+        apply_to_sandbox(&dc, &mut sb, &ctx());
+        let env = sb.init_script.find("export TZ=UTC").expect("env export");
+        let start = sb.init_script.find("echo tz").expect("postStart command");
+        assert!(
+            env < start,
+            "env export must run before postStart: {}",
+            sb.init_script
+        );
+
+        let mut gated = SandboxConfig::default();
+        apply_gated(&dc, &mut gated, &ctx(), "/w", &approvals_for(&dc));
+        let env = gated
+            .init_script
+            .find("export TZ=UTC")
+            .expect("gated env export");
+        let start = gated
+            .init_script
+            .find("echo tz")
+            .expect("gated postStart command");
+        assert!(
+            env < start,
+            "gated env export must run before postStart: {}",
+            gated.init_script
+        );
+    }
+
+    #[test]
     fn poststart_and_postattach_go_to_init_script() {
         let dc = parse(
             r#"{ "image": "x",
@@ -2771,6 +2806,19 @@ mod tests {
             error.contains("escapes the repository through a symlink"),
             "{error}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn referenced_files_refuses_non_utf8_config_path() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let config_dir = root.join(std::ffi::OsString::from_vec(vec![b'p', 0xff]));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config = parse(r#"{ "build": { "dockerfile": "Dockerfile" } }"#).unwrap();
+        let error = referenced_files(&config, &config_dir).unwrap_err();
+        assert!(error.contains("not valid UTF-8"), "{error}");
     }
 
     #[test]

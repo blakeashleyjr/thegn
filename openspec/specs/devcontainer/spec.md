@@ -179,7 +179,9 @@ thegn SHALL refuse absolute paths, parent traversal, and symlink components in
 repo-authored Dockerfile, build-context, Compose-file, and Compose-relative file
 references before lowering them to provider paths. A reference that would
 remain inside the worktree after resolving `..` is still refused; external
-resource access requires a separate canonical capability.
+resource access requires a separate canonical capability. A resolved reference
+path that is not valid UTF-8 SHALL be refused before it is lowered to a
+provider path.
 
 #### Scenario: A contained parent traversal is refused
 
@@ -187,6 +189,13 @@ resource access requires a separate canonical capability.
   `../compose.yml`
 - **THEN** the reference is skipped with a bounded path-policy warning and no
   provider path is produced
+
+#### Scenario: A non-UTF-8 resolved reference is refused
+
+- **WHEN** a repo-authored Dockerfile, build-context, Compose-file, or
+  Compose-relative reference resolves to a path that is not valid UTF-8
+- **THEN** the reference is refused or skipped with a path-policy diagnostic
+  and no provider path is produced
 
 #### Scenario: Malformed JSONC is visible and applies nothing
 
@@ -198,9 +207,12 @@ resource access requires a separate canonical capability.
 
 thegn SHALL allow a top-level repo setting `devcontainer = "<name>"` to select
 a `.devcontainer/<name>/devcontainer.json` variant. The selector SHALL grant no
-trust to the selected content. When multiple variants exist without a
-selector, or a selector matches no candidate, thegn MUST apply none and MUST
-surface the selection failure rather than guessing.
+trust to the selected content. Selector matching SHALL compare the selector
+directly against the relative path and variant directory name rather than a
+lossy Unicode conversion, so a non-UTF-8 variant name MUST NOT match. When
+multiple variants exist without a selector, or a selector matches no candidate,
+thegn MUST apply none and MUST surface the selection failure rather than
+guessing.
 
 #### Scenario: Ambiguous variants apply nothing
 
@@ -214,6 +226,12 @@ surface the selection failure rather than guessing.
 - **WHEN** the repo sets `devcontainer = "b"` and variant `b` requests an image
 - **THEN** variant `b` is selected and its `devcontainer.image` request remains
   pending until separately approved
+
+#### Scenario: A non-UTF-8 variant name cannot match by replacement
+
+- **WHEN** a `.devcontainer/<name>/devcontainer.json` variant directory name is
+  not valid UTF-8 and the selector is the Unicode replacement character
+- **THEN** the variant is not selected and the selection failure is reported
 
 ### Requirement: Host-affecting categories use canonical trust-on-first-use approvals
 
