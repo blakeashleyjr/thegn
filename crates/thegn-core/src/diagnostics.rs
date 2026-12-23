@@ -587,11 +587,13 @@ mod tests {
 
     #[test]
     fn crash_dir_follows_thegn_state_dir_over_xdg_state_home() {
-        let _env = crate::testenv::EnvGuard::set(&[
-            ("XDG_STATE_HOME", "/stable/state"),
-            ("THEGN_STATE_DIR", "/dev/state"),
-        ]);
-        assert_eq!(crash_dir(), PathBuf::from("/dev/state/thegn/crash"));
+        let dev = tempfile::tempdir().unwrap();
+        let dev_str = dev.path().to_str().unwrap().to_owned();
+        let _state = crate::testenv::IsolatedState::with_env(&[(
+            crate::util::THEGN_STATE_DIR_ENV,
+            dev_str.as_str(),
+        )]);
+        assert_eq!(crash_dir(), dev.path().join("thegn/crash"));
     }
 
     fn sample_identity() -> Identity {

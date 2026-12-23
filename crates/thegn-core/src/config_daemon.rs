@@ -762,7 +762,10 @@ mod tests {
         assert_ne!(socket(Some("/dev/state")), socket(None));
         assert_eq!(
             socket(Some("/dev/state")),
-            daemon.socket_path(Some("/run/user/1000"), Path::new("/dev/state/thegn"))
+            daemon.socket_path(
+                Some("/run/user/1000"),
+                &Path::new("/dev/state").join("thegn")
+            )
         );
     }
 

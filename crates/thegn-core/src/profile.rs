@@ -1641,6 +1641,24 @@ mod tests {
         let bare = |_: &str| None;
         let edits = default_restore_env("default", Some("work"), &root, &bare);
         assert!(edits.contains(&("XDG_STATE_HOME", None)));
+        // No instance-owned root inherited ⇒ none is invented.
+        assert!(!edits.iter().any(|(var, _)| *var == util::THEGN_STATE_DIR_ENV));
+    }
+
+    #[test]
+    fn default_from_named_pane_restores_instance_owned_state_root() {
+        let base = std::path::Path::new("/home/x/.thegn-devel/home");
+        let root = profile_root(base, "work").unwrap();
+        let mut env: std::collections::HashMap<&str, std::ffi::OsString> =
+            std::collections::HashMap::new();
+        env.insert(DEFAULT_STATE_HOME_ENV, "/home/x/.thegn-devel/state".into());
+        env.insert(util::THEGN_STATE_DIR_ENV, root.join("state").into_os_string());
+        let lookup = |var: &str| env.get(var).cloned();
+        let edits = default_restore_env("default", Some("work"), &root, &lookup);
+        assert!(edits.contains(&(
+            util::THEGN_STATE_DIR_ENV,
+            Some("/home/x/.thegn-devel/state".into())
+        )));
     }
 
     #[test]

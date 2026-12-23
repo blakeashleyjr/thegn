@@ -396,12 +396,23 @@ pub fn xdg_carveout_report_at(
             });
         }
     } else {
-        let state_home = env(crate::util::THEGN_STATE_DIR_ENV)
+        // Both the instance-owned root and the shell's XDG root hold thegn
+        // state (a different instance's DB and bearer credentials may live in
+        // either), so protect each (THE-4034).
+        let mut protected_states: Vec<PathBuf> = Vec::new();
+        if let Some(owned) = env(crate::util::THEGN_STATE_DIR_ENV)
             .map(PathBuf::from)
             .filter(|dir| dir.is_absolute())
-            .or_else(|| env("XDG_STATE_HOME").map(PathBuf::from))
-            .unwrap_or_else(|| home.join(".local/state"));
-        let protected_state = state_home.join("thegn");
+        {
+            protected_states.push(owned.join("thegn"));
+        }
+        let xdg_state = env("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/state"))
+            .join("thegn");
+        if !protected_states.contains(&xdg_state) {
+            protected_states.push(xdg_state);
+        }
         for (root, leaves) in [
             (state_root.as_ref(), &["bash", "zsh"][..]),
             (data_root.as_ref(), &["fish", "zoxide"][..]),
@@ -431,7 +442,9 @@ pub fn xdg_carveout_report_at(
                         });
                         continue;
                     }
-                    if source.starts_with(&protected_state) || protected_state.starts_with(&source)
+                    if protected_states
+                        .iter()
+                        .any(|state| source.starts_with(state) || state.starts_with(&source))
                     {
                         omissions.push(XdgOmissionEntry {
                             path: source_path,
@@ -1788,7 +1801,7 @@ fn deny_entries(homes: &[PathBuf]) -> Vec<PathBuf> {
         .iter()
         .flat_map(|h| SEALED_HOME_DENY.iter().map(move |d| h.join(d)))
         .chain(SEALED_ABS_DENY.iter().map(PathBuf::from))
-        .chain(std::iter::once(absolute_state_home().join("thegn")))
+        .chain(protected_state_homes().into_iter().map(|dir| dir.join("thegn")))
         .collect::<Vec<_>>();
     if let Some(home) = homes.first() {
         let env = |key: &str| std::env::var_os(key);
@@ -2256,13 +2269,31 @@ fn handoff_tree_contains_symlink(root: &Path) -> bool {
     false
 }
 
-fn absolute_state_home() -> PathBuf {
-    if let Some(dir) = std::env::var_os(crate::util::THEGN_STATE_DIR_ENV)
+/// The instance-owned state root (`THEGN_STATE_DIR`) when it is absolute.
+fn owned_state_home() -> Option<PathBuf> {
+    std::env::var_os(crate::util::THEGN_STATE_DIR_ENV)
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
-    {
-        return dir;
+}
+
+/// The effective state root: the instance-owned root, else the XDG-derived one.
+fn absolute_state_home() -> PathBuf {
+    owned_state_home().unwrap_or_else(xdg_absolute_state_home)
+}
+
+/// Every state root whose `thegn` directory a sealed agent must not reach: the
+/// effective root and the shell's XDG-derived one, which can hold another
+/// instance's DB and bearer credentials (THE-4034).
+fn protected_state_homes() -> Vec<PathBuf> {
+    let mut homes = vec![absolute_state_home()];
+    let xdg = xdg_absolute_state_home();
+    if !homes.contains(&xdg) {
+        homes.push(xdg);
     }
+    homes
+}
+
+fn xdg_absolute_state_home() -> PathBuf {
     let xdg = std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty());
     let configured = if cfg!(windows) {
         xdg.or_else(|| std::env::var_os("LOCALAPPDATA"))
@@ -2701,6 +2732,107 @@ mod tests {
         ] {
             assert!(!reason.as_str().is_empty());
         }
+    }
+
+    #[test]
+    fn xdg_carveouts_protect_the_instance_owned_state_root_and_keep_ordinary_leaves() {
+        let td = tempfile::tempdir().unwrap();
+        let base = td.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let state = base.join("state");
+        let data = base.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(state.join("bash")).unwrap();
+        // The instance-owned root sits inside the XDG `zsh` leaf, so carving
+        // that leaf would expose the owned thegn state.
+        let owned = state.join("zsh");
+        std::fs::create_dir_all(owned.join("thegn")).unwrap();
+        let env = |key: &str| match key {
+            "XDG_STATE_HOME" => Some(state.as_os_str().to_owned()),
+            "XDG_DATA_HOME" => Some(data.as_os_str().to_owned()),
+            "THEGN_STATE_DIR" => Some(owned.as_os_str().to_owned()),
+            _ => None,
+        };
+        let (mounts, omissions) = xdg_carveout_report_at(SandboxProfile::Hardened, &home, &env);
+        assert!(
+            omissions
+                .iter()
+                .any(|entry| entry.reason == XdgOmission::ProtectedState && entry.path == owned),
+            "{omissions:?}"
+        );
+        assert!(!mounts.iter().any(|mount| Path::new(&mount.host) == owned));
+        assert!(
+            mounts
+                .iter()
+                .any(|mount| Path::new(&mount.host) == state.join("bash")),
+            "ordinary shell-history carveouts stay"
+        );
+    }
+
+    #[test]
+    fn sealed_view_protects_both_state_trees_and_admits_only_the_owned_handoff() {
+        use sha2::Digest;
+
+        let owned_dir = tempfile::tempdir().unwrap();
+        let owned_root = owned_dir.path().canonicalize().unwrap();
+        let owned_str = owned_root.to_string_lossy().into_owned();
+        // XDG names the former tree, outside the conventional HOME-relative paths.
+        let state = crate::testenv::IsolatedState::with_env(&[(
+            crate::util::THEGN_STATE_DIR_ENV,
+            owned_str.as_str(),
+        )]);
+        let home = state.root().to_path_buf();
+        let former = state.root().join("state/thegn");
+        std::fs::create_dir_all(&former).unwrap();
+        std::fs::create_dir_all(owned_root.join("thegn")).unwrap();
+        for protected in [&former, &owned_root.join("thegn")] {
+            let mount = Mount {
+                host: protected.to_string_lossy().into_owned(),
+                dest: "/srv/view".into(),
+                ro: true,
+                cache: false,
+            };
+            assert!(sealed_denies_mount(&mount, &home), "{}", protected.display());
+        }
+
+        let worktree = tempfile::tempdir().unwrap();
+        let worktree_root = worktree.path().canonicalize().unwrap();
+        #[cfg(unix)]
+        let hash = {
+            use std::os::unix::ffi::OsStrExt;
+            crate::util::hex_lower(sha2::Sha256::digest(worktree_root.as_os_str().as_bytes()))
+        };
+        #[cfg(not(unix))]
+        let hash = crate::util::hex_lower(sha2::Sha256::digest(
+            worktree_root.to_string_lossy().as_bytes().to_vec(),
+        ));
+        let handoff_in = |root: &Path| {
+            let path = root
+                .join("thegn/worktrees")
+                .join(&hash)
+                .join("pipeline/THE-3117");
+            std::fs::create_dir_all(&path).unwrap();
+            let host = path.to_string_lossy().into_owned();
+            Mount {
+                host: host.clone(),
+                dest: host,
+                ro: false,
+                cache: false,
+            }
+        };
+        assert!(sealed_mount_still_ok_for_worktree(
+            &handoff_in(&owned_root),
+            &home,
+            &worktree_root,
+            true,
+        ));
+        assert!(!sealed_mount_still_ok_for_worktree(
+            &handoff_in(&state.root().join("state")),
+            &home,
+            &worktree_root,
+            true,
+        ));
     }
 
     #[test]

@@ -6755,6 +6755,15 @@ fn profile_window_command(
     command.args(&argv[1..]);
     command.env("THEGN_DIR", thegn_core::profile::base_for(active_profile));
     command.env("XDG_STATE_HOME", thegn_core::profile::default_state_home());
+    // An instance-owned state root outranks XDG_STATE_HOME, so rebind it to the
+    // base state home too; otherwise the new window would keep the source
+    // profile's root (THE-4034).
+    if std::env::var_os(thegn_core::util::THEGN_STATE_DIR_ENV).is_some() {
+        command.env(
+            thegn_core::util::THEGN_STATE_DIR_ENV,
+            thegn_core::profile::default_state_home(),
+        );
+    }
     let inherited_names = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok());
     let clear_names = thegn_core::profile::switch_env_vars_to_clear(inherited_names);
     for name in clear_names {
