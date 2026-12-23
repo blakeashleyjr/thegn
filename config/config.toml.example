@@ -4997,6 +4997,8 @@ regenerate_paths = ["**/Cargo.lock", "**/pnpm-lock.yaml", "**/package-lock.json"
                               # Matched by exact repo-relative path; **/name matches that file in any
                               # directory. A bare name matches only the repo root.
 regenerate_command = ""        # e.g. "cargo update --workspace"; rebuilds regenerate_paths to auto-land them ("" defers instead)
+strip_paths = [".lane/**"]    # remove matching entries from every folded tree; [] disables stripping
+                              # exact paths and **/<name> work as above; <dir>/** matches below that dir
 conflict_handoff = "agent"    # agent | notify | manual — fate of a deferred branch
 #
 # Agent autopilot: with conflict_handoff = "agent" and agent_command set, the
