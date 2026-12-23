@@ -13,6 +13,8 @@
 //!
 //! `sealed` never mounts `$HOME` and does not use this list.
 
+use std::collections::HashSet;
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 
 use crate::sandbox_backend::HostOs;
@@ -168,12 +170,12 @@ pub fn standard_hidden_paths_with_env(
     let Ok(home_canon) = home.canonicalize() else {
         return Vec::new();
     };
+    // `seen` keeps de-duplication O(1) per path: the sibling-repository scan
+    // alone can push up to `2 * MAX_SCAN` entries, and a `Vec::contains`
+    // check made the whole walk quadratic. `hidden` keeps first-seen order.
     let mut hidden: Vec<PathBuf> = Vec::new();
-    let mut push = |path: PathBuf| {
-        if !hidden.contains(&path) {
-            hidden.push(path);
-        }
-    };
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut push = |path: PathBuf| push_unique(&mut hidden, &mut seen, path);
 
     for rel in STANDARD_CREDENTIAL_PATHS {
         if let Some(target) = hide_target(&home.join(rel), &home_canon) {
@@ -369,6 +371,17 @@ pub fn standard_hidden_paths_with_env(
     hidden
 }
 
+// Append `item` only if it is new, keeping first-seen order in `items` while
+// keeping de-duplication O(1) via `seen`.
+fn push_unique<T>(items: &mut Vec<T>, seen: &mut HashSet<T>, item: T)
+where
+    T: Clone + Eq + Hash,
+{
+    if seen.insert(item.clone()) {
+        items.push(item);
+    }
+}
+
 fn resolve_atuin_path(path: PathBuf, base: &Path, home: &Path) -> PathBuf {
     if path == Path::new("~") {
         home.to_path_buf()
@@ -460,7 +473,10 @@ pub(crate) fn host_hidden_masks(
         .zip(mounts)
         .map(|(host, (_, dest))| (host.as_path(), *dest))
         .collect();
+    // `seen` mirrors `masks` so de-duplication stays linear: one mask per
+    // hidden path, and `hidden` can hold thousands of sibling repositories.
     let mut masks = Vec::new();
+    let mut seen: HashSet<EscapeMask> = HashSet::new();
     for (path, kind) in &paths {
         for (index, (host, dest)) in canonical_refs.iter().enumerate() {
             let Ok(relative) = path.strip_prefix(host) else {
@@ -491,9 +507,7 @@ pub(crate) fn host_hidden_masks(
                 &route,
                 explicit_dests,
             ) {
-                if !masks.contains(&mask) {
-                    masks.push(mask);
-                }
+                push_unique(&mut masks, &mut seen, mask);
             }
         }
     }
@@ -536,11 +550,12 @@ pub(crate) fn systemd_hidden_props(
 mod tests {
     use super::{
         HostOs, MACOS_CREDENTIAL_PATHS, MAX_SCAN, STANDARD_CREDENTIAL_PATHS, host_hidden_masks,
-        ssh_entry_is_public, standard_hidden_paths, standard_hidden_paths_with_env,
+        push_unique, ssh_entry_is_public, standard_hidden_paths, standard_hidden_paths_with_env,
         systemd_hidden_props,
     };
     use crate::sandbox_runtime_escape::EscapeMask;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Fixture {
         _temp: tempfile::TempDir,
@@ -609,6 +624,19 @@ mod tests {
             None,
             None,
         )
+    }
+
+    /// An environment lookup with only a fixture-local `THEGN_CONFIG_DIR`, so
+    /// host environment overrides cannot add paths to a hidden list.
+    fn isolated_env(home: &Path) -> impl Fn(&str) -> Option<std::ffi::OsString> + 'static {
+        let config_dir = home.join(".config/thegn").into_os_string();
+        move |key| {
+            if key == "THEGN_CONFIG_DIR" {
+                Some(config_dir.clone())
+            } else {
+                None
+            }
+        }
     }
 
     #[test]
@@ -1094,5 +1122,111 @@ mod tests {
             )],
             "an explicit mount under a hidden sibling repo was made inaccessible"
         );
+    }
+
+    #[test]
+    fn many_sibling_repositories_stay_linear_and_unique() {
+        // Both scanned parents full (`2 * MAX_SCAN` sibling repositories): the
+        // walk must keep one entry per sibling repository; `push_unique` usage
+        // is pinned deterministically by `unique_insertion_stays_linear`.
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap().join("home");
+        for parent in ["code", "wt"] {
+            for index in 0..MAX_SCAN {
+                std::fs::create_dir_all(home.join(parent).join(format!("repo-{index}/.git")))
+                    .unwrap();
+            }
+        }
+        let worktree = home.join("wt/repo-0");
+        let common = home.join("code/repo-0/.git");
+        let env = isolated_env(&home);
+        let h = standard_hidden_paths_with_env(
+            &home,
+            HostOs::Linux,
+            &worktree,
+            Some(common.as_path()),
+            None,
+            None,
+            &env,
+        );
+        let masks = host_hidden_masks(&h, &[(home.as_path(), home.as_path())], &[]);
+        assert_eq!(h.len(), 2 * (MAX_SCAN - 1), "{} hidden", h.len());
+        let unique: std::collections::HashSet<&PathBuf> = h.iter().collect();
+        assert_eq!(unique.len(), h.len(), "duplicate hidden paths");
+        assert_eq!(masks.len(), h.len());
+    }
+
+    #[derive(Clone, Eq)]
+    struct CountingKey(usize);
+
+    impl PartialEq for CountingKey {
+        fn eq(&self, other: &Self) -> bool {
+            EQUALITY_CHECKS.fetch_add(1, Ordering::Relaxed);
+            self.0 == other.0
+        }
+    }
+
+    impl std::hash::Hash for CountingKey {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            std::hash::Hash::hash(&self.0, state);
+        }
+    }
+
+    static EQUALITY_CHECKS: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn unique_insertion_stays_linear() {
+        // A `Vec::contains` de-duplication compares every new key with all
+        // earlier keys, so inserting 2_000 unique keys costs ~2M equality
+        // checks. The hash-set path compares only on the duplicate pass.
+        const N: usize = 2_000;
+        EQUALITY_CHECKS.store(0, Ordering::Relaxed);
+        let mut items = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for value in (0..N).chain(0..N) {
+            push_unique(&mut items, &mut seen, CountingKey(value));
+        }
+        assert_eq!(items.len(), N);
+        assert!(items.iter().enumerate().all(|(index, key)| key.0 == index));
+        let checks = EQUALITY_CHECKS.load(Ordering::Relaxed);
+        assert!(
+            checks < 8 * N,
+            "unique insertion did {checks} equality checks for {N} keys"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hidden_paths_keep_first_seen_order_and_drop_duplicates() {
+        // Two credential links resolving to one target hide it once, at the
+        // position of the first link.
+        let f = fixture();
+        let vault = f.home.join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::remove_dir_all(f.home.join(".aws")).unwrap();
+        std::os::unix::fs::symlink(&vault, f.home.join(".aws")).unwrap();
+        std::os::unix::fs::symlink(&vault, f.home.join(".kube")).unwrap();
+        let env = isolated_env(&f.home);
+        let h = standard_hidden_paths_with_env(
+            &f.home,
+            HostOs::Linux,
+            &f.worktree,
+            Some(f.common.as_path()),
+            None,
+            None,
+            &env,
+        );
+        assert_eq!(h.iter().filter(|path| **path == vault).count(), 1, "{h:?}");
+        assert_eq!(h.first(), Some(&vault), "{h:?}");
+        let gcloud = h.iter().position(|p| *p == f.home.join(".config/gcloud"));
+        assert!(gcloud.is_some_and(|index| index > 0), "{h:?}");
+        let home = f.home.as_path();
+        // Repeated route: mask-level de-duplication must still produce one
+        // mask per hidden path.
+        let masks = host_hidden_masks(&h, &[(home, home), (home, home)], &[]);
+        assert_eq!(masks.first(), Some(&EscapeMask::Tmpfs(vault)), "{masks:?}");
+        assert_eq!(masks.len(), h.len(), "masks: {masks:?}");
+        let unique: std::collections::HashSet<&EscapeMask> = masks.iter().collect();
+        assert_eq!(unique.len(), masks.len(), "duplicate masks: {masks:?}");
     }
 }
