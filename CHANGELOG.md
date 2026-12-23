@@ -7,6 +7,10 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- README's home-manager release-package recipe now evaluates: `thegn-release` is a `flake = false` input on the gnu archive and `package` calls `inputs.thegn.legacyPackages.<system>.releasePackage inputs.thegn-release` (THE-4136).
+
 ## [0.1.0-alpha.183] — 2026-12-19
 
 ### Fixed
