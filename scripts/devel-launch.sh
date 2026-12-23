@@ -50,6 +50,7 @@ print_env() {
   printf "export %s='%s'\n" THEGN_CONFIG_DIR "$cfg"
   printf "export %s='%s'\n" THEGN_NO_MIGRATE 1
   printf "export %s='%s'\n" THEGN_CHANNEL dev
+  printf "export %s='%s'\n" THEGN_INSTANCE dev
   printf "export %s='%s'\n" PATH "$(dev_path)"
   # THEGN_BIN is for scripts (the dev binary's absolute path); thegn itself does not read it.
   printf "export %s='%s'\n" THEGN_BIN "$bin"
@@ -219,6 +220,7 @@ launch() {
     "THEGN_CONFIG_DIR=$cfg" \
     "THEGN_NO_MIGRATE=1" \
     "THEGN_CHANNEL=dev" \
+    "THEGN_INSTANCE=dev" \
     "PATH=$(dev_path)"
   if [ "${WAYLAND_DISPLAY+x}" = x ]; then
     set -- "$@" "WAYLAND_DISPLAY=$WAYLAND_DISPLAY"
@@ -245,6 +247,7 @@ daemon() {
     "THEGN_CONFIG_DIR=$cfg" \
     "THEGN_NO_MIGRATE=1" \
     "THEGN_CHANNEL=dev" \
+    "THEGN_INSTANCE=dev" \
     "PATH=$(dev_path)"
   if [ "${WAYLAND_DISPLAY+x}" = x ]; then
     set -- "$@" "WAYLAND_DISPLAY=$WAYLAND_DISPLAY"

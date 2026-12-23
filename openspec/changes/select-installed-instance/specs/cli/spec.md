@@ -14,6 +14,11 @@ credential-like values. `thegn instance exec stable|dev -- <command...>` SHALL
 run the first operand as the program, pass remaining operands unchanged, and
 preserve the command's exit status. A selected command SHALL refuse a schema
 mismatch before opening a migration path.
+At startup, the binary SHALL resolve its instance from the explicit selector,
+`THEGN_INSTANCE`, then its managed binary location. It SHALL write matching
+instance and root identity markers to the state, config, and app-home roots,
+and refuse a mismatch before opening the database. An unmarked legacy root may
+be adopted only when all roots match that instance's managed layout defaults.
 
 #### Scenario: Stable command from a dev shell
 
@@ -59,3 +64,15 @@ issues.list` with dev overrides in its environment
   binary's supported schema
 - **THEN** the command reports the mismatch and leaves the database version
   unchanged
+
+#### Scenario: Mixed instance roots
+
+- **WHEN** a dev process has a stable state, config, or app-home root
+- **THEN** startup refuses with exit status 2, names the mismatched roots and
+  marker values, and does not open the database or write a crash report
+
+#### Scenario: Instance identity is visible in doctor
+
+- **WHEN** `thegn doctor` runs
+- **THEN** it reports whether the state, config, and app-home instance markers
+  agree and includes the selected instance and root identity

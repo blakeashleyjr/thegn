@@ -1649,7 +1649,6 @@ fn report_startup_error<W, F>(
 
 fn main() -> std::process::ExitCode {
     thegn_svc::install_ring_crypto_provider();
-    install_credential_audit_sink();
     let mut error_policy = StartupErrorPolicy {
         record: true,
         allow_chain_stderr: true,
@@ -1700,32 +1699,6 @@ fn main() -> std::process::ExitCode {
             }
             std::process::ExitCode::from(code as u8)
         }
-    }
-}
-
-fn install_credential_audit_sink() {
-    let (sender, receiver) = std::sync::mpsc::sync_channel(512);
-    if !thegn_core::secret_audit::install_persistence_sink(sender) {
-        return;
-    }
-    let result = std::thread::Builder::new()
-        .name("credential-audit-writer".into())
-        .spawn(move || {
-            let db = match thegn_core::db::Db::open() {
-                Ok(db) => db,
-                Err(error) => {
-                    tracing::debug!(%error, "credential audit DB unavailable");
-                    return;
-                }
-            };
-            while let Ok(row) = receiver.recv() {
-                if let Err(error) = db.record_credential_audit(&row) {
-                    tracing::warn!(%error, "could not persist credential audit row");
-                }
-            }
-        });
-    if let Err(error) = result {
-        tracing::warn!(%error, "could not start credential audit writer");
     }
 }
 
@@ -2428,6 +2401,9 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     }
     .map_err(|error| anyhow::anyhow!("profile selection refused: {error}"))?;
 
+    check_instance_coherence()?;
+    cmd::creds::install_credential_audit_sink();
+
     if std::env::var_os("THEGN_INSTANCE_SELECTED").as_deref() == Some(std::ffi::OsStr::new("1")) {
         let observed = match thegn_core::db::Db::open_read_only_current()? {
             Some(db) => Some(db.schema_version()?),
@@ -2605,6 +2581,119 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     // down its alternate screen and maps Retryable to exit 2. Returning here
     // also lets the runtime, profile lock, and other guards unwind normally.
     result
+}
+
+fn check_instance_coherence() -> anyhow::Result<()> {
+    let home = thegn_core::util::home();
+    let binary = std::env::current_exe()?;
+    let selected = thegn_core::instance::selected_instance(
+        None,
+        std::env::var("THEGN_INSTANCE").ok().as_deref(),
+        &binary,
+        &home,
+    )
+    .map_err(instance_refusal)?;
+    let state = thegn_core::util::xdg_state_home();
+    let config = thegn_core::util::thegn_config_dir();
+    let app_home = thegn_core::util::thegn_dir();
+    let roots = [state.as_path(), config.as_path(), app_home.as_path()];
+    let defaults = match selected {
+        thegn_core::instance::InstanceKind::Stable => [
+            home.join(thegn_core::instance::layout_path("stable_state").ok_or_else(|| {
+                anyhow::anyhow!("missing stable_state in instance-layout.txt")
+            })?),
+            home.join(thegn_core::instance::layout_path("stable_config").ok_or_else(|| {
+                anyhow::anyhow!("missing stable_config in instance-layout.txt")
+            })?),
+            home.join(".thegn"),
+        ],
+        thegn_core::instance::InstanceKind::Dev => [
+            home.join(thegn_core::instance::layout_path("dev_state").ok_or_else(|| {
+                anyhow::anyhow!("missing dev_state in instance-layout.txt")
+            })?),
+            home.join(thegn_core::instance::layout_path("dev_config").ok_or_else(|| {
+                anyhow::anyhow!("missing dev_config in instance-layout.txt")
+            })?),
+            home.join(thegn_core::instance::layout_path("dev_home").ok_or_else(|| {
+                anyhow::anyhow!("missing dev_home in instance-layout.txt")
+            })?),
+        ],
+    };
+    let marker_paths = [
+        state.join("thegn/instance"),
+        config.join("instance"),
+        app_home.join("instance"),
+    ];
+    let mut marker_text: [Option<String>; 3] = [None, None, None];
+    for (index, path) in marker_paths.iter().enumerate() {
+        marker_text[index] = match std::fs::read_to_string(path) {
+            Ok(value) => Some(value),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(instance_refusal(format!(
+                    "cannot read instance marker {}: {error}",
+                    path.display()
+                )));
+            }
+        };
+    }
+    let marker = thegn_core::instance::check_root_markers(
+        selected,
+        roots,
+        [&defaults[0], &defaults[1], &defaults[2]],
+        [
+            marker_text[0].as_deref(),
+            marker_text[1].as_deref(),
+            marker_text[2].as_deref(),
+        ],
+        None,
+    )
+    .map_err(instance_refusal)?;
+    let rendered = if marker.root_id.starts_with("legacy-") {
+        thegn_core::instance::InstanceMarker {
+            kind: selected,
+            root_id: thegn_core::instance::root_id(
+                selected,
+                [&defaults[0], &defaults[1], &defaults[2]],
+            ),
+        }
+        .render()
+    } else {
+        marker.render()
+    };
+    for path in marker_paths {
+        let parent = path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("invalid instance marker path"))?;
+        std::fs::create_dir_all(parent)?;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                use std::io::Write as _;
+                file.write_all(rendered.as_bytes())?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let current = std::fs::read_to_string(&path)?;
+                if current != rendered {
+                    return Err(instance_refusal(format!(
+                        "instance roots disagree: root {} has marker {}; expected {}. Fix the instance selection or restore matching roots",
+                        path.display(),
+                        current.trim(),
+                        rendered.trim()
+                    )));
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn instance_refusal(message: String) -> anyhow::Error {
+    anyhow::Error::new(cmd::Retryable(anyhow::Error::new(PublicRefusal(message))))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

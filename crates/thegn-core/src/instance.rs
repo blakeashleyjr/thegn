@@ -3,6 +3,225 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+/// The two installed thegn instances.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstanceKind {
+    Stable,
+    Dev,
+}
+
+impl InstanceKind {
+    /// Parse an instance name used by the CLI and marker files.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "stable" => Ok(Self::Stable),
+            "dev" => Ok(Self::Dev),
+            _ => Err(format!("unknown instance {value:?}; known instances: stable, dev")),
+        }
+    }
+
+    /// The canonical marker and environment value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Dev => "dev",
+        }
+    }
+}
+
+/// Resolve explicit instance selection before environment and binary location.
+pub fn selected_instance(
+    cli: Option<&str>,
+    env: Option<&str>,
+    binary: &Path,
+    home: &Path,
+) -> Result<InstanceKind, String> {
+    if let Some(value) = cli {
+        return InstanceKind::parse(value);
+    }
+    if let Some(value) = env {
+        return InstanceKind::parse(value);
+    }
+    let binary = std::fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
+    let file_name = binary
+        .file_name()
+        .ok_or_else(|| format!("cannot determine thegn instance for {}", binary.display()))?;
+    for (kind, layout_key) in [
+        (InstanceKind::Dev, "dev_binary"),
+        (InstanceKind::Stable, "stable_binary"),
+    ] {
+        let Some(relative) = layout_path(layout_key) else {
+            continue;
+        };
+        let expected = home.join(relative).with_file_name(file_name);
+        let expected = std::fs::canonicalize(&expected).unwrap_or(expected);
+        if binary == expected {
+            return Ok(kind);
+        }
+    }
+    Err(format!(
+        "cannot determine the thegn instance for {}; set THEGN_INSTANCE=stable or dev",
+        binary.display()
+    ))
+}
+
+/// Marker value shared by one instance's state, config, and app-home roots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceMarker {
+    pub kind: InstanceKind,
+    pub root_id: String,
+}
+
+impl InstanceMarker {
+    /// Parse the on-disk `instance` marker (`stable <root-id>` or `dev <root-id>`).
+    pub fn parse(value: &str) -> Result<Self, String> {
+        let mut fields = value.split_whitespace();
+        let kind = fields.next().ok_or_else(|| "empty instance marker".to_owned())?;
+        let root_id = fields.next().ok_or_else(|| "instance marker has no root id".to_owned())?;
+        if fields.next().is_some() || root_id.is_empty() {
+            return Err("malformed instance marker".to_owned());
+        }
+        if !root_id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        {
+            return Err("malformed instance marker root id".to_owned());
+        }
+        Ok(Self {
+            kind: InstanceKind::parse(kind)?,
+            root_id: root_id.to_owned(),
+        })
+    }
+
+    /// Render a marker suitable for an `instance` file.
+    pub fn render(&self) -> String {
+        format!("{} {}\n", self.kind.as_str(), self.root_id)
+    }
+}
+
+/// Derive a stable UUID-shaped identity for a set of roots.
+pub fn root_id(kind: InstanceKind, roots: [&Path; 3]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(kind.as_str().as_bytes());
+    for root in roots {
+        digest.update([0]);
+        digest.update(root.as_os_str().to_string_lossy().as_bytes());
+    }
+    let bytes = digest.finalize();
+    let hex = bytes
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join("");
+    let mut hex = hex;
+    hex.replace_range(12..13, "5");
+    let variant = match hex.as_bytes()[16] {
+        b'0'..=b'7' => '8',
+        b'8'..=b'b' => '9',
+        b'c'..=b'd' => 'a',
+        _ => 'b',
+    };
+    hex.replace_range(16..17, &variant.to_string());
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+/// Check that all present markers and a control socket agree with the selection.
+/// Missing markers are accepted only for roots equal to the selected defaults.
+pub fn check_root_markers(
+    selected: InstanceKind,
+    roots: [&Path; 3],
+    defaults: [&Path; 3],
+    markers: [Option<&str>; 3],
+    socket_instance: Option<&str>,
+) -> Result<InstanceMarker, String> {
+    let labels = ["state", "config", "THEGN_DIR"];
+    let mut parsed: [Option<InstanceMarker>; 3] = [None, None, None];
+    for (index, value) in markers.into_iter().enumerate() {
+        if let Some(value) = value {
+            parsed[index] = Some(InstanceMarker::parse(value).map_err(|error| {
+                format!(
+                    "{} root {} has invalid marker ({error})",
+                    labels[index],
+                    roots[index].display()
+                )
+            })?);
+        } else if roots[index] != defaults[index] {
+            return Err(format!(
+                "{} root {} has no instance marker and is not the {} layout default; set THEGN_INSTANCE and use matching roots",
+                labels[index],
+                roots[index].display(),
+                selected.as_str()
+            ));
+        }
+    }
+    let marker = parsed
+        .iter()
+        .flatten()
+        .next()
+        .cloned()
+        .unwrap_or_else(|| InstanceMarker {
+            kind: selected,
+            root_id: format!("legacy-{}", selected.as_str()),
+        });
+    for (index, current) in parsed.iter().enumerate() {
+        if let Some(current) = current
+            && current != &marker
+        {
+            let summary = labels
+                .iter()
+                .enumerate()
+                .map(|(index, label)| {
+                    let value = parsed[index]
+                        .as_ref()
+                        .map(|marker| marker.render().trim().to_owned())
+                        .unwrap_or_else(|| "missing".to_owned());
+                    format!("{label} root {} marker {value}", roots[index].display())
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!(
+                "instance roots disagree: {summary}; fix --instance/THEGN_INSTANCE and restore matching roots"
+            ));
+        }
+    }
+    if marker.kind != selected {
+        let summary = labels
+            .iter()
+            .enumerate()
+            .map(|(index, label)| {
+                let value = parsed[index]
+                    .as_ref()
+                    .map(|marker| marker.render().trim().to_owned())
+                    .unwrap_or_else(|| "missing".to_owned());
+                format!("{label} root {} marker {value}", roots[index].display())
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!(
+            "instance roots disagree: selected {}; {summary}; fix --instance/THEGN_INSTANCE or restore matching roots",
+            selected.as_str()
+        ));
+    }
+    if let Some(socket) = socket_instance
+        && socket != selected.as_str()
+    {
+        return Err(format!(
+            "THEGN_CONTROL_SOCKET belongs to the {socket} instance while selected instance is {}; clear or replace THEGN_CONTROL_SOCKET",
+            selected.as_str()
+        ));
+    }
+    Ok(marker)
+}
+
 const INSTALL_LAYOUT: &str = include_str!("../../../instance-layout.txt");
 
 /// Relative installation path shared with the update and dev launch scripts.
@@ -40,6 +259,7 @@ pub const INSTANCE_VARS: &[&str] = &[
     "THEGN_EVENT",
     "THEGN_NO_MIGRATE",
     "THEGN_BIN",
+    "THEGN_INSTANCE",
     "THEGN_DEVEL_BIN",
     "THEGN_SESSION_ID",
     "THEGN_PROFILE",
@@ -101,6 +321,7 @@ pub fn resolve_instance(name: &str, installed: &InstalledInstances) -> Result<In
     let mut set = vec![
         ("HOME", installed.home.as_os_str().to_owned()),
         ("THEGN_BIN", binary.as_os_str().to_owned()),
+        ("THEGN_INSTANCE", OsString::from(name)),
         ("PATH", path),
     ];
     if name == "stable" {
@@ -193,6 +414,93 @@ mod tests {
                 std::env::join_paths([fixture_path("/usr/bin"), fixture_path("/bin")]).unwrap(),
             ),
         }
+    }
+
+    #[test]
+    fn selection_prefers_cli_then_environment_then_managed_binary() {
+        let home = fixture_path("/home/example");
+        let dev_binary = home.join(".thegn-devel/bin/thegn");
+        assert_eq!(
+            selected_instance(Some("stable"), Some("dev"), &dev_binary, &home).unwrap(),
+            InstanceKind::Stable
+        );
+        assert_eq!(
+            selected_instance(None, Some("stable"), &dev_binary, &home).unwrap(),
+            InstanceKind::Stable
+        );
+        assert_eq!(
+            selected_instance(None, None, &dev_binary, &home).unwrap(),
+            InstanceKind::Dev
+        );
+    }
+
+    #[test]
+    fn root_markers_accept_matching_roots_and_reject_each_mismatch_pair() {
+        let roots = [
+            fixture_path("/roots/state"),
+            fixture_path("/roots/config"),
+            fixture_path("/roots/home"),
+        ];
+        let defaults = roots.clone();
+        let stable = "stable 00000000-0000-5000-8000-000000000001";
+        let dev = "dev 00000000-0000-5000-8000-000000000002";
+        assert!(check_root_markers(
+            InstanceKind::Stable,
+            [&roots[0], &roots[1], &roots[2]],
+            [&defaults[0], &defaults[1], &defaults[2]],
+            [Some(stable), Some(stable), Some(stable)],
+            None,
+        )
+        .is_ok());
+        for pair in [[0, 1], [0, 2], [1, 2]] {
+            let mut markers = [Some(stable), Some(stable), Some(stable)];
+            markers[pair[1]] = Some(dev);
+            let error = check_root_markers(
+                InstanceKind::Stable,
+                [&roots[0], &roots[1], &roots[2]],
+                [&defaults[0], &defaults[1], &defaults[2]],
+                markers,
+                None,
+            )
+            .unwrap_err();
+            assert!(error.contains("roots disagree"), "{error}");
+        }
+    }
+
+    #[test]
+    fn unmarked_custom_root_is_refused_and_control_instance_must_match() {
+        let roots = [
+            fixture_path("/roots/state"),
+            fixture_path("/roots/config"),
+            fixture_path("/roots/home"),
+        ];
+        let different_defaults = [
+            fixture_path("/defaults/state"),
+            fixture_path("/defaults/config"),
+            fixture_path("/defaults/home"),
+        ];
+        let error = check_root_markers(
+            InstanceKind::Stable,
+            [&roots[0], &roots[1], &roots[2]],
+            [
+                &different_defaults[0],
+                &different_defaults[1],
+                &different_defaults[2],
+            ],
+            [None, None, None],
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("no instance marker"), "{error}");
+        let error = check_root_markers(
+            InstanceKind::Stable,
+            [&roots[0], &roots[1], &roots[2]],
+            [&roots[0], &roots[1], &roots[2]],
+            [None, None, None],
+            Some("dev"),
+        )
+        .unwrap_err();
+        assert!(error.contains("THEGN_CONTROL_SOCKET"), "{error}");
     }
 
     #[test]
