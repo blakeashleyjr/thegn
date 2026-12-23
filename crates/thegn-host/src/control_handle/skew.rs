@@ -71,6 +71,34 @@ pub(crate) fn skew_policy(required: &[&str], offered: &[String]) -> Skew {
     }
 }
 
+/// The thegn version a remote server must run to offer `feature`.
+///
+/// `views.v1` and `sidebar.v1` arrived with the native client and are in no
+/// tagged release before this build, so the version this client was built from
+/// is the floor it can name with certainty.
+pub(crate) fn feature_server_version(_feature: &str) -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// The refusal a frontend shows when a **remote** service lacks any of
+/// `missing` (the required features it did not advertise). A remote server
+/// cannot be fixed by restarting a local daemon, so the message names the
+/// server version to upgrade to instead. `None` when nothing is missing.
+pub(crate) fn remote_feature_refusal(missing: &[String]) -> Option<String> {
+    if missing.is_empty() {
+        return None;
+    }
+    let version = missing
+        .iter()
+        .map(|feature| feature_server_version(feature))
+        .max()
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
+    Some(format!(
+        "the remote thegn service lacks {}; upgrade thegn on the server to {version} or newer and restart `thegn serve`",
+        missing.join(", ")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,5 +179,23 @@ mod tests {
                 missing: vec!["a".to_owned()]
             }
         );
+    }
+
+    #[test]
+    fn a_remote_refusal_names_every_missing_feature_and_the_server_version() {
+        assert_eq!(remote_feature_refusal(&[]), None);
+        let message = remote_feature_refusal(&[
+            FEATURE_VIEWS_V1.to_owned(),
+            thegn_proto::view::FEATURE_SIDEBAR_V1.to_owned(),
+        ])
+        .expect("missing features are refused");
+        assert!(message.contains("views.v1"), "{message}");
+        assert!(message.contains("sidebar.v1"), "{message}");
+        assert!(
+            message.contains(&format!("{} or newer", env!("CARGO_PKG_VERSION"))),
+            "{message}"
+        );
+        assert!(message.contains("thegn serve"), "{message}");
+        assert!(!message.contains("restart the daemon"), "{message}");
     }
 }

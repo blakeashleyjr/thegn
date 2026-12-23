@@ -527,24 +527,8 @@ fn run_direct(action: DirectAction) -> Result<()> {
             );
         }
         DirectAction::Me { name, json } => {
-            let name = profile_name(&name)?;
-            let dir = profile_dir()?;
-            let bytes = dir
-                .read_regular(&format!("{name}.json"), 16 * 1024)?
-                .with_context(|| format!("no direct peer profile named {name}"))?;
-            let profile: DirectProfile =
-                serde_json::from_slice(&bytes).context("parse saved direct peer profile")?;
-            anyhow::ensure!(
-                profile.token_ref.starts_with("keyring:") || profile.token_ref.starts_with("file:"),
-                "saved direct peer token reference must use the keyring or protected file store"
-            );
-            let token =
-                crate::secret::resolve(&profile.token_ref).context("resolve direct peer token")?;
-            let client = ControlClient::new(ControlAddr::Iroh {
-                endpoint: profile.endpoint.clone(),
-                relay: relay_policy(&profile.relay_urls)?,
-                token,
-            });
+            let (profile, addr) = load_peer(&name)?;
+            let client = ControlClient::new(addr);
             let reply = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
@@ -563,6 +547,51 @@ fn run_direct(action: DirectAction) -> Result<()> {
             outln!("{}", serde_json::to_string(&reply.me)?);
         }
     }
+    Ok(())
+}
+
+/// The control address of the saved direct peer `name`: its Iroh endpoint,
+/// relay policy and resolved token. Shared by `thegn pair direct me` and
+/// `thegn --connect peer:NAME`. Blocking (profile read, keyring lookup).
+///
+/// The token reference must be keyring- or file-backed: an `env:` reference
+/// (or anything else `secret::resolve` would accept) is refused, so a saved
+/// profile can never be redirected to whatever an environment variable holds.
+#[cfg(feature = "iroh")]
+pub(crate) fn peer_control_addr(name: &str) -> Result<thegn_svc::control::client::ControlAddr> {
+    load_peer(name).map(|(_, addr)| addr)
+}
+
+#[cfg(feature = "iroh")]
+fn load_peer(name: &str) -> Result<(DirectProfile, thegn_svc::control::client::ControlAddr)> {
+    let name = profile_name(name)?;
+    let dir = profile_dir()?;
+    let bytes = dir
+        .read_regular(&format!("{name}.json"), 16 * 1024)?
+        .with_context(|| format!("no direct peer profile named {name}"))?;
+    let profile: DirectProfile =
+        serde_json::from_slice(&bytes).context("parse saved direct peer profile")?;
+    ensure_stored_token_ref(&profile.token_ref)?;
+    let token = crate::secret::resolve(&profile.token_ref).context("resolve direct peer token")?;
+    let addr = thegn_svc::control::client::ControlAddr::Iroh {
+        endpoint: profile.endpoint.clone(),
+        relay: relay_policy(&profile.relay_urls)?,
+        token,
+    };
+    Ok((profile, addr))
+}
+
+/// A saved peer's token must live in the keyring or a protected file.
+#[cfg(feature = "iroh")]
+fn ensure_stored_token_ref(token_ref: &str) -> Result<()> {
+    anyhow::ensure!(
+        !token_ref.starts_with("env:"),
+        "saved direct peer token reference is an env: reference, which is refused; it must use the keyring or protected file store"
+    );
+    anyhow::ensure!(
+        token_ref.starts_with("keyring:") || token_ref.starts_with("file:"),
+        "saved direct peer token reference must use the keyring or protected file store"
+    );
     Ok(())
 }
 
@@ -625,6 +654,15 @@ mod direct_tests {
     use thegn_svc::control::client::ControlPath;
 
     const INVITATION: &str = r#"{"endpoint_id":"peer-id","addresses":["192.0.2.7:4567"],"code":"tgc1_single-use-code","label":"laptop"}"#;
+
+    #[test]
+    fn a_saved_peer_token_must_be_keyring_or_file_backed_never_env() {
+        assert!(ensure_stored_token_ref("keyring:thegn-iroh-p1").is_ok());
+        assert!(ensure_stored_token_ref("file:/run/secret").is_ok());
+        let refused = ensure_stored_token_ref("env:THEGN_PEER_TOKEN").unwrap_err();
+        assert!(refused.to_string().contains("env:"), "{refused}");
+        assert!(ensure_stored_token_ref("literal-token").is_err());
+    }
 
     #[test]
     fn direct_me_path_line_names_direct_relay_and_unknown() {

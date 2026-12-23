@@ -88,9 +88,15 @@ use thegn_ui_core::Waker;
 
 use in_process::InProcessHost;
 pub(crate) use in_process::Producer;
-pub(crate) use select::{Caller, SelectError, SelectInputs, TransportChoice, select_transport};
-pub(crate) use skew::{RESTART_FEATURES, Skew, skew_policy};
-pub(crate) use startup::{open_for_cli, open_for_tui, open_for_tui_with_inputs};
+pub(crate) use select::{
+    Caller, ConnectInputs, SelectError, SelectInputs, TransportChoice, resolve_connect,
+    select_transport,
+};
+pub(crate) use skew::{RESTART_FEATURES, Skew, remote_feature_refusal, skew_policy};
+pub(crate) use startup::{
+    install_connect_selection, installed_connect_selection, open_for_cli, open_for_tui,
+    open_for_tui_with_inputs, resolve_ambient_connect,
+};
 pub(crate) use stream::{
     ControlStream, Next, Refused, Role, StreamCommand, StreamControl, StreamEnded,
 };
@@ -334,6 +340,8 @@ impl ControlHandle {
             Transport::Socket(client) => match client.addr() {
                 ControlAddr::Unix(_) => TransportKind::LocalSocket,
                 ControlAddr::Tcp { .. } | ControlAddr::HttpOrigin { .. } => TransportKind::Remote,
+                #[cfg(feature = "iroh")]
+                ControlAddr::Iroh { .. } => TransportKind::Remote,
             },
         }
     }
