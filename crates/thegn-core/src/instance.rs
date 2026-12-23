@@ -172,9 +172,109 @@ pub fn resolve_instance(name: &str, installed: &InstalledInstances) -> Result<In
     })
 }
 
+/// Variable naming the instance a pane, agent or hook belongs to.
+pub const INSTANCE_NAME_VAR: &str = "THEGN_INSTANCE";
+
+/// Variable that carries [`reassert_snippet`] into an interactive shell.
+pub const REASSERT_VAR: &str = "THEGN_ENV_REASSERT";
+
+/// The exact instance environment a pane, agent or hook should see, derived
+/// from the running daemon's own environment through `get`.
+///
+/// The daemon already runs inside its instance, so its own values are the
+/// instance's values. Only keys the instance sets are returned (plus
+/// `THEGN_INSTANCE`); other `INSTANCE_VARS` are never carried, and `PATH`
+/// leads with the directory of `THEGN_BIN`.
+pub fn pane_instance_exports(get: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let dev = get("THEGN_CHANNEL").as_deref() == Some("dev");
+    let keys: &[&str] = if dev {
+        &[
+            "XDG_STATE_HOME",
+            "THEGN_DIR",
+            "THEGN_CONFIG_DIR",
+            "THEGN_NO_MIGRATE",
+            "THEGN_CHANNEL",
+            "THEGN_BIN",
+        ]
+    } else {
+        &["XDG_STATE_HOME", "THEGN_CONFIG_DIR", "THEGN_BIN"]
+    };
+    let mut out: Vec<(String, String)> = keys
+        .iter()
+        .filter_map(|key| {
+            get(key)
+                .filter(|v| !v.is_empty())
+                .map(|v| ((*key).to_owned(), v))
+        })
+        .collect();
+    if let (Some(bin), Some(path)) = (get("THEGN_BIN"), get("PATH"))
+        && let Some(dir) = Path::new(&bin).parent().and_then(Path::to_str)
+    {
+        let rest = std::env::split_paths(&path)
+            .filter(|entry| entry.as_os_str() != dir)
+            .map(|entry| entry.to_string_lossy().into_owned());
+        let joined: Vec<String> = std::iter::once(dir.to_owned()).chain(rest).collect();
+        if let Ok(joined) = std::env::join_paths(&joined) {
+            out.push(("PATH".to_owned(), joined.to_string_lossy().into_owned()));
+        }
+    }
+    out.push((
+        INSTANCE_NAME_VAR.to_owned(),
+        if dev { "dev" } else { "stable" }.to_owned(),
+    ));
+    out
+}
+
+/// POSIX `sh` text that re-exports `exports` once per shell, after rc files
+/// (for example home-manager session vars) have reset them.
+pub fn reassert_snippet(exports: &[(String, String)]) -> String {
+    let mut body = String::new();
+    for (key, value) in exports {
+        if !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            continue;
+        }
+        let quoted = value.replace('\'', "'\\''");
+        body.push_str(&format!("export {key}='{quoted}'; "));
+    }
+    format!(
+        "if [ -z \"$THEGN_ENV_REASSERTED\" ]; then {body}THEGN_ENV_REASSERTED=1; \
+         export THEGN_ENV_REASSERTED; fi"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pane_exports_are_instance_only_with_binary_dir_first() {
+        let env: std::collections::BTreeMap<&str, &str> = [
+            ("THEGN_CHANNEL", "dev"),
+            ("XDG_STATE_HOME", "/h/.thegn-devel/state"),
+            ("THEGN_BIN", "/h/.thegn-devel/bin/thegn"),
+            ("PATH", "/h/.local/bin:/usr/bin"),
+            ("THEGN_SESSION_ID", "leak"),
+        ]
+        .into_iter()
+        .collect();
+        let out = pane_instance_exports(|k| env.get(k).map(|v| (*v).to_owned()));
+        let get = |k: &str| {
+            out.iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("THEGN_INSTANCE"), Some("dev"));
+        assert_eq!(get("THEGN_SESSION_ID"), None);
+        assert!(get("PATH").is_some_and(|p| p.starts_with("/h/.thegn-devel/bin:")));
+    }
+
+    #[test]
+    fn reassert_snippet_quotes_values_and_runs_once() {
+        let s = reassert_snippet(&[("A".into(), "it's".into()), ("bad key".into(), "x".into())]);
+        assert!(s.contains(r"export A='it'\''s';"), "{s}");
+        assert!(!s.contains("bad key"));
+        assert!(s.contains("THEGN_ENV_REASSERTED"));
+    }
 
     fn fixture_path(path: &str) -> PathBuf {
         if cfg!(windows) {

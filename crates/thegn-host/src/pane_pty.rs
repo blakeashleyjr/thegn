@@ -690,6 +690,9 @@ pub(crate) fn open_pty(
     // CLIs) pick truecolor instead of degraded 256-color ramps.
     launch_env.push(("COLORTERM".to_owned(), "truecolor".to_owned()));
     launch_env.extend(pane_env_overlay(env));
+    if is_direct_local_shell(&argv) {
+        apply_instance_env(&mut launch_env);
+    }
     let (argv, launch_env) =
         pin_outer_launcher(argv, launch_env, std::env::var_os("PATH").as_deref())
             .map_err(anyhow::Error::new)?;
@@ -871,6 +874,20 @@ fn is_direct_local_shell(argv: &[String]) -> bool {
 /// control variables as a fresh owner decision.
 fn is_sandbox_control_env(key: &str) -> bool {
     key.starts_with("THEGN_SANDBOX_")
+}
+
+/// Export exactly this instance's environment to a local shell pane and arm a
+/// once-per-shell re-assert (bash `PROMPT_COMMAND`) for values rc files reset.
+fn apply_instance_env(launch_env: &mut Vec<(String, String)>) {
+    let exports = thegn_core::instance::pane_instance_exports(|key| std::env::var(key).ok());
+    let snippet = thegn_core::instance::reassert_snippet(&exports);
+    launch_env.retain(|(key, _)| !exports.iter().any(|(set, _)| set == key));
+    launch_env.extend(exports);
+    launch_env.push((thegn_core::instance::REASSERT_VAR.to_owned(), snippet));
+    launch_env.push((
+        "PROMPT_COMMAND".to_owned(),
+        format!("eval \"${}\"", thegn_core::instance::REASSERT_VAR),
+    ));
 }
 
 fn pane_env_overlay(env: &[(String, String)]) -> Vec<(String, String)> {
