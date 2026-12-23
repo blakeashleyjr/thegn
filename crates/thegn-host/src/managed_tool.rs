@@ -369,25 +369,23 @@ fn installer_toolchain_dirs(
     let Some(host_home) = host_home else {
         return Vec::new();
     };
+    // The tool path is canonicalized, so compare it against the canonical home
+    // too (macOS: `/var` and `/tmp` are symlinks into `/private`), and bind the
+    // prefix under the home spelling every other entry uses.
+    let canonical_home = host_home.canonicalize().ok();
     let mut dirs = Vec::new();
     if let Some(path_var) = path_var {
         for path in std::env::split_paths(path_var) {
-            if path.is_dir() && path.starts_with(host_home) && path != host_home {
+            if toolchain_dir_inside_home(&path, host_home, canonical_home.as_deref()) {
                 dirs.push(path);
             }
         }
     }
     if let Some(rustup_home) = rustup_home
-        && rustup_home.is_dir()
-        && rustup_home.starts_with(host_home)
-        && rustup_home != host_home
+        && toolchain_dir_inside_home(rustup_home, host_home, canonical_home.as_deref())
     {
         dirs.push(rustup_home.to_path_buf());
     }
-    // The tool path is canonicalized, so compare it against the canonical home
-    // too (macOS: `/var` and `/tmp` are symlinks into `/private`), and bind the
-    // prefix under the home spelling every other entry uses.
-    let canonical_home = host_home.canonicalize().ok();
     if let Some(tool_bin) = tool_bin
         && let Ok(canonical) = tool_bin.canonicalize()
         && let Some(prefix) = canonical.parent().and_then(Path::parent)
@@ -408,6 +406,29 @@ fn installer_toolchain_dirs(
         }
     }
     unique
+}
+
+/// Whether `path` names a real directory strictly below the host home. The
+/// spelling alone is not enough: a `..` component or a symlink can make a
+/// home-prefixed entry resolve to the home itself (or outside it), which would
+/// bind every host secret read-only into the installer sandbox.
+fn toolchain_dir_inside_home(path: &Path, host_home: &Path, canonical_home: Option<&Path>) -> bool {
+    let Ok(relative) = path.strip_prefix(host_home) else {
+        return false;
+    };
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+        || !path.is_dir()
+    {
+        return false;
+    }
+    let Ok(canonical) = path.canonicalize() else {
+        return false;
+    };
+    let home = canonical_home.unwrap_or(host_home);
+    canonical.starts_with(home) && canonical != home
 }
 
 fn usable_bwrap() -> Option<PathBuf> {
@@ -571,6 +592,10 @@ fn installer_command(
     } else {
         let mut cmd = Command::new(installer);
         cmd.args(&inner[1..]);
+        // Match the contained profile's `--chdir`: the caller's working
+        // directory may be an untrusted checkout whose `rust-toolchain.toml`
+        // (read by rustup proxies) or project config would steer the installer.
+        cmd.current_dir(staging);
         cmd
     };
     cmd.env_clear()
@@ -2879,6 +2904,35 @@ mod tests {
     }
 
     #[test]
+    fn installer_toolchain_dirs_refuse_entries_resolving_to_home_or_outside() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let cargo_bin = home.join(".cargo/bin");
+        std::fs::create_dir_all(&cargo_bin).unwrap();
+        let to_home = cargo_bin.join("../..");
+        let to_cargo = cargo_bin.join("..");
+        let home_link = home.join("home-link");
+        let outside_link = home.join("outside-link");
+        std::os::unix::fs::symlink(home, &home_link).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &outside_link).unwrap();
+        let path = std::env::join_paths([
+            to_home.as_path(),
+            to_cargo.as_path(),
+            home_link.as_path(),
+            outside_link.as_path(),
+            cargo_bin.as_path(),
+        ])
+        .unwrap();
+        let dirs = installer_toolchain_dirs(Some(&path), Some(home), Some(&to_home), None);
+        assert_eq!(
+            dirs,
+            vec![cargo_bin],
+            "only entries that resolve strictly below the home may be bound"
+        );
+    }
+
+    #[test]
     fn installer_toolchain_dirs_do_not_bind_nondefault_cargo_home() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path();
@@ -3096,6 +3150,39 @@ mod tests {
         ];
         apply_offline_installer_policy(&mut unsafe_host, HostInstall::AllowUnsafe);
         assert_eq!(unsafe_host[2], "crate-name");
+    }
+
+    #[test]
+    fn unsafe_host_installer_runs_in_its_staging_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let staging = root.path().join("staging");
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let inner = vec![
+            OsString::from("cargo"),
+            OsString::from("install"),
+            OsString::from("crate-name"),
+        ];
+        let (cmd, containment) = installer_command(
+            "cargo",
+            &inner,
+            &staging,
+            &home,
+            InstallerOptions {
+                host_install: HostInstall::AllowUnsafe,
+                what: "crate-name",
+                tool_bin: None,
+                bwrap_path: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(containment, InstallerContainment::HostUnsafe);
+        assert_eq!(
+            cmd.get_current_dir(),
+            Some(staging.as_path()),
+            "an uncontained installer must not inherit the caller's checkout as its cwd"
+        );
     }
 
     #[test]
