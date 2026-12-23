@@ -45,6 +45,14 @@
     "test/fixtures/automation/autopilot_issue_matched.json"
     "test/network-dependency-ratchet.txt"
     "test/surface-gaps-ratchet.txt"
+    "test/api-bypass-ratchet.txt"
+    "test/frontend-db-ratchet.txt"
+    "test/frontend-git-ratchet.txt"
+    "test/cli-direct-connect-ratchet.txt"
+    "test/gui-direct-io-ratchet.txt"
+    "test/gui-route-literal-ratchet.txt"
+    "test/remote-zones-ratchet.txt"
+    "test/policy-const-ratchet.txt"
     "instance-layout.txt" # crates/thegn-core/src/instance.rs include_str!
   ];
   # Keep a path when it IS an allowed root, lives under one, or is a parent on

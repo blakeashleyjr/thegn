@@ -151,10 +151,9 @@ fn surface_json(ledger: &thegn_core::capability::SurfaceLedger) -> serde_json::V
 fn ratchet_count(contents: &str) -> usize {
     contents
         .lines()
-        .filter(|line| {
-            let line = line.trim();
-            !line.is_empty() && !line.starts_with('#')
-        })
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .collect::<std::collections::HashSet<_>>()
         .count()
 }
 
@@ -182,7 +181,7 @@ pub(crate) fn coverage_json(report: &CoverageReport) -> serde_json::Value {
     })
 }
 
-/// Render the human document from the same snapshot used by [`coverage_json`].
+/// Render the human document from the same snapshot used by `coverage_json`.
 pub(crate) fn coverage_text(report: &CoverageReport) -> String {
     use std::fmt::Write as _;
 
@@ -676,22 +675,47 @@ mod tests {
         let counts = json["dogfooding_ratchets"]
             .as_object()
             .expect("dogfooding ratchet counts");
-        for name in [
-            "api-bypass",
-            "frontend-db",
-            "frontend-git",
-            "cli-direct-connect",
-            "gui-direct-io",
-            "gui-route-literal",
+        let ratchets = [
+            (
+                "api-bypass",
+                include_str!("../../../../test/api-bypass-ratchet.txt"),
+            ),
+            (
+                "frontend-db",
+                include_str!("../../../../test/frontend-db-ratchet.txt"),
+            ),
+            (
+                "frontend-git",
+                include_str!("../../../../test/frontend-git-ratchet.txt"),
+            ),
+            (
+                "cli-direct-connect",
+                include_str!("../../../../test/cli-direct-connect-ratchet.txt"),
+            ),
+            (
+                "gui-direct-io",
+                include_str!("../../../../test/gui-direct-io-ratchet.txt"),
+            ),
+            (
+                "gui-route-literal",
+                include_str!("../../../../test/gui-route-literal-ratchet.txt"),
+            ),
         ] {
-            assert!(counts[name].as_u64().is_some(), "missing count for {name}");
+            let (name, contents) = ratchets;
+            let expected = contents
+                .lines()
+                .map(str::trim_end)
+                .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+                .collect::<std::collections::HashSet<_>>()
+                .len() as u64;
+            assert_eq!(counts[name].as_u64(), Some(expected), "count for {name}");
         }
-        assert_eq!(counts["api-bypass"].as_u64(), Some(295));
-        assert_eq!(counts["frontend-db"].as_u64(), Some(201));
-        assert_eq!(counts["frontend-git"].as_u64(), Some(153));
-        assert_eq!(counts["cli-direct-connect"].as_u64(), Some(12));
-        assert_eq!(counts["gui-direct-io"].as_u64(), Some(3));
-        assert_eq!(counts["gui-route-literal"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn ratchet_count_ignores_comments_blanks_and_duplicate_entries() {
+        let contents = "# header\n\n path/a  \npath/b\npath/a\t\n  # comment\n";
+        assert_eq!(ratchet_count(contents), 2);
     }
 
     #[test]

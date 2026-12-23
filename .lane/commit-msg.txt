@@ -1,7 +1,6 @@
-feat(api): report dogfooding ratchet counts
+fix(api): align dogfooding counts with ratchet inputs
 
-Add the six existing frontend isolation ratchet counts to API coverage JSON,
-with counts derived from the committed ratchet files. Release notes automation
-and the remote-zones and policy-const ratchet sources are absent from this tree.
+Package embedded ratchet files, count unique normalized entries, and replace
+fixed live-count assertions with expectations derived from current inputs.
 
 Refs: THE-3973
