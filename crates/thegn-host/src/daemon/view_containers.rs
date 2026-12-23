@@ -7,7 +7,7 @@
 //! estate instead (`control-api.md`, "Seat versus workspace"), so the service
 //! lists its own and publishes the result here.
 //!
-//! - **The timer** is the topic's [`next_refresh`]: one armed sleep per build,
+//! - **The timer** is the topic builder's `next_refresh`: one armed sleep per build,
 //!   only while the topic has a subscriber. With no subscriber nothing runs.
 //! - **Off the event loop**: the listing runs the engines' CLIs, so it runs on
 //!   the blocking pool, never on a runtime worker.

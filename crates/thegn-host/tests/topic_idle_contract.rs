@@ -94,6 +94,7 @@ fn registry_topics_deliberately_set_policy_and_time_driven_refresh() {
         ("panel:pr", "PanelSection::Pr"),
         ("panel:review", "PanelSection::Review"),
         ("panel:ci", "PanelSection::Ci"),
+        ("containers", "TopicId::Containers"),
     ] {
         if registry.contains(&format!("kind: \"{kind}\"")) {
             assert!(

@@ -293,6 +293,7 @@ async fn with_no_subscriber_nothing_runs_at_all() {
         "no receiver"
     );
     hub.poke(&TopicId::Sessions);
+    hub.poke(&TopicId::Containers);
     hub.poke(&TopicId::Panel("/w".into()));
     hub.poke(&TopicId::Config);
     note_output(Some("/w"), None);
@@ -1027,6 +1028,19 @@ async fn an_unregistered_worktree_id_is_refused_after_one_roster_refresh() {
         1,
         "one paced worktrees refresh is allowed"
     );
+    assert_eq!(hub.active_topics(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn containers_build_task_exists_only_while_a_subscriber_holds_it() {
+    let builder = Counting::new(r#"{"items":[],"truncated":false}"#);
+    let (hub, _events) = hub_with(&builder);
+    let mut conn = hub.connect();
+    conn.control.subscribe(&[TopicId::Containers]);
+    let _first = recv(&mut conn).await;
+    assert_eq!(hub.active_topics(), 1);
+    conn.control.unsubscribe(&[TopicId::Containers]);
+    settle().await;
     assert_eq!(hub.active_topics(), 0);
 }
 

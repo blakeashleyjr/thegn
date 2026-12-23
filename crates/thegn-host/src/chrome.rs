@@ -815,7 +815,7 @@ pub struct FrameModel {
     pub active_preview_ssh: Option<thegn_core::placement::SshPlacement>,
     /// The TUI talks to a remote service (`--connect` / `THEGN_CONNECT`). The
     /// System tab then labels the sections that still show this seat's own
-    /// data (`Section::locality`); set by the view feed.
+    /// data (`Section::system_locality`); set by the view feed.
     pub view_remote: bool,
     /// Running containers (thegn-owned first) for the SANDBOXES section.
     pub containers: Vec<thegn_core::sandbox::ContainerInfo>,

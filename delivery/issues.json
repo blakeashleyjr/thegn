@@ -2694,6 +2694,13 @@
       "changes": [
         "harden-remote-sprites-journey"
       ]
+    },
+    {
+      "issue": "THE-3749",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "remote-tui-system-tab"
+      ]
     }
   ]
 }

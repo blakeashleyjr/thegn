@@ -882,7 +882,11 @@ fn rail_rows_and_spans(ui: &PanelUi, cols: usize) -> (Vec<PanelRow>, Vec<RailSpa
     for (i, section) in visible.iter().copied().enumerate() {
         let on = section == ui.open;
         let num = crate::panel::section_digit(i).map(|digit| digit.to_string());
-        let label = section.label();
+        let label = if section.seat_labelled(model.view_remote) {
+            format!("{} seat", section.label())
+        } else {
+            section.label().to_owned()
+        };
         let entry_w =
             num.as_ref().map_or(0, |number| number.chars().count() + 1) + label.chars().count();
         let sep_w = if x > 1 { 3 } else { 0 };
@@ -2229,9 +2233,8 @@ mod tests {
 
     #[test]
     fn a_remote_tui_labels_seat_sections_in_the_system_accordion() {
-        use crate::layout::PanelWidth::Normal;
-        let header = |model: &FrameModel, section: Section| {
-            let mut ui = chip_ui(Normal, Section::Sandbox);
+        let header = |model: &FrameModel, width, open, section: Section| {
+            let mut ui = chip_ui(width, open);
             ui.tab = PanelTab::System;
             build_panel(model, &ui, 60, 60, true)
                 .rows
@@ -2243,12 +2246,30 @@ mod tests {
                 .unwrap_or_else(|| panic!("{section:?} row is drawn"))
         };
         let mut model = model_with(PanelData::default());
-        assert!(!header(&model, Section::Share).contains("seat"));
+        assert!(!header(&model, crate::layout::PanelWidth::Normal, Section::Share, Section::Share)
+            .contains("seat"));
         model.view_remote = true;
-        assert!(header(&model, Section::Share).contains("share seat"));
-        assert!(header(&model, Section::Forward).contains("forward seat"));
+        for width in [crate::layout::PanelWidth::Normal, crate::layout::PanelWidth::Half] {
+            assert!(header(&model, width, Section::Share, Section::Share).contains("share seat"));
+            assert!(header(&model, width, Section::Forward, Section::Forward)
+                .contains("forward seat"));
+        }
         // The Sandbox section draws the service host's containers topic.
-        assert!(!header(&model, Section::Sandbox).contains("seat"));
+        assert!(!header(
+            &model,
+            crate::layout::PanelWidth::Normal,
+            Section::Sandbox,
+            Section::Sandbox
+        )
+        .contains("seat"));
+
+        let mut full = chip_ui(crate::layout::PanelWidth::Full, Section::Share);
+        full.tab = PanelTab::System;
+        let frame = build_panel(&model, &full, 100, 50, true);
+        assert!(frame.rows.iter().any(|row| text_of(&row.line).contains("share seat")));
+        let span = frame.rail.iter().find(|span| span.section == Section::Share).unwrap();
+        assert!(span.row < frame.rows.len());
+        assert!(span.cols.start < span.cols.end);
     }
 
     #[test]

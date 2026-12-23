@@ -22933,6 +22933,7 @@ async fn event_loop<T: Terminal>(
                                 session.active_tab().map(|t| t.focused_pane).unwrap_or(0);
                             let d = crate::monitor_action::dispatch(
                                 req,
+                                model.view_remote,
                                 &current_config,
                                 &mut session,
                                 &mut panes,

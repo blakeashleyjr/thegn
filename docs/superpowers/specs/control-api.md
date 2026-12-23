@@ -761,7 +761,7 @@ until container control is served remotely. Every System-tab section declares
 whether a remote TUI draws it from a topic (`Section::system_locality`); the
 ones that still read the seat's own machine are labelled `seat`.
 
-Both topics are **event-driven; neither has a timer**. Their bodies are pure
+`pipeline.rows` and `shares.items` are **event-driven; neither has a timer**. Their bodies are pure
 functions of database rows, so the only thing that makes one stale is a write.
 Writers inside the daemon poke the topic directly (`dispatches.put`,
 `dispatches.set_status`, session binding, the retry and reaper passes). Writers

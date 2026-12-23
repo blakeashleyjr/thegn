@@ -901,7 +901,7 @@ fn only_a_remote_tui_wants_the_service_hosts_containers() {
     // Locally the container ticker lists this machine, which is the service
     // host: no topic, so nothing is listed twice.
     assert!(!wanted_for(base.clone(), false).contains(&TopicId::Containers));
-    let remote = wanted_for(base.clone(), true);
+    let remote = wanted_for(base, true);
     assert!(remote.contains(&TopicId::Containers));
     // Idempotent: a reload that re-derives the set does not duplicate it.
     assert_eq!(wanted_for(remote.clone(), true), remote);
