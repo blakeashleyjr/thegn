@@ -39,6 +39,15 @@ const FIELDS: &[&str] = &[
     "color_16",
 ];
 
+/// Metadata the published Gogh scheme files carry (`themes/*.yml` and the
+/// `data/themes.json` entries). Accepted as scalar strings and ignored, so a
+/// stock Gogh file imports instead of failing as an unknown field.
+const IGNORED_FIELDS: &[&str] = &["author", "author_name", "author_url", "hash", "hash_bg"];
+
+fn known_field(key: &str) -> bool {
+    FIELDS.contains(&key) || IGNORED_FIELDS.contains(&key)
+}
+
 /// All sixteen Gogh ANSI values, retained as normalized hex values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ansi16 {
@@ -139,6 +148,10 @@ pub fn parse_gogh(input: &[u8]) -> Result<GoghScheme, ThemeImportError> {
         });
     }
     let text = std::str::from_utf8(input).map_err(|_| ThemeImportError::InvalidUtf8)?;
+    // Editors that save "UTF-8 with BOM" prefix U+FEFF, which is not
+    // whitespace: left in place it hides the JSON `{` and glues itself to the
+    // first YAML key.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     if text.trim_start().starts_with('{') {
         parse_json(text)
     } else {
@@ -267,7 +280,7 @@ fn parse_json(text: &str) -> Result<GoghScheme, ThemeImportError> {
     })?;
     let mut seen = std::collections::BTreeSet::new();
     for (key, _) in &entries {
-        if !FIELDS.contains(&key.as_str()) {
+        if !known_field(key) {
             return Err(ThemeImportError::UnknownField(key.clone()));
         }
         if !seen.insert(key) {
@@ -381,7 +394,7 @@ fn parse_yaml(text: &str) -> Result<GoghScheme, ThemeImportError> {
         if key.is_empty() || key.chars().any(char::is_whitespace) {
             return Err(yaml_error(line_number, "invalid field name"));
         }
-        if !FIELDS.contains(&key) {
+        if !known_field(key) {
             return Err(ThemeImportError::UnknownField(key.into()));
         }
         let value = parse_yaml_scalar(raw_value.trim(), line_number)?;
@@ -749,6 +762,96 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    /// A verbatim published Gogh file (themes/Dracula.yml) carries author
+    /// metadata; it must import, not fail as an unknown field.
+    const STOCK_DRACULA_YML: &str = "---
+name: 'Dracula'
+author: 'Dracula (https://draculatheme.com/)'
+author_name: 'Dracula'
+author_url: 'https://draculatheme.com/'
+variant: 'dark'            # dark or light
+
+color_01: '#21222C'    # Black (Host)
+color_02: '#FF5555'    # Red (Syntax string)
+color_03: '#50FA7B'    # Green (Command)
+color_04: '#F1FA8C'    # Yellow (Command second)
+color_05: '#BD93F9'    # Blue (Path)
+color_06: '#FF79C6'    # Magenta (Syntax var)
+color_07: '#8BE9FD'    # Cyan (Prompt)
+color_08: '#F8F8F2'    # White
+
+color_09: '#6272A4'    # Bright Black
+color_10: '#FF6E6E'    # Bright Red (Command error)
+color_11: '#69FF94'    # Bright Green (Exec)
+color_12: '#FFFFA5'    # Bright Yellow
+color_13: '#D6ACFF'    # Bright Blue (Folder)
+color_14: '#FF92DF'    # Bright Magenta
+color_15: '#A4FFFF'    # Bright Cyan
+color_16: '#FFFFFF'    # Bright White
+
+background: '#282A36'  # Background
+foreground: '#F8F8F2'  # Foreground (Text)
+
+cursor: '#F8F8F2'      # Cursor
+";
+
+    #[test]
+    fn stock_gogh_yaml_and_json_metadata_fields_import() {
+        let theme = import_gogh(STOCK_DRACULA_YML.as_bytes()).unwrap();
+        assert_eq!(theme.meta.name, "Dracula");
+        assert_eq!(theme.colors.bg0, "#282a36");
+        assert_eq!(theme.colors.text, "#f8f8f2");
+
+        // A `data/themes.json` entry also carries content hashes.
+        let mut object = serde_json::json!({
+            "name": "Dracula",
+            "author": "Dracula (https://draculatheme.com/)",
+            "author_name": "Dracula",
+            "author_url": "https://draculatheme.com/",
+            "variant": "dark",
+            "background": "#282A36",
+            "foreground": "#F8F8F2",
+            "cursor": "#F8F8F2",
+            "hash": "db472a2834338e20d08e71d171a35ee3ad66968f98676d320a3e2279c5bd1dad",
+            "hash_bg": "b3173f7850fdd7a379ec402284c92aaff799ad5d57684eb78a2fa01a748d214b",
+        });
+        for index in 1..=16 {
+            object[format!("color_{index:02}")] = serde_json::json!("#336699");
+        }
+        let from_json = import_gogh(&serde_json::to_vec(&object).unwrap()).unwrap();
+        assert_eq!(from_json.colors.bg0, "#282a36");
+
+        // Metadata stays a scalar string, and arbitrary keys stay rejected.
+        object["author"] = serde_json::json!(["x"]);
+        assert_eq!(
+            import_gogh(&serde_json::to_vec(&object).unwrap()),
+            Err(ThemeImportError::NonStringField("author".into()))
+        );
+        assert!(matches!(
+            parse_gogh(format!("{STOCK_DRACULA_YML}license: 'MIT'\n").as_bytes()),
+            Err(ThemeImportError::UnknownField(field)) if field == "license"
+        ));
+    }
+
+    #[test]
+    fn utf8_bom_prefixed_yaml_and_json_import() {
+        let yaml = format!("\u{feff}{}", yaml());
+        assert_eq!(parse_gogh(yaml.as_bytes()).unwrap().name, "Test Gogh");
+
+        let mut object = serde_json::json!({
+            "name": "Bom",
+            "background": "#101010",
+            "foreground": "#f0f0f0",
+            "cursor": "#00ffcc",
+        });
+        for index in 1..=16 {
+            object[format!("color_{index:02}")] = serde_json::json!("#336699");
+        }
+        let mut bytes = "\u{feff}".as_bytes().to_vec();
+        bytes.extend(serde_json::to_vec(&object).unwrap());
+        assert_eq!(parse_gogh(&bytes).unwrap().name, "Bom");
     }
 
     fn luma(rgb: &str) -> u32 {
