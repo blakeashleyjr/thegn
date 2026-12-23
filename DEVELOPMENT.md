@@ -340,8 +340,9 @@ fix. Keep the test near the behavior it protects and run the narrow crate/test
 filter described above when the machine permits.
 
 The dev shell also **caps `CARGO_BUILD_JOBS`** (leaves ~2 cores free) and wires
-**sccache** (`RUSTC_WRAPPER`, `CARGO_INCREMENTAL=0`) so cold worktrees / branch
-switches reuse compiled crates instead of rebuilding from scratch.
+**sccache** (`RUSTC_WRAPPER`) for registry dependencies, so cold worktrees /
+branch switches reuse compiled crates, while workspace crates build
+incrementally (Cargo's dev default).
 
 **Merge-queue gate cost.** `thegn merge`'s fold gate runs `[merge_queue]
 gate_command` per fold. By default it now reuses a stable per-repo worktree +
