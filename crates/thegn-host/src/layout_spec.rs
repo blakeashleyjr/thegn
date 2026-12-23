@@ -100,7 +100,14 @@ impl LayoutSpec {
                     .iter()
                     .filter_map(|b| {
                         b.child.build(spawn, first).map(|child| Branch {
-                            weight: if b.weight > 0.0 { b.weight } else { 1.0 },
+                            // Zero, negative, NaN or infinite (an imported `1e39`
+                            // overflows `f32`) all fall back to an even share:
+                            // an infinite weight starves its siblings to zero.
+                            weight: if b.weight.is_finite() && b.weight > 0.0 {
+                                b.weight
+                            } else {
+                                1.0
+                            },
                             child,
                         })
                     })
@@ -116,31 +123,34 @@ impl LayoutSpec {
                 }
             }
             LayoutSpec::Stack { panes, active } => {
-                let ids: Vec<PaneId> = panes
-                    .iter()
-                    .filter_map(|p| match p {
+                let mut ids: Vec<PaneId> = Vec::new();
+                // Index into `ids` of the member to show: the saved active one
+                // if it spawned, else the nearest survivor before it. Members
+                // that failed to spawn shift later ones down, so the saved
+                // index can't be reused as-is.
+                let mut active_at = 0usize;
+                for (i, p) in panes.iter().enumerate() {
+                    let id = match p {
                         // Stacks only hold leaves; spawn each member's command.
-                        LayoutSpec::Leaf { command } => {
-                            let id = spawn(command.as_deref())?;
-                            first.get_or_insert(id);
-                            Some(id)
-                        }
+                        LayoutSpec::Leaf { command } => spawn(command.as_deref()),
                         // A nested non-leaf in a stack is flattened to its first
                         // spawnable leaf (stacks are tab strips of single panes).
                         // Spawn only that leaf: building the whole subtree would
                         // start a pane per leaf and orphan all but the first.
-                        other => {
-                            let id = other.spawn_first_leaf(spawn)?;
-                            first.get_or_insert(id);
-                            Some(id)
-                        }
-                    })
-                    .collect();
+                        other => other.spawn_first_leaf(spawn),
+                    };
+                    let Some(id) = id else { continue };
+                    first.get_or_insert(id);
+                    if i <= *active {
+                        active_at = ids.len();
+                    }
+                    ids.push(id);
+                }
                 match ids.len() {
                     0 => None,
                     1 => Some(CenterTree::Leaf(ids[0])),
                     _ => Some(CenterTree::Stack {
-                        active: (*active).min(ids.len() - 1),
+                        active: active_at,
                         panes: ids,
                     }),
                 }
@@ -445,6 +455,91 @@ mod tests {
             }
         );
         assert_eq!(spawned, tree.pane_ids(), "no pane spawned outside the tree");
+    }
+
+    #[test]
+    fn stack_keeps_its_active_member_when_an_earlier_one_fails() {
+        // [boom, nvim, htop] with nvim active: boom fails to spawn, which
+        // shifts nvim to index 0. The saved index (1) would now pick htop.
+        let leaf = |c: &str| LayoutSpec::Leaf {
+            command: Some(c.into()),
+        };
+        let spec = LayoutSpec::Stack {
+            panes: vec![leaf("boom"), leaf("nvim"), leaf("htop")],
+            active: 1,
+        };
+        let mut next = 1u32;
+        let mut by_cmd: Vec<(String, PaneId)> = Vec::new();
+        let mut spawn = |cmd: Option<&str>| {
+            let cmd = cmd?;
+            if cmd == "boom" {
+                return None;
+            }
+            let id = next;
+            next += 1;
+            by_cmd.push((cmd.to_string(), id));
+            Some(id)
+        };
+        let (tree, _focus) = spec.apply(&mut spawn).expect("layout applied");
+        let nvim = by_cmd.iter().find(|(c, _)| c == "nvim").unwrap().1;
+        match tree {
+            CenterTree::Stack { panes, active } => {
+                assert_eq!(panes[active], nvim, "the saved active member stays visible");
+            }
+            other => panic!("expected stack, got {other:?}"),
+        }
+
+        // A failed active member falls back to the survivor before it.
+        let spec = LayoutSpec::Stack {
+            panes: vec![leaf("a"), leaf("b"), leaf("boom"), leaf("c")],
+            active: 2,
+        };
+        let mut next = 1u32;
+        let mut spawn = |cmd: Option<&str>| {
+            if cmd == Some("boom") {
+                return None;
+            }
+            let id = next;
+            next += 1;
+            Some(id)
+        };
+        let (tree, _) = spec.apply(&mut spawn).expect("layout applied");
+        assert_eq!(
+            tree,
+            CenterTree::Stack {
+                panes: vec![1, 2, 3],
+                active: 1
+            }
+        );
+    }
+
+    #[test]
+    fn apply_replaces_non_finite_imported_weights() {
+        // `1e39` is a valid JSON number but overflows f32 to infinity. An
+        // infinite weight gives every sibling a zero-width pane.
+        let json = r#"{"Split":{"dir":"Row","children":[
+            {"weight":1e39,"child":{"Leaf":{"command":null}}},
+            {"weight":1.0,"child":{"Leaf":{"command":null}}}
+        ]}}"#;
+        let spec = LayoutSpec::from_json(json).expect("valid layout JSON");
+        let mut next = 1u32;
+        let mut spawn = |_: Option<&str>| {
+            let id = next;
+            next += 1;
+            Some(id)
+        };
+        let (tree, _) = spec.apply(&mut spawn).expect("layout applied");
+        match tree {
+            CenterTree::Split { children, .. } => {
+                assert!(
+                    children
+                        .iter()
+                        .all(|b| b.weight.is_finite() && b.weight > 0.0),
+                    "weights must be finite and positive: {children:?}"
+                );
+            }
+            other => panic!("expected split, got {other:?}"),
+        }
     }
 
     #[test]

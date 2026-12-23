@@ -102,9 +102,10 @@ pub struct StoredResponse {
 }
 
 impl StoredResponse {
-    /// Store the reply of `capability`, withholding the body when the
-    /// capability's reply is secret-bearing (see
-    /// [`UNCACHEABLE_REPLY_CAPABILITIES`]) or over the size cap.
+    /// Store the reply of `capability`, withholding the body and envelope
+    /// `code` when the capability's reply is secret-bearing (see
+    /// [`UNCACHEABLE_REPLY_CAPABILITIES`]); the body is also withheld over the
+    /// size cap.
     pub fn for_capability(
         capability: &str,
         status: u16,
@@ -116,7 +117,7 @@ impl StoredResponse {
         } else {
             Self {
                 status,
-                code,
+                code: None,
                 body: None,
                 truncated: body.is_some(),
             }
@@ -648,16 +649,22 @@ mod tests {
             let stored = StoredResponse::for_capability(
                 capability,
                 200,
-                None,
+                Some("envelope-secret".into()),
                 Some(b"{\"token\":\"s3cret\"}".to_vec()),
             );
             assert_eq!(stored.body, None, "{capability}");
+            assert_eq!(stored.code, None, "{capability}");
             assert!(stored.truncated, "{capability}");
             assert_eq!(stored.status, 200);
         }
-        let ordinary =
-            StoredResponse::for_capability("worktrees.create", 201, None, Some(b"{}".to_vec()));
+        let ordinary = StoredResponse::for_capability(
+            "worktrees.create",
+            201,
+            Some("created".into()),
+            Some(b"{}".to_vec()),
+        );
         assert_eq!(ordinary.body.as_deref(), Some(b"{}".as_slice()));
+        assert_eq!(ordinary.code.as_deref(), Some("created"));
         assert!(!ordinary.truncated);
         let empty = StoredResponse::for_capability("pairings.issue", 204, None, None);
         assert!(!empty.truncated, "no body existed, so nothing was withheld");

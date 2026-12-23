@@ -95,7 +95,9 @@ pub(crate) fn target_for(
         _ => return None,
     };
 
-    let workspace_ahead = (row.kind == RowKind::Workspace).then(|| {
+    // Only visible siblings count, so a collapsed workspace has none: report
+    // "not measured" then rather than a measured "0 of 0 ahead".
+    let workspace_ahead = if row.kind == RowKind::Workspace {
         let mut ahead = 0;
         let mut known = 0;
         for sibling in model.sidebar_rows.iter().filter(|candidate| {
@@ -103,15 +105,19 @@ pub(crate) fn target_for(
                 && candidate.kind.is_worktree()
                 && candidate.workspace_slug == row.workspace_slug
         }) {
-            if let Some(meta) = sibling.branch_meta.as_ref() {
+            if let Some(meta) = sibling.branch_meta.as_ref()
+                && let Some(ahead_base) = meta.ahead_base
+            {
                 known += 1;
-                if meta.ahead_base.is_some_and(|n| n > 0) {
+                if ahead_base > 0 {
                     ahead += 1;
                 }
             }
         }
-        (ahead, known)
-    });
+        (known > 0).then_some((ahead, known))
+    } else {
+        None
+    };
 
     let git = (row.branch_meta.is_some() || row.git.is_some()).then(|| GitFacts {
         dirty_files: row.branch_meta.as_ref().and_then(|meta| meta.dirty_files),
@@ -242,12 +248,13 @@ fn build_report(
     mut target: InfoTarget,
     facts: LiveFacts,
 ) -> anyhow::Result<InfoReport> {
+    // One connection for both the target lookup and the report.
+    let db = thegn_core::db::Db::open()?;
     if target.repo_root.is_empty() {
         let worktree = target
             .worktree
             .clone()
             .ok_or_else(|| anyhow::anyhow!("Info target has no worktree path"))?;
-        let db = thegn_core::db::Db::open()?;
         target = thegn_core::info_facts::resolve_target(
             &db,
             None,
@@ -255,11 +262,12 @@ fn build_report(
             Path::new(&worktree),
         )?;
     }
-    crate::cmd::info::gather(
+    crate::cmd::info::gather_with_db(
         cfg,
         Some(crate::hydrate::config_source_path().unwrap_or_else(thegn_core::config::Config::path)),
         &target,
         facts,
+        &db,
     )
 }
 
@@ -346,9 +354,8 @@ pub(crate) fn apply_config_explain(
     payload: ConfigExplainPayload,
     screen: crate::compositor::Rect,
 ) -> bool {
-    if !slot
-        .as_ref()
-        .is_some_and(|open| open.title() == payload.title)
+    if slot
+        .as_ref().is_none_or(|open| open.title() != payload.title)
     {
         return false;
     }
@@ -458,6 +465,32 @@ mod tests {
             overrides: vec![],
             notes: vec![],
         }
+    }
+
+    /// Regression: a sidebar row without a repo root resolved its target on
+    /// one connection, dropped it, and opened another for the report.
+    #[test]
+    fn build_report_resolves_and_gathers_on_one_connection() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (_dir, root) = crate::cmd::info::seed_worktree_fixture();
+
+        let before = thegn_core::db_open_stats::total_opens();
+        let report = build_report(
+            &Config::default(),
+            InfoTarget {
+                repo_root: String::new(),
+                worktree: Some(root.clone()),
+            },
+            LiveFacts::default(),
+        )
+        .unwrap();
+        assert_eq!(report.target.repo_root, root);
+        assert_eq!(
+            thegn_core::db_open_stats::total_opens() - before,
+            1,
+            // This exact count relies on nextest running each test in its own process.
+            "one Info report must open the state database once"
+        );
     }
 
     #[test]
@@ -596,6 +629,85 @@ mod tests {
         assert_eq!(target.repo_root, "/repo");
         assert_eq!(facts.workspace_ahead, Some((1, 2)));
         assert_eq!(title, "Info: app");
+    }
+
+    /// A visible worktree whose base comparison is unavailable (for example
+    /// detached HEAD) has no measured ahead count, so it must not become a
+    /// known denominator entry claiming "0 of 1 ahead".
+    #[test]
+    fn target_for_unmeasured_worktree_reports_ahead_as_not_measured() {
+        let mut model = FrameModel::default();
+        let mut workspace = SidebarRow::base(RowKind::Workspace, 0, "app", "app");
+        workspace.worktree_path = Some("/repo".into());
+        let mut unmeasured = SidebarRow::base(RowKind::Worktree, 1, "detached", "app");
+        unmeasured.branch_meta = Some(BranchMeta {
+            ahead_base: None,
+            ..Default::default()
+        });
+        model.sidebar_rows = vec![workspace, unmeasured];
+        let (_, facts, _) = target_for(
+            model.sidebar_rows.first(),
+            &model,
+            None,
+            &DaemonSessions::Unknown,
+            None,
+        )
+        .expect("workspace target");
+        assert_eq!(facts.workspace_ahead, None);
+    }
+
+    /// An unmeasured visible sibling is left out of the denominator instead of
+    /// being counted as known with zero worktrees ahead.
+    #[test]
+    fn target_for_mixed_worktrees_excludes_unmeasured_from_denominator() {
+        let mut model = FrameModel::default();
+        let mut workspace = SidebarRow::base(RowKind::Workspace, 0, "app", "app");
+        workspace.worktree_path = Some("/repo".into());
+        let mut unmeasured = SidebarRow::base(RowKind::Worktree, 1, "detached", "app");
+        unmeasured.branch_meta = Some(BranchMeta {
+            ahead_base: None,
+            ..Default::default()
+        });
+        let mut measured = SidebarRow::base(RowKind::Worktree, 1, "feat", "app");
+        measured.branch_meta = Some(BranchMeta {
+            ahead_base: Some(1),
+            ..Default::default()
+        });
+        model.sidebar_rows = vec![workspace, unmeasured, measured];
+        let (_, facts, _) = target_for(
+            model.sidebar_rows.first(),
+            &model,
+            None,
+            &DaemonSessions::Unknown,
+            None,
+        )
+        .expect("workspace target");
+        assert_eq!(facts.workspace_ahead, Some((1, 1)));
+    }
+
+    /// A collapsed workspace hides its worktree rows; the Info stats must say
+    /// the ahead count is not measured, not that 0 of 0 worktrees are ahead.
+    #[test]
+    fn target_for_collapsed_workspace_does_not_claim_zero_of_zero() {
+        let mut model = FrameModel::default();
+        let mut workspace = SidebarRow::base(RowKind::Workspace, 0, "app", "app");
+        workspace.worktree_path = Some("/repo".into());
+        let mut hidden = SidebarRow::base(RowKind::Worktree, 1, "feat", "app");
+        hidden.visible = false;
+        hidden.branch_meta = Some(BranchMeta {
+            ahead_base: Some(2),
+            ..Default::default()
+        });
+        model.sidebar_rows = vec![workspace, hidden];
+        let (_, facts, _) = target_for(
+            model.sidebar_rows.first(),
+            &model,
+            None,
+            &DaemonSessions::Unknown,
+            None,
+        )
+        .expect("workspace target");
+        assert_eq!(facts.workspace_ahead, None);
     }
 
     #[test]

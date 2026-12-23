@@ -6,6 +6,7 @@
 //! or a rendered catalog action plus the exact ledger transition to persist.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -439,6 +440,35 @@ pub struct AutomationPredicate {
     pub inbox_label: Option<String>,
 }
 
+/// Distinct `message_regex` patterns kept compiled; well above any bounded
+/// rule set (`LEAD_RULES_MAX` and the config caps).
+const REGEX_CACHE_MAX: usize = 64;
+
+/// Compiled `message_regex` cache: recompiling a regex for every event that
+/// reaches a rule costs far more than matching one.
+static REGEX_CACHE: LazyLock<Mutex<BTreeMap<String, Option<Arc<regex::Regex>>>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Compile `pattern` once per cache entry; an invalid pattern caches as
+/// `None` and matches nothing, as an uncached compile did.
+fn compiled_regex(pattern: &str) -> Option<Arc<regex::Regex>> {
+    let cached = REGEX_CACHE
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(pattern).cloned());
+    if let Some(cached) = cached {
+        return cached;
+    }
+    let compiled = regex::Regex::new(pattern).ok().map(Arc::new);
+    if let Ok(mut cache) = REGEX_CACHE.lock() {
+        if cache.len() >= REGEX_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(pattern.to_string(), compiled.clone());
+    }
+    compiled
+}
+
 impl AutomationPredicate {
     pub fn matches(&self, event: &AutomationEvent) -> bool {
         glob_field(self.workspace.as_ref(), event.workspace.as_ref())
@@ -460,7 +490,7 @@ impl AutomationPredicate {
             })
             && self.message_regex.as_ref().is_none_or(|pattern| {
                 event.message.as_ref().is_some_and(|message| {
-                    regex::Regex::new(pattern).is_ok_and(|re| re.is_match(message))
+                    compiled_regex(pattern).is_some_and(|re| re.is_match(message))
                 })
             })
             && exact_field(self.session_id.as_ref(), event.session_id.as_ref())
@@ -642,15 +672,29 @@ pub fn evaluate(
     state: &EvaluationState,
     now_secs: i64,
 ) -> Vec<EvaluationDecision> {
-    // Apply accepted transitions to a scratch ledger in config order. This is
-    // what makes max_action_per_hour action-wide when two rules target the same
-    // capability in one event, and mirrors the transactional runtime admission.
-    let mut scratch = state.clone();
-    let mut decisions = Vec::new();
-    for rule in rules.iter().filter(|rule| rule_matches_event(rule, event)) {
-        let decision = evaluate_one(rule, event, &scratch, now_secs);
+    let matching: Vec<&AutomationRule> = rules
+        .iter()
+        .filter(|rule| rule_matches_event(rule, event))
+        .collect();
+    if matching.is_empty() {
+        return Vec::new();
+    }
+    // Overlay accepted transitions on the borrowed ledger in config order.
+    // This is what makes max_action_per_hour action-wide when two rules target
+    // the same capability in one event, and mirrors the transactional runtime
+    // admission. Only rules that actually planned own an overlay entry, so the
+    // rest of the ledger (each `once_keys` up to 2048 keys) is never cloned.
+    // Matching is collected first so the result capacity is exact and an event
+    // with no matching rules returns without allocating ledger or decisions.
+    let mut ledgers = LedgerView {
+        base: state,
+        planned: BTreeMap::new(),
+    };
+    let mut decisions = Vec::with_capacity(matching.len());
+    for rule in matching {
+        let decision = evaluate_one(rule, event, &ledgers, now_secs);
         if let EvaluationDecision::Planned(action) = &decision {
-            scratch.insert(
+            ledgers.planned.insert(
                 action.transition.rule_id.clone(),
                 action.transition.state.clone(),
             );
@@ -660,13 +704,42 @@ pub fn evaluate(
     decisions
 }
 
+/// The persisted ledger with the transitions planned earlier in the same
+/// evaluation layered on top. A planned entry replaces that rule's persisted
+/// ledger wholesale, exactly as accepting the transition would.
+struct LedgerView<'a> {
+    base: &'a EvaluationState,
+    planned: BTreeMap<String, RuleState>,
+}
+
+impl LedgerView<'_> {
+    fn get(&self, rule_id: &str) -> Option<&RuleState> {
+        self.planned.get(rule_id).or_else(|| self.base.get(rule_id))
+    }
+
+    /// Every rule's effective ledger: persisted ones (shadowed by a planned
+    /// transition where present) followed by rules that only exist planned.
+    fn values(&self) -> impl Iterator<Item = &RuleState> {
+        self.base
+            .iter()
+            .map(|(id, ledger)| self.planned.get(id).unwrap_or(ledger))
+            .chain(
+                self.planned
+                    .iter()
+                    .filter(|(id, _)| !self.base.contains_key(*id))
+                    .map(|(_, ledger)| ledger),
+            )
+    }
+}
+
 fn evaluate_one(
     rule: &AutomationRule,
     event: &AutomationEvent,
-    state: &EvaluationState,
+    state: &LedgerView<'_>,
     now_secs: i64,
 ) -> EvaluationDecision {
-    let current = state.get(&rule.id).cloned().unwrap_or_default();
+    let default_ledger = RuleState::default();
+    let current = state.get(&rule.id).unwrap_or(&default_ledger);
     let skip = |reason| EvaluationDecision::Skipped {
         rule_id: rule.id.clone(),
         event_key: event.key.clone(),
@@ -687,10 +760,13 @@ fn evaluate_one(
     }
     // A last fire in the future means the wall clock stepped back; treat it
     // as not debounced rather than holding the rule until the clock catches up.
-    if rule.debounce_secs > 0 && current.last_fired_at.is_some_and(|last| {
-        last <= now_secs
-            && now_secs.saturating_sub(last) < i64::try_from(rule.debounce_secs).unwrap_or(i64::MAX)
-    }) {
+    if rule.debounce_secs > 0
+        && current.last_fired_at.is_some_and(|last| {
+            last <= now_secs
+                && now_secs.saturating_sub(last)
+                    < i64::try_from(rule.debounce_secs).unwrap_or(i64::MAX)
+        })
+    {
         return skip(SkipReason::Debounced);
     }
 
@@ -704,14 +780,14 @@ fn evaluate_one(
     if recent_fires.len() >= usize::from(rule.max_per_hour) {
         return skip(SkipReason::RuleRateLimited);
     }
-    let action_recent: Vec<i64> = state
+    let action_recent = state
         .values()
         .filter_map(|ledger| ledger.action_fires.get(&rule.action.cap))
         .flatten()
         .copied()
         .filter(|ts| *ts > window_start && *ts <= now_secs)
-        .collect();
-    if action_recent.len() >= usize::from(rule.max_action_per_hour) {
+        .count();
+    if action_recent >= usize::from(rule.max_action_per_hour) {
         return skip(SkipReason::ActionRateLimited);
     }
 
@@ -724,7 +800,8 @@ fn evaluate_one(
         params.insert(name.clone(), value);
     }
 
-    let mut next = current;
+    // Clone this rule's ledger only once it is known to transition.
+    let mut next = current.clone();
     next.last_fired_at = Some(now_secs);
     next.recent_fires = recent_fires;
     next.recent_fires.push(now_secs);
@@ -891,6 +968,19 @@ mod tests {
         let mut wrong = event();
         wrong.pr_checks_passed = Some(false);
         assert!(!predicate.matches(&wrong));
+    }
+
+    #[test]
+    fn message_regex_is_cached_and_invalid_patterns_never_match() {
+        let mut r = rule("a");
+        r.predicate.message_regex = Some("review$".into());
+        let state = EvaluationState::new();
+        for _ in 0..2 {
+            let decisions = evaluate(std::slice::from_ref(&r), &event(), &state, 2_000);
+            assert_eq!(planned(&decisions).params["title"], "Agent coder");
+        }
+        r.predicate.message_regex = Some("(".into());
+        assert!(evaluate(std::slice::from_ref(&r), &event(), &state, 2_000).is_empty());
     }
 
     #[test]
@@ -1188,6 +1278,54 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn planned_transitions_shadow_persisted_ledgers_within_one_event() {
+        // `first` already has one in-window fire persisted. Its planned
+        // transition must replace that ledger (old fire + new fire = 2), not
+        // be counted on top of it (3), so `second` still fits under a limit of
+        // three. `second` has no persisted ledger at all, so its fire is
+        // visible only through the planned overlay, which must push `third`
+        // over the limit.
+        let rules: Vec<_> = ["first", "second", "third"]
+            .into_iter()
+            .map(|id| {
+                let mut r = rule(id);
+                r.max_action_per_hour = 3;
+                r
+            })
+            .collect();
+        let cap = rules[0].action.cap.clone();
+        let mut state = EvaluationState::new();
+        state.insert(
+            "first".into(),
+            RuleState {
+                action_fires: BTreeMap::from([(cap.clone(), vec![1_990])]),
+                ..RuleState::default()
+            },
+        );
+        state.insert(
+            "unrelated".into(),
+            RuleState {
+                once_keys: vec![EventKey("other".into())],
+                ..RuleState::default()
+            },
+        );
+        let before = state.clone();
+
+        let decisions = evaluate(&rules, &event(), &state, 2_000);
+        assert!(matches!(decisions[0], EvaluationDecision::Planned(_)));
+        assert!(matches!(decisions[1], EvaluationDecision::Planned(_)));
+        assert_eq!(reason(&decisions[2..]), &SkipReason::ActionRateLimited);
+        let EvaluationDecision::Planned(first) = &decisions[0] else {
+            unreachable!()
+        };
+        assert_eq!(
+            first.transition.state.action_fires[&cap],
+            vec![1_990, 2_000]
+        );
+        assert_eq!(state, before, "evaluate must not mutate the ledger");
     }
 
     #[test]

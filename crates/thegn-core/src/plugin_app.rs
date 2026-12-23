@@ -599,16 +599,7 @@ impl AppView {
                     {
                         return Err("invalid tree items".into());
                     }
-                    for item in items {
-                        let mut parent = item.parent.as_deref();
-                        let mut seen = std::collections::HashSet::from([item.id.as_str()]);
-                        while let Some(id) = parent {
-                            if !seen.insert(id) || seen.len() > 128 {
-                                return Err("tree cycle or depth exceeded".into());
-                            }
-                            parent = *nodes.get(id).ok_or("tree references missing parent")?;
-                        }
-                    }
+                    check_tree_ancestry(items, &nodes)?;
                 }
                 Widget::Actions { actions, .. } | Widget::Presentation { actions, .. } => {
                     if !valid_actions(actions) {
@@ -679,6 +670,59 @@ impl AppView {
         }
         Ok(())
     }
+}
+
+/// Deepest ancestor chain a tree node may have, counting the node itself.
+const MAX_TREE_DEPTH: usize = 128;
+
+/// Checks that every tree item reaches a root through existing parents, with
+/// no cycle and at most `MAX_TREE_DEPTH` nodes on its chain.
+///
+/// Each node's chain length is remembered once resolved, so a later item stops
+/// at the first resolved ancestor instead of walking to the root again. Returns
+/// the number of parent links followed, which is at most twice the item count.
+fn check_tree_ancestry(
+    items: &[TreeItem],
+    nodes: &std::collections::HashMap<&str, Option<&str>>,
+) -> Result<usize, &'static str> {
+    let mut depth = std::collections::HashMap::<&str, usize>::with_capacity(items.len());
+    let mut path = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut steps = 0usize;
+    for item in items {
+        if depth.contains_key(item.id.as_str()) {
+            continue;
+        }
+        path.clear();
+        seen.clear();
+        path.push(item.id.as_str());
+        seen.insert(item.id.as_str());
+        let mut parent = item.parent.as_deref();
+        let base = loop {
+            let Some(id) = parent else {
+                break 0;
+            };
+            steps += 1;
+            // A resolved ancestor's chain holds only resolved nodes, so it
+            // cannot meet this path; only its length can still overflow.
+            if let Some(&known) = depth.get(id) {
+                if path.len() + known > MAX_TREE_DEPTH {
+                    return Err("tree cycle or depth exceeded");
+                }
+                break known;
+            }
+            if !seen.insert(id) || seen.len() > MAX_TREE_DEPTH {
+                return Err("tree cycle or depth exceeded");
+            }
+            path.push(id);
+            parent = *nodes.get(id).ok_or("tree references missing parent")?;
+        };
+        let len = path.len();
+        for (index, &id) in path.iter().enumerate() {
+            depth.insert(id, len - index + base);
+        }
+    }
+    Ok(steps)
 }
 
 pub(super) fn safe_text(text: &str) -> bool {
@@ -754,6 +798,94 @@ mod tests {
         view.state_scope = "x".repeat(257);
         assert_eq!(view.validate().unwrap_err(), "invalid app state scope");
     }
+    fn tree_view(items: Vec<TreeItem>) -> AppView {
+        AppView {
+            state_scope: String::new(),
+            revision: 1,
+            status: String::new(),
+            root: Widget::Tree {
+                id: "tree".into(),
+                title: String::new(),
+                items,
+                multiple: false,
+                actions: vec![],
+            },
+        }
+    }
+
+    fn chain(prefix: &str, len: usize) -> Vec<TreeItem> {
+        (0..len)
+            .map(|index| TreeItem {
+                id: format!("{prefix}-{index}"),
+                label: String::new(),
+                parent: index.checked_sub(1).map(|up| format!("{prefix}-{up}")),
+                binding: InteractionBinding::default(),
+                disabled: false,
+                expanded: false,
+            })
+            .collect()
+    }
+
+    fn ancestry_steps(items: &[TreeItem]) -> Result<usize, &'static str> {
+        let nodes = items
+            .iter()
+            .map(|i| (i.id.as_str(), i.parent.as_deref()))
+            .collect();
+        check_tree_ancestry(items, &nodes)
+    }
+
+    #[test]
+    fn tree_ancestry_check_is_linear_in_the_item_count() {
+        // 32 chains of the maximum depth: walking every item to its root costs
+        // about 260k parent links; remembering resolved depths needs at most 2n.
+        let mut items: Vec<TreeItem> = (0..32)
+            .flat_map(|n| chain(&format!("c{n}"), MAX_TREE_DEPTH))
+            .collect();
+        assert_eq!(items.len(), 4096);
+        assert!(tree_view(items.clone()).validate().is_ok());
+        let steps = ancestry_steps(&items).expect("legal forest");
+        assert!(steps <= 2 * items.len(), "{steps} parent links followed");
+        // Leaves first: every item still resolves through remembered depths.
+        items.reverse();
+        assert!(tree_view(items.clone()).validate().is_ok());
+        let steps = ancestry_steps(&items).expect("legal forest, reversed");
+        assert!(steps <= 2 * items.len(), "{steps} parent links followed");
+    }
+
+    #[test]
+    fn tree_ancestry_check_keeps_depth_cycle_and_missing_parent_errors() {
+        assert!(tree_view(chain("a", MAX_TREE_DEPTH)).validate().is_ok());
+        let too_deep = chain("a", MAX_TREE_DEPTH + 1);
+        assert_eq!(
+            tree_view(too_deep.clone()).validate().unwrap_err(),
+            "tree cycle or depth exceeded"
+        );
+        // Root first, the deepest leaf stops at its remembered parent (depth
+        // 128) and the overflow is still caught from the remembered length.
+        assert_eq!(
+            ancestry_steps(&too_deep).unwrap_err(),
+            "tree cycle or depth exceeded"
+        );
+        let mut leaf_first = too_deep;
+        leaf_first.reverse();
+        assert_eq!(
+            ancestry_steps(&leaf_first).unwrap_err(),
+            "tree cycle or depth exceeded"
+        );
+        let mut cycle = chain("b", 3);
+        cycle[0].parent = Some("b-2".into());
+        assert_eq!(
+            tree_view(cycle).validate().unwrap_err(),
+            "tree cycle or depth exceeded"
+        );
+        let mut missing = chain("m", 3);
+        missing[0].parent = Some("absent".into());
+        assert_eq!(
+            tree_view(missing).validate().unwrap_err(),
+            "tree references missing parent"
+        );
+    }
+
     #[test]
     fn bounded_grid_roundtrips() {
         let view = AppView {

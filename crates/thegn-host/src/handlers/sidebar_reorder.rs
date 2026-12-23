@@ -24,7 +24,8 @@
 //! `set_workspace_order` exists: a swap leans on the normalize pass and can seed
 //! a sequence that differs from the tree.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Mutex, PoisonError};
 
 use thegn_core::store::WorkspaceStore;
 
@@ -61,15 +62,71 @@ fn workspace_slug_of_path(model: &FrameModel, path: &str) -> Option<String> {
         .map(|r| r.workspace_slug.clone())
 }
 
+type PersistJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// The FIFO of pending reorder writes, plus whether a drainer thread owns it.
+struct PersistQueue {
+    jobs: VecDeque<PersistJob>,
+    draining: bool,
+}
+
+static PERSIST_QUEUE: Mutex<PersistQueue> = Mutex::new(PersistQueue {
+    jobs: VecDeque::new(),
+    draining: false,
+});
+
+fn lock_persist_queue() -> std::sync::MutexGuard<'static, PersistQueue> {
+    PERSIST_QUEUE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Run every queued write in submission order, then exit (no idle thread).
+fn drain_persist_queue() {
+    loop {
+        let job = {
+            let mut q = lock_persist_queue();
+            match q.jobs.pop_front() {
+                Some(job) => job,
+                None => {
+                    q.draining = false;
+                    return;
+                }
+            }
+        };
+        // A panicking write must not wedge the queue with `draining` stuck on.
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+            tracing::warn!(target: "thegn::sidebar", "sidebar reorder write panicked");
+        }
+    }
+}
+
 /// Run a best-effort DB write off the event loop. Falls back to running inline
 /// when there is no tokio runtime (unit tests) — the DB is a cache, so the
 /// in-memory reorder is the user-visible change either way.
+///
+/// Writes run **one at a time, in submission order**. A block move or a
+/// held-down arrow key queues several writes back to back — whole-order
+/// rewrites, re-files and terminal position swaps (which do not commute). As
+/// independent `spawn_blocking` tasks they raced on separate pool threads, so
+/// an earlier write could land last and leave the DB holding an intermediate
+/// order that the next launch then restored.
 fn off_loop(job: impl FnOnce() + Send + 'static) {
-    match tokio::runtime::Handle::try_current() {
-        Ok(_) => {
-            tokio::task::spawn_blocking(job);
-        }
-        Err(_) => job(),
+    if tokio::runtime::Handle::try_current().is_err() {
+        job();
+        return;
+    }
+    let start = {
+        let mut q = lock_persist_queue();
+        q.jobs.push_back(Box::new(job));
+        !std::mem::replace(&mut q.draining, true)
+    };
+    if start
+        && let Err(error) =
+            thegn_core::thread_name::try_spawn_named("thegn-sb-order", drain_persist_queue)
+    {
+        // No dedicated thread: drain on the blocking pool instead. Still one
+        // drainer, so the order guarantee holds.
+        tracing::debug!(target: "thegn::sidebar", %error, "sidebar reorder writer thread unavailable");
+        tokio::task::spawn_blocking(drain_persist_queue);
     }
 }
 
@@ -922,6 +979,38 @@ mod tests {
                 _state: crate::testenv::IsolatedState::new(),
             }
         }
+    }
+
+    #[test]
+    fn off_loop_writes_land_in_submission_order() {
+        // A block move or a held arrow key queues order writes back to back.
+        // A slow first write must still land before the next one, or the DB
+        // keeps an intermediate order (terminal swaps don't even commute).
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let _rt = rt.enter();
+        let landed = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        for step in 0..3u32 {
+            let landed = landed.clone();
+            let done_tx = done_tx.clone();
+            off_loop(move || {
+                if step == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+                landed.lock().unwrap().push(step);
+                done_tx.send(()).expect("test waits for every write");
+            });
+        }
+        for _ in 0..3 {
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("queued write ran");
+        }
+        assert_eq!(*landed.lock().unwrap(), vec![0, 1, 2]);
     }
 
     /// A single-workspace session: the first label is home, the rest branches.

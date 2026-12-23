@@ -181,6 +181,11 @@ pub(crate) enum NewWorktreeTarget {
 pub(crate) const NEW_WORKTREE_REFUSAL: &str =
     "No repo path for this project yet — it registers on the next refresh";
 
+/// The refusal message for repo-scoped actions on a plain-directory (`dir`)
+/// project: it will never have a Git repository of its own.
+pub(crate) const PLAIN_DIR_REFUSAL: &str =
+    "This project is a plain directory, not a Git repository";
+
 impl SidebarState {
     /// What the cursor row activates, if anything.
     pub(crate) fn cursor_target(&self, model: &FrameModel) -> Option<crate::sidebar::RowTarget> {
@@ -220,10 +225,11 @@ impl SidebarState {
         match row.kind {
             crate::sidebar::RowKind::Workspace => row.worktree_path.clone(),
             // A worktree row's repo root is its workspace's already-hydrated
-            // repo path (the main checkout). Prefer that over spawning
-            // `git rev-parse` here: this runs on the compositor loop, and a
-            // no-timeout git subprocess against a stalled mount / wedged .git
-            // lock would freeze the whole UI (event-loop-blocking invariant).
+            // repo path (the main checkout). Prefer that over `main_worktree`
+            // here: this runs on the compositor loop, and its synchronous
+            // filesystem reads plus bounded (2s) git subprocess can still
+            // freeze the UI on a stalled mount/wedged .git lock
+            // (event-loop-blocking invariant).
             // Fall back to `main_worktree` only when the model has no workspace
             // row for this slug (a live worktree with no persisted workspace).
             // The DB worktree registry is consulted before git too
@@ -321,15 +327,8 @@ impl SidebarState {
             return NewWorktreeTarget::ActiveFallback;
         }
         match self.cursor_repo_root(model) {
-            Some(root)
-                if model
-                    .sidebar_workspaces
-                    .iter()
-                    .any(|(_, _, kind, workspace_path)| {
-                        workspace_path == &root && kind == "dir"
-                    }) =>
-            {
-                NewWorktreeTarget::Refuse(NEW_WORKTREE_REFUSAL)
+            Some(root) if is_plain_dir_root(model, &root) => {
+                NewWorktreeTarget::Refuse(PLAIN_DIR_REFUSAL)
             }
             Some(root) => NewWorktreeTarget::Root(std::path::PathBuf::from(root)),
             None => NewWorktreeTarget::Refuse(NEW_WORKTREE_REFUSAL),
@@ -342,7 +341,16 @@ impl SidebarState {
         if self.cursor_in_terminals(model) {
             return SidebarOutcome::Synthetic(crate::keymap::Action::NewTerminal);
         }
+        // A plain-directory project has no repo of its own: rooting the
+        // wizard there would let its speculative `git worktree add` discover
+        // an ENCLOSING repository and build a branch + worktree in it.
+        // Refuse exactly like `new_worktree_target` (the `Alt-w` path).
         match self.cursor_repo_root(model) {
+            Some(root) if is_plain_dir_root(model, &root) => {
+                model.status = PLAIN_DIR_REFUSAL.into();
+                self.sync(model);
+                SidebarOutcome::Redraw
+            }
             Some(repo_root) => SidebarOutcome::NewWorktreeIn {
                 repo_root,
                 folder: self.cursor_folder_intent(model),
@@ -598,14 +606,22 @@ impl SidebarState {
                     "Row detail: all / cursor / off",
                     Some(chord_of(Id::CycleDetail)),
                 ));
-                if row.worktree_path.is_some() {
+                // A plain-directory project has no queue of its own; Git run
+                // there would resolve the enclosing repository instead.
+                let plain_dir = row
+                    .worktree_path
+                    .as_deref()
+                    .is_some_and(|path| is_plain_dir_root(model, path));
+                if row.worktree_path.is_some() && !plain_dir {
                     entries.push(e("open-merge-queue", "Open merge queue", None));
                 }
                 // Workspace-wide merge-queue controls (panel `A` / clear / `D`).
-                entries.push(sep());
-                entries.push(e("mq-add-all", "Queue all worktrees", None));
-                entries.push(e("mq-clear", "Clear merge queue", None));
-                entries.push(e("mq-drain", "Drain merge queue", None));
+                if !plain_dir {
+                    entries.push(sep());
+                    entries.push(e("mq-add-all", "Queue all worktrees", None));
+                    entries.push(e("mq-clear", "Clear merge queue", None));
+                    entries.push(e("mq-drain", "Drain merge queue", None));
+                }
                 if row.worktree_path.is_some() {
                     entries.push(sep());
                     entries.push(
@@ -1133,26 +1149,25 @@ impl SidebarState {
 
     /// The branch-from-this outcome (`b` / menu "fork"): a new worktree based
     /// on the cursor row's branch.
-    fn fork_outcome(&self, model: &FrameModel) -> Option<SidebarOutcome> {
+    fn fork_outcome(&self, model: &mut FrameModel) -> Option<SidebarOutcome> {
         let row = self.selected_row(model)?;
         let branch = row.branch.clone().filter(|b| !b.is_empty())?;
         let path = row.worktree_path.clone()?;
+        let workspace_slug = row.workspace_slug.clone();
         // Prefer the workspace's already-hydrated repo path over a loop-side
-        // `git rev-parse` (see `cursor_repo_root`: a no-timeout subprocess on
-        // the compositor loop can freeze the UI on a stalled mount). Fall back
-        // to the DB worktree registry, then `main_worktree`, then the row's
-        // own path.
-        let repo_root = Self::workspace_repo_path(model, &row.workspace_slug)
+        // `git rev-parse` (see `cursor_repo_root`: a subprocess on the
+        // compositor loop can freeze the UI on a stalled mount). Fall back to
+        // the DB worktree registry, then `main_worktree`, then the row's own
+        // path.
+        let repo_root = Self::workspace_repo_path(model, &workspace_slug)
             .or_else(|| {
                 match model_repo_root_for_row(
                     model,
                     &path,
-                    &row.workspace_slug,
-                    row.branch.as_deref(),
+                    &workspace_slug,
+                    Some(branch.as_str()),
                 ) {
                     ModelRepoRoot::Git(root) => Some(root),
-                    // A plain-directory workspace has no main checkout to
-                    // resolve; the row's own path stands (as before).
                     ModelRepoRoot::NotGit => None,
                     ModelRepoRoot::Unknown => {
                         thegn_core::repo::main_worktree(std::path::Path::new(&path))
@@ -1161,6 +1176,15 @@ impl SidebarState {
                 .map(|p| p.to_string_lossy().into_owned())
             })
             .unwrap_or(path);
+        // A plain-directory project's synthetic `home` row still carries a
+        // branch label, so the wizard would accept it and discover the
+        // enclosing repository from the registered directory. Refuse exactly
+        // like `n` (`new_worktree_outcome`).
+        if is_plain_dir_root(model, &repo_root) {
+            model.status = PLAIN_DIR_REFUSAL.into();
+            self.sync(model);
+            return Some(SidebarOutcome::Redraw);
+        }
         Some(SidebarOutcome::Fork {
             base_branch: branch,
             repo_root,
@@ -1512,28 +1536,38 @@ impl SidebarState {
         self.toggle_pin_keys(keys, model, session)
     }
 
-    /// Toggle the pin state of these `pin_key`s and persist each flip. Shared
-    /// by the bulk `p` path above and the single-row context-menu entry.
+    /// Toggle the pin state of these `pin_key`s and persist the batch once.
+    /// Shared by the bulk `p` path above and the single-row context-menu entry.
     fn toggle_pin_keys(
         &mut self,
         keys: Vec<String>,
         model: &mut FrameModel,
         session: &crate::session::Session,
     ) -> SidebarOutcome {
+        // Bulk pins look each key up in a map and park removals as empty
+        // slots, compacting the ordered pin vector once at the end instead of
+        // scanning and shifting it per key.
+        let pins = std::mem::take(&mut self.view.pins);
+        let mut slots: Vec<Option<String>> = pins.into_iter().map(Some).collect();
+        let mut at: std::collections::HashMap<String, usize> = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, key)| key.clone().map(|k| (k, i)))
+            .collect();
         let mut newly_added = Vec::new();
         for key in keys {
             if key.is_empty() {
                 continue;
             }
-            if let Some(pos) = self.view.pins.iter().position(|k| *k == key) {
-                self.view.pins.remove(pos);
-                // Unpinned is the default state: delete the key, don't tombstone.
-                self.unpersist(&format!("pin:{key}"));
+            if let Some(pos) = at.remove(&key) {
+                slots[pos] = None;
             } else {
-                newly_added.push(key.clone());
-                self.view.pins.push(key);
+                at.insert(key.clone(), slots.len());
+                slots.push(Some(key.clone()));
+                newly_added.push(key);
             }
         }
+        self.view.pins = slots.into_iter().flatten().collect();
         // Reindex the surviving pins atomically, and never recreate pins that
         // workspace removal already pruned from persistence.
         self.persist_pin_order(&newly_added);
@@ -1781,6 +1815,11 @@ impl SidebarState {
                     .filter(|row| row.kind == crate::sidebar::RowKind::Workspace)
                     .and_then(|row| row.worktree_path.clone())
                 {
+                    if is_plain_dir_root(model, &repo_path) {
+                        model.status = "Merge queue needs a git project".into();
+                        self.sync(model);
+                        return SidebarOutcome::Redraw;
+                    }
                     return SidebarOutcome::OpenMergeQueue { repo_path };
                 }
             }
@@ -1801,7 +1840,15 @@ impl SidebarState {
             }
             "mq-add-all" | "mq-clear" | "mq-drain" => {
                 use crate::handlers::merge_queue::SidebarMq;
+                // The off-loop resolution shells out to git from `path`; for a
+                // plain-directory project that discovers an ENCLOSING repo
+                // and would queue, clear or land its branches instead.
                 if let Some(path) = self.cursor_repo_root(model) {
+                    if is_plain_dir_root(model, &path) {
+                        model.status = "Merge queue needs a git project".into();
+                        self.sync(model);
+                        return SidebarOutcome::Redraw;
+                    }
                     let action = match id {
                         "mq-add-all" => SidebarMq::AddAll,
                         "mq-clear" => SidebarMq::Clear,
@@ -1814,6 +1861,17 @@ impl SidebarState {
         }
         SidebarOutcome::Redraw
     }
+}
+
+/// Whether `root` is a plain-directory (non-git) workspace in the hydrated
+/// workspace list. Git run from such a directory discovers whatever repo
+/// encloses it, so repo-scoped actions must refuse it rather than act there.
+fn is_plain_dir_root(model: &FrameModel, root: &str) -> bool {
+    !root.is_empty()
+        && model
+            .sidebar_workspaces
+            .iter()
+            .any(|(_, _, kind, workspace_path)| workspace_path == root && kind == "dir")
 }
 
 /// The hydrated model's knowledge of the git repo owning a path.
@@ -2180,7 +2238,7 @@ mod tests {
             branch: Some("topic".into()),
             ..SidebarRow::base(RowKind::Worktree, 1, "topic", "alpha")
         };
-        let model = FrameModel {
+        let mut model = FrameModel {
             sidebar_workspaces: vec![("alpha".into(), "alpha".into(), "git".into(), String::new())],
             sidebar_db_worktrees: vec![DbWorktree {
                 slug: "beta".into(),
@@ -2206,7 +2264,7 @@ mod tests {
             NewWorktreeTarget::Refuse(_)
         ));
         assert!(matches!(
-            sb.fork_outcome(&model),
+            sb.fork_outcome(&mut model),
             Some(SidebarOutcome::Fork { ref repo_root, .. }) if repo_root == "/work/topic"
         ));
     }
@@ -2323,7 +2381,7 @@ mod tests {
         model.sidebar_rows = vec![row];
 
         let sb = SidebarState::default();
-        match sb.fork_outcome(&model) {
+        match sb.fork_outcome(&mut model) {
             Some(SidebarOutcome::Fork {
                 base_branch,
                 repo_root,
@@ -2351,7 +2409,7 @@ mod tests {
         let mut row = SidebarRow::base(RowKind::Worktree, 1, "feature", "myrepo");
         row.worktree_path = Some(path.clone());
         row.branch = Some("feature".to_string());
-        let model = FrameModel {
+        let mut model = FrameModel {
             sidebar_workspaces: vec![(
                 "myrepo".into(),
                 "myrepo".into(),
@@ -2382,7 +2440,7 @@ mod tests {
             Some("/hydrated/root".to_string()),
             "new-worktree repo root must come from the DB row, not git",
         );
-        match sb.fork_outcome(&model) {
+        match sb.fork_outcome(&mut model) {
             Some(SidebarOutcome::Fork { repo_root, .. }) => {
                 assert_eq!(repo_root, "/hydrated/root", "fork repo root, likewise");
             }
@@ -2737,6 +2795,229 @@ mod tests {
             out,
             SidebarOutcome::OpenMergeQueue { ref repo_path }
                 if repo_path == "/repos/app"
+        ));
+    }
+
+    /// A plain-directory (`⌂`) project with a folder, cursor on `row`.
+    fn plain_dir_project_model() -> FrameModel {
+        use crate::sidebar::{RowKind, SidebarRow};
+        FrameModel {
+            sidebar_workspaces: vec![(
+                "notes".into(),
+                "notes".into(),
+                "dir".into(),
+                "/src/monorepo/notes".into(),
+            )],
+            sidebar_rows: vec![
+                SidebarRow {
+                    dir: true,
+                    worktree_path: Some("/src/monorepo/notes".into()),
+                    pin_key: "notes".into(),
+                    ..SidebarRow::base(RowKind::Workspace, 0, "notes", "notes")
+                },
+                SidebarRow {
+                    folder_id: Some(1),
+                    pin_key: "notes/folder:1".into(),
+                    ..SidebarRow::base(RowKind::Folder, 1, "drafts", "notes")
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// Regression: sidebar `n` / the menu's "New worktree" on a plain-directory
+    /// project opened the wizard rooted there, whose speculative create runs
+    /// git from that directory and so builds a branch + worktree in whatever
+    /// repo ENCLOSES it. It must refuse like `Alt-w` (`new_worktree_target`).
+    #[test]
+    fn new_worktree_outcome_refuses_plain_directory_project() {
+        for cursor in [0, 1] {
+            let mut model = plain_dir_project_model();
+            let mut sb = SidebarState {
+                cursor,
+                ..Default::default()
+            };
+            assert_eq!(
+                sb.new_worktree_target(&model, true),
+                NewWorktreeTarget::Refuse(PLAIN_DIR_REFUSAL),
+                "row {cursor}"
+            );
+            assert!(
+                matches!(sb.new_worktree_outcome(&mut model), SidebarOutcome::Redraw),
+                "row {cursor}: plain directory must not open the wizard"
+            );
+            assert_eq!(model.status, PLAIN_DIR_REFUSAL, "row {cursor}");
+            assert!(
+                matches!(
+                    sb.run_menu_action(
+                        "new-worktree",
+                        &mut model,
+                        &crate::session::Session::default()
+                    ),
+                    SidebarOutcome::Redraw
+                ),
+                "row {cursor}: menu entry must refuse too"
+            );
+        }
+    }
+
+    /// Regression: the merge-queue entry and workspace-wide merge-queue
+    /// actions on a plain-directory project resolved their repo by running git
+    /// from that directory, so they opened the panel or queued/drained the
+    /// ENCLOSING repo's branches. The entries are not offered there, and the
+    /// action refuses if reached (including stale menus).
+    #[test]
+    fn workspace_merge_queue_actions_refuse_plain_directory_project() {
+        let mut model = plain_dir_project_model();
+        let mut sb = SidebarState::default();
+        let menu = sb
+            .menu_for_cursor(&model, &crate::session::Session::default())
+            .expect("workspace menu");
+        for id in ["open-merge-queue", "mq-add-all", "mq-clear", "mq-drain"] {
+            assert!(
+                !menu.entries.iter().any(|entry| entry.id == id),
+                "{id} offered on a plain directory"
+            );
+            assert!(
+                matches!(
+                    sb.run_menu_action(id, &mut model, &crate::session::Session::default()),
+                    SidebarOutcome::Redraw
+                ),
+                "{id} must not reach the merge queue"
+            );
+        }
+        // A Git project still gets the panel shortcut and queue controls.
+        model.sidebar_workspaces[0].2 = "repo".into();
+        let menu = sb
+            .menu_for_cursor(&model, &crate::session::Session::default())
+            .expect("workspace menu");
+        assert!(
+            menu.entries
+                .iter()
+                .any(|entry| entry.id == "open-merge-queue")
+        );
+        assert!(menu.entries.iter().any(|entry| entry.id == "mq-drain"));
+        assert!(matches!(
+            sb.run_menu_action(
+                "open-merge-queue",
+                &mut model,
+                &crate::session::Session::default()
+            ),
+            SidebarOutcome::OpenMergeQueue { ref repo_path }
+                if repo_path == "/src/monorepo/notes"
+        ));
+        assert!(matches!(
+            sb.run_menu_action("mq-drain", &mut model, &crate::session::Session::default()),
+            SidebarOutcome::Mq { ref path, .. } if path == "/src/monorepo/notes"
+        ));
+    }
+
+    /// Regression: a dormant plain-directory project's synthetic `home` row
+    /// carries branch `home` (see `sidebar::build_rows`), so `b` and the menu's
+    /// "Branch from this…" reached the fork wizard rooted at the registered
+    /// directory. Nested inside a Git checkout, the wizard accepted the
+    /// enclosing repo's `home` ref and ran its speculative worktree add there.
+    /// Both routes must refuse; a Git workspace's home row still forks.
+    #[test]
+    fn fork_refuses_plain_directory_home_row() {
+        use crate::sidebar::{RowKind, SidebarStatus, ViewState, build_rows};
+        let session = crate::session::Session::default();
+        let workspaces = vec![(
+            "notes".to_string(),
+            "notes".to_string(),
+            "dir".to_string(),
+            "/src/monorepo/notes".to_string(),
+        )];
+        let rows = build_rows(
+            &session,
+            &workspaces,
+            &ViewState::default(),
+            &SidebarStatus::default(),
+            &[],
+            &[],
+            &[],
+        );
+        let home = rows
+            .iter()
+            .filter(|row| row.visible)
+            .position(|row| {
+                row.kind == RowKind::Worktree
+                    && row.workspace_slug == "notes"
+                    && row.label == "home"
+            })
+            .expect("dormant plain-directory home row");
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.visible)
+                .nth(home)
+                .and_then(|row| row.branch.as_deref()),
+            Some("home"),
+            "the synthetic home row passes fork_outcome's branch check",
+        );
+        let mut model = FrameModel {
+            sidebar_workspaces: workspaces,
+            sidebar_rows: rows,
+            ..Default::default()
+        };
+        let mut sb = SidebarState {
+            cursor: home,
+            ..Default::default()
+        };
+        assert!(matches!(
+            sb.handle_key(&KeyCode::Char('b'), Modifiers::NONE, &mut model, &session),
+            SidebarOutcome::Redraw
+        ));
+        assert_eq!(model.status, PLAIN_DIR_REFUSAL);
+        let menu = sb
+            .menu_for_cursor(&model, &session)
+            .expect("home row menu");
+        assert!(menu.entries.iter().any(|entry| entry.id == "fork"));
+        assert!(matches!(
+            sb.run_menu_action("fork", &mut model, &session),
+            SidebarOutcome::Redraw
+        ));
+        assert_eq!(model.status, PLAIN_DIR_REFUSAL);
+
+        // A Git workspace's home row still forks at its hydrated repo root.
+        let git_workspaces = vec![(
+            "repo".to_string(),
+            "repo".to_string(),
+            "repo".to_string(),
+            "/src/monorepo/repo".to_string(),
+        )];
+        let git_rows = build_rows(
+            &session,
+            &git_workspaces,
+            &ViewState::default(),
+            &SidebarStatus::default(),
+            &[],
+            &[],
+            &[],
+        );
+        let git_home = git_rows
+            .iter()
+            .filter(|row| row.visible)
+            .position(|row| {
+                row.kind == RowKind::Worktree
+                    && row.workspace_slug == "repo"
+                    && row.label == "home"
+            })
+            .expect("dormant Git home row");
+        let mut model = FrameModel {
+            sidebar_workspaces: git_workspaces,
+            sidebar_rows: git_rows,
+            ..Default::default()
+        };
+        let sb = SidebarState {
+            cursor: git_home,
+            ..Default::default()
+        };
+        assert!(matches!(
+            sb.fork_outcome(&mut model),
+            Some(SidebarOutcome::Fork {
+                ref base_branch,
+                ref repo_root,
+            }) if base_branch == "home" && repo_root == "/src/monorepo/repo"
         ));
     }
 
@@ -3173,6 +3454,51 @@ mod tests {
         assert!(
             !sb.view.collapsed.contains("terminals"),
             "the TERMINALS heading must not be the target"
+        );
+    }
+
+    /// Bulk pin/unpin rewrites the persisted pin order once. A surviving
+    /// in-memory pin that workspace removal already pruned from the stored
+    /// document must stay unpersisted, and the final order must keep the
+    /// untouched pins first with new pins appended in toggle order.
+    #[test]
+    fn bulk_pin_toggle_preserves_order_and_excludes_pruned_pins() {
+        let _state = crate::testenv::IsolatedState::new();
+        crate::client_prefs::reset_for_test();
+        let mut sb = SidebarState::default();
+        sb.view.pins = vec![
+            "keep".into(),
+            "drop".into(),
+            "pruned-visible".into(),
+            "orphan".into(),
+        ];
+        crate::client_prefs::update(|prefs| {
+            prefs.sidebar.replace_pins(vec![
+                "keep".to_string(),
+                "drop".to_string(),
+                "pruned-visible".to_string(),
+            ]);
+        });
+
+        let session = crate::session::Session::default();
+        let mut model = crate::hydrate::build_initial_model(&session, None);
+        let outcome = sb.toggle_pin_keys(
+            vec![
+                "drop".into(),
+                "added-1".into(),
+                "pruned-visible".into(),
+                "added-2".into(),
+            ],
+            &mut model,
+            &session,
+        );
+        assert!(matches!(outcome, SidebarOutcome::Redraw));
+        assert_eq!(sb.view.pins, ["keep", "orphan", "added-1", "added-2"]);
+        let stored = crate::client_prefs::snapshot().sidebar.pins;
+        assert_eq!(
+            stored,
+            ["keep", "added-1", "added-2"],
+            "pruned-only pins must not be reintroduced when reordering"
         );
     }
 }

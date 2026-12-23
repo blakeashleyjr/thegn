@@ -34,13 +34,18 @@ pub fn classify_merge(
     if let Some(status) = after
         && status.state.eq_ignore_ascii_case("MERGED")
     {
+        if status.head_ref_oid.is_empty() {
+            return MergeOutcome::Unknown("forge reports merged but omitted the PR head".into());
+        }
         return match expected_head {
-            Some(head) if status.head_ref_oid.eq_ignore_ascii_case(head) => MergeOutcome::Confirmed,
-            Some(_) => MergeOutcome::Unknown(format!(
+            Some(head) if !head.is_empty() && status.head_ref_oid.eq_ignore_ascii_case(head) => {
+                MergeOutcome::Confirmed
+            }
+            Some(head) if !head.is_empty() => MergeOutcome::Unknown(format!(
                 "forge reports merged at unexpected head {}",
                 status.head_ref_oid
             )),
-            None => MergeOutcome::Unknown("merged PR has no expected head evidence".into()),
+            _ => MergeOutcome::Unknown("merged PR has no expected head evidence".into()),
         };
     }
 
@@ -55,7 +60,11 @@ pub fn classify_merge(
         };
     }
 
+    // An omitted head is missing evidence, not proof that the head moved: the
+    // merge request itself was fenced to `expected_head`, so fall through and
+    // classify it from the operation result.
     if let Some(status) = after
+        && !status.head_ref_oid.is_empty()
         && expected_head.is_some_and(|head| !status.head_ref_oid.eq_ignore_ascii_case(head))
     {
         return MergeOutcome::StaleHead {
@@ -63,7 +72,14 @@ pub fn classify_merge(
         };
     }
 
-    if after.is_some_and(|status| status.merge_state_status.eq_ignore_ascii_case("QUEUED")) {
+    // Server queue acceptance needs evidence of the reviewed head; a queued
+    // observation without it may describe a different head and falls through
+    // to the operation result.
+    if let Some(status) = after
+        && status.merge_state_status.eq_ignore_ascii_case("QUEUED")
+        && expected_head
+            .is_some_and(|head| !head.is_empty() && status.head_ref_oid.eq_ignore_ascii_case(head))
+    {
         return MergeOutcome::Queued;
     }
 
@@ -143,6 +159,98 @@ mod tests {
                 Some("reviewed")
             ),
             MergeOutcome::Requested
+        );
+    }
+
+    #[test]
+    fn an_omitted_follow_up_head_is_not_reported_as_a_stale_head() {
+        // The gh CLI path deserializes a missing `headRefOid` as "" through
+        // `PrStatus`'s serde default (`forge/model.rs`, `github.rs`). An accepted,
+        // head-fenced merge must not be reported as "head moved; nothing merged".
+        assert_eq!(
+            classify_merge(true, &Ok(()), Some(&status("OPEN", "")), Some("reviewed")),
+            MergeOutcome::Requested
+        );
+        assert_eq!(
+            classify_merge(false, &Ok(()), Some(&status("OPEN", "")), Some("reviewed")),
+            MergeOutcome::AutoMergeArmed
+        );
+        assert_eq!(
+            classify_merge(
+                true,
+                &Err(ForgeError::Other("rule blocked".into())),
+                Some(&status("OPEN", "")),
+                Some("reviewed")
+            ),
+            MergeOutcome::Rejected("rule blocked".into())
+        );
+        assert_eq!(
+            classify_merge(true, &Ok(()), Some(&status("MERGED", "")), Some("reviewed")),
+            MergeOutcome::Unknown("forge reports merged but omitted the PR head".into())
+        );
+        assert_eq!(
+            classify_merge(true, &Ok(()), Some(&status("MERGED", "")), Some("")),
+            MergeOutcome::Unknown("forge reports merged but omitted the PR head".into())
+        );
+        assert_eq!(
+            classify_merge(
+                true,
+                &Err(ForgeError::Offline),
+                Some(&status("MERGED", "")),
+                Some("")
+            ),
+            MergeOutcome::Unknown("forge reports merged but omitted the PR head".into())
+        );
+    }
+
+    #[test]
+    fn a_queued_follow_up_without_the_reviewed_head_is_classified_from_the_result() {
+        let queued = PrStatus {
+            merge_state_status: "QUEUED".into(),
+            ..status("OPEN", "")
+        };
+        assert_eq!(
+            classify_merge(true, &Ok(()), Some(&queued), Some("reviewed")),
+            MergeOutcome::Requested
+        );
+        assert_eq!(
+            classify_merge(false, &Ok(()), Some(&queued), Some("reviewed")),
+            MergeOutcome::AutoMergeArmed
+        );
+        assert_eq!(
+            classify_merge(
+                true,
+                &Err(ForgeError::Unsupported("merge_pr expected head")),
+                Some(&queued),
+                Some("reviewed")
+            ),
+            MergeOutcome::Rejected("this forge does not support merge_pr expected head".into())
+        );
+        assert_eq!(
+            classify_merge(
+                true,
+                &Err(ForgeError::Other("rule blocked".into())),
+                Some(&queued),
+                Some("reviewed")
+            ),
+            MergeOutcome::Rejected("rule blocked".into())
+        );
+        assert_eq!(
+            classify_merge(
+                true,
+                &Err(ForgeError::Offline),
+                Some(&queued),
+                Some("reviewed")
+            ),
+            MergeOutcome::Unknown("forge unreachable".into())
+        );
+        let queued_reviewed = PrStatus {
+            merge_state_status: "QUEUED".into(),
+            ..status("OPEN", "reviewed")
+        };
+        assert_eq!(
+            classify_merge(true, &Ok(()), Some(&queued_reviewed), Some("reviewed")),
+            MergeOutcome::Queued
         );
     }
 

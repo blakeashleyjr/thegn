@@ -34,6 +34,26 @@ Unknown errors SHALL retain the generic command failure message.
 - **THEN** stderr SHALL name the config key and corrective action without the
   configured path
 
+### Requirement: Failed background env pull feedback states the failure
+
+When the panel's background `thegn env pull` child fails, the toast SHALL name
+its last non-empty stderr line, or the child's exit status when stderr is empty
+or whitespace-only, and never show a bare `pull failed:` prefix. The background
+pull SHALL pass the worktree with the `--worktree` flag spelling so a value
+starting with `-` still reaches the worktree selector.
+
+#### Scenario: A pull child fails with empty stderr
+
+- **WHEN** the `thegn env pull` child exits nonzero without any non-empty
+  stderr line
+- **THEN** the failure toast names the child's exit status after `pull failed:`
+
+#### Scenario: A pull child targets a dash-prefixed worktree path
+
+- **WHEN** the background pull targets a worktree path beginning with `-`
+- **THEN** the parsed command reaches the env pull worktree selector with that
+  exact path
+
 ### Requirement: Doctor makes stable Vercel status and recovery steps clear
 
 Doctor SHALL NOT label stable Sprites or Vercel environments experimental. When
@@ -118,7 +138,8 @@ level from a text line only when the line is Brand-shaped (a leading
 timestamp); any other text line SHALL read as Info. The size-capped file sink
 SHALL NOT rotate while its active file is empty, so a single event larger than
 the cap never displaces a rotated generation.
-The file sink SHALL open only regular files without following a leaf symlink.
+The file sink and the `thegn logs` reader SHALL open only regular files without following a leaf symlink.
+The reader SHALL distinguish a genuinely absent leaf from a refused one, so a dangling leaf symlink is reported unreadable rather than treated as a missing log.
 Writers targeting the same active path SHALL coordinate rotation and reopen
 the active path before appending. A rotation failure SHALL preserve a usable
 writer and accurate size accounting while reporting an actionable diagnostic.
@@ -147,6 +168,12 @@ writer and accurate size accounting while reporting an actionable diagnostic.
 
 - **WHEN** the active log path is a symlink or FIFO
 - **THEN** the file sink SHALL reject it without following the link or blocking while opening the FIFO
+
+#### Scenario: Log reader refuses a symlinked, dangling or non-regular leaf
+
+- **WHEN** `thegn logs tail` or `thegn logs count` targets a leaf that is a symlink (including a dangling symlink), FIFO, device or directory
+- **THEN** the reader SHALL report it as unreadable without following the leaf link, blocking, reading another file, or reporting a missing or zero-line log
+- **AND** a genuinely absent leaf SHALL still report the missing-log message for tail and zero for count
 
 ### Requirement: Persisted log files are owner-only
 
@@ -231,6 +258,17 @@ created owner-only.
   replace invalid UTF-8 rather than omitting the tail
 - **AND** a byte-truncated tail SHALL redact conservatively from an unknown
   initial PEM state through the first private-key end marker
+- **AND** a log sink that is a symlink or not a regular file SHALL not
+  contribute the content it resolves to; it SHALL contribute an empty tail or
+  be omitted when unavailable
+- **AND** each archive entry SHALL carry owner-only mode bits (0600)
+
+#### Scenario: A config string holds more than one URL
+
+- **WHEN** a config string joins URLs without whitespace (a comma-separated
+  list, or a proxy URL whose path is another URL) and a later URL carries
+  userinfo
+- **THEN** `config.redacted.toml` SHALL mask the userinfo of every URL in it
 
 #### Scenario: A persisted merge diagnostic contains a secret-bearing value
 
@@ -238,6 +276,20 @@ created owner-only.
   header, URL userinfo, or PEM private key
 - **THEN** the state DB SHALL omit each sentinel secret while retaining
   surrounding safe text
+
+#### Scenario: Doctor reports a secret-bearing MCP argument or cache URL
+
+- **WHEN** an MCP server's launch arguments or binary-status text (from thegn
+  config or a pipeline stage's Codex settings) carry a secret-named flag value,
+  inline assignment, URL userinfo or secret-named URL query parameter, or a
+  provider env's `binary_cache_url` carries URL userinfo or such a query
+  parameter
+- **THEN** `thegn doctor` and `thegn doctor --json` SHALL show the placeholder
+  in place of each secret while keeping the program name, the other arguments,
+  URL query parameters and the URL host
+- **AND** the text report SHALL escape terminal control characters in MCP
+  server names, arguments and binary-status rows and in quarantined worktree
+  rows
 
 ### Requirement: Log tailing keeps a working directory watch
 
