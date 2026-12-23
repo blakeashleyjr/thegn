@@ -1,8 +1,7 @@
-test(core): make the attention batch tests detect per-row commits
+docs(remote-daemon): record owner decision E11 in the design
 
-Seed live session hands for every worktree and assert only the targeted ones
-are cleared. Install a commit hook and assert one commit per batch. The
-notification batch test now dismisses two of three rows and checks the
-remaining unread id.
+The add-remote-daemon spec already encodes ask, isolated state, exact
+version+git_sha and aarch64 musl; note the decision and its provenance in
+design.md.
 
-Refs: THE-3816
+Refs: THE-2163
