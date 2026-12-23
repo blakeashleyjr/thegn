@@ -371,6 +371,21 @@ class ReleaseGateInvocationTests(unittest.TestCase):
         self.assertIn(["--features", "iroh"], map(release_options, release_clippy))
         self.assertIn(["--no-default-features"], map(release_options, release_clippy))
         self.assertIn(["just", "_test-shell"], commands)
+        self.assertIn(["just", "serve-tcp-release"], commands)
+        self.assertIn(
+            [
+                "nextest",
+                "run",
+                "--release",
+                "-p",
+                "thegn-host",
+                "--test",
+                "serve_tcp_process",
+                "-E",
+                "test(cli_serve_tcp_pairs_and_requires_a_token)",
+            ],
+            cargo,
+        )
         self.assertIn(["just", "smoke"], commands)
         self.assertIn(["just", "release-gate"], commands)
         docker_runs = [row for row in commands if row[:2] == ["docker", "run"]]
@@ -389,6 +404,7 @@ class ReleaseGateInvocationTests(unittest.TestCase):
         self.assertTrue(any(f"target/release/{candidate}" in row for row in docker_runs))
         self.assertTrue(any("test/first-run-smoke-test.sh" in row for row in docker_runs))
         self.assertIn(["just", "_test-shell"], commands)
+        self.assertIn(["just", "serve-tcp-release"], commands)
         self.assertIn(["just", "smoke"], commands)
         workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
         self.assertIn(
@@ -399,9 +415,15 @@ class ReleaseGateInvocationTests(unittest.TestCase):
         )
         self.assertNotIn("just release-gate binary=", workflow)
 
+    def test_test_shell_no_longer_runs_the_release_profile_test(self):
+        # THE-4133: `just test` / pre-push must not pay for a release compile.
+        justfile = (REPO_ROOT / "justfile").read_text()
+        line = next(l for l in justfile.splitlines() if l.startswith("_test-shell:"))
+        self.assertNotIn("serve-tcp-release", line.split())
+
     def test_failures_in_each_release_leg_block_both_entrypoints(self):
         for entrypoint in ("integration-check", "release-gate"):
-            for failing_leg in ("clippy", "_test-shell", "smoke", "docker"):
+            for failing_leg in ("clippy", "_test-shell", "nextest", "smoke", "docker"):
                 with self.subTest(entrypoint=entrypoint, failing_leg=failing_leg):
                     result, _ = self._run_gate(entrypoint, fail=failing_leg)
                     self.assertNotEqual(result.returncode, 0, result.stderr)
