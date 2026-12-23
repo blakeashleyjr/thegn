@@ -25,7 +25,8 @@ _writes_. Turn it on with `[pr_queue] enabled = true`.
 `thegn pr queue add --pr 42` queues one by number. A PR queued by number
 has no worktree — it is watched and displayed, but an agent has nowhere
 to work, so the row says `(no worktree)` and asks for a human instead of
-going quiet.
+going quiet. The `a` key and the CLI both refuse to queue in a repository whose own
+`[workspace.<slug>.pr_queue] enabled = false` turns the queue off.
 
 Queueing is explicit by default: thegn does not watch every PR on the forge.
 Set `auto_enqueue = "worktree"` if you would rather every PR you open from a
