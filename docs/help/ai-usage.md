@@ -406,6 +406,30 @@ apply, so a caller cannot grant itself more authority by changing a tool call.
 | `merge_add`                 | `git`   | Enqueue a worktree's branch                      |
 | `merge_drain`               | `git`   | Start the merge-queue drain for a repository     |
 
+### Greeting, views and native actions
+
+These tools reach the same control routes as `thegn api call` and need a
+running daemon. Plugins can call the same capabilities through `host.call`
+when their `scopes` allow it.
+
+| Tool             | Scope   | What it does                                                    |
+| ---------------- | ------- | --------------------------------------------------------------- |
+| `hello`          | `read`  | The service greeting: label, protocol version, features, scopes |
+| `views_get`      | `read`  | One view topic's current body (`topic`, e.g. `sessions`)        |
+| `actions_list`   | `read`  | Native actions with their routes, contexts and default chords   |
+| `actions_invoke` | `write` | Invoke a native action by `id`, with optional target and `args` |
+
+`hello` reports this server's own scopes, not the daemon socket's.
+`views_get` serves the `sessions` (only this worktree's rows), `worktrees` and
+`status` topics and this worktree's own panel (`panel:<path>`, plain or
+percent-encoded); it refuses user-level topics such as `shares`, other
+worktrees' panels, and anything that is not a known topic, including `..`.
+`actions_invoke` needs `write` plus the scope of the capability the action maps
+to, and refuses an action whose capability this server does not expose: the
+sandbox profile writer, and `paste-register` unless `--allow-session-input` is
+set. A `worktree` or `session` target must belong to this worktree. The audit
+log records the shape of `actions_invoke` arguments, never their content.
+
 ### The overview reply
 
 `overview.get` takes `{ "workspace": "<repo root>", "limit": 50 }`, both

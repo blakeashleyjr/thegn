@@ -10421,7 +10421,7 @@ async fn b155_spine_verbs_scope_and_lead_rows() {
         assert_eq!(required_scope(entry.verb), scope, "{capability}");
         assert!(
             !entry
-                .surfaces
+                .surfaces()
                 .contains(thegn_core::capability::Surface::Mcp),
             "{capability} must never be an MCP tool"
         );

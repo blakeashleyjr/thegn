@@ -1859,6 +1859,18 @@
       "summary": "Bound sidebar, theme, and key-zone plugin contracts without claiming arbitrary rendering."
     },
     {
+      "change": "default-catalog-rows-to-every-surface",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3965",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Catalog rows reach every surface unless they state why not; plugin and MCP doors authorise by the caller's own scopes. Daemon-side principal binding, which would re-expose info.get and sessions.layout to plugins, remains open."
+    },
+    {
       "change": "defer-usage-token-rollup",
       "lifecycle": "active",
       "disposition": "verification-gated",
