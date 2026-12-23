@@ -2438,7 +2438,8 @@ destroy on any restore failure.
 Pool reconciliation SHALL acquire the per-spare lease and re-read a candidate
 before recycling or destroying it. It SHALL act only while the ledger row still
 matches the observed ready generation. An undated or future-dated `claiming`
-row SHALL be quarantined when its spare lease is free.
+row, or one last updated longer ago than the claim grace window, SHALL be
+quarantined when its spare lease is free.
 
 #### Scenario: A stale spare recycles in seconds
 
@@ -2458,6 +2459,12 @@ row SHALL be quarantined when its spare lease is free.
 
 - **WHEN** reconciliation finds a `claiming` row with an unusable timestamp and
   no process holds that spare's lease
+- **THEN** the row is quarantined for operator review
+
+#### Scenario: An interrupted dated claim is not left claiming forever
+
+- **WHEN** reconciliation finds a `claiming` row last updated longer ago than
+  the claim grace window and no process holds that spare's lease
 - **THEN** the row is quarantined for operator review
 
 #### Scenario: Lock-stale spares do not displace usable pool spares
