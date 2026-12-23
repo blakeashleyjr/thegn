@@ -1656,7 +1656,6 @@ fn report_startup_error<W, F>(
 
 fn main() -> std::process::ExitCode {
     thegn_svc::install_ring_crypto_provider();
-    install_credential_audit_sink();
     let mut error_policy = StartupErrorPolicy {
         record: true,
         allow_chain_stderr: true,
@@ -1711,6 +1710,10 @@ fn main() -> std::process::ExitCode {
 }
 
 fn install_credential_audit_sink() {
+    debug_assert!(
+        secret_seal::installed(),
+        "credential audit writer must start after the seal key source is installed"
+    );
     let (sender, receiver) = std::sync::mpsc::sync_channel(512);
     if !thegn_core::secret_audit::install_persistence_sink(sender) {
         return;
@@ -2435,6 +2438,12 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     }
     .map_err(|error| anyhow::anyhow!("profile selection refused: {error}"))?;
 
+    // The credential-audit writer is the first thread the host starts. It opens the DB, so it
+    // must follow every single-threaded env mutation (git scrub, completion reroot, seal-key
+    // scrub, profile reroot) and the brand migration. Moving it earlier reintroduces
+    // getenv/setenv UB and writes audit rows into the wrong profile's DB (THE-4087).
+    install_credential_audit_sink();
+
     if std::env::var_os("THEGN_INSTANCE_SELECTED").as_deref() == Some(std::ffi::OsStr::new("1")) {
         let observed = match thegn_core::db::Db::open_read_only_current()? {
             Some(db) => Some(db.schema_version()?),
@@ -2617,6 +2626,54 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     // down its alternate screen and maps Retryable to exit 2. Returning here
     // also lets the runtime, profile lock, and other guards unwind normally.
     result
+}
+
+#[cfg(test)]
+mod startup_order_tests {
+    #[test]
+    fn credential_audit_writer_starts_after_single_threaded_env_mutation() {
+        let source = include_str!("main.rs");
+        let main_body = source
+            .split_once("fn main() -> std::process::ExitCode {")
+            .and_then(|(_, body)| body.split_once("\n}\n"))
+            .map(|(body, _)| body)
+            .expect("main function body should be present");
+        assert!(!main_body.contains("install_credential_audit_sink("));
+
+        let run_main_body = source
+            .split_once("fn run_main(")
+            .and_then(|(_, body)| body.split_once("\n}\n"))
+            .map(|(body, _)| body)
+            .expect("run_main function body should be present");
+        let scrub_git_env = run_main_body
+            .find("thegn_core::util::scrub_git_env();")
+            .expect("git environment scrub should be present");
+        let maybe_complete = run_main_body
+            .find("crate::complete::maybe_complete();")
+            .expect("completion check should be present");
+        let seal_install = run_main_body
+            .find("secret_seal::install(")
+            .expect("seal key source install should be present");
+        let migration = run_main_body
+            .find("run_startup_migration()")
+            .expect("brand migration should be present");
+        let profile_reroot = run_main_body
+            .find("thegn_core::profile::reroot(cli.profile")
+            .expect("profile reroot should be present");
+        let audit_sink = run_main_body
+            .find("install_credential_audit_sink();")
+            .expect("credential audit sink install should be present");
+        let runtime = run_main_body
+            .find("tokio::runtime::Builder::new_multi_thread()")
+            .expect("runtime creation should be present");
+
+        assert!(audit_sink > scrub_git_env);
+        assert!(audit_sink > maybe_complete);
+        assert!(audit_sink > seal_install);
+        assert!(audit_sink > migration);
+        assert!(audit_sink > profile_reroot);
+        assert!(audit_sink < runtime);
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
