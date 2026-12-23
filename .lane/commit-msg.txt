@@ -1,9 +1,0 @@
-docs(devcontainer): document feature registry and digest ref rules
-
-Extend the native feature-installation requirement to record that an
-explicit `localhost/` registry is preserved and a digest-selected ref
-keeps its `@` selector when rendered for ORAS. Clarify that feature option
-exports should be scoped to `install.sh` so the cleanup trap keeps the
-original `PATH`.
-
-Refs: HUNT2-bug-core-43
