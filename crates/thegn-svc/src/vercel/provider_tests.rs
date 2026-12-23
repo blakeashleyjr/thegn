@@ -662,6 +662,33 @@ async fn failure_after_create_with_landed_delete_clears_the_record() {
     assert!(registry::read_at(ledger.path(), NAME).is_none());
 }
 
+/// THE-4153: after an ambiguous POST, an absent sandbox may still appear, so
+/// the intent stays for the reaper's stale-`creating` sweep.
+#[tokio::test]
+async fn ambiguous_create_with_absent_sandbox_keeps_the_creating_intent() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    for failure in [
+        "vercel: request timed out",
+        "vercel POST /v2/sandboxes failed (503 Service Unavailable)",
+    ] {
+        let ledger = tempfile::tempdir().unwrap();
+        // No queued GET: every lookup answers absent (the 404).
+        let fake = Arc::new(FakeApi::default());
+        *fake.create.lock().unwrap() = Some(Err(failure.into()));
+        provider(&fake, ledger.path(), 2)
+            .create()
+            .await
+            .unwrap_err();
+        assert_eq!(fake.count("create"), 1, "{failure}: {:?}", fake.calls());
+        assert_eq!(fake.count("get"), 1, "{failure}: {:?}", fake.calls());
+        assert_eq!(fake.count("delete"), 0, "{failure}: {:?}", fake.calls());
+        let kept = registry::read_at(ledger.path(), NAME)
+            .unwrap_or_else(|| panic!("{failure}: the intent must survive"));
+        assert_eq!(kept.state, "creating", "{failure}");
+        assert_eq!(kept.provider, "vercel", "{failure}");
+    }
+}
+
 #[tokio::test]
 async fn cleanup_never_deletes_an_untagged_sandbox() {
     let _state = thegn_core::testenv::IsolatedState::new();

@@ -136,6 +136,11 @@ branch fast-forwards. See [[sandboxing]].
   up to 30 s. A 404 removes the ledger record and deletes the snapshots. A
   sandbox that is still present keeps the record and returns an error, which
   matches the 60 s listing proof `env down` already requires.
+- **A create with an unknown outcome keeps its record.** After a timeout or a
+  server error, a sandbox that thegn cannot see yet may still appear. Its
+  pending record holds a `max_instances` slot until the background reaper
+  checks it, at least 10 minutes later, and deletes the sandbox or drops the
+  record. A create that Vercel refused outright leaves no record.
 - **A snapshot listing that did not finish** deletes what it listed, reports
   an error and keeps the record. Run the destroy again to continue.
 - **Exec ceiling.** One exec request may run for up to 31 minutes; the

@@ -7,6 +7,10 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A Vercel create that timed out or failed with a server error no longer forgets its sandbox when cleanup cannot see it yet. The pending record is kept until the reaper checks it.
+
 ## [0.1.0-alpha.183] — 2026-12-19
 
 ### Fixed

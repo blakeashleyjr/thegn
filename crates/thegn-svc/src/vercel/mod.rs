@@ -543,6 +543,10 @@ pub struct VercelProvider {
 pub struct DeleteWithSnapshotsReport {
     /// Whether the sandbox was confirmed absent before snapshot cleanup.
     pub confirmed_absent: bool,
+    /// Whether the sandbox was listed and this call deleted it. `false` means
+    /// it was already absent at the first GET, so nothing proves that a create
+    /// with an unknown outcome never landed.
+    pub deleted_remote: bool,
     /// Snapshot cleanup status, kept separate so callers can retire local
     /// sandbox state while still reporting cleanup failures.
     pub snapshot_cleanup: Result<()>,
@@ -1069,7 +1073,7 @@ impl VercelProvider {
     ) -> Result<(DeleteWithSnapshotsReport, Option<registry::VpsRecord>)> {
         checked_name(name)?;
         let record = self.checked_ledger_record(name).await?;
-        match self.api().get(name, false).await? {
+        let deleted_remote = match self.api().get(name, false).await? {
             Some(view) => {
                 let controller = self.controller().await?;
                 if !is_ours(&view, &controller) {
@@ -1079,6 +1083,7 @@ impl VercelProvider {
                 }
                 self.api().delete(name).await?;
                 self.confirm_gone(name).await?;
+                true
             }
             None => {
                 // Already gone: only clear snapshots of a name our ledger holds.
@@ -1087,13 +1092,15 @@ impl VercelProvider {
                     return Ok((
                         DeleteWithSnapshotsReport {
                             confirmed_absent: true,
+                            deleted_remote: false,
                             snapshot_cleanup: Ok(()),
                         },
                         None,
                     ));
                 }
+                false
             }
-        }
+        };
         self.forget_session(name);
         self.policies.lock().unwrap().remove(name);
         let snapshot_cleanup = async {
@@ -1132,6 +1139,7 @@ impl VercelProvider {
         Ok((
             DeleteWithSnapshotsReport {
                 confirmed_absent: true,
+                deleted_remote,
                 snapshot_cleanup,
             },
             record,
@@ -1454,7 +1462,7 @@ impl VercelProvider {
         drop(create_lock);
 
         // 4. The POST. From here the intent survives unless the create was
-        // definitively refused or a cleanup DELETE landed.
+        // definitively refused or a cleanup DELETE of a listed sandbox landed.
         guard.preserve();
         let created = match self.api().create(&body).await {
             Ok(view) => view,
@@ -1517,13 +1525,23 @@ impl VercelProvider {
     }
 
     /// After a create POST that may have taken effect: best-effort delete,
-    /// clearing the intent only when the delete landed. A failed delete keeps
+    /// clearing the intent only when a DELETE of a listed sandbox landed. An
+    /// absent sandbox keeps the intent, because the create may still appear;
+    /// the reaper's stale-`creating` sweep resolves it. A failed delete keeps
     /// the record so the reaper and `destroy` can reconcile the leak.
     async fn cleanup_after_failed_create(&self, name: &str) {
         let result = match self.delete_with_snapshots_record(name).await {
             Ok((report, record)) => match report.snapshot_cleanup {
-                Ok(()) => {
+                Ok(()) if report.deleted_remote => {
                     self.retire_record(record.as_ref()).await;
+                    Ok(())
+                }
+                Ok(()) => {
+                    tracing::debug!(
+                        sandbox = %name,
+                        "vercel: create outcome unknown and the sandbox is not listed; \
+                         intent kept for the reaper's stale-create sweep"
+                    );
                     Ok(())
                 }
                 Err(error) => Err(error),

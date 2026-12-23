@@ -1721,6 +1721,25 @@ identified as unknown rather than guessed.
 - **WHEN** a managed Vercel sandbox is stopped or parked
 - **THEN** it continues to count toward `max_instances` until destroyed
 
+### Requirement: Ambiguous Vercel creates retain their intent
+
+When a Vercel create may have taken effect, failed-create cleanup SHALL remove
+the `creating` ledger record only after it deleted a listed sandbox and
+finished its snapshot cleanup. A sandbox that cleanup finds absent SHALL keep
+the record for the reaper's stale-`creating` sweep. A definite create rejection
+SHALL remove the record at once.
+
+#### Scenario: A timed-out create is not visible to cleanup
+
+- **WHEN** a Vercel create POST times out or answers HTTP 5xx and the cleanup
+  lookup answers 404
+- **THEN** the `creating` ledger record is retained for reconciliation
+
+#### Scenario: A refused create leaves no record
+
+- **WHEN** a Vercel create POST answers HTTP 400
+- **THEN** the `creating` ledger record is removed and no DELETE is sent
+
 ### Requirement: VPS envs have no checkpoint semantics; speed comes from baked images
 
 Because a stopped VPS still bills, thegn SHALL NOT expose
