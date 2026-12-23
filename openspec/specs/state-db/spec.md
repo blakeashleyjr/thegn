@@ -79,10 +79,21 @@ even when the failed job has already left the queue.
 ### Requirement: Single versioned SQLite store
 
 Persistent state SHALL live in a single SQLite database at
-`$XDG_STATE_HOME/thegn/thegn.db` in WAL mode with the schema version tracked
+`<state root>/thegn/thegn.db` in WAL mode with the schema version tracked
 via SQLite `user_version`, and any schema change MUST bump `user_version` and
-provide a forward migration. On Unix, an empty or relative
-`XDG_STATE_HOME` MUST be ignored in favor of `$HOME/.local/state`.
+provide a forward migration. The state root SHALL be the instance-owned
+`THEGN_STATE_DIR` when it is set to a non-empty path that is absolute under the
+target platform's spelling rules, and otherwise `$XDG_STATE_HOME` (the platform
+state home on Windows). An empty, relative or malformed `THEGN_STATE_DIR` MUST
+be ignored. On Unix, an empty or relative `XDG_STATE_HOME` MUST be ignored in
+favor of `$HOME/.local/state`. The crash directory, logs and daemon socket key
+SHALL derive from the same state root, so a shell-exported `XDG_STATE_HOME`
+cannot redirect a selected instance to another instance's state. Instance
+selection SHALL bind `THEGN_STATE_DIR` for the dev instance and, on non-Windows
+platforms, for the stable instance; a selected stable install on Windows keeps
+its platform state location. The dev instance SHALL also bind `THEGN_CACHE_DIR`
+and `THEGN_DATA_DIR` beneath its own root, and thegn's own cache and data
+consumers SHALL prefer them over `XDG_CACHE_HOME` and `XDG_DATA_HOME`.
 
 The state database, any live WAL/SHM sidecars, and the schema lease lock SHALL
 be owner-private where the platform supports file permissions. A write open
@@ -96,6 +107,14 @@ non-regular or foreign-owned target.
 - **WHEN** the host opens a DB whose `user_version` is older than the current
   schema
 - **THEN** the migrations run in order to bring the schema up to date before use
+
+#### Scenario: Instance-owned state root outranks the shell's XDG home
+
+- **WHEN** `XDG_STATE_HOME` names one instance's state root and
+  `THEGN_STATE_DIR` names another's
+- **THEN** opening the database, the crash directory and the socket key use
+  `THEGN_STATE_DIR`, only that root's database is opened or created, and the
+  other root is left untouched
 
 #### Scenario: Invalid Unix state home falls back
 

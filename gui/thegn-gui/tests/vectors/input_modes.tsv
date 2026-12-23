@@ -196,7 +196,7 @@ normal	char:_	ctrl	-	1f	C0
 normal	char:@	ctrl	-	00	C0
 normal	char:space	ctrl	-	00	Ctrl+Space = NUL
 normal	char:?	ctrl	-	7f	DEL
-normal	char:c	ctrl+alt	-	1b03	Ctrl+Alt+c
+normal	char:d	ctrl+alt	-	1b04	Ctrl+Alt+d
 normal	char:/	ctrl	-	1f	xterm: Ctrl+/ is US (readline undo)
 normal	char:-	ctrl	-	1f	xterm: Ctrl+- is US (readline undo)
 normal	char:0	ctrl	-	1b5b34383b3575	Ctrl+digit is CSI-u, never XON
@@ -308,6 +308,8 @@ normal	char:c	ctrl+shift	-	-	Ctrl+Shift+C, lowercase delivery
 app-cursor	char:C	ctrl+shift	-	-	Ctrl+Shift+C in application-cursor mode
 kitty-1	char:C	ctrl+shift	-	-	Ctrl+Shift+C under the kitty protocol: still the app's
 kitty-9	char:C	ctrl+shift	-	-	Ctrl+Shift+C with report-all-keys: still the app's
+normal	char:c	ctrl+alt	-	-	Ctrl+Alt+C copies the whole pane (THE-4031)
+kitty-9	char:c	ctrl+alt	-	-	Ctrl+Alt+C with report-all-keys: still the app's
 normal	char:c	super	-	-	Cmd+C copies; Cmd is never sent to a program
 normal	char:S	ctrl+shift	-	-	Ctrl+Shift+S opens the pane search
 normal	char:/	ctrl+alt	-	-	Ctrl+Alt+/ is the TUI's search-pane chord

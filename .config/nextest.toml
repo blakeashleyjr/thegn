@@ -8,13 +8,16 @@
 # older than a day before creating a fresh one. The sweep is best-effort because
 # another process may delete /tmp entries mid-scan (THE-789); only creating the
 # fresh directory can fail setup.
+# THE-4092: point Git at a seeded global config in that state directory and
+# disable the system config. Test fixtures therefore cannot inherit the
+# developer's signing, hooks or include settings, and Git cannot prompt.
 experimental = ["setup-scripts"]
 
 [scripts.setup.isolate-state]
 command = [
   "sh",
   "-c",
-  "{ find \"${TMPDIR:-/tmp}\" -maxdepth 1 -name 'thegn-nextest-state.*' -mmin +1440 -exec rm -rf {} + 2>/dev/null || true; }; d=$(mktemp -d \"${TMPDIR:-/tmp}/thegn-nextest-state.XXXXXX\") && printf 'XDG_STATE_HOME=%s\\nTHEGN_SANDBOX_BACKEND=none\\nRUST_MIN_STACK=8388608\\n' \"$d\" >> \"$NEXTEST_ENV\"",
+  "{ find \"${TMPDIR:-/tmp}\" -maxdepth 1 -name 'thegn-nextest-state.*' -mmin +1440 -exec rm -rf {} + 2>/dev/null || true; }; d=$(mktemp -d \"${TMPDIR:-/tmp}/thegn-nextest-state.XXXXXX\") && printf '[user]\\n  name = thegn test\\n  email = test@thegn.invalid\\n[init]\\n  defaultBranch = main\\n' > \"$d/gitconfig\" && printf 'XDG_STATE_HOME=%s\\nTHEGN_STATE_DIR=%s\\nTHEGN_SANDBOX_BACKEND=none\\nRUST_MIN_STACK=8388608\\nGIT_CONFIG_GLOBAL=%s/gitconfig\\nGIT_CONFIG_NOSYSTEM=1\\nGIT_TERMINAL_PROMPT=0\\n' \"$d\" \"$d\" \"$d\" >> \"$NEXTEST_ENV\"",
 ]
 
 # RUST_MIN_STACK: debug-build clap parsing of the full `thegn` command tree
@@ -117,3 +120,10 @@ test-group = 'heavy'
 # trap in mind when adding tests; runtime path checks are not platform checks.
 [profile.wine]
 default-filter = 'all()'
+
+# THE-4212: `THEGN_GATE_TIMINGS=1 just test` selects this profile. It inherits
+# everything from `default` (state-isolation setup script, timeouts, test
+# groups, overrides), the same way `wine` does, and only adds a JUnit report.
+# nextest resolves the path under target/nextest/gate/, so it is junit.xml there.
+[profile.gate.junit]
+path = "junit.xml"

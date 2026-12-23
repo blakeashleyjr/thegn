@@ -22,6 +22,9 @@ use termwiz::terminal::buffered::BufferedTerminal;
 use termwiz::terminal::{Terminal, TerminalWaker, new_terminal};
 use tokio::task;
 
+const TERMINAL_MOUSE_ENABLE: &[u8] = b"\x1b[?1003h\x1b[?1002h\x1b[?1006h\x1b[>1s\x1b[?7l";
+const TERMINAL_TEARDOWN: &[u8] = b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[>0s\x1b[?7h\x1b[>4m\x1b[<u\x1b[?25h\x1b[?1049l\x1b[?2004l";
+
 use crate::actions::{CiActionCtx, open_argv_pane, open_command_pane, open_command_tab};
 use crate::chrome::{BarBadge, BarItemId, FrameModel, render_tab};
 use crate::compositor::Rect;
@@ -866,9 +869,9 @@ pub async fn main(
         let mouse_ok =
             thegn_core::termcaps::detect(&thegn_core::termcaps::TermEnv::from_env()).mouse;
         let seq: &[u8] = if mouse_ok {
-            b"\x1b[?1003h\x1b[?1002h\x1b[?1006h\x1b[?7l"
+            TERMINAL_MOUSE_ENABLE
         } else {
-            b"\x1b[?1003l\x1b[?1006l\x1b[?1002l\x1b[?7l"
+            b"\x1b[?1003l\x1b[?1006l\x1b[?1002l\x1b[>0s\x1b[?7l"
         };
         let _ = out.write_all(seq).and_then(|_| out.flush()); // best-effort: stdout write: EPIPE on a closed |head pipe is normal
     }
@@ -913,7 +916,14 @@ pub async fn main(
         );
     }
 
-    let mut buf = BufferedTerminal::new(term).context("buffered terminal")?;
+    let mut buf = match BufferedTerminal::new(term) {
+        Ok(buf) => buf,
+        Err(error) => {
+            thegn_core::log_trace::run_panic_restore_once();
+            thegn_core::log_trace::clear_panic_restore();
+            return Err(error).context("buffered terminal");
+        }
+    };
     crate::perf_timing::startup_phase("terminal_setup", terminal_setup_t0);
 
     // Grab the waker after `BufferedTerminal` takes ownership of the terminal.
@@ -1466,7 +1476,12 @@ pub async fn main(
     let resident_supervisor =
         thegn_svc::plugin::ResidentSupervisor::new(tokio::runtime::Handle::current());
     // Join the overlapped control-locator publish (normally long finished).
-    control_publish_task.await?;
+    if let Err(error) = control_publish_task.await {
+        let _ = crate::frame_writer::write_terminal_teardown(TERMINAL_TEARDOWN);
+        thegn_core::log_trace::run_panic_restore_once();
+        thegn_core::log_trace::clear_panic_restore();
+        return Err(error).context("publish control socket");
+    }
     let result = event_loop(
         resident_supervisor.clone(),
         &mut buf,
@@ -1607,9 +1622,7 @@ pub async fn main(
         // deliberate, not a leftover: popping an empty stack is a documented
         // no-op in the kitty spec, and it is defensive against an inner app
         // that pushed flags and died without popping them. Leave the bytes.
-        let outcome = crate::frame_writer::write_terminal_teardown(
-            b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?7h\x1b[>4m\x1b[<u\x1b[?25h\x1b[?1049l\x1b[?2004l",
-        );
+        let outcome = crate::frame_writer::write_terminal_teardown(TERMINAL_TEARDOWN);
         if outcome != crate::frame_writer::TeardownWrite::Written {
             tracing::warn!(
                 target: "thegn::shutdown",
@@ -1633,9 +1646,7 @@ pub async fn main(
 /// `THEGN_BENCH_FIRST_FRAME_EXIT` fast exit: restore terminal modes and leave
 /// the process immediately so the measured time is time-to-first-frame.
 fn bench_first_frame_exit() -> ! {
-    let _ = crate::frame_writer::write_terminal_teardown(
-        b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?7h\x1b[>4m\x1b[<u\x1b[?25h\x1b[?1049l\x1b[?2004l",
-    ); // best-effort: bench exit; the process is leaving regardless
+    let _ = crate::frame_writer::write_terminal_teardown(TERMINAL_TEARDOWN); // best-effort: bench exit; the process is leaving regardless
     thegn_core::log_trace::run_panic_restore_once();
     std::process::exit(0)
 }
@@ -2372,6 +2383,7 @@ fn run_quit_body(
             crate::handlers::daemon_lifecycle::kill_daemon_sessions_blocking(
                 panes,
                 daemon_cfg,
+                crate::cmd::session::selected_control_addr(),
                 std::time::Duration::from_secs(3),
             );
         }
@@ -2382,6 +2394,22 @@ fn shutdown_shares(share_supervisor: &mut crate::share::ShareSupervisor) {
     for op in share_supervisor.shutdown_all() {
         crate::db_task::persist_critical(move |db| crate::share::apply_share_persist(db, op));
     }
+}
+
+/// A last-worktree close exits the loop like a normal detach quit, even when
+/// other projects are parked. Parked workspaces still own live daemon-backed
+/// panes in the global pane table.
+fn exit_after_last_worktree_closed(
+    share_supervisor: &mut crate::share::ShareSupervisor,
+    session: &crate::session::Session,
+    workspace_pool: &crate::workspace_pool::WorkspacePool,
+    panes: &Panes,
+) {
+    shutdown_shares(share_supervisor);
+    // The active session is empty here; persisting it could replace the saved
+    // layout with an empty one. Parked layouts were persisted when parked.
+    crate::handlers::daemon_lifecycle::mark_session_panes_detached(session, panes);
+    crate::handlers::daemon_lifecycle::mark_parked_panes_detached(workspace_pool, panes);
 }
 
 /// DELETE these worktree groups from disk (`git worktree remove`, branch
@@ -6755,6 +6783,15 @@ fn profile_window_command(
     command.args(&argv[1..]);
     command.env("THEGN_DIR", thegn_core::profile::base_for(active_profile));
     command.env("XDG_STATE_HOME", thegn_core::profile::default_state_home());
+    // An instance-owned state root outranks XDG_STATE_HOME, so rebind it to the
+    // base state home too; otherwise the new window would keep the source
+    // profile's root (THE-4034).
+    if std::env::var_os(thegn_core::util::THEGN_STATE_DIR_ENV).is_some() {
+        command.env(
+            thegn_core::util::THEGN_STATE_DIR_ENV,
+            thegn_core::profile::default_state_home(),
+        );
+    }
     let inherited_names = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok());
     let clear_names = thegn_core::profile::switch_env_vars_to_clear(inherited_names);
     for name in clear_names {
@@ -8480,6 +8517,9 @@ async fn event_loop<T: Terminal>(
     let mut pending_preview_oob = crate::preview_retry::PendingPreviewOob::default();
     let mut pending_corner_oob = crate::preview_retry::PendingCornerOob::default();
     let mut pending_clipboard_oob = crate::preview_retry::PendingClipboardOob::default();
+    // The newest user copy still waiting on the helper outcome: (OSC 52
+    // admitted, chars). The final toast is built when the outcome arrives.
+    let mut pending_copy: Option<(bool, usize)> = None;
     let mut pending_ready_marker = crate::preview_retry::PendingReadyMarker::default();
     let mut pending_bell = crate::preview_retry::PendingBellOob::default();
     // The git mutation runner + the line-cursor document fetches (staging
@@ -11115,7 +11155,12 @@ async fn event_loop<T: Terminal>(
             &session,
             &pending_switch,
         ) {
-            shutdown_shares(&mut share_supervisor);
+            exit_after_last_worktree_closed(
+                &mut share_supervisor,
+                &session,
+                &workspace_pool,
+                &panes,
+            );
             return Ok(()); // last worktree closed
         }
         if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
@@ -12577,6 +12622,12 @@ async fn event_loop<T: Terminal>(
             &session,
             &pending_switch,
         ) {
+            exit_after_last_worktree_closed(
+                &mut share_supervisor,
+                &session,
+                &workspace_pool,
+                &panes,
+            );
             return Ok(());
         }
 
@@ -16881,12 +16932,30 @@ async fn event_loop<T: Terminal>(
         // and therefore do not produce a stale failure for the UI.
         while let Some(outcome) = crate::clipboard::poll_outcome() {
             loop_perf.tick(crate::perf::WakeSource::Other);
-            model.status = match outcome {
-                crate::clipboard::CopyOutcome::Succeeded => "Copied to clipboard".into(),
-                crate::clipboard::CopyOutcome::Failed => {
-                    "Clipboard copy failed (no helper completed)".into()
+            if let Some((osc52, chars)) = pending_copy.take() {
+                let helper = crate::clipboard::HelperResult::from_outcome(
+                    outcome,
+                    crate::clipboard::display_available(),
+                );
+                toasts.info_ttl(
+                    crate::clipboard::copy_summary(osc52, helper, chars),
+                    std::time::Instant::now(),
+                    std::time::Duration::from_secs(5),
+                );
+            } else {
+                match outcome {
+                    crate::clipboard::CopyOutcome::Succeeded => {
+                        model.status = "Copied to clipboard".into();
+                    }
+                    // No display (e.g. over ssh): the helper cannot work and
+                    // OSC 52 already went out, so a "failed" status would lie.
+                    crate::clipboard::CopyOutcome::Failed
+                        if !crate::clipboard::display_available() => {}
+                    crate::clipboard::CopyOutcome::Failed => {
+                        model.status = "Clipboard copy failed (no helper completed)".into();
+                    }
                 }
-            };
+            }
             dirty = true;
         }
 
@@ -20242,7 +20311,8 @@ async fn event_loop<T: Terminal>(
             if let Some(frames) = termwiz_frames.as_mut() {
                 let bytes =
                     crate::wire::hide_cursor_during_frame(frames.render(&wire, cols, rows)?);
-                recorder_warning_damage |= record_composed_frame(&mut recorder, &bytes, &mut toasts);
+                recorder_warning_damage |=
+                    record_composed_frame(&mut recorder, &bytes, &mut toasts);
                 if !writer.submit_frame(
                     bytes,
                     crate::perf_timing::FrameStamp::capture(frame_input_at),
@@ -20258,7 +20328,8 @@ async fn event_loop<T: Terminal>(
                 let mut cells = String::new();
                 wire_renderer.render(&wire, &mut cells);
                 let bytes = crate::wire::hide_cursor_during_frame(cells.into_bytes());
-                recorder_warning_damage |= record_composed_frame(&mut recorder, &bytes, &mut toasts);
+                recorder_warning_damage |=
+                    record_composed_frame(&mut recorder, &bytes, &mut toasts);
                 if !writer.submit_frame(
                     bytes,
                     crate::perf_timing::FrameStamp::capture(frame_input_at),
@@ -21380,9 +21451,8 @@ async fn event_loop<T: Terminal>(
                             scroll_pane = Some(id);
                         }
                     } else if let Some(rect) = chrome.panel.filter(|r| r.contains(mx, my)) {
-                        let route = crate::chrome::panel_wheel_route(
-                            &model, &panel_ui, rect, mx, my,
-                        );
+                        let route =
+                            crate::chrome::panel_wheel_route(&model, &panel_ui, rect, mx, my);
                         if let crate::chrome::PanelWheelRoute::Consume = route {
                             let (_, leftover) = drain_wheel_ticks(up, || {
                                 pending_input.pop_front().or_else(|| {
@@ -22668,9 +22738,11 @@ async fn event_loop<T: Terminal>(
                             // SSH); the native tool hits the local
                             // clipboard directly for terminals that
                             // ignore OSC52. Belt and braces.
-                            pending_clipboard_oob.offer(crate::copymode::osc52(&text), |bytes| {
-                                writer.try_submit_host_clipboard(bytes)
-                            });
+                            let osc52_admitted = pending_clipboard_oob
+                                .offer(crate::copymode::osc52(&text), |bytes| {
+                                    writer.try_submit_host_clipboard(bytes)
+                                });
+                            let copy_chars = text.chars().count();
                             let copy_result = crate::clipboard::copy(&text);
                             // Also land in the default register (persisted),
                             // so `PasteRegister "` recalls it across restarts.
@@ -22681,13 +22753,16 @@ async fn event_loop<T: Terminal>(
                                 keymap.config().clipboard.persist_registers,
                             );
                             match copy_result {
-                                Ok(()) => toasts
-                                    .info("Copying text to clipboard…", std::time::Instant::now()),
-                                Err(error) => toasts.info_ttl(
-                                    format!("Clipboard copy failed: {error}"),
-                                    std::time::Instant::now(),
-                                    std::time::Duration::from_secs(5),
-                                ),
+                                Ok(()) => pending_copy = Some((osc52_admitted, copy_chars)),
+                                Err(error) => {
+                                    // The refused copy superseded any in-flight one.
+                                    pending_copy = None;
+                                    toasts.info_ttl(
+                                        format!("Clipboard copy failed: {error}"),
+                                        std::time::Instant::now(),
+                                        std::time::Duration::from_secs(5),
+                                    );
+                                }
                             }
                         }
                     }
@@ -33731,10 +33806,11 @@ async fn event_loop<T: Terminal>(
                                             )
                                         });
                                     if !text.trim().is_empty() {
-                                        pending_clipboard_oob
+                                        let osc52_admitted = pending_clipboard_oob
                                             .offer(crate::copymode::osc52(&text), |bytes| {
                                                 writer.try_submit_host_clipboard(bytes)
                                             });
+                                        let copy_chars = text.chars().count();
                                         let copy_result = crate::clipboard::copy(&text);
                                         store_yank(
                                             &mut registers,
@@ -33743,15 +33819,18 @@ async fn event_loop<T: Terminal>(
                                             keymap.config().clipboard.persist_registers,
                                         );
                                         match copy_result {
-                                            Ok(()) => toasts.info(
-                                                "Copying text to clipboard…",
-                                                std::time::Instant::now(),
-                                            ),
-                                            Err(error) => toasts.info_ttl(
-                                                format!("Clipboard copy failed: {error}"),
-                                                std::time::Instant::now(),
-                                                std::time::Duration::from_secs(5),
-                                            ),
+                                            Ok(()) => {
+                                                pending_copy = Some((osc52_admitted, copy_chars));
+                                            }
+                                            Err(error) => {
+                                                // The refused copy superseded any in-flight one.
+                                                pending_copy = None;
+                                                toasts.info_ttl(
+                                                    format!("Clipboard copy failed: {error}"),
+                                                    std::time::Instant::now(),
+                                                    std::time::Duration::from_secs(5),
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -35476,6 +35555,88 @@ mod startup_deferred_work_tests {
         ]
         .concat();
         assert!(!source.contains(&eager_clone));
+    }
+}
+
+#[cfg(test)]
+mod last_worktree_exit_tests {
+    use super::*;
+
+    #[test]
+    fn last_worktree_exit_detaches_parked_daemon_panes() {
+        let (tx, _rx) = tokio::sync::mpsc::channel::<crate::pane::PaneEvent>(16);
+        let mut panes = Panes::new(tx);
+        let id = panes.insert_test_daemon_pane("parked-sid".into());
+        let mut pool = crate::workspace_pool::WorkspacePool::default();
+        let mut group = crate::session::WorktreeGroup::new(
+            "other/home",
+            crate::session::GroupKind::Home,
+            "/tmp/other",
+        );
+        group.tabs[0].center = crate::center::CenterTree::Leaf(id);
+        pool.stash(
+            "/r/other".into(),
+            crate::workspace_pool::ResidentWorkspace {
+                worktrees: vec![group],
+                active: 0,
+            },
+            &mut panes,
+        );
+        let session = crate::session::Session {
+            id: "/r/app".into(),
+            ..Default::default()
+        };
+        let pending_switch = crate::workspace_switch_prep::PendingSwitch::default();
+        assert!(crate::handlers::workspace_remove::session_closed_last_worktree(
+            &session,
+            &pending_switch,
+        ));
+
+        let mut shares = crate::share::ShareSupervisor::default();
+        exit_after_last_worktree_closed(&mut shares, &session, &pool, &panes);
+
+        assert!(
+            panes.table[&id]
+                .detach_flag_handle()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        );
+    }
+
+    #[test]
+    fn every_event_loop_return_marks_panes_detached() {
+        let source = include_str!("run.rs");
+        let start = source
+            .find("async fn event_loop<T: Terminal>(")
+            .expect("event loop definition");
+        let end = source[start..]
+            .find("\n}\n")
+            .map(|offset| start + offset)
+            .expect("event loop end");
+        let event_loop = &source[start..end];
+        let cleanup = [
+            "run_quit_body(",
+            "mark_parked_panes_detached(",
+            "detach_after_terminal_loss(",
+            "exit_after_last_worktree_closed(",
+        ];
+        let lines: Vec<_> = event_loop.lines().collect();
+        let mut returns = 0;
+        for (index, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("return Ok(") || trimmed.starts_with("return Err(") {
+                returns += 1;
+                let before = lines[index.saturating_sub(15)..index].join("\n");
+                assert!(
+                    cleanup.iter().any(|needle| before.contains(needle)),
+                    "event_loop return lacks pane detach cleanup: {line}"
+                );
+            }
+        }
+        assert!(
+            returns >= 8,
+            "expected to find event_loop returns, found {returns}"
+        );
+        // `?` propagation inside event_loop is outside this source-scan guard.
     }
 }
 

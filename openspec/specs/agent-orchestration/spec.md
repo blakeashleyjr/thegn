@@ -6,39 +6,20 @@ TBD - created by archiving change harden-pipeline-slot-accounting. Update Purpos
 
 ## Requirements
 
-### Requirement: Workflow configuration is format-neutral and preserves legacy pipeline charts
+### Requirement: Removed workflow configuration loads with one compatibility warning
 
-The core configuration SHALL expose typed `[workflow]` and
-`[workflows.<name>]` values that deserialize through TOML, YAML, and JSON using
-the same serde schema. `Step`, `Transition`, and `Condition` SHALL reject
-unknown fields. A step's `next` SHALL accept either one destination name or an
-ordered list of `{ if, goto }` transitions. Legacy `[[pipeline.stages]]`
-configuration SHALL be projected into the reserved in-memory `pipeline`
-workflow, and user configuration SHALL NOT define `[workflows.pipeline]`.
-When no legacy stages exist, the reserved chart SHALL contain only the
-implement → review → gate → land path. Workflow kinds SHALL be `implement`,
-`review`, `docs`, `agent`, `gate`, `approval`, `lead_decision`, and `land`, with
-`custom` retained as an alias for `agent`. Steps SHALL support role, prompt,
-user-defined verdicts, block policy, failover, task and dependency fields.
+The core configuration SHALL NOT expose `[workflow]` or `[workflows.<name>]`
+tables: nothing executed them, and `[[pipeline.stages]]` is the Lead's chart.
+A configuration layer that still contains either table SHALL load with both
+tables ignored and exactly one compatibility warning for that layer, not a
+refusal. `[[pipeline.stages]]` SHALL be unaffected.
 
-#### Scenario: Legacy stages appear in the reserved workflow chart
+#### Scenario: Old workflow charts are ignored with one warning
 
-- **WHEN** a configuration contains `[[pipeline.stages]]` and no named
-  `pipeline` workflow
-- **THEN** each legacy stage appears in order in the in-memory `pipeline`
-  workflow with its agent, prompt, validation tasks, requirements and next edge
-  preserved
-
-#### Scenario: User-defined reserved chart is rejected
-
-- **WHEN** a configuration defines `[workflows.pipeline]`
-- **THEN** workflow validation reports that `pipeline` is reserved
-
-#### Scenario: Shipped default remains minimal
-
-- **WHEN** no legacy pipeline stages are configured
-- **THEN** the reserved chart contains implement, review, gate and land in that
-  order, with each step transitioning to the next and land terminal
+- **WHEN** a configuration contains `[workflow]` and one or more
+  `[workflows.<name>]` tables, including `[workflows.pipeline]`
+- **THEN** the configuration is admitted, neither table appears in the loaded
+  configuration, and one compatibility warning names the removed tables
 
 ### Requirement: MCP can launch and durably track one configured agent
 
@@ -75,6 +56,26 @@ This spelling gives orchestrators an explicit run tool alongside the existing
 `agents.run` SHALL apply the same environment selection as `thegn agent run`:
 an explicit `exec_env` must be configured and owner-allowlisted; otherwise an
 unbound worktree is pinned to `pipeline` when that environment exists.
+
+### Requirement: Lead MCP tool discovery follows confinement
+
+A Lead-token MCP server SHALL list only capabilities whose row in the Lead
+confinement table is `Allow` or `AllowIf`. Calls to hidden daemon-backed tools
+with a granted scope SHALL still reach the daemon so it can return the policy
+refusal reason.
+
+#### Scenario: Refused capabilities are absent from the Lead tool list
+
+- **WHEN** a Lead token with `read,write` scopes requests `tools/list`
+- **THEN** `sessions_split`, `sessions_fork` and `agents_run` are absent, while
+  `sessions_input` is present when session input was enabled
+
+#### Scenario: Calls to hidden tools retain the daemon refusal
+
+- **WHEN** a Lead token calls a hidden daemon-backed capability with a granted
+  scope
+- **THEN** the call reaches the daemon's confinement policy instead of failing
+  with a missing-scope hint
 
 #### Scenario: A write-scoped MCP caller dispatches a configured worker
 
@@ -187,7 +188,7 @@ reaped, and when the exit was observed — and SHALL derive from it a liveness
 that separates a row whose worker is still running from a row whose worker has
 finished but which no supervisor has closed. Absence of an exit stamp MUST mean
 _unknown_, never _exited_: a row from before the column existed, or one whose
-daemon died before it could stamp, MUST NOT be reported as finished. A row
+hosting daemon is not recorded, MUST NOT be reported as finished. A row
 whose worker has exited MUST still count as occupying its stage slot until a
 supervisor closes it — exiting is not the same as being reconciled.
 
@@ -201,10 +202,31 @@ supervisor closes it — exiting is not the same as being reconciled.
 
 #### Scenario: A row with no exit stamp is treated as live
 
-- **WHEN** a roster row predates the exit columns, or its daemon went away
-  before stamping
+- **WHEN** a roster row predates the exit columns, or no daemon epoch is
+  recorded on its run
 - **THEN** the row reports as live, so nothing closes work that may still be
   running
+
+#### Scenario: A daemon restart stamps the runs the old daemon hosted
+
+- **GIVEN** a daemon records its per-boot epoch on every run it binds or
+  relaunches, including the initial publication of a `session open --track`
+  reservation
+- **WHEN** a later daemon starts, or runs a reap pass, and an active run
+  without an exit stamp carries an epoch that is neither its own nor that of
+  another registered running daemon, and the run's session is not live
+- **THEN** it stamps the exit time without an exit code, fenced on the
+  observed run, status and epoch, before the stage executor's start-up
+  reconcile
+- **AND** a slot-holding row is noted `daemon restarted; worker lost`, a parked
+  row keeps its note, and the row's status is left to the reap classification
+
+#### Scenario: A live session is never treated as lost
+
+- **WHEN** the run's session is live, its epoch belongs to a registered daemon
+  whose process is still alive, or it is hosted by a UI process that registers
+  no daemon
+- **THEN** the run is not stamped
 
 #### Scenario: An unobservable handoff stays active for retry
 
@@ -757,29 +779,6 @@ change.
   the row's `next` stage, and the child shares the lane worktree
 - **THEN** the row is left alone, so it cannot validate the child's live tree;
   same-stage chunk and retry children do not count as stage handoffs
-
-### Requirement: Legacy pipeline policy survives workflow normalization
-
-When a legacy `[[pipeline.stages]]` chart is lowered into the reserved
-`pipeline` workflow, the normalized chart MUST preserve stage declaration order,
-entry, trimmed edges and requirements, named validations, blocked policy,
-concurrency, timeout, and effective execution environment. It MUST retain the
-legacy supervisor switches and terminal requirements as planner inputs, and
-resolve stage launch data with the same agent, harness, model, environment and
-permission precedence as legacy launches. An empty legacy chart MUST NOT carry
-legacy stage or supervisor policy into the reserved workflow.
-
-#### Scenario: A legacy stage is lowered without losing launch policy
-
-- **WHEN** a legacy chart has stage overrides and pipeline defaults
-- **THEN** the reserved workflow carries the same effective launch values and
-  stage policy, with stage execution environment taking precedence over the
-  pipeline default
-
-#### Scenario: An empty legacy chart has no legacy policy inputs
-
-- **WHEN** the legacy chart contains no stages
-- **THEN** the reserved workflow contains no legacy stage or supervisor policy
 
 ### Requirement: A pipeline configuration that could never be satisfied is refused
 

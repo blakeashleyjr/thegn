@@ -425,7 +425,7 @@ fn run_resolver(scheme: &str, template: &str, value: &str, rest: &str) -> Option
     // indefinitely; cap it so the worst case is a bounded stall + graceful skip.
     let argv = ["sh".to_string(), "-c".to_string(), cmd];
     let (ok, stdout) =
-        crate::sandbox::output_with_timeout(&argv, std::time::Duration::from_secs(8))?;
+        crate::sandbox::output_with_timeout(&argv, std::time::Duration::from_secs(8)).ok()?;
     if !ok {
         crate::msg::warn(&format!(
             "bundle: secret resolver {scheme:?} failed or timed out; skipping"
@@ -1821,7 +1821,7 @@ mod tests {
         // one returns its stdout.
         use std::time::Duration;
         let hung = ["sh".to_string(), "-c".to_string(), "sleep 5".to_string()];
-        assert!(crate::sandbox::output_with_timeout(&hung, Duration::from_millis(150)).is_none());
+        assert!(crate::sandbox::output_with_timeout(&hung, Duration::from_millis(150)).is_err());
         let fast = ["sh".to_string(), "-c".to_string(), "printf hi".to_string()];
         let (ok, out) = crate::sandbox::output_with_timeout(&fast, Duration::from_secs(5)).unwrap();
         assert!(ok);
