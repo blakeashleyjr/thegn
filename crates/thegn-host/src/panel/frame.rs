@@ -376,18 +376,28 @@ fn header_with_flow_chips(
 /// `…` (the mirror of `clip_end`), for input fields whose newest text is at
 /// the end. Empty when `max` cannot fit the ellipsis plus a glyph.
 fn clip_start(s: &str, max: usize) -> String {
-    if crate::seg::cells(s) <= max {
-        return s.to_string();
+    // Measure what `seg()` will paint: sanitizing can widen zero-width text.
+    let s = crate::chrome_text::chrome_safe_text(s);
+    if crate::seg::cells(&s) <= max {
+        return s.into_owned();
     }
     if max < 2 {
         return String::new();
     }
-    let tail = s
-        .char_indices()
-        .map(|(i, _)| &s[i..])
-        .find(|tail| crate::seg::cells(tail) < max)
-        .unwrap_or("");
-    format!("…{tail}")
+    // One linear walk from the end over whole grapheme clusters, so a
+    // discarded glyph never leaves its combining marks on the ellipsis.
+    let clusters: Vec<&str> = finl_unicode::grapheme_clusters::Graphemes::new(&s).collect();
+    let mut used = 0usize;
+    let mut start = clusters.len();
+    while start > 0 {
+        let w = crate::seg::cells(clusters[start - 1]);
+        if used + w > max - 1 {
+            break;
+        }
+        used += w;
+        start -= 1;
+    }
+    format!("…{}", clusters[start..].concat())
 }
 
 /// Indent a content line by 2 cells (tight section-content inset).
@@ -748,15 +758,29 @@ pub fn build_panel(
             // (one gap + the trailing pad) and keep the query's tail.
             let field = cols.saturating_sub(crate::seg::seg_width(&left) + 2);
             let (text, tok) = if ui.help.searching {
-                let query = clip_start(&ui.help.query, field.saturating_sub(3));
-                (format!("/ {query}_"), Tok::Slot(S::Accent))
+                let text = if field >= 3 {
+                    format!("/ {}_", clip_start(&ui.help.query, field - 3))
+                } else if field >= 1 {
+                    "_".to_string()
+                } else {
+                    String::new()
+                };
+                (text, Tok::Slot(S::Accent))
             } else if ui.help.query.is_empty() {
-                ("/ Search help".to_string(), Tok::Slot(S::Ghost))
+                (clip_end("/ Search help", field), Tok::Slot(S::Ghost))
             } else {
-                let query = clip_start(&ui.help.query, field.saturating_sub(2));
-                (format!("/ {query}"), Tok::Slot(S::Text))
+                let text = if field >= 2 {
+                    format!("/ {}", clip_start(&ui.help.query, field - 2))
+                } else {
+                    String::new()
+                };
+                (text, Tok::Slot(S::Text))
             };
-            vec![seg(tok, text), sp(1)]
+            if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![seg(tok, text), sp(1)]
+            }
         } else if out.len() < rows {
             let mut r = sections::summary(section, model);
             r.push(sp(1));
@@ -2636,6 +2660,50 @@ mod tests {
                 crate::seg::seg_width(l) + 1 + crate::seg::seg_width(r) <= cols,
                 "searching={searching}: {right}"
             );
+        }
+    }
+
+    #[test]
+    fn clip_start_measures_sanitized_text_and_keeps_grapheme_boundaries() {
+        let q = format!("{}tail", "\u{200B}".repeat(40));
+        let clipped = clip_start(&q, 10);
+        let painted = seg(Tok::Slot(S::Text), clipped.clone());
+        assert!(crate::seg::seg_width(&[painted]) <= 10, "{clipped}");
+        assert!(clipped.ends_with("tail"), "{clipped}");
+        assert_eq!(clip_start("xxx界\u{301}a", 3), "…a");
+    }
+
+    #[test]
+    fn help_header_fits_small_widths_and_empty_queries() {
+        for (cols, searching) in [(10usize, true), (10, false), (18, false), (18, true)] {
+            let model = model_with(PanelData::default());
+            let ui = PanelUi {
+                open: crate::panel::Section::Help,
+                tab: PanelTab::Help,
+                help: crate::panel::HelpPanelState {
+                    searching,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let frame = build_panel(&model, &ui, cols, 24, true);
+            let row = frame
+                .rows
+                .iter()
+                .find(|row| row.hit == Some(PanelHit::OpenSection(crate::panel::Section::Help)))
+                .expect("Help section header");
+            let (Line::Split { l, r } | Line::SplitMinLeft { l, r, .. }) = &row.line else {
+                panic!("Help header should be a split row");
+            };
+            let label = l.iter().map(|seg| seg.text.as_str()).collect::<String>();
+            assert!(label.to_lowercase().contains("help"), "cols={cols}: {label:?}");
+            let right = r.iter().map(|seg| seg.text.as_str()).collect::<String>();
+            if !r.is_empty() {
+                assert!(
+                    crate::seg::seg_width(l) + 1 + crate::seg::seg_width(r) <= cols,
+                    "cols={cols} searching={searching}: {label:?} {right:?}"
+                );
+            }
         }
     }
 }

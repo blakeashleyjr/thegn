@@ -95,6 +95,11 @@ when multiple headings on the page have the same text.
 - **THEN** the header field accepts a query, displays matching pages, and Enter
   opens the selected match in the docked Help panel
 
+#### Scenario: Overflowing docked Help query
+
+- **WHEN** the docked panel is narrow and the typed query is wider than the header field
+- **THEN** the section label stays visible, the field shows an ellipsis followed by the query's tail and the cursor, and the field shrinks or is omitted before it displaces the label
+
 #### Scenario: F1 overlay search result under a repeated heading
 
 - **WHEN** a body result is under the second of two headings with identical
