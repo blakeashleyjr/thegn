@@ -27,6 +27,7 @@ use thegn_core::proxy::cost::{ProviderUsage, Usage};
 use tokio::time::{Instant, timeout, timeout_at};
 
 const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+const ERROR_FRAME_GRACE: Duration = Duration::from_millis(100);
 
 #[cfg(test)]
 mod test_probe {
@@ -621,18 +622,20 @@ where
                         last_data = Instant::now();
                         let mut start = 0;
                         while start < chunk.len() {
-                            let end = match chunk[start..].iter().position(|&b| b == b'\n') {
+                            let line_end = match chunk[start..].iter().position(|&b| b == b'\n') {
                                 Some(pos) => start + pos + 1,
                                 None => chunk.len(),
                             };
-                            if line_buf.len().saturating_add(end - start) > MAX_SSE_LINE_BYTES {
+                            if line_buf.len().saturating_add(line_end - start)
+                                > MAX_SSE_LINE_BYTES
+                            {
                                 line_buf.clear();
                                 tracing::warn!("stream SSE line exceeded size limit — terminating");
                                 end = Some(StreamEnd::LineCap);
                                 break 'relay;
                             }
-                            line_buf.extend_from_slice(&chunk[start..end]);
-                            start = end;
+                            line_buf.extend_from_slice(&chunk[start..line_end]);
+                            start = line_end;
                             if line_buf.last() != Some(&b'\n') {
                                 break;
                             }
@@ -736,7 +739,12 @@ where
         }
         if end.is_truncation() && !client_gone {
             let frame = sink.error_frame(end);
-            if !frame.is_empty() && tx.try_send(Bytes::from(frame)).is_err() {
+            if !frame.is_empty()
+                && !matches!(
+                    timeout(ERROR_FRAME_GRACE, tx.send(Bytes::from(frame))).await,
+                    Ok(Ok(()))
+                )
+            {
                 tracing::debug!(cause = end.as_str(), "stream error frame could not be delivered");
             }
         }
@@ -1263,6 +1271,41 @@ mod tests {
         assert!(output.contains("overloaded_error"));
         assert!(!output.contains("message_stop"));
         assert_eq!(stats.end, StreamEnd::UpstreamError);
+    }
+
+    #[tokio::test]
+    async fn oversized_line_after_commit_emits_line_cap_error_frame() {
+        let oversized_line = vec![b'x'; MAX_SSE_LINE_BYTES + 1];
+        let rest: ByteStream = Box::pin(futures::stream::once(async move {
+            Ok::<_, reqwest::Error>(Bytes::from(oversized_line))
+        }));
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        let body = spawn_relay(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n".to_vec(),
+            Vec::new(),
+            rest,
+            OpenAiSink::default(),
+            RelayConfig::default(),
+            Duration::from_secs(1),
+            move |stats| {
+                let _ = finished_tx.send(stats);
+            },
+        );
+        let output = body
+            .into_data_stream()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(|chunk| chunk.unwrap())
+            .collect::<Vec<_>>();
+        let output = output
+            .iter()
+            .flat_map(|chunk| chunk.iter().copied())
+            .collect::<Vec<_>>();
+        let output = String::from_utf8_lossy(&output);
+        let stats = finished_rx.await.expect("on_finish should run");
+        assert!(output.contains("\"code\":\"line_cap\""));
+        assert_eq!(stats.end, StreamEnd::LineCap);
     }
 
     #[tokio::test]
