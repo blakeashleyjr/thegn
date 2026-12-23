@@ -4751,6 +4751,7 @@ mod ssh_down_tests {
         (local, remote.to_path_buf())
     }
 
+    #[cfg(unix)]
     fn fake_ssh(root: &Path) -> String {
         use std::os::unix::fs::PermissionsExt as _;
         let bin = root.join("bin");

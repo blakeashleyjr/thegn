@@ -122,7 +122,7 @@ fn create_owner_pipe(
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 
     let mut sid = windows_pipe::process_user_sid()
-        .map_err(|error| PipeCreateError::setup("query daemon process token", error))?;
+        .map_err(|error| PipeCreateError::setup("query daemon process token", error).into_io())?;
     let mut sid_string = std::ptr::null_mut();
     // SAFETY: `sid` is a valid SID copied from the daemon's process token;
     // the API allocates `sid_string`, which is released with LocalFree below.

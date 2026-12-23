@@ -913,6 +913,13 @@ fn checked_positive_pid(pid: u32) -> Option<nix::unistd::Pid> {
     (pid != 0 && pid <= i32::MAX as u32).then(|| nix::unistd::Pid::from_raw(pid as i32))
 }
 
+/// SIGKILL a child the calling test still owns. True when the signal was sent.
+#[cfg(test)]
+pub(crate) fn kill_test_child(pid: u32) -> bool {
+    checked_positive_pid(pid)
+        .is_some_and(|pid| nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).is_ok())
+}
+
 /// Send SIGTERM only when the current process has the recorded start identity.
 /// The range check happens before the `u32 -> i32` conversion, and identity is
 /// re-read in this seam immediately before the syscall. No process-group

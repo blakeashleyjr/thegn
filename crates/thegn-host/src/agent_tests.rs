@@ -713,6 +713,7 @@ fn recorded_ssh_scripts(log: &Path) -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)]
 fn fake_ssh_recorder(scratch: &Path) -> (String, std::path::PathBuf) {
     use std::os::unix::fs::PermissionsExt as _;
     let bin = scratch.join("bin");
