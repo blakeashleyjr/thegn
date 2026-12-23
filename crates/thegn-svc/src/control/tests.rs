@@ -10049,6 +10049,8 @@ async fn pair_page_is_self_contained_and_unauthenticated() {
         .unwrap();
     let html = String::from_utf8(body.to_vec()).unwrap();
     assert!(html.contains("Pair a client"), "{html}");
+    // It hands the unspent code to a served browser client (fragment only).
+    assert!(html.contains("location.replace(\"/#pair=\""), "{html}");
     // Self-contained: no external asset loads (no src=/href= to a remote URL).
     assert!(!html.contains("src=\"http"), "external script");
     assert!(!html.contains("href=\"http"), "external stylesheet");

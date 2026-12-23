@@ -1,9 +1,10 @@
-feat(nix): ship the browser client bundle in the server image
+fix(web): make the packaged browser client pair, honour config, and smoke in CI
 
-Add nix/thegn-web.nix and a `thegn-web` flake output that builds the wasm
-bundle with gui/web/build.sh and a pinned wasm-bindgen CLI. The server image
-now contains it and its entrypoint defaults THEGN_SERVE_BROWSER_BUNDLE_DIR to
-it, so `/` serves the client with no manual build. Add a Playwright serve
-smoke script and a help note.
+The /pair page now forwards the unspent code to the same-origin browser client
+when a bundle is served. The image supplies its bundle only as a fallback
+(THEGN_SERVE_PACKAGED_BROWSER_BUNDLE_DIR): explicit browser_bundle_dir and the
+new `off` value win. Replace the load-only smoke with a real pair/attach/type/
+reconnect browser test (test/web-client-smoke.sh) and run it in CI. Pin
+wasm-bindgen-cli_0_2_130 directly.
 
 Refs: THE-3984

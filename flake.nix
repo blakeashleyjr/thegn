@@ -377,11 +377,11 @@
       # The browser client bundle (wasm + page). Built from the host `pkgs` with
       # the stable toolchain that already carries the wasm32 target; the
       # wasm-bindgen CLI is pinned to the version in gui/Cargo.lock (0.2.130)
-      # where nixpkgs has it as its own attribute, and nix/thegn-web.nix's
-      # build.sh refuses any other.
+      # (nixpkgs carries it as its own attribute at the locked revision), and
+      # nix/thegn-web.nix's build.sh refuses any other.
       thegnWeb = pkgs.callPackage ./nix/thegn-web.nix {
         inherit rustToolchain;
-        wasm-bindgen-cli = pkgs.wasm-bindgen-cli_0_2_130 or pkgs.wasm-bindgen-cli;
+        wasm-bindgen-cli = pkgs.wasm-bindgen-cli_0_2_130;
         src = import ./nix/gui-source.nix {
           inherit (pkgs) lib;
           withWeb = true;
