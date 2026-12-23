@@ -165,6 +165,7 @@ impl GpuHealth {
                 log::error!("GPU out of memory: {error}");
             }
             wgpu::Error::Validation { .. } | wgpu::Error::Internal { .. } => {
+                // Keep the first error and power-of-two samples visible without flooding logs.
                 let n = self.validation_errors.fetch_add(1, Ordering::Relaxed) + 1;
                 if n == 1 || n.is_power_of_two() {
                     log::error!("wgpu error #{n}: {error}");
@@ -824,10 +825,7 @@ mod health_tests {
     fn oom_is_taken_once() {
         let health = GpuHealth::default();
         let error = wgpu::Error::OutOfMemory {
-            source: Box::new(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "mock out of memory",
-            )),
+            source: Box::new(std::io::Error::other("mock out of memory")),
         };
 
         health.record_error(&error);

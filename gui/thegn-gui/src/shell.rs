@@ -951,6 +951,7 @@ impl Shell {
         }
         #[cfg(target_arch = "wasm32")]
         {
+            self.gfx = None;
             crate::web::fatal("the GPU device was lost; reload the page");
             event_loop.exit();
         }
@@ -967,11 +968,26 @@ impl Shell {
             log::warn!("GPU device lost ({reason}); recreating the renderer");
             let Gfx {
                 window,
+                gpu,
+                surface,
+                renderer,
                 text,
+                atlas: _atlas,
+                scene: _scene,
+                view: _view,
+                recorder: _recorder,
                 cast_recorder,
                 recording_notice,
-                ..
+                frame_start: _frame_start,
+                backend: _backend,
+                cold_frames: _cold_frames,
+                cold_max: _cold_max,
+                last: _last,
             } = old;
+            drop(surface);
+            drop(renderer);
+            drop(_atlas);
+            drop(gpu);
             match self.build_gfx(window, event_loop) {
                 Ok(mut new) => {
                     new.text = text;

@@ -352,7 +352,7 @@ impl LoopCore {
     /// After a failed present this never returns `Now` before the retry
     /// backoff has elapsed, however many times it is asked.
     pub fn schedule(&mut self, now: Instant) -> Pace {
-        if self.redraw_pending {
+        if self.redraw_pending || self.rebuild {
             return Pace::Idle;
         }
         let pace = self.pacer.decide(self.urgency(), now);
@@ -404,6 +404,9 @@ impl LoopCore {
     /// an expose). Runs the plan and drives the painter.
     pub fn frame(&mut self, now: Instant, painter: &mut dyn Painter) -> RenderPlan {
         self.redraw_pending = false;
+        if self.rebuild {
+            return RenderPlan::Skip;
+        }
         if self.pacer.hidden() {
             // Keep the damage; draw when visible again.
             return RenderPlan::Skip;
@@ -481,6 +484,7 @@ impl LoopCore {
         // is paced by the backoff, never by "now".
         self.urgency_input = false;
         match failure_action(f) {
+            FailureAction::Rebuild => unreachable!("handled above"),
             FailureAction::Exit => {
                 self.fatal = Some(format!(
                     "the GPU ran out of memory presenting a frame ({f:?}); exiting"
