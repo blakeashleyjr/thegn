@@ -311,6 +311,52 @@ impl Queue {
         })
     }
 
+    /// Extend a live attempt's lease. Only the attempt's own worker, pool and
+    /// current epoch may renew, before both the lease and the run deadline pass.
+    /// The expiry never moves backwards and never passes the run deadline.
+    /// Returns the new expiry in milliseconds.
+    pub fn renew(&mut self, attempt: &Attempt, ttl_ms: u64) -> Result<u64, QueueError> {
+        if ttl_ms == 0 {
+            return Err(QueueError::Invalid);
+        }
+        let epoch = sql_int(attempt.epoch)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Read the clock after the write lock: a lease that expired while we
+        // waited must not be extended.
+        let now = (self.clock)();
+        let now_sql = sql_int(now)?;
+        let lease: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT r.deadline_ms, a.expires_ms FROM job_run r JOIN job_attempt a USING(run_id)
+                  WHERE r.run_id=?1 AND r.epoch=?2 AND r.state='leased' AND r.deadline_ms>?5
+                    AND a.epoch=?2 AND a.worker_id=?3 AND a.pool_id=?4
+                    AND a.state='leased' AND a.expires_ms>?5",
+                params![
+                    attempt.run_id,
+                    epoch,
+                    attempt.worker_id,
+                    attempt.pool_id,
+                    now_sql
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((deadline, current)) = lease else {
+            return Err(QueueError::Fenced);
+        };
+        let deadline = u64::try_from(deadline).map_err(|_| QueueError::Invalid)?;
+        let current = u64::try_from(current).map_err(|_| QueueError::Invalid)?;
+        let expires = now.saturating_add(ttl_ms).min(deadline).max(current);
+        tx.execute(
+            "UPDATE job_attempt SET expires_ms=?3 WHERE run_id=?1 AND epoch=?2",
+            params![attempt.run_id, epoch, sql_int(expires)?],
+        )?;
+        tx.commit()?;
+        Ok(expires)
+    }
+
     /// Fail the current execution and make the run claimable after the caller-supplied delay.
     /// The next successful claim advances the epoch.
     pub fn retry(&mut self, attempt: &Attempt, backoff_ms: u64) -> Result<(), QueueError> {
