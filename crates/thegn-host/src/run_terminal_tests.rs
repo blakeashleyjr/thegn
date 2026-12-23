@@ -1,6 +1,5 @@
 use super::{
-    TERMINAL_MOUSE_ENABLE, TERMINAL_TEARDOWN, terminal_launch_is_current,
-    terminal_worktree_path,
+    TERMINAL_MOUSE_ENABLE, TERMINAL_TEARDOWN, terminal_launch_is_current, terminal_worktree_path,
 };
 use crate::session::{Session, WorktreeGroup};
 use std::path::Path;
@@ -20,12 +19,16 @@ fn terminal_launch_requires_matching_generation_and_worktree() {
 
 #[test]
 fn terminal_mouse_modes_enable_and_reset_shift_escape() {
-    assert!(TERMINAL_MOUSE_ENABLE
-        .windows(b"\x1b[>1s".len())
-        .any(|bytes| bytes == b"\x1b[>1s"));
-    assert!(TERMINAL_TEARDOWN
-        .windows(b"\x1b[>0s".len())
-        .any(|bytes| bytes == b"\x1b[>0s"));
+    assert!(
+        TERMINAL_MOUSE_ENABLE
+            .windows(b"\x1b[>1s".len())
+            .any(|bytes| bytes == b"\x1b[>1s")
+    );
+    assert!(
+        TERMINAL_TEARDOWN
+            .windows(b"\x1b[>0s".len())
+            .any(|bytes| bytes == b"\x1b[>0s")
+    );
 }
 
 #[test]

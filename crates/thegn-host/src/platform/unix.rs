@@ -558,6 +558,11 @@ mod terminal_teardown_tests {
         let output = bytes_receive.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(output.windows(8).any(|bytes| bytes == b"\x1b[?1049l"));
         assert!(output.windows(8).any(|bytes| bytes == b"\x1b[?2004l"));
+        assert!(
+            output
+                .windows(b"\x1b[>0s".len())
+                .any(|bytes| bytes == b"\x1b[>0s")
+        );
     }
 }
 

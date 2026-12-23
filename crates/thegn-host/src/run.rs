@@ -22,8 +22,7 @@ use termwiz::terminal::buffered::BufferedTerminal;
 use termwiz::terminal::{Terminal, TerminalWaker, new_terminal};
 use tokio::task;
 
-const TERMINAL_MOUSE_ENABLE: &[u8] =
-    b"\x1b[?1003h\x1b[?1002h\x1b[?1006h\x1b[>1s\x1b[?7l";
+const TERMINAL_MOUSE_ENABLE: &[u8] = b"\x1b[?1003h\x1b[?1002h\x1b[?1006h\x1b[>1s\x1b[?7l";
 const TERMINAL_TEARDOWN: &[u8] = b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[>0s\x1b[?7h\x1b[>4m\x1b[<u\x1b[?25h\x1b[?1049l\x1b[?2004l";
 
 use crate::actions::{CiActionCtx, open_argv_pane, open_command_pane, open_command_tab};
@@ -917,7 +916,14 @@ pub async fn main(
         );
     }
 
-    let mut buf = BufferedTerminal::new(term).context("buffered terminal")?;
+    let mut buf = match BufferedTerminal::new(term) {
+        Ok(buf) => buf,
+        Err(error) => {
+            thegn_core::log_trace::run_panic_restore_once();
+            thegn_core::log_trace::clear_panic_restore();
+            return Err(error).context("buffered terminal");
+        }
+    };
     crate::perf_timing::startup_phase("terminal_setup", terminal_setup_t0);
 
     // Grab the waker after `BufferedTerminal` takes ownership of the terminal.
@@ -1470,7 +1476,12 @@ pub async fn main(
     let resident_supervisor =
         thegn_svc::plugin::ResidentSupervisor::new(tokio::runtime::Handle::current());
     // Join the overlapped control-locator publish (normally long finished).
-    control_publish_task.await?;
+    if let Err(error) = control_publish_task.await {
+        let _ = crate::frame_writer::write_terminal_teardown(TERMINAL_TEARDOWN);
+        thegn_core::log_trace::run_panic_restore_once();
+        thegn_core::log_trace::clear_panic_restore();
+        return Err(error).context("publish control socket");
+    }
     let result = event_loop(
         resident_supervisor.clone(),
         &mut buf,
@@ -1611,9 +1622,7 @@ pub async fn main(
         // deliberate, not a leftover: popping an empty stack is a documented
         // no-op in the kitty spec, and it is defensive against an inner app
         // that pushed flags and died without popping them. Leave the bytes.
-        let outcome = crate::frame_writer::write_terminal_teardown(
-            TERMINAL_TEARDOWN,
-        );
+        let outcome = crate::frame_writer::write_terminal_teardown(TERMINAL_TEARDOWN);
         if outcome != crate::frame_writer::TeardownWrite::Written {
             tracing::warn!(
                 target: "thegn::shutdown",
@@ -1637,9 +1646,7 @@ pub async fn main(
 /// `THEGN_BENCH_FIRST_FRAME_EXIT` fast exit: restore terminal modes and leave
 /// the process immediately so the measured time is time-to-first-frame.
 fn bench_first_frame_exit() -> ! {
-    let _ = crate::frame_writer::write_terminal_teardown(
-        TERMINAL_TEARDOWN,
-    ); // best-effort: bench exit; the process is leaving regardless
+    let _ = crate::frame_writer::write_terminal_teardown(TERMINAL_TEARDOWN); // best-effort: bench exit; the process is leaving regardless
     thegn_core::log_trace::run_panic_restore_once();
     std::process::exit(0)
 }
@@ -20246,7 +20253,8 @@ async fn event_loop<T: Terminal>(
             if let Some(frames) = termwiz_frames.as_mut() {
                 let bytes =
                     crate::wire::hide_cursor_during_frame(frames.render(&wire, cols, rows)?);
-                recorder_warning_damage |= record_composed_frame(&mut recorder, &bytes, &mut toasts);
+                recorder_warning_damage |=
+                    record_composed_frame(&mut recorder, &bytes, &mut toasts);
                 if !writer.submit_frame(
                     bytes,
                     crate::perf_timing::FrameStamp::capture(frame_input_at),
@@ -20262,7 +20270,8 @@ async fn event_loop<T: Terminal>(
                 let mut cells = String::new();
                 wire_renderer.render(&wire, &mut cells);
                 let bytes = crate::wire::hide_cursor_during_frame(cells.into_bytes());
-                recorder_warning_damage |= record_composed_frame(&mut recorder, &bytes, &mut toasts);
+                recorder_warning_damage |=
+                    record_composed_frame(&mut recorder, &bytes, &mut toasts);
                 if !writer.submit_frame(
                     bytes,
                     crate::perf_timing::FrameStamp::capture(frame_input_at),
@@ -21387,9 +21396,8 @@ async fn event_loop<T: Terminal>(
                             scroll_pane = Some(id);
                         }
                     } else if let Some(rect) = chrome.panel.filter(|r| r.contains(mx, my)) {
-                        let route = crate::chrome::panel_wheel_route(
-                            &model, &panel_ui, rect, mx, my,
-                        );
+                        let route =
+                            crate::chrome::panel_wheel_route(&model, &panel_ui, rect, mx, my);
                         if let crate::chrome::PanelWheelRoute::Consume = route {
                             let (_, leftover) = drain_wheel_ticks(up, || {
                                 pending_input.pop_front().or_else(|| {

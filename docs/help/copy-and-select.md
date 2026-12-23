@@ -58,19 +58,55 @@ viewport and the highlight stays on the lines you picked.
 > host-side.
 
 Some terminals consume `Ctrl-Shift-c` for their own copy action before thegn
-can receive it. Set the terminal binding to run only when the terminal has a
-selection:
+can receive it. Configure the key to pass through when the terminal has no
+selection. `thegn doctor` identifies Ghostty, kitty, and WezTerm from the
+terminal probe, reports the detected binding, and gives the relevant guidance.
+`thegn doctor --fix-terminal` offers to append the repair to the detected
+terminal's user configuration after confirmation.
 
-| Terminal | Setting |
-| -------- | ------- |
-| Ghostty | `keybind = performable:ctrl+shift+c=copy_to_clipboard` |
-| kitty | `map ctrl+shift+c copy_to_clipboard` (kitty's copy action already checks its selection) |
-| WezTerm | `keys = { { key = "c", mods = "CTRL|SHIFT", action = wezterm.action.CopyTo("Clipboard") } }` |
+Ghostty's default binding copies even when it has no selection. Add the
+`performable:` prefix to make it pass through when Ghostty has nothing to copy:
 
-Ghostty's default binding copies even when it has no selection, which prevents
-thegn's copy action from running. Add the `performable:` prefix so Ghostty
-passes the key through when there is nothing for it to copy. Shift-drag in a
-pane selects pane text; ordinary drags continue to go to mouse-aware apps.
+```ini
+keybind = performable:ctrl+shift+c=copy_to_clipboard
+```
+
+Kitty's `copy_to_clipboard` consumes the event with an empty selection. Use
+`copy_or_noop`, which leaves the key available to the application when there is
+nothing selected:
+
+```conf
+map ctrl+shift+c copy_or_noop
+```
+
+WezTerm needs an explicit selection check and a key fallback. In your Lua config,
+use an `action_callback` like this:
+
+```lua
+{ key = 'c', mods = 'CTRL|SHIFT', action = wezterm.action_callback(function(window, pane)
+  local selection = window:get_selection_text_for_pane(pane)
+  if selection and selection ~= '' then
+    window:perform_action(wezterm.action.CopyTo('Clipboard'), pane)
+  else
+    window:perform_action(wezterm.action.SendKey({ key = 'c', mods = 'CTRL|SHIFT' }), pane)
+  end
+end) }
+```
+
+XTSHIFTESCAPE lets Ghostty pass Shift-modified mouse events through. Kitty and
+WezTerm also need their mouse reporting settings changed before Shift-drag can
+reach thegn. Kitty's default grabbed Shift+left mapping starts a kitty
+selection. Remove that mapping so the event can reach the pane application:
+
+```conf
+mouse_map shift+left press grabbed
+```
+
+In WezTerm, set
+`config.bypass_mouse_reporting_modifiers = 'ALT'` so Shift is no longer
+bypassed by the GUI's default mouse modifier. Ordinary drags continue to go to
+mouse-aware apps; Shift-drag selects pane text when the terminal passes it
+through.
 
 ## Scrollback
 
