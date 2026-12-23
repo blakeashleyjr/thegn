@@ -1,7 +1,5 @@
-feat(gui): add aggregate GUI CI gate
+test(gui): tighten aggregate gate regression checks
 
-Add all-target GUI clippy and an aggregate gate for tests, goldens, GPU pixels,
-wasm type-checking, dependency policy, and a Windows MSVC compile check. Select
-lavapipe by host architecture so the GPU gate works on the arm64 Linux VM.
+Bound recipe extraction to each recipe and assert the GUI, MSVC, and fail-closed GPU commands directly. Document the aggregate gate contract and keep VM acceptance pending.
 
 Refs: THE-3233
