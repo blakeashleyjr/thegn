@@ -40,7 +40,8 @@ output but still report.
 
 ### Requirement: Every panic produces a crash report
 
-Every panic in any thegn process SHALL write a best-effort crash report file
+The first panic at each site (same location and payload) in any thegn process
+SHALL write a best-effort crash report file
 under a dedicated crash directory in the state dir, containing: thegn
 version, channel and build metadata, OS/platform, the process kind and run
 id, the panicking thread's name, the panic message and location, a
@@ -53,7 +54,10 @@ name (bounded retries). A report whose body write fails MUST be removed rather
 than left truncated. Acknowledgement markers MUST be created exclusively, never
 following or truncating an existing path. Report writing MUST NOT itself panic
 or deadlock, MUST work with `THEGN_LOG` unset, and retention MUST be bounded
-(oldest reports pruned). Before the hook reports or prints panic text, it MUST
+(oldest reports pruned). A repeat of a site already reported by the process
+SHALL be counted in the existing report instead of writing another, unless that
+report no longer exists, and a process MUST NOT prune the first report it wrote.
+Before the hook reports or prints panic text, it MUST
 scrub secret values. It MUST restore terminal state only for its owning UI
 thread before reporting or printing. Panic output MUST NOT delegate to the
 previous hook or tracing subscriber, and a failure while restoring, reporting,
@@ -106,6 +110,17 @@ reports.
 - **WHEN** a daemon worker panics while the daemon is serving control requests
 - **THEN** the daemon continues to serve a subsequent control request
 
+#### Scenario: A daemon worker panics while holding the state database lock
+
+- **WHEN** a daemon worker panics while it holds the shared state database lock
+- **THEN** later daemon heartbeats still update the daemon's registry row
+
+#### Scenario: Repeated panic does not evict the root cause
+
+- **WHEN** the same panic site fires many times in one process
+- **THEN** one report exists for that site, with the repeats counted in it, and
+  the process's first report survives retention
+
 #### Scenario: Next launch surfaces the crash
 
 - **WHEN** the compositor starts and an unacknowledged crash report exists
@@ -115,7 +130,8 @@ reports.
 #### Scenario: Retention is bounded
 
 - **WHEN** more reports exist than the retention limit after a new crash
-- **THEN** the oldest reports are pruned and the newest retained
+- **THEN** the oldest reports other than the process's first are pruned and the
+  newest retained
 
 ### Requirement: Crash capture is always on; full logging stays opt-in
 

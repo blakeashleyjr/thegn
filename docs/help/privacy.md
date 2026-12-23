@@ -92,7 +92,9 @@ dials it (see [[media]]).
 - **Crash reports:** By default, a panic writes a report under
   `$XDG_STATE_HOME/thegn/crash`. The crash directory is restricted to your
   account (0700) and reports to your account (0600). `crash_retention` defaults
-  to 10 reports. `[diagnostics] crash_sink` is reserved: external forwarding
+  to 10 reports. A panic that repeats at the same place in one run is counted in
+  its first report rather than written again, and a run's first report is never
+  pruned by that run. `[diagnostics] crash_sink` is reserved: external forwarding
   is not implemented, and a non-empty value is rejected when config loads.
 - **Logs:** Tracing files are written when `THEGN_LOG` requests them or
   `[log] file = true`; the default is `file = false`. While the compositor owns
