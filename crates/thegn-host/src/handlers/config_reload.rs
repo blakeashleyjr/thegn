@@ -480,13 +480,13 @@ mod tests {
             ),
             (
                 ReloadHook::Bars,
-                // Exercise the config change that enables usage gathering.
-                "[usage]\nenabled = true\n",
+                // Exercise the config change that disables usage gathering.
+                "[usage]\nenabled = false\n",
                 |fx, out, _, _| {
                     // The badge and the panel section follow `[usage]` at once;
                     // the gather itself is the service's (`view_feed` drops the
                     // topic when the widget is off).
-                    out.bars_dirty && fx.model.usage_cfg.enabled
+                    out.bars_dirty && !fx.model.usage_cfg.enabled
                 },
             ),
             (

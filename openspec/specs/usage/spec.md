@@ -13,11 +13,21 @@ With live fetch disabled by default, fresh configurations SHALL gather only
 local usage data. When `[usage] enabled = false`, usage gathering and token
 rollups SHALL return without scanning credential homes, reading credential
 files, making provider requests, or scanning transcripts.
+When `[usage] allow_network = false`, the Usage overlay SHALL show one inline
+hint naming the `n` shortcut and `[usage] allow_network`, independently of
+whether visible live-provider account rows are available. Hidden accounts SHALL
+not affect whether the hint is shown, and the hint SHALL NOT repeat as a toast.
 
 #### Scenario: Fresh stable configuration gathers local usage
 
 - **WHEN** a fresh configuration runs in the stable channel
 - **THEN** the usage gauge and overlay are available with local-only data
+
+#### Scenario: Live fetch hint is independent of available account rows
+
+- **WHEN** live consent is off and the Usage overlay is visible
+- **THEN** one inline hint names `n` and `[usage] allow_network`
+- **AND** the hint does not repeat as a toast
 
 #### Scenario: Explicit opt-out leaves usage idle
 

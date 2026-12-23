@@ -6058,8 +6058,9 @@ pub struct Config {
     /// `[voice]` — opt-in experimental command, embedded, or HTTP dictation. No audio
     /// worker or child process exists while this is disabled.
     pub voice: VoiceConfig,
-    /// `[usage]` — the AI-account usage tracker overlay (`open-usage`). Opt-in,
-    /// additive; the shell never depends on it. See [`UsageConfig`].
+    /// `[usage]` — the AI-account usage tracker overlay (`open-usage`). Local
+    /// gathering and the statusbar gauge are on by default; live fetches need
+    /// separate consent. See [`UsageConfig`].
     pub usage: UsageConfig,
     /// `[model_proxy]` — the opt-in local model proxy (tier routing, failover,
     /// cost accounting). Disabled by default; nothing runs unless enabled. NOT
@@ -9053,6 +9054,11 @@ mod usage_default_tests {
             !cfg.allow_network,
             "no credentialed fetch until the user opts in"
         );
+        let omitted: Config = toml::from_str("profile = \"default\"\n")
+            .expect("config without a usage table parses");
+        assert!(omitted.usage.enabled);
+        assert!(omitted.usage.statusbar);
+        assert!(!omitted.usage.allow_network);
         let mut stable = Config {
             usage: cfg,
             ..Config::default()

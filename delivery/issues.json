@@ -2756,6 +2756,13 @@
       "changes": [
         "the-3721-server-operations"
       ]
+    },
+    {
+      "issue": "THE-4023",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "usage-tracking-opt-in-default"
+      ]
     }
   ]
 }

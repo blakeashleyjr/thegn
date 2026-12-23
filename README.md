@@ -414,7 +414,8 @@ VS Code may fit better.
 ## Privacy and network use
 
 The source has no analytics or crash-upload client. Stable builds check for releases daily by
-default; AI usage gathering and its network requests are off by default. Background Git fetches
+default; AI usage gathering is local by default, while live provider fetches require separate
+consent. Background Git fetches
 and forge PR/CI refreshes can occur by default when their corresponding local setup exists:
 configured remotes for Git, and the local CLI and provider setup for forge refreshes. Cover art
 can be fetched by default when media is enabled and a player supplies an artwork URL. See
