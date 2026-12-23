@@ -109,7 +109,6 @@ pub mod config_voice;
 pub mod config_vpn;
 pub mod config_weather;
 pub mod config_workers;
-pub mod config_workflow;
 pub mod config_write;
 pub mod connections;
 pub mod connectivity;
