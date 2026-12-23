@@ -298,15 +298,31 @@ path. The `thegn zone` command SHALL create, rename, list, delete, and assign
 zones; assigning ensures the workspace is registered (keeping an existing
 workspace's name), and deleting a zone with members is refused unless forced
 (which unassigns its members first). Assigning a path outside any git repository
-MUST be refused without registering a workspace, and a zone MUST NOT be created
-or renamed to an empty name, a whitespace-only name, or to `none` in any casing
-or `-`, which `zone assign` reads as "unassign".
+MUST be refused without registering a workspace. Assigning the user's home
+directory MUST be refused without registering a workspace or recording
+membership even when it is a git repository, while unassigning MUST remain
+allowed so an existing home membership can be cleared. A zone MUST NOT be
+created or renamed to an empty name, a whitespace-only name, or to `none` in
+any casing or `-`, which `zone assign` reads as "unassign".
 
 #### Scenario: Assigning a repo records membership
 
 - **WHEN** `thegn zone assign clientA <repo>` is run
 - **THEN** the repo's workspace belongs to zone `clientA` and the zone's member
   count includes it
+
+#### Scenario: The home repository cannot join a zone
+
+- **WHEN** `thegn zone assign clientA <home>` is run while the user's home
+  directory is a git repository
+- **THEN** the assignment is refused without registering a workspace or
+  recording membership
+
+#### Scenario: An existing home membership can be unassigned
+
+- **WHEN** `thegn zone assign none <home>` is run for a home directory that
+  already has recorded zone membership
+- **THEN** the membership is cleared
 
 #### Scenario: Deleting a non-empty zone is refused
 

@@ -62,13 +62,20 @@ fn env_xdg_dir(env: &dyn Fn(&str) -> Option<OsString>, key: &str) -> Option<Path
     env_nonempty(env, key).filter(|dir| dir.as_os_str().as_encoded_bytes().first() == Some(&b'/'))
 }
 
-pub fn home_for(os: HostOs, env: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
+/// Like [`home_for`], but `None` when the platform's home variable is unset
+/// or empty instead of falling back to `/` or `C:\`.
+pub fn home_optional_for(os: HostOs, env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     match os {
-        HostOs::Windows => {
-            env_nonempty(env, "USERPROFILE").unwrap_or_else(|| PathBuf::from("C:\\"))
-        }
-        _ => env_nonempty(env, "HOME").unwrap_or_else(|| PathBuf::from("/")),
+        HostOs::Windows => env_nonempty(env, "USERPROFILE"),
+        _ => env_nonempty(env, "HOME"),
     }
+}
+
+pub fn home_for(os: HostOs, env: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
+    home_optional_for(os, env).unwrap_or_else(|| match os {
+        HostOs::Windows => PathBuf::from("C:\\"),
+        _ => PathBuf::from("/"),
+    })
 }
 
 pub fn xdg_config_home_for(os: HostOs, env: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
@@ -92,6 +99,12 @@ pub fn xdg_state_home_for(os: HostOs, env: &dyn Fn(&str) -> Option<OsString>) ->
 
 pub fn home() -> PathBuf {
     home_for(host_os(), &env_os)
+}
+
+/// The platform's home directory when set and non-empty, without the fallback
+/// [`home`] uses for missing configuration roots.
+pub fn home_optional() -> Option<PathBuf> {
+    home_optional_for(host_os(), &env_os)
 }
 
 pub fn xdg_config_home() -> PathBuf {
@@ -3348,6 +3361,14 @@ mod tests {
                 })
             );
             assert_eq!(
+                home_optional_for(os, &lookup),
+                Some(PathBuf::from(if windows {
+                    "C:/Users/test"
+                } else {
+                    "/home/test"
+                }))
+            );
+            assert_eq!(
                 xdg_config_home_for(os, &lookup),
                 PathBuf::from(if windows { "C:/roaming" } else { "/cfg" })
             );
@@ -3378,6 +3399,7 @@ mod tests {
             );
 
             let no_home = |_: &str| None;
+            assert_eq!(home_optional_for(os, &no_home), None);
             assert_eq!(
                 home_for(os, &no_home),
                 PathBuf::from(if windows { "C:\\" } else { "/" })
@@ -3423,6 +3445,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         assert_eq!(home(), home_for(host_os(), &env_os));
+        assert_eq!(home_optional(), home_optional_for(host_os(), &env_os));
         assert_eq!(xdg_config_home(), xdg_config_home_for(host_os(), &env_os));
         assert_eq!(xdg_state_home(), xdg_state_home_for(host_os(), &env_os));
         assert_eq!(thegn_config_dir(), thegn_config_dir_for(host_os(), &env_os));

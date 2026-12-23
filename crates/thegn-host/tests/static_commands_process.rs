@@ -607,6 +607,41 @@ fn paths_alias_registration_help_and_version_keep_their_output_contract() {
     fixture.close();
 }
 
+#[cfg(unix)]
+#[test]
+fn completions_accept_a_non_utf8_argv0() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::process::CommandExt;
+
+    let mut fixture = Fixture::new();
+    let arg0 = OsString::from_vec(b"/opt/caf\xe9/tg\xe9".to_vec());
+    for args in [
+        &["completions", "bash"][..],
+        &["completions", "bash", "--static"][..],
+    ] {
+        let mut command = fixture.command(&fixture.binary(), args, None, false);
+        command.arg0(&arg0);
+        let output = fixture.run_command(command);
+        success(&output);
+        assert!(
+            output.stdout.contains("tg\u{fffd}"),
+            "registration must target the lossy argv[0] basename: {}",
+            output.stdout
+        );
+        if args.contains(&"--static") {
+            assert!(output.stdout.contains("automations"), "{}", output.stdout);
+        } else {
+            assert!(
+                output.stdout.contains("COMPLETE=\"bash\""),
+                "{}",
+                output.stdout
+            );
+        }
+    }
+    fixture.close();
+}
+
 #[test]
 fn configured_get_still_loads_file_and_runs_legacy_profile_startup() {
     let mut fixture = Fixture::new();
