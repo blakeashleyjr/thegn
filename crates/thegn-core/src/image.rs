@@ -283,6 +283,7 @@ impl DeliveryStrategy {
             DeliveryStrategy::ProviderTemplate => DeliveryCap::ProviderTemplate,
         }
     }
+
     /// Short name for events/logs.
     pub fn as_str(self) -> &'static str {
         match self {
