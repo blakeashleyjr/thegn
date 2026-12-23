@@ -3452,8 +3452,7 @@ fn sandbox_backend_forced_none() -> bool {
 #[test]
 fn integration_test_sandbox_net_and_file() {
     // Skips (printing UNSUPPORTED) unless PODMAN_E2E_FORCE is set; fails when forced but unrunnable.
-    if !crate::testenv::podman_e2e_enabled("sandbox_tests::integration_test_sandbox_net_and_file")
-    {
+    if !crate::testenv::podman_e2e_enabled("sandbox_tests::integration_test_sandbox_net_and_file") {
         return;
     }
 

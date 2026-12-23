@@ -568,8 +568,8 @@ pub enum PodmanE2eVerdict {
 
 /// Pure decision for a podman-backed test.
 ///
-/// `CI` and `SKIP_PODMAN_E2E` do not matter: without the force the test skips anyway, and with
-/// it the caller asked for a real run.
+/// `CI` does not matter: without the force the test skips anyway, and with it the caller asked
+/// for a real run.
 pub fn podman_e2e_verdict(
     forced: bool,
     backend_forced_none: bool,
@@ -633,7 +633,8 @@ pub fn bind_unix_socket_for_test(path: &Path) -> std::io::Result<Box<dyn std::an
 mod tests {
     use super::{
         IsolatedState, PodmanE2eVerdict, SkipVerdict, ambient_roots_from, git_config_env,
-        is_real_state_path, podman_e2e_verdict, require_or_skip_in, skip_verdict, state_env_for, symlinked_tempdir,
+        is_real_state_path, podman_e2e_verdict, require_or_skip_in, skip_verdict, state_env_for,
+        symlinked_tempdir,
     };
     use crate::sandbox_backend::HostOs;
     use std::ffi::OsStr;
