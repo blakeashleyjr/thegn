@@ -36,6 +36,8 @@
 # automations.* — trusted global/profile automation policy is intentionally
 # file-scoped; exposing it through process environment would make automation
 # behavior depend on unreviewed launcher state.
+# usage.codex_homes — a list of credential-home paths: structured per-user
+# config that selects which logins are read, never an ambient launcher switch.
 # diagnostics.crash_sink — reserved provider-seam kind (Sentry-protocol crash
 # forwarding); not implemented, rejected at config-validate, so no runtime knob.
 # lifecycle.snapshot.conditional_create — nested S3 compatibility policy is a
@@ -629,6 +631,7 @@ ui.sidebar_wide_ratio
 ui.sidebar_width
 ui.tab_title_from_terminal
 usage.allow_network
+usage.codex_homes
 usage.crit_percent
 usage.discover_profiles
 usage.enabled
@@ -638,6 +641,10 @@ usage.poll_interval_secs
 usage.profile_roots
 usage.providers
 usage.statusbar
+# Statusbar selection is a user configuration choice; environment overrides
+# would make the active gauge account/window change outside the profile config.
+usage.statusbar_account
+usage.statusbar_window
 usage.token_rollups
 usage.warn_percent
 voice.capture_command

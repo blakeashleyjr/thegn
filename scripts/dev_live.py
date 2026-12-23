@@ -239,6 +239,7 @@ def dev_env(env: dict, paths: dict, level: str, size_mb: int, files: int) -> dic
         HOME=str(paths["home"]),
         THEGN_INSTANCE="dev",  # the pane identity `just update` compares (scripts/update_instance.py in_own_pane)
         XDG_STATE_HOME=str(paths["state"]),
+        THEGN_STATE_DIR=str(paths["state"]),
         THEGN_DIR=str(paths["thegn_dir"]),
         THEGN_CONFIG_DIR=str(paths["config"]),
         THEGN_NO_MIGRATE="1",

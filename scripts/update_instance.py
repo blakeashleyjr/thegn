@@ -486,9 +486,9 @@ def expected_routing(ctx: Ctx, name: str) -> dict:
     """Roots an instance's resolver answer must report; the daemon is found and stopped through them."""
     if name == "dev":
         paths = dev_live.dev_paths(ctx.home)
-        return {"HOME": str(ctx.home), "XDG_STATE_HOME": str(paths["state"]), "THEGN_DIR": str(paths["thegn_dir"]),
+        return {"HOME": str(ctx.home), "XDG_STATE_HOME": str(paths["state"]), "THEGN_STATE_DIR": str(paths["state"]), "THEGN_DIR": str(paths["thegn_dir"]),
                 "THEGN_CONFIG_DIR": str(paths["config"]), "THEGN_CHANNEL": "dev"}
-    return {"HOME": str(ctx.home), "XDG_STATE_HOME": str(ctx.stable_state),
+    return {"HOME": str(ctx.home), "XDG_STATE_HOME": str(ctx.stable_state), "THEGN_STATE_DIR": str(ctx.stable_state),
             "THEGN_CONFIG_DIR": str(ctx.home / instance_layout_path("stable_config"))}
 
 
@@ -585,7 +585,7 @@ def in_own_pane(ctx: Ctx, inst: dict) -> bool:
     """True when this command runs inside a pane of the instance about to be restarted."""
     if not ctx.environ.get("THEGN_SESSION_ID"):
         return False
-    # Only the pane's THEGN_INSTANCE marker counts: the channel and XDG_STATE_HOME are runtime
+    # Only the pane's THEGN_INSTANCE marker counts: the channel and state-root variables are runtime
     # overrides that a pane may carry for another instance. This script exports the marker on
     # every instance it launches and `just live` exports it for dev. A pane without a known
     # marker (launched by an older launcher) has an unknown identity, so it takes the detached

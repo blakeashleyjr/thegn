@@ -468,6 +468,17 @@ owner and worktree-name matching SHALL use the same comparison.
 - **WHEN** the user enters `s>R` in the process filter
 - **THEN** the term is ignored and reported as `operator not supported for field`
 
+#### Scenario: Decimal CPU comparison precision
+
+- **WHEN** a process sample reports `12.3` CPU as an `f32` and the user enters
+  `cpu=12.3` or `cpu:12.3`
+- **THEN** the process matches, because CPU thresholds are rounded to `f32`
+  precision before comparison, and `cpu>=12.3` and `cpu<=12.3` match while
+  `cpu>12.3` and `cpu<12.3` do not
+- **AND** a nonzero threshold that would round to zero or infinity in `f32`
+  keeps its `f64` value, so a measured `0` CPU sample does not match
+  `cpu>=1e-50` or `cpu=1e-50`
+
 #### Scenario: Killing a runaway build
 
 - **WHEN** the user invokes the signal action on a pane-owned process and
