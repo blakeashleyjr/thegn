@@ -1290,16 +1290,19 @@ pub fn parse_claude_usage(bytes: &[u8], plan: Option<String>) -> Option<AccountU
     // Prefer `limits[]`: it names its own windows and covers the model-scoped
     // caps, so a new window kind appears without a parser change. The flat
     // fields are the fallback for responses that don't carry it.
+    // A window without a percentage is unknown, never zero: a fabricated 0%
+    // reads as full headroom to the gauges and to `backend_headroom`, which
+    // must fail closed. Same rule as the Codex and status-line parsers.
     let mut windows: Vec<UsageWindow> = u
         .limits
         .iter()
-        .map(|l| {
-            UsageWindow::with_len(
+        .filter_map(|l| {
+            Some(UsageWindow::with_len(
                 &l.label(),
-                l.percent.unwrap_or(0.0) as f32,
+                l.percent? as f32,
                 epoch_of(l.resets_at.as_ref()),
                 l.window_minutes(),
-            )
+            ))
         })
         .collect();
     if windows.is_empty() {
@@ -1311,10 +1314,12 @@ pub fn parse_claude_usage(bytes: &[u8], plan: Option<String>) -> Option<AccountU
         ] {
             // Most of these fields are present but `null` on any given account
             // (`seven_day_opus` &c.); a null window is not a window.
-            if let Some(w) = w {
+            if let Some(w) = w
+                && let Some(utilization) = w.utilization
+            {
                 windows.push(UsageWindow::with_len(
                     label,
-                    w.utilization.unwrap_or(0.0) as f32,
+                    utilization as f32,
                     epoch_of(w.resets_at.as_ref()),
                     Some(minutes),
                 ));
@@ -1537,16 +1542,16 @@ pub fn parse_antigravity_quota(bytes: &[u8], now: i64) -> Option<AccountUsage> {
     let sum: AgSummary = serde_json::from_value(root).ok()?;
     let mut windows = Vec::new();
     for (i, w) in sum.windows.iter().enumerate() {
+        // No percentage is no reading: skip rather than report 0% headroom.
+        let Some(used_percent) = w.used_percent else {
+            continue;
+        };
         let label = safe_field(w.label.clone()).unwrap_or_else(|| format!("window {}", i + 1));
         let resets_at = w.resets_at.or_else(|| {
             w.resets_in_seconds
                 .and_then(|s| crate::time_policy::deadline_seconds_from_float(now, s))
         });
-        windows.push(UsageWindow::new(
-            &label,
-            w.used_percent.unwrap_or(0.0) as f32,
-            resets_at,
-        ));
+        windows.push(UsageWindow::new(&label, used_percent as f32, resets_at));
     }
     if windows.is_empty() {
         return None;
@@ -2487,6 +2492,35 @@ mod tests {
         // Unknown shape → None (caller renders Unavailable).
         assert!(parse_antigravity_quota(b"{}", now).is_none());
         assert!(parse_antigravity_quota(b"garbage", now).is_none());
+    }
+
+    #[test]
+    fn claude_and_antigravity_windows_without_a_percentage_are_unknown_not_zero() {
+        // Regression: a missing `percent` / `utilization` / `usedPercent`
+        // defaulted to 0%, which the gauges render as full headroom and
+        // `backend_headroom` reported as `Available` instead of failing closed.
+        let limits = br#"{"limits":[
+            {"group":"session","resets_at":1700000000},
+            {"group":"weekly","percent":40}
+        ]}"#;
+        let u = parse_claude_usage(limits, None).expect("weekly is usable");
+        assert_eq!(u.windows.len(), 1);
+        assert_eq!(u.windows[0].label, "weekly");
+        assert_eq!(u.windows[0].used_percent, 40.0);
+        assert!(parse_claude_usage(br#"{"limits":[{"group":"session"}]}"#, None).is_none());
+
+        let flat = br#"{"five_hour":{"utilization":null,"resets_at":1700000000},
+                        "seven_day":{"utilization":12}}"#;
+        let u = parse_claude_usage(flat, None).expect("seven_day is usable");
+        assert_eq!(u.windows.len(), 1);
+        assert_eq!(u.windows[0].label, "7d");
+        assert!(parse_claude_usage(br#"{"five_hour":{"resets_at":1700000000}}"#, None).is_none());
+
+        let ag = br#"{"quotas":[{"name":"daily","resetsAt":1700000000},{"name":"weekly","usedPercent":7}]}"#;
+        let u = parse_antigravity_quota(ag, 0).expect("weekly is usable");
+        assert_eq!(u.windows.len(), 1);
+        assert_eq!(u.windows[0].label, "weekly");
+        assert!(parse_antigravity_quota(br#"{"quotas":[{"name":"daily"}]}"#, 0).is_none());
     }
 
     // --- provider-text hygiene (the weather incident, at the usage seams) ------
