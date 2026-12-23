@@ -2642,15 +2642,20 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let name = name.to_string();
+        let reply_name = name.clone();
         let forbidden_calls = std::sync::Arc::new(AtomicUsize::new(0));
         let server_calls = std::sync::Arc::clone(&forbidden_calls);
         let (endpoint, server) = mcp::tests::fault_server(move |request| {
             let id = mcp::tests::request_rpc_id(request);
             let tool = if request.contains("vm_get_by_name") {
-                serde_json::json!({"id": "vm-1", "name": name.clone(), "status": "RUNNING"})
+                serde_json::json!({
+                    "id": "vm-1",
+                    "name": reply_name.clone(),
+                    "status": "RUNNING"
+                })
             } else if request.contains("vm_list") {
                 serde_json::json!({
-                    "vms": [{"id": "vm-1", "name": name.clone(), "status": "RUNNING"}]
+                    "vms": [{"id": "vm-1", "name": reply_name.clone(), "status": "RUNNING"}]
                 })
             } else {
                 if request.contains("vm_create")
