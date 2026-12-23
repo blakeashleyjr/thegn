@@ -146,6 +146,13 @@ so an invalid rule never silently widens to every priority.
 - **THEN** notifications from that worktree record in the inbox but raise no
   desktop toast, in-app toast, or sound
 
+#### Scenario: A later route rule does not undo a mute
+
+- **WHEN** a muted worktree's notification also matches a later rule whose
+  `route` lists `desktop`, `toast`, `push`, or `sound`
+- **THEN** the route still decides whether the inbox records it, but the
+  ephemeral channels stay muted
+
 #### Scenario: Message regex drops noise
 
 - **WHEN** a rule matches a `message` regex with `drop = true`
@@ -391,7 +398,8 @@ Slack payloads SHALL obey their text bounds and present effective priority;
 Discord payloads MUST suppress automatic mention parsing. Push message text
 rendered for generic webhooks SHALL escape CommonMark raw HTML and entity
 syntax, and Discord text SHALL escape masked-link bracket syntax before the
-provider applies its payload bound. `telegram`,
+provider applies its payload bound. Rendered push text SHALL drop bidi
+formatting controls and treat a CRLF pair as a single line break. `telegram`,
 `gotify`, and `pushover` SHALL remain reserved until separately implemented.
 
 #### Scenario: A queue alert reaches Slack

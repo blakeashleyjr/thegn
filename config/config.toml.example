@@ -2605,7 +2605,8 @@ active_mode = ""
 #   min_priority       — only fire at/above "info"|"notice"|"alert"
 #   modes / profile    — only under this active routing mode / profile
 # Actions: set_priority ("info"|"notice"|"alert"), route (a subset of
-# "inbox"/"desktop"/"toast"/"sound"), mute (drop ephemeral channels, keep inbox),
+# "inbox"/"desktop"/"toast"/"sound"), mute (drop ephemeral channels, keep inbox;
+# a later rule's route cannot re-enable them),
 # drop (drop entirely), sound ("bell"|"off"|<command>), stop (halt evaluation).
 # [[notifications.rules]]
 # name = "mute scratch worktrees"
