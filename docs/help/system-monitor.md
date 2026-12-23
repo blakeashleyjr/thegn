@@ -529,4 +529,6 @@ The masthead cpu/mem popup that jumps here is described in [[bars]].
 
 `[monitor]` sets the starting `default_window`, `default_style` and
 `default_scale`. They are only starting points — whatever you toggle is
-remembered per tab from then on.
+remembered per tab from then on. A tab setting you never changed, or put back
+to the default, follows later edits to `[monitor]`. A remembered window that is
+no longer in `window_ladder` moves to the nearest one that is.

@@ -684,6 +684,18 @@ impl MonitorOverlay {
         &self.prefs
     }
 
+    /// Re-apply an edited `[monitor]` section to the open overlay's own prefs
+    /// (the config-reload hook), so its next `PrefsChanged` does not write the
+    /// old ladder and defaults back over the loop's copy. The caller rebuilds
+    /// the body.
+    pub fn reapply_config(
+        &mut self,
+        old: &thegn_core::config::MonitorConfig,
+        new: &thegn_core::config::MonitorConfig,
+    ) {
+        self.prefs.reapply_config(old, new);
+    }
+
     /// Sampler work required by the panels placed in the current monitor body.
     pub fn demand(&self, base_ms: u32) -> crate::monitor_sampler::Demand {
         let view = self.view();
@@ -944,7 +956,8 @@ impl MonitorOverlay {
     }
 
     /// Rebuild after a key that changed what should be on screen — a tab
-    /// switch, a style/scale/window toggle, a re-sort.
+    /// switch, a style/scale/window toggle, a re-sort — or after a config
+    /// reload re-applied the prefs.
     ///
     /// Distinct from [`Self::refresh`] because it must run **even while
     /// paused**: freezing the data must not freeze the navigation. It rebuilds

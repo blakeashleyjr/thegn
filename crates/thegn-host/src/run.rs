@@ -17286,11 +17286,27 @@ async fn event_loop<T: Terminal>(
                     // Monitor hook: re-apply the ladder and per-tab defaults
                     // (tabs the user changed keep their choice). Runs before
                     // the swap below, so `current_config` is still the OLD
-                    // config. An open monitor keeps its state; the next open
-                    // uses these prefs. The DB-persisted prefs are not
-                    // rewritten.
+                    // config. An open monitor holds its own copy and gets the
+                    // same reapply, so its next `PrefsChanged` does not write
+                    // the old ladder/defaults back. The persisted prefs are
+                    // not rewritten.
                     if reload_outcome.monitor {
                         monitor_prefs.reapply_config(&current_config.monitor, &new_cfg.monitor);
+                        if let Some(m) = monitor.as_mut() {
+                            m.reapply_config(&current_config.monitor, &new_cfg.monitor);
+                            // Now, not at the next sample: a paused monitor
+                            // gets none, and would label the old plot with the
+                            // new window.
+                            m.rebuild_after_key(
+                                &model,
+                                &crate::detail::StatusCtx::new(
+                                    &panel_ui.docs,
+                                    start.elapsed().as_secs(),
+                                    Rect::full(cols, rows),
+                                    &new_cfg.daemon,
+                                ),
+                            );
+                        }
                     }
                     // Metrics hook: the scrape is the SERVICE's (`daemon::
                     // view_metrics`); its own config watcher (`daemon::

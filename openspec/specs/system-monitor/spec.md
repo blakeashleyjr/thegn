@@ -750,6 +750,33 @@ over the Overview default so existing users retain their tab.
 - **THEN** the monitor opens on that tab
 - **AND** the saved slug wins over the Overview default
 
+### Requirement: Per-tab preferences follow config until changed
+
+The monitor SHALL persist a tab's style, scale or window only while it differs
+from the `[monitor]` default, and SHALL drop a stored value that equals the
+default. A stored window that is not on the configured `window_ladder` SHALL load
+as the nearest rung. A live reload of `window_ladder`, `default_window`,
+`default_style` or `default_scale` SHALL also apply to an open monitor.
+
+#### Scenario: A default edit reaches untouched tabs
+
+- **WHEN** the user has changed only the CPU style, edits `default_window` and
+  restarts
+- **THEN** every tab uses the new default window
+- **AND** CPU keeps the chosen style
+
+#### Scenario: A saved window left the ladder
+
+- **WHEN** `cpu.window` is saved as `10m` and the ladder is `30s`, `5m`, `1h`
+- **THEN** the CPU window loads as `5m`
+
+#### Scenario: Reload while the monitor is open
+
+- **WHEN** `window_ladder` is reloaded while the monitor is open and the user then
+  toggles the graph style
+- **THEN** the monitor keeps the new ladder and defaults
+- **AND** only the toggled style is saved as a choice
+
 ### Requirement: Overview source-aware panels
 
 Overview SHALL show summary panels for CPU, load and pressure, memory,

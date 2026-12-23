@@ -73,8 +73,8 @@ pub(crate) struct ReloadOutcome {
     /// collection returns (no stop flag, no join on the loop).
     pub(crate) metrics: Option<MetricsConfig>,
     /// Re-apply the `[monitor]` ladder and per-tab defaults to the loop's
-    /// `MonitorPrefs` (`MonitorPrefs::reapply_config`); the next monitor open
-    /// sees them, an open monitor keeps its state.
+    /// `MonitorPrefs` (`MonitorPrefs::reapply_config`) and to an open
+    /// monitor's own copy.
     pub(crate) monitor: bool,
 }
 

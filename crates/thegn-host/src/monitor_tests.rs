@@ -131,6 +131,44 @@ fn ch(ov: &mut MonitorOverlay, c: char) -> MonitorOutcome {
     ov.handle_key(&KeyCode::Char(c), NONE)
 }
 
+// --- Config reload while open --------------------------------------------
+
+#[test]
+fn a_reload_while_open_survives_the_next_toggle() {
+    use crate::telemetry::Window;
+    use thegn_core::config::MonitorConfig;
+
+    let old = MonitorConfig::default();
+    let new = MonitorConfig {
+        window_ladder: vec!["5m".into(), "1h".into()],
+        default_window: "5m".into(),
+        ..old.clone()
+    };
+    let (mut ov, _m, _h) = open();
+    assert_eq!(ov.prefs(), &MonitorPrefs::from_config(&old));
+    ov.reapply_config(&old, &new);
+    let style = ov.prefs().tab(MonitorTab::Cpu).style;
+    assert_eq!(ch(&mut ov, 'g'), MonitorOutcome::PrefsChanged);
+
+    // What the loop copies back and persists on `PrefsChanged`.
+    let prefs = ov.prefs();
+    assert_ne!(prefs.tab(MonitorTab::Cpu).style, style, "`g` still toggles");
+    assert_eq!(
+        prefs.ladder().windows(),
+        [Window::from_secs(300), Window::from_secs(3600)]
+    );
+    for t in MonitorTab::ALL {
+        assert_eq!(prefs.tab(t).window, Window::from_secs(300), "{t:?}");
+    }
+    let saved: Vec<_> = prefs
+        .entries()
+        .into_iter()
+        .map(|(k, _)| k)
+        .filter(|k| k.contains('.'))
+        .collect();
+    assert_eq!(saved, ["cpu.style"], "only the toggled field is a choice");
+}
+
 // --- Closing -------------------------------------------------------------
 
 #[test]

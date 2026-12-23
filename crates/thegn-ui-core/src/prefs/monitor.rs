@@ -48,7 +48,12 @@ impl MonitorPrefs {
         true
     }
 
-    /// Fold a full snapshot of the monitor's own toggles in. Keys the snapshot
+    /// Drop one toggle. Returns whether it was stored.
+    pub fn remove(&mut self, key: &str) -> bool {
+        self.entries.remove(key).is_some()
+    }
+
+    /// Fold a snapshot of the monitor's own toggles in. Keys the snapshot
     /// does not mention are kept, so another client's toggles survive; the
     /// ones it does are overwritten.
     pub fn merge(&mut self, entries: impl IntoIterator<Item = (String, String)>) {
@@ -114,6 +119,16 @@ mod tests {
                 ("proc_desc", "1")
             ]
         );
+    }
+
+    #[test]
+    fn remove_drops_only_that_key() {
+        let mut m = MonitorPrefs::default();
+        m.set("cpu.style", "line");
+        m.set("last_tab", "disk");
+        assert!(m.remove("cpu.style"));
+        assert!(!m.remove("cpu.style"), "already gone");
+        assert_eq!(m.entries().collect::<Vec<_>>(), [("last_tab", "disk")]);
     }
 
     #[test]

@@ -7,6 +7,9 @@
 //! Unknown or malformed values fall back to the default instead of erroring: a
 //! preference file is a convenience, not a contract. Keys this build does not
 //! write are kept in the document, so another client's toggles survive.
+//! A tab's style, scale and window are saved only while they differ from the
+//! `[monitor]` defaults, so editing those defaults still reaches every tab the
+//! user never touched.
 
 use std::collections::BTreeMap;
 
@@ -25,6 +28,11 @@ pub struct MonitorPrefs {
     /// row outvote a later `config.toml` edit — the edit would appear to do
     /// nothing.
     ladder: WindowLadder,
+    /// The per-tab defaults `[monitor]` seeds. Config-derived and not
+    /// persisted, like `ladder`. A tab field equal to it counts as "not
+    /// chosen": [`Self::entries`] skips it, so a later `config.toml` edit
+    /// still reaches that tab.
+    base: TabPrefs,
     pub proc_sort: ProcSort,
     pub proc_desc: bool,
     /// Group the Processes list by the sampled parent chain.
@@ -47,6 +55,7 @@ impl Default for MonitorPrefs {
             per_tab: [TabPrefs::default(); MonitorTab::ALL.len()],
             tab_kv: std::array::from_fn(|_| BTreeMap::new()),
             ladder: WindowLadder::default_ladder(),
+            base: TabPrefs::default(),
             proc_sort: ProcSort::default(),
             // Descending: the point of the Processes tab is the heaviest
             // process, not the lightest.
@@ -69,6 +78,7 @@ impl MonitorPrefs {
         MonitorPrefs {
             per_tab: [base; MonitorTab::ALL.len()],
             ladder,
+            base,
             ..Default::default()
         }
     }
@@ -98,9 +108,18 @@ impl MonitorPrefs {
             if tab.window == old_base.window {
                 tab.window = new_base.window;
             }
-            tab.window = ladder.nearest(tab.window);
         }
         self.ladder = ladder;
+        self.base = new_base;
+        self.snap_windows();
+    }
+
+    /// Snap every tab's window onto the current ladder, so `[`/`]` start from
+    /// a rung.
+    fn snap_windows(&mut self) {
+        for tab in &mut self.per_tab {
+            tab.window = self.ladder.nearest(tab.window);
+        }
     }
 
     #[allow(dead_code)] // first readers are the Phase-2 tab lanes (THE-836 F6c)
@@ -198,7 +217,8 @@ impl MonitorPrefs {
         }
     }
 
-    /// Every `(key, value)` pair to persist.
+    /// Every `(key, value)` pair to persist: the cross-tab toggles, each tab's
+    /// kv, and only the tab fields that differ from the config defaults.
     pub fn entries(&self) -> Vec<(String, String)> {
         let mut out = vec![
             ("proc_sort".into(), self.proc_sort.key().to_string()),
@@ -214,16 +234,43 @@ impl MonitorPrefs {
         ];
         for t in MonitorTab::ALL {
             let p = self.tab(t);
-            out.push((format!("{}.style", t.key()), p.style.key().into()));
-            out.push((format!("{}.scale", t.key()), p.scale.key().into()));
-            // `key()` already yields an owned String now that a window is a
-            // duration rather than a `&'static str` variant.
-            out.push((format!("{}.window", t.key()), p.window.key()));
+            if p.style != self.base.style {
+                out.push((format!("{}.style", t.key()), p.style.key().into()));
+            }
+            if p.scale != self.base.scale {
+                out.push((format!("{}.scale", t.key()), p.scale.key().into()));
+            }
+            if p.window != self.base.window {
+                // `key()` already yields an owned String now that a window is a
+                // duration rather than a `&'static str` variant.
+                out.push((format!("{}.window", t.key()), p.window.key()));
+            }
             out.extend(
                 self.tab_kv[t.index()]
                     .iter()
                     .map(|(name, value)| (format!("{}.kv.{name}", t.key()), value.clone())),
             );
+        }
+        out
+    }
+
+    /// The tab-field keys [`Self::entries`] skips because their value equals
+    /// the config default. [`persist`] removes them from the document, so a
+    /// row left by an older build (which saved every field) or by a toggle
+    /// cycled back to the default stops outvoting config.
+    fn defaulted_keys(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for t in MonitorTab::ALL {
+            let p = self.tab(t);
+            if p.style == self.base.style {
+                out.push(format!("{}.style", t.key()));
+            }
+            if p.scale == self.base.scale {
+                out.push(format!("{}.scale", t.key()));
+            }
+            if p.window == self.base.window {
+                out.push(format!("{}.window", t.key()));
+            }
         }
         out
     }
@@ -243,7 +290,8 @@ fn config_base(cfg: &thegn_core::config::MonitorConfig, ladder: &WindowLadder) -
     }
 }
 
-/// Read the saved preferences, layered over the config defaults.
+/// Read the saved preferences, layered over the config defaults. A window saved
+/// under a different ladder snaps onto the current one.
 pub(crate) fn load(cfg: &thegn_core::config::MonitorConfig) -> MonitorPrefs {
     let mut prefs = MonitorPrefs::from_config(cfg);
     crate::client_prefs::read(|saved| {
@@ -251,6 +299,7 @@ pub(crate) fn load(cfg: &thegn_core::config::MonitorConfig) -> MonitorPrefs {
             prefs.apply(k, v);
         }
     });
+    prefs.snap_windows();
     prefs
 }
 
@@ -261,7 +310,14 @@ pub(crate) fn load(cfg: &thegn_core::config::MonitorConfig) -> MonitorPrefs {
 /// interrupt the user's keystroke.
 pub(crate) fn persist(prefs: &MonitorPrefs) {
     let entries = prefs.entries();
-    crate::client_prefs::update(|saved| saved.monitor.merge(entries));
+    let defaulted = prefs.defaulted_keys();
+    crate::client_prefs::update(|saved| {
+        // Remove first: `merge` refuses new keys once the table is full.
+        for key in &defaulted {
+            saved.monitor.remove(key);
+        }
+        saved.monitor.merge(entries);
+    });
 }
 
 #[cfg(test)]
@@ -416,8 +472,8 @@ mod tests {
 
     #[test]
     fn an_off_ladder_saved_window_is_kept_not_discarded() {
-        // A preference saved under a wider ladder is still a valid window; it
-        // just snaps to a neighbour the next time the user presses a key.
+        // A preference saved under a wider ladder is still a valid window:
+        // `apply` keeps it as is, and `load` snaps it once every key is in.
         let mut p = MonitorPrefs::from_config(&thegn_core::config::MonitorConfig {
             window_ladder: vec!["1m".into(), "1h".into()],
             ..Default::default()
@@ -577,6 +633,88 @@ mod tests {
         persist(&p);
         assert_eq!(load(&cfg), p);
         crate::client_prefs::reset_for_test();
+    }
+
+    #[test]
+    fn only_changed_tab_fields_are_persisted() {
+        let mut p = MonitorPrefs::from_config(&mcfg(&[], "5m", "area", "window"));
+        p.tab_mut(MonitorTab::Cpu).style = GraphStyle::Line;
+        let fields: Vec<_> = p
+            .entries()
+            .into_iter()
+            .filter(|(k, _)| k.contains('.'))
+            .collect();
+        assert_eq!(fields, [("cpu.style".to_string(), "line".to_string())]);
+    }
+
+    #[test]
+    fn a_default_window_edit_reaches_every_untouched_tab() {
+        crate::client_prefs::reset_for_test();
+        let old = mcfg(&["1m", "5m", "1h"], "5m", "area", "window");
+        let new = mcfg(&["1m", "5m", "1h"], "1h", "area", "window");
+        let mut p = MonitorPrefs::from_config(&old);
+        p.tab_mut(MonitorTab::Cpu).style = GraphStyle::Line;
+
+        let mut applied = MonitorPrefs::from_config(&new);
+        for (k, v) in p.entries() {
+            applied.apply(&k, &v);
+        }
+        // And through the real document, as a restart would.
+        persist(&p);
+        let loaded = load(&new);
+        crate::client_prefs::reset_for_test();
+
+        for restarted in [applied, loaded] {
+            for t in MonitorTab::ALL {
+                assert_eq!(restarted.tab(t).window, Window::from_secs(3600), "{t:?}");
+            }
+            assert_eq!(restarted.tab(MonitorTab::Cpu).style, GraphStyle::Line);
+        }
+    }
+
+    #[test]
+    fn persist_drops_rows_that_equal_the_config_default() {
+        crate::client_prefs::reset_for_test();
+        crate::client_prefs::update(|saved| {
+            saved.monitor.set("cpu.window", "5m");
+            saved.monitor.set("mem.style", "area");
+            saved.monitor.set("mem.scale", "log");
+        });
+        let cfg = mcfg(&["1m", "5m", "1h"], "5m", "area", "window");
+        persist(&load(&cfg));
+        let fields = crate::client_prefs::read(|saved| {
+            saved
+                .monitor
+                .entries()
+                .filter(|(k, _)| k.contains('.'))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<Vec<_>>()
+        });
+        crate::client_prefs::reset_for_test();
+        assert_eq!(fields, [("mem.scale".to_string(), "log".to_string())]);
+    }
+
+    #[test]
+    fn load_snaps_a_saved_window_onto_the_ladder() {
+        crate::client_prefs::reset_for_test();
+        crate::client_prefs::update(|saved| {
+            saved.monitor.set("cpu.window", "10m");
+        });
+        let p = load(&mcfg(&["30s", "5m", "1h"], "30s", "area", "window"));
+        crate::client_prefs::reset_for_test();
+        let cpu = p.tab(MonitorTab::Cpu).window;
+        assert!(p.ladder().contains(cpu), "{cpu} is off-ladder");
+        assert_eq!(cpu, Window::from_secs(300));
+    }
+
+    #[test]
+    fn a_reapplied_default_is_not_persisted_as_a_choice() {
+        let old = mcfg(&[], "1m", "area", "window");
+        let new = mcfg(&[], "1h", "line", "log");
+        let mut p = MonitorPrefs::from_config(&old);
+        p.reapply_config(&old, &new);
+        assert_eq!(p, MonitorPrefs::from_config(&new));
+        assert!(!p.entries().iter().any(|(k, _)| k.contains('.')));
     }
 
     #[test]

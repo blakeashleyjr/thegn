@@ -83,7 +83,7 @@ pub enum ReloadHook {
     /// supervisor exits on `consumer_gone`).
     Metrics,
     /// The monitor's per-tab defaults and window ladder
-    /// (`MonitorPrefs::reapply_config`); applies to the next monitor open.
+    /// (`MonitorPrefs::reapply_config`); applies to an open monitor too.
     Monitor,
     None,
 }
@@ -199,8 +199,8 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     ("theme.*", Live, H::Theme),
     ("monitor.*", Restart, H::None),
     // The ladder and per-tab defaults are re-applied to the loop's
-    // `MonitorPrefs` (the next monitor open sees them; user-changed tabs keep
-    // their choice).
+    // `MonitorPrefs` and to an open monitor's (user-changed tabs keep their
+    // choice).
     ("monitor.window_ladder", Live, H::Monitor),
     ("monitor.default_window", Live, H::Monitor),
     ("monitor.default_style", Live, H::Monitor),
