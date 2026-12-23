@@ -1061,6 +1061,12 @@
     "SharesView": {
       "$ref": "#/definitions/SharesView"
     },
+    "ContainerViewItem": {
+      "$ref": "#/definitions/ContainerViewItem"
+    },
+    "ContainersView": {
+      "$ref": "#/definitions/ContainersView"
+    },
     "PairBody": {
       "$ref": "#/definitions/PairBody"
     },
@@ -5531,7 +5537,7 @@
     },
     "TopicId": {
       "type": "string",
-      "description": "A view topic: `sessions`, `worktrees`, `status`, `config`, `weather`, `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `calendar:<yyyy-mm>` or `panel:<percent-encoded worktree path>`; any other string is an unknown topic."
+      "description": "A view topic: `sessions`, `worktrees`, `status`, `config`, `weather`, `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `containers`, `calendar:<yyyy-mm>` or `panel:<percent-encoded worktree path>`; any other string is an unknown topic."
     },
     "ViewReply": {
       "type": "object",
@@ -6548,6 +6554,52 @@
         }
       },
       "description": "Open ingress shares and port forwards. This is user-level because URLs may\ncontain credentials or private access tokens."
+    },
+    "ContainerViewItem": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "default": ""
+        },
+        "image": {
+          "type": "string",
+          "default": ""
+        },
+        "status": {
+          "type": "string",
+          "description": "The engine's status text (`Up 3 minutes`, `Exited (0) …`).",
+          "default": ""
+        },
+        "ours": {
+          "type": "boolean",
+          "description": "Whether thegn owns the container (its name carries thegn's prefix).\nForeign containers are listed read-only.",
+          "default": false
+        },
+        "backend": {
+          "type": "string",
+          "description": "The container engine that reported it (`docker`, `podman`, …).",
+          "default": ""
+        }
+      },
+      "description": "One container on the service host, as the Sandbox section lists it."
+    },
+    "ContainersView": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ContainerViewItem"
+          },
+          "default": []
+        },
+        "truncated": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "description": "`containers`: the containers running on the service host, thegn-owned\nfirst. Workspace data: it describes the machine the service runs on, so a\nremote client sees the service host's estate, never its own."
     },
     "PairBody": {
       "type": "object",

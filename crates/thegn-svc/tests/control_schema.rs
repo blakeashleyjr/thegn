@@ -14,13 +14,13 @@
 use thegn_core::control_wire::{
     ApplyLayoutRequest, FeedFilter, FocusChanged, LayoutApplyReply, LayoutDelta, SessionModel,
 };
+use thegn_core::view::{
+    ContainerViewItem, ContainersView, PanelView, PipelineRowView, PipelineView, SessionsView,
+    ShareViewItem, SharesView, StatusView, ViewCommand, ViewReply, WorktreesView,
+};
 use thegn_core::worker_api::{
     WorkerApproveRequest, WorkerIdRequest, WorkerListRequest, WorkerSendRequest,
     WorkerSpawnRequest, WorkerTranscriptRequest,
-};
-use thegn_core::view::{
-    PanelView, PipelineRowView, PipelineView, SessionsView, ShareViewItem, SharesView, StatusView,
-    ViewCommand, ViewReply, WorktreesView,
 };
 use thegn_svc::control::*;
 // Named explicitly rather than glob-imported so a collision with an existing
@@ -184,6 +184,8 @@ fn wire_schema() -> serde_json::Value {
         PipelineView,
         ShareViewItem,
         SharesView,
+        ContainerViewItem,
+        ContainersView,
     );
     // HTTP-only request DTOs. These exist solely as axum extractor types in
     // `control::http`, so they never reached the published contract even

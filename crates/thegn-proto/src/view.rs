@@ -70,6 +70,8 @@ pub const FEATURE_CALENDAR_V1: &str = "calendar.v1";
 pub const FEATURE_PIPELINE_V1: &str = "pipeline.v1";
 /// `Hello.features` entry advertising the open share/forward view.
 pub const FEATURE_SHARES_V1: &str = "shares.v1";
+/// `Hello.features` entry advertising the service host's container view.
+pub const FEATURE_CONTAINERS_V1: &str = "containers.v1";
 
 /// Body schema number carried by every snapshot. Bumped only when an existing
 /// field changes meaning; additive fields never bump it.
@@ -103,7 +105,7 @@ pub const MAX_SECTION_DETAIL: usize = 2048;
 /// The name of one view topic.
 ///
 /// Wire form is a string: `sessions`, `worktrees`, `status`, `config`, `weather`,
-/// `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `calendar:<yyyy-mm>`, `sidebar`, or `panel:<worktree id>:<section>`. Anything else (including a
+/// `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `containers`, `calendar:<yyyy-mm>`, `sidebar`, or `panel:<worktree id>:<section>`. Anything else (including a
 /// malformed `panel:` topic) is [`TopicId::Unknown`] and keeps its raw text.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TopicId {
@@ -140,6 +142,9 @@ pub enum TopicId {
     Pipeline,
     /// Open ingress shares and port forwards (contains sensitive URLs).
     Shares,
+    /// Containers running on the service host (the System tab's Sandbox
+    /// section).
+    Containers,
     /// A topic this build does not know (forward compatibility).
     Unknown(String),
 }
@@ -182,6 +187,7 @@ impl TopicId {
             }
             "pipeline" => TopicId::Pipeline,
             "shares" => TopicId::Shares,
+            "containers" => TopicId::Containers,
             "sidebar" => TopicId::Sidebar,
             _ => match raw.strip_prefix("panel:") {
                 Some(suffix) if suffix.starts_with("wt_") => {
@@ -229,6 +235,7 @@ impl TopicId {
             TopicId::Calendar { year, month } => format!("calendar:{year:04}-{month:02}"),
             TopicId::Pipeline => "pipeline".into(),
             TopicId::Shares => "shares".into(),
+            TopicId::Containers => "containers".into(),
             TopicId::Sidebar => "sidebar".into(),
             TopicId::Panel(path) => format!("panel:{}", percent_encode(path)),
             TopicId::PanelSection { worktree, section } => {
@@ -265,6 +272,7 @@ impl TopicId {
             TopicId::Calendar { .. } => "calendar",
             TopicId::Pipeline => "pipeline",
             TopicId::Shares => "shares",
+            TopicId::Containers => "containers",
             TopicId::Sidebar => "sidebar",
             TopicId::Panel(_) => "panel",
             TopicId::PanelSection { .. } => "panel",
@@ -352,7 +360,7 @@ impl JsonSchema for TopicId {
     fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
             "type": "string",
-            "description": "A view topic: `sessions`, `worktrees`, `status`, `config`, `weather`, `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `calendar:<yyyy-mm>` or `panel:<percent-encoded worktree path>`; any other string is an unknown topic."
+            "description": "A view topic: `sessions`, `worktrees`, `status`, `config`, `weather`, `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `containers`, `calendar:<yyyy-mm>` or `panel:<percent-encoded worktree path>`; any other string is an unknown topic."
         })
     }
 }
@@ -1317,6 +1325,31 @@ pub struct SharesView {
     pub truncated: bool,
 }
 
+/// One container on the service host, as the Sandbox section lists it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ContainerViewItem {
+    pub name: String,
+    pub image: String,
+    /// The engine's status text (`Up 3 minutes`, `Exited (0) …`).
+    pub status: String,
+    /// Whether thegn owns the container (its name carries thegn's prefix).
+    /// Foreign containers are listed read-only.
+    pub ours: bool,
+    /// The container engine that reported it (`docker`, `podman`, …).
+    pub backend: String,
+}
+
+/// `containers`: the containers running on the service host, thegn-owned
+/// first. Workspace data: it describes the machine the service runs on, so a
+/// remote client sees the service host's estate, never its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ContainersView {
+    pub items: Vec<ContainerViewItem>,
+    pub truncated: bool,
+}
+
 /// `status`: daemon identity and counters.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -1512,6 +1545,15 @@ impl ViewBody for SharesView {
     }
 }
 
+impl ViewBody for ContainersView {
+    fn shrink(&mut self) -> bool {
+        halve(&mut self.items)
+    }
+    fn mark_truncated(&mut self) {
+        self.truncated = true;
+    }
+}
+
 impl ViewBody for ReviewView {
     fn shrink(&mut self) -> bool {
         let mut cut = false;
@@ -1620,6 +1662,7 @@ pub enum ViewData {
     Calendar(CalendarView),
     Pipeline(PipelineView),
     Shares(SharesView),
+    Containers(ContainersView),
     /// The service could not fit the body into one frame even after cutting
     /// rows ([`TRUNCATED_BODY`]). Distinct from an empty body: draw "too large",
     /// not "nothing here".
@@ -1672,6 +1715,7 @@ impl ViewData {
             TopicId::Calendar { .. } => ViewData::Calendar(typed(body)?),
             TopicId::Pipeline => ViewData::Pipeline(typed(body)?),
             TopicId::Shares => ViewData::Shares(typed(body)?),
+            TopicId::Containers => ViewData::Containers(typed(body)?),
             TopicId::Unknown(_) => ViewData::Unknown(typed(body)?),
         })
     }
@@ -1831,6 +1875,13 @@ impl ViewCache {
     pub fn weather(&self) -> Option<&WeatherView> {
         match self.get(&TopicId::Weather)? {
             ViewData::Weather(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn containers(&self) -> Option<&ContainersView> {
+        match self.get(&TopicId::Containers)? {
+            ViewData::Containers(v) => Some(v),
             _ => None,
         }
     }
@@ -2043,6 +2094,7 @@ mod tests {
                 month: 3,
             },
             TopicId::Sidebar,
+            TopicId::Containers,
             TopicId::PanelSection {
                 worktree: "wt_0123456789abcdef".into(),
                 section: PanelSection::Ci,
@@ -2173,6 +2225,23 @@ mod tests {
             assert_eq!(topic_id.wire(), topic);
             assert!(ViewData::parse(&topic_id, body.as_bytes()).is_some());
         }
+    }
+
+    #[test]
+    fn containers_topic_round_trips_and_parses_a_typed_body() {
+        let topic = TopicId::parse("containers");
+        assert_eq!(topic, TopicId::Containers);
+        assert_eq!(topic.wire(), "containers");
+        assert_eq!(topic.kind(), "containers");
+        let body = br#"{"items":[{"name":"thegn-wt-1","image":"img:1","status":"Up 3 minutes","ours":true,"backend":"podman"}],"truncated":false}"#;
+        let Some(ViewData::Containers(view)) = ViewData::parse(&topic, body) else {
+            panic!("containers topic was not typed")
+        };
+        assert_eq!(view.items.len(), 1);
+        assert!(view.items[0].ours);
+        assert_eq!(view.items[0].backend, "podman");
+        // A malformed parameter is not the containers topic.
+        assert!(!TopicId::parse("containers:x").is_known());
     }
 
     #[test]

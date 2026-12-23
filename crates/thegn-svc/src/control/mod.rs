@@ -87,8 +87,8 @@ pub use thegn_core::control_dto::{
 /// Typed calendar-topic bodies are re-exported with the other control wire
 /// DTOs so HTTP, CLI and thin clients share one published schema.
 pub use thegn_core::view::{
-    CalendarClockZone, CalendarDayView, CalendarEventWhen, CalendarView, PipelineRowView,
-    PipelineView, ShareViewItem, SharesView,
+    CalendarClockZone, CalendarDayView, CalendarEventWhen, CalendarView, ContainerViewItem,
+    ContainersView, PipelineRowView, PipelineView, ShareViewItem, SharesView,
 };
 
 /// Metadata-only description of one embedded or configured skill. The control

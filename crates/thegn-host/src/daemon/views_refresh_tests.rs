@@ -229,7 +229,8 @@ fn the_registry_marks_time_driven_and_user_level_topics() {
             "metrics",
             "weather",
             "usage",
-            "calendar"
+            "calendar",
+            "containers"
         ]
     );
     assert_eq!(

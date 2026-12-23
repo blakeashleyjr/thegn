@@ -668,7 +668,7 @@ section assumes a browser or a GUI. Capability `views.subscribe` (WS
 
 The server's first frame is `Hello`; its `features` list contains `views.v1`,
 `sidebar.v1`, `review.v1`, `notifications.v1`, `calendar.v1`, `pipeline.v1`,
-`shares.v1` and `observer-readonly` (the same strings are advertised on the attach and event
+`shares.v1`, `containers.v1` and `observer-readonly` (the same strings are advertised on the attach and event
 streams, so a client can check before opening `/v1/views`; attach-only
 `input-ack.v1` is negotiated separately through `caps`; `observer-readonly`
 means an observer attach's input and resizes are refused with a JSON text frame
@@ -721,6 +721,7 @@ same per-listener stream cap as the event feed.
 | `calendar:<yyyy-mm>` | `CalendarView`           | month grid settings, expanded events and their reminder offsets for visible grid dates, plus configured clock zones; user-level data                                                                                                                                                                 |
 | `pipeline`           | `PipelineView`           | bounded dispatch roster folded in the TUI pipeline board's configured stage order, with status, issue, worktree, agent and elapsed timing                                                                                                                                                            |
 | `shares`             | `SharesView`             | persisted ingress shares and port forwards, including their URLs and owning worktree; user-level data                                                                                                                                                                                                |
+| `containers`         | `ContainersView`         | containers running on the service host (name, image, status, engine, thegn-owned), owned first, at most 500 rows; workspace data                                                                                                                                                                     |
 
 `notifications.items` are ordered newest first and each item carries
 `{id, kind, title, body, worktree?, repo?, url?, created_at, read}`. The
@@ -750,6 +751,15 @@ deprecated and always empty): a client derives elapsed time from
 shares and port forwards as `{kind, target, url, expires_at_ms, worktree}`. Its
 URL-bearing body is user-level. The current share and forward stores do not
 record expiry, so `expires_at_ms` is null.
+
+`containers` is time-driven: each build runs the cheap container listing (no
+per-container stats) on the blocking pool and re-arms a 5 s refresh, only while
+the topic is held. A terminal UI subscribes to it only when attached to a
+remote service, and then draws the System tab's Sandbox section from it instead
+of from its own container ticker; its stop, restart and logs keys are refused
+until container control is served remotely. Every System-tab section declares
+whether a remote TUI draws it from a topic (`Section::system_locality`); the
+ones that still read the seat's own machine are labelled `seat`.
 
 Both topics are **event-driven; neither has a timer**. Their bodies are pure
 functions of database rows, so the only thing that makes one stale is a write.
@@ -864,7 +874,7 @@ Topics are rebuilt because something poked them, never on a clock:
 - `worktrees` rebuilds after `worktrees.create` through the daemon and on
   subscribe. A change made by another process directly in the state database is
   not observed until the next such trigger or resubscribe.
-- **Time-driven topics** (`weather`, `metrics`, `usage`, `calendar:<yyyy-mm>`, `pipeline`, `shares`, `panel:<id>:review`: the registry's `time_driven`
+- **Time-driven topics** (`weather`, `metrics`, `usage`, `calendar:<yyyy-mm>`, `containers`, `pipeline`, `shares`, `panel:<id>:review`: the registry's `time_driven`
   flag) change with time or with writes outside the daemon's event feed, so they have no feed
   trigger. After each build the builder may name a refresh delay
   (`TopicBuilder::next_refresh`: `[weather] refresh_interval_secs`, floored at

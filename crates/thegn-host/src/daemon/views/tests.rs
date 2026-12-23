@@ -1681,6 +1681,7 @@ fn the_registry_serves_every_known_topic_kind_once() {
         },
         TopicId::Pipeline,
         TopicId::Shares,
+        TopicId::Containers,
         panel_section("/w", PanelSection::Review),
     ] {
         assert!(spec_for(&topic).is_some(), "{topic}");
@@ -1714,6 +1715,9 @@ fn the_registry_serves_every_known_topic_kind_once() {
     assert!(!pipeline.user_level && !pipeline.time_driven);
     let shares = spec_for(&TopicId::Shares).unwrap();
     assert!(shares.user_level && !shares.time_driven);
+    // The service host's container estate is workspace data on a timer.
+    let containers = spec_for(&TopicId::Containers).unwrap();
+    assert!(!containers.user_level && containers.time_driven);
     let review = spec_for(&panel_section("/w", PanelSection::Review)).unwrap();
     assert!(review.time_driven);
     assert_eq!(review.pacing.min_interval, Duration::from_secs(60));
@@ -1730,6 +1734,7 @@ fn the_registry_serves_every_known_topic_kind_once() {
             "calendar.v1".to_owned(),
             "pipeline.v1".to_owned(),
             "shares.v1".to_owned(),
+            "containers.v1".to_owned(),
             "observer-readonly".to_owned(),
             // Added by the native-client work: attach input acknowledgements
             // and replayable mutations.

@@ -720,6 +720,12 @@ pub fn build_panel(
             left.push(sp(1));
         }
         left.push(label);
+        // A remote TUI marks the System sections that still show this
+        // machine's data rather than the service host's.
+        if section.seat_labelled(model.view_remote) {
+            left.push(sp(1));
+            left.push(seg(Tok::Slot(S::Ghost), "seat"));
+        }
         let right = if section == crate::panel::Section::Help {
             let (text, tok) = if ui.help.searching {
                 (format!("/ {}_", ui.help.query), Tok::Slot(S::Accent))
@@ -2219,6 +2225,30 @@ mod tests {
         assert!(frame.rows.iter().any(|row| {
             matches!(row.hit, Some(super::super::PanelHit::OpenSection(section)) if section.tab() == PanelTab::Work)
         }));
+    }
+
+    #[test]
+    fn a_remote_tui_labels_seat_sections_in_the_system_accordion() {
+        use crate::layout::PanelWidth::Normal;
+        let header = |model: &FrameModel, section: Section| {
+            let mut ui = chip_ui(Normal, Section::Sandbox);
+            ui.tab = PanelTab::System;
+            build_panel(model, &ui, 60, 60, true)
+                .rows
+                .iter()
+                .find(|row| {
+                    matches!(row.hit, Some(super::super::PanelHit::OpenSection(s)) if s == section)
+                })
+                .map(|row| text_of(&row.line))
+                .unwrap_or_else(|| panic!("{section:?} row is drawn"))
+        };
+        let mut model = model_with(PanelData::default());
+        assert!(!header(&model, Section::Share).contains("seat"));
+        model.view_remote = true;
+        assert!(header(&model, Section::Share).contains("share seat"));
+        assert!(header(&model, Section::Forward).contains("forward seat"));
+        // The Sandbox section draws the service host's containers topic.
+        assert!(!header(&model, Section::Sandbox).contains("seat"));
     }
 
     #[test]
