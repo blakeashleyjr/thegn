@@ -69,13 +69,16 @@ warns which account it refused.
 So usage is tracked **per credential home**, not per harness. thegn finds them by
 looking at:
 
-1. the harness's own default home (whatever `CLAUDE_CONFIG_DIR` / `CODEX_HOME`
-   currently points at, else `~/.claude` / `~/.codex`) — **only when you have
-   not configured a `dir` for that harness** (see below);
+1. the harness's own default home (whatever `CLAUDE_CONFIG_DIR` currently
+   points at, else `~/.claude`; for Codex both `$CODEX_HOME` and `~/.codex`,
+   each when it exists) — **only when you have not configured a `dir` for that
+   harness** (see below);
 2. every immediate child of `[usage] profile_roots` (default
    `~/.claude-profiles`) that holds the harness's auth marker — either at the
    child itself, or one level in;
-3. any `[[usage.accounts]]` you configure.
+3. every directory in `[usage] codex_homes` (Codex only; a home without
+   `auth.json` shows as signed out);
+4. any `[[usage.accounts]]` you configure.
 
 Each account is then identified from its own `.claude.json`, so rows are labelled
 `you@example.com (Your Org)` rather than eight identical "Claude"s. Two paths to

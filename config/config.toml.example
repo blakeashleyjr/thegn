@@ -5610,6 +5610,10 @@ discover_profiles = true
 # child itself (an adopted CLAUDE_CONFIG_DIR) or one level in (a fake-$HOME
 # profile dir, e.g. ~/.claude-profiles/work/.claude). Absent roots are ignored.
 profile_roots = ["~/.claude-profiles"]
+# Extra Codex homes (CODEX_HOME directories) to track, in addition to both
+# $CODEX_HOME and ~/.codex (each tracked when it exists). A home with no auth.json shows as "signed out", not unavailable.
+# An explicit [[usage.accounts]] with provider = "codex" works too.
+codex_homes = []
 # Aggregate token counts from the harnesses' local transcripts. HOST-WIDE ONLY,
 # and deliberately labelled as such in the UI: transcript records carry no
 # account field, and profiles routinely share one transcript directory, so these
@@ -5629,6 +5633,12 @@ history_days = 14
 # dir = "~/.claude-profiles/work/.claude"  # the credential home
 # label = "Work (Acme)"                 # display override; beats the account's own identity
 # enabled = true                        # false excludes it even if discovery finds it
+#
+# A Codex login in a non-default CODEX_HOME:
+# [[usage.accounts]]
+# name = "codex-pipeline"
+# provider = "codex"
+# dir = "~/.superzej/codex-pipeline"
 
 # Warn as an account approaches its limit. Same knob vocabulary as
 # [stats.alerts] — sustain/repeat/clear_margin/notify_clear mean exactly what
