@@ -187,6 +187,8 @@ pub(super) struct RequestAuth {
     /// It is only the routed-verb cross-check: the caller stays the local
     /// owner. Never accepted from an external HTTP peer.
     pub(super) owner_capability: Option<String>,
+    /// Set by the Iroh listener; promoted once a request passes credential auth (THE-4101).
+    pub(super) iroh_promotion: Option<super::promotion::IrohPromotion>,
 }
 
 /// Capability admitted by the authenticated push-inbox envelope. It is an
@@ -221,6 +223,7 @@ where
                 .extensions
                 .get::<OwnerCapability>()
                 .map(|cap| cap.0.clone()),
+            iroh_promotion: parts.extensions.get::<super::promotion::IrohPromotion>().cloned(),
         })
     }
 }
@@ -1170,6 +1173,9 @@ pub(super) async fn authenticate(
             "admitted capability does not match the routed method",
         ));
     }
+    if let Some(promotion) = &headers.iroh_promotion {
+        promotion.promote();
+    }
     Ok(ctx)
 }
 
@@ -1424,6 +1430,10 @@ pub(super) fn request_auth_from_parts(parts: &Parts) -> RequestAuth {
             .extensions
             .get::<OwnerCapability>()
             .map(|cap| cap.0.clone()),
+        iroh_promotion: parts
+            .extensions
+            .get::<super::promotion::IrohPromotion>()
+            .cloned(),
     }
 }
 
