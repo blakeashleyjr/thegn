@@ -139,6 +139,14 @@ fn lower_iroh(i: &IrohReach) -> Result<(IrohTunnel, thegn_core::placement::SshPl
 /// The last few non-empty lines dumbpipe printed, kept for the error report.
 const IROH_TAIL_LINES: usize = 8;
 
+/// Where to get `dumbpipe` when it is not on PATH (doctor row + spawn error
+/// share it).
+pub const DUMBPIPE_INSTALL_HINT: &str =
+    concat!(
+        "install dumbpipe (`cargo install dumbpipe`, or ",
+        "`nix profile install nixpkgs#dumbpipe`); the Nix thegn package ships it"
+    );
+
 /// `lower_iroh` with the dumbpipe binary and the listen-address deadline
 /// injectable (tests stand in a fake `dumbpipe`).
 fn lower_iroh_with(
@@ -158,7 +166,13 @@ fn lower_iroh_with(
     crate::plugin::proc::set_process_group(&mut command);
     let mut child = command
         .spawn()
-        .map_err(|e| format!("iroh: dumbpipe not runnable: {e}"))?;
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!("iroh: dumbpipe not runnable: {e} — {DUMBPIPE_INSTALL_HINT}")
+            } else {
+                format!("iroh: dumbpipe not runnable: {e}")
+            }
+        })?;
 
     // dumbpipe prints its bound listen address; scrape the port off-thread
     // with a deadline (both streams — versions differ on where it lands). The
@@ -2313,6 +2327,26 @@ mod tests {
             }
         }
         panic!("fake dumbpipe never became runnable");
+    }
+
+    #[test]
+    fn lower_iroh_names_the_install_hint_when_dumbpipe_is_missing() {
+        let reach = IrohReach {
+            ticket: "not-a-ticket".into(),
+            ssh_port: 22,
+            user: "dev".into(),
+        };
+
+        let error = lower_iroh_with(
+            "/nonexistent/thegn-test/dumbpipe",
+            &reach,
+            Duration::from_secs(1),
+        )
+        .err()
+        .expect("a missing dumbpipe must fail to spawn");
+
+        assert!(error.contains("not runnable"), "{error}");
+        assert!(error.contains(DUMBPIPE_INSTALL_HINT), "{error}");
     }
 
     #[test]

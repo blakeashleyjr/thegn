@@ -1633,6 +1633,27 @@ fn hostkey_report() {
     }
 }
 
+/// The iroh host-reach dependency row: `dumbpipe` backs `dumbpipe:<ticket>`
+/// hosts and iroh peer share.
+fn dumbpipe_line(path: Option<&str>) -> String {
+    match path {
+        Some(p) => format!("  dumbpipe       {p} (iroh host reach + peer share)"),
+        None => format!(
+            "{}{}",
+            "  NOT READY     dumbpipe not on PATH — `dumbpipe:<ticket>` hosts and iroh peer share will fail; ",
+            thegn_svc::host::DUMBPIPE_INSTALL_HINT
+        ),
+    }
+}
+
+fn iroh_reach_report() {
+    outln!("Iroh host reach");
+    outln!(
+        "{}",
+        dumbpipe_line(thegn_core::util::which_path("dumbpipe").as_deref())
+    );
+}
+
 /// The `agent sock` wording for one sandbox tier. The socket is reachable only
 /// when BOTH the variable is passed through and its directory (`/run/user`) is
 /// mounted; either half alone is reported as such.
@@ -4630,6 +4651,7 @@ fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
         "codex_cloud_exec": thegn_svc::codex_cloud_probe::probe_codex_cloud_exec().to_json(),
         "worker_readiness": worker_readiness_json(cfg),
         "remote_live": super::doctor_remote::json(cfg),
+        "dumbpipe": thegn_core::util::which_path("dumbpipe"),
         "builders": builder_status_json(cfg, &ssh_persistence),
         "warm_pool": warm_pool_json(cfg),
         "merge_gate_quarantines": crate::integrate::gate_quarantines().iter().map(|(path, reason)| serde_json::json!({
@@ -5389,6 +5411,9 @@ pub fn run(
 
     outln!("");
     hostkey_report();
+
+    outln!("");
+    iroh_reach_report();
 
     outln!("");
     exposure_report(cfg);
@@ -10353,6 +10378,18 @@ mod pins;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dumbpipe_line_reports_path_or_install_hint() {
+        let found = dumbpipe_line(Some("/x/dumbpipe"));
+        assert!(found.contains("/x/dumbpipe"), "{found}");
+        assert!(!found.contains("NOT READY"), "{found}");
+
+        let missing = dumbpipe_line(None);
+        assert!(missing.contains("NOT READY"), "{missing}");
+        assert!(missing.contains("dumbpipe:<ticket>"), "{missing}");
+        assert!(missing.contains("cargo install dumbpipe"), "{missing}");
+    }
 
     #[test]
     fn log_stale_compares_log_mtime_with_live_writer_start() {
