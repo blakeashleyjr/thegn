@@ -179,5 +179,7 @@ diagnostics without requiring a live daemon query.
 archive, run `thegn doctor bundle --out FILE`; review the manifest and
 extracted files before sharing. Each log contributes at most its final 1 MiB;
 invalid UTF-8 is replaced, and a tail beginning inside a private-key block is
-redacted through that block's end. Set `THEGN_LOG=info` to record the startup
+redacted through that block's end. A log path that is a symlink or not a
+regular file contributes an empty tail, or is omitted when unavailable. Set
+`THEGN_LOG=info` to record the startup
 waterfall in `$XDG_STATE_HOME/thegn/logs/thegn.log`. See [[debugging]].

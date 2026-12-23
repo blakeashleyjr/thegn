@@ -35,6 +35,114 @@ To run the published image on AWS (EC2, an EBS volume at `/data`, no public
 ingress, the seal key from KMS or Secrets Manager), follow
 [packaging/aws-host/README.md](../packaging/aws-host/README.md).
 
+## Server operating contract
+
+The server image and its per-host recipes share one contract:
+
+- State lives on the volume mounted at `/data`. `HOME` and `XDG_STATE_HOME` are
+  `/data`, so the state database is `/data/thegn/thegn.db`, the user config is
+  `/data/.config/thegn/config.toml`, and clones and worktrees stay under
+  `/data` (set `projects_dir`, for example `/data/repos`).
+- Each start creates a fresh private `XDG_RUNTIME_DIR` with mode 0700. The server
+  runs as uid 1000, and the entrypoint init (`tini`) forwards SIGTERM/SIGINT to
+  `thegn serve` and preserves its exit status, so a failed server exits
+  non-zero.
+- Server configuration sets `[daemon] idle_exit_secs = 0`. `thegn serve` never
+  idle-exits even at the default, and pinning zero keeps that intent explicit
+  for any daemon on a server host.
+- Run the server under a restart-always supervisor: Fly `[[restart]] policy =
+  "always"`, systemd `Restart=always`, or the host's equivalent. The supervisor
+  must forward SIGTERM and treat a non-zero server exit as a failed unit or
+  machine.
+- `[serve] health_bind` is optional. When set, it is a second, unauthenticated
+  listener serving only `GET /health` and `GET /ready`; readiness reflects the
+  state database, daemon admission, and configured Iroh relay. Bind it only on
+  a private network (Fly 6PN uses `[::]:8080`), never on a public service. Keep
+  the main `[serve] bind` on loopback behind a declared tunnel or TLS
+  terminator unless the unsafe plaintext escape hatch is deliberately set.
+
+## Fly provisioning
+
+`packaging/fly-server/fly.toml` declares no `[[services]]` or `[http_service]`,
+so the app needs no public services or IP allocations; its top-level health
+checks probe `/health` and `/ready` over 6PN. Provision the app, volume, secrets,
+and image with:
+
+```sh
+fly apps create thegn-server
+fly volumes create thegn_data --region iad --size 40 --snapshot-retention 14 \
+  --app thegn-server
+fly secrets set SPRITES_TOKEN=... THEGN_SEAL_KEY=... --app thegn-server
+fly deploy --config packaging/fly-server/fly.toml \
+  --image registry.fly.io/thegn-server:<release-tag> --app thegn-server
+```
+
+Do not allocate public IPs (`fly ips allocate-*`); confirm `fly ips list` stays
+empty. Validate the recipe with
+`fly config validate --config packaging/fly-server/fly.toml` (CI runs the same
+command).
+
+## First boot
+
+1. Start the image with an empty `/data` volume, then write
+   `/data/.config/thegn/config.toml` (or run `thegn setup` while attached to the
+   TUI). Set `[daemon] idle_exit_secs = 0`, `[serve] bind`, and on Fly
+   `[serve] health_bind = "[::]:8080"`.
+2. Validate the configuration and posture with `thegn config validate` and
+   `thegn doctor`.
+3. Clone repositories onto the volume, for example `mkdir -p /data/repos` and
+   `git clone <url> /data/repos/<name>`, then set `projects_dir = "/data/repos"`
+   (and optionally `worktrees_dir = "/data/worktrees"`).
+4. Create the Sprites environment from the host secret source:
+   `thegn env create sprites --provider sprites --token-env SPRITES_TOKEN`,
+   then `thegn env test sprites`.
+5. Set the spend caps before unattended work: `max_instances` under
+   `[env.sprites.provider]`, `warn_hourly` and `max_hourly` under
+   `[placement.fleet_budget.sprites]`, and a Fly org spend alert. The instance
+   cap is not a dollar budget.
+6. Start `thegn serve` under supervision, wait for `/health` and `/ready` on the
+   private network, then mint client pairings with `thegn pair new --scope`.
+
+The secrets checklist is:
+
+- The sealed store's key-encryption key comes from a pluggable key source chosen
+  per host through `[secrets].key_source`. On Fly it is the Fly secret
+  `THEGN_SEAL_KEY` with `key_source = "env:THEGN_SEAL_KEY"` (the first host
+  source). Other hosts select a login Keychain source (Mac host), KMS or
+  Secrets Manager (AWS), or systemd-creds or an owner-only 0600 file
+  (`file:PATH`) on plain Linux. Keep the source available across restarts or
+  sealed entries cannot be read.
+- Fly secrets carry `SPRITES_TOKEN`, `THEGN_SEAL_KEY`, and optional `TS_AUTHKEY`.
+  GitHub and agent credentials live as files on `/data` or in the managed
+  secret store.
+- Never put tokens in `fly.toml`, repository config, or shell history. Use
+  `fly secrets set` or `thegn secret set`; `thegn secret seal` seals existing
+  managed file entries.
+- The server image already passes `--no-pair-url`; mint and revoke client
+  tokens deliberately (`thegn pair list`, `thegn pair revoke`) and prefer read
+  or write scope over admin.
+
+## Upgrading the server
+
+Until RT-48 persists and reattaches sprite panes across a daemon restart, a
+server upgrade kills running agents and remote exec sessions. Upgrade only when
+no agents or sprite panes are running, and upgrade the server before any
+client:
+
+1. Wait for every running agent to finish and confirm no sprite panes or
+   sessions are active.
+2. Take a recovery point (a Fly volume snapshot or a copy of
+   `/data/thegn/thegn.db` and the config) and keep the previous image tag.
+3. Replace the server image and restart it under supervision (on Fly, deploy
+   the new versioned image tag). The always-restart supervisor brings the new
+   server back with the existing `/data` state.
+4. Wait for `/health` and `/ready` to succeed on the private network and check
+   the startup log for the expected version and endpoints before connecting or
+   upgrading any client.
+5. Upgrade clients only after the new server is ready; server first is the
+   supported compatibility order.
+6. Only then resume agents and pane work.
+
 ## Run without installing
 
 `nix run github:blakeashleyjr/thegn` builds the stable host and starts it

@@ -502,6 +502,10 @@ pub trait WorktreeAuxStore {
     /// Read the recorded identity. `None` means any of the five proof columns is NULL.
     fn merge_enqueue_identity(&self, worktree: &str) -> Result<Option<MergeEnqueueIdentity>>;
 
+    /// Whether `worktree` has a queue row that lacks a complete enqueue identity.
+    /// An indexed primary-key lookup, unlike scanning the whole queue per branch.
+    fn merge_queue_row_is_legacy(&self, worktree: &str) -> Result<bool>;
+
     /// Adopt a verified fast-forward repair for an already held merge candidate.
     /// The expected pair makes this a compare-and-swap against concurrent edits.
     fn adopt_merge_candidate(

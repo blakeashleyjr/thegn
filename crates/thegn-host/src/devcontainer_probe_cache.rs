@@ -143,13 +143,15 @@ impl Inputs {
                     }
                 }
             }
-            // Match the existing discovery order and file test. Preserve the
-            // lexical executable path used by script/package entry.
+            // Match the existing discovery order and file test: like
+            // `which_pathbuf` (and `execvp`), skip a non-executable file of
+            // that name earlier on PATH. Preserve the lexical executable path
+            // used by script/package entry.
             path = std::env::split_paths(paths).find_map(|dir| {
                 names
                     .iter()
                     .map(|name| cwd.join(&dir).join(name))
-                    .find(|path| path.is_file())
+                    .find(|path| thegn_core::util::is_executable_file(path))
             });
         }
         let executable = path

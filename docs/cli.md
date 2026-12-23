@@ -130,10 +130,13 @@ git status/diff-stat facts carried as bounded, untrusted recovery data (prior
 terminal output is not replayed).
 
 `session open --track <issue>` is the plain-open path for an ad-hoc worker. It
-requires `--worktree`, opens the session first, then records a roster row for
-the supplied issue id (for example, `linear:THE-1976`); the row is visible to
-`dispatch list`, `dispatch wait` and `dispatch verify`. For a lane without an
-issue, `session open --brief-file F [--vars key=value]` reads the prompt from a
+requires `--worktree`, reserves a roster row for the supplied issue id (for
+example, `linear:THE-1976`) before opening the session, then publishes the
+session identity onto it; if publication fails, only the new session is torn
+down and a concurrent verdict or competing binding is preserved, with the
+refusal naming the row, validated session id and teardown outcome. The row is
+visible to `dispatch list`, `dispatch wait` and `dispatch verify`. For a lane
+without an issue, `session open --brief-file F [--vars key=value]` reads the prompt from a
 file; repeatable `--vars` bindings render `{key}` placeholders in that file.
 `--brief-file` and `--vars` are for plain opens and cannot be combined with
 `--prompt`, `--issue` or `--resume-work`; `--vars` requires `--brief-file`.
@@ -355,13 +358,16 @@ Classification is evidence-based, and every row prints its reason:
 
 - **Owner** — checkout lanes use their own git checkout (`HEAD`'s branch), read
   from a `.git` directory or a linked worktree's `gitdir:` file. Bare target
-  lanes use a `.thegn-lane-owner` JSON marker with `creator_path`, `worktree_id`,
-  `created_at` and `last_used_at` (Unix seconds). A marked bare lane is eligible
-  only if its creator path is absolute, its parent exists, the creator is gone,
-  the marker is older than the recent-activity window, and the lane has no
-  `.git`, `Cargo.toml`, `src/` or `.rs` file. Missing or unreadable markers and
-  unverifiable creators remain unknown. Symlinked lane entries are listed as
-  unknown and never followed.
+  lanes use a `.thegn-lane-owner` regular JSON file with `creator_path`,
+  `worktree_id`, `created_at` and `last_used_at` (Unix seconds), read without
+  following symlinks and bounded in size. The host refuses to publish a marker
+  over that size limit and keeps any existing marker when it refuses. A marked
+  bare lane is eligible only if its creator path is absolute, its parent
+  exists, the creator is gone, the marker is older than the recent-activity
+  window, and the lane has no `.git`, `Cargo.toml`, `src/` or `.rs` file.
+  Missing, unreadable, symlinked, oversized, unregistered or mismatched markers
+  and unverifiable creators remain unknown. Symlinked lane entries are listed
+  as unknown and never followed.
 - **Activity** — Cargo's per-profile `.cargo-lock` first (a `try_lock` that
   fails means a build is running; the probe never waits and releases
   immediately), then the newest write anywhere in the lane, compared against the
@@ -596,7 +602,10 @@ thegn skills seed [--worktree <path>] [--json]
 ```
 
 `list` prints deterministic metadata for the merged skill registry; `show`
-prints one canonical, unmarked `SKILL.md` without writing anything. The three
+prints one canonical, unmarked `SKILL.md` without writing anything. When stdout
+is an interactive terminal, `show` neutralises terminal control and invisible
+formatting characters before display; redirected output stays byte-identical to
+the canonical document. The three
 shipped skills are compiled into the binary, so both commands work without a
 network, a state database, or prior setup. Directories in `[skills].user_dirs`
 extend that set from immediate `<name>/SKILL.md` packages. Discovery is
@@ -732,6 +741,16 @@ thegn pair direct new --endpoint-id <peer-id> --address 192.0.2.7:12345 \
   --scope read --out invite.json
 ```
 
+To pair a phone by scanning, add `--qr`. The command prints a one-line
+warning and then the invitation as a terminal QR code; `--out` becomes
+optional. The QR holds the one-time code, so do not screenshot or share it. If
+the code is wider than the terminal (long labels, addresses or relay URLs grow
+it), the command says so and stores nothing:
+
+```sh
+thegn pair direct new --endpoint-id <peer-id> --address 192.0.2.7:12345 --qr
+```
+
 On the receiving peer, redeem the invitation from a file (or pipe it to stdin)
 and verify the saved profile with an authenticated read request:
 
@@ -746,11 +765,17 @@ and `addr` fields. If Iroh has no selected path when the reply completes,
 `--json` reports `"path": null`.
 
 The bearer is stored through Thegn's OS keyring, with its protected secret-file
-fallback; it is not printed or accepted in argv. Profile metadata is kept in a
-private state directory. The client pins the invited peer ID and uses only the
-explicit IP addresses and relay URLs. Requests use the existing scoped token and revocation
-state. Revoke it on the server with `thegn pair revoke <pairing-id>`. This
-experimental surface requires the dev release channel.
+fallback; it is not printed or accepted in argv. The client rejects a malformed,
+wrong-kind, or mismatched control token in the pairing reply, validates the
+reply scopes against the protocol scope vocabulary, and neutralizes terminal
+controls and bidi formatting in peer-supplied text before printing it.
+Credential-shaped tokens echoed in peer metadata are redacted from both human
+and `--json` output, while legitimate metadata keeps its parsed JSON value.
+Profile metadata is kept in a private state directory. The client pins the
+invited peer ID and uses only the explicit IP addresses and relay URLs. Requests
+use the existing scoped token and revocation state. Revoke it on the server with
+`thegn pair revoke <pairing-id>`. This experimental surface requires the dev
+release channel.
 
 ## Docs + live-state endpoint for agents (`mcp serve`)
 
@@ -820,13 +845,15 @@ until its scope is granted.
 | `issues_comment`            | `write`       | comment on an issue (`id`, `body` up to 64 KiB)                           |
 | `sessions_input`            | `write` **+** | send raw terminal input/control characters to a live session              |
 
-The effective `mcp serve` scopes are the intersection of every supplied level:
-global `[mcp.serve].scopes`, the active profile's `mcp_serve.scopes`, and the
-`--scopes` flag. A narrower level cannot widen a configured ceiling. If both
-configuration levels are unset, `--scopes write` supplies the set directly;
-the default `read` applies only when the flag is also absent. A configured
-ceiling without `write` blocks `--scopes write`, even when both flags are
-present.
+The effective `mcp serve` scopes are the clamp-only intersection of every
+present level: global `[mcp.serve].scopes`, the active profile's
+`mcp_serve.scopes`, the startup worktree's trusted
+`[workspace.<slug>.mcp_serve].scopes`, and the `--scopes` flag. A narrower level
+cannot widen a configured ceiling. Omit any level to skip it. When every
+configuration level and the flag are absent, the built-in default is `read`;
+when every configuration level is absent, `--scopes write` supplies the set
+directly. A configured ceiling without `write` blocks `--scopes write`, even
+when both flags are present.
 
 The two `semantic_*` read tools (default `--scopes read`) answer from the
 state DB + git listing directly — **no running daemon required** — and take a
@@ -871,7 +898,7 @@ thegn mcp wire                 # write `thegn` + `thegn-serve` + lifecycle hooks
 thegn mcp wire --agent codex   # a specific vendor (claude|codex|pi|hermes|cursor|windsurf|vscode|zed|gemini|amp)
 thegn mcp wire --agent pi      # pi MCP support requires pi 1.8.0 or later
 thegn mcp wire --remove        # take thegn's entries back out (only the ones thegn marked)
-thegn mcp status               # per-upstream: exposed/hidden tools, scope, breaker
+thegn mcp status               # per-upstream: exposed/hidden/rejected/colliding tools, scope, breaker
 thegn mcp reload               # daemon: re-read config + reconcile upstreams
 thegn mcp emit --proxy         # print the single secret-free entry (what `wire` writes)
 ```

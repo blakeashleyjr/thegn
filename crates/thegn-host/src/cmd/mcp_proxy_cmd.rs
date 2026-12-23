@@ -68,6 +68,24 @@ pub fn proxy_emit_block() -> Value {
 
 // ── status ──────────────────────────────────────────────────────────────────
 
+fn upstream_status_json(r: &crate::mcp_proxy::hub::UpstreamReport) -> Value {
+    json!({
+        "name": r.name,
+        "scope": r.scope,
+        "partition_key": r.partition_key,
+        "running": r.running,
+        "breaker": r.breaker,
+        "health_age_ms": r.health_age_ms,
+        "exposed_tools": r.exposed.len(),
+        "hidden_tools": r.hidden.len(),
+        "invalid_tools": r.invalid,
+        "collision_tools": r.collisions,
+        "exposed": r.exposed,
+        "withheld_reason": r.withheld_reason,
+        "error": r.error,
+    })
+}
+
 /// Probe the configured upstreams live (spawn, handshake, filter) and report
 /// per-upstream state. A live probe — like doctor — so counts are real.
 pub fn status(cfg: &Config, as_json: bool) -> Result<()> {
@@ -84,24 +102,7 @@ pub fn status(cfg: &Config, as_json: bool) -> Result<()> {
     let reports = hub.reports(now);
 
     if as_json {
-        let ups: Vec<Value> = reports
-            .iter()
-            .map(|r| {
-                json!({
-                    "name": r.name,
-                    "scope": r.scope,
-                    "partition_key": r.partition_key,
-                    "running": r.running,
-                    "breaker": r.breaker,
-                    "health_age_ms": r.health_age_ms,
-                    "exposed_tools": r.exposed.len(),
-                    "hidden_tools": r.hidden.len(),
-                    "exposed": r.exposed,
-                    "withheld_reason": r.withheld_reason,
-                    "error": r.error,
-                })
-            })
-            .collect();
+        let ups: Vec<Value> = reports.iter().map(upstream_status_json).collect();
         outln!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -136,10 +137,12 @@ pub fn status(cfg: &Config, as_json: bool) -> Result<()> {
         }
         if r.withheld_reason.is_none() && r.error.is_none() {
             outln!(
-                "  exposed: {} ({}) | hidden: {}",
+                "  exposed: {} ({}) | hidden: {} | invalid: {} | collisions: {}",
                 r.exposed.len(),
                 r.exposed.join(", "),
-                r.hidden.len()
+                r.hidden.len(),
+                r.invalid,
+                r.collisions
             );
         }
     }
@@ -729,15 +732,35 @@ pub fn hook_capable(kind: &str) -> bool {
 /// Agent kinds installed for this user that thegn can wire and that are not
 /// fully wired yet (an MCP entry or a lifecycle hook is missing). The welcome
 /// tour offers exactly these; an empty answer means there is nothing to offer.
-pub fn unwired_detected_agents(cfg: &Config) -> Vec<String> {
+pub fn unwired_detected_agents(_cfg: &Config) -> Vec<String> {
     let home = thegn_core::util::home();
     let env = |k: &str| -> Option<String> { std::env::var(k).ok() };
     let command = proxy_command();
-    default_targets(cfg, &home, &env)
-        .into_iter()
+    unwired_detected_in(&home, &env, &command)
+}
+
+/// Installed hook-capable agents that are not fully wired. Configured-but-not-
+/// installed agents are never offered, so detection is the only filter on the
+/// adapter list (configured names cannot add an offer on their own).
+fn unwired_detected_in(
+    home: &std::path::Path,
+    env: &dyn Fn(&str) -> Option<String>,
+    command: &str,
+) -> Vec<String> {
+    unwired_detected_in_with(home, env, command, |a| detected(a, home, env))
+}
+
+fn unwired_detected_in_with(
+    home: &std::path::Path,
+    env: &dyn Fn(&str) -> Option<String>,
+    command: &str,
+    mut is_detected: impl FnMut(&Adapter) -> bool,
+) -> Vec<String> {
+    ADAPTERS
+        .iter()
         .filter(|a| hook_capable(a.kind))
-        .filter(|a| detected(a, &home, &env))
-        .filter(|a| !is_wired(a, &home, &env, &command))
+        .filter(|a| is_detected(a))
+        .filter(|a| !is_wired(a, home, env, command))
         .map(|a| a.kind.to_string())
         .collect()
 }
@@ -1875,6 +1898,50 @@ mod wire_tests {
     }
 
     #[test]
+    fn unwired_detection_only_lists_installed_hook_capable_agents() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".cursor")).unwrap();
+        assert!(
+            unwired_detected_in(tmp.path(), &no_env, "/bin/thegn").is_empty(),
+            "an installed non-hook agent is never offered"
+        );
+        std::fs::create_dir_all(tmp.path().join(".claude")).unwrap();
+        assert_eq!(
+            unwired_detected_in(tmp.path(), &no_env, "/bin/thegn"),
+            vec!["claude".to_string()]
+        );
+    }
+
+    #[test]
+    fn unwired_detection_checks_only_hook_capable_adapters_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let counts = std::cell::RefCell::new(std::collections::HashMap::<String, usize>::new());
+        {
+            let env = |key: &str| -> Option<String> {
+                *counts.borrow_mut().entry(key.to_owned()).or_insert(0) += 1;
+                None
+            };
+            assert!(unwired_detected_in(tmp.path(), &env, "/bin/thegn").is_empty());
+        }
+        let counts = counts.into_inner();
+        assert_eq!(counts.get("CODEX_HOME").copied(), Some(1), "{counts:?}");
+        assert_eq!(counts.get("HERMES_HOME").copied().unwrap_or(0), 0, "{counts:?}");
+        assert_eq!(
+            counts.get("PI_CODING_AGENT_DIR").copied().unwrap_or(0),
+            0,
+            "{counts:?}"
+        );
+
+        let mut seen = Vec::new();
+        let offered = unwired_detected_in_with(tmp.path(), &no_env, "/bin/thegn", |a| {
+            seen.push(a.kind);
+            true
+        });
+        assert_eq!(seen, vec!["claude", "codex"]);
+        assert_eq!(offered, vec!["claude".to_string(), "codex".to_string()]);
+    }
+
+    #[test]
     fn unparseable_hooks_file_counts_as_wired_so_the_tour_does_not_offer_a_failing_wire() {
         let tmp = tempfile::tempdir().unwrap();
         let claude = adapter("claude").unwrap();
@@ -2019,5 +2086,28 @@ mod wire_tests {
         let hermes = adapter("hermes").unwrap();
         assert!(wire_file(hermes, &path, "/bin/thegn", false).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), user);
+    }
+
+    #[test]
+    fn status_json_reports_dropped_tool_counts() {
+        let report = crate::mcp_proxy::hub::UpstreamReport {
+            name: "a".into(),
+            scope: "global".into(),
+            partition_key: Some("global".into()),
+            running: true,
+            breaker: "closed".into(),
+            health_age_ms: None,
+            exposed: vec!["ok".into()],
+            hidden: vec!["hidden".into()],
+            invalid: 2,
+            collisions: 1,
+            withheld_reason: None,
+            error: None,
+        };
+        let row = upstream_status_json(&report);
+        assert_eq!(row["exposed_tools"], 1);
+        assert_eq!(row["hidden_tools"], 1);
+        assert_eq!(row["invalid_tools"], 2);
+        assert_eq!(row["collision_tools"], 1);
     }
 }

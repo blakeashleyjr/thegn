@@ -202,7 +202,13 @@ impl DiffView {
 
     /// Whether the structural pane is currently the active render.
     fn structural_active(&self) -> bool {
-        self.show_structural && matches!(self.structural, Some(Ok(_)))
+        self.show_structural && self.structural_toggle_available()
+    }
+
+    /// Whether a structural render loaded and the worktree source (the only
+    /// source it describes) is selected.
+    fn structural_toggle_available(&self) -> bool {
+        self.source == DiffSource::Worktree && matches!(self.structural, Some(Ok(_)))
     }
 
     // --- navigation model --------------------------------------------------
@@ -345,6 +351,11 @@ impl DiffView {
             );
         }
         let Some(diff) = self.active_diff() else {
+            // A failed worktree read arrives as `diff: None` with an
+            // unavailable notice; it is not still loading.
+            if self.source == DiffSource::Worktree && matches!(self.structural, Some(Err(_))) {
+                return DiffViewOutcome::Status("Diff is unavailable; no IDE target".into());
+            }
             return DiffViewOutcome::Status("Diff is still loading; no IDE target yet".into());
         };
         match self.open_file {
@@ -430,7 +441,9 @@ impl DiffView {
         }
         // `t` toggles between the structural (difftastic) render and the internal
         // unified view — live only when a structural render actually loaded.
-        if matches!(key, KeyCode::Char('t' | 'T')) && matches!(self.structural, Some(Ok(_))) {
+        // The render is of the worktree, so it never appears under the PR
+        // review source label.
+        if matches!(key, KeyCode::Char('t' | 'T')) && self.structural_toggle_available() {
             self.show_structural = !self.show_structural;
             return DiffViewOutcome::Pending;
         }
@@ -648,7 +661,7 @@ impl DiffView {
             return Line::segs(vec![seg(Tok::Slot(S::Dim), text)]);
         }
         // Offer the toggle only when a structural render actually loaded.
-        let toggle = matches!(self.structural, Some(Ok(_)));
+        let toggle = self.structural_toggle_available();
         let glyphs = crate::caps::active_glyphs();
         let movement = format!("{}{}", glyphs.arrow_up, glyphs.arrow_down);
         let separator = format!(" {} ", glyphs.middot);
@@ -1377,6 +1390,62 @@ mod tests {
         assert_eq!(v.source, DiffSource::PrReview);
         assert!(!v.structural_active());
         assert!(format!("{:?}", v.footer()).contains("PR review"));
+    }
+
+    #[test]
+    fn structural_toggle_is_inert_under_the_pr_review_source() {
+        // Previously `t` re-enabled the worktree's structural render after Tab
+        // selected PR review, so worktree output appeared under that label.
+        let mut v = DiffView::with_structural("t".into(), 1, true);
+        v.apply_data(DiffViewData {
+            generation: 1,
+            diff: Some(sample()),
+            structural: Some(Ok(vec![styled("fn add")])),
+            review: Some(thegn_core::review::PrReviewSnapshot {
+                diff: sample(),
+                ..Default::default()
+            }),
+            review_status: None,
+        });
+        v.handle_key(&KeyCode::Char('t'), Modifiers::NONE);
+        v.handle_key(&KeyCode::Tab, Modifiers::NONE);
+        assert_eq!(v.source, DiffSource::PrReview);
+        assert!(!format!("{:?}", v.footer()).contains("t structural"));
+
+        v.handle_key(&KeyCode::Char('t'), Modifiers::NONE);
+        assert!(
+            !v.structural_active(),
+            "PR review never shows worktree difft"
+        );
+        assert!(!format!("{:?}", v.footer()).contains("t internal"));
+        v.handle_key(&KeyCode::Char('j'), Modifiers::NONE);
+        assert_eq!(v.sel, 1, "PR review rows stay navigable");
+
+        v.handle_key(&KeyCode::Tab, Modifiers::NONE);
+        assert_eq!(v.source, DiffSource::Worktree);
+        assert!(!v.structural_active(), "the earlier toggle-off is kept");
+        v.handle_key(&KeyCode::Char('t'), Modifiers::NONE);
+        assert!(v.structural_active());
+    }
+
+    #[test]
+    fn ide_key_after_failed_load_reports_unavailable_not_loading() {
+        let mut v = DiffView::with_structural("t".into(), 1, false);
+        assert_eq!(
+            v.handle_key(&KeyCode::Char('e'), Modifiers::NONE),
+            DiffViewOutcome::Status("Diff is still loading; no IDE target yet".into())
+        );
+        v.apply_data(DiffViewData {
+            generation: 1,
+            diff: None,
+            structural: Some(Err("unavailable: could not read origin HEAD".into())),
+            review: None,
+            review_status: None,
+        });
+        assert_eq!(
+            v.handle_key(&KeyCode::Char('e'), Modifiers::NONE),
+            DiffViewOutcome::Status("Diff is unavailable; no IDE target".into())
+        );
     }
 
     #[test]

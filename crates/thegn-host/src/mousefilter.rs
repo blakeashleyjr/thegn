@@ -272,7 +272,7 @@ pub(crate) fn expire_before_ready_event(
     ready: Option<InputEvent>,
     pending: &mut VecDeque<InputEvent>,
 ) -> bool {
-    if !deadline.is_some_and(|deadline| now >= deadline) {
+    if deadline.is_none_or(|deadline| now < deadline) {
         return false;
     }
     filter.flush_before_ready_event(ready, pending)

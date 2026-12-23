@@ -230,7 +230,13 @@ impl PtyProcessOwner {
             return state.exit_code;
         }
         let code = {
-            let PtyProcessState { child, group, .. } = &mut *state;
+            let PtyProcessState {
+                child,
+                group,
+                suspended,
+                ..
+            } = &mut *state;
+            resume_before_teardown(group.as_ref(), suspended);
             terminate_and_reap_parts(child.as_mut(), group.as_ref())
         };
         state.child.take();
@@ -347,6 +353,7 @@ impl Drop for PtyProcessState {
         }
         let child = self.child.take();
         let group = self.group.take();
+        resume_before_teardown(group.as_ref(), &mut self.suspended);
         let teardown = Arc::new(Mutex::new(Some((child, group))));
         let worker_teardown = Arc::clone(&teardown);
         let spawn = thegn_core::thread_name::try_spawn_named("thegn-pty-reap", move || {
@@ -372,6 +379,21 @@ impl Drop for PtyProcessState {
     }
 }
 
+/// A group this owner stopped with `SIGSTOP` cannot act on the teardown's
+/// `SIGTERM` until it is continued: the signal stays pending, the grace runs
+/// out, and `SIGKILL` ends the tree without its TERM handlers (history saves,
+/// editor swap cleanup). Continue it first so teardown stays graceful.
+fn resume_before_teardown(group: Option<&crate::platform::GroupHandle>, suspended: &mut bool) {
+    if !*suspended {
+        return;
+    }
+    if let Some(group) = group {
+        // best-effort: signal: the group may already be gone; teardown follows
+        let _ = crate::platform::resume_pty_group(group);
+    }
+    *suspended = false;
+}
+
 fn terminate_and_reap_parts(
     child: Option<&mut Box<dyn portable_pty::Child + Send + Sync>>,
     group: Option<&crate::platform::GroupHandle>,
@@ -387,9 +409,26 @@ fn terminate_and_reap_parts_with(
     grace: std::time::Duration,
     mut exited: impl FnMut(&mut dyn portable_pty::Child) -> std::io::Result<bool>,
 ) -> Option<i32> {
-    let child_exited = child
-        .as_deref_mut()
-        .is_some_and(|child| exited(&mut **child).unwrap_or(false));
+    // A failed probe falls back to the child's own status. The ungrouped
+    // `child.kill()` below (portable-pty's SIGHUP + `try_wait`) can reap the
+    // child itself; the non-reaping probe then fails with ECHILD forever, and
+    // reading that as "still running" slept through the whole grace for a
+    // child that was already gone. `try_wait` returns the cached status there.
+    // Grouped children keep the non-reaping probe only (see below).
+    let mut probe = |child: &mut Box<dyn portable_pty::Child + Send + Sync>| {
+        exited(&mut **child)
+            .or_else(|err| {
+                // Grouped teardown must never reap the leader before the final
+                // group signal: a reaped PGID could be reused.
+                if group.is_some() {
+                    Err(err)
+                } else {
+                    child.try_wait().map(|status| status.is_some())
+                }
+            })
+            .unwrap_or(false)
+    };
+    let child_exited = child.as_deref_mut().is_some_and(&mut probe);
     if let Some(group) = group {
         group.terminate();
     } else if !child_exited && let Some(child) = child.as_deref_mut() {
@@ -403,10 +442,7 @@ fn terminate_and_reap_parts_with(
                 break;
             }
             std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
-            if child
-                .as_deref_mut()
-                .is_some_and(|child| exited(&mut **child).unwrap_or(false))
-            {
+            if child.as_deref_mut().is_some_and(&mut probe) {
                 break;
             }
         }
@@ -720,6 +756,7 @@ pub(crate) fn open_pty(
     // there and nowhere else — a child dropped un-waited stays a zombie, whose
     // pid is still safe to signal.
     let process_reader = process.clone();
+    let process_panic = process.clone();
 
     // Use std::thread::spawn for the reader - it doesn't require a Tokio runtime
     // but can still use blocking_send on the tokio channel. The child handle
@@ -797,7 +834,12 @@ pub(crate) fn open_pty(
         });
         if std::panic::catch_unwind(body).is_err() {
             tracing::error!("pane {id} reader thread panicked; reporting pane exit");
-            let _ = tx_panic.blocking_send(PaneEvent::Exit(id, None)); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+            // The Exit below reads as a natural exit, so neither owner tears
+            // the child down after it (the daemon skips its terminate for a
+            // reader Exit and keeps the owner alive): reap it here, as the
+            // normal path does, or the shell runs on unowned.
+            let code = process_panic.terminate_and_reap();
+            let _ = tx_panic.blocking_send(PaneEvent::Exit(id, code)); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
             if let Some(w) = &waker_panic {
                 let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
             }
@@ -893,6 +935,61 @@ mod tests {
             .expect("natural pane exit did not complete");
         assert_eq!(code, Some(23));
         handle.reader.join();
+    }
+
+    #[cfg(unix)]
+    struct PanickingSink;
+
+    #[cfg(unix)]
+    impl crate::emulator::FeedSink for PanickingSink {
+        fn advance(&mut self, _bytes: &[u8]) {
+            panic!("injected grid feed panic");
+        }
+    }
+
+    /// A reader panic reports an Exit that both owners treat as a natural
+    /// exit, so the reader itself must reap the still-running child.
+    #[cfg(unix)]
+    #[test]
+    fn reader_panic_reaps_the_child_before_reporting_exit() {
+        let argv = [
+            "sh".to_string(),
+            "-c".to_string(),
+            "printf 'hi\\n'; exec sleep 30".to_string(),
+        ];
+        let (tx, mut rx) = tokio_mpsc::channel(8);
+        let feed: Box<dyn crate::emulator::FeedSink> = Box::new(PanickingSink);
+        let loop_fed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handle = open_pty(
+            1,
+            &argv,
+            None,
+            &[],
+            24,
+            80,
+            tx,
+            None,
+            Some((feed, loop_fed)),
+            None,
+        )
+        .expect("open pty");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thegn_core::thread_name::spawn_named("thegn-pane-exit", move || {
+            while let Some(event) = rx.blocking_recv() {
+                if let PaneEvent::Exit(1, _) = event {
+                    let _ = done_tx.send(());
+                    break;
+                }
+            }
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("panicking reader did not report an exit");
+        handle.reader.join();
+        assert!(
+            handle.process.is_complete(),
+            "the reader reported Exit but left the child unreaped"
+        );
     }
 
     #[cfg(unix)]
@@ -1528,6 +1625,124 @@ mod tests {
         assert!(!state.suspended);
         drop(state);
         owner.terminate_and_reap();
+    }
+
+    /// Closing a suspended pane must stay graceful: the stopped group has to
+    /// see its SIGTERM (exit 42 from the trap), not sit on it pending until
+    /// the grace expires and SIGKILL ends it.
+    #[test]
+    fn terminating_a_suspended_group_delivers_term_to_its_handlers() {
+        use std::io::Read;
+
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let pty = portable_pty::native_pty_system();
+        let pair = pty
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open test PTY");
+        let mut command = CommandBuilder::new("sh");
+        command.args([
+            "-c",
+            "trap 'exit 42' TERM; printf 'ready\\n'; while :; do sleep 0.02; done",
+        ]);
+        let child = pair.slave.spawn_command(command).expect("spawn test child");
+        let pid = child.process_id().expect("test child pid");
+        let group = crate::platform::pty_group(&*child);
+        drop(pair.slave);
+        // Keep the master open: a hangup would end the shell first.
+        let mut reader = pair.master.try_clone_reader().expect("clone reader");
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 256];
+        while !String::from_utf8_lossy(&seen).contains("ready") {
+            let n = reader.read(&mut buf).expect("read readiness");
+            assert!(n > 0, "shell exited before installing its trap");
+            seen.extend_from_slice(&buf[..n]);
+        }
+        let owner = PtyProcessOwner::new(child, group);
+        owner.set_suspended(pid, true).expect("suspend owned group");
+
+        assert_eq!(
+            owner.terminate_and_reap(),
+            Some(42),
+            "the TERM trap must run; a pending TERM plus SIGKILL reports a signal death"
+        );
+        drop(pair.master);
+    }
+
+    /// An ungrouped child that dies of `kill()`'s SIGHUP is reaped by that
+    /// call itself; teardown must notice instead of sleeping the whole grace.
+    #[test]
+    fn ungrouped_teardown_ends_once_kill_has_reaped_the_child() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        // The master stays open so only `kill()` ends the child, not a hangup.
+        let (owner, _pid, _master) = live_grouped_test_owner();
+        let mut state = owner.0.lock().unwrap();
+        let mut child = state.child.take().expect("owned test child");
+        // Torn down by hand below, ungrouped; the owner must not reap again.
+        state.complete = true;
+        drop(state);
+        let grace = std::time::Duration::from_secs(3);
+        let started = std::time::Instant::now();
+        terminate_and_reap_parts_with(Some(&mut child), None, grace, |child| {
+            crate::platform::pty_child_exited(child)
+        });
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "teardown slept through the grace for an already-reaped child: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A failing non-reaping probe on a grouped child must not fall back to the
+    /// reaping `try_wait`: the leader stays waitable until the final group signal.
+    #[test]
+    fn grouped_teardown_failed_probe_does_not_reap_the_leader() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let pty = portable_pty::native_pty_system();
+        let pair = pty
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open test PTY");
+        let mut command = CommandBuilder::new("sh");
+        command.args(["-c", "exit 0"]);
+        let mut child = pair.slave.spawn_command(command).expect("spawn test child");
+        let group = crate::platform::pty_group(&*child);
+        assert!(group.is_some(), "test child must be grouped");
+        drop(pair.slave);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !crate::platform::pty_child_exited(&mut *child).expect("probe child") {
+            assert!(std::time::Instant::now() < deadline, "child never exited");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut still_waitable = true;
+        terminate_and_reap_parts_with(
+            Some(&mut child),
+            group.as_ref(),
+            std::time::Duration::from_millis(100),
+            |child| {
+                still_waitable &= matches!(crate::platform::pty_child_exited(child), Ok(true));
+                Err(std::io::Error::other("injected probe failure"))
+            },
+        );
+        assert!(
+            still_waitable,
+            "failed probe reaped the grouped leader before the final group signal"
+        );
+        drop(pair.master);
     }
 
     #[test]

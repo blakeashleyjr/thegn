@@ -46,6 +46,22 @@ strings, and non-empty environment names without `=` or control characters.
 - **THEN** decoding fails with a fixed policy validation error after removing
   all request-prefixed values from the environment
 
+### Requirement: Request diagnostics redact environment values and proxy URLs
+
+The `Debug` output of `WinSandboxRequest`, `WinMxcPolicy` and `WinNetPolicy`
+SHALL omit environment values and proxy URLs in both compact and pretty
+formatting, because an environment value or a `ProxyOnly` proxy URL may carry
+a workload secret or a lease token (B30). Environment names, the proxy peer and
+other non-secret request fields SHALL remain visible for diagnostics.
+
+#### Scenario: Debug output omits protected request fields
+
+- **WHEN** a request with a workload environment value, its MXC policy, or a
+  bare proxy-only network policy is formatted with `{:?}` or `{:#?}`
+- **THEN** the environment value, the proxy URL and any lease token in it do
+  not appear in the output, while environment names, the proxy peer and other
+  non-secret fields do
+
 ### Requirement: Windows argv quoting matches the Windows parser contract
 
 `win_cmdline::join` SHALL apply the `CommandLineToArgvW` rules: quote an

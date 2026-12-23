@@ -64,12 +64,15 @@ pub fn parse_network_ls(json: &str) -> Vec<String> {
         .iter()
         .filter_map(|item| match item {
             serde_json::Value::String(name) => Some(name.clone()),
-            serde_json::Value::Object(fields) => fields
-                .get("name")
-                .or_else(|| fields.get("Name"))
-                .or_else(|| fields.get("id"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string),
+            // The first key holding a non-empty string wins: a `name` that is
+            // null or empty must not hide the `id` Apple uses for the name.
+            serde_json::Value::Object(fields) => ["name", "Name", "id"].iter().find_map(|key| {
+                fields
+                    .get(*key)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+            }),
             _ => None,
         })
         .filter(|name| !name.is_empty())
@@ -186,6 +189,25 @@ mod tests {
             parse_network_ls(r#"[{"id": "thegn-none"}]"#),
             vec!["thegn-none".to_string()]
         );
+    }
+
+    #[test]
+    fn network_ls_parser_falls_through_a_null_or_empty_name_to_id() {
+        // A present-but-unusable `name` used to shadow `id`, so a listed
+        // network read as absent and `ensure` failed after its create lost.
+        assert_eq!(
+            parse_network_ls(r#"[{"name": null, "id": "thegn-none"}]"#),
+            vec!["thegn-none".to_string()]
+        );
+        assert_eq!(
+            parse_network_ls(r#"[{"name": "", "Name": 3, "id": "thegn-none"}]"#),
+            vec!["thegn-none".to_string()]
+        );
+        let mut run = |args: &[&'static str]| match args[2] {
+            "ls" => Some(r#"[{"name": null, "id": "thegn-none"}]"#.to_string()),
+            other => panic!("unexpected apple network verb {other}"),
+        };
+        assert!(!ensure_internal_network(&mut run).expect("listed network is present"));
     }
 
     #[test]

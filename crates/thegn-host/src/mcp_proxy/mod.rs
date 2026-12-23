@@ -273,6 +273,18 @@ pub fn daemon_status(cfg: &Config) -> McpProxyStatus {
             Ok(k) => (k, None),
             Err(w) => (String::new(), Some(w.reason)),
         };
+        let missing_command = if srv.command.is_empty() {
+            Some(format!("upstream `{name}` has no launch command"))
+        } else {
+            None
+        };
+        let withheld_reason = if exposure.scope == ProxyScope::Global {
+            withheld.or(missing_command)
+        } else {
+            withheld.or(Some(
+                "scope requires a connection context (instantiated per shim)".to_string(),
+            ))
+        };
         upstreams.push(McpProxyUpstreamStatus {
             name: name.clone(),
             partition_key: partition,
@@ -285,13 +297,7 @@ pub fn daemon_status(cfg: &Config) -> McpProxyStatus {
             exposed_tools: 0,
             hidden_tools: 0,
             exposed_names: Vec::new(),
-            withheld_reason: if exposure.scope == ProxyScope::Global {
-                None
-            } else {
-                withheld.or(Some(
-                    "scope requires a connection context (instantiated per shim)".to_string(),
-                ))
-            },
+            withheld_reason,
         });
     }
     McpProxyStatus {
@@ -471,5 +477,25 @@ mod tests {
         );
         assert_eq!(reply.env_for("todoist").unwrap()["K"], "lit");
         assert!(resolve_profile_env(&cfg, "nope").is_err());
+    }
+
+    #[test]
+    fn daemon_status_reports_an_args_only_global_upstream_as_withheld() {
+        let mut cfg = Config::default();
+        let args_only: thegn_core::mcp::config::McpServerConfig =
+            serde_json::from_value(serde_json::json!({
+                "args": ["--repo", "."],
+                "proxy": { "tools": ["*"] },
+            }))
+            .unwrap();
+        cfg.mcp_servers.insert("git".into(), args_only);
+
+        let status = daemon_status(&cfg);
+        assert_eq!(status.upstreams.len(), 1);
+        let upstream = &status.upstreams[0];
+        assert_eq!(upstream.name, "git");
+        assert_eq!(upstream.partition_key, "global");
+        let reason = upstream.withheld_reason.as_deref().unwrap_or("");
+        assert!(reason.contains("no launch command"), "{reason}");
     }
 }

@@ -14,7 +14,9 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, Transaction, TransactionBehavior, params, types::ValueRef,
+};
 
 use crate::db::Db;
 use crate::store::{
@@ -59,6 +61,17 @@ pub(crate) fn migrate_v52(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Read a TEXT column without letting one wrong-typed or non-UTF-8 stored
+/// value abort the whole query. A non-text/unreadable value becomes empty
+/// text, which callers already treat as an undecodable JSON row and count as
+/// incomplete rather than losing every healthy event beside it.
+fn text_column(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<String> {
+    Ok(match row.get_ref(index)? {
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes).map(str::to_owned).unwrap_or_default(),
+        _ => String::new(),
+    })
+}
+
 impl CalendarStore for Db {
     fn get_calendar_events(
         &self,
@@ -66,13 +79,15 @@ impl CalendarStore for Db {
         to_ms: i64,
         accounts: &[String],
     ) -> Result<Vec<(String, String)>> {
-        // `recurring = 1 OR overlaps` keeps the range query honest: a weekly
-        // master from two years ago still produces occurrences in this month,
-        // so it must be loaded and expanded even though its own span misses.
-        // Bounded in practice — masters are a small fraction of rows.
+        // `recurring = 1 OR rid != '' OR overlaps` keeps the range query
+        // honest: a weekly master from two years ago still produces
+        // occurrences in this month, and a detached override moved out of the
+        // month still suppresses its original occurrence there. Bounded in
+        // practice — masters and detached overrides are a small fraction of
+        // rows.
         let mut sql = String::from(
             "SELECT account, json FROM calendar_events \
-             WHERE (recurring = 1 OR (start_ms < ?1 AND end_ms > ?2))",
+             WHERE (recurring = 1 OR rid != '' OR (start_ms < ?1 AND end_ms > ?2))",
         );
         if !accounts.is_empty() {
             sql.push_str(" AND account IN (");
@@ -94,9 +109,9 @@ impl CalendarStore for Db {
         }
         let refs: Vec<&dyn rusqlite::ToSql> = binds.iter().map(|b| b.as_ref()).collect();
         let rows = stmt.query_map(refs.as_slice(), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((text_column(r, 0)?, text_column(r, 1)?))
         })?;
-        Ok(rows.flatten().collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     fn put_calendar_events(&self, account: &str, rows: &[CalendarRow]) -> Result<()> {
@@ -243,10 +258,11 @@ impl CalendarStore for Db {
     }
 
     fn prune_calendar_events(&self, before_ms: i64) -> Result<usize> {
-        // Recurrence masters are never pruned by age — an old DTSTART still
-        // generates today's occurrences.
+        // Recurrence masters and detached overrides are never pruned by age —
+        // an old DTSTART still generates today's occurrences, and an override
+        // whose moved end is past can still suppress its original slot.
         Ok(self.conn().execute(
-            "DELETE FROM calendar_events WHERE recurring = 0 AND end_ms < ?1",
+            "DELETE FROM calendar_events WHERE recurring = 0 AND rid = '' AND end_ms < ?1",
             params![before_ms],
         )?)
     }
@@ -1137,6 +1153,86 @@ mod tests {
         assert_eq!(
             last_token, "t40",
             "reader's final snapshot must include page 40"
+        );
+    }
+
+    #[test]
+    fn detached_overrides_load_for_their_original_window_and_survive_pruning() {
+        let db = Db::open_memory().unwrap();
+        let master = CalendarRow {
+            uid: "weekly".into(),
+            start_ms: 1_000,
+            end_ms: 2_000,
+            recurring: true,
+            json: r#"{"uid":"weekly"}"#.into(),
+            ..Default::default()
+        };
+        let moved = CalendarRow {
+            uid: "weekly".into(),
+            recurrence_key: "20261012T090000Z".into(),
+            start_ms: 500_000,
+            end_ms: 600_000,
+            recurring: false,
+            json: r#"{"uid":"weekly","rid":"moved"}"#.into(),
+            ..Default::default()
+        };
+        let old_one_shot = CalendarRow {
+            uid: "old".into(),
+            start_ms: 1_000,
+            end_ms: 2_000,
+            json: r#"{"uid":"old"}"#.into(),
+            ..Default::default()
+        };
+        db.replace_calendar_account("acct", &[master, moved, old_one_shot])
+            .unwrap();
+
+        let loaded = db
+            .get_calendar_events(100, 200, &["acct".to_owned()])
+            .unwrap();
+        assert_eq!(
+            loaded.len(),
+            2,
+            "master and detached override load despite missing the query span"
+        );
+
+        assert_eq!(
+            db.prune_calendar_events(700_000).unwrap(),
+            1,
+            "only the finished one-shot is pruned"
+        );
+        let left = db
+            .get_calendar_events(100, 200, &["acct".to_owned()])
+            .unwrap();
+        assert_eq!(
+            left.len(),
+            2,
+            "the detached override stays for its original slot"
+        );
+    }
+
+    #[test]
+    fn get_calendar_events_keeps_readable_rows_beside_an_undecodable_one() {
+        let db = Db::open_memory().unwrap();
+        db.replace_calendar_account("acct", &[row("good"), row("bad")])
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE calendar_events SET json = X'00' \
+                 WHERE account = 'acct' AND uid = 'bad'",
+                [],
+            )
+            .unwrap();
+        let rows = db
+            .get_calendar_events(0, i64::MAX, &["acct".to_owned()])
+            .unwrap();
+        assert_eq!(rows.len(), 2, "a corrupt row must not hide readable ones");
+        assert!(
+            rows.iter().any(|(_, json)| json.contains("good")),
+            "the readable event survives: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|(_, json)| json.is_empty()),
+            "the unreadable row is still returned as undecodable JSON: {rows:?}"
         );
     }
 

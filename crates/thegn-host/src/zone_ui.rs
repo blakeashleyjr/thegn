@@ -91,11 +91,9 @@ pub(crate) fn target_for(
     })
 }
 
-/// The user's home directory, for [`target_for`]'s home refusal.
+/// The user's home directory, for `target_for`'s home refusal.
 pub(crate) fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
+    thegn_core::util::home_optional()
 }
 
 /// The picker for the active workspace's current zone.

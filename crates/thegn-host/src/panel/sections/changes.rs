@@ -616,12 +616,18 @@ fn clip_dir_left(dir: &str, name_w: usize, budget: usize) -> String {
         used += w;
         from -= 1;
     }
-    // Advance to the next '/' so we start cleanly on a component boundary.
-    let snap = dir_chars[from..]
-        .iter()
-        .position(|&c| c == '/')
-        .map(|p| from + p + 1)
-        .unwrap_or(from);
+    // Advance to the next '/' so we start cleanly on a component boundary —
+    // unless the kept suffix already starts on one (the glyph before it is a
+    // '/'), where advancing would drop a whole component that fits.
+    let snap = if from > 0 && dir_chars[from - 1] == '/' {
+        from
+    } else {
+        dir_chars[from..]
+            .iter()
+            .position(|&c| c == '/')
+            .map(|p| from + p + 1)
+            .unwrap_or(from)
+    };
     if snap >= dir_chars.len() {
         return "…/".to_string();
     }
@@ -719,6 +725,11 @@ fn hunk_preview(c: &ChangeRow, ui: &PanelUi, deep: bool, cols: usize) -> Vec<Pan
 /// indent; continuations align under the text at a 4-cell indent.
 fn wrap_preview(tok: crate::seg::Tok, mark: &str, text: &str, cols: usize) -> Vec<PanelRow> {
     let text_w = cols.saturating_sub(4).max(1);
+    // Diff text keeps its tabs; the segment sanitizer would paint each one as
+    // U+FFFD (and the width walk would count it as zero cells). Expand them to
+    // spaces first so tab-indented sources preview as indentation.
+    let expanded = expand_tabs(text);
+    let text = expanded.as_str();
     if text.is_empty() {
         return vec![PanelRow::plain(Line::segs(vec![
             sp(2),
@@ -753,6 +764,32 @@ fn wrap_preview(tok: crate::seg::Tok, mark: &str, text: &str, cols: usize) -> Ve
     rows
 }
 
+/// Tab stop width for inline diff previews.
+const PREVIEW_TAB_WIDTH: usize = 4;
+
+/// Replace each tab with spaces up to the next `PREVIEW_TAB_WIDTH` stop,
+/// measured in display cells from the start of the line.
+fn expand_tabs(text: &str) -> String {
+    if !text.contains('\t') {
+        return text.to_string();
+    }
+    // Sanitize each tab-free span first and measure the text that will
+    // actually render (joined graphemes, control replacement glyphs).
+    let mut out = String::with_capacity(text.len() + PREVIEW_TAB_WIDTH);
+    let mut col = 0usize;
+    for (i, span) in text.split('\t').enumerate() {
+        if i > 0 {
+            let pad = PREVIEW_TAB_WIDTH - col % PREVIEW_TAB_WIDTH;
+            out.extend(std::iter::repeat_n(' ', pad));
+            col += pad;
+        }
+        let shown = display_cell(span);
+        col += UnicodeWidthStr::width(shown.as_str());
+        out.push_str(&shown);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -761,6 +798,21 @@ mod tests {
     /// Concatenated text of a built seg run, for asserting on rendered content.
     fn segs_text(segs: &[Seg]) -> String {
         segs.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    #[test]
+    fn wrap_preview_tab_stops_use_rendered_width() {
+        let text_of = |rows: &[PanelRow]| match &rows[0].line {
+            Line::Segs(segs) => segs_text(segs),
+            _ => panic!("expected Segs"),
+        };
+        // Joined emoji is 2 cells: tab pads to column 4 with two spaces.
+        let rows = wrap_preview(t(), "+ ", "👩\u{200d}💻\tx", 40);
+        assert_eq!(text_of(&rows), "  + 👩\u{200d}💻  x");
+        // A control renders as a one-cell glyph: three spaces follow it.
+        let rows = wrap_preview(t(), "+ ", "\u{1b}\tx", 40);
+        let got = text_of(&rows);
+        assert!(got.ends_with("   x") && !got.ends_with("    x"), "{got:?}");
     }
 
     #[test]
@@ -846,6 +898,28 @@ mod tests {
         );
         // A wide dir that *does* fit by display width passes through unchanged.
         assert_eq!(clip_dir_left("世/", 4, 10), "世/");
+    }
+
+    #[test]
+    fn clip_dir_left_keeps_a_parent_that_fits_exactly() {
+        // dir budget = 6 - 1 = 5 cells: "…" + "bbb/" fits exactly. The suffix
+        // already starts on a component boundary, so snapping forward to the
+        // next '/' used to drop "bbb/" and show a bare "…/".
+        assert_eq!(clip_dir_left("aaa/bbb/", 1, 6), "…bbb/");
+        // Mid-component cuts still snap to the next boundary.
+        assert_eq!(clip_dir_left("aaa/bbbb/cc/", 1, 6), "…cc/");
+    }
+
+    #[test]
+    fn wrap_preview_expands_tabs_instead_of_painting_replacement_glyphs() {
+        let rows = wrap_preview(t(), "+ ", "\tif x {", 40);
+        assert_eq!(rows.len(), 1);
+        let Line::Segs(segs) = &rows[0].line else {
+            panic!("expected Segs");
+        };
+        assert_eq!(segs_text(segs), "  +     if x {");
+        assert_eq!(expand_tabs("ab\tc"), "ab  c");
+        assert_eq!(expand_tabs("你\tx"), "你  x");
     }
 
     #[test]

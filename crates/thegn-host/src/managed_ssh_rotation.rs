@@ -1214,18 +1214,42 @@ fn provider_config<'a>(
         .map(|env| &env.provider)
         .filter(|pc| pc.provider.trim().eq_ignore_ascii_case(&record.provider))
         .collect::<Vec<_>>();
-    let exact = provider_configs.iter().copied().find(|pc| {
-        let account = crate::provider_factory::managed_key_account(pc);
-        crate::provider_factory::managed_custody_account(pc) == record.account
-            || account == record.account
-            || cfg
-                .credentials
-                .ssh
-                .managed_key_scope
-                .managed_key_basename(&pc.provider, &account)
-                == filename
-    });
+    let exact = provider_configs
+        .iter()
+        .copied()
+        .filter(|pc| {
+            let account = crate::provider_factory::managed_key_account(pc);
+            crate::provider_factory::managed_custody_account(pc) == record.account
+                || account == record.account
+                || cfg
+                    .credentials
+                    .ssh
+                    .managed_key_scope
+                    .managed_key_basename(&pc.provider, &account)
+                    == filename
+        })
+        .collect::<Vec<_>>();
+    // Under the shared scope every account of a provider records custody as
+    // `shared` against `sprite_ed25519`, so several configured accounts can
+    // all "match". Running the rotation scripts with whichever came first
+    // would mutate a same-named instance in the wrong account; only one
+    // distinct credential identity is unambiguous.
+    let identities = exact
+        .iter()
+        .map(|pc| crate::provider_factory::managed_key_account(pc))
+        .collect::<BTreeSet<_>>();
+    if identities.len() > 1 {
+        bail!(
+            "managed key {} for {} instance {} matches {} configured provider accounts; refusing to guess which one owns it",
+            key_path.display(),
+            record.provider,
+            record.instance,
+            identities.len()
+        );
+    }
     exact
+        .first()
+        .copied()
         // A historic shared custody row derived its account label from the
         // basename (`shared`). Selecting by provider alone is safe only when
         // there is exactly one configured account; ambiguity must fail closed.
@@ -1294,13 +1318,22 @@ fn run_sprite_checked(
         "{operation} failed for {} (exit {}): {}",
         record.instance,
         output.status.code().unwrap_or(255),
-        combined
-            .lines()
-            .rev()
-            .take(3)
-            .collect::<Vec<_>>()
-            .join(" | ")
+        remote_output_tail(&combined)
     )
+}
+
+/// The last few lines of remote command output for an error message. The
+/// remote side is untrusted: terminal controls and bidi/invisible formatting
+/// are neutralized so a hostile instance cannot rewrite the operator's
+/// terminal through a rotation error.
+fn remote_output_tail(output: &str) -> String {
+    output
+        .lines()
+        .rev()
+        .take(3)
+        .map(|line| thegn_core::terminal_text::display_text(line).into_owned())
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 fn run_checked(
@@ -1318,7 +1351,7 @@ fn run_checked(
     } else {
         bail!(
             "{operation} failed for {instance} (exit {code}): {}",
-            output.lines().rev().take(3).collect::<Vec<_>>().join(" | ")
+            remote_output_tail(&output)
         )
     }
 }
@@ -1363,7 +1396,14 @@ pub(crate) fn authorize_script(public_key: &str, key_id: &(String, String)) -> R
         key_id,
         "{ if (key_matches()) found = 1 } END { if (found) exit 0; exit 1 }",
     );
-    let key = thegn_core::util::sh_quote(public_key.trim());
+    let public_key = public_key.trim();
+    // `key_id` validates only the type and body; a control character (above
+    // all a newline) in the comment would append extra, unvalidated
+    // `authorized_keys` lines before the post-state check could object.
+    if public_key.chars().any(|ch| ch.is_control() && ch != '\t') {
+        bail!("public key contains a control character");
+    }
+    let key = thegn_core::util::sh_quote(public_key);
     Ok(format!(
         "set -eu\n\
          mkdir -p \"$HOME/.ssh\"\n\
@@ -1611,6 +1651,68 @@ mod tests {
         let record = custody_record("instance-a", None);
 
         assert!(provider_config(&cfg, &record, Path::new("/keys/managed")).is_err());
+    }
+
+    fn shared_scope_config(accounts: &[(&str, &str)]) -> Config {
+        let mut cfg = Config::default();
+        cfg.credentials.ssh.managed_key_scope = thegn_core::config::ManagedKeyScope::Shared;
+        for (env_name, token_ref) in accounts {
+            cfg.env.insert(
+                (*env_name).into(),
+                thegn_core::config::EnvConfig {
+                    provider: thegn_core::config::EnvProviderConfig {
+                        provider: "fly".into(),
+                        api_key_env: (*token_ref).into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+        cfg
+    }
+
+    fn shared_custody_record() -> AuthorizedKeyRecord {
+        AuthorizedKeyRecord {
+            provider: "fly".to_string(),
+            account: "shared".to_string(),
+            key_path: PathBuf::from("/keys/sprite_ed25519"),
+            ..custody_record("same-name", None)
+        }
+    }
+
+    #[test]
+    fn shared_scope_row_with_two_configured_accounts_fails_closed() {
+        let cfg = shared_scope_config(&[("work", "FLY_TOKEN_WORK"), ("home", "FLY_TOKEN_HOME")]);
+        let record = shared_custody_record();
+        let Err(error) = provider_config(&cfg, &record, &record.key_path) else {
+            panic!("two distinct accounts must not be resolved by config order");
+        };
+        assert!(
+            format!("{error:#}").contains("refusing to guess"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn shared_scope_row_resolves_when_every_match_is_one_account() {
+        let cfg = shared_scope_config(&[("dev", "FLY_TOKEN"), ("prod", "FLY_TOKEN")]);
+        let record = shared_custody_record();
+        let pc = provider_config(&cfg, &record, &record.key_path).unwrap();
+        assert_eq!(pc.api_key_env, "FLY_TOKEN");
+    }
+
+    #[test]
+    fn remote_error_tail_neutralizes_terminal_controls() {
+        let tail = remote_output_tail("ok\n\u{1b}]52;c;cHduZWQ=\u{7}\n\u{1b}[2Jgone\u{202e}");
+        assert!(
+            !tail
+                .chars()
+                .any(thegn_core::terminal_text::is_terminal_sensitive),
+            "{tail:?}"
+        );
+        assert!(tail.contains("[2Jgone"), "{tail:?}");
+        assert_eq!(tail.matches(" | ").count(), 2, "{tail:?}");
     }
 
     fn custody_record(instance: &str, recovery: Option<RotationRecovery>) -> AuthorizedKeyRecord {
@@ -1991,6 +2093,16 @@ mod tests {
             std::fs::read_to_string(path).unwrap(),
             "# ssh-ed25519 AAAATARGET old-comment\nssh-ed25519 AAAATARGET new-comment\n"
         );
+    }
+
+    #[test]
+    fn authorize_refuses_a_public_key_that_smuggles_extra_lines() {
+        let public =
+            "ssh-ed25519 AAAATARGET rotation@test\ncommand=\"sh\" ssh-ed25519 AAAAEVIL injected";
+        let id = key_id(public).unwrap();
+        assert!(authorize_script(public, &id).is_err());
+        assert!(authorize_script("ssh-ed25519 AAAATARGET a\rb", &id).is_err());
+        assert!(authorize_script("ssh-ed25519 AAAATARGET rotation@test\n", &id).is_ok());
     }
 
     #[test]

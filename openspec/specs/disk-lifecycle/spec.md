@@ -58,6 +58,18 @@ SHALL read `$THEGN_WORKTREE` as an OS path so non-UTF-8 paths remain protected.
 - **WHEN** `idle_clean_days` is 0
 - **THEN** no worktree is reclaimed on idleness however old it is
 
+#### Scenario: Checkout contents cannot steer a reclaim
+
+- **WHEN** a checkout commits a `.cargo/config.toml` naming a `target-dir`
+  elsewhere or a `rustc-wrapper`, a `rust-toolchain.toml` naming a toolchain
+  `path`, or a `target` symlink pointing outside the checkout
+- **THEN** for an unchanged checkout path, reclaiming runs no program from the
+  checkout and deletes only its `target/` directory: `cargo clean` runs from
+  the filesystem root with absolute `--manifest-path` and `--target-dir`
+  arguments, and a symlinked `target` is left alone
+- **AND** concurrent replacement of the checkout pathname is not covered by
+  this guarantee; reclamation currently uses pathname checks and deletion
+
 ### Requirement: Disk pressure evicts least-recently-used build artifacts
 
 When `[disk] reclaim_on_low_disk` is enabled and free space on the worktrees'
@@ -228,9 +240,16 @@ be removed whole only on that proof. The proof is an owner marker
 names a registered worktree, whose creator path no longer exists while its
 parent directory does, and whose last use is outside the recent-activity window,
 on a lane that holds no `.git`, `Cargo.toml`, `src/` or `.rs` file and no held
-Cargo lock. Shared build targets created for a worktree SHALL carry
-an atomically written owner marker naming that worktree before Cargo receives
-the target path. Cargo build locks SHALL be held across each removal, and a
+Cargo lock. An owner marker SHALL be a regular file no larger than 512 KiB
+(524288 bytes), including its JSON body and trailing newline. The reader SHALL
+open the marker without following symlinks and read the checked regular-file
+descriptor, refusing oversized, symlinked, or other non-regular markers as
+ownership proof; such a marker SHALL leave its lane `unknown` and kept. The
+writer SHALL refuse to publish a marker whose final serialized bytes exceed
+that limit, leaving any existing marker unchanged. Shared build targets created
+for a worktree SHALL carry an atomically written owner marker naming that
+worktree before Cargo receives the target path. Cargo build locks SHALL be held
+across each removal, and a
 failed or partial removal SHALL make the command exit non-zero.
 Rebuild-cost measurement is a manual operator step. The selected checkout, other lanes, ordinary `target/` output, and lane
 evidence outside the removed output MUST remain untouched. The apply report
@@ -251,11 +270,19 @@ recovered bytes.
 
 #### Scenario: A bare target lane's owner is gone
 
-- **WHEN** a bare Cargo target lane carries an owner marker naming a registered
-  worktree whose path no longer exists, unused for longer than the
-  recent-activity window, holding no sources and no held Cargo lock
+- **WHEN** a bare Cargo target lane carries a regular-file owner marker within
+  the size limit naming a registered worktree whose path no longer exists,
+  unused for longer than the recent-activity window, holding no sources and no
+  held Cargo lock
 - **THEN** the inventory reports it `eligible` and apply removes the lane
   directory whole; without that proof it is reported `unknown` and kept
+
+#### Scenario: A bare target lane's marker cannot be read safely
+
+- **WHEN** a bare Cargo target lane's owner marker is a symlink, not a regular
+  file, or larger than the marker size limit
+- **THEN** the lane is reported `unknown` and kept even when the marker's fields
+  would otherwise qualify
 
 #### Scenario: Ownership changes after report
 
@@ -266,8 +293,9 @@ recovered bytes.
 #### Scenario: A shared build target records its creating worktree
 
 - **WHEN** thegn prepares a per-worktree shared Cargo target directory
-- **THEN** the directory has a valid atomic owner marker naming the worktree,
-  and `thegn wt disk --lanes` verifies that owner before considering reclaim
+- **THEN** the directory has a valid atomic owner marker naming the worktree
+  within the size limit, and `thegn wt disk --lanes` verifies that owner before
+  considering reclaim
 
 #### Scenario: Cleanup partially succeeds
 

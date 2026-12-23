@@ -1372,7 +1372,7 @@ pub(crate) fn spawn_reminder_check_with_generation(
                         // work may finish, but replaced schedules never raise
                         // stale reminders.
                         if crate::hydrate_schedule::generation_is_current(generation.as_ref()) {
-                            crate::handlers::calendar::raise_reminder(r, &waker);
+                            crate::handlers::calendar::raise_reminder(&db, r, &waker);
                         }
                     }
                     if due.unsupported_leads > 0 {
@@ -1429,7 +1429,7 @@ impl Drop for ReminderAck {
 }
 
 fn reminders_configured(cfg: &CalendarConfig) -> bool {
-    cfg.reminders_enabled && !cfg.active_accounts().is_empty()
+    cfg.reminders_enabled && cfg.has_active_accounts()
 }
 
 /// Due reminders from one evaluation, plus how many cached rows were unreadable.

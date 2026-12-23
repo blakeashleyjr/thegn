@@ -546,11 +546,11 @@ fn render_sprites(usage: &[SpritesUsage]) -> String {
         for line in table(&rows).lines() {
             out.push(format!("  {line}"));
         }
-        let unreported: Vec<&str> = env
+        let unreported: Vec<String> = env
             .rows
             .iter()
             .filter(|row| !row.reported && !row.unavailable && row.error.is_none())
-            .map(|row| row.name.as_str())
+            .map(|row| sanitize_text(&row.name, usize::MAX))
             .collect();
         if !unreported.is_empty() {
             out.push(format!(
@@ -558,11 +558,11 @@ fn render_sprites(usage: &[SpritesUsage]) -> String {
                 unreported.join(", ")
             ));
         }
-        let pending: Vec<&str> = env
+        let pending: Vec<String> = env
             .rows
             .iter()
             .filter(|row| usage_is_pending(row.recent, row.reported, row.cpu_hours, row.gb_hours))
-            .map(|row| row.name.as_str())
+            .map(|row| sanitize_text(&row.name, usize::MAX))
             .collect();
         if !pending.is_empty() {
             out.push(format!(
@@ -574,7 +574,7 @@ fn render_sprites(usage: &[SpritesUsage]) -> String {
             if let Some(error) = &row.error {
                 out.push(format!(
                     "  usage error: {}: {}",
-                    row.name,
+                    sanitize_text(&row.name, usize::MAX),
                     sanitize_text(error, 256)
                 ));
             }
@@ -1708,6 +1708,37 @@ mod tests {
             !text.contains('\u{1b}') && !text.contains('\u{7}'),
             "{text:?}"
         );
+    }
+
+    #[test]
+    fn sprites_cost_notes_strip_terminal_controls_from_row_names() {
+        let mut usage = sprites_fixture();
+        let unreported = sprites_row(
+            "tg-unreported\u{1b}[31m",
+            "ready",
+            &zero_reading(false),
+            None,
+            false,
+        );
+        let pending = sprites_row(
+            "tg-pending\u{202e}",
+            "ready",
+            &zero_reading(true),
+            None,
+            true,
+        );
+        let mut failed = sprites_row("tg-failed\u{7}", "ready", &zero_reading(false), None, false);
+        failed.error = Some("HTTP 502: \u{1b}]0;owned\u{7}".into());
+        usage[0].rows.extend([unreported, pending, failed]);
+
+        let text = render_sprites(&usage);
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{7}') && !text.contains('\u{202e}'),
+            "{text:?}"
+        );
+        assert!(text.contains("no usage reported yet: tg-unreported\u{fffd}[31m"));
+        assert!(text.contains("usage not recorded yet: tg-pending\u{fffd}"));
+        assert!(text.contains("usage error: tg-failed\u{fffd}: HTTP 502:"));
     }
 
     #[test]

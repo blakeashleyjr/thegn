@@ -72,12 +72,37 @@ The lifecycle record SHALL be persisted in a process-shared SQLite store, and
 its active attempt identity SHALL be persisted with the exact image key. A
 completion or failure from any process SHALL update the record only while that
 attempt remains active. Storage calls SHALL run outside the host event loop.
+The store SHALL create a missing database file exclusively with owner-only
+permissions before SQLite opens it, and SHALL verify that an existing database
+is a regular file owned by the current user with a single hard link and repair
+its permissions to owner-only before use. It SHALL refuse to open a store
+whose parent directory is not trusted (owned by the current user and, on
+platforms with Unix mode bits, not group/other writable), or whose path is a
+symlink, non-regular file, foreign-owned file or a file with additional hard
+links, and SHALL fail the open operation if owner-only permissions cannot be
+established.
 
 #### Scenario: Independent handles observe a started and completed bake
 
 - **WHEN** one handle begins and completes a bake for a target
 - **THEN** another handle opened on the same store observes `baking` and then
   `current` for that exact image key
+
+#### Scenario: The store creates and reopens an owner-only database
+
+- **WHEN** a builder image store is created in a trusted directory and later
+  reopened
+- **THEN** the database file is created owner-only before SQLite opens it, and
+  reopening repairs an existing owner-accessible file to owner-only permissions
+  before use
+
+#### Scenario: The store refuses an unsafe or unverifiable path
+
+- **WHEN** the store path is a symlink, a hard-linked alias, a non-regular
+  file, lies in an untrusted directory, or its owner-only permissions cannot
+  be established
+- **THEN** opening the store fails without changing permissions on a linked
+  target or using the database
 
 #### Scenario: A failed refresh retains the last successful image key
 

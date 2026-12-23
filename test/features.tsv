@@ -8,6 +8,7 @@ daemon	notifications.v1
 daemon	calendar.v1
 daemon	pipeline.v1
 daemon	shares.v1
+daemon	plugins.v1
 daemon	git-index.v1
 daemon	git-discard.v1
 daemon	ci-control.v1

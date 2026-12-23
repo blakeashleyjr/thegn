@@ -154,18 +154,13 @@ pub fn rate_for(
                 && usable(row.usd_per_hour)
         })
     };
-    if let Some(size) = size {
-        if let Some(region) = region
-            && let Some(row) = find(size, Some(region))
-        {
-            return Some(bundled_rate(row));
-        }
-        if let Some(row) = find(size, None) {
-            return Some(bundled_rate(row));
-        }
-        return None;
+    let want_size = size.unwrap_or("");
+    if let Some(region) = region
+        && let Some(row) = find(want_size, Some(region))
+    {
+        return Some(bundled_rate(row));
     }
-    find("", None).map(bundled_rate)
+    find(want_size, None).map(bundled_rate)
 }
 
 /// Cost of running at `rate` from `created_ms` to `now_ms` (0 for skew,
@@ -177,7 +172,7 @@ pub fn accrued_usd(rate_usd_per_hour: f64, created_ms: i64, now_ms: i64) -> f64 
 
 /// Start of the UTC day containing `now_ms`, in epoch ms.
 pub fn utc_day_start_ms(now_ms: i64) -> i64 {
-    now_ms - now_ms.rem_euclid(86_400_000)
+    now_ms.saturating_sub(now_ms.rem_euclid(86_400_000))
 }
 
 /// Start of the UTC month containing `now_ms`, in epoch ms.
@@ -347,13 +342,22 @@ pub fn mark_unrecorded(view: &mut FleetView, ours: impl Fn(&FleetRow) -> Option<
     view.unrecorded = view.rows.iter().filter(|row| row.unrecorded).count();
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Direct [`FleetRow`] accesses made by [`join`] while binding records
+    /// (test-only): a linear scan would count one visit per candidate row.
+    static BIND_ROW_ACCESSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Reconcile inventories with recorded bindings. Two envs sharing one account
 /// may list the same sandbox: the first listing wins. A recorded id binds by
 /// `(provider, id)` regardless of env; it is *missing* only when its own env's
 /// inventory was complete and no env listed it.
 pub fn join(inventory: Vec<EnvInventory>, recorded: Vec<RecordedSandbox>) -> FleetView {
     let mut view = FleetView::default();
-    let mut seen = BTreeSet::new();
+    // `(provider, id)` → index into `view.rows`: dedupes listings and binds
+    // records in O(log n) each instead of a linear scan per record.
+    let mut index: BTreeMap<(String, String), usize> = BTreeMap::new();
     let mut complete_envs = BTreeSet::new();
     for env in inventory {
         match &env.completeness {
@@ -368,8 +372,11 @@ pub fn join(inventory: Vec<EnvInventory>, recorded: Vec<RecordedSandbox>) -> Fle
             }
         }
         for row in env.rows {
-            if !seen.insert((row.provider.clone(), row.id.clone())) {
-                continue;
+            match index.entry((row.provider.clone(), row.id.clone())) {
+                std::collections::btree_map::Entry::Occupied(_) => continue,
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(view.rows.len());
+                }
             }
             view.rows.push(FleetRow {
                 provider: row.provider,
@@ -386,10 +393,13 @@ pub fn join(inventory: Vec<EnvInventory>, recorded: Vec<RecordedSandbox>) -> Fle
         }
     }
     for rec in recorded {
-        match view
-            .rows
-            .iter_mut()
-            .find(|row| row.provider == rec.provider && row.id == rec.id)
+        match index
+            .get(&(rec.provider.clone(), rec.id.clone()))
+            .and_then(|&i| {
+                #[cfg(test)]
+                BIND_ROW_ACCESSES.with(|accesses| accesses.set(accesses.get() + 1));
+                view.rows.get_mut(i)
+            })
         {
             Some(row) => {
                 if row.worktree.is_none() {
@@ -415,6 +425,9 @@ pub fn is_stopped_state(state: Option<&str>) -> bool {
                 | "failed"
                 | "aborted"
                 | "suspended"
+                | "suspend"
+                | "paused"
+                | "errored"
                 | "destroyed"
                 | "destroying"
                 | "off"
@@ -611,12 +624,15 @@ fn reaches(hourly: f64, limit: f64) -> bool {
     limit_set(limit) && hourly + BUDGET_EPSILON >= limit
 }
 
-/// A provider's estimated burn (an unlisted or unpriced provider burns 0).
+/// A provider's estimated burn (an unlisted or unpriced provider burns 0;
+/// NaN is treated as unpriced). A sum of rates that overflowed to `+inf` is
+/// the largest burn there is, so it is kept and reaches every set limit: it
+/// must never read as no burn and slip past `max_hourly`.
 fn provider_hourly(cost: &FleetCost, provider: &str) -> f64 {
     cost.per_provider_hourly
         .get(provider)
         .copied()
-        .filter(|h| h.is_finite())
+        .filter(|h| h.is_finite() || *h == f64::INFINITY)
         .unwrap_or(0.0)
 }
 
@@ -827,6 +843,35 @@ mod tests {
     }
 
     #[test]
+    fn region_specific_flat_rate_applies_when_size_is_absent() {
+        let bundled_rows = &[
+            PriceRow {
+                provider: "p",
+                size: "",
+                region: None,
+                usd_per_hour: 0.5,
+                source: "x",
+            },
+            PriceRow {
+                provider: "p",
+                size: "",
+                region: Some("r"),
+                usd_per_hour: 0.75,
+                source: "x",
+            },
+        ];
+        let none = BTreeMap::new();
+        assert_eq!(
+            rate_for(bundled_rows, &none, "p", None, Some("r")),
+            bundled(0.75)
+        );
+        assert_eq!(
+            rate_for(bundled_rows, &none, "p", None, Some("other")),
+            bundled(0.5)
+        );
+    }
+
+    #[test]
     fn unusable_rates_are_unpriced() {
         let bad: BTreeMap<String, f64> =
             [("q".to_string(), -1.0), ("q:s".to_string(), f64::INFINITY)]
@@ -1020,6 +1065,14 @@ mod tests {
     }
 
     #[test]
+    fn extreme_negative_timestamps_do_not_overflow_day_or_month_start() {
+        assert_eq!(utc_day_start_ms(i64::MIN), i64::MIN);
+        assert_eq!(utc_month_start_ms(i64::MIN), i64::MIN);
+        assert!(close(today_usd(1.0, None, i64::MIN), 0.0));
+        assert!(close(month_to_date_usd(1.0, None, i64::MIN), 0.0));
+    }
+
+    #[test]
     fn accrual_across_a_month_boundary() {
         let created = ms("2026-10-31T22:00:00Z");
         let now = ms("2026-11-01T02:00:00Z");
@@ -1123,6 +1176,61 @@ mod tests {
         );
     }
 
+    /// HUNT2-perf-core-76: `join` binds records through a `(provider, id)`
+    /// index instead of scanning every row per record. Pins the semantics
+    /// the index must keep on a large fleet: binding by provider *and* id
+    /// (the same id under another provider is a different sandbox), first
+    /// record wins, listing order kept, and unbound rows stay orphans. Also
+    /// pins the work bound: each binding takes at most one direct row access
+    /// (a scan over 4,000 rows would visit millions of candidates).
+    #[test]
+    fn join_indexes_records_by_provider_and_id_on_a_large_fleet() {
+        const N: usize = 4_000;
+        let mut rows: Vec<SandboxRow> = (0..N).map(|i| sandbox("a", &format!("m{i}"))).collect();
+        // A same-id row from another provider must not absorb fly records.
+        rows.push(SandboxRow {
+            provider: "vercel".into(),
+            ..sandbox("a", "m0")
+        });
+        let inventory = vec![EnvInventory {
+            env: "a".into(),
+            provider: "fly".into(),
+            completeness: Completeness::Complete,
+            rows,
+        }];
+        // Bind every even row, in reverse order, then a second (losing)
+        // record for row 0 and one for a sandbox nobody listed.
+        let mut records: Vec<RecordedSandbox> = (0..N)
+            .rev()
+            .filter(|i| i.is_multiple_of(2))
+            .map(|i| recorded(&format!("/wt/{i}"), "a", &format!("m{i}")))
+            .collect();
+        records.push(recorded("/wt/late", "a", "m0"));
+        records.push(recorded("/wt/gone", "a", "absent"));
+        BIND_ROW_ACCESSES.with(|accesses| accesses.set(0));
+        let view = join(inventory, records);
+        let row_accesses = BIND_ROW_ACCESSES.with(|accesses| accesses.get());
+        assert_eq!(
+            row_accesses,
+            N / 2 + 1,
+            "each binding takes one direct row access instead of scanning candidates"
+        );
+        assert_eq!(view.rows.len(), N + 1);
+        for (i, row) in view.rows.iter().take(N).enumerate() {
+            assert_eq!(row.id, format!("m{i}"), "listing order kept");
+            let want = i.is_multiple_of(2).then(|| format!("/wt/{i}"));
+            assert_eq!(row.worktree, want, "row {i}");
+        }
+        let other = &view.rows[N];
+        assert_eq!(
+            (other.provider.as_str(), other.id.as_str()),
+            ("vercel", "m0")
+        );
+        assert!(other.is_orphan(), "another provider's id is not bound");
+        assert_eq!(view.orphans, N / 2 + 1);
+        assert_eq!(view.missing, vec![recorded("/wt/gone", "a", "absent")]);
+    }
+
     #[test]
     fn split_down_moves_only_unprovisioned_missing() {
         let mut view = FleetView {
@@ -1208,11 +1316,35 @@ mod tests {
     fn stopped_states() {
         assert!(is_stopped_state(Some(" Stopped ")));
         assert!(is_stopped_state(Some("suspended")));
+        assert!(is_stopped_state(Some("suspend")));
+        assert!(is_stopped_state(Some("paused")));
+        assert!(is_stopped_state(Some("errored")));
         assert!(is_stopped_state(Some("warm")));
         assert!(is_stopped_state(Some("COLD")));
         assert!(!is_stopped_state(Some("started")));
         assert!(!is_stopped_state(None));
         assert!(!is_stopped_state(Some("stopping")));
+    }
+
+    #[test]
+    fn machine0_paused_suspend_and_errored_vms_do_not_burn() {
+        let overrides: BTreeMap<String, f64> =
+            [("machine0".to_string(), 0.5)].into_iter().collect();
+        let view = FleetView {
+            rows: ["paused", "suspend", "errored"]
+                .into_iter()
+                .map(|state| FleetRow {
+                    provider: "machine0".into(),
+                    id: state.into(),
+                    size: Some("small".into()),
+                    state: Some(state.into()),
+                    ..FleetRow::default()
+                })
+                .collect(),
+            ..FleetView::default()
+        };
+        let cost = fleet_cost(&view, BUNDLED_PRICES, &overrides, 3_600_000);
+        assert!(close(cost.total_hourly, 0.0), "{}", cost.total_hourly);
     }
 
     /// Vercel reports an ended sandbox as `failed` or `aborted` (the provider
@@ -1485,5 +1617,38 @@ mod tests {
                 .unwrap_err()
                 .contains("$3.20/h")
         );
+    }
+
+    /// HUNT2-sec-core-76: a provider burn that overflowed to `+inf` (huge
+    /// summed rates, or Sprites usage readings from the network) used to be
+    /// filtered to 0, so `admit_new` admitted a new sandbox and
+    /// `apply_budgets` reported no breach. It must fail closed.
+    #[test]
+    fn overflowed_burn_fails_closed_against_budget() {
+        let b = budgets(&[("fly", 1.0, 3.0)]);
+        let cost = burn(&[("fly", f64::INFINITY)]);
+        assert!(admit_new(&cost, "fly", &b).is_err());
+        let mut cost = cost;
+        apply_budgets(&mut cost, &b);
+        assert_eq!(
+            cost.budget
+                .first()
+                .map(|breach| (breach.level, breach.limit)),
+            Some((BudgetLevel::Max, 3.0))
+        );
+
+        // End to end: finite usage readings whose spend overflows.
+        let view = FleetView::default();
+        let mut cost = fleet_cost(&view, BUNDLED_PRICES, &BTreeMap::new(), 0);
+        let huge = SpritesAccountUsage {
+            recent_cpu_hours: f64::MAX,
+            recent_gb_hours: f64::MAX,
+            recent_window_hours: 1e-300,
+            ..SpritesAccountUsage::default()
+        };
+        apply_sprites_usage(&mut cost, &view, &[huge]);
+        assert_eq!(cost.per_provider_hourly["sprites"], f64::INFINITY);
+        let sprites = budgets(&[("sprites", 0.0, 5.0)]);
+        assert!(admit_new(&cost, "sprites", &sprites).is_err());
     }
 }

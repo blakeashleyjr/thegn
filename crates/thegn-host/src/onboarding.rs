@@ -754,6 +754,22 @@ impl OnboardingWizard {
         } else {
             self.issue_name.trim().to_string()
         };
+        // Only the provider's visible fields are committed: a value typed under
+        // another provider stays in its (now hidden) field and must not leak
+        // into this account (a Linear key stored on a GitHub account, a Jira
+        // URL on a Linear one).
+        let (uses_token, uses_team, uses_jira) = match provider.as_str() {
+            "linear" => (true, true, false),
+            "jira" => (true, false, true),
+            _ => (false, false, false),
+        };
+        let field = |used: bool, value: &str| {
+            if used {
+                value.trim().to_string()
+            } else {
+                String::new()
+            }
+        };
         let mut writes = Vec::new();
         // First explicit add while a legacy provider exists: materialize the
         // legacy accounts so switching to explicit mode doesn't drop them.
@@ -764,13 +780,13 @@ impl OnboardingWizard {
         writes.push(WriteOp::UpsertIssueAccount {
             name: name.clone(),
             provider: provider.clone(),
-            token: self.issues_token.trim().to_string(),
+            token: field(uses_token, &self.issues_token),
             token_is_ref: false,
-            team_id: self.linear_team.trim().to_string(),
+            team_id: field(uses_team, &self.linear_team),
             workspace_slug: String::new(),
-            base_url: self.jira_url.trim().to_string(),
-            email: self.jira_email.trim().to_string(),
-            project_key: self.jira_project.trim().to_string(),
+            base_url: field(uses_jira, &self.jira_url),
+            email: field(uses_jira, &self.jira_email),
+            project_key: field(uses_jira, &self.jira_project),
         });
         if !self.issue_accounts.iter().any(|(n, _)| *n == name) {
             self.issue_accounts.push((name, provider));
@@ -796,11 +812,22 @@ impl OnboardingWizard {
         }
         let name = self.forge_name.trim().to_string();
         let kind = self.forge_kind().to_string();
+        // github.com hides host + token (`fields`): a value typed under another
+        // kind before cycling back to github must not point the entry at that
+        // host or store that token.
+        let (host, token) = if kind == "github" {
+            (String::new(), String::new())
+        } else {
+            (
+                self.forge_host.trim().to_string(),
+                self.forge_token.trim().to_string(),
+            )
+        };
         let op = WriteOp::UpsertForge {
             name: name.clone(),
             kind: kind.clone(),
-            host: self.forge_host.trim().to_string(),
-            token: self.forge_token.trim().to_string(),
+            host,
+            token,
             token_is_ref: false,
         };
         if !self.forges.iter().any(|(n, _)| *n == name) {
@@ -885,7 +912,12 @@ impl OnboardingWizard {
                     self.forge_account_actions().len(),
                 )
             }
-            Field::IssuesProvider => self.issues_sel = wrap(self.issues_sel, ISSUE_PROVIDERS.len()),
+            Field::IssuesProvider => {
+                self.issues_sel = wrap(self.issues_sel, ISSUE_PROVIDERS.len());
+                // The masked token is shared by every provider: never carry
+                // one provider's credential into another's account.
+                self.issues_token.clear();
+            }
             Field::IssuesAction => {
                 self.issues_action = wrap(self.issues_action, self.issues_actions().len())
             }
@@ -1815,6 +1847,135 @@ mod tests {
             o => panic!("expected Do, got {o:?}"),
         }
         assert_eq!(w.forges.len(), 1);
+    }
+
+    #[test]
+    fn forge_github_kind_drops_host_and_token_typed_under_another_kind() {
+        let mut w = wiz();
+        goto(&mut w, Step::Forge);
+        w.move_focus(1);
+        typ(&mut w, "corp");
+        w.move_focus(1); // → kind
+        w.handle_key(&KeyCode::RightArrow, NONE); // github → ghe
+        w.move_focus(1); // → host
+        typ(&mut w, "git.example.com");
+        w.move_focus(1); // → token
+        typ(&mut w, "ghe_SECRET");
+        w.move_focus(-2); // → kind
+        assert_eq!(w.focus, Field::ForgeKind);
+        w.handle_key(&KeyCode::LeftArrow, NONE); // ghe → github: host/token hidden
+        assert_eq!(w.forge_kind(), "github");
+        assert!(!w.fields().contains(&Field::ForgeHost));
+        while w.focus != Field::ForgeAccountAction {
+            w.move_focus(1);
+        }
+        match enter(&mut w) {
+            Outcome::Do(e) => assert_eq!(
+                e.writes,
+                vec![WriteOp::UpsertForge {
+                    name: "corp".into(),
+                    kind: "github".into(),
+                    host: String::new(),
+                    token: String::new(),
+                    token_is_ref: false,
+                }]
+            ),
+            o => panic!("expected Do, got {o:?}"),
+        }
+    }
+
+    #[test]
+    fn issue_account_drops_fields_typed_under_another_provider() {
+        let mut w = wiz();
+        goto(&mut w, Step::Issues);
+        // none → github → linear → jira: fill every jira field.
+        for _ in 0..3 {
+            w.handle_key(&KeyCode::RightArrow, NONE);
+        }
+        assert_eq!(w.issues_provider(), "jira");
+        w.move_focus(2); // → token
+        typ(&mut w, "jira_SECRET");
+        w.move_focus(1);
+        typ(&mut w, "https://you.atlassian.net");
+        w.move_focus(1);
+        typ(&mut w, "me@example.com");
+        w.move_focus(1);
+        typ(&mut w, "PROJ");
+        // Back to the provider row and over to github: those rows are hidden.
+        w.move_focus(-10);
+        w.handle_key(&KeyCode::LeftArrow, NONE); // jira → linear
+        w.handle_key(&KeyCode::LeftArrow, NONE); // linear → github
+        assert_eq!(w.issues_provider(), "github");
+        while w.focus != Field::IssuesAction {
+            w.move_focus(1);
+        }
+        let Outcome::Do(e) = enter(&mut w) else {
+            panic!("expected Do");
+        };
+        assert_eq!(
+            e.writes,
+            vec![WriteOp::UpsertIssueAccount {
+                name: "github-1".into(),
+                provider: "github".into(),
+                token: String::new(),
+                token_is_ref: false,
+                team_id: String::new(),
+                workspace_slug: String::new(),
+                base_url: String::new(),
+                email: String::new(),
+                project_key: String::new(),
+            }]
+        );
+
+        // Linear keeps its own key and team but not the jira-only fields.
+        let mut w = wiz();
+        goto(&mut w, Step::Issues);
+        for _ in 0..3 {
+            w.handle_key(&KeyCode::RightArrow, NONE); // → jira
+        }
+        w.move_focus(3); // → base url
+        typ(&mut w, "https://you.atlassian.net");
+        w.move_focus(-10);
+        w.handle_key(&KeyCode::LeftArrow, NONE); // jira → linear
+        w.move_focus(2); // → token
+        typ(&mut w, "lin_SECRET");
+        w.move_focus(1);
+        typ(&mut w, "TEAM");
+        w.move_focus(1); // → action
+        let Outcome::Do(e) = enter(&mut w) else {
+            panic!("expected Do");
+        };
+        assert!(
+            matches!(
+                e.writes.as_slice(),
+                [WriteOp::UpsertIssueAccount { provider, token, team_id, base_url, .. }]
+                    if provider == "linear" && token == "lin_SECRET"
+                        && team_id == "TEAM" && base_url.is_empty()
+            ),
+            "{:?}",
+            e.writes
+        );
+    }
+
+    #[test]
+    fn issue_token_does_not_cross_providers() {
+        for (from, to) in [(3usize, 2usize), (2, 3)] {
+            // from/to are provider indexes: 2 = linear, 3 = jira.
+            let mut w = wiz();
+            goto(&mut w, Step::Issues);
+            for _ in 0..from {
+                w.handle_key(&KeyCode::RightArrow, NONE);
+            }
+            w.move_focus(2); // → token
+            typ(&mut w, "SECRET");
+            w.move_focus(-10);
+            let back = if to > from { KeyCode::RightArrow } else { KeyCode::LeftArrow };
+            w.handle_key(&back, NONE);
+            assert_eq!(w.issues_sel, to);
+            assert!(w.issues_token.is_empty());
+            assert!(!w.issue_draft_has_content());
+            assert_eq!(w.issues_actions(), vec!["continue"]);
+        }
     }
 
     #[test]

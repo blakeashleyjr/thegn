@@ -217,7 +217,11 @@ unopenable paths are ignored.
 
 `thegn logs tail` replaces terminal control and formatting characters in each
 log line, while `thegn logs tail --json` escapes them, so hostile log messages
-cannot drive your terminal.
+cannot drive your terminal. `thegn logs` reads only a regular file at the log
+path and refuses a symlink at that leaf (parent directories may be symlinked);
+a FIFO, device, directory or leaf symlink there is reported as unreadable
+instead of blocking or reading another file. A dangling leaf symlink is
+refused rather than treated as a missing log.
 
 `thegn logs tail --run <id>` looks up that process run id in either plain-text
 Brand log file, `thegn.log` or `thegn-daemon.log`, and merges matches by

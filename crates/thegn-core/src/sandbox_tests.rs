@@ -891,6 +891,14 @@ fn oci_prefix_injects_remote_daemon_connection() {
     let mut b = spec(Backend::Bwrap);
     b.oci_host = Some("workbox".into());
     assert_eq!(oci_prefix(&b), vec!["bwrap"]);
+
+    // Engines with no podman/docker connection flag ignore oci_host rather
+    // than emitting an unknown option on every command.
+    for backend in [Backend::Apple, Backend::Wsl, Backend::Smol] {
+        let mut s = spec(backend);
+        s.oci_host = Some("workbox".into());
+        assert_eq!(oci_prefix(&s), vec![backend.binary().to_string()]);
+    }
 }
 
 #[test]
@@ -2332,6 +2340,46 @@ fn systemd_readonly_pin_overrides_nested_writable_agent_config_carve() {
         props
             .iter()
             .any(|p| p == "ReadOnlyPaths=/home/user/.claude/settings.json")
+    );
+}
+
+#[test]
+fn systemd_carveout_snapshot_pin_stays_read_only_beside_writable_state() {
+    let mut s = spec(Backend::Systemd);
+    s.read_only_root = true;
+    s.mounts.clear();
+    let carveouts = [
+        Mount {
+            host: "/home/user/.codex/shell_snapshots".into(),
+            dest: "/home/user/.codex/shell_snapshots".into(),
+            ro: true,
+            cache: false,
+        },
+        Mount {
+            host: "/home/user/.codex/sessions".into(),
+            dest: "/home/user/.codex/sessions".into(),
+            ro: false,
+            cache: false,
+        },
+    ];
+    let props = systemd_mount_props_with_carveouts(&s, &carveouts).unwrap();
+    assert!(
+        props
+            .iter()
+            .any(|p| p == "ReadOnlyPaths=/home/user/.codex/shell_snapshots"),
+        "{props:?}"
+    );
+    assert!(
+        !props
+            .iter()
+            .any(|p| p == "ReadWritePaths=/home/user/.codex/shell_snapshots"),
+        "{props:?}"
+    );
+    assert!(
+        props
+            .iter()
+            .any(|p| p == "ReadWritePaths=/home/user/.codex/sessions"),
+        "{props:?}"
     );
 }
 
@@ -4025,6 +4073,41 @@ fn owned_containers_bind_the_backend_and_fail_closed() {
 }
 
 #[test]
+fn owned_containers_skip_worktrees_that_cannot_prove_ownership() {
+    // The host rebuilds this set on the event loop for every hydrate and
+    // container refresh. Worktrees without an observed OCI backend can never
+    // own a listed container, so they must not cost three name digests each.
+    let mut worktrees: Vec<(String, Option<&str>)> = (0..200)
+        .map(|i| (format!("/wt/unsandboxed-{i}"), None))
+        .collect();
+    worktrees.push(("/wt/bwrap".into(), Some("bwrap")));
+    worktrees.push(("/wt/feat".into(), Some("podman")));
+    worktrees.push(("/wt/both".into(), Some("docker")));
+    let owned = OwnedContainers::new(
+        "default",
+        worktrees
+            .iter()
+            .map(|(path, backend)| (path.as_str(), *backend)),
+    );
+    assert_eq!(owned.identity_count(), 6);
+    let feat = container_name("/wt/feat");
+    assert!(owned.owns(&feat, "podman"));
+    assert!(owned.owns(&agent_container_name(&feat), "podman"));
+    assert!(!owned.owns(&feat, "docker"));
+    assert!(owned.owns(&container_name("/wt/both"), "docker"));
+    assert!(!owned.owns(&container_name("/wt/bwrap"), "podman"));
+    assert!(!owned.owns(&container_name("/wt/unsandboxed-0"), "podman"));
+
+    // The same worktree observed on two engines stays proven on both.
+    let twice = OwnedContainers::new(
+        "default",
+        [("/wt/feat", Some("podman")), ("/wt/feat", Some("docker"))],
+    );
+    assert!(twice.owns(&feat, "podman"));
+    assert!(twice.owns(&feat, "docker"));
+}
+
+#[test]
 fn stamp_only_lowers_ours() {
     let own = container_name("/wt/feat");
     let mut rows = parse_podman_ps(&format!(
@@ -4749,6 +4832,48 @@ fn systemd_local_secrets_go_to_environment_file_not_argv() {
     );
     let _ = std::fs::remove_file(&path); // best-effort: test cleanup: scratch removal must never fail the test
     let _ = std::fs::remove_dir_all(&state); // best-effort test cleanup
+}
+
+#[test]
+fn systemd_environment_file_path_with_spaces_is_quoted() {
+    let state = tempfile::tempdir().unwrap();
+    let spaced = state.path().join("state with space");
+    std::fs::create_dir(&spaced).unwrap();
+    let state_home = spaced.to_string_lossy().into_owned();
+    let _env = crate::testenv::EnvGuard::mutate_pairs(&[
+        ("API_KEY", Some("sk_secret")),
+        ("THEGN_SANDBOX", None),
+        ("XDG_STATE_HOME", Some(&state_home)),
+    ]);
+    let mut s = spec(Backend::Systemd);
+    s.image = None;
+    s.name = "thegn-test-envfile-space".into();
+    s.env = vec![("API_KEY".into(), "sk_secret".into())];
+
+    let entered = backend_enter_argv_guarded(&s, "exec true").unwrap();
+    let property = entered
+        .argv()
+        .iter()
+        .find_map(|arg| arg.strip_prefix("EnvironmentFile="))
+        .expect("EnvironmentFile property");
+    assert!(
+        property.starts_with('"') && property.ends_with('"'),
+        "path with whitespace must be quoted: {property}"
+    );
+    let path = std::path::PathBuf::from(property.trim_matches('"'));
+    let env_dir = spaced.join("thegn/sandbox-env");
+    assert_eq!(path.parent(), Some(env_dir.as_path()));
+    assert!(path.is_file(), "env file at {}", path.display());
+    let rm = crate::util::which_path("rm").expect("rm on PATH");
+    let cleanup = format!("ExecStopPost=-+{rm} -f -- \"{}\"", path.display());
+    assert!(
+        entered
+            .argv()
+            .windows(2)
+            .any(|pair| pair[0] == "-p" && pair[1] == cleanup),
+        "cleanup property must quote the same path: {:?}",
+        entered.argv()
+    );
 }
 
 #[cfg(unix)]
@@ -5722,6 +5847,52 @@ fn stderr_redaction_skips_short_common_values() {
     assert_eq!(stderr, "CI=1 TERM=xterm token=[REDACTED]");
 }
 
+#[test]
+fn payload_redaction_short_value_cannot_split_a_longer_secret() {
+    // A short delivered value (`DEBUG=1`) that occurs inside a longer one must
+    // not cut it into pieces the longer value no longer matches.
+    let stderr = redact_payload_stderr(
+        "error: bad token ghp_a1b2c3d4 rejected".into(),
+        &["1".into(), "ghp_a1b2c3d4".into()],
+    );
+    assert_eq!(stderr, "error: bad token [REDACTED] rejected");
+    assert!(
+        !stderr.contains("b2c3d4"),
+        "secret remainder leaked: {stderr}"
+    );
+}
+
+#[test]
+fn payload_redaction_covers_overlapping_and_repeated_values() {
+    // Two values overlapping in the text, and a value overlapping itself.
+    let stderr = redact_payload_stderr(
+        "x=abcdef y=ababa z=é".into(),
+        &["abcd".into(), "cdef".into(), "aba".into(), "é".into()],
+    );
+    assert_eq!(stderr, "x=[REDACTED] y=[REDACTED] z=[REDACTED]");
+    // Nothing to redact leaves the text untouched.
+    assert_eq!(
+        redact_payload_stderr("plain".into(), &["".into(), "zz".into()]),
+        "plain"
+    );
+}
+
+#[test]
+fn payload_redaction_bounds_work_on_repetitive_near_limit_payload() {
+    use std::time::Instant;
+
+    let secret = "a".repeat(60 * 1024);
+    let stderr = format!("head {} tail", "a".repeat(256 * 1024));
+    let started = Instant::now();
+    let redacted = redact_payload_stderr(stderr, std::slice::from_ref(&secret));
+    assert_eq!(redacted, "head [REDACTED] tail");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "repetitive near-limit redaction took {:?}",
+        started.elapsed()
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn secret_env_file_replaces_a_planted_symlink_without_touching_its_target() {
@@ -5829,6 +6000,35 @@ fn secret_env_file_never_splits_a_line_broken_value_into_extra_records() {
         split_env_file_unsafe_secrets("launch", vec![(&pem_key, &pem), (&key, &value)]);
     assert_eq!(safe, vec![(&key, &value)]);
     assert_eq!(omitted, vec!["PEM".to_string()]);
+}
+
+#[test]
+fn private_env_file_rejects_record_breaking_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let bad = String::from("A\nEVIL");
+    let good = String::from("GH_TOKEN");
+    let value = String::from("canary");
+    for syntax in [EnvFileSyntax::Oci, EnvFileSyntax::Systemd] {
+        assert!(env_file_record(syntax, &bad, &value).is_none());
+        assert!(env_file_record(syntax, "A=B", &value).is_none());
+        assert!(env_file_record(syntax, " A", &value).is_none());
+        let path = write_secret_env_file_as(
+            temp.path(),
+            std::path::Path::new("sandbox-env"),
+            "launch",
+            &[(&bad, &value), (&good, &value)],
+            true,
+            syntax,
+        )
+        .expect("env-file");
+        let body = std::fs::read_to_string(path).unwrap();
+        assert!(!body.contains("EVIL"), "forged record written: {body}");
+        assert!(body.contains("GH_TOKEN"), "safe secret missing: {body}");
+    }
+    let (safe, omitted) =
+        split_env_file_unsafe_secrets("launch", vec![(&bad, &value), (&good, &value)]);
+    assert_eq!(safe, vec![(&good, &value)]);
+    assert_eq!(omitted, vec!["A\nEVIL".to_string()]);
 }
 
 #[test]
@@ -6404,6 +6604,39 @@ fn split_image_line_survives_docker_double_trailing_newline() {
     // A missing image line still yields no id, never a guessed one.
     let (_, none) = split_image_line("RUNNING\n0\nfp\n/wt\n\n");
     assert_eq!(none, None);
+}
+
+#[test]
+fn sealed_view_judges_each_mount_once() {
+    // The verdict canonicalizes paths, so a dropped mount must not make every
+    // mount's filesystem checks run a second time.
+    let mut s = spec(Backend::Podman);
+    s.seal_home = Some("/home/u".into());
+    s.mounts = ["/wt/feat", "/home/u/.gnupg", "/srv/data"]
+        .into_iter()
+        .map(|path| Mount {
+            host: path.into(),
+            dest: path.into(),
+            ro: false,
+            cache: false,
+        })
+        .collect();
+    let mut judged = Vec::new();
+    let view = sealed_view_with(&s, |m| {
+        judged.push(m.host.clone());
+        m.host != "/home/u/.gnupg"
+    });
+    assert_eq!(judged, ["/wt/feat", "/home/u/.gnupg", "/srv/data"]);
+    let kept: Vec<&str> = view.mounts.iter().map(|m| m.host.as_str()).collect();
+    assert_eq!(kept, ["/wt/feat", "/srv/data"]);
+
+    let mut calls = 0;
+    let view = sealed_view_with(&s, |_| {
+        calls += 1;
+        true
+    });
+    assert_eq!(calls, 3);
+    assert!(matches!(view, std::borrow::Cow::Borrowed(_)));
 }
 
 #[test]
@@ -8806,6 +9039,15 @@ fn bwrap_bind_dest_table() {
     // Symlinked dest under a visible root: dropped, never followed.
     assert_eq!(
         bwrap_bind_dest(p("/home/u/link"), &roots, &resolve),
+        DestFix::Drop
+    );
+    // Another mount at the same destination is not a visible root for it.
+    assert_eq!(
+        bwrap_bind_dest(
+            p("/home/u/link"),
+            &[PathBuf::from("/home/u"), PathBuf::from("/home/u/link")],
+            &resolve
+        ),
         DestFix::Drop
     );
     // Symlinked ancestor below the root: dropped too.

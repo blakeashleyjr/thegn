@@ -25,8 +25,9 @@ members = [
 ]
 # Belt-and-braces: nothing in-tree lives at these paths, but if a contributor
 # drops a scratch checkout at apps/ or vendor/, cargo must not absorb it into
-# this workspace when a command runs from an arbitrary cwd.
-exclude = ["apps", "vendor", "gui"]
+# this workspace when a command runs from an arbitrary cwd. mobile/ holds
+# standalone Android packages with their own lockfiles.
+exclude = ["apps", "vendor", "mobile", "gui"]
 
 [patch.crates-io]
 # THE-618: preserve cleanup after PTY hangup without a panic in Drop.
@@ -51,6 +52,9 @@ repository = "https://github.com/blakeashleyjr/thegn"
 rust-version = "1.96"
 
 [workspace.dependencies]
+# Terminal QR rendering for `thegn pair direct new --qr` (THE-3137); defaults off
+# drop the image/svg renderers — only the module matrix is used.
+qrcode = { version = "0.14", default-features = false }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 # --- shared domain/runtime deps ---
@@ -209,10 +213,12 @@ windows-sys = { version = "0.101", features = [
   "Win32_System_JobObjects",
   "Win32_System_Pipes",
   "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Diagnostics_Debug",
   "Win32_Storage_FileSystem",
   "Win32_Security_Authorization",
   "Win32_System_SystemServices",
   "Win32_System_IO",
+  "Wdk_System_Threading",
 ] }
 # --- HTTP server (daemon control plane / `thegn serve`). ---
 axum = "0.8"
@@ -275,7 +281,6 @@ thegn-core = { path = "crates/thegn-core" }
 thegn-cas = { path = "crates/thegn-cas" }
 thegn-job-spec = { path = "crates/thegn-job-spec" }
 thegn-plugin-ui = { path = "crates/thegn-plugin-ui" }
-thegn-plugin-sdk = { path = "crates/thegn-plugin-sdk" }
 tg-kit = { path = "crates/tg-kit" }
 thegn-svc = { path = "crates/thegn-svc" }
 thegn-metrics = { path = "crates/thegn-metrics" }
@@ -284,7 +289,6 @@ thegn-sandbox-proto = { path = "crates/thegn-sandbox-proto" }
 thegn-proto = { path = "crates/thegn-proto" }
 thegn-ui-core = { path = "crates/thegn-ui-core" }
 thegn-term = { path = "crates/thegn-term" }
-thegn-client = { path = "crates/thegn-client" }
 thegn-proc = { path = "crates/thegn-proc" }
 # --- dev/bench tooling ---
 criterion = { version = "0.8", features = ["html_reports"] }

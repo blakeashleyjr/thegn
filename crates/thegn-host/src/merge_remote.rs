@@ -484,6 +484,10 @@ pub(crate) fn sweep_orphan_ingest_refs(
         thegn_core::git_run::GitOutcome::EmptyOk => Vec::new(),
         other => anyhow::bail!("git for-each-ref failed: {other}"),
     };
+    if refs.is_empty() {
+        // Nothing to classify: skip the queue snapshot (a full merge-queue table read).
+        return Ok(SweepReport::default());
+    }
 
     let live_keys: HashSet<String> = live_rows()?
         .iter()
@@ -584,6 +588,14 @@ fn write_bundle_chunk(
         return Err(IngestError::SizeLimit { cap: max_bytes });
     }
     tmp.write(chunk).map_err(IngestError::LocalStorage)
+}
+
+/// Read one producer chunk through the reader's reusable `buf`; None at EOF. The
+/// returned chunk is sized to the bytes read, so a short pipe read neither zeroes
+/// nor pins a full `BUNDLE_CHUNK_BYTES` allocation while it waits in the queue.
+fn read_bundle_chunk(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<Option<Vec<u8>>> {
+    let count = reader.read(buf)?;
+    Ok((count > 0).then(|| buf[..count].to_vec()))
 }
 
 fn drain_bundle_output(
@@ -739,6 +751,7 @@ fn stream_bundle(
     let stdout_thread = thegn_core::thread_name::spawn_named("thegn-bndl-out", move || {
         crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
         let mut reader = stdout;
+        let mut buf = vec![0_u8; BUNDLE_CHUNK_BYTES];
         #[cfg(test)]
         let mut first_chunk = true;
         loop {
@@ -752,9 +765,8 @@ fn stream_bundle(
                     .high_water
                     .fetch_max(outstanding, std::sync::atomic::Ordering::Relaxed);
             }
-            let mut chunk = vec![0_u8; BUNDLE_CHUNK_BYTES];
-            match reader.read(&mut chunk) {
-                Ok(0) => {
+            match read_bundle_chunk(&mut reader, &mut buf) {
+                Ok(None) => {
                     #[cfg(test)]
                     if let Some(metrics) = reader_metrics.as_ref() {
                         metrics
@@ -763,8 +775,7 @@ fn stream_bundle(
                     }
                     break;
                 }
-                Ok(count) => {
-                    chunk.truncate(count);
+                Ok(Some(chunk)) => {
                     #[cfg(test)]
                     if first_chunk {
                         first_chunk = false;
@@ -1077,12 +1088,15 @@ fn fetch_from_custody(
             ),
         };
     }
-    let tmp_s = tmp.path().to_string_lossy().to_string();
     let staging_ref = format!("{target_ref}{STAGING_SUFFIX}");
     // The random generation makes this an isolated fetch destination. The final
     // ref is published separately with an all-zero old OID, making it create-only.
     let refspec = format!("refs/heads/{branch}:{staging_ref}");
-    let outcome = run_fetch_cancellable(target.git_command(&["fetch", &tmp_s, &refspec]), deadline);
+    // The custody path is passed as an OsStr (the target is local): a lossy
+    // conversion would point git at a different path under a non-UTF-8 temp dir.
+    let mut fetch = target.git_command(&["fetch"]);
+    fetch.arg(tmp.path()).arg(&refspec);
+    let outcome = run_fetch_cancellable(fetch, deadline);
     if !outcome.is_success() {
         let outcome_text = outcome.to_string();
         if let Err(error) = remove_staging_ref(target, &staging_ref) {
@@ -1123,7 +1137,11 @@ fn fetch_from_custody(
         if let Err(error) = ref_update(target, &["update-ref", "-d", &staging_ref, &fetch_head]) {
             tracing::warn!(ref_name = %staging_ref, error = %error, "failed to remove mismatched bundle staging ref");
         }
-        tmp.finish().context("cleanup mismatched fetched bundle")?;
+        if let Err(cleanup) = tmp.finish() {
+            anyhow::bail!(
+                "bundled tip differs from the branch-host tip; retry; bundle custody cleanup failed: {cleanup}"
+            );
+        }
         anyhow::bail!("bundled tip differs from the branch-host tip; retry");
     }
     let zero_oid = "0".repeat(expected.len());
@@ -2324,6 +2342,57 @@ mod tests {
     }
 
     #[test]
+    fn fetch_from_custody_reads_a_bundle_under_a_non_utf8_temp_dir() {
+        let fixture = stores("source");
+        let Some(temp_root) = crate::platform::non_utf8_root_for_test(fixture._root.path()) else {
+            return;
+        };
+        let (custody, generated) = custody_for_fixture(&fixture, &temp_root);
+        assert!(custody.path().to_str().is_none());
+        fetch_from_custody(
+            &GitLoc::Local(fixture.target.clone()),
+            "feat",
+            custody,
+            &generated,
+            &fixture.oid,
+            crate::integrate::DRIVER_SUBPROCESS_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(
+            thegn_core::util::git_out(&fixture.target, &["rev-parse", &generated]).as_deref(),
+            Some(fixture.oid.as_str())
+        );
+        assert_eq!(std::fs::read_dir(&temp_root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn tip_mismatch_survives_a_custody_cleanup_failure() {
+        let fixture = stores("source");
+        let temp_root = fixture._root.path().join("bundle-temp");
+        std::fs::create_dir(&temp_root).unwrap();
+        let (custody, generated) = custody_for_fixture(&fixture, &temp_root);
+        // A stray entry beside the leaf makes the nonrecursive parent removal fail.
+        let parent = custody.path().parent().unwrap().to_path_buf();
+        std::fs::write(parent.join("stray"), b"x").unwrap();
+        let wrong = "0".repeat(fixture.oid.len());
+        let Err(error) = fetch_from_custody(
+            &GitLoc::Local(fixture.target.clone()),
+            "feat",
+            custody,
+            &generated,
+            &wrong,
+            crate::integrate::DRIVER_SUBPROCESS_TIMEOUT,
+        ) else {
+            panic!("a mismatched bundle tip must fail");
+        };
+        let text = format!("{error:#}");
+        assert!(text.contains("bundled tip differs"), "{text}");
+        assert!(text.contains("cleanup failed"), "{text}");
+        assert!(list_refs(&fixture.target).is_empty());
+        std::fs::remove_file(parent.join("stray")).unwrap();
+    }
+
+    #[test]
     fn ingest_refuses_bundle_that_differs_from_expected_tip() {
         let fixture = stores("source");
         let result = ingest(&fixture, Some("0000000000000000000000000000000000000000"));
@@ -2466,8 +2535,11 @@ mod tests {
         let fixture = stores("source");
         let target = GitLoc::Local(fixture.target.clone());
         let later_ref = "refs/thegn/mq/created-during-snapshot";
+        let listed_orphan = "refs/thegn/mq/a-listed-orphan";
         let target_oid =
             thegn_core::util::git_out(&fixture.target, &["rev-parse", "HEAD"]).unwrap();
+        // A non-empty listing, so the pass goes on to read the queue snapshot.
+        git(&fixture.target, &["update-ref", listed_orphan, &target_oid]);
 
         // Model another drain writing a ref after this pass has taken its ref
         // listing but before it reads the queue snapshot.
@@ -2477,7 +2549,35 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(report.deleted, 0);
+        assert_eq!(report.deleted, 1);
         assert_eq!(list_refs(&fixture.target), vec![later_ref.to_string()]);
+    }
+
+    #[test]
+    fn sweep_with_no_refs_skips_the_queue_snapshot() {
+        let fixture = stores("source");
+        let mut snapshots = 0_usize;
+        let report = sweep_orphan_ingest_refs(&GitLoc::Local(fixture.target.clone()), || {
+            snapshots += 1;
+            Ok(Vec::new())
+        })
+        .unwrap();
+
+        assert_eq!(report, SweepReport::default());
+        assert_eq!(snapshots, 0, "an empty ref listing must not read the queue");
+    }
+
+    #[test]
+    fn bundle_chunk_is_sized_to_a_short_read() {
+        let mut buf = vec![0_u8; BUNDLE_CHUNK_BYTES];
+        let mut reader: &[u8] = b"abc";
+        let chunk = read_bundle_chunk(&mut reader, &mut buf).unwrap().unwrap();
+        assert_eq!(chunk, b"abc");
+        assert!(
+            chunk.capacity() < BUNDLE_CHUNK_BYTES,
+            "a 3-byte read pinned {} bytes",
+            chunk.capacity()
+        );
+        assert!(read_bundle_chunk(&mut reader, &mut buf).unwrap().is_none());
     }
 }

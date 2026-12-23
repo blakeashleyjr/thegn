@@ -81,7 +81,7 @@ thegn search <pattern> --replace '<tpl>' --apply    # writes via the guarded pat
 thegn search '<ast-pattern>' --structural --lang rust --replace '<rw>' --apply
 ```
 
-`search.query` needs the read scope; `search.replace` needs write.
+`search.query` needs the read scope; `search.replace` needs the git scope.
 
 When more matches exist than `--max` (default `[search] max_results`) allows,
 the output is marked `(truncated)` and `--apply` is refused rather than

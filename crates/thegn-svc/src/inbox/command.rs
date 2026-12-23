@@ -28,7 +28,8 @@
 //! | `items` | `{items: [{id, title, url, from, labels, due, updated_at, priority}], removed: [...], cursor: "...", mode: "snapshot" \| "delta"}`; repeatable, items concatenated |
 //! | `log` | `{level, message}` → tracing, never the UI |
 //!
-//! Every item field except `id` is optional. `mode` defaults to `snapshot`
+//! Every item field except `id` is optional, and a `null` one reads as
+//! omitted. `mode` defaults to `snapshot`
 //! (the items are everything currently in the inbox; `removed` must then be
 //! empty). `delta` (changes since `THEGN_INBOX_CURSOR`, with `removed` the
 //! ids that left) is only valid when a cursor was sent.
@@ -203,14 +204,30 @@ impl SecretScrub {
     }
 }
 
-/// One item as the command prints it. Every field but `id` may be omitted.
+/// An optional field: JSON `null` reads as the field's default, like a
+/// missing key. `jq` prints `null` for a field its input lacks.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de> + Default,
+{
+    use serde::Deserialize as _;
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// One item as the command prints it. Every field but `id` may be omitted
+/// or `null`.
 #[derive(serde::Deserialize, Default)]
 #[serde(default)]
 struct WireItem {
     id: String,
+    #[serde(deserialize_with = "null_as_default")]
     title: String,
+    #[serde(deserialize_with = "null_as_default")]
     url: String,
+    #[serde(deserialize_with = "null_as_default")]
     from: String,
+    #[serde(deserialize_with = "null_as_default")]
     labels: Vec<String>,
     due: Option<String>,
     updated_at: Option<i64>,

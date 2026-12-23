@@ -1996,7 +1996,7 @@ mod tests {
             assert_eq!(binds, expected, "{program:?}");
             for bind in &binds {
                 assert!(
-                    !home.is_some_and(|home| bind == home)
+                    home.is_none_or(|home| bind != home)
                         && bind != Path::new("/home/u/.local")
                         && bind != Path::new("/home/u/.local/share"),
                     "{bind:?} exposes more than the renderer needs"

@@ -1131,12 +1131,23 @@ struct MemberProbes {
     unreadable: Vec<(String, String)>,
 }
 
-fn member_branch_states(members: &[(String, String)], branch: &str) -> MemberProbes {
+fn member_branch_states(
+    members: &[(String, String)],
+    branch: &str,
+    repos_filter: Option<&[String]>,
+) -> MemberProbes {
     let mut probes = MemberProbes {
         states: Vec::new(),
         unreadable: Vec::new(),
     };
     for (root, repo_name) in members {
+        // Only the members the requested filter selects are acted on, so
+        // probing the rest would just pay for extra Git subprocesses.
+        if let Some(filter) = repos_filter
+            && !filter.iter().any(|name| name == repo_name)
+        {
+            continue;
+        }
         match worktree::branch_exists_checked(std::path::Path::new(root), branch) {
             Ok(has_branch) => probes.states.push(thegn_core::project::MemberBranchState {
                 repo_root: root.clone(),
@@ -1277,7 +1288,7 @@ fn new_batched(
     // probe each member for it (exact existence) to classify create vs attach.
     let branch = project::feature_branch_name(&feature, &cfg.branch_prefix)
         .map_err(|e| anyhow::anyhow!(e))?;
-    let probes = member_branch_states(&members, &branch);
+    let probes = member_branch_states(&members, &branch, repos_filter.as_deref());
 
     let (plan, unreadable) = plan_member_probes(&branch, &probes, repos_filter.as_deref());
 
@@ -1441,6 +1452,14 @@ fn new_batched(
     Ok(())
 }
 
+/// A single issue fetch needs one task driver, not a worker pool sized to the
+/// machine's CPUs.
+fn resolve_issue_branch_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+
 /// Resolve the branch a `--from-issue` worktree should take: fetch the issue
 /// from the configured tracker, derive the seed branch ([`thegn_core::issue::issue_branch_seed`]),
 /// then de-duplicate against the repo's existing branches — exactly the `D` key
@@ -1482,7 +1501,7 @@ fn resolve_issue_branch_lazy(
     if !router.is_configured() {
         anyhow::bail!("{}", crate::cmd::issue::no_tracker_message(&skipped()));
     }
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = resolve_issue_branch_runtime()?;
     let detail = rt
         .block_on(async {
             if let Some(account) = account {
@@ -1740,83 +1759,61 @@ fn recorded_remote_branch_matches(
             && (row.branch == target || row.branch == prefixed_target))
 }
 
-fn rm_row_exact_match(
-    row: &thegn_core::models::WorktreeRow,
-    target: &str,
-    prefixed_target: &str,
-    live_branch: &mut impl FnMut(&thegn_core::models::WorktreeRow) -> Option<String>,
-    is_remote: &mut impl FnMut(&thegn_core::models::WorktreeRow) -> bool,
-    legacy_force: bool,
-) -> bool {
-    recorded_remote_branch_matches(
-        row,
-        target,
-        prefixed_target,
-        live_branch(row).as_deref(),
-        legacy_force && is_remote(row),
-    )
-}
-
-fn resolve_rm_matches<'a>(
+fn resolve_rm_matches<'a, 'b>(
     rows: &'a [thegn_core::models::WorktreeRow],
     target: &str,
     prefixed_target: &str,
-    mut live_branch: impl FnMut(&thegn_core::models::WorktreeRow) -> Option<String>,
+    mut live_branch: impl FnMut(&thegn_core::models::WorktreeRow) -> Option<&'b str>,
     mut is_remote: impl FnMut(&thegn_core::models::WorktreeRow) -> bool,
     legacy_force: bool,
 ) -> Vec<&'a thegn_core::models::WorktreeRow> {
-    if legacy_force {
-        let exact_matches: Vec<_> = rows
-            .iter()
-            .filter(|row| {
-                rm_row_exact_match(
-                    row,
-                    target,
-                    prefixed_target,
-                    &mut live_branch,
-                    &mut is_remote,
-                    legacy_force,
-                )
-            })
-            .collect();
-        if !exact_matches.is_empty() {
-            return exact_matches;
+    // Probe each row once; the precedence rules below read the same answers
+    // in several passes, and each remote check parses the row's location JSON.
+    let mut local_exact = Vec::new();
+    let mut local_prefixed = Vec::new();
+    let mut exact_matches = Vec::new();
+    let mut prefixed_matches = Vec::new();
+    for row in rows {
+        let live = live_branch(row);
+        let remote = is_remote(row);
+        if !legacy_force && !remote {
+            if live == Some(target) {
+                local_exact.push(row);
+            }
+            if live == Some(prefixed_target) {
+                local_prefixed.push(row);
+            }
         }
-    } else {
-        let local_exact: Vec<_> = rows
-            .iter()
-            .filter(|row| !is_remote(row) && live_branch(row).as_deref() == Some(target))
-            .collect();
-        if !local_exact.is_empty() {
-            return local_exact;
+        if recorded_remote_branch_matches(
+            row,
+            target,
+            prefixed_target,
+            live,
+            legacy_force && remote,
+        ) {
+            exact_matches.push(row);
         }
-        let local_prefixed: Vec<_> = rows
-            .iter()
-            .filter(|row| !is_remote(row) && live_branch(row).as_deref() == Some(prefixed_target))
-            .collect();
-        if !local_prefixed.is_empty() {
-            return local_prefixed;
+        if live == Some(prefixed_target) {
+            prefixed_matches.push(row);
         }
     }
-    let exact_matches: Vec<_> = rows
-        .iter()
-        .filter(|row| {
-            rm_row_exact_match(
-                row,
-                target,
-                prefixed_target,
-                &mut live_branch,
-                &mut is_remote,
-                legacy_force,
-            )
-        })
-        .collect();
+    if legacy_force {
+        return if exact_matches.is_empty() {
+            prefixed_matches
+        } else {
+            exact_matches
+        };
+    }
+    if !local_exact.is_empty() {
+        return local_exact;
+    }
+    if !local_prefixed.is_empty() {
+        return local_prefixed;
+    }
     if !exact_matches.is_empty() {
         return exact_matches;
     }
-    rows.iter()
-        .filter(|row| live_branch(row).as_deref() == Some(prefixed_target))
-        .collect()
+    prefixed_matches
 }
 
 /// The control API's `worktrees.remove` (delete leg): the same transaction as
@@ -1826,6 +1823,39 @@ fn resolve_rm_matches<'a>(
 pub(crate) fn rm_for_control(cfg: &Config, target: &str, force: bool) -> Result<()> {
     let (yes, discard_sandbox, legacy_force) = rm_action_policy(true, false, force);
     rm_with(cfg, target, false, yes, discard_sandbox, legacy_force, false)
+}
+
+/// Resolve `wt rm <target>` to a registered row by path. Rows are checked in
+/// registry order so an earlier symlink alias keeps precedence over a later raw
+/// spelling; a direct spelling match at that row skips its canonicalize call,
+/// while preceding rows still pay it (every row on a miss).
+fn find_registered_path_match<'a>(
+    rows: &'a [thegn_core::models::WorktreeRow],
+    target: &str,
+    target_path: &str,
+) -> Option<&'a thegn_core::models::WorktreeRow> {
+    find_registered_path_match_with(rows, target, target_path, |path| {
+        std::fs::canonicalize(path)
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+}
+
+fn find_registered_path_match_with<'a>(
+    rows: &'a [thegn_core::models::WorktreeRow],
+    target: &str,
+    target_path: &str,
+    mut canonicalize: impl FnMut(&str) -> Option<String>,
+) -> Option<&'a thegn_core::models::WorktreeRow> {
+    for row in rows {
+        if row.worktree == target || row.worktree == target_path {
+            return Some(row);
+        }
+        if canonicalize(&row.worktree).is_some_and(|path| path == target_path) {
+            return Some(row);
+        }
+    }
+    None
 }
 
 /// `rm` with control over the stdout `removed <path>` line (`wt prune --json`
@@ -1848,13 +1878,7 @@ pub(super) fn rm_with(
     let target_path = std::fs::canonicalize(target)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| target.to_string());
-    let path_match = rows.iter().find(|row| {
-        std::fs::canonicalize(&row.worktree)
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| row.worktree.clone())
-            == target_path
-    });
+    let path_match = find_registered_path_match(&rows, target, &target_path);
     // Observe live branches. A repo root git cannot read (stale rows whose repo
     // is gone) must not sink the whole command: its rows become `Unavailable`
     // and we only fail if the final match is empty or ambiguous, naming the
@@ -1865,9 +1889,6 @@ pub(super) fn rm_with(
         Some(row) => vec![row],
         None => rows.iter().collect(),
     };
-    let is_remote = |row: &thegn_core::models::WorktreeRow| {
-        thegn_core::remote::GitLoc::from_db(&row.worktree, Some(&row.location)).is_remote()
-    };
     let mut observations: std::collections::HashMap<
         String,
         crate::worktree_snapshot::BranchObservation,
@@ -1876,8 +1897,12 @@ pub(super) fn rm_with(
     let mut local_by_root: std::collections::BTreeMap<&str, Vec<thegn_core::models::WorktreeRow>> =
         Default::default();
     let mut remote_rows: Vec<thegn_core::models::WorktreeRow> = Vec::new();
-    for row in &candidates {
-        if is_remote(row) {
+    let mut remote_paths: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for row in candidates.iter().copied() {
+        let remote =
+            thegn_core::remote::GitLoc::from_db(&row.worktree, Some(&row.location)).is_remote();
+        if remote {
+            remote_paths.insert(row.worktree.as_str());
             remote_rows.push((*row).clone());
         } else if !row.repo_root.is_empty() {
             local_by_root
@@ -1886,6 +1911,9 @@ pub(super) fn rm_with(
                 .push((*row).clone());
         }
     }
+    let is_remote = |row: &thegn_core::models::WorktreeRow| {
+        remote_paths.contains(row.worktree.as_str())
+    };
     for (root, root_rows) in local_by_root {
         match thegn_svc::git::GitBackend::worktrees(
             &*crate::git_handle::get(),
@@ -1926,7 +1954,7 @@ pub(super) fn rm_with(
     let live_branch = |row: &thegn_core::models::WorktreeRow| {
         observations
             .get(&row.worktree)
-            .and_then(|observation| observation.branch().map(str::to_owned))
+            .and_then(|observation| observation.branch())
     };
     let matches: Vec<_> = path_match.map(|row| vec![row]).unwrap_or_else(|| {
         // `wt list` and the docs show the short name (`fix-one` for the branch
@@ -1946,7 +1974,7 @@ pub(super) fn rm_with(
     // (path, live branch, repo root, the matched row's own tab, recorded branch)
     let (path, branch, repo_root, row_tab, recorded_branch) = match matches.as_slice() {
         [w] => {
-            let mut branch = live_branch(w);
+            let mut branch = live_branch(w).map(str::to_owned);
             if delete_branch && branch.is_none() {
                 let remote = is_remote(w);
                 let exists = remote
@@ -2000,7 +2028,7 @@ pub(super) fn rm_with(
                         target,
                         &candidates
                             .iter()
-                            .filter_map(|row| live_branch(row))
+                            .filter_map(|row| live_branch(row).map(str::to_owned))
                             .collect::<Vec<_>>(),
                         &unreadable_roots,
                     ))));
@@ -2609,13 +2637,12 @@ mod rm_tests {
             "tg/fix-one",
             |row| {
                 if row.worktree == "/tmp/local" {
-                    Some("tg/fix-one".to_string())
+                    Some("tg/fix-one")
                 } else {
                     remote_observations
                         .get(row.worktree.as_str())
                         .copied()
                         .flatten()
-                        .map(str::to_string)
                 }
             },
             |row| !row.location.is_empty(),
@@ -2636,13 +2663,89 @@ mod rm_tests {
             &rows,
             "fix-one",
             "tg/fix-one",
-            |_| None,
+            |_| Option::<&str>::None,
             |row| !row.location.is_empty(),
             true,
         );
 
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].worktree, "/tmp/remote");
+    }
+
+    #[test]
+    fn resolver_probes_each_row_once() {
+        let local = rm_test_row("/tmp/local", "", false);
+        let remote = rm_test_row("/tmp/remote", "other", true);
+        let rows = [local, remote];
+        for legacy_force in [false, true] {
+            let live_calls = std::cell::Cell::new(0);
+            let remote_calls = std::cell::Cell::new(0);
+            let selected = resolve_rm_matches(
+                &rows,
+                "missing",
+                "tg/missing",
+                |_| {
+                    live_calls.set(live_calls.get() + 1);
+                    Option::<&str>::None
+                },
+                |row| {
+                    remote_calls.set(remote_calls.get() + 1);
+                    !row.location.is_empty()
+                },
+                legacy_force,
+            );
+
+            assert!(selected.is_empty(), "legacy_force={legacy_force}");
+            assert_eq!(live_calls.get(), rows.len(), "legacy_force={legacy_force}");
+            assert_eq!(
+                remote_calls.get(),
+                rows.len(),
+                "legacy_force={legacy_force}"
+            );
+        }
+    }
+
+    #[test]
+    fn path_match_prefers_raw_path_without_canonicalizing_rows() {
+        let row = rm_test_row("/tmp/local", "", false);
+        let rows = [row];
+        let calls = std::cell::Cell::new(0);
+        let found = find_registered_path_match_with(&rows, "/tmp/local", "/tmp/local", |_| {
+            calls.set(calls.get() + 1);
+            None
+        });
+        assert_eq!(found.map(|row| row.worktree.as_str()), Some("/tmp/local"));
+        assert_eq!(calls.get(), 0);
+
+        let linked = rm_test_row("/tmp/link", "", false);
+        let rows = [linked];
+        let found = find_registered_path_match_with(&rows, "/tmp/real", "/tmp/real", |path| {
+            if path == "/tmp/link" {
+                Some("/tmp/real".to_string())
+            } else {
+                None
+            }
+        });
+        assert_eq!(found.map(|row| row.worktree.as_str()), Some("/tmp/link"));
+    }
+
+    #[test]
+    fn path_match_keeps_first_row_when_alias_and_raw_spelling_compete() {
+        let mut alias = rm_test_row("/tmp/link", "alias-branch", false);
+        alias.repo_root = "/tmp/alias-repo".into();
+        alias.tab_name = "alias-tab".into();
+        let raw = rm_test_row("/tmp/real", "raw-branch", false);
+        let rows = [alias, raw];
+
+        let found = find_registered_path_match_with(&rows, "/tmp/real", "/tmp/real", |path| {
+            (path == "/tmp/link").then(|| "/tmp/real".to_string())
+        });
+
+        let found = found.expect("the earlier alias row must win");
+        assert_eq!(found.worktree, "/tmp/link");
+        assert_eq!(found.branch, "alias-branch");
+        assert_eq!(found.repo_root, "/tmp/alias-repo");
+        assert_eq!(found.tab_name, "alias-tab");
     }
 
     #[test]
@@ -2868,7 +2971,10 @@ mod rm_tests {
 
 #[cfg(test)]
 mod from_issue_tests {
-    use super::{fetch_issue_error_message, is_linear_issue_key, resolve_issue_branch_with};
+    use super::{
+        fetch_issue_error_message, is_linear_issue_key, resolve_issue_branch_runtime,
+        resolve_issue_branch_with,
+    };
     use thegn_core::config::Config;
 
     #[test]
@@ -2944,6 +3050,15 @@ mod from_issue_tests {
             error,
             "fetch issue THE-1: offline; plugin issue provider(s) demo (Demo), multi (First) are only available in the running thegn UI"
         );
+    }
+
+    #[test]
+    fn issue_fetch_runtime_is_current_thread() {
+        let runtime = resolve_issue_branch_runtime().unwrap();
+        assert!(matches!(
+            runtime.handle().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::CurrentThread
+        ));
     }
 
     #[test]
@@ -4108,7 +4223,7 @@ mod member_probe_tests {
             "broken".to_string(),
         )];
 
-        let probes = member_branch_states(&members, "feat/x");
+        let probes = member_branch_states(&members, "feat/x", None);
 
         assert!(probes.states.is_empty());
         assert_eq!(probes.unreadable.len(), 1);
@@ -4126,12 +4241,12 @@ mod member_probe_tests {
         let repo = temp_repo(parent.path(), "repo");
         let members = vec![(repo.to_string_lossy().into_owned(), "api".to_string())];
 
-        let present = member_branch_states(&members, "main");
+        let present = member_branch_states(&members, "main", None);
         assert_eq!(present.states.len(), 1);
         assert!(present.states[0].has_branch);
         assert!(present.unreadable.is_empty());
 
-        let absent = member_branch_states(&members, "feat/none");
+        let absent = member_branch_states(&members, "feat/none", None);
         assert_eq!(absent.states.len(), 1);
         assert!(!absent.states[0].has_branch);
         assert!(absent.unreadable.is_empty());
@@ -4148,7 +4263,7 @@ mod member_probe_tests {
             (broken.to_string_lossy().into_owned(), "broken".to_string()),
         ];
 
-        let probes = member_branch_states(&members, "feat/x");
+        let probes = member_branch_states(&members, "feat/x", None);
 
         assert_eq!(probes.states.len(), 1);
         assert_eq!(probes.states[0].repo_name, "api");
@@ -4157,12 +4272,39 @@ mod member_probe_tests {
     }
 
     #[test]
+    fn member_branch_states_skip_members_outside_the_repos_filter() {
+        let parent = tempfile::tempdir_in("/tmp").unwrap();
+        let repo = temp_repo(parent.path(), "repo");
+        let broken = parent.path().join("broken");
+        std::fs::create_dir(&broken).unwrap();
+        let members = vec![
+            (repo.to_string_lossy().into_owned(), "api".to_string()),
+            (broken.to_string_lossy().into_owned(), "broken".to_string()),
+        ];
+        let filter = vec!["api".to_string()];
+
+        let probes = member_branch_states(&members, "feat/x", Some(&filter));
+
+        assert_eq!(probes.states.len(), 1);
+        assert_eq!(probes.states[0].repo_name, "api");
+        assert!(
+            probes.unreadable.is_empty(),
+            "unselected member must not be probed: {:?}",
+            probes.unreadable
+        );
+        let (plan, unreadable) = plan_member_probes("feat/x", &probes, Some(&filter));
+        assert_eq!(plan.members.len(), 1);
+        assert!(plan.unknown_repos.is_empty());
+        assert!(unreadable.is_empty());
+    }
+
+    #[test]
     fn plan_member_probes_keeps_selected_unreadable_member_without_calling_it_unknown() {
         let parent = tempfile::tempdir_in("/tmp").unwrap();
         let broken = parent.path().join("broken");
         std::fs::create_dir(&broken).unwrap();
         let members = vec![(broken.to_string_lossy().into_owned(), "broken".to_string())];
-        let probes = member_branch_states(&members, "feat/x");
+        let probes = member_branch_states(&members, "feat/x", None);
         let filter = vec!["broken".to_string()];
 
         let (plan, unreadable) = plan_member_probes("feat/x", &probes, Some(&filter));
@@ -4183,7 +4325,7 @@ mod member_probe_tests {
             (repo.to_string_lossy().into_owned(), "api".to_string()),
             (broken.to_string_lossy().into_owned(), "broken".to_string()),
         ];
-        let probes = member_branch_states(&members, "feat/x");
+        let probes = member_branch_states(&members, "feat/x", None);
         let filter = vec!["api".to_string()];
 
         let (plan, unreadable) = plan_member_probes("feat/x", &probes, Some(&filter));

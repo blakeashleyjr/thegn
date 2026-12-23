@@ -27,7 +27,7 @@ use crate::client_prefs::FileStore;
 /// lived in before they moved into the client preferences. Nothing writes it
 /// any more, but a database that predates the move (or a copy of one) still
 /// carries those rows, so forgetting a workspace clears them too. The live
-/// sidebar state is in the client preferences ([`forget_sidebar_prefs`]).
+/// sidebar state is in the client preferences (forget_sidebar_prefs).
 const LEGACY_SIDEBAR_SCOPE: &str = "sidebar";
 
 /// Parsed `repo forget` arguments.
@@ -94,7 +94,7 @@ pub fn run(cfg: &Config, args: ForgetArgs) -> Result<()> {
     let dest = state_dir.join("thegn.db");
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
     let (reader, copied_from) = if let Some(source) = args.copy_from.as_ref() {
-        if dest.exists() {
+        if std::fs::symlink_metadata(&dest).is_ok() {
             if let (Ok(source), Ok(canonical_dest)) =
                 (std::fs::canonicalize(source), std::fs::canonicalize(&dest))
                 && source == canonical_dest

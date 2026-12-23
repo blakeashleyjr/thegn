@@ -19,7 +19,8 @@ pub struct CalendarRow {
     pub end_ms: i64,
     /// True for a recurrence master. Such rows are always loaded regardless of
     /// the query window, because a master far outside it can still produce
-    /// occurrences inside it.
+    /// occurrences inside it. Detached overrides (non-empty `recurrence_key`)
+    /// are likewise always loaded so they can suppress their original slot.
     pub recurring: bool,
     /// The serde-JSON `CalEvent`.
     pub json: String,
@@ -207,7 +208,8 @@ pub trait CalendarStore {
         cursor: &CalendarCursor<'_>,
     ) -> Result<CalendarPageApplied>;
 
-    /// Drop non-recurring events that ended before `before_ms`. Growth bound.
+    /// Drop non-recurring, non-override events that ended before `before_ms`.
+    /// Recurrence masters and detached overrides are kept. Growth bound.
     fn prune_calendar_events(&self, before_ms: i64) -> Result<usize>;
 
     /// Record the last applied page's diagnostic counts for an account, replacing the previous record.

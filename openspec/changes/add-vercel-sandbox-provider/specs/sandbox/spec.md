@@ -53,14 +53,27 @@ Capture-mode exec MUST NOT resume a stopped sandbox; it SHALL exit 75 with
 
 When a detached stream command's log reader is lost before a command exit is
 confirmed, thegn SHALL attempt to kill the command. During Close handling, if
-the log stream is lost or ends before a command exit is confirmed after
-SIGTERM, thegn SHALL attempt SIGKILL.
+the log stream is lost, or ends without a command exit being confirmed after
+SIGTERM, thegn SHALL attempt SIGKILL. A log stream that ends cleanly and whose
+exit wait returns a confirmed status needs no SIGKILL.
 
 #### Scenario: Close races with log loss
 
 - **WHEN** Close sends SIGTERM and the log reader then reports an error or
   closes without an exit frame
 - **THEN** thegn attempts SIGKILL for the detached command
+
+#### Scenario: Clean end after Close with a confirmed exit
+
+- **WHEN** Close sends SIGTERM and the log stream then ends cleanly with an
+  exit wait that confirms a status
+- **THEN** thegn forwards that status and sends no SIGKILL
+
+#### Scenario: Clean end after Close with an unconfirmed exit
+
+- **WHEN** Close sends SIGTERM and the log stream then ends cleanly, but the
+  exit wait fails or returns no status
+- **THEN** thegn forwards the unknown-status sentinel and attempts SIGKILL
 
 ### Requirement: Caps and lifetime stop-then-delete
 
@@ -87,3 +100,33 @@ unambiguous.
 
 - **WHEN** a sandbox passes its lifetime ceiling
 - **THEN** it is stopped, not deleted, and `thegn doctor` lists it with a `thegn env pull` hint
+
+### Requirement: Vercel destroy validates the ledger before teardown
+
+An explicit Vercel destroy SHALL read the name's ledger record strictly before
+any sandbox DELETE or snapshot cleanup. When the record names another provider
+kind, or another nonempty account fingerprint, the destroy MUST refuse and
+preserve the record (and its known_hosts pin); an unreadable or malformed
+record MUST also refuse instead of counting as absent. A same-provider record
+with an empty (legacy) account fingerprint, and a controller-tagged sandbox
+with no ledger record, remain eligible for teardown. After successful cleanup,
+retirement MUST remove only the exact record captured before cleanup, so a
+replacement published meanwhile survives even if its provider or account
+differs.
+
+#### Scenario: Explicit destroy refuses a foreign or unprovable record
+
+- **WHEN** an explicit Vercel destroy finds a ledger record for the name that
+  belongs to another provider or another Vercel account, or the record is
+  unreadable or malformed
+- **THEN** it is refused before any sandbox DELETE or snapshot cleanup, and the
+  record survives
+- **AND** an absent sandbox with no ledger record stays a no-op, while a
+  same-provider legacy empty-account record remains eligible
+
+#### Scenario: Vercel cleanup preserves a replacement record
+
+- **WHEN** a replacement ledger record is published for the name after
+  cleanup captures the checked record
+- **THEN** successful cleanup removes only the exact captured record and the
+  replacement survives

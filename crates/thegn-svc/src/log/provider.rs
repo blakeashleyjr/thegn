@@ -69,10 +69,15 @@ fn push_bounded(
     lines: Vec<String>,
     mut push: impl FnMut(Vec<thegn_core::log::parser::ParsedLog>) -> bool,
 ) -> bool {
+    if lines.is_empty() {
+        return false;
+    }
     let mut woke = false;
-    let mut batch = Vec::with_capacity(super::ingress::MAX_BATCH_RECORDS);
+    let mut remaining = lines.len();
+    let mut batch = Vec::with_capacity(lines.len().min(super::ingress::MAX_BATCH_RECORDS));
     let mut batch_bytes = 0usize;
     for mut line in lines {
+        remaining -= 1;
         super::ingress::clamp_record(&mut line);
         let parsed = thegn_core::log::parser::parse_log(&line);
         let parsed_bytes = super::ingress::parsed_cost(&parsed);
@@ -81,7 +86,7 @@ fn push_bounded(
                 || batch_bytes.saturating_add(parsed_bytes) > super::ingress::MAX_BATCH_BYTES)
         {
             woke |= push(std::mem::take(&mut batch));
-            batch = Vec::with_capacity(super::ingress::MAX_BATCH_RECORDS);
+            batch = Vec::with_capacity((remaining + 1).min(super::ingress::MAX_BATCH_RECORDS));
             batch_bytes = 0;
         }
         batch_bytes = batch_bytes.saturating_add(parsed_bytes);
@@ -553,6 +558,38 @@ mod tests {
             sleeps.get(),
             0,
             "retry does not use the 1-second read delay"
+        );
+    }
+
+    #[test]
+    fn empty_poll_does_not_allocate_a_parse_batch() {
+        let (woke, counts) =
+            crate::bridge::test_alloc::measure(|| push_bounded(Vec::new(), |_| false));
+        assert!(!woke);
+        assert_eq!(
+            counts.requested_bytes, 0,
+            "an empty poll allocated {} bytes",
+            counts.requested_bytes
+        );
+    }
+
+    #[test]
+    fn single_line_push_reserves_only_for_that_line() {
+        let line = String::from("hello");
+        let mut records = Vec::new();
+        let woke = push_bounded(vec![line], |batch| {
+            records = batch;
+            false
+        });
+        assert!(!woke);
+        assert_eq!(records.len(), 1);
+        // Assert the batch reservation directly: measuring allocations around
+        // `parse_log` would also count first-use timezone initialization.
+        assert_eq!(
+            records.capacity(),
+            1,
+            "single-line push reserved {} slots",
+            records.capacity()
         );
     }
 

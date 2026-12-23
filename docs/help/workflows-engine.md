@@ -125,8 +125,9 @@ Lead chooses whether to advance a stage, while the enabled mechanical
 supervisor only applies the configured recorded-fact rules. There is no
 user-defined `lead_decision` step or declared-choice branch point yet.
 
-There is no shipped default sequence. With no `[[pipeline.stages]]` entries,
-there is no configured implement/review/gate/land chart, no automatic audit,
-and no pipeline approval flow to run. If you enable the supervisor, configure
-its stages and landing requirements deliberately; its landing default requires
-operator approval.
+With no `[[pipeline.stages]]` entries, the in-memory `pipeline` chart uses the
+minimal implement → review → gate → land sequence. It adds no audit or approval
+step. This chart is a workflow configuration projection; the legacy pipeline
+supervisor still follows configured `[[pipeline.stages]]` and retains its
+existing landing approval behavior. Configure explicit stages and landing
+requirements deliberately when enabling that supervisor.

@@ -323,6 +323,7 @@ pub fn create_managed_home_with_identity(
             provider: provider_id.to_owned(),
         });
     }
+    forget_managed_home(provider_id, name);
     let path = managed_dir(provider_id, name);
     let unsafe_path = |path: &Path, error: std::io::Error| AccountHomeError::UnsafePath {
         path: path.to_path_buf(),
@@ -409,6 +410,7 @@ pub fn discard_created_home(
     {
         return Ok(false);
     }
+    forget_managed_home(provider_id, name);
     home.remove_file(OWNER_MANIFEST)?;
     let still_created_home = parent
         .open_child_nofollow(&component)?
@@ -457,6 +459,21 @@ fn ensure_managed_home_claiming(
     legacy_aliases: &[String],
     discover_legacy_owners: bool,
 ) -> Result<PathBuf, AccountHomeError> {
+    ensure_managed_home_claiming_with_identity(
+        provider_id,
+        name,
+        legacy_aliases,
+        discover_legacy_owners,
+    )
+    .map(|(path, _, _)| path)
+}
+
+fn ensure_managed_home_claiming_with_identity(
+    provider_id: &str,
+    name: &str,
+    legacy_aliases: &[String],
+    discover_legacy_owners: bool,
+) -> Result<(PathBuf, same_file::Handle, EntryStamp), AccountHomeError> {
     if provider(provider_id).is_none() {
         return Err(AccountHomeError::UnknownProvider {
             provider: provider_id.to_owned(),
@@ -480,7 +497,234 @@ fn ensure_managed_home_claiming(
             error: error.to_string(),
         }
     })?;
-    ensure_managed_home_in_private(&private, provider_id, name, legacy_aliases)
+    let (path, manifest_stamp) =
+        ensure_managed_home_in_private_with_stamp(&private, provider_id, name, legacy_aliases)?;
+    let identity = private
+        .identity_handle()
+        .map_err(|error| AccountHomeError::UnsafePath {
+            path: path.clone(),
+            error: error.to_string(),
+        })?;
+    Ok((path, identity, manifest_stamp))
+}
+
+/// Successful managed-home verifications, keyed by state anchor, provider and
+/// exact account name. Entries pin the verified home inode and manifest
+/// metadata. The map is bounded to avoid retaining stale entries indefinitely.
+static MANAGED_HOME_CACHE: std::sync::Mutex<
+    std::collections::BTreeMap<(PathBuf, String, String), CachedManagedHome>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+thread_local! {
+    static FULL_MANAGED_HOME_VERIFICATIONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    #[cfg(unix)]
+    #[allow(clippy::type_complexity)]
+    static MANAGED_HOME_CACHE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(bool)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A verified managed home plus the snapshot of every path its verification
+/// depended on: the `accounts` and provider directories, the home, its owner
+/// manifest and (when the name has a distinct legacy slug) the absent legacy
+/// home.
+#[derive(Debug)]
+struct CachedManagedHome {
+    verified: PathBuf,
+    home_identity: same_file::Handle,
+    manifest: EntryStamp,
+}
+
+/// Identity and metadata of one entry, read without following a final symlink.
+/// Directories compare by identity, type, mode and owner only (their mtime
+/// moves whenever the agent writes credentials); other entries also compare
+/// link count, size, mtime and ctime so any rewrite, chmod or relink of the
+/// owner manifest invalidates the cached verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EntryStamp {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    uid: u32,
+    content: Option<(u64, u64, i64, i64, i64, i64)>,
+}
+
+#[cfg(unix)]
+fn entry_stamp(path: &Path) -> std::io::Result<Option<EntryStamp>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(Some(entry_stamp_from_metadata(&meta, !meta.file_type().is_dir())))
+}
+
+#[cfg(unix)]
+fn entry_stamp_from_metadata(meta: &std::fs::Metadata, include_content: bool) -> EntryStamp {
+    use std::os::unix::fs::MetadataExt;
+    let content = include_content.then(|| {
+        (
+            meta.nlink(),
+            meta.size(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        )
+    });
+    EntryStamp {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        mode: meta.mode(),
+        uid: meta.uid(),
+        content,
+    }
+}
+
+#[cfg(not(unix))]
+fn entry_stamp_from_metadata(_meta: &std::fs::Metadata, _include_content: bool) -> EntryStamp {
+    EntryStamp {
+        dev: 0,
+        ino: 0,
+        mode: 0,
+        uid: 0,
+        content: None,
+    }
+}
+
+#[cfg(not(unix))]
+fn entry_stamp(_path: &Path) -> std::io::Result<Option<EntryStamp>> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "managed-home verification is not cached on this platform",
+    ))
+}
+
+/// The canonical home and legacy slug path, when distinct.
+fn managed_home_stamp_paths(anchor: &Path, provider_id: &str, name: &str) -> Vec<PathBuf> {
+    let accounts = anchor.join("accounts");
+    let provider_dir = accounts.join(provider_id);
+    let canonical = home_component(name);
+    let home = provider_dir.join(&canonical);
+    let mut paths = vec![
+        accounts,
+        provider_dir.clone(),
+        home.clone(),
+        home.join(OWNER_MANIFEST),
+    ];
+    let legacy = util::slugify(name);
+    if !legacy.is_empty() && legacy != canonical {
+        paths.push(provider_dir.join(legacy));
+    }
+    paths
+}
+
+/// `ensure_managed_home_claiming` with legacy-owner discovery, skipping
+/// directory creation and manifest parsing when the held home and manifest
+/// still match a successful verification. The boundary is reopened on every
+/// hit so anchor access and no-follow traversal remain checked.
+/// Callers must hold `ACCOUNT_HOME_LOCK`.
+fn verify_managed_home_cached(
+    provider_id: &str,
+    name: &str,
+    legacy_aliases: &[String],
+) -> Result<PathBuf, AccountHomeError> {
+    let anchor = util::xdg_state_home().join("thegn");
+    let key = (anchor.clone(), provider_id.to_owned(), name.to_owned());
+    let paths = managed_home_stamp_paths(&anchor, provider_id, name);
+    let rel = Path::new("accounts")
+        .join(provider_id)
+        .join(home_component(name));
+    let mut cache = MANAGED_HOME_CACHE.lock().unwrap_or_else(|poisoned| {
+        let mut cache = poisoned.into_inner();
+        cache.clear();
+        cache
+    });
+    if cfg!(unix) && let Some(cached) = cache.get(&key) {
+        // Reopen the trusted anchor and walk every component with no-follow
+        // directory opens. Path metadata alone cannot prove this boundary is
+        // currently accessible or still points to the verified home inode.
+        if let Ok(current) = crate::fsperm::ensure_private_dir_beneath(&anchor, &rel)
+            && current
+                .identity_handle()
+                .is_ok_and(|id| id == cached.home_identity)
+            && current
+                .open_regular_nofollow(OWNER_MANIFEST)
+                .and_then(|file| file.metadata())
+                .is_ok_and(|meta| entry_stamp_from_metadata(&meta, true) == cached.manifest)
+            && paths.get(4..).is_none_or(|legacy| {
+                legacy.iter().all(|path| entry_stamp(path).ok() == Some(None))
+            })
+        {
+            return Ok(cached.verified.clone());
+        }
+        cache.remove(&key);
+    }
+    #[cfg(test)]
+    FULL_MANAGED_HOME_VERIFICATIONS.with(|count| count.set(count.get() + 1));
+    #[cfg(test)]
+    #[cfg(unix)]
+    MANAGED_HOME_CACHE_HOOK.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(false);
+        }
+    });
+    let (verified, home_identity, manifest) =
+        ensure_managed_home_claiming_with_identity(provider_id, name, legacy_aliases, true)?;
+    #[cfg(test)]
+    #[cfg(unix)]
+    MANAGED_HOME_CACHE_HOOK.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(true);
+        }
+    });
+    // Confirm the canonical boundary still reaches the held directory and the
+    // manifest entry still names the file whose metadata was captured.
+    let current_matches = cfg!(unix)
+        && crate::fsperm::ensure_private_dir_beneath(&anchor, &rel)
+        .is_ok_and(|current| {
+            current
+                .identity_handle()
+                .is_ok_and(|id| id == home_identity)
+                && current
+                    .open_regular_nofollow(OWNER_MANIFEST)
+                    .and_then(|file| file.metadata())
+                    .is_ok_and(|meta| entry_stamp_from_metadata(&meta, true) == manifest)
+        });
+    if current_matches
+        && paths.get(2) == Some(&verified)
+        && paths.get(4..).is_none_or(|legacy| {
+            legacy.iter().all(|path| entry_stamp(path).ok() == Some(None))
+        })
+    {
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(
+            key,
+            CachedManagedHome {
+                verified: verified.clone(),
+                home_identity,
+                manifest,
+            },
+        );
+    }
+    Ok(verified)
+}
+
+/// Drop any cached verification for this account. Callers must hold
+/// `ACCOUNT_HOME_LOCK`.
+fn forget_managed_home(provider_id: &str, name: &str) {
+    let key = (
+        util::xdg_state_home().join("thegn"),
+        provider_id.to_owned(),
+        name.to_owned(),
+    );
+    MANAGED_HOME_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&key);
 }
 
 /// Move one unambiguous legacy slug directory to its canonical home. The
@@ -659,13 +903,31 @@ fn ensure_managed_home_in_private(
     name: &str,
     legacy_aliases: &[String],
 ) -> Result<PathBuf, AccountHomeError> {
+    ensure_managed_home_in_private_with_stamp(private, provider_id, name, legacy_aliases)
+        .map(|(path, _)| path)
+}
+
+fn ensure_managed_home_in_private_with_stamp(
+    private: &crate::fsperm::PrivateDir,
+    provider_id: &str,
+    name: &str,
+    legacy_aliases: &[String],
+) -> Result<(PathBuf, EntryStamp), AccountHomeError> {
     let path = private.path().to_path_buf();
+    let mut verified_stamp = None;
     let manifest = match private.open_regular_nofollow(OWNER_MANIFEST) {
         Ok(file) => {
             verify_owner_manifest_file(&file).map_err(|error| AccountHomeError::UnsafePath {
                 path: path.join(OWNER_MANIFEST),
                 error: error.to_string(),
             })?;
+            verified_stamp = Some(entry_stamp_from_metadata(
+                &file.metadata().map_err(|error| AccountHomeError::UnsafePath {
+                    path: path.join(OWNER_MANIFEST),
+                    error: error.to_string(),
+                })?,
+                true,
+            ));
             let mut bytes = Vec::new();
             file.take(OWNER_MANIFEST_LIMIT + 1)
                 .read_to_end(&mut bytes)
@@ -743,9 +1005,20 @@ fn ensure_managed_home_in_private(
                 path: path.join(OWNER_MANIFEST),
                 error: error.to_string(),
             })?;
+            verified_stamp = Some(entry_stamp_from_metadata(
+                &file.metadata().map_err(|error| AccountHomeError::UnsafePath {
+                    path: path.join(OWNER_MANIFEST),
+                    error: error.to_string(),
+                })?,
+                true,
+            ));
         }
     }
-    Ok(path)
+    let verified_stamp = verified_stamp.ok_or_else(|| AccountHomeError::UnsafePath {
+        path: path.join(OWNER_MANIFEST),
+        error: "owner manifest was not opened for verification".into(),
+    })?;
+    Ok((path, verified_stamp))
 }
 
 fn verify_owner_manifest_file(file: &std::fs::File) -> std::io::Result<()> {
@@ -1187,7 +1460,7 @@ fn account_dir_from_entries(
     if managed {
         let owners = raw_owner_entries(cfg, provider_id, accounts);
         let aliases = legacy_aliases(&owners, provider_id, name);
-        match ensure_managed_home_claiming(provider_id, name, &aliases, true) {
+        match verify_managed_home_cached(provider_id, name, &aliases) {
             Ok(verified) => {
                 if dir != verified {
                     #[cfg(test)]
@@ -1268,6 +1541,30 @@ pub fn account_dir_checked(
         .ok_or_else(|| {
             anyhow::anyhow!("account '{name}' has no safe, uniquely owned credential home")
         })
+}
+
+/// Remove a provider login marker from the exact, safely resolved account
+/// home. The open directory handle pins the verified home across unlink.
+pub fn remove_login_checked(
+    cfg: &Config,
+    db: &Db,
+    provider_id: &str,
+    name: &str,
+) -> anyhow::Result<bool> {
+    let provider = provider(provider_id)
+        .ok_or_else(|| anyhow::anyhow!("unknown coding-agent provider"))?;
+    let dir = account_dir_checked(cfg, db, provider_id, name)?
+        .ok_or_else(|| anyhow::anyhow!("coding-agent account is not registered"))?;
+    let accounts = list_checked(cfg, db, provider_id)?;
+    let account = accounts
+        .iter()
+        .find(|account| account.name == name)
+        .ok_or_else(|| anyhow::anyhow!("coding-agent account is not safely listed"))?;
+    if !account.managed {
+        anyhow::bail!("coding-agent account home is not managed");
+    }
+    let home = crate::fsperm::open_private_dir(&dir)?;
+    home.remove_file(provider.auth_marker).map_err(Into::into)
 }
 
 fn legacy_aliases(
@@ -1631,9 +1928,25 @@ fn scope_wt(p: &str, worktree: &str) -> String {
     format!("account:{p}:wt:{worktree}")
 }
 
+/// Which pointer selected the active account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveSource {
+    /// A pin on this worktree alone.
+    Worktree,
+    /// The trusted `[workspace]` config overlay.
+    Overlay,
+    /// The workspace pointer the pickers write.
+    Workspace,
+    /// The pointer shared by every workspace.
+    Global,
+}
+
 /// The active account name for `provider`, by precedence, with every pointer
 /// read checked: a failed read is an error, never a fall-through to a broader
 /// scope (that would select another account's credentials).
+///
+/// Resolving several providers for one launch? Use [`ActiveAccountScope`] so
+/// the workspace overlay (a repository-registry read) is resolved once.
 pub fn active_name_checked(
     cfg: &Config,
     db: &Db,
@@ -1641,36 +1954,97 @@ pub fn active_name_checked(
     slug: Option<&str>,
     provider_id: &str,
 ) -> anyhow::Result<Option<String>> {
-    use anyhow::Context as _;
+    Ok(ActiveAccountScope::new(cfg, db, worktree, slug)
+        .active_source_checked(provider_id)?
+        .map(|(name, _)| name))
+}
 
-    if let Some(n) = db
-        .get_ui_state(&scope_wt(provider_id, worktree), "active")
-        .with_context(|| format!("read the {provider_id} account pinned to worktree {worktree}"))?
-    {
-        return Ok(Some(n));
+/// [`active_name_checked`], with the pointer that supplied the name.
+pub fn active_source_checked(
+    cfg: &Config,
+    db: &Db,
+    worktree: &str,
+    slug: Option<&str>,
+    provider_id: &str,
+) -> anyhow::Result<Option<(String, ActiveSource)>> {
+    ActiveAccountScope::new(cfg, db, worktree, slug).active_source_checked(provider_id)
+}
+
+/// One launch's account-selection scope (worktree + tab slug), resolving
+/// [`active_name_checked`] for any number of providers while reading the
+/// workspace overlay — and with it the repository-slug registry — at most
+/// once, and only when some provider has no worktree pin (THE-3804).
+pub struct ActiveAccountScope<'a> {
+    cfg: &'a Config,
+    db: &'a Db,
+    worktree: &'a str,
+    slug: Option<&'a str>,
+    overlay: std::cell::OnceCell<crate::workspace_overlay::WorkspaceOverlay<'a>>,
+}
+
+impl<'a> ActiveAccountScope<'a> {
+    /// A scope for `worktree` in the tab namespace `slug`.
+    pub fn new(cfg: &'a Config, db: &'a Db, worktree: &'a str, slug: Option<&'a str>) -> Self {
+        Self {
+            cfg,
+            db,
+            worktree,
+            slug,
+            overlay: std::cell::OnceCell::new(),
+        }
     }
-    if let Some(slug) = slug {
-        // THE-515: the trusted overlay is selected by the one refusing
-        // resolver. `slug` is still the tab namespace until RepositoryId
-        // binding lands. A refused overlay REFUSES: no workspace pointer and
-        // no global account stand in for the block the user pinned.
-        match cfg.workspace_overlay_for_tab_slug(db, slug) {
-            crate::workspace_overlay::WorkspaceOverlay::Refused(_) => return Ok(None),
-            overlay => {
-                if let Some(n) = overlay.overlay().and_then(|w| w.accounts.get(provider_id)) {
-                    return Ok(Some(n.clone()));
-                }
+
+    /// [`active_name_checked`] for `provider_id` in this scope.
+    pub fn active_name_checked(&self, provider_id: &str) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .active_source_checked(provider_id)?
+            .map(|(name, _)| name))
+    }
+
+    /// [`active_name_checked`], with the pointer that supplied the name.
+    pub fn active_source_checked(
+        &self,
+        provider_id: &str,
+    ) -> anyhow::Result<Option<(String, ActiveSource)>> {
+        use anyhow::Context as _;
+
+        let (db, worktree) = (self.db, self.worktree);
+        if let Some(n) = db
+            .get_ui_state(&scope_wt(provider_id, worktree), "active")
+            .with_context(|| {
+                format!("read the {provider_id} account pinned to worktree {worktree}")
+            })?
+        {
+            return Ok(Some((n, ActiveSource::Worktree)));
+        }
+        if let Some(slug) = self.slug {
+            // THE-515: the trusted overlay is selected by the one refusing
+            // resolver. `slug` is still the tab namespace until RepositoryId
+            // binding lands. A refused overlay REFUSES: no workspace pointer and
+            // no global account stand in for the block the user pinned.
+            let overlay = self
+                .overlay
+                .get_or_init(|| self.cfg.workspace_overlay_for_tab_slug(db, slug));
+            if overlay.is_refused() {
+                return Ok(None);
+            }
+            if let Some(n) = overlay.overlay().and_then(|w| w.accounts.get(provider_id)) {
+                return Ok(Some((n.clone(), ActiveSource::Overlay)));
+            }
+            if let Some(n) = db
+                .get_ui_state(&scope_ws(provider_id, slug), "active")
+                .with_context(|| {
+                    format!("read the {provider_id} account pinned to workspace {slug}")
+                })?
+            {
+                return Ok(Some((n, ActiveSource::Workspace)));
             }
         }
-        if let Some(n) = db
-            .get_ui_state(&scope_ws(provider_id, slug), "active")
-            .with_context(|| format!("read the {provider_id} account pinned to workspace {slug}"))?
-        {
-            return Ok(Some(n));
-        }
+        Ok(db
+            .get_ui_state(&scope_global(provider_id), "active")
+            .with_context(|| format!("read the global {provider_id} account"))?
+            .map(|n| (n, ActiveSource::Global)))
     }
-    db.get_ui_state(&scope_global(provider_id), "active")
-        .with_context(|| format!("read the global {provider_id} account"))
 }
 
 /// The active account *name* for `provider`, by precedence. `None` ⇒ no
@@ -1715,6 +2089,25 @@ pub fn set_active(
     };
     db.set_ui_state(&scope, "active", name)?;
     Ok(())
+}
+
+/// Remove the active-account pointer at `bind`, but only while it still names
+/// `name`. `false` when the pointer named another account or was absent, so a
+/// stale request never clears someone else's selection.
+pub fn clear_active(
+    db: &Db,
+    bind: Bind,
+    worktree: &str,
+    slug: Option<&str>,
+    provider_id: &str,
+    name: &str,
+) -> anyhow::Result<bool> {
+    let scope = match bind {
+        Bind::Global => scope_global(provider_id),
+        Bind::Workspace => scope_ws(provider_id, slug.unwrap_or_default()),
+        Bind::Worktree => scope_wt(provider_id, worktree),
+    };
+    db.del_ui_state_if(&scope, "active", name)
 }
 
 /// Resolve the credential-home dir to inject for the active account, if any.
@@ -3128,6 +3521,48 @@ mod tests {
         assert_eq!(active_name(&cfg, &db, "/wt", Some("repo"), "codex"), None);
     }
 
+    /// THE-3804: one launch scope resolves the workspace overlay (a registry
+    /// read) once and reuses it for every provider, matching the per-call
+    /// resolver's answers.
+    #[test]
+    fn active_account_scope_reads_the_overlay_once_across_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = checkout(dir.path(), "repo");
+        let db = Db::open_memory().unwrap();
+        db.slug_for_repo(&repo, "repo").unwrap();
+        let mut cfg = Config::default();
+        let block = cfg.workspace.entry("repo".into()).or_default();
+        block.repo_path = Some(repo.clone());
+        block.accounts.insert("codex".into(), "work".into());
+        block.accounts.insert("claude".into(), "personal".into());
+
+        let scope = ActiveAccountScope::new(&cfg, &db, "/wt", Some("repo"));
+        for (id, want) in [("codex", "work"), ("claude", "personal")] {
+            assert_eq!(
+                active_name_checked(&cfg, &db, "/wt", Some("repo"), id)
+                    .unwrap()
+                    .as_deref(),
+                Some(want),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            scope.active_name_checked("codex").unwrap().as_deref(),
+            Some("work")
+        );
+        // Drop the registry row: a fresh resolver no longer finds the block,
+        // but the scope reuses the overlay it already resolved.
+        db.del_repo_slug(&repo).unwrap();
+        assert_eq!(
+            active_name_checked(&cfg, &db, "/wt", Some("repo"), "claude").unwrap(),
+            None
+        );
+        assert_eq!(
+            scope.active_name_checked("claude").unwrap().as_deref(),
+            Some("personal")
+        );
+    }
+
     #[test]
     fn active_name_precedence() {
         let db = Db::open_memory().unwrap();
@@ -3399,6 +3834,33 @@ mod tests {
             active_name(&cfg, &db, "/elsewhere", Some(""), "codex").as_deref(),
             Some("ws-default")
         );
+    }
+
+    #[test]
+    fn clear_active_removes_only_the_named_pointer_and_reports_its_source() {
+        let db = Db::open_memory().unwrap();
+        db.slug_for_repo("/src/repo", "repo").unwrap();
+        let mut cfg = Config::default();
+        cfg.workspace.entry("repo".into()).or_default().repo_path = Some("/src/repo".into());
+        let source =
+            |db: &Db| active_source_checked(&cfg, db, "/wt", Some("repo"), "codex").unwrap();
+
+        set_active(&db, Bind::Global, "/wt", Some("repo"), "codex", "g").unwrap();
+        set_active(&db, Bind::Workspace, "/wt", Some("repo"), "codex", "work").unwrap();
+        assert_eq!(source(&db), Some(("work".into(), ActiveSource::Workspace)));
+
+        // A request naming another account clears nothing.
+        assert!(!clear_active(&db, Bind::Workspace, "/wt", Some("repo"), "codex", "home").unwrap());
+        assert_eq!(source(&db), Some(("work".into(), ActiveSource::Workspace)));
+
+        // The exact account is cleared, and the broader pointer shows through.
+        assert!(clear_active(&db, Bind::Workspace, "/wt", Some("repo"), "codex", "work").unwrap());
+        assert_eq!(source(&db), Some(("g".into(), ActiveSource::Global)));
+        // A repeat finds nothing left to clear.
+        assert!(!clear_active(&db, Bind::Workspace, "/wt", Some("repo"), "codex", "work").unwrap());
+
+        set_active(&db, Bind::Worktree, "/wt", Some("repo"), "codex", "pin").unwrap();
+        assert_eq!(source(&db), Some(("pin".into(), ActiveSource::Worktree)));
     }
 
     #[test]
@@ -3727,6 +4189,203 @@ mod tests {
             account_dir(&Config::default(), &db, "codex", "primary"),
             None
         );
+    }
+
+    #[cfg(unix)]
+    fn full_verifications() -> usize {
+        FULL_MANAGED_HOME_VERIFICATIONS.with(std::cell::Cell::get)
+    }
+
+    /// A managed `codex` account registered at its canonical home, which is
+    /// already claimed so the first resolution can be cached.
+    #[cfg(unix)]
+    fn registered_managed_account(name: &str) -> (Db, PathBuf) {
+        let db = Db::open_memory().unwrap();
+        let home = ensure_managed_home("codex", name).unwrap();
+        db.put_account("codex", name, &home.to_string_lossy(), true, 1)
+            .unwrap();
+        (db, home)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn account_dir_reuses_an_unchanged_managed_home_verification() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (db, home) = registered_managed_account("cached");
+        let cfg = Config::default();
+
+        let start = full_verifications();
+        assert_eq!(
+            account_dir(&cfg, &db, "codex", "cached"),
+            Some(home.clone())
+        );
+        assert_eq!(full_verifications(), start + 1);
+        // Credential writes inside the home must not invalidate the cache.
+        std::fs::write(home.join("auth.json"), b"{}").unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                account_dir(&cfg, &db, "codex", "cached"),
+                Some(home.clone())
+            );
+        }
+        assert_eq!(full_verifications(), start + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_population_does_not_bind_a_replaced_foreign_home() {
+        let state = crate::testenv::IsolatedState::new();
+        let (db, home) = registered_managed_account("swap-race");
+        let cfg = Config::default();
+        let good = state.root().join("verified-home");
+        let foreign = state.root().join("foreign-home");
+        std::fs::rename(&home, &good).unwrap();
+        std::fs::create_dir(&foreign).unwrap();
+        crate::fsperm::restrict_dir_to_owner(&foreign).unwrap();
+        std::fs::write(
+            foreign.join(OWNER_MANIFEST),
+            owner_manifest("codex", "someone-else"),
+        )
+        .unwrap();
+        crate::fsperm::restrict_to_owner(&foreign.join(OWNER_MANIFEST)).unwrap();
+        std::fs::rename(&foreign, &home).unwrap();
+
+        let hook_home = home.clone();
+        let hook_good = good.clone();
+        let hook_foreign = foreign.clone();
+        let mut swapped = false;
+        MANAGED_HOME_CACHE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |after_verification| {
+                if !after_verification && !swapped {
+                    std::fs::rename(&hook_home, &hook_foreign).unwrap();
+                    std::fs::rename(&hook_good, &hook_home).unwrap();
+                    swapped = true;
+                } else if after_verification && swapped {
+                    std::fs::rename(&hook_home, &hook_good).unwrap();
+                    std::fs::rename(&hook_foreign, &hook_home).unwrap();
+                    swapped = false;
+                }
+            }));
+        });
+
+        // The verifier sees the claimed home, while the canonical path is
+        // restored to the foreign home before cache publication.
+        assert_eq!(
+            account_dir(&cfg, &db, "codex", "swap-race"),
+            Some(home.clone())
+        );
+        MANAGED_HOME_CACHE_HOOK.with(|hook| drop(hook.borrow_mut().take()));
+        assert_eq!(account_dir(&cfg, &db, "codex", "swap-race"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_home_rechecks_read_access_to_the_state_anchor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state = crate::testenv::IsolatedState::new();
+        let (db, home) = registered_managed_account("anchor-access");
+        let cfg = Config::default();
+        assert_eq!(account_dir(&cfg, &db, "codex", "anchor-access"), Some(home));
+        if nix::unistd::geteuid().as_raw() == 0 {
+            return;
+        }
+
+        let anchor = state.state_home().join("thegn");
+        std::fs::set_permissions(&anchor, std::fs::Permissions::from_mode(0o100)).unwrap();
+        let refused = account_dir(&cfg, &db, "codex", "anchor-access");
+        std::fs::set_permissions(&anchor, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(refused, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_managed_home_is_reverified_after_a_manifest_rewrite_or_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _state = crate::testenv::IsolatedState::new();
+        let (db, home) = registered_managed_account("rewritten");
+        let cfg = Config::default();
+        let manifest = home.join(OWNER_MANIFEST);
+        assert_eq!(
+            account_dir(&cfg, &db, "codex", "rewritten"),
+            Some(home.clone())
+        );
+
+        let start = full_verifications();
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(account_dir(&cfg, &db, "codex", "rewritten"), None);
+        assert_eq!(full_verifications(), start + 1);
+
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            account_dir(&cfg, &db, "codex", "rewritten"),
+            Some(home.clone())
+        );
+        std::fs::write(&manifest, owner_manifest("codex", "someone-else")).unwrap();
+        assert_eq!(account_dir(&cfg, &db, "codex", "rewritten"), None);
+        assert_eq!(full_verifications(), start + 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_managed_home_is_reverified_after_the_home_is_replaced() {
+        let state = crate::testenv::IsolatedState::new();
+        let (db, home) = registered_managed_account("replaced");
+        let cfg = Config::default();
+        assert_eq!(
+            account_dir(&cfg, &db, "codex", "replaced"),
+            Some(home.clone())
+        );
+
+        let start = full_verifications();
+        std::fs::rename(&home, state.root().join("moved-aside")).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        crate::fsperm::restrict_dir_to_owner(&home).unwrap();
+        std::fs::write(home.join(OWNER_MANIFEST), owner_manifest("codex", "other")).unwrap();
+        crate::fsperm::restrict_to_owner(&home.join(OWNER_MANIFEST)).unwrap();
+        assert_eq!(account_dir(&cfg, &db, "codex", "replaced"), None);
+        assert_eq!(full_verifications(), start + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_managed_home_is_reverified_after_the_provider_dir_becomes_a_symlink() {
+        let state = crate::testenv::IsolatedState::new();
+        let (db, home) = registered_managed_account("swapped");
+        let cfg = Config::default();
+        assert_eq!(
+            account_dir(&cfg, &db, "codex", "swapped"),
+            Some(home.clone())
+        );
+
+        // The same home stays reachable by path, but only through a symlink
+        // that the full component walk refuses.
+        let provider_dir = managed_root().join("codex");
+        let outside = state.root().join("outside-provider");
+        std::fs::rename(&provider_dir, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &provider_dir).unwrap();
+        let start = full_verifications();
+        assert_eq!(account_dir(&cfg, &db, "codex", "swapped"), None);
+        assert_eq!(full_verifications(), start + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_managed_home_still_refuses_a_legacy_slug_home_that_appears() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (db, home) = registered_managed_account("Work");
+        let cfg = Config::default();
+        assert_eq!(account_dir(&cfg, &db, "codex", "Work"), Some(home.clone()));
+        assert_eq!(account_dir(&cfg, &db, "codex", "Work"), Some(home.clone()));
+
+        let legacy = managed_root().join("codex").join("work");
+        std::fs::create_dir(&legacy).unwrap();
+        crate::fsperm::restrict_dir_to_owner(&legacy).unwrap();
+        let start = full_verifications();
+        assert_eq!(account_dir(&cfg, &db, "codex", "Work"), None);
+        assert_eq!(full_verifications(), start + 1);
+        assert!(legacy.is_dir());
     }
 
     #[test]

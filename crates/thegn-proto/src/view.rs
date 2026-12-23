@@ -70,6 +70,9 @@ pub const FEATURE_CALENDAR_V1: &str = "calendar.v1";
 pub const FEATURE_PIPELINE_V1: &str = "pipeline.v1";
 /// `Hello.features` entry advertising the open share/forward view.
 pub const FEATURE_SHARES_V1: &str = "shares.v1";
+/// `Hello.features` entry advertising the plugin counters and status-bar
+/// segments view.
+pub const FEATURE_PLUGINS_V1: &str = "plugins.v1";
 
 /// Body schema number carried by every snapshot. Bumped only when an existing
 /// field changes meaning; additive fields never bump it.
@@ -103,7 +106,7 @@ pub const MAX_SECTION_DETAIL: usize = 2048;
 /// The name of one view topic.
 ///
 /// Wire form is a string: `sessions`, `worktrees`, `status`, `config`, `weather`,
-/// `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `calendar:<yyyy-mm>`, `sidebar`, or `panel:<worktree id>:<section>`. Anything else (including a
+/// `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `plugins`, `calendar:<yyyy-mm>`, `sidebar`, or `panel:<worktree id>:<section>`. Anything else (including a
 /// malformed `panel:` topic) is [`TopicId::Unknown`] and keeps its raw text.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TopicId {
@@ -140,6 +143,8 @@ pub enum TopicId {
     Pipeline,
     /// Open ingress shares and port forwards (contains sensitive URLs).
     Shares,
+    /// Plugin runtime counters and status-bar segments.
+    Plugins,
     /// A topic this build does not know (forward compatibility).
     Unknown(String),
 }
@@ -182,6 +187,7 @@ impl TopicId {
             }
             "pipeline" => TopicId::Pipeline,
             "shares" => TopicId::Shares,
+            "plugins" => TopicId::Plugins,
             "sidebar" => TopicId::Sidebar,
             _ => match raw.strip_prefix("panel:") {
                 Some(suffix) if suffix.starts_with("wt_") => {
@@ -229,6 +235,7 @@ impl TopicId {
             TopicId::Calendar { year, month } => format!("calendar:{year:04}-{month:02}"),
             TopicId::Pipeline => "pipeline".into(),
             TopicId::Shares => "shares".into(),
+            TopicId::Plugins => "plugins".into(),
             TopicId::Sidebar => "sidebar".into(),
             TopicId::Panel(path) => format!("panel:{}", percent_encode(path)),
             TopicId::PanelSection { worktree, section } => {
@@ -265,6 +272,7 @@ impl TopicId {
             TopicId::Calendar { .. } => "calendar",
             TopicId::Pipeline => "pipeline",
             TopicId::Shares => "shares",
+            TopicId::Plugins => "plugins",
             TopicId::Sidebar => "sidebar",
             TopicId::Panel(_) => "panel",
             TopicId::PanelSection { .. } => "panel",
@@ -352,7 +360,7 @@ impl JsonSchema for TopicId {
     fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
             "type": "string",
-            "description": "A view topic: `sessions`, `worktrees`, `status`, `config`, `weather`, `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `calendar:<yyyy-mm>` or `panel:<percent-encoded worktree path>`; any other string is an unknown topic."
+            "description": "A view topic: `sessions`, `worktrees`, `status`, `config`, `weather`, `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `plugins`, `calendar:<yyyy-mm>` or `panel:<percent-encoded worktree path>`; any other string is an unknown topic."
         })
     }
 }
@@ -1306,6 +1314,17 @@ pub struct ShareViewItem {
     /// Unix milliseconds when known; current stores do not record an expiry.
     pub expires_at_ms: Option<i64>,
     pub worktree: String,
+    /// The stored lifecycle state of a share (`starting`, `up`, `stopping`,
+    /// `failed`, `unknown`). Empty for a forward and for an older service.
+    pub state: String,
+    /// The share provider id (`bore`, `frp`, `tailscale`, `iroh`). Empty for a
+    /// forward and for an older service.
+    pub provider: String,
+    /// Whether the service itself supervises this share, so it stays up after
+    /// every client has gone. `false` for one a client process owns.
+    pub service_owned: bool,
+    /// Why a `failed` service share failed. Empty otherwise.
+    pub error: String,
 }
 
 /// Open ingress shares and port forwards. This is user-level because URLs may
@@ -1314,6 +1333,54 @@ pub struct ShareViewItem {
 #[serde(default)]
 pub struct SharesView {
     pub items: Vec<ShareViewItem>,
+    pub truncated: bool,
+}
+
+/// Longest status-bar segment text the `plugins` topic carries, in bytes.
+pub const MAX_PLUGIN_SEGMENT_BYTES: usize = 160;
+/// Most status-bar segments the `plugins` topic carries.
+pub const MAX_PLUGIN_SEGMENTS: usize = 32;
+
+/// One plugin's runtime counters, as the `plugins` topic carries them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct PluginCountersView {
+    pub plugin: String,
+    pub in_flight: u64,
+    pub rejected: u64,
+    pub timed_out: u64,
+    pub lost: u64,
+    pub queue_drops: u64,
+    pub coalesced: u64,
+    pub sched_skipped: u64,
+    pub sched_overloaded: u64,
+}
+
+/// One plugin-contributed status-bar segment: the contribution's label and the
+/// plain text it currently shows.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct PluginSegmentView {
+    /// The contributing plugin's id.
+    pub plugin: String,
+    /// The contribution's declared label.
+    pub label: String,
+    /// The segment's text, at most [`MAX_PLUGIN_SEGMENT_BYTES`] bytes.
+    pub text: String,
+}
+
+/// `plugins`: the plugin runtime's counters and status-bar segments.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct PluginsView {
+    /// Whether a plugin runtime has published anything.
+    pub published: bool,
+    /// Whether that runtime is still running. Segments of a runtime that is
+    /// gone are dropped rather than shown stale.
+    pub live: bool,
+    pub rows: Vec<PluginCountersView>,
+    /// In stable (plugin id, contribution) order.
+    pub segments: Vec<PluginSegmentView>,
     pub truncated: bool,
 }
 
@@ -1512,6 +1579,16 @@ impl ViewBody for SharesView {
     }
 }
 
+impl ViewBody for PluginsView {
+    fn shrink(&mut self) -> bool {
+        // Segments are what a client draws; give up counters first.
+        halve(&mut self.rows) || halve(&mut self.segments)
+    }
+    fn mark_truncated(&mut self) {
+        self.truncated = true;
+    }
+}
+
 impl ViewBody for ReviewView {
     fn shrink(&mut self) -> bool {
         let mut cut = false;
@@ -1620,6 +1697,7 @@ pub enum ViewData {
     Calendar(CalendarView),
     Pipeline(PipelineView),
     Shares(SharesView),
+    Plugins(PluginsView),
     /// The service could not fit the body into one frame even after cutting
     /// rows ([`TRUNCATED_BODY`]). Distinct from an empty body: draw "too large",
     /// not "nothing here".
@@ -1672,6 +1750,7 @@ impl ViewData {
             TopicId::Calendar { .. } => ViewData::Calendar(typed(body)?),
             TopicId::Pipeline => ViewData::Pipeline(typed(body)?),
             TopicId::Shares => ViewData::Shares(typed(body)?),
+            TopicId::Plugins => ViewData::Plugins(typed(body)?),
             TopicId::Unknown(_) => ViewData::Unknown(typed(body)?),
         })
     }
@@ -2167,6 +2246,10 @@ mod tests {
             (
                 "shares",
                 r#"{"items":[{"kind":"share","target":"3000","url":"https://share.invalid/x","expires_at_ms":null,"worktree":"/tmp/wt"}],"truncated":false}"#,
+            ),
+            (
+                "plugins",
+                r#"{"published":true,"live":true,"rows":[{"plugin":"clock","in_flight":1}],"segments":[{"plugin":"clock","label":"Clock","text":"12:00"}],"truncated":false}"#,
             ),
         ] {
             let topic_id = TopicId::parse(topic);

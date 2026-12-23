@@ -2,6 +2,7 @@
 //! double-counting observed on this host (259:0 and 254:0 both have no whole
 //! disk holders, while 254:0 duplicates 259:0 and 253:0 is zram).
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -18,21 +19,147 @@ use crate::collect::{CollectError, Collector, CollectorId, TickCtx};
 
 pub trait CgroupFs {
     fn read(&mut self, path: &Path, buf: &mut Vec<u8>) -> io::Result<usize>;
+
+    /// Marks the end of one sampling pass, letting an implementation release
+    /// whatever it kept for paths the pass did not read.
+    fn end_tick(&mut self) {}
 }
 
+/// Upper bound on descriptors one [`RealFs`] keeps open: 64 targets times the
+/// 11 files read per target.
+const HELD_CAP: usize = MAX_GROUPS * 11;
+
+#[derive(Debug)]
+struct HeldFile {
+    file: File,
+    generation: u64,
+}
+
+/// Reads cgroup pseudo-files through descriptors kept open across ticks, so a
+/// steady-state read is one `pread` instead of `open`/`read`/`close`. Files
+/// that fail to open are not remembered and are retried on the next read, so a
+/// file or scope that appears later is picked up. A held descriptor whose read
+/// fails (a removed cgroup answers `ENODEV`) is dropped and the path reopened
+/// once, so a vanished scope reports the open error and a recreated one is
+/// followed. On descriptor exhaustion the held descriptors are released, the
+/// failed open is retried without retaining it, and the admission budget is
+/// reduced below the released headroom. [`CgroupFs::end_tick`] closes
+/// descriptors the pass did not read.
 #[derive(Debug, Default)]
 pub struct RealFs {
     fallback: bool,
+    held: HashMap<PathBuf, HeldFile>,
+    generation: u64,
+    cap: Option<usize>,
+    #[cfg(test)]
+    opens: usize,
+    #[cfg(test)]
+    inject_open_error: Option<i32>,
+}
+
+impl RealFs {
+    #[cfg(test)]
+    pub(super) fn with_cap(cap: usize) -> Self {
+        Self {
+            cap: Some(cap),
+            ..Self::default()
+        }
+    }
+
+    /// `(opens attempted, descriptors held)`.
+    #[cfg(test)]
+    pub(super) fn counters(&self) -> (usize, usize) {
+        (self.opens, self.held.len())
+    }
+
+    /// Held-descriptor budget: an eighth of the soft `RLIMIT_NOFILE`, at most
+    /// `HELD_CAP`. Reads beyond it open and close per read as before.
+    fn cap(&mut self) -> usize {
+        *self
+            .cap
+            .get_or_insert_with(|| (crate::procs_linux::kept_max_from_rlimit() / 2).min(HELD_CAP))
+    }
+
+    /// Drops every held descriptor, e.g. on discovery or descriptor pressure.
+    fn clear(&mut self) {
+        self.held.clear();
+        self.generation = 0;
+    }
+
+    /// Releases held descriptors after `EMFILE`/`ENFILE` and shrinks the
+    /// admission budget so the cache does not immediately reclaim the released
+    /// headroom.
+    fn relieve_fd_pressure(&mut self) {
+        let released = self.held.len();
+        self.held.clear();
+        let cap = self.cap();
+        self.cap = Some((released / 2).min(cap));
+    }
+
+    #[cfg(test)]
+    fn open_file(&mut self, path: &Path) -> io::Result<File> {
+        if let Some(errno) = self.inject_open_error.take() {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        File::open(path)
+    }
+
+    #[cfg(not(test))]
+    fn open_file(&self, path: &Path) -> io::Result<File> {
+        File::open(path)
+    }
+}
+
+fn fd_exhausted(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EMFILE) | Some(libc::ENFILE))
 }
 
 impl CgroupFs for RealFs {
     fn read(&mut self, path: &Path, buf: &mut Vec<u8>) -> io::Result<usize> {
-        let mut file = File::open(path)?;
         let size = buf.capacity().max(4096);
         if buf.len() < size {
             buf.resize(size, 0);
         }
-        procfile::fill(&mut file, buf, &mut self.fallback)
+        if let Some(held) = self.held.get_mut(path) {
+            if let Ok(length) = procfile::fill(&mut held.file, buf, &mut self.fallback) {
+                held.generation = self.generation;
+                return Ok(length);
+            }
+            // ENODEV/NotFound (cgroup removed) or any other failure: the
+            // descriptor is useless, so reopen by path below.
+            self.held.remove(path);
+        }
+        #[cfg(test)]
+        {
+            self.opens = self.opens.saturating_add(1);
+        }
+        let mut file = match self.open_file(path) {
+            Ok(file) => file,
+            Err(error) if fd_exhausted(&error) => {
+                self.relieve_fd_pressure();
+                let mut file = self.open_file(path)?;
+                let length = procfile::fill(&mut file, buf, &mut self.fallback)?;
+                return Ok(length);
+            }
+            Err(error) => return Err(error),
+        };
+        let length = procfile::fill(&mut file, buf, &mut self.fallback)?;
+        if self.held.len() < self.cap() {
+            self.held.insert(
+                path.to_path_buf(),
+                HeldFile {
+                    file,
+                    generation: self.generation,
+                },
+            );
+        }
+        Ok(length)
+    }
+
+    fn end_tick(&mut self) {
+        let generation = self.generation;
+        self.held.retain(|_, held| held.generation == generation);
+        self.generation = generation.wrapping_add(1);
     }
 }
 
@@ -68,13 +195,27 @@ fn read_bytes<F: CgroupFs>(fs: &mut F, path: &Path, buf: &mut Vec<u8>) -> Option
 
 /// Held cgroup pseudo-files are read from offset zero without reopening them on
 /// each sample. `None` entries remember files absent at discovery.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct HeldFiles {
     files: Vec<Option<File>>,
     present: Vec<bool>,
     reopen_needed: Vec<bool>,
+    scratch: [u8; 4096],
     #[cfg(test)]
     open_attempts: usize,
+}
+
+impl Default for HeldFiles {
+    fn default() -> Self {
+        Self {
+            files: Vec::new(),
+            present: Vec::new(),
+            reopen_needed: Vec::new(),
+            scratch: [0_u8; 4096],
+            #[cfg(test)]
+            open_attempts: 0,
+        }
+    }
 }
 
 impl HeldFiles {
@@ -103,14 +244,13 @@ impl HeldFiles {
         let file = self.files.get(index)?.as_ref()?;
         buf.clear();
         let mut offset = 0_u64;
-        let mut chunk = [0_u8; 4096];
         loop {
-            match file.read_at(&mut chunk, offset) {
+            match file.read_at(&mut self.scratch, offset) {
                 Ok(0) => break,
                 Ok(length) => {
-                    buf.extend_from_slice(&chunk[..length]);
+                    buf.extend_from_slice(&self.scratch[..length]);
                     offset = offset.saturating_add(length as u64);
-                    if length < chunk.len() {
+                    if length < self.scratch.len() {
                         break;
                     }
                 }
@@ -284,6 +424,7 @@ impl Collector for CgroupCollector {
     }
 
     fn discover(&mut self, env: &Env) -> Health {
+        self.fs.clear();
         self.held = HeldFiles::default();
         let root = env
             .cgroup_root
@@ -347,6 +488,7 @@ impl Collector for CgroupCollector {
                 sample,
             });
         }
+        self.fs.end_tick();
         frame.sampled.insert(CollectorId::Cgroup);
         Ok(())
     }
@@ -358,6 +500,7 @@ impl Collector for CgroupCollector {
         self.buffer.clear();
         self.path_buffer.clear();
         self.held = HeldFiles::default();
+        self.fs = RealFs::default();
     }
 }
 
@@ -445,6 +588,219 @@ mod tests {
         assert!(buf.len() >= 8192);
     }
 
+    const GROUP_FILES: [&str; 11] = [
+        "cpu.stat",
+        "memory.current",
+        "memory.peak",
+        "memory.stat",
+        "memory.events",
+        "memory.swap.current",
+        "pids.current",
+        "cpu.pressure",
+        "memory.pressure",
+        "io.pressure",
+        "io.stat",
+    ];
+
+    fn write_group(group: &Path, current: &[u8]) {
+        std::fs::create_dir_all(group).unwrap();
+        for name in GROUP_FILES {
+            std::fs::write(group.join(name), b"1\n").unwrap();
+        }
+        std::fs::write(group.join("memory.current"), current).unwrap();
+    }
+
+    #[test]
+    fn real_fs_opens_each_group_file_once_across_ticks() {
+        let temp = tempfile::tempdir().unwrap();
+        let group = temp.path().join("group");
+        write_group(&group, b"123\n");
+        let mut fs = super::RealFs::with_cap(64);
+        let mut buf = Vec::new();
+        let mut sample = CgroupSample::default();
+        for tick in 0..20_u64 {
+            std::fs::write(group.join("memory.current"), format!("{tick}\n")).unwrap();
+            let mut path = group.clone();
+            read_group(
+                &mut fs,
+                &DeviceFilter::default(),
+                &mut buf,
+                &mut sample,
+                &mut path,
+            );
+            fs.end_tick();
+            assert_eq!(sample.mem_current, Some(tick));
+            assert_eq!(sample.pids_current, Some(1));
+        }
+        assert_eq!(fs.opens, GROUP_FILES.len());
+        assert_eq!(fs.held.len(), GROUP_FILES.len());
+    }
+
+    #[test]
+    fn real_fs_retries_absent_files_and_drops_unread_or_over_cap_descriptors() {
+        let temp = tempfile::tempdir().unwrap();
+        let late = temp.path().join("memory.peak");
+        let mut fs = super::RealFs::with_cap(2);
+        let mut buf = Vec::new();
+        assert!(fs.read(&late, &mut buf).is_err());
+        fs.end_tick();
+        assert!(fs.held.is_empty());
+        std::fs::write(&late, b"7\n").unwrap();
+        let length = fs.read(&late, &mut buf).unwrap();
+        assert_eq!(&buf[..length], b"7\n");
+
+        let second = temp.path().join("second");
+        let third = temp.path().join("third");
+        std::fs::write(&second, b"2\n").unwrap();
+        std::fs::write(&third, b"3\n").unwrap();
+        fs.read(&second, &mut buf).unwrap();
+        let length = fs.read(&third, &mut buf).unwrap();
+        assert_eq!(&buf[..length], b"3\n");
+        assert_eq!(fs.held.len(), 2);
+        assert!(!fs.held.contains_key(&third));
+        fs.end_tick();
+        assert_eq!(fs.held.len(), 2);
+
+        fs.read(&late, &mut buf).unwrap();
+        fs.end_tick();
+        assert_eq!(fs.held.len(), 1);
+        assert!(fs.held.contains_key(&late));
+    }
+
+    #[test]
+    fn real_fs_releases_held_descriptors_on_fd_exhaustion_without_reclaiming_headroom() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        let third = temp.path().join("third");
+        let fourth = temp.path().join("fourth");
+        for (path, contents) in [
+            (&first, b"1\n" as &[u8]),
+            (&second, b"2\n"),
+            (&third, b"3\n"),
+            (&fourth, b"4\n"),
+        ] {
+            std::fs::write(path, contents).unwrap();
+        }
+        let mut fs = super::RealFs::with_cap(4);
+        let mut buf = Vec::new();
+        fs.read(&first, &mut buf).unwrap();
+        fs.read(&second, &mut buf).unwrap();
+        assert_eq!(fs.held.len(), 2);
+
+        // The next open hits EMFILE: held descriptors are released and the
+        // retried open succeeds without being retained.
+        fs.inject_open_error = Some(libc::EMFILE);
+        let length = fs.read(&third, &mut buf).unwrap();
+        assert_eq!(&buf[..length], b"3\n");
+        assert!(fs.held.is_empty());
+
+        // Admission drops to half of the released descriptor count (2 -> 1),
+        // so the freed headroom is not immediately reclaimed.
+        for (path, expected) in [
+            (&first, b"1\n" as &[u8]),
+            (&second, b"2\n"),
+            (&fourth, b"4\n"),
+        ] {
+            let length = fs.read(path, &mut buf).unwrap();
+            assert_eq!(&buf[..length], expected);
+        }
+        assert_eq!(fs.held.len(), 1);
+        assert!(fs.held.contains_key(&first));
+        fs.end_tick();
+        assert_eq!(fs.held.len(), 1);
+    }
+
+    /// A directory descriptor fails every read, standing in for the `ENODEV`
+    /// a held file of a removed cgroup returns.
+    fn hold_dead_descriptor(fs: &mut super::RealFs, path: &Path, dir: &Path) {
+        fs.held.insert(
+            path.to_path_buf(),
+            super::HeldFile {
+                file: std::fs::File::open(dir).unwrap(),
+                generation: fs.generation,
+            },
+        );
+    }
+
+    #[test]
+    fn real_fs_failed_held_read_reopens_by_path_and_vanished_scope_reports_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let recreated = temp.path().join("cpu.stat");
+        std::fs::write(&recreated, b"usage_usec 5\n").unwrap();
+        let mut fs = super::RealFs::with_cap(8);
+        let mut buf = Vec::new();
+        hold_dead_descriptor(&mut fs, &recreated, temp.path());
+        let length = fs.read(&recreated, &mut buf).unwrap();
+        assert_eq!(&buf[..length], b"usage_usec 5\n");
+        assert_eq!(fs.opens, 1);
+        let length = fs.read(&recreated, &mut buf).unwrap();
+        assert_eq!(&buf[..length], b"usage_usec 5\n");
+        assert_eq!(fs.opens, 1);
+
+        let vanished = temp.path().join("gone.scope").join("cpu.stat");
+        hold_dead_descriptor(&mut fs, &vanished, temp.path());
+        let error = fs.read(&vanished, &mut buf).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(!fs.held.contains_key(&vanished));
+    }
+
+    #[test]
+    fn collector_holds_target_files_and_releases_them_with_the_target() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("cgroup.controllers"), b"cpu memory").unwrap();
+        write_group(&temp.path().join("first"), b"10\n");
+        write_group(&temp.path().join("second"), b"20\n");
+        let mut collector = CgroupCollector {
+            root: Some(temp.path().to_path_buf()),
+            fs: super::RealFs::with_cap(64),
+            ..CgroupCollector::default()
+        };
+        collector.set_targets(&[PathBuf::from("first"), PathBuf::from("second")]);
+        let mut frame = MonitorFrame::default();
+        for _ in 0..10 {
+            collector.sample(&TickCtx::default(), &mut frame).unwrap();
+        }
+        assert_eq!(frame.parts.cgroup.groups[0].sample.mem_current, Some(10));
+        assert_eq!(frame.parts.cgroup.groups[1].sample.mem_current, Some(20));
+        assert_eq!(collector.fs.opens, 2 * GROUP_FILES.len());
+
+        collector.set_targets(&[PathBuf::from("second")]);
+        collector.sample(&TickCtx::default(), &mut frame).unwrap();
+        assert_eq!(collector.fs.opens, 2 * GROUP_FILES.len());
+        assert_eq!(collector.fs.held.len(), GROUP_FILES.len());
+        assert!(
+            collector
+                .fs
+                .held
+                .keys()
+                .all(|path| path.starts_with(temp.path().join("second")))
+        );
+        collector.close();
+        assert!(collector.fs.held.is_empty());
+    }
+
+    #[test]
+    fn discovery_of_absent_root_releases_sampled_descriptors() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("cgroup.controllers"), b"cpu memory").unwrap();
+        write_group(&temp.path().join("group"), b"10\n");
+        let mut collector = CgroupCollector::default();
+        collector.set_targets(&[PathBuf::from("group")]);
+        let env = Env {
+            cgroup_root: Some(temp.path().to_path_buf()),
+            ..Env::default()
+        };
+        assert_eq!(collector.discover(&env), Health::Ok);
+        let mut frame = MonitorFrame::default();
+        collector.sample(&TickCtx::default(), &mut frame).unwrap();
+        assert_eq!(collector.fs.held.len(), GROUP_FILES.len());
+
+        std::fs::remove_file(temp.path().join("cgroup.controllers")).unwrap();
+        assert_eq!(collector.discover(&env), Health::Absent(Absent::NotOnThisOs));
+        assert!(collector.fs.held.is_empty());
+    }
+
     #[test]
     fn held_memory_limit_files_parse_values_and_do_not_reopen_steady_state() {
         use crate::collect::model::cgroup::Limit;
@@ -479,6 +835,31 @@ mod tests {
         }
         std::fs::rename(&max, group.join("memory.max.old")).unwrap();
         assert_eq!(held.read(0, &mut buf), Some(5));
+    }
+
+    #[test]
+    fn held_files_reuse_scratch_without_leaking_previous_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let long = temp.path().join("long");
+        let short = temp.path().join("short");
+        let long_contents = vec![b'A'; 5000];
+        std::fs::write(&long, &long_contents).unwrap();
+        std::fs::write(&short, b"max\n").unwrap();
+        let mut held = HeldFiles::default();
+        held.discover([long, short].into_iter());
+        let mut buf = Vec::new();
+
+        let long_len = held.read(0, &mut buf).unwrap();
+        assert_eq!(long_len, long_contents.len());
+        assert_eq!(buf, long_contents);
+
+        let short_len = held.read(1, &mut buf).unwrap();
+        assert_eq!(short_len, 4);
+        assert_eq!(buf, b"max\n".to_vec());
+        assert!(
+            held.scratch[short_len..].iter().all(|&byte| byte == b'A'),
+            "scratch storage was zeroed or overwritten beyond the bytes read"
+        );
     }
 
     #[test]

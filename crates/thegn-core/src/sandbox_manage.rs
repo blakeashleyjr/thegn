@@ -659,13 +659,19 @@ impl Health {
 /// `running` / `stopped`. Docker's `Up … (Paused)` status is not running.
 pub fn container_running(status: &str) -> bool {
     let s = status.trim();
-    !s.to_ascii_lowercase().contains("(paused)")
-        && (s.starts_with("Up") || s.eq_ignore_ascii_case("running"))
+    !container_paused(s) && (s.starts_with("Up") || s.eq_ignore_ascii_case("running"))
+}
+
+/// Docker says `Up … (Paused)`; podman and Apple report the bare state
+/// (`Paused` / `paused`).
+fn container_paused(status: &str) -> bool {
+    let s = status.trim();
+    s.eq_ignore_ascii_case("paused") || s.to_ascii_lowercase().contains("(paused)")
 }
 
 /// Roll a `ps` status string up to a [`Health`].
 pub fn container_health(status: &str) -> Health {
-    if status.to_ascii_lowercase().contains("(paused)") {
+    if container_paused(status) {
         return Health::Paused;
     }
     if !container_running(status) {
@@ -848,51 +854,52 @@ fn json_u64(v: &serde_json::Value) -> Option<u64> {
 pub fn parse_owned_images(output: &str) -> Vec<OwnedImage> {
     let mut seen_references = std::collections::HashSet::new();
     let mut seen_image_ids = std::collections::HashSet::new();
-    rows_of(output)
-        .into_iter()
-        .filter_map(|r| {
-            // podman: {Id, Names:[...], Size (int)}; docker: {ID, Repository,
-            // Tag, Size ("123MB")}.
-            let reference = image_reference(&r)?;
+    let mut owned = Vec::new();
+    for r in rows_of(output) {
+        // podman: {Id, Names:[...], Size (int)} — ONE row per image, with every
+        // tag in `Names`; docker: {ID, Repository, Tag, Size ("123MB")} — one
+        // row per tag. Visit every reference so a managed tag listed after a
+        // foreign one (or after another managed one) still reaches prune.
+        let image_id = r
+            .get("Id")
+            .or_else(|| r.get("ID"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let size = match r.get("Size") {
+            Some(serde_json::Value::Number(n)) => n.as_u64(),
+            Some(serde_json::Value::String(s)) => parse_size_bytes(s),
+            _ => None,
+        };
+        for reference in image_references(&r) {
             if !is_owned_image(&reference) {
-                return None;
+                continue;
             }
             // Remove by the managed tag, not by image ID: classic Docker
             // refuses an ID while multiple tags still reference it. Distinct
             // tags count as one image for footprint purposes, but all tags
             // must reach prune so foreign tags sharing the ID stay untouched.
             if !seen_references.insert(reference.clone()) {
-                return None;
+                continue;
             }
-            let image_id = r
-                .get("Id")
-                .or_else(|| r.get("ID"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let size_bytes = match r.get("Size") {
-                Some(serde_json::Value::Number(n)) => n.as_u64(),
-                Some(serde_json::Value::String(s)) => parse_size_bytes(s),
-                _ => None,
-            };
-            // Docker reports the same image size once per tag. Keep it on
-            // only the first row for that image while retaining each tag.
+            // The engine reports the same image size once per tag. Keep it on
+            // only the first reference for that image while retaining each tag.
             let size_bytes = if image_id
                 .as_ref()
                 .is_none_or(|id| seen_image_ids.insert(id.clone()))
             {
-                size_bytes
+                size
             } else {
                 None
             };
-            let remove_ref = reference.clone();
-            Some(OwnedImage {
-                remove_ref,
-                image_id,
+            owned.push(OwnedImage {
+                remove_ref: reference.clone(),
+                image_id: image_id.clone(),
                 reference,
                 size_bytes,
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    owned
 }
 
 /// Count image objects rather than tags in an owned image listing.
@@ -909,20 +916,21 @@ pub(crate) fn owned_image_count(images: &[OwnedImage]) -> u64 {
     (ids.len() as u64).saturating_add(anonymous)
 }
 
-fn image_reference(r: &serde_json::Value) -> Option<String> {
-    // podman: `Names` is an array of full references.
-    if let Some(name) = r
-        .get("Names")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(|v| v.as_str())
-    {
-        return Some(name.to_string());
+fn image_references(r: &serde_json::Value) -> Vec<String> {
+    // podman: `Names` is an array of every full reference the image carries.
+    if let Some(names) = r.get("Names").and_then(|v| v.as_array()) {
+        return names
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::to_string)
+            .collect();
     }
     // docker: Repository + Tag.
-    let repo = r.get("Repository").and_then(|v| v.as_str())?;
+    let Some(repo) = r.get("Repository").and_then(|v| v.as_str()) else {
+        return Vec::new();
+    };
     let tag = r.get("Tag").and_then(|v| v.as_str()).unwrap_or("latest");
-    Some(format!("{repo}:{tag}"))
+    vec![format!("{repo}:{tag}")]
 }
 
 /// Parse `volume ls --filter label=thegn.managed=true` output. Every row is

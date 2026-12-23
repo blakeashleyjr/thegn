@@ -1,8 +1,8 @@
 //! `info.get`: the Info screen's report, built in the daemon.
 //!
 //! The report is the one `thegn info --json` prints and the TUI's Info popup
-//! renders ([`crate::cmd::info::gather`]); this module only resolves the
-//! target against the registry, hands `gather` the daemon's own live sessions,
+//! renders (`crate::cmd::info::gather_with_db`); this module only resolves the
+//! target against the registry, hands the report builder the daemon's own live sessions,
 //! and — for a caller that is not entitled to the whole report — applies
 //! [`thegn_core::info_model::redact_for_remote`]. Everything blocking (the
 //! database, git) runs on `spawn_blocking`.
@@ -224,7 +224,7 @@ fn build_reply_inner(
     };
     let config_path: Option<PathBuf> =
         Some(crate::hydrate::config_source_path().unwrap_or_else(thegn_core::config::Config::path));
-    let mut report = crate::cmd::info::gather(config, config_path, &target, live)
+    let mut report = crate::cmd::info::gather_with_db(config, config_path, &target, live, &db)
         .map_err(ControlError::Internal)?;
     let redacted = if full {
         Vec::new()
@@ -335,6 +335,30 @@ mod tests {
         assert_eq!(remote.report["settings"], serde_json::json!([]));
         assert_eq!(remote.report["backends"], serde_json::json!([]));
         assert!(remote.report["sessions"].is_array(), "sessions are kept");
+    }
+
+    /// Regression: `info.get` resolved its target on one connection and then
+    /// opened a second for the report while still holding the first, taking two
+    /// of the gate's four slots per request.
+    #[test]
+    fn a_report_is_built_on_the_connection_that_resolved_its_target() {
+        let _state = crate::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().display().to_string();
+        let db = Db::open().unwrap();
+        db.put_workspace(&root, "demo", "repo").unwrap();
+        db.put_worktree("demo/feat", &root, &root, "feat", None, None)
+            .unwrap();
+        drop(db);
+
+        let before = thegn_core::db_open_stats::total_opens();
+        build_reply(&Config::default(), None, Some(root), Vec::new(), true).unwrap();
+        assert_eq!(
+            thegn_core::db_open_stats::total_opens() - before,
+            1,
+            // This exact count relies on nextest running each test in its own process.
+            "one info.get report must open the state database once"
+        );
     }
 
     #[test]

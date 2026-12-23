@@ -135,6 +135,7 @@ fn private_state_refusal(plugin: &str, path: &Path, error: &str) -> SpecProblem 
             "refused: private state directory {}: {error}; plugin not started",
             path.display()
         ),
+        rejection_kind: None,
     }
 }
 
@@ -151,7 +152,7 @@ fn resolve_launch_env_with(
     state_anchor: &Path,
     resolve: impl FnMut(&SecretRef, &str) -> Option<String>,
 ) -> Result<BTreeMap<String, String>, SpecProblem> {
-    let mut env = resolve_env_with(plugin, resolve)?;
+    let mut env = resolve_env_entries(plugin, resolve, true)?;
     let path = ensure_plugin_state_dir(state_anchor, plugin.spec.manifest.id.as_str())?;
     let path = path.to_str().ok_or_else(|| {
         private_state_refusal(
@@ -166,7 +167,15 @@ fn resolve_launch_env_with(
 
 fn resolve_env_with(
     plugin: &LoadedPlugin,
+    resolve: impl FnMut(&SecretRef, &str) -> Option<String>,
+) -> Result<BTreeMap<String, String>, SpecProblem> {
+    resolve_env_entries(plugin, resolve, false)
+}
+
+fn resolve_env_entries(
+    plugin: &LoadedPlugin,
     mut resolve: impl FnMut(&SecretRef, &str) -> Option<String>,
+    ignore_state_dir: bool,
 ) -> Result<BTreeMap<String, String>, SpecProblem> {
     let id = plugin.spec.manifest.id.as_str();
     let consumer = format!("plugin:{id}");
@@ -181,7 +190,11 @@ fn resolve_env_with(
                 problem: format!(
                     "refused: env key {key:?} is reserved by the host; plugin not started"
                 ),
+                rejection_kind: None,
             });
+        }
+        if ignore_state_dir && plugin.dir.is_none() && key == PLUGIN_STATE_DIR_ENV {
+            continue;
         }
         let reference = SecretRef::parse(raw, BareAs::Literal);
         if reference.is_literal() {
@@ -211,6 +224,7 @@ fn directory_refusal(plugin: &str, key: &str, reference: &SecretRef) -> SpecProb
             "refused: env {key}: secret reference {} in plugin.toml is not allowed; only a [[plugins]] entry in your config may use keyring:/env:/file: references. Move the env value to a [[plugins]] entry; plugin not started",
             reference.audit_name()
         ),
+        rejection_kind: None,
     }
 }
 
@@ -221,6 +235,7 @@ fn empty_refusal(plugin: &str, key: &str, reference: &SecretRef) -> SpecProblem 
             "refused: env {key}: secret reference {} has an empty name; set the variable/account/path or remove the entry; plugin not started",
             reference.audit_name()
         ),
+        rejection_kind: None,
     }
 }
 
@@ -231,6 +246,7 @@ fn unresolved_refusal(plugin: &str, key: &str, reference: &SecretRef) -> SpecPro
             "refused: env {key}: secret reference {} did not resolve (missing, empty, or keyring unavailable); plugin not started",
             reference.audit_name()
         ),
+        rejection_kind: None,
     }
 }
 
@@ -541,5 +557,45 @@ mod tests {
             resolved[PLUGIN_STATE_DIR_ENV],
             anchor.join("plugins/hello").to_str().unwrap()
         );
+    }
+
+    #[test]
+    fn launch_env_ignores_configured_state_dir_secret_reference() {
+        let tmp = tempfile::tempdir().unwrap();
+        let anchor = tmp.path().join("state");
+        let plugin = make_plugin(&[(PLUGIN_STATE_DIR_ENV, "env:UNSET")], None);
+        let mut called = false;
+        let resolved = resolve_launch_env_with(&plugin, &anchor, |_, _| {
+            called = true;
+            None
+        })
+        .unwrap();
+        assert!(!called);
+        assert_eq!(
+            resolved[PLUGIN_STATE_DIR_ENV],
+            anchor.join("plugins/hello").to_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn launch_env_refuses_directory_manifest_state_dir_reference() {
+        let tmp = tempfile::tempdir().unwrap();
+        let anchor = tmp.path().join("state");
+        let plugin = make_plugin(
+            &[(PLUGIN_STATE_DIR_ENV, "keyring:work")],
+            Some("plugin-dir".into()),
+        );
+        let mut called = false;
+        let result = resolve_launch_env_with(&plugin, &anchor, |_, _| {
+            called = true;
+            Some("unexpected".into())
+        });
+        assert!(!called);
+        let Err(problem) = result else {
+            panic!("directory manifest state-dir reference was accepted")
+        };
+        assert!(problem.problem.contains(PLUGIN_STATE_DIR_ENV));
+        assert!(problem.problem.contains("plugin.toml"));
+        assert!(problem.problem.contains("[[plugins]]"));
     }
 }

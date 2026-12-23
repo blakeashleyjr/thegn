@@ -20,6 +20,7 @@ pub(crate) enum PrivateWriteFault {
     Fchmod,
     Write,
     DirSync,
+    DirSyncUnsupported,
 }
 
 #[cfg(test)]
@@ -27,6 +28,22 @@ thread_local! {
     static PRIVATE_WRITE_FAULT: std::cell::Cell<Option<PrivateWriteFault>> = const { std::cell::Cell::new(None) };
     #[cfg(unix)]
     static DIR_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    #[cfg(unix)]
+    static PUBLISH_STAGE_OBSERVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(unix)]
+    static PUBLISH_STAGE_MODE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Directory fsyncs this thread has issued through private-directory writes
+/// and `PrivateDir::sync`; tests reset it with `reset_dir_sync_count`.
+#[cfg(all(test, unix))]
+pub(crate) fn dir_sync_count() -> u32 {
+    DIR_SYNCS.get()
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn reset_dir_sync_count() {
+    DIR_SYNCS.set(0);
 }
 
 #[cfg(test)]
@@ -44,6 +61,26 @@ pub(crate) fn with_private_write_fault<T>(fault: PrivateWriteFault, f: impl FnOn
     PRIVATE_WRITE_FAULT.set(Some(fault));
     let _guard = PrivateWriteFaultGuard;
     f()
+}
+
+#[cfg(all(test, unix))]
+struct PublishStageObserveGuard;
+
+#[cfg(all(test, unix))]
+impl Drop for PublishStageObserveGuard {
+    fn drop(&mut self) {
+        PUBLISH_STAGE_OBSERVE.set(false);
+        PUBLISH_STAGE_MODE.set(None);
+    }
+}
+
+#[cfg(all(test, unix))]
+fn observe_publish_stage_mode<T>(f: impl FnOnce() -> T) -> (T, Option<u32>) {
+    PUBLISH_STAGE_OBSERVE.set(true);
+    PUBLISH_STAGE_MODE.set(None);
+    let _guard = PublishStageObserveGuard;
+    let result = f();
+    (result, PUBLISH_STAGE_MODE.get())
 }
 
 #[cfg(all(test, unix))]
@@ -84,6 +121,8 @@ fn inject_write() -> std::io::Result<()> {
 fn inject_dir_sync() -> std::io::Result<()> {
     if take_private_write_fault(PrivateWriteFault::DirSync) {
         Err(std::io::Error::other("injected directory sync fault"))
+    } else if take_private_write_fault(PrivateWriteFault::DirSyncUnsupported) {
+        Err(std::io::Error::from_raw_os_error(nix::libc::EINVAL))
     } else {
         Ok(())
     }
@@ -241,9 +280,16 @@ fn rotate_log_if_over_checked(
         use nix::unistd::geteuid;
         use std::fs::File;
         use std::os::unix::ffi::OsStrExt;
-        let parent = path.parent().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "log path has no parent")
-        })?;
+        let parent = match path.parent() {
+            Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+            Some(parent) => parent,
+            None => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "log path has no parent",
+                ));
+            }
+        };
         let name = path.file_name().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "log path has no name")
         })?;
@@ -334,6 +380,36 @@ fn rotate_log_if_over_checked(
 /// Open a regular file while following a final-component symlink.
 pub fn open_regular_file_following(path: &Path) -> std::io::Result<std::fs::File> {
     open_regular_file(path, false)
+}
+
+/// Read a small UTF-8 metadata file (for example a Git `.git` pointer or
+/// `commondir`) when it is a regular file. Follows a final-component symlink,
+/// rejects FIFOs, devices and directories before reading, and refuses content
+/// above `max_bytes`.
+pub fn read_regular_text_bounded(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::Read;
+
+    let file = open_regular_file_following(path)?;
+    if file.metadata()?.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} exceeds the metadata size limit", path.display()),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} exceeds the metadata size limit", path.display()),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not valid UTF-8", path.display()),
+        )
+    })
 }
 
 /// The returned descriptor is checked after opening, so callers can safely read from it without
@@ -788,6 +864,216 @@ pub fn create_owner_only_exclusive(path: &Path) -> std::io::Result<std::fs::File
     Ok(file)
 }
 
+/// Open or create an owner-only regular lock file without following a
+/// final-component symlink. The file is never truncated, and an existing
+/// file with wider permissions is tightened on the opened descriptor.
+pub fn open_or_create_owner_only_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use nix::fcntl::{OFlag, open};
+        use nix::sys::stat::{Mode, SFlag, fchmod, fstat};
+        use nix::unistd::geteuid;
+        let fd = open(
+            path,
+            OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )
+        .map_err(nix_io_error)?;
+        let stat = fstat(&fd).map_err(nix_io_error)?;
+        if !mode_is_file_type(stat.st_mode, SFlag::S_IFREG)
+            || stat.st_uid != geteuid().as_raw()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "lock path is not an owned regular file",
+            ));
+        }
+        if stat.st_mode & 0o777 != 0o600 {
+            fchmod(&fd, Mode::from_bits_truncate(0o600)).map_err(nix_io_error)?;
+        }
+        Ok(std::fs::File::from(fd))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            // Open a final reparse point itself instead of following it, and
+            // deny delete sharing so the verified path cannot be replaced
+            // before the DACL is applied to the same object.
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "lock path is not a regular file",
+            ));
+        }
+        restrict_to_owner(path)?;
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "owner-only lock files are unavailable on this platform",
+        ))
+    }
+}
+
+/// Tighten an existing regular file to owner-only without following a final
+/// symlink. Missing paths are ignored; a symlink or non-regular entry is
+/// refused rather than chmodded through.
+pub fn restrict_existing_regular_to_owner(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match open_regular_file(path, true) {
+            Ok(file) => file.set_permissions(std::fs::Permissions::from_mode(0o600)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if !file.metadata()?.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path is not a regular file",
+            ));
+        }
+        restrict_to_owner(path)?;
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_file() => restrict_to_owner(path),
+            Ok(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path is not a regular file",
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Verify that `path`'s parent directory is owned by the current user and not
+/// writable by another local user, so pathname replacement is not possible.
+fn ensure_trusted_parent_directory(path: &Path) -> std::io::Result<()> {
+    if path.file_name().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} has no file name", path.display()),
+        ));
+    }
+    let parent = match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+        Some(parent) => parent,
+        None => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} has no parent directory", path.display()),
+            ));
+        }
+    };
+    let metadata = std::fs::symlink_metadata(parent)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a directory", parent.display()),
+        ));
+    }
+    if !owned_by_current_user(&metadata) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is owned by another user", parent.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.mode() & 0o022 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is group or other writable", parent.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Prepare a missing or existing regular file for use as owner-only storage
+/// before another component opens it by pathname. A missing file is created
+/// exclusively with owner-only permissions before this returns. An existing
+/// regular file is verified to be owned by the current user with a single hard
+/// link and is restricted to its owner through its opened handle. Symlinks,
+/// non-regular files, and files whose parent directory is not trusted are
+/// refused without changing any target's permissions.
+pub fn prepare_owner_only_regular_file(path: &Path) -> std::io::Result<()> {
+    ensure_trusted_parent_directory(path)?;
+    match open_verified_owner_only_regular_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match create_owner_only_exclusive(path) {
+                Ok(_file) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    open_verified_owner_only_regular_file(path)
+                }
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn open_verified_owner_only_regular_file(path: &Path) -> std::io::Result<()> {
+    let file = open_regular_file_nofollow(path)?;
+    let metadata = file.metadata()?;
+    if !owned_by_current_user(&metadata) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is owned by another user", path.display()),
+        ));
+    }
+    ensure_single_link_regular_file(&metadata)?;
+    restrict_open_file_to_owner(&file, path)
+}
+
+#[cfg(unix)]
+fn restrict_open_file_to_owner(file: &std::fs::File, _path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn restrict_open_file_to_owner(_file: &std::fs::File, path: &Path) -> std::io::Result<()> {
+    restrict_to_owner(path)
+}
+
 /// Exclusively create an owner-only file while preventing other processes
 /// from opening it for reading until the returned handle closes. Windows
 /// allows rename sharing but denies read and write sharing during the brief
@@ -855,6 +1141,14 @@ fn cleanup_path(path: &Path) {
     {
         tracing::debug!(%error, path = %path.display(), "unable to remove private temporary");
     }
+}
+
+#[cfg(unix)]
+fn finish_strict_directory_sync(result: std::io::Result<()>) -> std::io::Result<()> {
+    result?;
+    #[cfg(test)]
+    DIR_SYNCS.set(DIR_SYNCS.get().saturating_add(1));
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1113,18 +1407,53 @@ pub fn sync_parent_dir(_parent: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Spell `path` through its final normal component, dropping a trailing
+/// separator or `.` component. `Path::components` already ignores those, but
+/// the kernel resolves `link/` and `link/.` through a leaf symlink even with
+/// `O_NOFOLLOW`; path-based helpers must pass the bare leaf name instead.
+/// Trim the ignored suffix from the original path slice instead of rebuilding
+/// it with `parent().join(name)`, which on Windows reparses a drive-relative
+/// leaf such as `C:other` as a new prefix and drops the parent.
+fn path_without_trailing_separator_or_dot(path: &Path) -> PathBuf {
+    path.components().as_path().to_path_buf()
+}
+
 /// Make `path` a private (owner-only) real directory, creating it if absent.
 ///
-/// Refuses a symlink or non-directory at `path` (checked with
-/// `symlink_metadata` after creation, so a symlink that `create_dir_all`
-/// followed is still caught) and, on Unix, a directory owned by another user.
-/// A directory we own is tightened to 0700 (Windows: owner-only DACL). Only
-/// `path` itself is vetted: ancestors and later replacement of the directory
-/// are out of scope. Use [`ensure_private_dir_beneath`] when the ancestor path
-/// can be hostile or replaced concurrently.
+/// Missing components are created owner-only from the start, so a permissive
+/// umask never leaves a newly created directory readable by others even
+/// briefly. Refuses a symlink or non-directory at `path` (checked with
+/// `symlink_metadata` after creation, so a raced symlink is still caught) and,
+/// on Unix, a directory owned by another user. A directory we own is tightened
+/// to 0700 (Windows: owner-only DACL). Only `path` itself is vetted: ancestors
+/// and later replacement of the directory are out of scope. Use
+/// [`ensure_private_dir_beneath`] when the ancestor path can be hostile or
+/// replaced concurrently.
 pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(path)?;
-    let meta = std::fs::symlink_metadata(path)?;
+    let inspected = path_without_trailing_separator_or_dot(path);
+    let mut missing = Vec::new();
+    let mut cursor = inspected.as_path();
+    loop {
+        match std::fs::symlink_metadata(cursor) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(cursor);
+            }
+            Err(error) => return Err(error),
+        }
+        match cursor.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => cursor = parent,
+            _ => break,
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        match create_owner_only_dir_exclusive(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let meta = std::fs::symlink_metadata(&inspected)?;
     if meta.file_type().is_symlink() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1147,7 +1476,7 @@ pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
             ));
         }
     }
-    restrict_dir_to_owner(path)
+    restrict_dir_to_owner(&inspected)
 }
 
 /// A private directory held open so later operations stay anchored to the
@@ -1190,10 +1519,7 @@ impl PrivateDir {
         }
         #[cfg(not(unix))]
         {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "cannot establish owner-only directory permissions on this platform",
-            ))
+            restrict_dir_to_owner(&self.path)
         }
     }
 
@@ -1202,7 +1528,7 @@ impl PrivateDir {
     pub fn read_regular(&self, name: &str, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
         let name_path = single_component(name)?;
         #[cfg(unix)]
-        let file = {
+        let (file, size) = {
             use nix::fcntl::{OFlag, openat};
             use nix::sys::stat::{Mode, SFlag, fstat};
             use nix::unistd::geteuid;
@@ -1236,10 +1562,13 @@ impl PrivateDir {
                     "private directory entry is owned by another user",
                 ));
             }
-            std::fs::File::from(fd)
+            (
+                std::fs::File::from(fd),
+                u64::try_from(stat.st_size).unwrap_or(0),
+            )
         };
         #[cfg(not(unix))]
-        let file = {
+        let (file, size) = {
             let path = self.path.join(name_path);
             match std::fs::symlink_metadata(&path) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -1253,25 +1582,23 @@ impl PrivateDir {
                 Err(error) => return Err(error),
             }
             let file = open_regular_file_nofollow(&path)?;
-            if !owned_by_current_user(&file.metadata()?) {
+            let metadata = file.metadata()?;
+            if !owned_by_current_user(&metadata) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "private directory entry is owned by another user",
                 ));
             }
-            file
+            (file, metadata.len())
         };
 
-        use std::io::Read as _;
-        let mut bytes = Vec::new();
-        file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > limit {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "private directory entry exceeds the read limit",
-            ));
-        }
-        Ok(Some(bytes))
+        read_bounded(
+            file,
+            size,
+            limit,
+            "private directory entry exceeds the read limit",
+        )
+        .map(Some)
     }
 
     /// Exclusively create an owner-only file relative to this held directory.
@@ -1909,7 +2236,7 @@ impl PrivateDir {
     pub fn sync(&self) -> std::io::Result<()> {
         #[cfg(unix)]
         {
-            nix::unistd::fsync(&self.fd).map_err(nix_io_error)
+            finish_strict_directory_sync(nix::unistd::fsync(&self.fd).map_err(nix_io_error))
         }
         #[cfg(not(unix))]
         {
@@ -2028,8 +2355,37 @@ impl PrivateDir {
     /// published through the held directory descriptor, then directory-synced.
     /// Failure cleanup removes only the object this call created. A directory
     /// sync error is returned after publication, so the new bytes may already
-    /// be visible even when this method returns an error.
+    /// be visible even when this method returns an error. Filesystems that
+    /// report directory sync as unsupported are treated as synced.
     pub fn write_owner_only_atomic(&self, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+        self.write_owner_only_atomic_with(name, bytes, false)
+    }
+
+    /// Like [`Self::write_owner_only_atomic`], but returns unsupported
+    /// directory sync errors (`EINVAL`, `ENOTSUP`, `EOPNOTSUPP`) instead of
+    /// treating them as success. Custody publishes require the barrier to be
+    /// real before remote key mutations.
+    pub(crate) fn write_owner_only_atomic_strict(
+        &self,
+        name: &str,
+        bytes: &[u8],
+    ) -> std::io::Result<PathBuf> {
+        self.write_owner_only_atomic_with(name, bytes, true)
+    }
+
+    #[cfg_attr(
+        not(unix),
+        expect(
+            unused_variables,
+            reason = "strict directory sync is implemented on Unix only"
+        )
+    )]
+    fn write_owner_only_atomic_with(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        strict_directory_sync: bool,
+    ) -> std::io::Result<PathBuf> {
         let name_path = single_component(name)?;
         #[cfg(unix)]
         {
@@ -2095,8 +2451,13 @@ impl PrivateDir {
                 unlink_if_same(&self.fd, temporary.as_str(), expected);
                 return Err(nix_io_error(error));
             }
-            inject_dir_sync()?;
-            finish_directory_sync(nix::unistd::fsync(&self.fd).map_err(nix_io_error))?;
+            let sync = inject_dir_sync()
+                .and_then(|()| nix::unistd::fsync(&self.fd).map_err(nix_io_error));
+            if strict_directory_sync {
+                finish_strict_directory_sync(sync)?;
+            } else {
+                finish_directory_sync(sync)?;
+            }
             Ok(self.path.join(name))
         }
         #[cfg(not(unix))]
@@ -2106,6 +2467,37 @@ impl PrivateDir {
             Ok(path)
         }
     }
+}
+
+/// Read at most `limit` bytes from an opened regular file whose handle reports
+/// `size` bytes. A file already larger than `limit` is refused before any byte
+/// is read, so an oversized entry never costs a `limit`-sized read and
+/// allocation; a file that grows while it is read is still caught by the
+/// `limit + 1` bound. The buffer is sized from the handle's length up front with
+/// a fallible reservation, so an oversized or unrepresentable length reports an
+/// error instead of aborting.
+fn read_bounded(
+    reader: impl std::io::Read,
+    size: u64,
+    limit: u64,
+    too_large: &'static str,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let too_large = || std::io::Error::new(std::io::ErrorKind::InvalidData, too_large);
+    if size > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(usize::try_from(size).unwrap_or(usize::MAX))
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::OutOfMemory, "read buffer"))?;
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
 }
 
 fn single_component(name: &str) -> std::io::Result<&Path> {
@@ -2140,6 +2532,7 @@ mod private_write_fault_tests {
 /// Open an existing owner-only directory without following its leaf symlink.
 /// The leaf is pinned by the returned handle; ancestors are trusted.
 pub fn open_private_dir(path: &Path) -> std::io::Result<PrivateDir> {
+    let opened_path = path_without_trailing_separator_or_dot(path);
     #[cfg(unix)]
     {
         use nix::fcntl::{OFlag, open};
@@ -2147,7 +2540,7 @@ pub fn open_private_dir(path: &Path) -> std::io::Result<PrivateDir> {
         use nix::unistd::geteuid;
 
         let fd = open(
-            path,
+            opened_path.as_path(),
             OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::empty(),
         )
@@ -2174,7 +2567,7 @@ pub fn open_private_dir(path: &Path) -> std::io::Result<PrivateDir> {
     }
     #[cfg(not(unix))]
     {
-        let metadata = std::fs::symlink_metadata(path)?;
+        let metadata = std::fs::symlink_metadata(&opened_path)?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -2190,12 +2583,13 @@ pub fn open_private_dir(path: &Path) -> std::io::Result<PrivateDir> {
 /// Open a real directory for configured log destinations without changing or
 /// requiring private parent permissions. Child log files remain owner checked.
 pub fn open_log_dir(path: &Path) -> std::io::Result<PrivateDir> {
+    let opened_path = path_without_trailing_separator_or_dot(path);
     #[cfg(unix)]
     {
         use nix::fcntl::{OFlag, open};
         use nix::sys::stat::{Mode, SFlag, fstat};
         let fd = open(
-            path,
+            opened_path.as_path(),
             OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::empty(),
         )
@@ -2214,7 +2608,7 @@ pub fn open_log_dir(path: &Path) -> std::io::Result<PrivateDir> {
     }
     #[cfg(not(unix))]
     {
-        let metadata = std::fs::symlink_metadata(path)?;
+        let metadata = std::fs::symlink_metadata(&opened_path)?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -2415,6 +2809,7 @@ pub struct RootedDir {
 
 /// Open an existing directory without following its leaf symlink.
 pub fn open_rooted_dir(path: &Path) -> std::io::Result<RootedDir> {
+    let opened_path = path_without_trailing_separator_or_dot(path);
     #[cfg(unix)]
     {
         use nix::fcntl::{OFlag, open};
@@ -2422,7 +2817,7 @@ pub fn open_rooted_dir(path: &Path) -> std::io::Result<RootedDir> {
         use nix::unistd::geteuid;
 
         let fd = open(
-            path,
+            opened_path.as_path(),
             OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::empty(),
         )
@@ -2447,7 +2842,7 @@ pub fn open_rooted_dir(path: &Path) -> std::io::Result<RootedDir> {
     }
     #[cfg(not(unix))]
     {
-        let metadata = std::fs::symlink_metadata(path)?;
+        let metadata = std::fs::symlink_metadata(&opened_path)?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -2465,13 +2860,14 @@ pub fn open_rooted_dir(path: &Path) -> std::io::Result<RootedDir> {
 /// such as shared temporary directories; individual entries are still checked
 /// and staged relative to the held directory handle.
 pub fn open_rooted_dir_for_publication(path: &Path) -> std::io::Result<RootedDir> {
+    let opened_path = path_without_trailing_separator_or_dot(path);
     #[cfg(unix)]
     {
         use nix::fcntl::{OFlag, open};
         use nix::sys::stat::{Mode, SFlag, fstat};
 
         let fd = open(
-            path,
+            opened_path.as_path(),
             OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::empty(),
         )
@@ -2490,7 +2886,7 @@ pub fn open_rooted_dir_for_publication(path: &Path) -> std::io::Result<RootedDir
     }
     #[cfg(not(unix))]
     {
-        let metadata = std::fs::symlink_metadata(path)?;
+        let metadata = std::fs::symlink_metadata(&opened_path)?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -2545,7 +2941,7 @@ impl RootedDir {
     /// On Linux/Android the entry is opened `O_PATH | O_NOFOLLOW` (no read
     /// access, no device side effects) and stat'ed through that fd, so the
     /// answer is pinned to this directory. Other platforms fall back to a
-    /// path-based `symlink_metadata`, like the non-unix [`Self::remove_file`].
+    /// path-based `symlink_metadata`.
     pub fn metadata_nofollow(&self, name: &str) -> std::io::Result<Option<std::fs::Metadata>> {
         let name_path = single_component(name)?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -2660,7 +3056,10 @@ impl RootedDir {
                     if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT
                         == SFlag::S_IFREG =>
                 {
-                    Some(stat.st_mode & 0o7777)
+                    // Keep only the permission bits. Setuid, setgid and sticky
+                    // on the old file must not carry over to bytes received
+                    // from a remote provider.
+                    Some(stat.st_mode & 0o777)
                 }
                 Ok(_) => {
                     return Err(std::io::Error::new(
@@ -2672,6 +3071,14 @@ impl RootedDir {
                 Err(error) => return Err(nix_io_error(error)),
             };
 
+            // Existing destinations stage owner-only from creation so another
+            // local user cannot open the temporary file before the preserved
+            // mode is applied. New destinations keep the normal umask-based
+            // creation mode.
+            let creation_mode = match existing_mode {
+                Some(_) => 0o600,
+                None => 0o666,
+            };
             for _ in 0..8 {
                 let temporary = format!(".thegn-sync-{}.tmp", temp_token());
                 let fd = match openat(
@@ -2682,7 +3089,7 @@ impl RootedDir {
                         | OFlag::O_NOFOLLOW
                         | OFlag::O_WRONLY
                         | OFlag::O_CLOEXEC,
-                    Mode::from_bits_truncate(0o666),
+                    Mode::from_bits_truncate(creation_mode),
                 ) {
                     Ok(fd) => fd,
                     Err(nix::errno::Errno::EEXIST) => continue,
@@ -2692,10 +3099,16 @@ impl RootedDir {
                 let identity = (stat.st_dev as u64, stat.st_ino as u64);
                 let mut file = std::fs::File::from(fd);
                 let staged = (|| {
+                    #[cfg(all(test, unix))]
+                    if PUBLISH_STAGE_OBSERVE.with(|observe| observe.get()) {
+                        let staged = fstat(&file).map_err(nix_io_error)?;
+                        PUBLISH_STAGE_MODE.set(Some(staged.st_mode as u32 & 0o7777));
+                    }
+                    file.write_all(bytes)?;
                     if let Some(mode) = existing_mode {
                         fchmod(&file, Mode::from_bits_truncate(mode)).map_err(nix_io_error)?;
                     }
-                    file.write_all(bytes)
+                    Ok(())
                 })();
                 let result = match staged {
                     Ok(()) => renameat(&self.fd, temporary.as_str(), &self.fd, name_path)
@@ -3007,16 +3420,12 @@ impl RootedDir {
             std::fs::File::open(path)?
         };
         let metadata = file.metadata()?;
-        use std::io::Read;
-        let read_limit = limit.saturating_add(1);
-        let mut bytes = Vec::new();
-        (&mut file).take(read_limit).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > limit {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "local file exceeds the comparison limit",
-            ));
-        }
+        let bytes = read_bounded(
+            &mut file,
+            metadata.len(),
+            limit,
+            "local file exceeds the comparison limit",
+        )?;
         if file_metadata_changed(&metadata, &file.metadata()?) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
@@ -3488,9 +3897,13 @@ pub fn write_owner_only_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()>
     }
     #[cfg(unix)]
     {
-        inject_dir_sync()?;
+        let sync = inject_dir_sync().and_then(|()| sync_parent_dir(parent));
+        finish_directory_sync(sync)?;
     }
-    finish_directory_sync(sync_parent_dir(parent))?;
+    #[cfg(not(unix))]
+    {
+        finish_directory_sync(sync_parent_dir(parent))?;
+    }
     Ok(())
 }
 
@@ -3595,17 +4008,34 @@ pub fn restore_normal_directory_mode(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn skip_directory_chmod(
+    is_dir: bool,
+    owner_uid: u32,
+    effective_uid: u32,
+    mode: u32,
+    unix_mode: u32,
+) -> bool {
+    is_dir && owner_uid == effective_uid && mode & 0o7777 == unix_mode
+}
+
 #[cfg_attr(windows, allow(unused_variables))]
 fn restrict(path: &Path, unix_mode: u32) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         // Skip a redundant chmod: concurrent writers all re-assert the same mode on
         // a shared registry root, and on macOS a chmod racing an `openat(O_CREAT)`
-        // in that directory can make the open fail spuriously with ENOENT.
+        // in that directory can make the open fail spuriously with ENOENT. Only
+        // skip our own directory: a foreign owner must still fail the chmod.
         if let Ok(meta) = std::fs::metadata(path)
-            && meta.is_dir()
-            && meta.permissions().mode() & 0o7777 == unix_mode
+            && skip_directory_chmod(
+                meta.is_dir(),
+                meta.uid(),
+                nix::unistd::geteuid().as_raw(),
+                meta.permissions().mode(),
+                unix_mode,
+            )
         {
             return Ok(());
         }
@@ -4246,6 +4676,20 @@ mod tests {
             0o700
         );
     }
+
+    #[test]
+    fn ensure_private_dir_creates_missing_parents_owner_only() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("parent").join("child");
+        ensure_private_dir(&d).unwrap();
+        for path in [t.path().join("parent"), d] {
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+    }
+
     #[test]
     fn restricts_to_0600_on_unix() {
         let p = std::env::temp_dir().join(format!("thegn-fsperm-{}", std::process::id()));
@@ -5336,6 +5780,78 @@ mod tests {
     }
 
     #[test]
+    fn rooted_dir_publish_drops_setuid_and_setgid_from_existing_mode() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let file = root.join("tool");
+        std::fs::write(&file, b"old").unwrap();
+        set_mode_for_test(&file, 0o6755).unwrap();
+        // The kernel may silently drop setgid for a group the test user is
+        // not in, but the owner can always set setuid.
+        let before = full_mode_bits(&file).unwrap().unwrap();
+        assert_ne!(before & 0o4000, 0, "fixture mode {before:o}");
+
+        // Empty contents: no write(2) reaches the kernel, so nothing but the
+        // publish itself can clear the special bits.
+        open_rooted_dir(root)
+            .unwrap()
+            .publish_file("tool", b"")
+            .unwrap();
+        assert_eq!(full_mode_bits(&file).unwrap(), Some(0o755));
+    }
+
+    #[test]
+    fn rooted_dir_publish_stages_replacements_owner_only_under_permissive_umask() {
+        const CHILD_ENV: &str = "THEGN_FSPERM_PUBLISH_STAGE_UMASK_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            use std::os::unix::process::CommandExt;
+            let executable = std::env::current_exe().expect("test executable path");
+            let mut command = std::process::Command::new(executable);
+            command
+                .args([
+                    "--exact",
+                    "fsperm::tests::rooted_dir_publish_stages_replacements_owner_only_under_permissive_umask",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1");
+            // SAFETY: the pre-exec closure only invokes umask, which is async-signal-safe.
+            unsafe {
+                command.pre_exec(|| {
+                    // SAFETY: this changes only the child process's file-creation mask.
+                    libc::umask(0);
+                    Ok(())
+                });
+            }
+            let output = command.output().expect("run permissive-umask child");
+            assert!(
+                output.status.success(),
+                "status={} stdout={} stderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let existing = root.join("secret");
+        std::fs::write(&existing, b"old").unwrap();
+        set_mode_for_test(&existing, 0o640).unwrap();
+
+        let rooted = open_rooted_dir(root).unwrap();
+        let (result, staged_mode) =
+            observe_publish_stage_mode(|| rooted.publish_file("secret", b"new"));
+        result.unwrap();
+        assert_eq!(staged_mode, Some(0o600));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"new");
+        assert_eq!(mode_bits(&existing).unwrap(), Some(0o640));
+
+        rooted.publish_file("fresh", b"new").unwrap();
+        assert_eq!(mode_bits(&root.join("fresh")).unwrap(), Some(0o666));
+    }
+
+    #[test]
     fn rooted_dir_same_dir_as_detects_a_swapped_path() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
@@ -5518,6 +6034,82 @@ mod tests {
         ));
     }
 
+    /// A reader that fails the test if anything reads from it.
+    struct UnreadableReader;
+
+    impl std::io::Read for UnreadableReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            panic!("an entry larger than the limit must be refused before it is read");
+        }
+    }
+
+    #[test]
+    fn bounded_read_refuses_an_oversized_handle_before_reading() {
+        let error = read_bounded(
+            UnreadableReader,
+            64 * 1024 * 1024 + 1,
+            64 * 1024 * 1024,
+            "big",
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "big");
+    }
+
+    #[test]
+    fn bounded_read_reports_capacity_overflow_without_panicking() {
+        let error = read_bounded(
+            &b""[..],
+            usize::MAX as u64,
+            usize::MAX as u64,
+            "big",
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory);
+    }
+
+    #[test]
+    fn bounded_read_still_refuses_a_file_that_grew_past_the_limit() {
+        // The handle reported 2 bytes, but 5 arrive: the `limit + 1` bound holds.
+        let error = read_bounded(&b"abcde"[..], 2, 3, "big").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(read_bounded(&b"abc"[..], 3, 3, "big").unwrap(), b"abc");
+    }
+
+    #[test]
+    fn pinned_reads_refuse_a_sparse_oversized_entry_and_accept_one_at_the_limit() {
+        let limit = 1024 * 1024;
+        let (_root, private, pinned) = pinned_private_fixture();
+        let big = std::fs::File::create(private.join("big")).unwrap();
+        big.set_len(limit + 1).unwrap();
+        drop(big);
+        std::fs::write(private.join("exact"), vec![7u8; limit as usize]).unwrap();
+        let rooted = open_rooted_dir(&private).unwrap();
+
+        assert!(matches!(
+            pinned.read_regular("big", limit),
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData
+        ));
+        assert!(matches!(
+            rooted.read_regular_entry("big", limit),
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData
+        ));
+        assert_eq!(
+            pinned
+                .read_regular("exact", limit)
+                .unwrap()
+                .map(|b| b.len()),
+            Some(limit as usize)
+        );
+        assert_eq!(
+            rooted
+                .read_regular("exact", limit)
+                .unwrap()
+                .map(|b| b.len()),
+            Some(limit as usize)
+        );
+    }
+
     #[test]
     fn rooted_dir_read_regular_refuses_a_symlink_leaf() {
         let temp = tempfile::tempdir().unwrap();
@@ -5663,6 +6255,133 @@ mod tests {
         assert_eq!(
             hard_linked_paths(vec![gone, linked.clone()], hard_link_entry_extra).unwrap(),
             vec![(linked, 1)]
+        );
+    }
+
+    #[test]
+    fn startup_log_rotation_accepts_a_bare_relative_name() {
+        let name = format!(
+            "thegn-rotate-relative-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let active = PathBuf::from(&name);
+        let rotated = PathBuf::from(format!("{name}.1"));
+        if active.exists() {
+            std::fs::remove_file(&active).unwrap();
+        }
+        if rotated.exists() {
+            std::fs::remove_file(&rotated).unwrap();
+        }
+        std::fs::write(&active, b"0123456789").unwrap();
+        restrict_to_owner(&active).unwrap();
+
+        let result = rotate_log_if_over(&active, 4);
+        let rotated_contents = std::fs::read(&rotated).ok();
+        let active_exists = active.exists();
+        if active.exists() {
+            std::fs::remove_file(&active).unwrap();
+        }
+        if rotated.exists() {
+            std::fs::remove_file(&rotated).unwrap();
+        }
+
+        assert!(result.unwrap());
+        assert!(!active_exists);
+        assert_eq!(rotated_contents.as_deref(), Some(&b"0123456789"[..]));
+    }
+
+    #[test]
+    fn ensure_private_dir_refuses_symlink_with_trailing_separator_or_dot() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = root.path().join("link");
+        create_symlink(&target, &link, true).unwrap();
+
+        for suffix in ["/", "/.", "//", "/./"] {
+            let mut text = link.as_os_str().to_os_string();
+            text.push(suffix);
+            let candidate = PathBuf::from(text);
+            assert!(
+                ensure_private_dir(&candidate).is_err(),
+                "symlink accepted with suffix {suffix:?}"
+            );
+        }
+        assert_eq!(mode_bits(&target).unwrap(), Some(0o755));
+    }
+
+    #[test]
+    fn directory_openers_refuse_symlink_with_trailing_separator_or_dot() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        restrict_dir_to_owner(&outside).unwrap();
+        let link = root.path().join("link");
+        create_symlink(&outside, &link, true).unwrap();
+        let with_suffix = |path: &Path, suffix: &str| {
+            let mut text = path.as_os_str().to_os_string();
+            text.push(suffix);
+            PathBuf::from(text)
+        };
+
+        for suffix in ["/", "/.", "//", "/./"] {
+            let candidate = with_suffix(&link, suffix);
+            assert!(
+                open_private_dir(&candidate).is_err(),
+                "open_private_dir opened symlink with suffix {suffix:?}"
+            );
+            assert!(
+                open_rooted_dir(&candidate).is_err(),
+                "open_rooted_dir opened symlink with suffix {suffix:?}"
+            );
+            assert!(
+                open_rooted_dir_for_publication(&candidate).is_err(),
+                "open_rooted_dir_for_publication opened symlink with suffix {suffix:?}"
+            );
+            assert!(
+                open_log_dir(&candidate).is_err(),
+                "open_log_dir opened symlink with suffix {suffix:?}"
+            );
+        }
+
+        let trailing_outside = with_suffix(&outside, "/");
+        assert!(open_private_dir(&trailing_outside).is_ok());
+        assert!(open_rooted_dir(&trailing_outside).is_ok());
+        assert!(open_rooted_dir_for_publication(&trailing_outside).is_ok());
+        assert!(open_log_dir(&trailing_outside).is_ok());
+        let dotted_outside = with_suffix(&outside, "/.");
+        assert!(open_rooted_dir(&dotted_outside).is_ok());
+    }
+
+    #[test]
+    fn directory_chmod_skip_requires_current_owner() {
+        assert!(skip_directory_chmod(true, 5, 5, 0o700, 0o700));
+        assert!(!skip_directory_chmod(true, 6, 5, 0o700, 0o700));
+        assert!(!skip_directory_chmod(false, 5, 5, 0o600, 0o600));
+        assert!(!skip_directory_chmod(true, 5, 5, 0o750, 0o700));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::path_without_trailing_separator_or_dot;
+    use std::path::Path;
+
+    #[test]
+    fn path_trimming_preserves_the_original_windows_spelling() {
+        assert_eq!(
+            path_without_trailing_separator_or_dot(Path::new(r"C:\safe\C:other\")),
+            Path::new(r"C:\safe\C:other")
+        );
+        assert_eq!(
+            path_without_trailing_separator_or_dot(Path::new(r"C:\safe\C:other\.")),
+            Path::new(r"C:\safe\C:other")
+        );
+        assert_eq!(
+            path_without_trailing_separator_or_dot(Path::new(r"\\?\C:\safe\C:other\")),
+            Path::new(r"\\?\C:\safe\C:other")
         );
     }
 }

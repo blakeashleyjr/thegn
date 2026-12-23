@@ -31,6 +31,15 @@ pub fn is_sensitive_key(key: &str) -> bool {
     crate::redact::is_sensitive(&k) || LOG_EXTRA_SENSITIVE.iter().any(|s| k.contains(s))
 }
 
+/// Does this key name an auth field whose value may be an auth scheme word
+/// (`Authorization: Bearer ...`, `auth=Basic ...`) followed by a credential?
+/// Other sensitive fields such as `PASSWORD` must be masked whole even when
+/// their literal value happens to be `Basic` or `Bearer`.
+fn is_auth_scheme_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase().replace('-', "_");
+    k.contains("auth") || k.contains("bearer")
+}
+
 /// Redact the values of an environment map (`(name, value)` pairs), returning a
 /// new vector safe to log. A value under a sensitive key becomes [`REDACTED`].
 pub fn redact_env_pairs(env: &[(String, String)]) -> Vec<(String, String)> {
@@ -50,7 +59,9 @@ pub fn redact_env_pairs(env: &[(String, String)]) -> Vec<(String, String)> {
 /// * `--token VALUE` / `--api-key VALUE` — the value in the *following* token
 ///   is redacted (only when it does not itself look like a flag),
 /// * `--token=VALUE` — the value after `=` is redacted,
-/// * `FOO_TOKEN=VALUE` — an inline env-assignment whose key is sensitive.
+/// * `FOO_TOKEN=VALUE` — an inline env-assignment whose key is sensitive; when
+///   `VALUE` is only an auth scheme (`Authorization=Bearer <token>`), the
+///   scheme is kept and the credential in the following token is redacted.
 ///
 /// The program name (`argv[0]`) is never treated as a value. Best-effort: a
 /// secret passed as a bare positional (`mytool sk-abcd`) cannot be recognized
@@ -59,7 +70,24 @@ pub fn redact_env_pairs(env: &[(String, String)]) -> Vec<(String, String)> {
 pub fn redact_argv(argv: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(argv.len());
     let mut redact_next = false;
+    let mut redact_credential_next = false;
     for (i, tok) in argv.iter().enumerate() {
+        if redact_credential_next {
+            // The previous token was `KEY=Bearer` / `KEY=Basic`: the scheme
+            // word is not the secret, the credential after it is — whatever
+            // characters it starts with. If the next token is itself a
+            // sensitive flag, leave it to normal handling so its own value is
+            // redacted too rather than swallowing the flag and exposing the
+            // token after it.
+            redact_credential_next = false;
+            let key = tok.trim_start_matches('-');
+            let is_sensitive_flag =
+                tok.starts_with('-') && !tok.contains('=') && is_sensitive_key(key);
+            if !is_sensitive_flag {
+                out.push(REDACTED.to_string());
+                continue;
+            }
+        }
         if redact_next {
             // The previous token was a bare sensitive flag; this is its value —
             // unless it is itself a flag (the previous flag took no value).
@@ -76,13 +104,22 @@ pub fn redact_argv(argv: &[String]) -> Vec<String> {
             continue;
         }
 
-        if let Some((lhs, _rhs)) = tok.split_once('=') {
+        if let Some((lhs, rhs)) = tok.split_once('=') {
             // `--token=VALUE`, `-token=VALUE`, or `FOO_TOKEN=VALUE`.
             let key = lhs.trim_start_matches('-');
             // Do not mistake a URL containing a sensitive query parameter for
             // one opaque assignment. The text-line pass handles the query
             // field itself so unrelated parameters remain available in logs.
             if is_sensitive_key(key) && !key.chars().any(|c| ":/?&#;".contains(c)) {
+                if is_auth_scheme_key(key)
+                    && matches!(rhs.to_ascii_lowercase().as_str(), "bearer" | "basic")
+                {
+                    // `Authorization=Bearer <token>`: keep the scheme and
+                    // redact the credential that follows it.
+                    redact_credential_next = true;
+                    out.push(tok.clone());
+                    continue;
+                }
                 out.push(format!("{lhs}={REDACTED}"));
                 continue;
             }
@@ -155,30 +192,79 @@ pub fn redact_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_private_key = false;
     for line in text.split_inclusive('\n') {
-        // Indented PEM blocks (nested in YAML/TOML, pretty-printed dumps) must
-        // be recognized too, so match the marker lines on fully trimmed text.
-        let trimmed = line.trim();
+        // A marker may be indented (YAML/TOML, pretty-printed dumps), follow a
+        // prefix (`invalid key: -----BEGIN ...`), or share one physical line
+        // with the whole block (JSON-escaped PEM), so find it anywhere.
+        // Mask each block in place, then run the line pass once over the
+        // whole result so text around a marker is redacted as usual.
+        let mut masked = String::with_capacity(line.len());
+        let mut rest = line;
         if in_private_key {
-            if trimmed.starts_with("-----END ") && trimmed.ends_with(" PRIVATE KEY-----") {
-                in_private_key = false;
-            }
-            out.push_str(REDACTED);
-            if line.ends_with('\n') {
-                out.push('\n');
-            }
-            continue;
+            let Some((_, end)) = pem_private_key_marker(rest, "END") else {
+                out.push_str(REDACTED);
+                if line.ends_with('\n') {
+                    out.push('\n');
+                }
+                continue;
+            };
+            in_private_key = false;
+            masked.push_str(REDACTED);
+            rest = &rest[end..];
         }
-        if trimmed.starts_with("-----BEGIN ") && trimmed.ends_with(" PRIVATE KEY-----") {
-            in_private_key = true;
-            out.push_str(REDACTED);
-            if line.ends_with('\n') {
-                out.push('\n');
+        while let Some((start, end)) = pem_private_key_marker(rest, "BEGIN") {
+            masked.push_str(&rest[..start]);
+            masked.push_str(REDACTED);
+            let after = &rest[end..];
+            if let Some((_, close)) = pem_private_key_marker(after, "END") {
+                rest = &after[close..];
+            } else {
+                in_private_key = true;
+                rest = if line.ends_with('\n') { "\n" } else { "" };
+                break;
             }
-            continue;
         }
-        out.push_str(&redact_text_line(line));
+        masked.push_str(rest);
+        out.push_str(&redact_text_line(&masked));
     }
     out
+}
+
+/// Locate a PEM private-key marker line fragment (`-----BEGIN [LABEL ]PRIVATE
+/// KEY-----`, likewise `END`) in `line`, returning its byte range.
+fn pem_private_key_marker(line: &str, kind: &str) -> Option<(usize, usize)> {
+    const TAIL: &str = "PRIVATE KEY-----";
+    let open = format!("-----{kind} ");
+    let mut search_from = 0;
+    while let Some(relative) = line[search_from..].find(open.as_str()) {
+        let start = search_from + relative;
+        let label_start = start + open.len();
+        let mut scan = label_start;
+        loop {
+            if line[scan..].starts_with(TAIL) {
+                let label = &line[label_start..scan];
+                if label.is_empty() || label.ends_with(' ') {
+                    return Some((start, scan + TAIL.len()));
+                }
+                // `FOOPRIVATE KEY-----` is not a label+tail; move past this
+                // opening so a later marker can still be found.
+                search_from = start + open.len();
+                break;
+            }
+            if line[scan..].starts_with("-----") {
+                // Another marker delimiter ends any candidate label here; the
+                // next loop starts at this delimiter so scanning never revisits
+                // the same suffix for each malformed opening prefix.
+                search_from = scan;
+                break;
+            }
+            let ch = line[scan..].chars().next()?;
+            if matches!(ch, '\r' | '\n') {
+                return None;
+            }
+            scan += ch.len_utf8();
+        }
+    }
+    None
 }
 
 /// Remove URL userinfo while retaining the scheme and host. This intentionally
@@ -188,10 +274,19 @@ fn redact_url_userinfo(line: &str) -> String {
     let mut remaining = line;
     while let Some(scheme_end) = remaining.find("://") {
         let authority_start = scheme_end + 3;
-        let authority_end = remaining[authority_start..]
-            .find(|ch: char| ch.is_whitespace() || "/?#\"'<>".contains(ch))
-            .map(|end| authority_start + end)
-            .unwrap_or(remaining.len());
+        // An apostrophe is a legal userinfo sub-delimiter, not an authority
+        // terminator; surrounding single quotes are still preserved because
+        // they sit after the host. Stop before a following URL's scheme too so
+        // adjacent quoted URLs are each scanned without swallowing the next.
+        let rest = &remaining[authority_start..];
+        let delimiter = rest.find(|ch: char| ch.is_whitespace() || "/?#\"<>".contains(ch));
+        let next_scheme = rest.find("://");
+        let authority_end = match (delimiter, next_scheme) {
+            (Some(delimiter), Some(scheme)) => authority_start + delimiter.min(scheme),
+            (Some(delimiter), None) => authority_start + delimiter,
+            (None, Some(scheme)) => authority_start + scheme,
+            (None, None) => remaining.len(),
+        };
         let authority = &remaining[authority_start..authority_end];
         if let Some(at) = authority.rfind('@') {
             out.push_str(&remaining[..authority_start]);
@@ -235,6 +330,7 @@ fn redact_delimited_fields(line: &str) -> String {
             search_from = delimiter_start + delimiter_len;
             continue;
         }
+        let url_query = is_url_query_position(line, delimiter_start);
 
         let mut value_start = delimiter_start + delimiter_len;
         while line[value_start..]
@@ -273,7 +369,13 @@ fn redact_delimited_fields(line: &str) -> String {
                     })
                     .flatten()
                     .next()
-                    .map_or(line.len(), |idx| content_start + idx);
+                    // An unterminated quote runs to the end of the line, but
+                    // never over the line break itself: `redact_text` feeds
+                    // lines with their `\n`, and swallowing it would merge the
+                    // next line into this one.
+                    .map_or(line.trim_end_matches(['\n', '\r']).len(), |idx| {
+                        content_start + idx
+                    });
                 (content_start, content_end)
             } else if key.to_ascii_lowercase().contains("cookie") {
                 // A raw Cookie/Set-Cookie header is an opaque collection of
@@ -282,15 +384,25 @@ fn redact_delimited_fields(line: &str) -> String {
                 let value_end = line.trim_end().len();
                 (value_start, value_end)
             } else {
-                let first = value_token(line, value_start);
+                let first = if url_query {
+                    url_query_value_token(line, value_start)
+                } else {
+                    value_token(line, value_start)
+                };
                 if first.0 == first.1 {
                     search_from = value_start;
                     continue;
                 }
                 let first_text = &line[first.0..first.1];
-                if matches!(first_text.to_ascii_lowercase().as_str(), "bearer" | "basic") {
+                if is_auth_scheme_key(key)
+                    && matches!(first_text.to_ascii_lowercase().as_str(), "bearer" | "basic")
+                {
                     let second_start = skip_whitespace(line, first.1);
-                    let second = value_token(line, second_start);
+                    let second = if url_query {
+                        url_query_value_token(line, second_start)
+                    } else {
+                        value_token(line, second_start)
+                    };
                     if second.0 != second.1 { second } else { first }
                 } else {
                     first
@@ -329,6 +441,32 @@ fn value_token(line: &str, start: usize) -> (usize, usize) {
     let end = line[start..]
         .char_indices()
         .find(|(_, ch)| ch.is_whitespace() || ",}]&#;".contains(*ch))
+        .map_or(line.len(), |(idx, _)| start + idx);
+    (start, end)
+}
+
+/// Whether the delimiter at `at` belongs to a URL's query string in the
+/// current whitespace-delimited token.
+fn is_url_query_position(line: &str, at: usize) -> bool {
+    let prefix = &line[..at];
+    let token_start = prefix
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace() || "\"'<>".contains(*ch))
+        .map_or(0, |(idx, ch)| idx + ch.len_utf8());
+    let token = &prefix[token_start..];
+    let Some(scheme_end) = token.find("://") else {
+        return false;
+    };
+    token[scheme_end + 3..].contains('?')
+}
+
+/// In a URL query value, commas and semicolons are value characters; only the
+/// next parameter/fragment or the enclosing delimiter ends the value.
+fn url_query_value_token(line: &str, start: usize) -> (usize, usize) {
+    let end = line[start..]
+        .char_indices()
+        .find(|(_, ch)| ch.is_whitespace() || "&#'\"<>)]}".contains(*ch))
         .map_or(line.len(), |(idx, _)| start + idx);
     (start, end)
 }
@@ -498,6 +636,22 @@ mod tests {
             redact_text_line("GET https://user:pass@build-host-1.example/path?q=safe"),
             "GET https://***redacted***@build-host-1.example/path?q=safe"
         );
+        assert_eq!(
+            redact_text_line("GET https://ci:sentinel'password@cache.example.invalid/store"),
+            "GET https://***redacted***@cache.example.invalid/store"
+        );
+        assert_eq!(
+            redact_text_line("GET https://cache.example.invalid/store?token=first,sentinel&ok=yes"),
+            "GET https://cache.example.invalid/store?token=***redacted***&ok=yes"
+        );
+        assert_eq!(
+            redact_text_line("https://cache.example.invalid/store's"),
+            "https://cache.example.invalid/store's"
+        );
+        assert_eq!(
+            redact_text_line("'https://a','https://user:pass@b'"),
+            "'https://a','https://***redacted***@b'"
+        );
     }
 
     #[test]
@@ -649,6 +803,123 @@ mod tests {
         );
         // Unrelated spaced assignments are untouched.
         assert_eq!(redact_text_line("path = /usr/bin"), "path = /usr/bin");
+    }
+
+    #[test]
+    fn unspaced_assignment_auth_scheme_value_redacts_the_credential() {
+        // `KEY=Bearer <token>`: the argv pass used to rewrite only the scheme
+        // word, leaving the credential in the next token unredacted.
+        let out = redact_text_line("Authorization=Bearer live-bearer-sentinel ok=yes");
+        assert!(!out.contains("live-bearer-sentinel"), "{out}");
+        assert_eq!(out, "Authorization=Bearer ***redacted*** ok=yes");
+        let out = redact_text_line("auth=Basic live-basic-sentinel");
+        assert!(!out.contains("live-basic-sentinel"), "{out}");
+        // A credential that happens to start with `-` is still the value.
+        let out = redact_argv(&[
+            "curl".to_string(),
+            "authorization=bearer".to_string(),
+            "-dash-sentinel".to_string(),
+        ]);
+        assert_eq!(out, vec!["curl", "authorization=bearer", REDACTED]);
+    }
+
+    #[test]
+    fn non_auth_scheme_assignment_and_adjacent_flag_do_not_leak() {
+        // `PASSWORD=Basic` is not an auth field, so the whole assignment must
+        // be masked; a following bare sensitive flag must still mask its value.
+        let argv = vec![
+            "tool".to_string(),
+            "PASSWORD=Basic".to_string(),
+            "--token".to_string(),
+            "live-token-sentinel".to_string(),
+        ];
+        let out = redact_argv(&argv);
+        assert_eq!(
+            out,
+            vec!["tool", "PASSWORD=***redacted***", "--token", REDACTED]
+        );
+
+        let line = redact_text_line("PASSWORD=Basic --token live-token-sentinel");
+        assert_eq!(line, "PASSWORD=***redacted*** --token ***redacted***");
+    }
+
+    #[test]
+    fn auth_scheme_followed_by_sensitive_flag_redacts_the_flag_value() {
+        let argv = vec![
+            "curl".to_string(),
+            "authorization=bearer".to_string(),
+            "--token".to_string(),
+            "live-token-sentinel".to_string(),
+        ];
+        let out = redact_argv(&argv);
+        assert_eq!(
+            out,
+            vec!["curl", "authorization=bearer", "--token", REDACTED]
+        );
+
+        let line = redact_text_line("auth=Basic --token live-token-sentinel");
+        assert!(!line.contains("live-token-sentinel"), "{line}");
+        assert!(line.contains(REDACTED), "{line}");
+    }
+
+    #[test]
+    fn private_key_block_opened_mid_line_is_redacted() {
+        // An error that quotes a key after a prefix (`invalid key: -----BEGIN`)
+        // used to skip block mode, leaking every body line.
+        let input = concat!(
+            "ssh: invalid key: -----BEGIN OPENSSH PRIVATE KEY-----\n",
+            "midline-key-sentinel-4b7\n",
+            "-----END OPENSSH PRIVATE KEY----- (rejected)\n",
+            "after=visible\n",
+        );
+        let output = redact_text(input);
+        assert!(!output.contains("midline-key-sentinel-4b7"), "{output}");
+        assert!(output.contains("ssh: invalid key: "), "{output}");
+        assert!(output.contains("(rejected)"), "{output}");
+        assert!(output.contains("after=visible"), "{output}");
+        assert_eq!(redact_text(&output), output);
+    }
+
+    #[test]
+    fn single_line_escaped_private_key_is_redacted() {
+        // JSON-escaped PEM (`\n` as two characters) sits on one physical line.
+        let input = r#"{"pem":"-----BEGIN RSA PRIVATE KEY-----\nescaped-key-sentinel-1d3\n-----END RSA PRIVATE KEY-----\n","name":"safe"}"#;
+        let output = redact_text(input);
+        assert!(!output.contains("escaped-key-sentinel-1d3"), "{output}");
+        assert!(output.contains(r#""name":"safe""#), "{output}");
+    }
+
+    #[test]
+    fn hyphenated_private_key_label_is_redacted() {
+        let input = concat!(
+            "-----BEGIN VENDOR-X PRIVATE KEY-----\n",
+            "vendor-key-sentinel-9e4\n",
+            "-----END VENDOR-X PRIVATE KEY-----\n",
+            "after=visible\n",
+        );
+        let output = redact_text(input);
+        assert!(!output.contains("vendor-key-sentinel-9e4"), "{output}");
+        assert!(output.contains("after=visible"), "{output}");
+    }
+
+    #[test]
+    fn long_malformed_marker_run_still_redacts_real_block() {
+        let mut input = "-----BEGIN ".repeat(100_000);
+        input.push_str("-----BEGIN RSA PRIVATE KEY-----\n");
+        input.push_str("malformed-key-sentinel-8c1\n");
+        input.push_str("-----END RSA PRIVATE KEY-----\n");
+        let output = redact_text(&input);
+        assert!(!output.contains("malformed-key-sentinel-8c1"), "{output}");
+        assert!(output.contains(REDACTED), "{output}");
+    }
+
+    #[test]
+    fn unterminated_quoted_value_keeps_the_line_break() {
+        // The redaction of an unclosed quoted value used to swallow the line's
+        // `\n`, merging the following line into the redacted one.
+        let output = redact_text("password = \"open-quote-sentinel\nnext line\n");
+        assert!(!output.contains("open-quote-sentinel"), "{output}");
+        assert_eq!(output, "password = \"***redacted***\nnext line\n");
     }
 
     #[test]

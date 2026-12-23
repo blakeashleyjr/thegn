@@ -6,7 +6,6 @@ use crate::{
     seg::StyleTok,
 };
 use thegn_core::termcaps::UnicodeLevel;
-use unicode_width::UnicodeWidthStr;
 fn tok(t: crate::seg::Tok) -> StyleTok {
     StyleTok::from_tok(t).unwrap_or(StyleTok::INHERIT)
 }
@@ -39,7 +38,7 @@ pub fn panel<'a>(
     }
     let g = caps::active_glyphs();
     let badge_width = badge
-        .map_or(0, UnicodeWidthStr::width)
+        .map_or(0, super::grid::display_width)
         .min(r.cols.saturating_sub(4));
     let badge_start = r.cols.saturating_sub(badge_width + 2);
     let title_width = badge.map_or(r.cols.saturating_sub(4), |_| badge_start.saturating_sub(3));

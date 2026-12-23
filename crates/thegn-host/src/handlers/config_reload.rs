@@ -119,9 +119,14 @@ pub(crate) fn panel_runs(plan: &ReloadPlan) -> bool {
     .any(|hook| plan.runs(hook))
 }
 
-/// The help registry embeds the effective keymap page.
+/// The help registry embeds the effective keymap page. Keymap-hook edits
+/// cover `[keybinds]`, `[[actions]]` and `[profiles.<name>.keybinds]`; a
+/// `profile` switch also changes `Config::effective_keybinds` (the loop
+/// rebuilds its keymap and adopts the new config on every reload).
 pub(crate) fn help_runs(plan: &ReloadPlan) -> bool {
-    plan.runs(ReloadHook::Help) || plan.runs(ReloadHook::Keymap)
+    plan.runs(ReloadHook::Help)
+        || plan.runs(ReloadHook::Keymap)
+        || changed_keys(plan).any(|key| key == "profile")
 }
 
 /// The effective notification config folds the active profile's overlay
@@ -331,7 +336,15 @@ fn weather(ctx: &mut ReloadCtx<'_>, out: &mut ReloadOutcome) {
             ctx.model.weather = None;
         }
         // An open calendar popup shows the same reading against the new
-        // thresholds.
+        // thresholds: its `[weather]` knobs were snapshotted at open, so
+        // refresh them before the retick refits the popup to them.
+        if let Some(crate::detail::DetailContent::Calendar(c)) =
+            ctx.bar_detail.as_mut().map(|ov| &mut ov.content)
+        {
+            let wx = crate::calendar_docs::WxUiCfg::from_config(new);
+            out.dirty |= c.st.wx != wx;
+            c.st.wx = wx;
+        }
         out.dirty |= crate::detail::retick_open(ctx.bar_detail, ctx.model.weather.as_ref());
     }
     ctx.model.weather_cfg = new.clone();
@@ -358,7 +371,7 @@ fn calendar(ctx: &mut ReloadCtx<'_>) {
 mod tests {
     use super::{
         PanelWidthCfg, ReloadCtx, app_host_runs, apply, automations_run, delivery_configured,
-        notifications_runs, plugins_restart_runs, releases_focus_override,
+        help_runs, notifications_runs, plugins_restart_runs, releases_focus_override,
     };
     use crate::chrome::FrameModel;
     use crate::handlers::sidebar_persist::SidebarState;
@@ -595,6 +608,82 @@ mod tests {
     }
 
     #[test]
+    fn active_profile_keybind_reload_refreshes_help_and_palette_topics() {
+        let old = cfg(
+            "profile = \"dev\"\n[profiles.dev.keybinds]\nnew-worktree = \"Ctrl Alt F9\"\n",
+        );
+        let new = cfg(
+            "profile = \"dev\"\n[profiles.dev.keybinds]\nnew-worktree = \"Ctrl Alt F10\"\n",
+        );
+        let plan = plan(&old, &new);
+        assert!(
+            plan.runs(ReloadHook::Keymap),
+            "active profile keybinds must rebuild the keymap-driven pages: {plan:?}"
+        );
+        let mut fx = Fixture::new(&old);
+        let before = Arc::clone(&fx.help_registry);
+        assert!(
+            before
+                .page("keybindings")
+                .is_some_and(|page| page.body.contains("Ctrl-Alt-F9")),
+            "the fixture starts on the old active-profile chord"
+        );
+
+        let out = fx.apply_plan(&plan, &new);
+
+        assert!(out.dirty);
+        assert!(!Arc::ptr_eq(&fx.help_registry, &before));
+        let page = fx
+            .help_registry
+            .page("keybindings")
+            .expect("generated keybindings page");
+        assert!(
+            page.body.contains("Ctrl-Alt-F10"),
+            "the rebuilt page documents the new active-profile chord"
+        );
+        assert!(
+            !page.body.contains("Ctrl-Alt-F9"),
+            "the rebuilt page drops the old active-profile chord"
+        );
+
+        let seed = crate::palette::build_palette_seed(&fx.session, &new, &[], &fx.help_registry);
+        let row = seed
+            .iter()
+            .find(|row| row.key == "help:keybindings")
+            .expect("help:keybindings palette row");
+        assert!(
+            row.search.contains("Ctrl-Alt-F10"),
+            "palette seed help topics come from the rebuilt registry"
+        );
+
+        let layers = new.effective_keybinds(None, None);
+        let first = crate::help::open_palette_topic(
+            &fx.help_registry,
+            &new,
+            "keybindings",
+            crate::keymap::Mode::Normal,
+            &layers,
+        )
+        .expect("topic activation opens the page");
+        assert!(
+            Arc::ptr_eq(first.registry_for_test(), &fx.help_registry),
+            "topic activation uses the loop's reloaded registry"
+        );
+        let second = crate::help::open_palette_topic(
+            &fx.help_registry,
+            &new,
+            "keybindings",
+            crate::keymap::Mode::Normal,
+            &layers,
+        )
+        .expect("repeated topic activation opens the page");
+        assert!(
+            Arc::ptr_eq(second.registry_for_test(), &fx.help_registry),
+            "repeated opens with the same effective config reuse the registry"
+        );
+    }
+
+    #[test]
     fn usage_scope_reload_clears_rows_from_the_previous_scope() {
         for edit in [
             "[usage]\nallow_network = true\n",
@@ -699,6 +788,14 @@ mod tests {
         ])));
         assert!(notifications_runs(&keys(&["notifications.active_mode"])));
         assert!(!notifications_runs(&keys(&["theme.accent"])));
+        // Help embeds the effective keymap, including the active profile layer.
+        assert!(help_runs(&keys(&["profile"])));
+        assert!(help_runs(&keys(&[
+            "profiles.dev.keybinds.new-worktree"
+        ])));
+        assert!(!help_runs(&keys(&[
+            "profiles.dev.notifications.active_mode"
+        ])));
         // App tabs follow apps and plugins.
         assert!(app_host_runs(&keys(&["apps.default_tab"])));
         assert!(app_host_runs(&keys(&["plugins"])));
@@ -745,6 +842,79 @@ mod tests {
         assert!(
             fx.model.weather.is_none(),
             "a disabled weather widget must not keep showing the last reading"
+        );
+    }
+
+    /// Regression: the open calendar popup snapshots the `[weather]` knobs at
+    /// open; a reload refreshed the reading but kept the old thresholds and
+    /// forecast settings until the popup was reopened.
+    #[test]
+    fn weather_reload_refreshes_an_open_calendar_popups_thresholds() {
+        let old = cfg("[weather]\nenabled = true\nlocation = \"Oslo\"\n");
+        let new = cfg(
+            "[weather]\nenabled = true\nlocation = \"Oslo\"\nstale_after_secs = 600\nhard_expiry_secs = 1200\nshow_forecast = false\n",
+        );
+        let mut fx = Fixture::new(&old);
+        // One hour old: fresh and within the old hard expiry (86400s), so the
+        // popup draws the weather block, but past the new hard expiry (1200s).
+        let mut reading = snapshot();
+        reading.fetched_at = chrono::Utc::now().timestamp() - 3600;
+        reading.forecast = vec![thegn_core::weather::ForecastDay {
+            date: chrono::Utc::now().date_naive() + chrono::Duration::days(1),
+            hi: 9.0,
+            lo: 2.0,
+            sky: Sky::Clear,
+        }];
+        fx.model.weather = Some(reading);
+        let hist = crate::telemetry::TelemetryHistory::default();
+        let screen = crate::compositor::Rect::full(120, 40);
+        let status = crate::detail::StatusCtx::new_for_test_on(&hist, screen);
+        fx.bar_detail = crate::detail::open_detail_for(
+            &crate::chrome::BarItemId::Widget("date".into()),
+            crate::compositor::Rect {
+                x: 100,
+                y: 0,
+                cols: 8,
+                rows: 1,
+            },
+            &fx.model,
+            &status,
+        );
+        let wx_of = |fx: &Fixture| match fx.bar_detail.as_ref().map(|ov| &ov.content) {
+            Some(crate::detail::DetailContent::Calendar(c)) => c.st.wx,
+            _ => panic!("calendar popup is open"),
+        };
+        let has_weather = |fx: &Fixture| match fx.bar_detail.as_ref().map(|ov| &ov.content) {
+            Some(crate::detail::DetailContent::Calendar(c)) => {
+                crate::detail::calendar::render::sections_of(&c.st)
+                    .into_iter()
+                    .any(|s| {
+                        matches!(
+                            s,
+                            crate::sections::Section::Heading { label, .. }
+                                if label.starts_with("WEATHER")
+                        )
+                    })
+            }
+            _ => panic!("calendar popup is open"),
+        };
+        assert_eq!(
+            wx_of(&fx),
+            crate::calendar_docs::WxUiCfg::from_config(&old.weather)
+        );
+        assert!(has_weather(&fx), "the reading renders a weather block");
+
+        let out = fx.reload(&old, &new);
+
+        assert!(out.dirty);
+        assert_eq!(
+            wx_of(&fx),
+            crate::calendar_docs::WxUiCfg::from_config(&new.weather),
+            "the open popup judges the reading by the reloaded thresholds"
+        );
+        assert!(
+            !has_weather(&fx),
+            "the reading past the reloaded hard expiry disappears"
         );
     }
 

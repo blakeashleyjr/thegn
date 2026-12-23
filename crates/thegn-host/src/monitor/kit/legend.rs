@@ -1,10 +1,9 @@
-use super::grid::{CellGrid, CellStyle, GridView};
+use super::grid::{CellGrid, CellStyle, GridView, display_width};
 use crate::{
     caps::{self, Glyph},
     compositor::Rect,
     seg::{StyleTok, Tok},
 };
-use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LegendSwatch {
@@ -30,15 +29,15 @@ pub fn draw(grid: &mut CellGrid, rect: Rect, entries: &[LegendSwatch]) {
     let width = view.rect().cols;
     let swatch = caps::glyph(Glyph::LegendSwatch);
     let mark = caps::glyph(Glyph::Ellipsis);
-    let swatch_width = UnicodeWidthStr::width(swatch);
-    let mark_width = UnicodeWidthStr::width(mark);
+    let swatch_width = display_width(swatch);
+    let mark_width = display_width(mark);
     let all_width = entries
         .iter()
         .enumerate()
         .map(|(i, entry)| {
             swatch_width
                 + 1
-                + UnicodeWidthStr::width(entry.label.as_str())
+                + display_width(&entry.label)
                 + if i + 1 < entries.len() { 2 } else { 0 }
         })
         .sum::<usize>();
@@ -49,7 +48,7 @@ pub fn draw(grid: &mut CellGrid, rect: Rect, entries: &[LegendSwatch]) {
         width
     };
     for (index, entry) in entries.iter().enumerate() {
-        let entry_width = swatch_width + 1 + UnicodeWidthStr::width(entry.label.as_str());
+        let entry_width = swatch_width + 1 + display_width(&entry.label);
         let need = entry_width + if index + 1 < entries.len() { 2 } else { 0 };
         if x + need > limit {
             break;

@@ -326,6 +326,7 @@ pub(crate) fn is_runnable_tool(path: &std::path::Path) -> bool {
 
 /// Make a job-shim wrapper script executable (mode 0755 on unix; no-op
 /// elsewhere, where the wrappers are never written).
+#[allow(dead_code)]
 pub(crate) fn make_shim_executable(path: &std::path::Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -426,18 +427,13 @@ pub(crate) fn exec_command_noshell(
             .map(|value| value.as_ptr())
             .chain(std::iter::once(std::ptr::null()))
             .collect();
-        let has_separator = program.as_bytes().contains(&b'/');
-        let path = environment
-            .get(std::ffi::OsStr::new("PATH"))
-            .cloned()
-            .unwrap_or_default();
-        let candidates: Vec<std::path::PathBuf> = if has_separator {
-            vec![program.into()]
-        } else {
-            std::env::split_paths(&path)
-                .map(|dir| dir.join(program))
-                .collect()
-        };
+        let candidates = noshell_candidates(
+            program,
+            environment
+                .get(std::ffi::OsStr::new("PATH"))
+                .map(std::ffi::OsString::as_os_str),
+        );
+        let bare_name = !program.as_bytes().contains(&b'/');
         let mut last_error = None;
         for candidate in candidates {
             let Ok(candidate) = CString::new(candidate.as_os_str().as_bytes()) else {
@@ -448,7 +444,15 @@ pub(crate) fn exec_command_noshell(
             let result = unsafe { libc::execve(candidate.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
             if result == -1 {
                 let error = std::io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::ENOENT) {
+                // Like execvp: in a PATH search a missing entry or a PATH element
+                // that is not a directory means "not here". An explicit path
+                // reports its own error, including ENOTDIR.
+                let not_here = if bare_name {
+                    matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR))
+                } else {
+                    error.raw_os_error() == Some(libc::ENOENT)
+                };
+                if !not_here {
                     last_error = Some(error);
                 }
             }
@@ -495,6 +499,101 @@ pub(crate) fn exec_command_noshell(
             );
         }
         exec_command(command, fallback_code)
+    }
+}
+
+/// The files `exec_command_noshell` tries, in order, for `program` under the
+/// child's `PATH`. An empty program names nothing. An unset `PATH` searches
+/// glibc's `execvp` default (`/bin:/usr/bin`) rather than splitting an empty
+/// string, which would name `./program` in the current directory.
+#[cfg(unix)]
+fn noshell_candidates(
+    program: &std::ffi::OsStr,
+    path: Option<&std::ffi::OsStr>,
+) -> Vec<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    if program.is_empty() {
+        return Vec::new();
+    }
+    if program.as_bytes().contains(&b'/') {
+        return vec![program.into()];
+    }
+    std::env::split_paths(path.unwrap_or(std::ffi::OsStr::new("/bin:/usr/bin")))
+        .map(|dir| dir.join(program))
+        .collect()
+}
+
+#[cfg(all(test, unix))]
+mod noshell_tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    #[test]
+    fn unset_path_never_searches_the_current_directory() {
+        let candidates = noshell_candidates(OsStr::new("tool"), None);
+        assert_eq!(
+            candidates,
+            [PathBuf::from("/bin/tool"), PathBuf::from("/usr/bin/tool")]
+        );
+        assert!(candidates.iter().all(|candidate| candidate.is_absolute()));
+    }
+
+    #[test]
+    fn empty_program_names_no_candidate() {
+        assert!(noshell_candidates(OsStr::new(""), Some(OsStr::new("/usr/bin"))).is_empty());
+    }
+
+    #[test]
+    fn explicit_path_and_search_path_are_kept() {
+        assert_eq!(
+            noshell_candidates(OsStr::new("./tool"), None),
+            [PathBuf::from("./tool")]
+        );
+        assert_eq!(
+            noshell_candidates(OsStr::new("tool"), Some(OsStr::new("/a:/b"))),
+            [PathBuf::from("/a/tool"), PathBuf::from("/b/tool")]
+        );
+    }
+
+    #[test]
+    fn empty_path_and_empty_elements_name_the_current_directory() {
+        assert_eq!(
+            noshell_candidates(OsStr::new("tool"), Some(OsStr::new(""))),
+            [PathBuf::from("tool")]
+        );
+        assert_eq!(
+            noshell_candidates(OsStr::new("tool"), Some(OsStr::new("/a::/b"))),
+            [PathBuf::from("/a/tool"), PathBuf::from("tool"), PathBuf::from("/b/tool")]
+        );
+    }
+
+    #[test]
+    fn explicit_path_through_a_file_reports_enotdir() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        let command = std::process::Command::new(file.join("tool"));
+        let error = exec_command_noshell(command, 1).unwrap_err();
+        let io = error
+            .downcast_ref::<std::io::Error>()
+            .expect("launch failure is an io error");
+        assert_eq!(io.raw_os_error(), Some(libc::ENOTDIR), "{io}");
+    }
+
+    #[test]
+    fn a_path_entry_that_is_a_file_reports_not_found() {
+        // Every candidate fails with ENOTDIR, so nothing is executed.
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("not-a-directory");
+        std::fs::write(&file, b"").unwrap();
+        let mut command = std::process::Command::new("thegn-missing-tool");
+        command.env("PATH", &file);
+        let error = exec_command_noshell(command, 1).unwrap_err();
+        let io = error
+            .downcast_ref::<std::io::Error>()
+            .expect("launch failure is an io error");
+        assert_eq!(io.kind(), std::io::ErrorKind::NotFound, "{io}");
     }
 }
 
@@ -1203,6 +1302,63 @@ pub(crate) fn write_state_file(path: &std::path::Path, value: &str) {
     }
 }
 
+/// Remove a state file written by `write_state_file`. A missing parent or
+/// entry is already the removed state; existing components are walked without
+/// following a symlink, and nothing is created. An existing owner directory is
+/// repaired to owner-only before unlinking, and a successful removal syncs the
+/// directory.
+pub(crate) fn remove_state_file(path: &std::path::Path) {
+    #[cfg(test)]
+    crate::testenv::refuse_real_state_write(path, "state file");
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return;
+    };
+    let (Some(anchor), Some(rel)) = (parent.parent(), parent.file_name()) else {
+        return;
+    };
+    match thegn_core::fsperm::open_existing_dir_beneath(anchor, std::path::Path::new(rel)) {
+        Ok(Some(dir)) => {
+            // The writer used to restore owner-only permissions while
+            // replacing the entry. Repair an existing loose or non-writable
+            // directory before unlinking so a 0500 directory does not block
+            // the close and a loose one does not stay loose.
+            #[cfg(unix)]
+            let repaired = dir.restrict_to_owner();
+            #[cfg(not(unix))]
+            let repaired = thegn_core::fsperm::restrict_dir_to_owner(dir.path());
+            if let Err(error) = repaired {
+                tracing::debug!(
+                    %error,
+                    path = %path.display(),
+                    "state file parent permission repair failed"
+                );
+            }
+            match dir.remove_file(name) {
+                Ok(true) => {
+                    // Match the atomic writer's directory durability: a crash
+                    // after this close must not resurrect the open entry.
+                    if let Err(error) = dir.sync() {
+                        tracing::debug!(
+                            %error,
+                            path = %path.display(),
+                            "state file directory sync failed"
+                        );
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::debug!(%error, path = %path.display(), "state file removal failed");
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::debug!(%error, path = %path.display(), "state file parent is not a directory");
+        }
+    }
+}
+
 /// A file name that is not valid UTF-8 (`caf\xe9.txt`), where the OS allows
 /// one: Unix names are arbitrary bytes; Windows and others carry only Unicode.
 #[cfg(test)]
@@ -1782,7 +1938,7 @@ mod stderr_log_destination_tests {
 
 #[cfg(test)]
 mod state_file_tests {
-    use super::{test_symlink, test_symlink_supported, write_state_file};
+    use super::{remove_state_file, test_symlink, test_symlink_supported, write_state_file};
     use std::io::Write;
     use std::sync::{Arc, Mutex};
 
@@ -1870,6 +2026,49 @@ mod state_file_tests {
         write_state_file(&leaf.join("state"), "must-not-escape");
 
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn remove_state_file_deletes_the_entry_and_refuses_a_symlinked_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drawer/state");
+        write_state_file(&path, "tool:db");
+        remove_state_file(&path);
+        assert!(!path.exists());
+        remove_state_file(&path); // already absent: a no-op
+
+        if !test_symlink_supported() {
+            return;
+        }
+        let target = dir.path().join("target");
+        let leaf = dir.path().join("leaf");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("state"), "keep-me").unwrap();
+        test_symlink(&target, &leaf).unwrap();
+        remove_state_file(&leaf.join("state"));
+        assert_eq!(
+            std::fs::read_to_string(target.join("state")).unwrap(),
+            "keep-me"
+        );
+    }
+
+    #[test]
+    fn remove_state_file_repairs_a_non_writable_owner_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drawer/state");
+        write_state_file(&path, "tool:db");
+        assert!(path.exists());
+        let parent = path.parent().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+
+        remove_state_file(&path);
+
+        assert!(!path.exists());
+        assert!(owner_only(parent, 0o700));
     }
 
     #[test]

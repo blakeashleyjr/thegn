@@ -81,7 +81,7 @@ Two rows, projected per the one-catalog rule with `required_scope(verb)`:
 - `search.query` — read scope; surfaces: CLI (`thegn search <pattern>`
   with mode/glob flags, JSON output for scripting), and control/MCP where the
   read surface already projects.
-- `search.replace` — write scope; CLI `thegn search --replace <tpl> --apply`
+- `search.replace` — git scope; CLI `thegn search --replace <tpl> --apply`
   (headless, scooter's `--no-tui` analogue; without `--apply` it prints the
   plan). The MCP projection depends on the in-flight write-MCP scope-gating
   work and is listed as a gap until that lands — no second policy table.
@@ -94,7 +94,7 @@ Two rows, projected per the one-catalog rule with `required_scope(verb)`:
   apply refuses paths that resolve outside the root. Read-only worktrees (the
   canonical checkout is mounted RO) produce per-file errors, not a crash or a
   partial silent write.
-- **Scope gating**: `search.replace` requires the write scope via
+- **Scope gating**: `search.replace` requires the git scope via
   `required_scope`; the headless CLI apply honors the same verb. No
   credentials involved anywhere; no tokens in config.
 - **Subprocess**: ast-grep runs argv-only (no shell), cwd = worktree root,

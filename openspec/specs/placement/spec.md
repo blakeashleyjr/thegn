@@ -40,6 +40,46 @@ when apply/run exits with an ordinary already-exists error.
 - **THEN** the helper remains running, while a command that exceeds its
   deadline still has its process group terminated
 
+### Requirement: Kubernetes pod targets are safe resource operands
+
+A `k8s` placement SHALL accept the configured pod target as a bare pod name or
+in kubectl's `pod/<name>` or `pods/<name>` resource form and SHALL target the
+same pod across apply/run bring-up, readiness wait, deletion, exec, and
+port-forward. Deleting or forwarding SHALL pass a single `pod/<name>`
+resource operand, never a bare flag-like token, and bring-up SHALL reject an
+invalid pod name before passing a bare name to `kubectl run`.
+
+#### Scenario: Equivalent pod name and resource forms target the same pod across lifecycle and forwarding
+
+- **WHEN** a `k8s` environment configures its pod as `name`, `pod/name`, or
+  `pods/name`
+- **THEN** bring-up, the readiness wait, deletion, exec, and port-forward all
+  target that same pod, with deletion and forwarding using a single resource
+  operand
+
+#### Scenario: A flag-like pod name cannot inject a lifecycle option
+
+- **WHEN** a `k8s` pod target resolves to a flag-like name beginning with `-`,
+  such as `pod/--all` or `pods/--all`
+- **THEN** deletion and forwarding keep a single `pod/--all` resource operand
+  instead of a separate `--all` option, and image-driven bring-up rejects the
+  invalid name rather than passing it bare to `kubectl run`
+
+### Requirement: Placement lifecycle diagnostics are redacted and inert
+
+thegn SHALL redact credential-bearing argument values, known credential shapes
+and separate secret flag/value pairs from placement lifecycle errors before
+they reach the user interface, and SHALL render terminal control sequences
+inert while preserving ordinary diagnostic text.
+
+#### Scenario: A lifecycle failure echoes a credential or terminal escape
+
+- **WHEN** a provider or Kubernetes lifecycle command fails and its argv or
+  stderr contains a credential, a separate secret flag and value, or terminal
+  control sequences
+- **THEN** the returned error keeps the ordinary diagnostic text with the
+  credential values redacted and terminal controls rendered inert
+
 ### Requirement: Selected worktree placement inspection is read-only and selection-bound
 
 thegn SHALL expose a fresh broker dry-run and the latest recorded placement
@@ -112,9 +152,11 @@ co-tenancy, and dedicated exclusivity, so that two concurrent spawns racing
 for the last slot resolve to exactly one winner; the loser MUST re-rank and
 retry bounded times before falling to the exhaustion policy. A reservation
 whose driver dies MUST be swept after a TTL.
-Memory floors and optional memory ceilings MUST be persisted exactly; values
-outside SQLite's signed integer range MUST be rejected before the ledger is
-modified, including for forced pinned reservations.
+Memory floors MUST be persisted exactly, and values outside SQLite's signed
+integer range MUST be rejected before the ledger is modified, including for
+forced pinned reservations. Optional memory ceilings MUST round-trip bit-exact
+as `u64` through the ledger, including values above `i64::MAX`, and guarded
+release MUST compare the observed ceiling using the same bit-exact encoding.
 
 #### Scenario: Two spawns race for the last slot
 
@@ -139,12 +181,19 @@ numeric boundary and is not covered by this in-memory guarantee.
   a normal request whose floor fits, while refusing memory floors that exceed
   the representable range
 
-#### Scenario: Unrepresentable memory request leaves the ledger unchanged
+#### Scenario: Unrepresentable memory floor leaves the ledger unchanged
 
-- **WHEN** a reservation or forced pin requests a memory floor or optional
-  ceiling greater than `i64::MAX`
+- **WHEN** a reservation or forced pin requests a memory floor greater than
+  `i64::MAX`
 - **THEN** the request is rejected without inserting or replacing a tenancy
   row, and existing reserved totals remain intact
+
+#### Scenario: Oversized optional memory ceiling round-trips and releases
+
+- **WHEN** a reservation or forced pin requests an optional memory ceiling
+  greater than `i64::MAX`
+- **THEN** the stored tenancy reads the ceiling back as the exact same `u64`
+  and a compare-and-swap release matching the observed row succeeds
 
 ### Requirement: Hosts with unknown specs never pack
 
@@ -172,6 +221,22 @@ remaining ties. The auto-mode empty-host fallback SHALL use the same order.
 - **THEN** the 4-core host is selected and the 16-core host is the first
   alternate
 
+An empty host that passes the state, architecture and occupancy gates and whose
+effective capacity (declared or probe-derived spec, times overcommit, minus any
+headroom limit and safety haircut) cannot hold the request's floor SHALL be
+ineligible for a dedicated placement with reason `NoCapacity`, because its
+reservation is guarded by those same ceilings. A host with no capacity spec
+remains eligible. A provisioned host for a dedicated request SHALL be reserved
+with dedicated tenancy, so a later packed request cannot share it.
+
+#### Scenario: A declared host too small for the floor is skipped
+
+- **WHEN** overcommit is 100%, the only empty host declares 4 cores, the
+  request's floor is 6 cores, and an enabled, available autoscale template lane
+  with 8 cores is open
+- **THEN** the host is ineligible with reason `NoCapacity` and the broker
+  provisions from the template lane instead of choosing the host
+
 ### Requirement: Autoscale creates Managed hosts through ordered template lanes with fail-back
 
 thegn SHALL, when no eligible host exists and autoscale is enabled and
@@ -189,6 +254,32 @@ The controller ceiling MUST compose with the provider's independent
 per-account create ceiling; configuring `max_hosts` MUST NOT replace or weaken
 the provider ceiling. An explicit provider refusal before submission retires
 the controller admission, while an ambiguous create result retains it.
+
+Config validation SHALL warn about a template lane that can never create a
+host: a provider that is not a sizable VPS kind, a `size` that is not a valid
+plan slug, or a `cpu` or `memory` that does not parse. It SHALL warn when an
+entry omits `size` or sets it to `"auto"`: the provider's default plan is
+created, the declared `cpu`/`memory` is still used for capacity accounting,
+and no concrete `provider:size` price entry can match. It SHALL also warn when
+two entries share a provider and size, because a lane is keyed by provider and
+size alone and the two entries then share one host count and one create-failure
+cooldown.
+
+#### Scenario: Inert template lane is reported by config validation
+
+- **WHEN** a `[[placement.autoscale.managed]]` entry has an invalid `size`
+  slug, has an unparseable `cpu` or `memory`, names a provider that is not a
+  sizable VPS kind, or repeats an earlier entry's provider and size
+- **THEN** config validation reports a warning naming
+  `placement.autoscale.managed[<index>]`
+
+#### Scenario: Default-size template lane is reported by config validation
+
+- **WHEN** a `[[placement.autoscale.managed]]` entry omits `size` or sets it
+  to `"auto"`
+- **THEN** config validation reports a warning naming
+  `placement.autoscale.managed[<index>].size` that the provider's default plan
+  is created and capacity/price accounting expects an explicit plan
 
 #### Scenario: Lane failure fails over and fails back
 
@@ -467,14 +558,16 @@ NOT be treated as zero spend. The refusal SHALL name the configured ceiling.
 #### Scenario: Partial Sprites usage window is a lower bound
 
 - **WHEN** the Sprites usage API marks any of the account usage windows
-  (today, month to date, recent) as `partial`
-- **THEN** the account-usage spend is still priced from the readings, but the
+  (today, month to date, recent) as `partial`, or a day, month-to-date or
+  recent usage read fails
+- **THEN** the account-usage spend is still priced from the available
+  readings (a failed read contributes zero) and is marked partial, so the
   masthead `fleet` widget prefixes its burn with `≥`, its popup shows a
   "sprites usage: partial window: lower bound" total, `thegn fleet cost`
   appends "partial usage window (lower bound)" to its sprites line, and the
   JSON report sets `cost.sprites.partial` to `true`; the widget rounds a
-  partial hourly lower bound down to cents and keeps a zero-valued partial
-  reading visible, even when the fleet has no rows
+  partial hourly lower bound down to cents and keeps a zero-valued partial or
+  failed reading visible, even when the fleet has no rows
 
 #### Scenario: Fleet list hides down records by default
 
@@ -498,7 +591,9 @@ thegn SHALL include Sprites account usage in the fleet cost report and the
 `[placement.fleet_budget.sprites]` provisioning gate when no usable
 `[placement.price]` override prices the Sprites rows. The report SHALL show
 today and month-to-date usage totals and derive its hourly estimate from the
-recent usage window. Provisioning SHALL compare only that recent-window burn
+recent usage window. A failed day, month-to-date or recent reporting read SHALL
+contribute zero and mark the report partial so it is shown as a lower bound.
+Provisioning SHALL compare only that recent-window burn
 with `max_hourly`; the recent window MUST be complete before admitting a new
 sprite. Failures in the day or month-to-date reporting reads MUST NOT prevent
 admission when the recent window and fleet inventory are complete. A usable
@@ -516,14 +611,18 @@ reusable without a usage read or budget refusal.
 
 - **WHEN** the day or month-to-date usage read fails but the recent usage
   window and fleet inventory are complete
-- **THEN** the report retains available usage totals and provisioning evaluates
-  the recent-window estimate
+- **THEN** the report retains available usage totals (the failed window
+  contributes zero) and marks the spend partial, so even a zero-valued failed
+  reading shows the lower-bound marker, and provisioning evaluates the
+  complete recent-window estimate
 
 #### Scenario: Recent Sprites usage is incomplete
 
-- **WHEN** the usage API marks the recent window partial
+- **WHEN** the usage API marks the recent window partial or the recent usage
+  read fails
 - **THEN** the report does not use that window as a complete hourly estimate
-  and provisioning refuses a new sprite
+  (a failed read contributes zero and marks the spend partial) and
+  provisioning refuses a new sprite
 
 #### Scenario: Configured Sprites price and existing sprite
 
@@ -557,6 +656,28 @@ toward that admission limit, matching Vercel's billing policy.
 
 - **WHEN** priced Vercel sessions in `stopping` bring hourly burn to the
   configured `max_hourly`
+- **THEN** a new sandbox is refused by the fleet budget
+
+### Requirement: machine0 fleet cost follows compute billing states
+
+Fleet cost SHALL report zero current hourly compute burn for machine0 VMs in
+`paused`, `suspend`, or `errored`, and those VMs SHALL NOT count as running or
+prevent admission under `[placement.fleet_budget.machine0].max_hourly` on their
+own. A machine0 VM in the transitional `stopping` or `suspending` state SHALL
+continue to count as hourly compute burn and SHALL count toward that admission
+limit, matching machine0's billing and start state machine.
+
+#### Scenario: Paused, suspended, and errored machine0 VMs do not block fleet admission
+
+- **WHEN** the fleet has only priced machine0 VMs in `paused`, `suspend`, or
+  `errored` and the fleet budget is otherwise available
+- **THEN** those rows contribute zero current compute burn and do not block a
+  new sandbox under `max_hourly`
+
+#### Scenario: Stopping and suspending machine0 VMs count toward fleet admission
+
+- **WHEN** priced machine0 VMs in `stopping` or `suspending` bring hourly burn
+  to the configured `max_hourly`
 - **THEN** a new sandbox is refused by the fleet budget
 
 ### Requirement: Partial fleet reads do not imply an idle fleet
@@ -722,9 +843,18 @@ finite, non-negative amount in USD; zero means uncapped. Config validation and
 checked host config admission MUST reject negative or non-finite values and
 name `zone.<name>.budget.limit_compute_cost` in the diagnostic.
 
+The global `[placement] max_monthly_spend` MUST be a finite, non-negative USD
+amount; an explicit zero means uncapped. Every `[placement.price]` rate MUST be
+a finite, non-negative USD/h amount. Config validation and checked host config
+admission MUST reject a negative or non-finite global cap or price rate, naming
+`placement.max_monthly_spend` or the quoted `placement.price."<key>"` path in
+the diagnostic. Invalid input is refused, distinct from an explicit zero cap
+that deliberately clears the configured cap. This refusal is necessary because
+an invalid cap reads as uncapped and an invalid rate can meter a paid host at
+zero.
 The background placement sync and `placement budget` CLI MUST apply the same
-config reconciliation: positive global and zone caps are written, while
-non-positive global caps, configured zones without a positive cap, and capped
+config reconciliation: positive global and zone caps are written, while an
+explicitly zero global cap, configured zones without a positive cap, and capped
 zones removed from config are cleared. Config is authoritative for `global`
 and `zone:` scopes at each sync. A CLI `--set-limit` write can override those
 scopes until the next config sync, when the configured cap is restored.
@@ -732,7 +862,7 @@ Provider and worktree ledger scopes are not changed by config reconciliation.
 
 #### Scenario: Config sync clears removed compute caps
 
-- **WHEN** the global cap becomes non-positive, a configured zone loses its
+- **WHEN** the global cap is explicitly zero, a configured zone loses its
   cap, or a capped zone is removed from config
 - **THEN** the next background placement sync or budget CLI sync clears the
   corresponding ledger cap while preserving spend, reset time, and
@@ -778,6 +908,14 @@ Provider and worktree ledger scopes are not changed by config reconciliation.
 - **THEN** config validation and checked host config admission reject it with
   `zone.<name>.budget.limit_compute_cost` in the diagnostic
 
+#### Scenario: Invalid global spend caps and price rates are refused during config admission
+
+- **WHEN** `[placement] max_monthly_spend` is negative, NaN, or infinite, or a
+  `[placement.price]` rate is negative, NaN, or infinite
+- **THEN** config validation and checked host config admission reject the value
+  naming `placement.max_monthly_spend` or the quoted
+  `placement.price."<key>"` path, while a finite positive or explicit zero
+  value is accepted
 #### Scenario: Relative placement target resolves to its Git worktree root
 
 - **WHEN** `placement plan` or `placement explain` receives an explicit relative

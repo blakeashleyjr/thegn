@@ -7,8 +7,9 @@
 //! re-imports them. The renderer now appends the generated completion contract
 //! to task text for fresh dispatch, retry and resume launches.
 
-use anyhow::Result;
-use thegn_core::agent_task::{TaskKind, TaskVars, render_kind_prompt, template_vars};
+use thegn_core::agent_task::{
+    TaskKind, TaskVars, TemplateError, render_kind_prompt, template_vars,
+};
 use thegn_core::pipeline_resume::neutralize_prompt_markers;
 
 /// Version of the Thegn-owned worker completion protocol appended to every
@@ -54,9 +55,62 @@ pub(crate) fn completion_contract(row: i64, issue: &str, stage: &str, artifact: 
     )
 }
 
-fn contract_artifact(vars: &TaskVars) -> Result<&str> {
+/// A stage prompt that could not be rendered. Kept typed so the CLI can turn
+/// it into a bounded fixed public reason without echoing arbitrary template
+/// diagnostics (which may contain a hostile placeholder name).
+#[derive(Debug)]
+pub(crate) enum StagePromptError {
+    MissingRow,
+    NonNumericRow,
+    MissingArtifact,
+    MissingIssueKey,
+    InvalidTemplate(TemplateError),
+    EmptyPrompt,
+}
+
+impl StagePromptError {
+    /// The short, bounded reason safe for a public refusal and roster note.
+    pub(crate) fn public_reason(&self) -> &'static str {
+        match self {
+            Self::MissingRow => "its row binding is missing",
+            Self::NonNumericRow => "its row binding is invalid",
+            Self::MissingArtifact => "its artifact binding is missing",
+            Self::MissingIssueKey => "its issue binding is missing",
+            Self::InvalidTemplate(_) => "its template could not be rendered",
+            Self::EmptyPrompt => "it rendered an empty prompt",
+        }
+    }
+}
+
+impl std::fmt::Display for StagePromptError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingRow => formatter.write_str("stage completion contract is missing row"),
+            Self::NonNumericRow => {
+                formatter.write_str("stage completion contract has a non-numeric row")
+            }
+            Self::MissingArtifact => {
+                formatter.write_str("stage completion contract is missing the artifact path")
+            }
+            Self::MissingIssueKey => {
+                formatter.write_str("stage completion contract is missing the issue key")
+            }
+            Self::InvalidTemplate(error) => {
+                write!(formatter, "stage prompt template is invalid: {error}")
+            }
+            Self::EmptyPrompt => formatter.write_str(
+                "stage rendered an empty prompt — an empty task would leave the worker sitting \
+                 on a blank pane",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StagePromptError {}
+
+fn contract_artifact(vars: &TaskVars) -> std::result::Result<&str, StagePromptError> {
     vars.get("artifact")
-        .ok_or_else(|| anyhow::anyhow!("stage completion contract is missing the artifact path"))
+        .ok_or(StagePromptError::MissingArtifact)
 }
 
 /// The tracker facts a stage prompt may reference. Empty strings when the
@@ -122,18 +176,20 @@ pub(crate) fn needs_tracker(template: &str) -> bool {
 
 /// Render one stage's task text, append its row-bound completion contract, and
 /// refuse an empty task. Shared with fresh dispatch and daemon relaunch paths.
-pub(crate) fn render_stage(stage_name: &str, template: &str, vars: &TaskVars) -> Result<String> {
+pub(crate) fn render_stage(
+    stage_name: &str,
+    template: &str,
+    vars: &TaskVars,
+) -> std::result::Result<String, StagePromptError> {
     let row = vars
         .get("row")
-        .ok_or_else(|| anyhow::anyhow!("stage '{stage_name}' completion contract is missing row"))?
+        .ok_or(StagePromptError::MissingRow)?
         .parse::<i64>()
-        .map_err(|_| {
-            anyhow::anyhow!("stage '{stage_name}' completion contract has a non-numeric row")
-        })?;
+        .map_err(|_| StagePromptError::NonNumericRow)?;
     let artifact = contract_artifact(vars)?;
-    let issue = vars.get("issue_number").ok_or_else(|| {
-        anyhow::anyhow!("stage '{stage_name}' completion contract is missing the issue key")
-    })?;
+    let issue = vars
+        .get("issue_number")
+        .ok_or(StagePromptError::MissingIssueKey)?;
     // Stage variables can contain tracker and repository-controlled text.
     // Neutralize generated policy markers before substitution, then apply the
     // same per-field and aggregate limits used by issue-task rendering.
@@ -147,12 +203,9 @@ pub(crate) fn render_stage(stage_name: &str, template: &str, vars: &TaskVars) ->
         out.set(name, value)
     });
     let prompt = render_kind_prompt(TaskKind::Issue, template, &safe_vars)
-        .map_err(|e| anyhow::anyhow!("stage '{stage_name}' prompt template is invalid: {e}"))?;
+        .map_err(StagePromptError::InvalidTemplate)?;
     if prompt.trim().is_empty() {
-        anyhow::bail!(
-            "stage '{stage_name}' rendered an empty prompt — an empty task would \
-             leave the worker sitting on a blank pane"
-        );
+        return Err(StagePromptError::EmptyPrompt);
     }
     Ok(format!(
         "{prompt}\n\n{}",

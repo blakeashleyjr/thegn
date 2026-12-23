@@ -203,7 +203,7 @@ pub(crate) fn capture_renamed_identity(
 // ── open-flag cache ──────────────────────────────────────────────────────────
 
 /// Memory-first drawer state keyed by scope. Values are stable occupant IDs;
-/// worktree `None` is persisted closed, while the legacy strings `true` and
+/// a closed worktree slot has no file, while the legacy strings `true` and
 /// `false` decode as `files` and closed respectively. The reserved global key
 /// is deliberately memory-only and is never loaded from disk.
 #[derive(Default)]
@@ -248,11 +248,11 @@ impl FlagCache {
                 }
                 if let Some(s) = read_capped(&path, STATE_FILE_MAX_BYTES) {
                     let value = match s.trim() {
-                        "true" => Some(FILES_OCCUPANT_ID.to_string()),
-                        "false" | "" => None,
-                        id => Some(id.to_string()),
+                        "true" => FILES_OCCUPANT_ID.to_string(),
+                        "false" | "" => continue,
+                        id => id.to_string(),
                     };
-                    map.insert(key, value);
+                    map.insert(key, Some(value));
                 }
             }
         }
@@ -262,7 +262,16 @@ impl FlagCache {
         self.map.get(key).cloned().flatten()
     }
     pub(crate) fn set_key(&mut self, key: &str, occupant: Option<String>) {
-        self.map.insert(key.to_string(), occupant);
+        // A closed slot reads the same as an absent one; dropping it keeps the
+        // map bounded by open slots rather than by every worktree ever closed.
+        match occupant {
+            Some(id) => {
+                self.map.insert(key.to_string(), Some(id));
+            }
+            None => {
+                self.map.remove(key);
+            }
+        }
     }
 }
 
@@ -429,10 +438,10 @@ fn set_desired_key(key: &str, occupant: Option<&str>) {
     let seq = persist_order().request(key);
     let key_owned = key.to_string();
     let path = store_dir().join(key);
-    let value = occupant.unwrap_or("false").to_string();
+    let value = occupant.map(str::to_string);
     let write = move || {
         if !persist_order().write_if_latest(&key_owned, seq, || {
-            crate::platform::write_state_file(&path, &value);
+            persist_desired_value(&path, value.as_deref());
         }) {
             tracing::trace!(key = %key_owned, seq, "skipped stale drawer state write");
         }
@@ -441,6 +450,17 @@ fn set_desired_key(key: &str, occupant: Option<&str>) {
         tokio::task::spawn_blocking(write);
     } else {
         write();
+    }
+}
+
+/// Persist one worktree slot. A closed slot removes its file instead of
+/// writing `false`: an absent entry already loads as closed, and every removed
+/// worktree closes its slot, so writing `false` left one file per worktree
+/// ever closed for every later startup to read.
+fn persist_desired_value(path: &Path, occupant: Option<&str>) {
+    match occupant {
+        Some(id) => crate::platform::write_state_file(path, id),
+        None => crate::platform::remove_state_file(path),
     }
 }
 
@@ -1821,6 +1841,50 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_slot_removes_its_state_file_so_the_store_does_not_grow() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("drawer");
+        let keys: Vec<String> = (0..3)
+            .map(|i| {
+                drawer_scope_key(
+                    DrawerScope::Worktree,
+                    Path::new(&format!("/tmp/drawer-closed-{i}")),
+                )
+            })
+            .collect();
+        for key in &keys {
+            persist_desired_value(&store.join(key), Some(FILES_OCCUPANT_ID));
+        }
+        assert_eq!(std::fs::read_dir(&store).unwrap().count(), keys.len());
+
+        // Every removed worktree closes its slot; the closed state must not
+        // leave an entry behind for each later startup to read.
+        for key in &keys {
+            persist_desired_value(&store.join(key), None);
+        }
+        assert_eq!(std::fs::read_dir(&store).unwrap().count(), 0);
+        let cache = FlagCache::load_from(&store);
+        assert!(cache.map.is_empty());
+        for key in &keys {
+            assert_eq!(cache.occupant_for_key(key), None, "absent reads closed");
+        }
+
+        // Closing a slot that was never written creates nothing.
+        persist_desired_value(&root.path().join("missing").join(&keys[0]), None);
+        assert!(!root.path().join("missing").exists());
+    }
+
+    #[test]
+    fn closed_slots_are_dropped_from_the_in_memory_cache() {
+        let mut cache = FlagCache::default();
+        let key = drawer_scope_key(DrawerScope::Worktree, Path::new("/tmp/drawer-mem"));
+        cache.set_key(&key, Some(FILES_OCCUPANT_ID.into()));
+        cache.set_key(&key, None);
+        assert!(cache.map.is_empty());
+        assert_eq!(cache.occupant_for_key(&key), None);
+    }
+
+    #[test]
     fn flag_cache_does_not_share_state_for_slug_colliding_worktrees() {
         let mut cache = FlagCache::default();
         let first = Path::new("/r/b-c");
@@ -2074,12 +2138,18 @@ mod tests {
         std::fs::create_dir_all(&store).unwrap();
         std::fs::write(store.join("legacy-open"), "true").unwrap();
         std::fs::write(store.join("legacy-closed"), "false").unwrap();
+        std::fs::write(store.join("legacy-empty"), "").unwrap();
         std::fs::write(store.join("tool"), "tool:db\n").unwrap();
 
         let cache = FlagCache::load_from(&store);
         assert_eq!(cache.occupant_for_key("legacy-open"), Some("files".into()));
         assert_eq!(cache.occupant_for_key("legacy-closed"), None);
+        assert_eq!(cache.occupant_for_key("legacy-empty"), None);
         assert_eq!(cache.occupant_for_key("tool"), Some("tool:db".into()));
+        assert!(!cache.map.contains_key("legacy-closed"));
+        assert!(!cache.map.contains_key("legacy-empty"));
+        assert!(cache.map.contains_key("legacy-open"));
+        assert!(cache.map.contains_key("tool"));
         let _ = std::fs::remove_dir_all(&store); // best-effort: test scratch cleanup
     }
 

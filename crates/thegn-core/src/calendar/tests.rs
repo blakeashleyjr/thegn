@@ -1799,6 +1799,76 @@ fn timed_override(start: DateTime<Utc>, title: &str) -> CalEvent {
 }
 
 #[test]
+fn expansion_ordering_resolves_each_start_once_and_matches_per_comparison_sort() {
+    // Ties on time, title and uid included, so stability is exercised too.
+    let mut events: Vec<Arc<CalEvent>> = Vec::new();
+    for i in 0..24u32 {
+        let start = match i % 4 {
+            0 => EventTime::Date {
+                date: d(2026, 8, 1 + i % 3),
+            },
+            1 => zoned(2026, 8, 1 + i % 3, 9 + i % 2, 0, "America/New_York"),
+            2 => zoned(2026, 8, 1 + i % 3, 9, 0, "Asia/Tokyo"),
+            _ => EventTime::Instant {
+                at: utc(2026, 8, 1 + i % 3, 13 + i % 2, 0),
+            },
+        };
+        let mut e = CalEvent::new(
+            format!("u{}", i % 5),
+            format!("t{}", i % 3),
+            start.clone(),
+            start,
+        );
+        e.description = format!("insertion {i}");
+        events.push(Arc::new(e));
+    }
+    events.reverse();
+    let mut buckets: BTreeMap<NaiveDate, Vec<Arc<CalEvent>>> = BTreeMap::new();
+    for (i, e) in events.iter().enumerate() {
+        buckets
+            .entry(d(2026, 8, 1 + (i % 3) as u32))
+            .or_default()
+            .push(Arc::clone(e));
+        if i % 2 == 0 {
+            buckets
+                .entry(d(2026, 8, 9))
+                .or_default()
+                .push(Arc::clone(e));
+        }
+    }
+
+    // The pre-cache algorithm: resolve both starts inside every comparison.
+    let home = Tz::Europe__London;
+    let instant = |e: &CalEvent| e.start.instant_in(home, GapPolicy::ShiftForward);
+    let reference =
+        |a: &Arc<CalEvent>, b: &Arc<CalEvent>| occurrence_order(a, instant(a), b, instant(b));
+    let mut expected_unique = events.clone();
+    expected_unique.sort_by(reference);
+    let mut expected_buckets = buckets.clone();
+    for bucket in expected_buckets.values_mut() {
+        bucket.sort_by(reference);
+    }
+
+    let mut resolutions = 0usize;
+    let mut unique = events.clone();
+    order_expansion(&mut unique, &mut buckets, |e| {
+        resolutions += 1;
+        instant(e)
+    });
+
+    assert_eq!(
+        resolutions,
+        events.len(),
+        "one start resolution per occurrence"
+    );
+    let ids = |v: &[Arc<CalEvent>]| v.iter().map(|e| e.description.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&unique), ids(&expected_unique));
+    for (date, bucket) in &buckets {
+        assert_eq!(ids(bucket), ids(&expected_buckets[date]), "bucket {date}");
+    }
+}
+
+#[test]
 fn override_replaces_its_generated_slot() {
     let master = daily_master();
     let override_event = timed_override(utc(2026, 8, 3, 11, 0), "Replacement");
@@ -2771,6 +2841,19 @@ fn retained_bytes_are_reserved_before_the_payload_is_cloned() {
 }
 
 #[test]
+fn a_cancelled_detached_instance_is_charged_for_its_index() {
+    let mut cancelled = timed_override(utc(2026, 8, 3, 9, 0), "Cancelled");
+    cancelled.status = EventStatus::Cancelled;
+    let mut budget = ExpansionBudget::limited(31, 1, 0, 0, 0, 0);
+    assert_eq!(
+        expand_with(&[cancelled], d(2026, 8, 1), d(2026, 8, 31), &mut budget),
+        Err(ExpansionError::Budget(ExpansionLimit::RetainedBytes))
+    );
+    assert_eq!(budget.used_retained_bytes(), 0);
+    assert_eq!(budget.used_source_visits(), 1);
+}
+
+#[test]
 fn each_budget_admits_exactly_its_limit_and_refuses_one_more() {
     let two_days = all_day(d(2026, 8, 20), d(2026, 8, 22));
     let rows = vec![two_days.clone(), two_days.clone()];
@@ -2871,6 +2954,59 @@ fn multi_day_buckets_share_one_occurrence_with_one_reminder() {
 }
 
 #[test]
+fn a_sub_daily_rule_over_its_step_cap_costs_only_its_own_row() {
+    // A filter that never matches keeps the walk from materializing anything,
+    // so the per-rule step cap is reached before any shared budget dimension.
+    // That cap is a property of this one row; refusing the whole call would
+    // let one hostile feed event blank every account and stop all reminders.
+    let good = all_day(d(2026, 8, 10), d(2026, 8, 11));
+    let mut hostile = recurring(
+        EventTime::Instant {
+            at: utc(2026, 8, 1, 0, 0),
+        },
+        EventTime::Instant {
+            at: utc(2026, 8, 1, 0, 0),
+        },
+        "FREQ=SECONDLY;BYMONTH=2",
+    );
+    hostile.source = SourceId("ics:other".into());
+    let expanded = expand_calendar(&[good, hostile], d(2026, 8, 1), d(2026, 8, 31), Tz::UTC)
+        .expect("the hostile row is skipped, not fatal");
+    assert_eq!(expanded.skipped, 1);
+    assert_eq!(expanded.occurrences.len(), 1);
+    assert_eq!(expanded.occurrences[0].uid, "span");
+}
+
+#[test]
+fn an_unrepresentable_rdate_costs_only_its_own_row() {
+    // A +14 zone cannot hold the last representable UTC instant as local
+    // wall time. The feed admits both rows; expanding must skip only the
+    // hostile one instead of panicking inside Chrono's naive_local.
+    let input = "BEGIN:VCALENDAR\n\
+BEGIN:VEVENT\n\
+UID:hostile\n\
+SUMMARY:Hostile\n\
+DTSTART;TZID=Etc/GMT-14:20260821T090000\n\
+DTEND;TZID=Etc/GMT-14:20260821T100000\n\
+RDATE:+262142 1231T235959Z\n\
+END:VEVENT\n\
+BEGIN:VEVENT\n\
+UID:good\n\
+SUMMARY:Good\n\
+DTSTART:20260821T090000Z\n\
+DTEND:20260821T100000Z\n\
+END:VEVENT\n\
+END:VCALENDAR\n";
+    let events = parse_ics(input, "UTC");
+    assert_eq!(events.len(), 2, "both rows are admitted");
+    let expanded = expand_calendar(&events, d(2026, 8, 21), d(2026, 8, 21), Tz::UTC)
+        .expect("the unrepresentable row is skipped, not fatal");
+    assert_eq!(expanded.skipped, 1);
+    assert_eq!(expanded.occurrences.len(), 1);
+    assert_eq!(expanded.occurrences[0].uid, "good");
+}
+
+#[test]
 fn expansion_errors_render_fixed_labels() {
     assert_eq!(
         ExpansionError::Budget(ExpansionLimit::BucketEntries).to_string(),
@@ -2953,4 +3089,57 @@ fn gap_resolution_uses_real_transitions_in_every_hemisphere() {
             let _resolved = tz::resolve_local(chrono::NaiveDateTime::MAX, z, p);
         }
     }
+}
+
+#[test]
+fn an_instant_at_the_edge_of_the_range_is_skipped_not_a_panic() {
+    // Valid for the shared validator (which checks in UTC), but its local
+    // time in a zone east of UTC is past the last representable date. The
+    // plugin wire can deliver one; it must cost that row, never the process.
+    let at = chrono::Utc.from_utc_datetime(&NaiveDate::MAX.and_hms_opt(23, 0, 0).unwrap());
+    let late = EventTime::Instant { at };
+    let tokyo: chrono_tz::Tz = "Asia/Tokyo".parse().unwrap();
+    assert_eq!(late.date_in(tokyo), None);
+    assert_eq!(late.date_in(chrono_tz::UTC), Some(NaiveDate::MAX));
+
+    let at = chrono::Utc.from_utc_datetime(&NaiveDate::MIN.and_hms_opt(1, 0, 0).unwrap());
+    let early = EventTime::Instant { at };
+    let la: chrono_tz::Tz = "America/Los_Angeles".parse().unwrap();
+    assert_eq!(early.date_in(la), None);
+
+    let day = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let ok = CalEvent::new(
+        "ok",
+        "kept",
+        EventTime::Date { date: day },
+        EventTime::Date { date: day },
+    );
+    let events = [CalEvent::new("edge", "late", late.clone(), late), ok];
+    let expanded = expand_calendar(&events, day, day, tokyo).unwrap();
+    assert_eq!(expanded.skipped, 1);
+    assert_eq!(expanded.occurrences.len(), 1);
+    assert_eq!(expanded.occurrences[0].uid, "ok");
+}
+
+#[test]
+fn the_last_representable_month_has_a_length() {
+    // December of the final year has no "next month" to measure against.
+    let year = NaiveDate::MAX.year();
+    assert_eq!(grid::days_in_month(year, 12), Some(31));
+    assert_eq!(
+        grid::month_bounds(year, 12).map(|b| b.1),
+        Some(NaiveDate::MAX)
+    );
+    assert_eq!(grid::days_in_month(NaiveDate::MIN.year(), 1), Some(31));
+    assert_eq!(grid::days_in_month(2026, 13), None);
+    assert_eq!(grid::days_in_month(2026, 0), None);
+
+    // The cursor relied on a 28-day fallback there.
+    let mut c = CalCursor::new(d(year, 12, 1));
+    assert!(c.apply(CalNav::LastOfMonth, d(2026, 1, 1)));
+    assert_eq!(c.selected(), NaiveDate::MAX);
+    let mut c = CalCursor::new(d(year, 10, 31));
+    c.apply(CalNav::NextMonth, d(2026, 1, 1));
+    c.apply(CalNav::NextMonth, d(2026, 1, 1));
+    assert_eq!(c.selected(), NaiveDate::MAX);
 }

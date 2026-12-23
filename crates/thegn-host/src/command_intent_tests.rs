@@ -293,6 +293,57 @@ fn mcp_serve_read_flag_narrows_write_ceiling() {
 }
 
 #[test]
+fn mcp_serve_alias_workspace_binding_is_read_only_before_admission() {
+    struct EmptyEnv;
+    impl thegn_core::config::EnvSource for EmptyEnv {
+        fn get(&self, _key: &str) -> Option<String> {
+            None
+        }
+    }
+
+    // Config::default() is large; debug builds overflow the test stack.
+    on_big_stack(|| {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).expect("real checkout dir");
+        let real = std::fs::canonicalize(&real).expect("canonical real checkout");
+        assert!(thegn_core::util::git_ok(&real, &["init", "-q"]));
+        let alias = dir.path().join("alias");
+        if let Err(error) = thegn_core::fsperm::create_symlink(&real, &alias, true) {
+            match error.kind() {
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied => return,
+                _ => panic!("create alias symlink: {error}"),
+            }
+        }
+        let alias = alias.to_string_lossy().into_owned();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+[mcp.serve]
+scopes = ["read", "write"]
+
+[workspace.app]
+repo_path = {alias:?}
+
+[workspace.app.mcp_serve]
+scopes = ["read"]
+"#
+            ),
+        )
+        .expect("write config");
+        let cfg = crate::cmd::mcp::load_scope_config(&EmptyEnv, &[], Some(path));
+        let cli = parse(&["mcp", "serve"]);
+        assert_eq!(
+            classify_with_config_for_worktree(cli.command.as_ref(), &cfg, "default", &real),
+            CommandIntent::StateReadOnly,
+            "the alias-bound workspace ceiling must classify startup read-only"
+        );
+    });
+}
+
+#[test]
 fn only_environment_show_uses_read_only_state_intent() {
     assert_eq!(
         classify(parse(&["env", "show"]).command.as_ref()),

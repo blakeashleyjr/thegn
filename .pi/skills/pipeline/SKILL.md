@@ -1,7 +1,7 @@
 ---
 thegn_managed: true
-thegn_version: 0.1.0-alpha.90
-thegn_hash: sha256:623ce4005c65d4b3d1fbecf83c35109755180c294036c3084f00b8c22f396f2f
+thegn_version: 0.1.0-alpha.180
+thegn_hash: sha256:a68bbc6afb9cd53682a09bd986d72a48a326143783438d6b8d00b8b292ab7222
 name: pipeline
 description: Run a configured multi-stage agent pipeline (architect → coders → reviewer → land) over one tracker issue from inside thegn — you are the Lead, thegn is the hands. Read the stage chart from config, dispatch a stage worker per slot with one call, wait on it, verify the committed artifact, and advance. Resume a failed row with the finisher pattern instead of re-dispatching, and respect chunk file scopes. Use when asked to take an issue through a design/implement/review/land pipeline, fan chunks out to several coding agents, or resume a pipeline after a restart.
 harnesses: claude,codex,pi
@@ -10,6 +10,12 @@ when: create,startup,explicit
 ---
 
 # Conduct an agent pipeline (`/pipeline`)
+
+For the stage-chart vocabulary, recorded transition requirements, and supported
+limits, see the user help page `docs/help/workflows-engine.md`.
+For the Lead's setup and operation guide, run `thegn help lead` in the host
+terminal; that command works when this skill is installed in another agent's
+native skill folder.
 
 You are the **Lead**: the agent that runs the org chart. thegn has no pipeline
 driver and no stage scheduler — `[[pipeline.stages]]` is **declarative data you
@@ -126,6 +132,14 @@ daemon picks the change up on the next launch (no restart).
 
 ## 0. Read the structure
 
+Run `just agent-context <issue>` in the issue worktree before recording durable
+issue notes. It prints a per-worktree state directory outside the checkout;
+write issue-level `handoff.md` notes there so they do not ride into commits or
+merges. It also lists legacy issue handoffs under `openspec/changes/*/handoff.md`
+and `.thegn/pipeline/<issue>` for reading. These issue notes are separate from
+the pipeline stage artifact at `{artifact}`: stage artifacts remain committed
+in the worker worktree because the next stage verifies that commit.
+
 ```bash
 thegn config get pipeline --json
 thegn agent list          # what each role + stage actually launches: harness, model, env keys
@@ -148,24 +162,28 @@ or a `{typo}` in a prompt fails there. Fix the config; do not work around it.
 
 ## 1a. Hold the Lead lease
 
-Acquire the issue-scoped lease **before reading the roster to dispatch**. Use
-the main checkout's directory name, not a shared name such as `lead`, so
-separate repositories and issues can be driven independently. The name is
-`<repo>:<issue-id>` (for example, `thegn:linear:ABC-123`) and must be at most
-128 bytes. From the main checkout, prepare the values and acquire:
+Acquire the issue-scoped lease **before reading the roster to dispatch**. Pass
+the issue id as `--name`; the CLI derives the stored lease name from the
+canonical Git common-directory repository authority and canonical issue id.
+Issue input is trimmed and must be a valid issue id. Provider casing and
+ASCII issue-key casing resolve to one name. An unqualified issue id requires
+one unambiguous provider and account in the roster; before the first roster
+row exists, provide the provider explicitly. If providers or accounts are
+ambiguous, qualify the scope or stop. Linked worktrees share the Git common
+directory authority, while distinct repositories have distinct lease names.
+The returned name is a bounded versioned ASCII token; record it exactly for
+Lead mutations. From the main checkout, prepare the values and acquire:
 
 ```bash
-repo="$(basename "$(git rev-parse --show-toplevel)")"
 issue_id="linear:ABC-123"
-lease_name="${repo}:${issue_id}"
-lease_owner="lead-$(hostname)-$$"
-printf 'Lead lease name: %s\nLead lease owner: %s\n' "$lease_name" "$lease_owner"
-thegn dispatch lease acquire --name "$lease_name" --owner "$lease_owner" --ttl 300 --json
+lease_owner="lead-$(date +%s)-$RANDOM"
+printf 'Lead lease scope: %s\nLead lease owner: %s\n' "$issue_id" "$lease_owner"
+thegn dispatch lease acquire --name "$issue_id" --owner "$lease_owner" --ttl 300 --json
 ```
 
-Compute the owner once, record the literal name and owner printed above, and
-record the `generation` field from the acquire JSON as the literal lease
-generation alongside them. Pass all three values to the background monitor
+Compute the owner once, record the canonical `name` and `generation` fields
+from the acquire JSON and the literal owner above. Pass the issue id, canonical
+name, owner, and generation to the background monitor
 and pass `--lease-gen "<recorded lease generation>"` after `--owner` on every
 Lead mutation using `--lease`/`--owner`. Never re-evaluate `$$` or
 `$(hostname)` during this run. Acquire contention exits 2 with JSON
@@ -182,17 +200,28 @@ status changes for that issue require the same live lease, or the audited
 
 **Lease contract:** TTL is 5..86400 seconds. An out-of-range `--ttl` is an
 argument error (exit 2, usage text, no JSON), so check the JSON to distinguish
-it from retryable acquire contention. An empty, over-128-byte or
-control-character name/owner, or a database failure, exits 1. `renew` exits 1
-on `missing`, `replaced` or `expired`; `release` always exits 0 and reports
+it from retryable acquire contention. Names and owners must be 1..128 bytes of
+printable non-whitespace ASCII; these limits apply to the generated name and
+owner token. The human `--name` input is validated as an issue id and is not
+the generated name. During upgrade, a live legacy-key lease makes canonical
+acquisition fail closed until the legacy claim expires; existing dispatch
+bindings remain attached to their legacy key. A database failure exits 1.
+`renew` exits 1 on `missing`, `replaced` or `expired`; `release` always exits 0 and reports
 `released`, `missing`, `replaced` or `expired`; `show` reports `free`, `live` or
 `expired`.
+
+The acquire generation fences Lead mutations: a generation from an earlier
+acquisition is rejected after a later acquisition, even when the owner token
+is reused. Renew and release currently identify the lease by generated scope
+and owner; generation fencing for those lifecycle operations is pending. Use
+the generated canonical name only for Lead mutation `--lease`; use the original
+issue id for lease CLI `--name`.
 
 Have the background monitor renew the lease every 100 seconds (one third of
 the 300-second TTL):
 
 ```bash
-thegn dispatch lease renew --name "<recorded lease name>" --owner "<recorded lease owner>" --ttl 300
+thegn dispatch lease renew --name "<recorded issue id>" --owner "<recorded lease owner>" --ttl 300
 ```
 
 If renewal reports `replaced` or `expired`, the lease was lost: stop advancing,
@@ -201,8 +230,8 @@ the lease on orderly completion or hand-off, and use `show` to inspect its
 holder:
 
 ```bash
-thegn dispatch lease release --name "<recorded lease name>" --owner "<recorded lease owner>"
-thegn dispatch lease show --name "<recorded lease name>" --json
+thegn dispatch lease release --name "<recorded issue id>" --owner "<recorded lease owner>"
+thegn dispatch lease show --name "<recorded issue id>" --json
 ```
 
 ## 1. Resume before you dispatch
@@ -307,7 +336,7 @@ their contents mean.
 
 Feed the monitor the chart JSON (`thegn config get pipeline --json`), the issue
 id, and the literal lease name, owner and generation recorded at acquisition.
-It binds them as `lease_name`, `lease_owner` and `lease_gen`. It tracks each
+It binds them as `issue_id`, `lease_name`, `lease_owner` and `lease_gen`. It tracks each
 row's remaining stage timeout, initialized at dispatch and carried across waits.
 Before each wait, use the smaller of 100000 ms and `wait_ms`, the time remaining to the
 nearest stage deadline; a deadline that has elapsed is handled as that stage's
@@ -318,7 +347,7 @@ reason, stop and report the failure to the Lead immediately.
 ```text
 until `thegn dispatch list --active --json` is empty:
   thegn dispatch wait --any --timeout 100000 --json
-  thegn dispatch lease renew --name "$lease_name" --owner "$lease_owner" --ttl 300
+  thegn dispatch lease renew --name "$issue_id" --owner "$lease_owner" --ttl 300
   row = .row; report = .report                          # read the report ONLY
   thegn dispatch verify row   -> not ok: re-wait / on_blocked per chart
                               -> ok:     thegn dispatch gate row

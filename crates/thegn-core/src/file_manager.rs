@@ -172,12 +172,17 @@ pub trait FileManager: Probe + Send + Sync {
 ///   [`ambiguous_yazi_command`]).
 /// - `kind` unset with an empty `command` ⇒ `yazi`.
 /// - an explicit implemented kind ⇒ itself.
-/// - a reserved kind ⇒ `yazi` (the lenient config loader keeps a reserved
-///   value, with a warning, so it is resolved to the default here).
+/// - a reserved kind **with a non-empty `command`** ⇒ `custom`: the command
+///   runs as a plain contained pane, split into argv like any custom command
+///   (the yazi provider would pass the whole string as `argv[0]` and seed a
+///   yazi config for a binary that is not yazi).
+/// - a reserved kind with an empty `command` ⇒ `yazi` (the lenient config
+///   loader keeps a reserved value, with a warning, so it is resolved to the
+///   default here).
 pub fn effective_kind(cfg: &Config) -> DrawerKind {
     let kind = cfg.drawer.kind.unwrap_or_default();
     let command_set = !cfg.drawer.command.trim().is_empty();
-    if kind == DrawerKind::Yazi && command_set {
+    if command_set && (kind == DrawerKind::Yazi || <DrawerKind as Kind>::is_reserved(kind)) {
         return DrawerKind::Custom;
     }
     if <DrawerKind as Kind>::is_reserved(kind) {
@@ -193,9 +198,11 @@ pub fn ambiguous_yazi_command(cfg: &Config) -> bool {
     matches!(cfg.drawer.kind, Some(DrawerKind::Yazi)) && !cfg.drawer.command.trim().is_empty()
 }
 
-/// Resolve the file manager the drawer runs for this config. A reserved kind
-/// is retained by the loader and falls back to yazi here, so this always yields
-/// a runnable provider.
+/// Resolve the file manager the drawer runs for this config: the provider for
+/// [`effective_kind`], always runnable. A reserved kind is retained by the
+/// lenient loader and diagnosed by the provider probe; at runtime it resolves to
+/// the `custom` provider when a nonblank `[drawer] command` is set, and to
+/// `yazi` otherwise.
 pub fn file_manager_for(cfg: &Config) -> Box<dyn FileManager> {
     file_manager_for_kind(effective_kind(cfg), cfg).unwrap_or_else(|| Box::new(Yazi::from_cfg(cfg)))
 }
@@ -236,16 +243,65 @@ pub const DRAWER_CONTROL_CARRY_MAX: usize = 3 * 4096 + 64;
 /// from an unterminated `ESC ]` onward (capped at
 /// [`DRAWER_CONTROL_CARRY_MAX`]) are kept and prepended to the next chunk.
 /// The host keeps one per drawer pane and resets it when the pane changes.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct DrawerControlStream {
     carry: Vec<u8>,
+    /// The provider resolved for the last chunk, reused while the `[drawer]`
+    /// fields that select it are unchanged. Building one per PTY read reads
+    /// the process environment and allocates on the event loop.
+    provider: Option<CachedProvider>,
+}
+
+/// A resolved provider plus the `[drawer]` fields it was resolved from.
+/// `kind`, `command` and `config_home` decide which provider runs and whether
+/// it has a control channel; nothing else in the config affects decoding.
+#[derive(Clone)]
+struct CachedProvider {
+    kind: Option<DrawerKind>,
+    command: String,
+    config_home: String,
+    fm: std::sync::Arc<dyn FileManager>,
+}
+
+impl CachedProvider {
+    fn matches(&self, cfg: &Config) -> bool {
+        self.kind == cfg.drawer.kind
+            && self.command == cfg.drawer.command
+            && self.config_home == cfg.drawer.config_home
+    }
+}
+
+impl std::fmt::Debug for DrawerControlStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DrawerControlStream")
+            .field("carry", &self.carry.len())
+            .field("provider", &self.provider.as_ref().map(|p| p.fm.id()))
+            .finish()
+    }
 }
 
 impl DrawerControlStream {
+    /// The provider for `cfg`, rebuilt only when its selecting fields change.
+    fn provider(&mut self, cfg: &Config) -> std::sync::Arc<dyn FileManager> {
+        match &self.provider {
+            Some(cached) if cached.matches(cfg) => cached.fm.clone(),
+            _ => {
+                let fm: std::sync::Arc<dyn FileManager> = file_manager_for(cfg).into();
+                self.provider = Some(CachedProvider {
+                    kind: cfg.drawer.kind,
+                    command: cfg.drawer.command.clone(),
+                    config_home: cfg.drawer.config_home.clone(),
+                    fm: fm.clone(),
+                });
+                fm
+            }
+        }
+    }
+
     /// Decode the next output chunk through [`decode_control`], with any
     /// carried prefix from the previous chunk in front of it.
     pub fn feed(&mut self, cfg: &Config, bytes: &[u8]) -> Vec<DrawerCmd> {
-        let fm = file_manager_for(cfg);
+        let fm = self.provider(cfg);
         if !fm.caps().control_channel {
             self.carry.clear();
             return Vec::new();
@@ -288,9 +344,12 @@ fn unterminated_osc_tail(bytes: &[u8]) -> &[u8] {
                 None if tail.is_empty() => tail = &bytes[i..],
                 None => {}
                 Some(b']') => {
+                    // An interrupted OSC is abandoned: resume at the fresh ESC
+                    // and let it decide the tail on its own. Marking the tail
+                    // here would carry a sequence that may complete in this
+                    // same window, re-firing its command on the next read.
                     if let Some(offset) = interrupted_osc_offset(&bytes[i + 2..]) {
                         i += 2 + offset;
-                        tail = &bytes[i..];
                         continue;
                     }
                     match osc_seq(&bytes[i + 2..]) {
@@ -548,6 +607,25 @@ mod tests {
         );
     }
 
+    // A reserved kind beside a command must run that command as argv, not
+    // hand the whole string to the yazi provider as one program name.
+    #[test]
+    fn reserved_kind_with_command_runs_the_command_as_custom() {
+        for kind in [DrawerKind::Lf, DrawerKind::Broot] {
+            let cfg = cfg_with(Some(kind), "lf -x");
+            assert_eq!(effective_kind(&cfg), DrawerKind::Custom, "{kind:?}");
+            let fm = file_manager_for(&cfg);
+            assert_eq!(fm.id(), "custom", "{kind:?}");
+            assert_eq!(fm.caps(), FileManagerCaps::default(), "{kind:?}");
+            let spawn = fm.spawn_spec(Path::new("/tmp/wt"));
+            assert_eq!(spawn.argv, vec!["lf".to_string(), "-x".to_string()]);
+            assert_eq!(spawn.cwd, Some(PathBuf::from("/tmp/wt")));
+            assert!(spawn.env.is_empty(), "{kind:?}: {:?}", spawn.env);
+            // Without a command the reserved kind still falls back to yazi.
+            assert_eq!(effective_kind(&cfg_with(Some(kind), "")), DrawerKind::Yazi);
+        }
+    }
+
     #[test]
     fn ambiguous_yazi_command_only_for_explicit_yazi_plus_command() {
         assert!(ambiguous_yazi_command(&cfg_with(
@@ -760,6 +838,41 @@ mod tests {
         );
     }
 
+    // A command completed after an interrupted OSC fires once: it must not be
+    // carried into the next read, where it would be decoded a second time.
+    #[test]
+    fn drawer_control_stream_does_not_refire_a_command_after_an_interrupted_osc() {
+        let cfg = cfg_with(None, "");
+        let mut stream = DrawerControlStream::default();
+        assert_eq!(
+            stream.feed(&cfg, b"\x1b]0;title\x1b]5379;close\x07"),
+            vec![DrawerCmd::Close]
+        );
+        assert_eq!(stream.carried(), 0);
+        assert!(stream.feed(&cfg, b"plain output").is_empty());
+
+        // The same through the carry path: the interrupted OSC arrives first.
+        let mut stream = DrawerControlStream::default();
+        assert!(stream.feed(&cfg, b"\x1b]0;unfinished title").is_empty());
+        assert_eq!(
+            stream.feed(&cfg, b"\x1b]5379;close\x07"),
+            vec![DrawerCmd::Close]
+        );
+        assert_eq!(stream.carried(), 0);
+        assert!(stream.feed(&cfg, b"more output").is_empty());
+
+        // An interrupting ESC that is not an OSC carries nothing either.
+        let mut stream = DrawerControlStream::default();
+        assert!(stream.feed(&cfg, b"\x1b]0;title\x1b[0m").is_empty());
+        assert_eq!(stream.carried(), 0);
+
+        // An interrupting OSC that is itself unterminated is still carried.
+        let mut stream = DrawerControlStream::default();
+        assert!(stream.feed(&cfg, b"\x1b]0;title\x1b]5379;clo").is_empty());
+        assert_eq!(stream.feed(&cfg, b"se\x07"), vec![DrawerCmd::Close]);
+        assert_eq!(stream.carried(), 0);
+    }
+
     #[test]
     fn drawer_control_stream_carries_expanded_percent_encoded_native_path() {
         let cfg = cfg_with(None, "");
@@ -772,6 +885,47 @@ mod tests {
         assert_eq!(
             stream.feed(&cfg, &frame[split..]),
             vec![DrawerCmd::Editor(path)]
+        );
+    }
+
+    // HUNT2-perf-core-49: the host feeds every drawer PTY read through the
+    // stream on the event loop; the provider (env reads, allocations) must be
+    // resolved once per drawer config, not once per chunk.
+    #[test]
+    fn drawer_control_stream_reuses_provider_until_drawer_config_changes() {
+        fn cached_provider(s: &DrawerControlStream) -> std::sync::Arc<dyn FileManager> {
+            s.provider.as_ref().expect("provider resolved").fm.clone()
+        }
+        let yazi = cfg_with(None, "");
+        let mut s = DrawerControlStream::default();
+        assert!(s.feed(&yazi, b"plain output").is_empty());
+        // Hold a strong reference so a rebuilt provider cannot reuse the first
+        // allocation's address and fool the pointer comparison.
+        let first = cached_provider(&s);
+        assert!(s.feed(&yazi, b"more output").is_empty());
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &cached_provider(&s)),
+            "same config reuses the provider"
+        );
+        assert_eq!(
+            s.feed(&yazi, b"\x1b]5379;close\x07"),
+            vec![DrawerCmd::Close]
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &cached_provider(&s)),
+            "same config reuses the provider after decoding"
+        );
+
+        // A changed selecting field re-resolves: a capless manager is not scanned.
+        let custom = cfg_with(Some(DrawerKind::Custom), "lf");
+        assert!(s.feed(&custom, b"\x1b]5379;close\x07").is_empty());
+        let mut system = cfg_with(None, "");
+        system.drawer.config_home = "system".into();
+        assert!(s.feed(&system, b"\x1b]5379;close\x07").is_empty());
+        // And back again.
+        assert_eq!(
+            s.feed(&yazi, b"\x1b]5379;close\x07"),
+            vec![DrawerCmd::Close]
         );
     }
 

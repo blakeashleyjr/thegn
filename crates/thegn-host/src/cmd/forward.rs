@@ -71,12 +71,17 @@ fn stop(container_port: u16, worktree: Option<String>) -> Result<()> {
             outln!("forward: a running thegn re-detects live ports; this only clears the record");
         }
         StopOutcome::NotRecorded => {
-            outln!(
-                "forward: no recorded forward for container port {container_port} in {wt}; nothing was removed"
-            );
+            outln!("{}", missing_record_message(&wt, container_port));
         }
     }
     Ok(())
+}
+
+fn missing_record_message(worktree: &str, container_port: u16) -> String {
+    format!(
+        "forward: no recorded forward for container port {container_port} in {}; nothing was removed",
+        thegn_core::terminal_text::display_text(worktree)
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -108,6 +113,18 @@ mod tests {
         let db = Db::open_at(&dir.path().join("forward.db")).unwrap();
 
         assert_eq!(stop_in(&db, "/wt", 3000).unwrap(), StopOutcome::NotRecorded);
+    }
+
+    #[test]
+    fn missing_record_message_sanitizes_the_worktree_path() {
+        let message = missing_record_message("/tmp/wt\u{1b}]0;spoof\u{7}", 3000);
+
+        assert_eq!(
+            message,
+            "forward: no recorded forward for container port 3000 in /tmp/wt\u{fffd}]0;spoof\u{fffd}; nothing was removed"
+        );
+        assert!(!message.contains('\u{1b}'));
+        assert!(!message.contains('\u{7}'));
     }
 
     #[test]

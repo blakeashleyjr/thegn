@@ -288,7 +288,7 @@ impl Db {
             )?,
             hibernations: self.forget_count(
                 "SELECT COUNT(*) FROM worktree_hibernations
-                 WHERE repo_path=?1 OR worktree_path IN
+                 WHERE repo_path=?1 OR worktree_path=?1 OR worktree_path IN
                    (SELECT worktree FROM worktrees WHERE repo_path=?1)",
                 params![repo],
             )?,
@@ -399,7 +399,7 @@ impl Db {
             .execute("DELETE FROM pool_targets WHERE repo_path=?1", params![repo])?;
         self.conn().execute(
             "DELETE FROM worktree_hibernations
-             WHERE repo_path=?1 OR worktree_path IN
+             WHERE repo_path=?1 OR worktree_path=?1 OR worktree_path IN
                (SELECT worktree FROM worktrees WHERE repo_path=?1)",
             params![repo],
         )?;
@@ -448,21 +448,41 @@ impl Db {
     /// `VACUUM INTO` (it reads through this connection, so a WAL database is
     /// copied with its committed WAL content, never as raw files), then
     /// verify the copy opens read-only, passes `quick_check`, and carries the
-    /// same `user_version`. `dest` must not exist yet.
+    /// same `user_version`. `dest` must not exist yet, including as a dangling
+    /// symlink; its parent directory is made owner-private and the empty
+    /// destination file is created owner-only before SQLite writes into it.
     pub fn backup_to(&self, dest: &Path) -> Result<()> {
-        if dest.exists() {
-            anyhow::bail!("backup destination {} already exists", dest.display());
-        }
-        if let Some(dir) = dest.parent() {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("create backup directory {}", dir.display()))?;
-        }
+        let parent = match dest.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => anyhow::bail!("backup path {} has no parent directory", dest.display()),
+        };
+        let file_name = dest
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| anyhow::anyhow!("backup path {} has no file name", dest.display()))?;
         let dest_text = dest
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("backup path {} is not UTF-8", dest.display()))?;
+        crate::fsperm::ensure_private_dir(parent)
+            .with_context(|| format!("create private backup directory {}", parent.display()))?;
+        let dir = crate::fsperm::open_private_dir(parent)
+            .with_context(|| format!("open private backup directory {}", parent.display()))?;
+        let reserved = match dir.create_owner_only_exclusive(file_name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                anyhow::bail!("backup destination {} already exists", dest.display());
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("create backup file {}", dest.display()));
+            }
+        };
+        drop(reserved);
         self.conn()
             .execute("VACUUM INTO ?1", params![dest_text])
             .with_context(|| format!("write backup {}", dest.display()))?;
+        crate::fsperm::restrict_to_owner(dest)
+            .with_context(|| format!("restrict backup {} to its owner", dest.display()))?;
         let expected = self.user_version()?;
         let copy =
             rusqlite::Connection::open_with_flags(dest, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)

@@ -11,13 +11,47 @@ use crate::harness::{self, HarnessCaps};
 /// The bounded raw launch recipe retained by a live daemon session.
 ///
 /// This type is intentionally not serializable: its environment may contain
-/// credentials and it must remain in daemon memory only.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// credentials and it must remain in daemon memory only. For the same reason
+/// its `Debug` form redacts the argv and every environment value, so a
+/// `{:?}`/`tracing` field or a panic message cannot carry a secret out.
+#[derive(Clone, PartialEq, Eq)]
 pub struct RawLaunchRecipe {
     pub argv: Vec<String>,
     pub cwd: Option<String>,
     pub env: Vec<(String, String)>,
     pub worktree: Option<String>,
+}
+
+impl std::fmt::Debug for RawLaunchRecipe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawLaunchRecipe")
+            .field("argv", &RedactedArgv(&self.argv))
+            .field("cwd", &self.cwd)
+            .field("env", &RedactedEnv(&self.env))
+            .field("worktree", &self.worktree)
+            .finish()
+    }
+}
+
+/// `Debug` for a raw argv that shows only its length: an argument can carry a
+/// token (`curl -H 'Authorization: …'`) as easily as the environment can.
+struct RedactedArgv<'a>(&'a [String]);
+
+impl std::fmt::Debug for RedactedArgv<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<{} redacted args>", self.0.len())
+    }
+}
+
+/// `Debug` for a raw environment that keeps the keys and redacts every value.
+struct RedactedEnv<'a>(&'a [(String, String)]);
+
+impl std::fmt::Debug for RedactedEnv<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entries(self.0.iter().map(|(key, _)| (key, "<redacted>")))
+            .finish()
+    }
 }
 
 /// Short name for the daemon's memory-only raw recipe.
@@ -93,9 +127,10 @@ impl ForkRequest {
 /// A pure, daemon-consumable launch plan.
 ///
 /// The raw variant contains sensitive data and is therefore deliberately not
-/// serializable. `already_capped` is always false: the daemon owns the new
-/// spawn and must apply its cap again.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// serializable, and its `Debug` form redacts argv and environment values as
+/// [`RawLaunchRecipe`]'s does. `already_capped` is always false: the daemon
+/// owns the new spawn and must apply its cap again.
+#[derive(Clone, PartialEq, Eq)]
 pub enum ForkPlan {
     Raw {
         source_id: String,
@@ -117,6 +152,49 @@ pub enum ForkPlan {
         cwd: Option<String>,
         worktree: Option<String>,
     },
+}
+
+impl std::fmt::Debug for ForkPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Raw {
+                source_id,
+                argv,
+                cwd,
+                env,
+                worktree,
+                already_capped,
+            } => f
+                .debug_struct("Raw")
+                .field("source_id", source_id)
+                .field("argv", &RedactedArgv(argv))
+                .field("cwd", cwd)
+                .field("env", &RedactedEnv(env))
+                .field("worktree", worktree)
+                .field("already_capped", already_capped)
+                .finish(),
+            Self::Harness {
+                source_id,
+                lineage,
+                harness,
+                native_session_id,
+                agent,
+                command,
+                cwd,
+                worktree,
+            } => f
+                .debug_struct("Harness")
+                .field("source_id", source_id)
+                .field("lineage", lineage)
+                .field("harness", harness)
+                .field("native_session_id", native_session_id)
+                .field("agent", agent)
+                .field("command", command)
+                .field("cwd", cwd)
+                .field("worktree", worktree)
+                .finish(),
+        }
+    }
 }
 
 impl ForkPlan {
@@ -512,9 +590,10 @@ mod tests {
 
     #[test]
     fn option_shaped_native_ids_are_refused() {
-        // Regression: `session_id_ok` admits `-`, so a caller-supplied id like
-        // this one became `claude --resume --dangerously-skip-permissions
-        // --fork-session` — a flag smuggled into the vendor command.
+        // Regression: `session_id_ok` used to admit `-`, so a caller-supplied
+        // id like this one became `claude --resume
+        // --dangerously-skip-permissions --fork-session` — a flag smuggled
+        // into the vendor command.
         for harness in ["claude", "codex"] {
             for id in ["--dangerously-skip-permissions", "-c"] {
                 assert_eq!(
@@ -578,6 +657,40 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn debug_output_redacts_raw_argv_and_environment_values() {
+        // Regression: `RawLaunchRecipe` and `ForkPlan` derived `Debug`, so a
+        // `{:?}` (a tracing field, a panic or `assert_eq!` message) printed the
+        // memory-only environment — credentials included — verbatim.
+        let secret_env = "ghp_SECRETTOKENVALUE";
+        let secret_arg = "Authorization: Bearer sk-SECRETARG";
+        let recipe = RawLaunchRecipe {
+            argv: vec!["curl".into(), "-H".into(), secret_arg.into()],
+            cwd: Some("/work".into()),
+            env: vec![("GITHUB_TOKEN".into(), secret_env.into())],
+            worktree: None,
+        };
+        let source = ForkSource::DaemonSession {
+            id: "daemon-1".into(),
+            recipe: DaemonRecipe::Raw(recipe.clone()),
+        };
+        let plan = plan(&source, &ForkOptions::default()).unwrap();
+        for rendered in [
+            format!("{recipe:?}"),
+            format!("{recipe:#?}"),
+            format!("{source:?}"),
+            format!("{plan:?}"),
+            format!("{plan:#?}"),
+        ] {
+            assert!(!rendered.contains(secret_env), "{rendered}");
+            assert!(!rendered.contains("SECRETARG"), "{rendered}");
+            // Still useful for debugging: keys, cwd and shape survive.
+            assert!(rendered.contains("GITHUB_TOKEN"), "{rendered}");
+            assert!(rendered.contains("/work"), "{rendered}");
+            assert!(rendered.contains("3 redacted args"), "{rendered}");
+        }
     }
 
     #[test]

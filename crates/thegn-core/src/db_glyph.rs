@@ -14,6 +14,10 @@ use rusqlite::params;
 use crate::db::Db;
 use crate::util;
 
+fn is_missing_glyph_table(error: &rusqlite::Error) -> bool {
+    error.to_string().contains("no such table: glyph_cache")
+}
+
 impl Db {
     fn ensure_glyph_cache_table(&self) -> Result<()> {
         self.conn().execute_batch(
@@ -28,23 +32,33 @@ impl Db {
 
     /// Upsert a worktree's serialized glyph row.
     pub fn put_glyph_cache(&self, worktree: &str, row_json: &str) -> Result<()> {
-        self.ensure_glyph_cache_table()?;
-        self.conn().execute(
-            r#"INSERT INTO glyph_cache(worktree,row_json,fetched_at)
+        const SQL: &str = r#"INSERT INTO glyph_cache(worktree,row_json,fetched_at)
                VALUES(?1,?2,?3)
                ON CONFLICT(worktree) DO UPDATE SET row_json=?2, fetched_at=?3
-               WHERE glyph_cache.row_json IS NOT excluded.row_json"#,
-            params![worktree, row_json, util::now()],
-        )?;
-        Ok(())
+               WHERE glyph_cache.row_json IS NOT excluded.row_json"#;
+        let now = util::now();
+        let conn = self.conn();
+        let upsert = |now: i64| {
+            conn.prepare_cached(SQL).and_then(|mut statement| {
+                statement
+                    .execute(params![worktree, row_json, now])
+                    .map(|_| ())
+            })
+        };
+        match upsert(now) {
+            Ok(()) => Ok(()),
+            Err(error) if is_missing_glyph_table(&error) => {
+                self.ensure_glyph_cache_table()?;
+                upsert(now)?;
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Every cached `(worktree, row_json)` — the launch warm-start seed. Empty on
     /// a first-ever run (no table yet) or any read error.
     pub fn all_glyph_cache(&self) -> Vec<(String, String)> {
-        if self.ensure_glyph_cache_table().is_err() {
-            return Vec::new();
-        }
         let Ok(mut stmt) = self
             .conn()
             .prepare("SELECT worktree, row_json FROM glyph_cache")
@@ -80,6 +94,49 @@ mod tests {
         let all: std::collections::HashMap<_, _> = db.all_glyph_cache().into_iter().collect();
         assert_eq!(all.len(), 2);
         assert_eq!(all["/wt/a"], "[false,0,0,null,\"/repo\"]");
+    }
+
+    #[test]
+    fn reading_the_cache_does_not_create_the_table() {
+        let db = Db::open_memory().unwrap();
+        assert!(db.all_glyph_cache().is_empty());
+        let tables: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type='table' AND name='glyph_cache'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0);
+    }
+
+    #[test]
+    fn existing_cache_reads_and_writes_do_not_create_the_table_again() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let mut db = Db::open_memory().unwrap();
+        let first_row = "[true,1,0,\"main\",\"/repo\"]";
+        let second_row = "[false,0,0,null,\"/repo\"]";
+        db.put_glyph_cache("/wt/a", first_row).unwrap();
+        let authorizer = |ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::CreateTable {
+                table_name: "glyph_cache",
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        };
+        db.conn_mut().authorizer(Some(authorizer)).unwrap();
+
+        assert_eq!(
+            db.all_glyph_cache(),
+            vec![("/wt/a".to_string(), first_row.to_string())]
+        );
+        db.put_glyph_cache("/wt/a", second_row).unwrap();
+        assert_eq!(
+            db.all_glyph_cache(),
+            vec![("/wt/a".to_string(), second_row.to_string())]
+        );
     }
 
     #[test]

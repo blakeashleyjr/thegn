@@ -23,6 +23,7 @@ use super::Config;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use unicode_width::UnicodeWidthStr;
 
 /// How a changed key reaches a running instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -281,7 +282,11 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     // Read when `thegn job run` starts and when the daemon reconciles at start.
     ("jobs.*", NextUse, H::None),
     ("pipeline.*", NextUse, H::None),
-    // Workflow selection, pause policy, and charts are read on the next run.
+    // The event loop publishes `current_config = new_cfg` on reload, so the
+    // pause switch is observed from the shared snapshot by the active workflow.
+    ("workflow.paused", Live, H::None),
+    // Workflow selection and charts are read on the next run; the pause switch
+    // is applied live from the shared config snapshot above.
     ("workflow.*", NextUse, H::None),
     ("workflows.*", NextUse, H::None),
     ("skills.*", NextUse, H::None),
@@ -310,6 +315,9 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     ("placement.*", NextUse, H::None),
     ("keybinds.*", Live, H::Keymap),
     // --- map-keyed tables ---
+    // The active profile's keybind layer folds into the effective keymap page
+    // and the panel's key cheatsheet, so a profile keybind edit rebuilds them.
+    ("profiles.*.keybinds", Live, H::Keymap),
     ("profiles.*", NextUse, H::None),
     ("profile_order", NextUse, H::None),
     ("identities.*", NextUse, H::None),
@@ -415,7 +423,16 @@ fn as_table(value: &Value) -> MaybeTable<'_> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only: how many nodes the current thread's `diff_into` walk visited,
+    /// so a regression test can bound sibling traversal after the cap.
+    static DIFF_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn diff_into(path: &str, old: &Value, new: &Value, out: &mut Vec<String>) {
+    #[cfg(test)]
+    DIFF_VISITS.with(|visits| visits.set(visits.get() + 1));
     if out.len() > MAX_CHANGED_KEYS || old == new {
         return;
     }
@@ -439,6 +456,11 @@ fn diff_into(path: &str, old: &Value, new: &Value, out: &mut Vec<String>) {
     keys.sort();
     keys.dedup();
     for key in keys {
+        // Once the cap is exceeded the result will be truncated anyway: stop
+        // before looking up further siblings or building their joined paths.
+        if out.len() > MAX_CHANGED_KEYS {
+            break;
+        }
         let a = old_map.and_then(|map| map.get(key)).unwrap_or(&Value::Null);
         let b = new_map.and_then(|map| map.get(key)).unwrap_or(&Value::Null);
         diff_into(&join(path, key), a, b, out);
@@ -528,6 +550,16 @@ pub fn plan(old: &Config, new: &Config) -> ReloadPlan {
 /// The status line width [`summary`] stays within.
 pub const SUMMARY_COLS: usize = 120;
 
+/// The columns a section takes when none of its items fits
+/// (` · label: N keys`); 0 for an empty section.
+fn collapsed_cols(label: &str, items: &[String]) -> usize {
+    if items.is_empty() {
+        return 0;
+    }
+    let collapsed = format!(" · {label}: {} keys", items.len());
+    UnicodeWidthStr::width(collapsed.as_str())
+}
+
 /// Append `label: a, b +N more` to `out` while it fits in `budget` columns.
 fn push_section(out: &mut String, label: &str, items: &[String], budget: usize) {
     if items.is_empty() {
@@ -539,15 +571,15 @@ fn push_section(out: &mut String, label: &str, items: &[String], budget: usize) 
         let sep = if shown == 0 { "" } else { ", " };
         let rest = items.len() - shown - 1;
         let tail = if rest == 0 {
-            0
+            String::new()
         } else {
-            format!(" +{rest} more").chars().count()
+            format!(" +{rest} more")
         };
-        let need = out.chars().count()
-            + section.chars().count()
-            + sep.chars().count()
-            + item.chars().count()
-            + tail;
+        let need = UnicodeWidthStr::width(out.as_str())
+            + UnicodeWidthStr::width(section.as_str())
+            + UnicodeWidthStr::width(sep)
+            + UnicodeWidthStr::width(item.as_str())
+            + UnicodeWidthStr::width(tail.as_str());
         if need > budget {
             break;
         }
@@ -576,9 +608,26 @@ pub fn summary(plan: &ReloadPlan) -> Option<String> {
     let mut out = String::from("Config reloaded");
     let mut live: Vec<String> = plan.live.keys().map(|h| h.label().to_string()).collect();
     live.sort();
-    push_section(&mut out, "live", &live, SUMMARY_COLS);
-    push_section(&mut out, "restart required", &plan.restart, SUMMARY_COLS);
-    push_section(&mut out, "next use", &plan.next_use, SUMMARY_COLS);
+    let sections: [(&str, &[String]); 3] = [
+        ("live", &live),
+        ("restart required", &plan.restart),
+        ("next use", &plan.next_use),
+    ];
+    for (index, (label, items)) in sections.iter().enumerate() {
+        // Hold back room for the count-only form of every later section, so
+        // an earlier section cannot fill the line and push a later one (the
+        // restart notice) past the bound.
+        let reserved: usize = sections[index + 1..]
+            .iter()
+            .map(|(label, items)| collapsed_cols(label, items))
+            .sum();
+        push_section(
+            &mut out,
+            label,
+            items,
+            SUMMARY_COLS.saturating_sub(reserved),
+        );
+    }
     Some(out)
 }
 
@@ -800,6 +849,12 @@ mod tests {
     }
 
     #[test]
+    fn workflow_pause_is_live_via_the_republished_config_snapshot() {
+        assert_eq!(class_for("workflow.paused"), Some((Live, H::None)));
+        assert_eq!(class_for("workflow.default"), Some((NextUse, H::None)));
+    }
+
+    #[test]
     fn diff_values_names_nested_leaves_and_compares_arrays_whole() {
         let old = json!({"a": 1, "t": {"x": 1, "y": [1, 2]}, "m": {"k1": {"v": 1}}});
         let new =
@@ -833,6 +888,26 @@ mod tests {
         assert!(plan.truncated);
         assert!(plan.runs(H::Weather));
         assert!(!plan.is_empty());
+    }
+
+    #[test]
+    fn diff_values_stops_traversing_siblings_once_the_cap_is_exceeded() {
+        let old = json!({});
+        let mut big = serde_json::Map::new();
+        for i in 0..2000 {
+            big.insert(format!("k{i:05}"), json!(i));
+        }
+        DIFF_VISITS.with(|visits| visits.set(0));
+        let keys = diff_values(&old, &Value::Object(big));
+        assert_eq!(keys.len(), MAX_CHANGED_KEYS);
+        assert_eq!(keys.last().map(String::as_str), Some(TRUNCATED));
+        // One visit for the root plus at most the entries needed to prove the
+        // overflow — not one per sibling in the 2000-key map.
+        let visits = DIFF_VISITS.with(|visits| visits.get());
+        assert!(
+            visits <= MAX_CHANGED_KEYS + 2,
+            "diff visited {visits} nodes for a 2000-key map"
+        );
     }
 
     fn parse(toml_text: &str) -> Config {
@@ -922,5 +997,58 @@ mod tests {
         };
         let text = summary(&plan).unwrap();
         assert!(text.ends_with("next use: 2 keys"), "{text}");
+    }
+
+    #[test]
+    fn summary_stays_bounded_when_an_earlier_section_fills_the_line() {
+        // Many live hooks used to fill the line, and the later sections were
+        // then appended past the bound in their count-only form.
+        let mut keys: Vec<String> = [
+            "weather.location",
+            "ui.sidebar_width",
+            "theme.accent",
+            "bars.top_left",
+            "calendar.week_start",
+            "keymap_preset",
+            "panel.width",
+            "voice.enabled",
+            "lsp.enabled",
+            "preview.ports",
+            "automations.rules",
+            "apps.tab_order",
+            "ui.fullscreen_keep_masthead",
+            "ci.poll_interval_secs",
+            "notifications.active_mode",
+            "plugins",
+            "media.show_art",
+            "metrics.targets",
+            "monitor.default_style",
+        ]
+        .iter()
+        .map(|key| key.to_string())
+        .collect();
+        keys.extend((0..40).map(|i| format!("daemon.key_{i:02}")));
+        keys.extend((0..40).map(|i| format!("sandbox.key_{i:02}")));
+        let text = summary(&plan_keys(keys)).unwrap();
+        assert!(text.chars().count() <= SUMMARY_COLS, "{text}");
+        // Every section is still named, the later ones at least by count.
+        assert!(text.contains(" · live: "), "{text}");
+        assert!(text.contains(" · restart required: "), "{text}");
+        assert!(text.contains(" · next use: "), "{text}");
+    }
+
+    #[test]
+    fn summary_stays_bounded_in_display_columns_with_wide_map_keys() {
+        // A CJK map key occupies two columns per scalar value. Counting
+        // characters let it through as if it were half as wide.
+        let wide_key = format!("env.{}.data", "界".repeat(40));
+        let text = summary(&plan_keys(vec!["daemon.enabled".into(), wide_key]))
+            .expect("something changed");
+        assert!(
+            unicode_width::UnicodeWidthStr::width(text.as_str()) <= SUMMARY_COLS,
+            "{text}"
+        );
+        assert!(text.contains("restart required: daemon.enabled"), "{text}");
+        assert!(text.contains("next use: 1 keys"), "{text}");
     }
 }

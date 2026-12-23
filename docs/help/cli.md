@@ -134,6 +134,10 @@ may modify it before panes launch. Repo-authored sandbox requests use the
 target profile's approvals when panes launch; an unapproved request stays
 clamped, while the checkout itself remains available.
 
+`thegn kaneo login` runs the OAuth device flow and waits at most one hour for
+browser approval, even when the server reports a longer expiry. A missing or
+zero expiry defaults to 15 minutes.
+
 `thegn db vacuum` is now an escape hatch: the database maintains itself (see
 [[configuration]]). It takes the same maintenance lock as the UI, waiting at
 most 30 seconds, and refuses with `LowDisk` when the disk lacks room for the
@@ -254,8 +258,10 @@ alongside `limit`, `project` and `query`. The list follows provider pages up
 to the requested limit; a provider safety cap is reported in `incomplete`.
 When several labels are supplied, an issue matching any one of them is
 included. A configured team pin is a ceiling: a request cannot select a
-different team. Cursor continuation is currently rejected by the daemon;
-the response reports provider and aggregate truncation through `incomplete`.
+different team, and a search on that account returns only the pinned team's
+issues. A team key is matched without regard to letter case, so
+`the` selects team `THE`. Cursor continuation is currently rejected by the
+daemon; the response reports provider and aggregate truncation through `incomplete`.
 For example, `thegn api call issues.list --params
 '{"team":"THE","state":"backlog,todo","label":"Dogfood","limit":2000}'`
 lists matching issues from the THE team.
@@ -293,13 +299,18 @@ are served only by the running UI. The forge verbs `issue view` and
 
 Jira updates verify title and status against a refreshed issue. If no
 transition matches, a status already in the requested category succeeds; a
-different category is reported as unapplied. Refresh failures retain their
+different category is reported as unapplied. A transition POST rejected
+definitively (HTTP 400, 404, 409, 422, or an authentication or permission
+denial such as HTTP 403) is reported immediately without a refresh; when a
+preceding title update succeeded, title is reported as applied and status as
+unapplied with the rejection as the source. Refresh failures retain their
 error classification, and partial updates identify applied and unverified
 fields. Creating a Jira issue without a priority leaves the project default in
 place. Jira ADF inline text runs are returned without inserted spaces, and
 hard breaks become newlines. Mentions, statuses, emoji and dates use their ADF
-attributes when rendered as plain text. Jira Cloud uses REST API v3 and
-token-based JQL pagination; Jira Server/Data Center can be selected with
+attributes when rendered as plain text. Jira issue and comment timestamps accept
+both RFC 3339 and Jira's compact `+HHMM` offset form. Jira Cloud uses REST API
+v3 and token-based JQL pagination; Jira Server/Data Center can be selected with
 `[issues.jira] api_version = "2"`, which uses REST API v2 and plain-text
 descriptions. `[issues.jira] issue_type` (default `"Task"`) selects the issue
 type sent by create operations; both options can be set per named Jira account.
@@ -313,7 +324,8 @@ Create a Linear tracker issue with `thegn issue tracker create --title TITLE
 --body-file PATH [--account NAME] [--parent linear:KEY] [--label NAME ...]
 [--priority PRIORITY] [--project ID]`. `--children-file PATH` accepts a JSON
 array of issue drafts and can be paired with `--parent linear:KEY`, or with
-`--title` to create a parent first. Batches are limited to 50 children. A dry
+`--title` to create a parent first. `--body-file` is the body of the `--title`
+issue and is refused without it. Batches are limited to 50 children. A dry
 run prints the selected account and prepared payloads without writing; `--json`
 emits machine-readable output. `thegn issue tracker close linear:KEY
 --account NAME [--comment TEXT-or-@FILE]` marks the issue Done, then posts the
@@ -344,7 +356,10 @@ changes. Recovery is per key scope: a scope with an interrupted rotation is
 only settled (rolled back or finished forward), while other selected scopes
 rotate normally. A retry processes the full original selection again. Keep the
 same `--account` filter when one was supplied; an unfiltered retry after a mixed
-run rotates the scopes that already succeeded again.
+run rotates the scopes that already succeeded again. A key whose custody record
+matches more than one configured account of its provider (typical of
+`managed_key_scope = "shared"` with several accounts) is refused before any
+change, because thegn cannot tell which account's credentials own it.
 The custody ledger refuses symlinked rows, rows with more than one hard link,
 rows larger than 64 KiB, inventories with more than 1024 rows, and custody
 directories that are not owner-only; the refusal names the problem.
@@ -455,9 +470,17 @@ Direct mode requires a reachable IP path and does not use relays, address
 lookup, Tailscale, or the sandbox `ExecReq` protocol. Run
 `thegn pair direct new --endpoint-id <id> [--address <ip:port>]... [--relay-url <https-url>]... --out invite.json`
 to mint a scoped one-time code and write an owner-only invitation file using
-the printed direct address or relay URL. Transfer the file securely. On the receiving peer,
+the printed direct address or relay URL. Transfer the file securely. Add `--qr`
+to print the invitation as a terminal QR code for a phone to scan
+(`thegn pair direct new --endpoint-id <id> --address <ip:port> --qr`); `--out`
+is then optional. The QR holds the one-time code: do not screenshot or share
+it. A QR wider than the terminal is refused and nothing is stored. On the
+receiving peer,
 `thegn pair direct redeem <name> --invitation-file <path>` saves the token via
 the OS keyring or protected secret-file fallback without printing it. The
+client rejects malformed, wrong-kind, or mismatched pairing tokens and scopes
+outside the protocol vocabulary, and redacts credential-shaped tokens echoed in
+peer metadata from both human and JSON output. The
 saved profile can reconnect with `thegn pair direct me <name>`; server-side
 `thegn pair revoke <pairing-id>` continues to revoke the token.
 On the same LAN, use an address reachable by the receiving machine. Across
@@ -469,6 +492,12 @@ hosted service to bridge the networks.
 The `me` command reports its selected direct or relay path, and `--json` adds
 that path as a `kind` and `addr` object. If Iroh has no selected path when the
 reply completes, text reports `path: unknown` and JSON reports `"path": null`.
+
+Each saved profile has its own Iroh client key, created the first time the
+profile is used and kept in the OS keyring or protected secret-file fallback as
+`iroh-client-<name>`. The daemon therefore sees the same client peer ID every
+time the profile connects. Deleting that secret gives the profile a new peer
+ID on its next use.
 
 **Relay mode.** `thegn serve --iroh-relay --no-pair-url` starts the same
 control listener with the `[serve.iroh]` relay policy: `custom` uses
@@ -573,16 +602,18 @@ build may own it, otherwise `unknown`. Only build output is removed: a
 checkout lane keeps its `.git`, `Cargo.toml` and sources.
 
 A bare Cargo target lane (no `Cargo.toml`, no `.git`) is removed whole only when
-it carries an owner marker, `.thegn-lane-owner`: a small JSON file with
-`creator_path`, `worktree_id`, `created_at` and `last_used_at` (Unix seconds).
-The `worktree_id` must equal the absolute `creator_path` and match a row in the
-worktree store. The host writes this marker atomically when it prepares a
-per-worktree target under `[disk].shared_target_dir`. The lane is reclaimable
-only when that registered creator path no longer exists and its parent
-directory exists, the marker shows no use
-inside the recent-activity window, the lane holds no `.git`, `Cargo.toml`, `src/`
-or `.rs` file, and its Cargo locks are free. A lane without a marker, or with an
-unregistered or mismatched marker, is reported `unknown` and kept. A failed
+it carries an owner marker, `.thegn-lane-owner`: a regular JSON file with
+`creator_path`, `worktree_id`, `created_at` and `last_used_at` (Unix seconds),
+read without following symlinks and bounded in size. The `worktree_id` must
+equal the absolute `creator_path` and match a row in the worktree store. The
+host writes this marker atomically when it prepares a per-worktree target under
+`[disk].shared_target_dir`, refuses a marker over the size limit, and keeps any
+existing marker when it refuses. The lane is reclaimable only when that
+registered creator path no longer exists and its parent directory exists, the
+marker shows no use inside the recent-activity window, the lane holds no `.git`,
+`Cargo.toml`, `src/` or `.rs` file, and its Cargo locks are free. A lane
+without a marker, or with a marker that is a symlink, not a regular file,
+oversized, unregistered or mismatched, is reported `unknown` and kept. A failed
 removal exits non-zero, and measuring rebuild cost is a manual step. Review the
 dry run first. Cleanup only happens when you pass `--apply`.
 
@@ -624,9 +655,12 @@ sandbox, credentials, model flag and env overlay an interactive pane gets.
 one of its subdirectories.
 
 `session open --track <issue>` is the ad-hoc worker form: it requires
-`--worktree`, refuses a duplicate issue before the session opens, then records
-a dispatch roster row visible to `dispatch list`, `dispatch wait` and
-`dispatch verify`. For a lane without an issue, use
+`--worktree`, reserves a dispatch roster row and refuses a duplicate issue
+before the session opens, then publishes the session identity onto that row.
+If publication fails, only the new session is torn down and a concurrent
+verdict or competing binding is preserved; the refusal names the row, the
+validated session id and the teardown outcome. The row is visible to
+`dispatch list`, `dispatch wait` and `dispatch verify`. For a lane without an issue, use
 `session open --brief-file F [--vars key=value]`; repeatable
 `--vars` bindings render `{key}` placeholders in the file. These options cannot
 be combined with `--prompt`, `--issue` or `--resume-work`, and `--vars` requires
@@ -859,9 +893,12 @@ instead of reporting an empty pinned host.
 Placement budget caps declared in config are reconciled by background
 placement syncs and by `placement budget`. A positive `[placement]
 max_monthly_spend` or zone `budget.limit_compute_cost` sets its ledger cap;
-non-positive or removed caps are cleared. `placement budget --set-limit` can
-override a global or zone cap temporarily, until the next config sync restores
-the configured cap. Provider and worktree caps are unaffected by config sync.
+an explicit zero or a removed cap clears it. A negative or non-finite global
+cap, zone cap or `[placement.price]` rate is refused at config validation and
+admission instead of silently becoming uncapped or zero-metered.
+`placement budget --set-limit` can override a global or zone cap temporarily,
+until the next config sync restores the configured cap. Provider and worktree
+caps are unaffected by config sync.
 
 When `[placement]` autoscale creates a host, the worktree
 is reserved there. If the host definition cannot be read or it has no free
@@ -961,7 +998,9 @@ resubmit while the builder's status files remain available for recovery.
 (the project's `[project.<slug>.jobs] runner`, the global `[jobs] runner`, or
 local when neither is set) without dispatching anything. `--json` prints one
 document with `project`, `destination`, `env`, `source`, `reason`, `status` and
-`automatic` (`auto` or `off`).
+`automatic` (`auto` or `off`). When the project's block is refused as ambiguous,
+`thegn job run` stops with that reason and does not use the global `[jobs]
+runner`; `--runner <env>` names one explicitly.
 Provider tokens stay on this machine and never reach the recipe. `--deadline`
 (default 1800, at most 86400) is clamped to the runner's own limit.
 
@@ -1111,8 +1150,12 @@ Exit codes:
 Thegn's info, warning and error lines, including the final error printed when a
 command fails, replace control characters other than newline and tab, DEL and
 invisible format characters (such as bidirectional overrides) with `�`
-(U+FFFD). This prevents a branch name, path or remote message from injecting
-terminal escape sequences.
+(U+FFFD). Human-readable output that quotes untrusted repository or container
+text (`thegn search` matches and replace previews, `thegn repo trust` pending
+requests and decisions, and `thegn sandbox logs`) neutralizes those characters
+as well; single-row fields collapse line breaks, while log output keeps line
+breaks and tabs. This prevents a branch name, path or remote message from
+injecting terminal escape sequences.
 
 ## Headless agent runs
 
@@ -1245,7 +1288,12 @@ The dispatch roster closes its own loop: `thegn dispatch verify <id>` checks
 a finished row's artifact (exists under the worktree, tracked by git — exit
 2 with the reasons when not), `thegn dispatch wait [--row <id>] [--any]
 [--timeout ms]` blocks until a row's session exits (first wake wins with
-`--any`, exit 2 on timeout), and `thegn dispatch set-status <id> done`
+`--any`, exit 2 on timeout), `thegn dispatch wait --rows <id>,<id>,… --all
+[--timeout ms] [--json]` joins a fan-out (it returns only once every listed
+row's session has exited and reports each row's exit status; a row that
+already finished counts as exited, an unknown row is refused before any
+waiting starts, and a timeout exits 2 naming the rows still running), and
+`thegn dispatch set-status <id> done`
 refuses a row whose artifact is missing or untracked unless you pass
 `--force --why '<reason>'`; that reason is stored on the row and shown by
 `dispatch list` and `dispatch status`. An untracked artifact is not a handoff.
@@ -1335,9 +1383,9 @@ request matches; reusing that id with a changed request is refused. This replay
 registry is in memory and does not reconcile launches across daemon restarts.
 
 Finished rows (not review tasks) older than 90 days are pruned during
-background maintenance unless their worktree is still registered, an active
-autopilot run uses them, or a retained child points to them. `thegn db vacuum`
-does not run this prune.
+background maintenance unless their status is `keep`, their worktree is still
+registered, an active autopilot run uses them, or a retained child points to
+them. `thegn db vacuum` does not run this prune.
 
 - `thegn doctor [--strict] [--fix]` — resolved terminal capabilities, release channel,
   environment, sandbox/replay/usage readiness, and configured SSH persistence.

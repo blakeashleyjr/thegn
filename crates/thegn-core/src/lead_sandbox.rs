@@ -668,20 +668,30 @@ fn allowed_reexposure(w: &Path, m: &Path, notes: &Path) -> bool {
     )
 }
 
-/// Drop masks covered by another mask (or by the private `/tmp`) and order
-/// the rest parents-first, so every tmpfs lands on a mount point that exists.
-pub fn normalize_masks(masked: &[PathBuf]) -> Vec<PathBuf> {
+/// Deduplicate masks and drop any covered by another mask, parents-first.
+fn collapse_masks(masked: &[PathBuf]) -> Vec<PathBuf> {
     let mut sorted: Vec<PathBuf> = masked.to_vec();
     sorted.sort();
     sorted.dedup();
     let mut out: Vec<PathBuf> = Vec::new();
     for m in sorted {
-        if m.starts_with("/tmp") || out.iter().any(|kept| m.starts_with(kept)) {
+        if out.iter().any(|kept| m.starts_with(kept)) {
             continue;
         }
         out.push(m);
     }
     out
+}
+
+/// Drop masks covered by another mask (or by the private `/tmp`) and order
+/// the rest parents-first, so every tmpfs lands on a mount point that exists.
+pub fn normalize_masks(masked: &[PathBuf]) -> Vec<PathBuf> {
+    let outside_tmp: Vec<PathBuf> = masked
+        .iter()
+        .filter(|m| !m.starts_with("/tmp"))
+        .cloned()
+        .collect();
+    collapse_masks(&outside_tmp)
 }
 
 /// The full bwrap argv. Order matters and is fixed:
@@ -694,7 +704,11 @@ pub fn normalize_masks(masked: &[PathBuf]) -> Vec<PathBuf> {
 /// 3. dir masks (`--tmpfs` per `masked` and `state_masked` dir, parents
 ///    first);
 /// 4. read-only re-binds of `readable` files;
-/// 5. read-only `file_binds` (host path over its target);
+/// 5. read-only `file_binds` (host path over its target), then `--tmpfs`
+///    again for every dir mask strictly inside a re-bound directory, so the
+///    re-bind cannot punch through it (as the Seatbelt profile re-denies it);
+///    these post-bind masks include `/tmp` ones, since a re-bind of a path
+///    beneath `/tmp` is no longer covered by the initial private `/tmp`;
 /// 5. (continued) `/dev/null` over each masked file, after the re-binds, so a
 ///    masked file inside a re-exposed path stays hidden;
 /// 6. writable binds (after the masks; `validate` keeps them disjoint from
@@ -779,6 +793,25 @@ pub fn bwrap_argv(plan: &LeadMountPlan, inner: &[String]) -> Result<Vec<String>,
     }
     for (src, dst) in &plan.file_binds {
         v.extend(["--ro-bind".into(), s(src), s(dst)]);
+    }
+    // A dir mask strictly inside a re-bound directory (a registered repo
+    // re-exposed beneath a state mask) is applied again after the re-binds,
+    // as `seatbelt_profile` re-denies it: the re-bind must not punch through.
+    // `normalize_masks` above dropped it as covered by the outer mask. These
+    // post-bind masks keep `/tmp` entries: a re-bind beneath `/tmp` is not
+    // covered by the initial private `/tmp` mount.
+    let rebound: Vec<&PathBuf> = plan
+        .readable
+        .iter()
+        .chain(plan.file_binds.iter().map(|(_, dst)| dst))
+        .collect();
+    let nested: Vec<PathBuf> = all_masks
+        .iter()
+        .filter(|m| rebound.iter().any(|r| m.starts_with(r) && m != r))
+        .cloned()
+        .collect();
+    for m in collapse_masks(&nested) {
+        v.extend(["--tmpfs".into(), s(&m)]);
     }
     // After the re-binds: a masked file inside a re-exposed repo (a `file:`
     // secret under a registered repo beneath a masked dir) stays hidden.
@@ -1351,6 +1384,63 @@ mod tests {
         assert!(
             rebind < hide,
             "the secret mask must win over the repo re-bind"
+        );
+    }
+
+    /// The dir counterpart of the secret-file case, and the bwrap twin of the
+    /// Seatbelt `seatbelt_repo_exception_covers_children_but_keeps_nested_denials`:
+    /// a dir mask nested inside a re-exposed repo was dropped by
+    /// `normalize_masks` (covered by the outer mask) and never re-applied, so
+    /// the repo's `--ro-bind` exposed it.
+    #[test]
+    fn bwrap_argv_keeps_a_dir_mask_inside_a_reexposed_repo() {
+        let mut pl = plan();
+        pl.masked = vec![p("/home/u/.thegn/repos/r/private")];
+        pl.state_masked = vec![p("/home/u/.thegn")];
+        pl.readable = vec![p("/home/u/.thegn/repos/r")];
+        let v = bwrap_argv(&pl, &["claude".to_string()]).unwrap();
+        let rebind = pos(
+            &v,
+            &[
+                "--ro-bind",
+                "/home/u/.thegn/repos/r",
+                "/home/u/.thegn/repos/r",
+            ],
+        );
+        let remask = v
+            .windows(2)
+            .rposition(|w| w[0] == "--tmpfs" && w[1] == "/home/u/.thegn/repos/r/private")
+            .expect("the nested dir mask is applied");
+        assert!(
+            rebind < remask,
+            "the nested dir mask must win over the repo re-bind"
+        );
+        // A plan without a nested mask gets no extra tmpfs.
+        let v = bwrap_argv(&plan(), &["claude".to_string()]).unwrap();
+        assert_eq!(v.iter().filter(|a| *a == "--tmpfs").count(), 3);
+    }
+
+    /// The `/tmp` twin of the case above: the initial private `/tmp` covers
+    /// the outer mask, but the repo's `--ro-bind` beneath `/tmp` exposes the
+    /// nested mask again, so the post-bind pass must not drop it as `/tmp`.
+    #[test]
+    fn bwrap_argv_keeps_a_tmp_dir_mask_inside_a_reexposed_repo() {
+        let mut pl = plan();
+        pl.masked = vec![p("/tmp/thegn/repos/r/private")];
+        pl.state_masked = vec![p("/tmp/thegn")];
+        pl.readable = vec![p("/tmp/thegn/repos/r")];
+        let v = bwrap_argv(&pl, &["claude".to_string()]).unwrap();
+        let rebind = pos(
+            &v,
+            &["--ro-bind", "/tmp/thegn/repos/r", "/tmp/thegn/repos/r"],
+        );
+        let remask = v
+            .windows(2)
+            .rposition(|w| w[0] == "--tmpfs" && w[1] == "/tmp/thegn/repos/r/private")
+            .expect("the nested /tmp dir mask is applied after the re-bind");
+        assert!(
+            rebind < remask,
+            "the nested /tmp dir mask must win over the repo re-bind"
         );
     }
 

@@ -104,6 +104,110 @@ fn native_connections_display_the_exact_verified_account_and_result() {
     assert!(detail.contains("permission denied"), "{detail}");
 }
 
+fn connection_acts(fx: &[Effect]) -> Vec<crate::net::ConnectionActionReq> {
+    nets(fx)
+        .into_iter()
+        .filter_map(|cmd| match cmd {
+            NetCmd::ConnectionAct { body, .. } => Some(body.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_account_access_control_shows_identity_and_scope_before_it_is_sent() {
+    use thegn_proto::control_dto::ConnectionAction;
+    let mut a = app();
+    let fx = act(&mut a, UiAction::SwitchAccount);
+    let (worktree, req) = nets(&fx)
+        .iter()
+        .find_map(|cmd| match cmd {
+            NetCmd::BindingsList { worktree, req } => Some((worktree.clone(), *req)),
+            _ => None,
+        })
+        .expect("opening Connections requests account bindings");
+    a.update(UiEvent::Net(NetEvent::BindingsList {
+        req,
+        result: Ok(demo::bindings::snapshot(worktree.clone())),
+    }));
+    key(&mut a, Key::Tab, Mods::NONE);
+    let overlay = |a: &App| match a.overlay() {
+        Some(Overlay::Bindings(state)) => (**state).clone(),
+        _ => panic!("the picker stays open"),
+    };
+    let state = overlay(&a);
+    assert_eq!(
+        state.mode,
+        Some(crate::surfaces::bindings::PickerMode::Connections)
+    );
+    let chosen = state
+        .selected_choice()
+        .and_then(|c| c.connection)
+        .expect("the selection starts on a usable control");
+    assert_eq!(chosen.action, ConnectionAction::Disconnect);
+    assert_eq!(
+        (chosen.provider.as_str(), chosen.account.as_str()),
+        ("claude", "work")
+    );
+
+    // The first Enter sends nothing: it shows who and what.
+    let fx = key(&mut a, Key::Enter, Mods::NONE);
+    assert!(connection_acts(&fx).is_empty(), "{fx:?}");
+    let shown = overlay(&a).confirmation_detail().unwrap();
+    assert!(shown.contains("claude / work via claude"), "{shown}");
+    assert!(shown.contains("credential home [agent:login]"), "{shown}");
+
+    // Esc withdraws the confirmation and keeps the controls open.
+    key(&mut a, Key::Escape, Mods::NONE);
+    let state = overlay(&a);
+    assert_eq!(state.confirm, None);
+    assert_eq!(
+        state.mode,
+        Some(crate::surfaces::bindings::PickerMode::Connections)
+    );
+    let fx = key(&mut a, Key::Enter, Mods::NONE);
+    assert!(connection_acts(&fx).is_empty(), "a new first Enter: {fx:?}");
+
+    // The second Enter sends exactly the target that was shown.
+    let fx = key(&mut a, Key::Enter, Mods::NONE);
+    assert_eq!(
+        connection_acts(&fx).as_slice(),
+        std::slice::from_ref(&chosen)
+    );
+    let act_req = nets(&fx)
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            NetCmd::ConnectionAct { req, .. } => Some(*req),
+            _ => None,
+        })
+        .unwrap();
+    assert!(overlay(&a).busy);
+
+    // A refusal is explained in place; the listing is not guessed at.
+    a.update(UiEvent::Net(NetEvent::ConnectionAct {
+        req: act_req,
+        result: Err("configured owner denied the action".into()),
+    }));
+    let state = overlay(&a);
+    assert!(!state.busy);
+    assert!(
+        state
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("denied the action")),
+        "{:?}",
+        state.error
+    );
+
+    // An unsupported control cannot be chosen, and says why.
+    let unsupported = state
+        .choices()
+        .into_iter()
+        .find(|c| c.disabled_reason.is_some())
+        .unwrap();
+    assert!(unsupported.detail().0.starts_with("Not available: "));
+}
+
 #[test]
 fn each_surface_opens_from_its_action_toggles_closed_and_only_one_is_open() {
     let mut a = app();

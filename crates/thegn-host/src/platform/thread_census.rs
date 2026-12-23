@@ -44,15 +44,25 @@ impl Default for ThreadSample {
 
 impl ThreadSample {
     pub(crate) fn comm_str(&self) -> &str {
-        std::str::from_utf8(&self.comm[..usize::from(self.comm_len)]).unwrap_or("")
+        utf8_prefix(&self.comm[..usize::from(self.comm_len)])
     }
 
     pub(crate) fn wchan_str(&self) -> &str {
-        std::str::from_utf8(&self.wchan[..usize::from(self.wchan_len)]).unwrap_or("")
+        utf8_prefix(&self.wchan[..usize::from(self.wchan_len)])
     }
 
     pub(crate) fn fd_target_str(&self) -> &str {
-        std::str::from_utf8(&self.fd_target[..usize::from(self.fd_target_len)]).unwrap_or("")
+        utf8_prefix(&self.fd_target[..usize::from(self.fd_target_len)])
+    }
+}
+
+/// The longest valid UTF-8 prefix. Fixed-width capture can cut a multi-byte
+/// character (or a non-UTF-8 path) at the cap; the report keeps the readable
+/// head instead of dropping the whole field.
+fn utf8_prefix(bytes: &[u8]) -> &str {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or(""),
     }
 }
 
@@ -229,7 +239,31 @@ fn syscall_arg0_is_fd(_number: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_stat_cpu_ticks, parse_status, parse_syscall};
+    use super::{FD_TARGET_CAP, parse_stat_cpu_ticks, parse_status, parse_syscall};
+
+    #[test]
+    fn fd_target_cut_inside_a_multibyte_character_keeps_its_prefix() {
+        // A 47-byte ASCII head followed by 'é' (2 bytes) is truncated at the
+        // 48-byte cap between the two bytes of 'é'.
+        let head = "/home/build-host-1/state/thegn/sockets/abcdefgh";
+        assert_eq!(head.len(), FD_TARGET_CAP - 1);
+        let full = format!("{head}é.sock");
+        let mut sample = super::ThreadSample::default();
+        sample
+            .fd_target
+            .copy_from_slice(&full.as_bytes()[..FD_TARGET_CAP]);
+        sample.fd_target_len = FD_TARGET_CAP as u8;
+        assert_eq!(sample.fd_target_str(), head);
+    }
+
+    #[test]
+    fn non_utf8_fd_target_keeps_its_readable_prefix() {
+        let mut sample = super::ThreadSample::default();
+        let raw = b"/tmp/bad-\xff-name";
+        sample.fd_target[..raw.len()].copy_from_slice(raw);
+        sample.fd_target_len = raw.len() as u8;
+        assert_eq!(sample.fd_target_str(), "/tmp/bad-");
+    }
 
     #[cfg(target_os = "linux")]
     use super::{ThreadSample, sample_self};

@@ -499,17 +499,20 @@ mod tests {
     }
 
     /// Dial `home` and send a `Hello` for `sandbox`, returning the connection.
-    async fn dial_and_hello(
+    async fn dial_addr_and_hello(
         dialer: &iroh::Endpoint,
         home: iroh::EndpointAddr,
         sandbox: &str,
     ) -> Connection {
         let conn = dialer.connect(home, ALPN).await.expect("dial home");
         let (mut send, _recv) = conn.open_bi().await.expect("open bi");
-        send.write_all(&encode(&Wire::Hello(Hello {
-            token: "tok".into(),
-            sandbox: sandbox.into(),
-        })))
+        send.write_all(
+            &encode(&Wire::Hello(Hello {
+                token: "tok".into(),
+                sandbox: sandbox.into(),
+            }))
+            .expect("hello fits"),
+        )
         .await
         .expect("send hello");
         send.finish().expect("finish hello");
@@ -527,7 +530,7 @@ mod tests {
         let (home, mut registered) = IrohHome::serve(local_endpoint().await, verifier);
 
         let dialer_old = local_endpoint().await;
-        let old = dial_and_hello(&dialer_old, home.addr(), "wt-re").await;
+        let old = dial_addr_and_hello(&dialer_old, home.addr(), "wt-re").await;
         let first = tokio::time::timeout(Duration::from_secs(5), registered.recv())
             .await
             .expect("first registration timed out");
@@ -535,7 +538,7 @@ mod tests {
 
         // Same sandbox dials again (agent restart) while `old` is still alive.
         let dialer_new = local_endpoint().await;
-        let new = dial_and_hello(&dialer_new, home.addr(), "wt-re").await;
+        let new = dial_addr_and_hello(&dialer_new, home.addr(), "wt-re").await;
         let second = tokio::time::timeout(Duration::from_secs(5), registered.recv())
             .await
             .expect("second registration timed out");
@@ -591,10 +594,13 @@ mod tests {
 
         // `a` authenticates; its slot frees.
         a_send
-            .write_all(&encode(&Wire::Hello(Hello {
-                token: "tok".into(),
-                sandbox: "wt-a".into(),
-            })))
+            .write_all(
+                &encode(&Wire::Hello(Hello {
+                    token: "tok".into(),
+                    sandbox: "wt-a".into(),
+                }))
+                .expect("hello fits"),
+            )
             .await
             .expect("send hello a");
         a_send.finish().expect("finish hello a");
@@ -605,7 +611,7 @@ mod tests {
 
         // Now a fresh dial is admitted and can register.
         let dialer_c = local_endpoint().await;
-        let _c = dial_and_hello(&dialer_c, home.addr(), "wt-c").await;
+        let _c = dial_addr_and_hello(&dialer_c, home.addr(), "wt-c").await;
         let reg = tokio::time::timeout(Duration::from_secs(5), registered.recv())
             .await
             .expect("registration c timed out");
@@ -730,7 +736,11 @@ mod tests {
     }
 
     /// Dial `home`, send a Hello for `sandbox`, and return the live connection.
-    async fn dial_and_hello(dialer: &iroh::Endpoint, home: &IrohHome, sandbox: &str) -> Connection {
+    async fn dial_home_and_hello(
+        dialer: &iroh::Endpoint,
+        home: &IrohHome,
+        sandbox: &str,
+    ) -> Connection {
         let conn = dialer.connect(home.addr(), ALPN).await.expect("dial home");
         let (mut send, _recv) = conn.open_bi().await.expect("open bi");
         send.write_all(&encode(&Wire::Hello(Hello {
@@ -778,7 +788,7 @@ mod tests {
         });
 
         let dialer = local_endpoint().await;
-        let _conn = dial_and_hello(&dialer, &home, "wt-blocking").await;
+        let _conn = dial_home_and_hello(&dialer, &home, "wt-blocking").await;
         let sandbox = tokio::time::timeout(Duration::from_secs(10), registered.recv())
             .await
             .expect("registration timed out: verifier blocked the async runtime")
@@ -818,8 +828,8 @@ mod tests {
         let (home, _registered) = IrohHome::serve(local_endpoint().await, verifier);
         let dialer = local_endpoint().await;
 
-        let _first = dial_and_hello(&dialer, &home, "wt-verifier-1").await;
-        let _second = dial_and_hello(&dialer, &home, "wt-verifier-2").await;
+        let _first = dial_home_and_hello(&dialer, &home, "wt-verifier-1").await;
+        let _second = dial_home_and_hello(&dialer, &home, "wt-verifier-2").await;
         assert!(
             wait_until(
                 || entered.load(Ordering::SeqCst) == MAX_CONCURRENT_TOKEN_VERIFIERS,
@@ -829,7 +839,7 @@ mod tests {
             "both verifier slots should become occupied"
         );
 
-        let rejected = dial_and_hello(&dialer, &home, "wt-verifier-rejected").await;
+        let rejected = dial_home_and_hello(&dialer, &home, "wt-verifier-rejected").await;
         let closed = tokio::time::timeout(Duration::from_secs(5), rejected.closed()).await;
         assert!(closed.is_ok(), "connection should be rejected when verifier slots are full");
         assert_eq!(entered.load(Ordering::SeqCst), MAX_CONCURRENT_TOKEN_VERIFIERS);
@@ -850,7 +860,7 @@ mod tests {
             && Instant::now() < recovery_deadline
         {
             let sandbox = format!("wt-verifier-recovered-{recovery_attempt}");
-            let recovered = dial_and_hello(&dialer, &home, &sandbox).await;
+            let recovered = dial_home_and_hello(&dialer, &home, &sandbox).await;
             if !wait_until(
                 || entered.load(Ordering::SeqCst) == MAX_CONCURRENT_TOKEN_VERIFIERS + 1,
                 Duration::from_millis(250),
@@ -882,7 +892,7 @@ mod tests {
             Arc::new(FnVerifier(|h: &Hello| Some(h.sandbox.clone())));
         let (home, mut registered) = IrohHome::serve(local_endpoint().await, verifier);
         let dialer = local_endpoint().await;
-        let conn = dial_and_hello(&dialer, &home, "wt-exec").await;
+        let conn = dial_home_and_hello(&dialer, &home, "wt-exec").await;
         tokio::time::timeout(Duration::from_secs(5), registered.recv())
             .await
             .expect("registration timed out")

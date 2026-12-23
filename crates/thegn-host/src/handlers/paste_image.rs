@@ -276,7 +276,8 @@ fn write_drop_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 pub(crate) struct DriveOutcome {
     pub(crate) success: bool,
     pub(crate) timed_out: bool,
-    pub(crate) stdout: String,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stdout_truncated: bool,
     pub(crate) stderr: String,
 }
 
@@ -299,7 +300,9 @@ pub(crate) fn drive_child(
         quiesce_after_leader: Some(std::time::Duration::ZERO),
         term_grace: std::time::Duration::from_millis(500),
         reader_grace: std::time::Duration::from_millis(250),
-        stdout: thegn_proc::Stream::Head { cap },
+        // The drop script ends with the NUL-framed path record, so keep the
+        // tail: a chatty shell startup banner must not evict the record.
+        stdout: thegn_proc::Stream::Tail { cap },
         stderr: thegn_proc::Stream::Head { cap },
         ..thegn_proc::Limits::silent(timeout)
     };
@@ -333,10 +336,13 @@ pub(crate) fn drive_child(
     {
         stderr = format!("remote drop {error}");
     }
+    let stdout_truncated = run.stdout.truncated;
+    let stdout = run.stdout.bytes;
     Ok(DriveOutcome {
         success,
         timed_out,
-        stdout: String::from_utf8_lossy(&run.stdout.bytes).into_owned(),
+        stdout,
+        stdout_truncated,
         stderr,
     })
 }
@@ -368,9 +374,43 @@ fn remote_drop(
         };
         return Err(detail.to_string());
     }
-    let path = outcome.stdout.trim();
+    remote_path_from_stdout(&outcome.stdout, name).map_err(|error| {
+        if outcome.stdout_truncated {
+            format!("{error}; remote drop output was truncated")
+        } else {
+            error
+        }
+    })
+}
+
+/// The dropped file's remote path from the drop script's stdout. The script
+/// prints the absolute path as the last NUL-framed record (`\0<path>\0`), after
+/// any remote shell startup files (a `.bashrc` that echoes a banner on a
+/// non-interactive ssh command). A newline in either the banner or the remote
+/// directory name is therefore just path content, not a boundary. Require both
+/// delimiters, an absolute UTF-8 path naming the generated drop file, so a lost
+/// or truncated record fails instead of pasting banner text.
+fn remote_path_from_stdout(stdout: &[u8], expected_name: &str) -> Result<String, String> {
+    if stdout.last() != Some(&0) {
+        return Err("remote drop output has no complete path record".to_string());
+    }
+    let record = &stdout[..stdout.len() - 1];
+    let Some(start) = record.iter().rposition(|&byte| byte == 0) else {
+        return Err("remote drop output has no complete path record".to_string());
+    };
+    let path = std::str::from_utf8(&record[start + 1..])
+        .map_err(|_| "remote drop printed a path that is not valid UTF-8".to_string())?;
     if path.is_empty() {
         return Err("remote drop produced no path".to_string());
+    }
+    if !path.starts_with('/') {
+        return Err("remote drop printed no absolute path".to_string());
+    }
+    if !path
+        .strip_suffix(expected_name)
+        .is_some_and(|prefix| prefix.ends_with('/'))
+    {
+        return Err("remote drop path does not match the generated drop file".to_string());
     }
     Ok(path.to_string())
 }
@@ -472,7 +512,10 @@ mod tests {
 
         assert!(outcome.success);
         assert!(!outcome.timed_out);
-        assert_eq!(outcome.stdout.trim(), "/remote/img.png");
+        assert_eq!(
+            String::from_utf8_lossy(&outcome.stdout).trim(),
+            "/remote/img.png"
+        );
     }
 
     #[test]
@@ -520,6 +563,101 @@ mod tests {
         assert!(!outcome.success);
         assert!(!outcome.timed_out);
         assert_eq!(outcome.stderr.trim(), "boom");
+    }
+
+    fn framed_record(path: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0];
+        frame.extend_from_slice(path);
+        frame.push(0);
+        frame
+    }
+
+    #[test]
+    fn remote_path_parses_only_a_complete_record_for_the_generated_name() {
+        let clean = framed_record(b"/home/u/paste/img-1-aa.png");
+        assert_eq!(
+            remote_path_from_stdout(&clean, "img-1-aa.png"),
+            Ok("/home/u/paste/img-1-aa.png".to_string())
+        );
+
+        // Startup output without a terminating newline must not merge with the
+        // path; the opening NUL is the record boundary.
+        let mut banner = b"Welcome to build-host-1".to_vec();
+        banner.extend_from_slice(&clean);
+        assert_eq!(
+            remote_path_from_stdout(&banner, "img-1-aa.png"),
+            Ok("/home/u/paste/img-1-aa.png".to_string())
+        );
+
+        // A legal remote dir containing a newline stays one path.
+        let newline_path = "/home/u/team\n/paste/img-1-aa.png";
+        assert_eq!(
+            remote_path_from_stdout(&framed_record(newline_path.as_bytes()), "img-1-aa.png"),
+            Ok(newline_path.to_string())
+        );
+
+        assert!(remote_path_from_stdout(b"", "img-1-aa.png").is_err());
+        assert!(remote_path_from_stdout(b" \n\n", "img-1-aa.png").is_err());
+        // Unframed legacy/diagnostic output is refused.
+        assert!(
+            remote_path_from_stdout(b"/home/u/paste/img-1-aa.png\n", "img-1-aa.png").is_err()
+        );
+        // Truncated frames (missing either delimiter) are refused.
+        assert!(remote_path_from_stdout(&clean[..clean.len() - 1], "img-1-aa.png").is_err());
+        assert!(remote_path_from_stdout(&clean[1..], "img-1-aa.png").is_err());
+        // A complete record for a different file is refused.
+        assert!(
+            remote_path_from_stdout(&framed_record(b"/tmp/other.png"), "img-1-aa.png").is_err()
+        );
+        assert!(
+            remote_path_from_stdout(
+                &framed_record(b"relative/img-1-aa.png"),
+                "img-1-aa.png"
+            )
+            .is_err()
+        );
+        let mut invalid_utf8 = framed_record(b"/tmp/");
+        invalid_utf8.extend_from_slice(b"\xff/img-1-aa.png");
+        invalid_utf8.push(0);
+        assert!(remote_path_from_stdout(&invalid_utf8, "img-1-aa.png").is_err());
+    }
+
+    #[test]
+    fn remote_path_survives_a_startup_banner_larger_than_the_capture_cap() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            r#"printf '/tmp/cache\n%20000s\n\000%s\000' '' /remote/paste/img-1-aa.png"#,
+        ]);
+        let outcome = drive_child(
+            cmd,
+            &[],
+            std::time::Duration::from_secs(20),
+            REMOTE_DROP_OUTPUT_CAP,
+        )
+        .expect("child completes");
+
+        assert!(outcome.success, "stderr: {}", outcome.stderr);
+        assert!(outcome.stdout_truncated, "banner should exceed the cap");
+        assert_eq!(
+            remote_path_from_stdout(&outcome.stdout, "img-1-aa.png"),
+            Ok("/remote/paste/img-1-aa.png".to_string())
+        );
+    }
+
+    #[test]
+    fn remote_path_fails_when_a_truncated_capture_loses_the_frame() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            r#"printf '/tmp/cache\n%20000s\n\000%s\000' '' /remote/paste/img-1-aa.png"#,
+        ]);
+        let outcome = drive_child(cmd, &[], std::time::Duration::from_secs(20), 8)
+            .expect("child completes");
+
+        assert!(outcome.success, "stderr: {}", outcome.stderr);
+        assert!(outcome.stdout_truncated);
+        assert!(remote_path_from_stdout(&outcome.stdout, "img-1-aa.png").is_err());
     }
 
     #[test]

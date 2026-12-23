@@ -17,7 +17,7 @@ use std::process::{Command, Stdio};
 use crate::db::Db;
 use crate::sandbox::Backend;
 use crate::sandbox_events::{
-    ContainerEventSink, ContainerEvents, EventKind, RawEvent, persist, register_event_child,
+    ContainerEventSink, ContainerEvents, EventKind, RawEvent, persist_opening, register_event_child,
 };
 
 struct PodmanEvents {
@@ -112,11 +112,9 @@ impl ContainerEvents for PodmanEvents {
                 continue;
             };
             // Per-event open stays off the event loop; holding a DB handle for
-            // the stream lifetime is deferred separately.
-            let Ok(db) = Db::open() else {
-                continue;
-            };
-            if persist(&db, &ev) > 0 {
+            // the stream lifetime is deferred separately. Foreign containers
+            // (the unfiltered network stream) are dropped before the open.
+            if persist_opening(&ev, || Db::open().ok()) > 0 {
                 sink.on_batch(1);
             }
         }

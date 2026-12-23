@@ -183,7 +183,9 @@ pub enum PresetId {
 impl PresetId {
     /// Map a `[theme] preset` name; unknown names keep prism plumage.
     pub fn from_name(name: &str) -> Self {
-        match name {
+        // Same normalization the palette resolver applies, so `"Storm"` or
+        // `"STORM"` colors the owl like the chrome it sits in.
+        match thegn_core::theme_identity::identity(name).as_str() {
             "storm" => PresetId::Storm,
             "light" => PresetId::Light,
             "abyss" => PresetId::Abyss,
@@ -261,8 +263,19 @@ pub fn blink_now() -> bool {
         return false;
     }
     static EPOCH: OnceLock<Instant> = OnceLock::new();
-    let t = EPOCH.get_or_init(Instant::now).elapsed().as_millis();
-    t % 4200 < 160
+    blink_at(EPOCH.get_or_init(Instant::now).elapsed().as_millis())
+}
+
+/// Blink cycle length and the shut window at its end, in milliseconds.
+const BLINK_CYCLE_MS: u128 = 4200;
+const BLINK_SHUT_MS: u128 = 160;
+
+/// Whether the owl is mid-blink `elapsed_ms` after the epoch. Pure core of
+/// [`blink_now`]. The shut window closes each cycle rather than opening it:
+/// the epoch starts at the first sample, so a window at the start would draw
+/// the first splash frame shut, and an idle splash would then hold it shut.
+fn blink_at(elapsed_ms: u128) -> bool {
+    elapsed_ms % BLINK_CYCLE_MS >= BLINK_CYCLE_MS - BLINK_SHUT_MS
 }
 
 fn color(palette: &[(char, (u8, u8, u8))], ch: char) -> Option<(u8, u8, u8)> {
@@ -389,6 +402,37 @@ mod tests {
         ] {
             assert_eq!(PresetId::from_name(name), want, "{name}");
         }
+    }
+
+    #[test]
+    fn preset_names_match_the_palette_resolver_normalization() {
+        for (name, want) in [
+            ("Storm", PresetId::Storm),
+            ("AURORA", PresetId::Aurora),
+            (" ember ", PresetId::Ember),
+        ] {
+            assert!(
+                thegn_core::theme::PRESETS
+                    .iter()
+                    .any(|p| thegn_core::theme_identity::matches(p, name)),
+                "{name}: the chrome palette resolves this name to a preset"
+            );
+            assert_eq!(PresetId::from_name(name), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn first_sample_after_the_epoch_is_eyes_open() {
+        // The epoch is set by the first sample, so the first splash frame is
+        // drawn at ~0ms; an idle splash then holds that frame.
+        for ms in [0, 1, 159] {
+            assert!(!blink_at(ms), "{ms}ms");
+        }
+        // Still one ~160ms blink per cycle.
+        let shut = (0..BLINK_CYCLE_MS * 2).filter(|&ms| blink_at(ms)).count();
+        assert_eq!(shut as u128, BLINK_SHUT_MS * 2);
+        assert!(blink_at(BLINK_CYCLE_MS - 1));
+        assert!(!blink_at(BLINK_CYCLE_MS));
     }
 
     #[test]

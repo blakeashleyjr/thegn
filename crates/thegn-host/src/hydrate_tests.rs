@@ -406,6 +406,40 @@ fn dormant_missing_checkout_membership_is_cached_until_prune_probe_refresh() {
     );
 }
 
+/// THE-3806: one hydration reads the activity snapshot once (after the FSM
+/// poll) and hands the same entries to the lifecycle and attention consumers.
+#[test]
+fn hydration_reads_activity_snapshot_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let _env = thegn_core::testenv::EnvGuard::set(&[(
+        "THEGN_DIR",
+        dir.path().to_str().unwrap(),
+    )]);
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    db.put_worktree("app/home", "/tmp/repo", "/tmp/app", "main", None, None)
+        .unwrap();
+    let session = one_tab_session();
+    let cfg = thegn_core::config::Config::default();
+    let lifecycle = thegn_core::config::LifecycleConfig::default();
+    assert!(lifecycle.enabled);
+
+    let before = thegn_core::activity::snapshot_load_count();
+    let _status = super::collect_sidebar_status(
+        &session,
+        &db,
+        &cfg,
+        &[],
+        &[],
+        &lifecycle,
+        &std::collections::HashMap::new(),
+    );
+    assert_eq!(
+        thegn_core::activity::snapshot_load_count() - before,
+        1,
+        "hydration must read activity.json once and share it with lifecycle and attention"
+    );
+}
+
 #[test]
 fn review_issue_identity_retains_host_and_marks_legacy_rows_ambiguous() {
     assert_eq!(
@@ -630,6 +664,126 @@ fn panel_diff_files_take_status_from_porcelain_not_the_path() {
     assert_eq!(
         files.iter().map(|file| file.status).collect::<Vec<_>>(),
         vec!['A', 'D', 'B', 'M']
+    );
+}
+
+#[test]
+fn panel_diff_files_index_status_once_for_a_wide_diff() {
+    // A wide change set (a mass rename or format) used to rescan the whole
+    // porcelain list for every diff entry: entries × status row visits.
+    const N: usize = 2_000;
+    let entries: Vec<thegn_svc::git::DiffEntry> = (0..N)
+        .map(|i| thegn_svc::git::DiffEntry {
+            path: format!("src/file_{i:05}.rs"),
+            added: 1,
+            deleted: 0,
+            binary: false,
+        })
+        .collect();
+    // Reverse order so a linear search walks most of the list per entry, plus
+    // a duplicate path whose FIRST row must keep winning.
+    let mut status: Vec<thegn_svc::git::FileStatus> = (0..N)
+        .rev()
+        .map(|i| thegn_svc::git::FileStatus {
+            path: format!("src/file_{i:05}.rs"),
+            staged: if i % 2 == 0 { 'A' } else { ' ' },
+            unstaged: if i % 2 == 0 { ' ' } else { 'M' },
+        })
+        .collect();
+    status.push(thegn_svc::git::FileStatus {
+        path: "src/file_00000.rs".into(),
+        staged: 'D',
+        unstaged: ' ',
+    });
+
+    super::PANEL_DIFF_STATUS_ROWS_VISITED.with(|visited| visited.set(0));
+    let files = panel_diff_files(&entries, &status);
+    let visited = super::PANEL_DIFF_STATUS_ROWS_VISITED.with(std::cell::Cell::get);
+
+    assert_eq!(files.len(), N);
+    assert_eq!(files[0].status, 'A', "first status row for a path wins");
+    assert_eq!(files[1].status, 'M');
+    assert_eq!(files[N - 1].status, 'M');
+    assert_eq!(
+        visited,
+        status.len(),
+        "each status row is visited once, not once per diff entry"
+    );
+}
+
+#[test]
+fn panel_diff_files_skips_status_index_for_empty_and_binary_diffs() {
+    let status = [
+        thegn_svc::git::FileStatus {
+            path: "untracked_0.txt".into(),
+            staged: '?',
+            unstaged: '?',
+        },
+        thegn_svc::git::FileStatus {
+            path: "untracked_1.txt".into(),
+            staged: '?',
+            unstaged: '?',
+        },
+    ];
+
+    super::PANEL_DIFF_STATUS_ROWS_VISITED.with(|visited| visited.set(0));
+    let empty = panel_diff_files(&[], &status);
+    assert!(empty.is_empty());
+    assert_eq!(
+        super::PANEL_DIFF_STATUS_ROWS_VISITED.with(std::cell::Cell::get),
+        0,
+        "an empty diff must not index the status list"
+    );
+
+    let entries = [
+        thegn_svc::git::DiffEntry {
+            path: "assets/a.png".into(),
+            added: 0,
+            deleted: 0,
+            binary: true,
+        },
+        thegn_svc::git::DiffEntry {
+            path: "assets/b.png".into(),
+            added: 0,
+            deleted: 0,
+            binary: true,
+        },
+    ];
+    super::PANEL_DIFF_STATUS_ROWS_VISITED.with(|visited| visited.set(0));
+    let files = panel_diff_files(&entries, &status);
+    assert_eq!(
+        files.iter().map(|file| file.status).collect::<Vec<_>>(),
+        vec!['B', 'B']
+    );
+    assert_eq!(
+        super::PANEL_DIFF_STATUS_ROWS_VISITED.with(std::cell::Cell::get),
+        0,
+        "a binary-only diff must not index the status list"
+    );
+}
+
+#[test]
+fn active_container_views_read_the_event_table_once() {
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    for ts in 0..25 {
+        db.insert_container_event("/wt/feat", 1_000 + ts / 2, "exec", Some("step"), None)
+            .unwrap();
+    }
+    db.insert_container_event("/wt/other", 9_999, "die", None, Some(1))
+        .unwrap();
+
+    let mut reads = 0;
+    let (events, timeline) = super::active_container_views(|limit| {
+        reads += 1;
+        db.container_events("/wt/feat", limit).unwrap()
+    });
+
+    assert_eq!(reads, 1, "one container_events query per model build");
+    // Same rows the two separate queries used to return.
+    assert_eq!(events, db.container_events("/wt/feat", 10).unwrap());
+    assert_eq!(
+        timeline,
+        thegn_core::models::merge_timeline(&db.container_events("/wt/feat", 20).unwrap(), 20)
     );
 }
 
@@ -3184,6 +3338,56 @@ fn pr_linked_diff_emits_once_for_new_prs_only() {
 
     // Unmatched branches emit nothing.
     assert!(pr_linked_notifications(&old, &[pr(5, "stranger")], &worktrees, &hints).is_empty());
+}
+
+#[test]
+fn pr_linked_inputs_load_only_when_a_pr_head_is_new() {
+    use std::collections::HashSet;
+    use thegn_core::forge::model::PrHeader;
+    let pr = |n: u64, head: &str| PrHeader {
+        number: n,
+        head_ref: head.into(),
+        state: "OPEN".into(),
+        url: format!("https://x/pull/{n}"),
+        is_draft: false,
+    };
+    let old: HashSet<String> = ["feat/x".to_string(), "old-branch".to_string()].into();
+    let linked = || {
+        (
+            vec![(
+                "/wt/feat".to_string(),
+                "feat/x".to_string(),
+                vec!["linear:ABC-1".to_string()],
+            )],
+            vec![(
+                "ABC-2".to_string(),
+                "abc-2-fix".to_string(),
+                "/wt/feat".to_string(),
+            )],
+        )
+    };
+
+    // Steady-state poll: every head was already open, so the per-worktree
+    // linked-issue reads and issue-cache parses must not run at all.
+    let mut loads = 0;
+    let got = pr_linked_notifications_lazy(&old, &[pr(1, "feat/x"), pr(2, "old-branch")], || {
+        loads += 1;
+        linked()
+    });
+    assert!(got.is_empty());
+    assert_eq!(loads, 0, "no new PR head, so the inputs are never loaded");
+
+    // A new head loads once and joins exactly like the eager diff.
+    let prs = [pr(1, "feat/x"), pr(3, "abc-2-fix")];
+    let got = pr_linked_notifications_lazy(&old, &prs, || {
+        loads += 1;
+        linked()
+    });
+    assert_eq!(loads, 1);
+    let (worktrees, hints) = linked();
+    assert_eq!(got, pr_linked_notifications(&old, &prs, &worktrees, &hints));
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0, "pr:3");
 }
 
 #[test]

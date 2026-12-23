@@ -86,6 +86,32 @@ fn deletions_share_the_record_budget() {
 }
 
 #[test]
+fn failed_deletion_does_not_consume_a_record() {
+    let pool = AdmissionPool::new(100, 0);
+    let mut meter = AdmissionMeter::new(budget(10), pool.clone());
+    assert_eq!(
+        meter.admit_deletion(4),
+        Err(AdmissionError::new(AdmissionLimit::GlobalBytes))
+    );
+    assert_eq!(meter.records(), 0);
+    assert_eq!(meter.retained_bytes(), 0);
+    assert_eq!(pool.in_use(), (0, 0));
+}
+
+#[test]
+fn failed_materialized_event_does_not_consume_a_record() {
+    let pool = AdmissionPool::new(100, 0);
+    let mut meter = AdmissionMeter::new(budget(10), pool.clone());
+    assert_eq!(
+        meter.admit_materialized(&event("a")),
+        Err(AdmissionError::new(AdmissionLimit::GlobalBytes))
+    );
+    assert_eq!(meter.records(), 0);
+    assert_eq!(meter.retained_bytes(), 0);
+    assert_eq!(pool.in_use(), (0, 0));
+}
+
+#[test]
 fn per_event_bytes_and_children_are_exact() {
     let mut m = AdmissionMeter::isolated(budget(10));
     m.begin_event();

@@ -133,9 +133,19 @@ pub struct LogRef {
 pub struct Artifact {
     pub shard: NonZeroU32,
     pub run_id: String,
+    #[serde(deserialize_with = "deserialize_artifact_path")]
     pub path: String,
     pub digest: Digest,
     pub content_type: Option<String>,
+}
+
+fn deserialize_artifact_path<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let path = String::deserialize(deserializer)?;
+    crate::validation::check_path(&path, false).map_err(serde::de::Error::custom)?;
+    Ok(path)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

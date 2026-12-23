@@ -145,13 +145,17 @@ impl MediaPanelState {
 
     pub(crate) fn begin_request(&mut self, state: Option<&MediaState>) {
         self.generation = self.generation.wrapping_add(1);
-        self.snapshot_identity = state.map(Self::identity);
         // A refresh of the same player/track keeps the last good rows visible
         // (THE-497); clearing `queue_identity` keeps them non-dispatchable until
-        // a fresh page or a failed read re-binds them.
-        if self.queue_identity.is_none() || self.queue_identity != state.map(Self::identity) {
+        // a fresh page or a failed read re-binds them. Rows only ever belong to
+        // `snapshot_identity` (every identity change clears them), so compare
+        // against that: `queue_identity` is already `None` while an earlier
+        // refresh is in flight, and a second open must not wipe the rows.
+        let identity = state.map(Self::identity);
+        if self.snapshot_identity != identity {
             self.clear_queue();
         }
+        self.snapshot_identity = identity;
         self.queue_identity = None;
         self.queue_request = state
             .map(Self::identity)
@@ -732,6 +736,38 @@ mod tests {
         );
         assert!(panel.queue.is_empty());
         assert_eq!(panel.queue_error, None);
+    }
+
+    /// Regression: a second panel open while the first refresh was still in
+    /// flight saw `queue_identity == None` and cleared the kept rows, so the
+    /// queue flashed empty until the new page arrived (THE-497).
+    #[test]
+    fn repeated_open_before_delivery_keeps_last_good_rows() {
+        let mut panel = MediaPanelState::default();
+        let current = state();
+        panel.begin_request(Some(&current));
+        let first = panel.take_queue_request(Some(&current)).unwrap();
+        panel.set_queue(
+            first,
+            Some(&current),
+            Ok(vec![QueueItem {
+                id: "q1".into(),
+                ..Default::default()
+            }]),
+        );
+
+        panel.begin_request(Some(&current));
+        let _in_flight = panel.take_queue_request(Some(&current)).unwrap();
+        panel.begin_request(Some(&current));
+        assert_eq!(panel.queue.len(), 1);
+        assert_eq!(panel.queue[0].id, "q1");
+        assert_eq!(panel.queue_lease_at(0), None);
+
+        // A different track still drops the old rows.
+        let mut changed = current.clone();
+        changed.track_id = Some("next".into());
+        panel.begin_request(Some(&changed));
+        assert!(panel.queue.is_empty());
     }
 
     #[test]

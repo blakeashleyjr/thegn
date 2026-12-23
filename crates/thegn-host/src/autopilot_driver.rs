@@ -1413,7 +1413,7 @@ fn worker_tree_rejection(
         Err(error) => {
             return Some(format!(
                 "could not read commits ahead of base: {}",
-                sanitize_git_diagnostic(&error.to_string())
+                sanitize_git_diagnostic(&format!("{error:#}"))
             ));
         }
     };
@@ -2321,6 +2321,20 @@ mod tests {
         )
         .unwrap();
         assert!(ahead_err.contains("commits ahead"), "{ahead_err}");
+
+        // `commits_ahead` wraps the Git failure in a context: the cause must
+        // survive into the journalled reason, not just the context line.
+        let wrapped_err = worker_tree_rejection(
+            Ok("feat".into()),
+            Ok(true),
+            || Err(anyhow::anyhow!("bad revision 'main..HEAD'").context("reading commits ahead")),
+            "feat",
+        )
+        .unwrap();
+        assert!(
+            wrapped_err.contains("bad revision 'main..HEAD'"),
+            "{wrapped_err}"
+        );
     }
 
     #[test]

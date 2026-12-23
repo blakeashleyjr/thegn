@@ -1,6 +1,6 @@
 //! Rendering for templated session briefs.
 
-use crate::agent_task::{TaskVars, bound_text, render_prompt};
+use crate::agent_task::{TaskVars, bound_text, render_prompt_capped};
 
 const MAX_VAR_BYTES: usize = 16 * 1024;
 
@@ -54,13 +54,14 @@ pub fn render_brief(template: &str, vars: &[(String, String)]) -> Result<Rendere
         }
         task_vars = task_vars.set(key, bound_text(value, MAX_VAR_BYTES));
     }
-    let rendered = render_prompt(template, &task_vars).map_err(|error| error.to_string())?;
-    let rendered_bytes = rendered.len();
-    let truncated = rendered_bytes > crate::agent_task::MAX_RENDERED_PROMPT_BYTES;
-    let text = non_empty(bound_text(
-        &rendered,
+    let (rendered, rendered_bytes) = render_prompt_capped(
+        template,
+        &task_vars,
         crate::agent_task::MAX_RENDERED_PROMPT_BYTES,
-    ))?;
+    )
+    .map_err(|error| error.to_string())?;
+    let truncated = rendered_bytes > crate::agent_task::MAX_RENDERED_PROMPT_BYTES;
+    let text = non_empty(rendered)?;
     Ok(RenderedBrief {
         text,
         rendered_bytes,
@@ -153,6 +154,23 @@ mod tests {
         assert_eq!(rendered.rendered_bytes, 5 * 16 * 1024);
         assert!(rendered.text.len() <= crate::agent_task::MAX_RENDERED_PROMPT_BYTES);
         assert!(rendered.text.contains("omitted"));
+    }
+
+    #[test]
+    fn capped_render_matches_bound_text_on_utf8_boundaries() {
+        let value = "界".repeat(5_000);
+        let vars = vec![("value".into(), value.clone())];
+        let full = value.repeat(5);
+        let rendered = render_brief("{value}{value}{value}{value}{value}", &vars).unwrap();
+        assert!(rendered.truncated);
+        assert_eq!(rendered.rendered_bytes, full.len());
+        assert_eq!(
+            rendered.text,
+            crate::agent_task::bound_text(
+                &full,
+                crate::agent_task::MAX_RENDERED_PROMPT_BYTES
+            )
+        );
     }
 
     #[test]

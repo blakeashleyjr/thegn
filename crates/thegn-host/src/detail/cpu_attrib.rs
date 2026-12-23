@@ -88,8 +88,17 @@ fn scope_usage(scopes: &[thegn_metrics::ScopeTotals]) -> Vec<ScopeUsage> {
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times `tree` ran on this thread, so a test can pin that a
+    /// refresh builds the tree once.
+    static TREE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Map the frame model onto the core builder's inputs and build the tree.
 fn tree(model: &FrameModel, sort: SortKey) -> cpu_attrib::AttribTree {
+    #[cfg(test)]
+    TREE_BUILDS.with(|n| n.set(n.get() + 1));
     let snap = &model.procs;
     let stats = &model.stats;
     let summary = snap.summary.as_ref();
@@ -387,8 +396,20 @@ fn row_acts(owners: &[PaneOwner], rows: &[AttribRow]) -> Vec<RowActs> {
 /// The attribution sections (a heading with the sampling status, then the
 /// tree as a table) and the tree table's row actions. `sort` is CPU for the
 /// `cpu` popup, RSS for `mem`.
+#[cfg(test)]
 pub(crate) fn build_sections(model: &FrameModel, sort: SortKey) -> (Vec<Section>, Vec<RowActs>) {
     let tree = tree(model, sort);
+    let ids = row_ids(&tree.rows);
+    sections_for(model, &tree, &ids)
+}
+
+/// `build_sections` over an already-built tree and its `row_ids`, so a
+/// refresh that also feeds the history builds the tree only once.
+fn sections_for(
+    model: &FrameModel,
+    tree: &cpu_attrib::AttribTree,
+    ids: &[String],
+) -> (Vec<Section>, Vec<RowActs>) {
     let header = vec![
         "where".into(),
         "cpu".into(),
@@ -396,7 +417,6 @@ pub(crate) fn build_sections(model: &FrameModel, sort: SortKey) -> (Vec<Section>
         "mem".into(),
         "trend".into(),
     ];
-    let ids = row_ids(&tree.rows);
     let trends: Vec<String> = HISTORY.with(|h| {
         let h = h.borrow();
         ids.iter()
@@ -412,7 +432,7 @@ pub(crate) fn build_sections(model: &FrameModel, sort: SortKey) -> (Vec<Section>
     let secs = vec![
         Section::Heading {
             label: HEADING.into(),
-            note: Some(status_note(model, &tree)),
+            note: Some(status_note(model, tree)),
         },
         Section::Table(TableSection {
             header,
@@ -447,13 +467,14 @@ pub(crate) fn install(ov: &mut DetailOverlay, model: &FrameModel, screen: Rect) 
     sections.truncate(start);
     // Popup open only: the history advances here and nowhere else.
     let t = tree(model, sort);
-    let ids: Vec<(String, Option<f32>)> = row_ids(&t.rows)
-        .into_iter()
+    let ids = row_ids(&t.rows);
+    let readings: Vec<(String, Option<f32>)> = ids
+        .iter()
         .zip(&t.rows)
-        .map(|(id, r)| (id, r.cpu_pct))
+        .map(|(id, r)| (id.clone(), r.cpu_pct))
         .collect();
-    HISTORY.with(|h| record(&mut h.borrow_mut(), &ids, Instant::now()));
-    let (fresh, rows) = build_sections(model, sort);
+    HISTORY.with(|h| record(&mut h.borrow_mut(), &readings, Instant::now()));
+    let (fresh, rows) = sections_for(model, &t, &ids);
     sections.extend(fresh);
     let content: usize = sections.iter().map(Section::height).sum();
     ov.rows = content.min(screen.rows.saturating_sub(3)).max(1);
@@ -494,8 +515,8 @@ fn reset_history() {
 #[cfg(test)]
 mod tests {
     use super::{
-        HEADING, History, MAX_SERIES, MEM_TITLE, SERIES_CAP, STALE, TITLE, build_sections, is_open,
-        record, refresh_open, reset_history, row_acts, row_ids,
+        HEADING, History, MAX_SERIES, MEM_TITLE, SERIES_CAP, STALE, TITLE, TREE_BUILDS,
+        build_sections, is_open, record, refresh_open, reset_history, row_acts, row_ids,
     };
     use crate::chrome::{BarItemId, FrameModel};
     use crate::compositor::Rect;
@@ -996,6 +1017,26 @@ mod tests {
             lines.iter().any(|line| line.starts_with("daemon|2%|")),
             "{lines:?}"
         );
+    }
+
+    /// A refresh used to build the attribution tree twice — once to feed the
+    /// trend history and again inside `build_sections` — re-mapping every
+    /// sampled process on each publication while the popup is open.
+    #[test]
+    fn a_refresh_builds_the_attribution_tree_once() {
+        let hist = TelemetryHistory::default();
+        let ctx = StatusCtx::new_for_test(&hist);
+        let item = Rect {
+            x: 80,
+            y: 0,
+            cols: 8,
+            rows: 1,
+        };
+        let mut slot = open_detail_for(&BarItemId::Widget("cpu".into()), item, &model(), &ctx);
+        assert!(slot.is_some());
+        let before = TREE_BUILDS.with(std::cell::Cell::get);
+        assert!(refresh_open(&mut slot, &model(), &ctx));
+        assert_eq!(TREE_BUILDS.with(std::cell::Cell::get) - before, 1);
     }
 
     fn one(id: &str, v: Option<f32>) -> Vec<(String, Option<f32>)> {
