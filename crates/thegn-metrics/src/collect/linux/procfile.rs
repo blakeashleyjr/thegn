@@ -8,6 +8,7 @@ use std::path::Path;
 pub trait Source {
     fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize>;
     fn rewind_read(&mut self, buffer: &mut [u8]) -> io::Result<usize>;
+    fn read_next(&mut self, buffer: &mut [u8]) -> io::Result<usize>;
 }
 impl Source for File {
     fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
@@ -15,6 +16,9 @@ impl Source for File {
     }
     fn rewind_read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         self.seek(SeekFrom::Start(0))?;
+        Read::read(self, buffer)
+    }
+    fn read_next(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         Read::read(self, buffer)
     }
 }
@@ -73,20 +77,13 @@ pub fn fill<S: Source>(
     }
     let mut length = 0;
     loop {
+        if length == buffer.len() {
+            grow(buffer);
+        }
         match source.read_at(&mut buffer[length..], length as u64) {
             Ok(0) => return Ok(length),
-            Ok(read) => {
-                length += read;
-                if length < buffer.len() {
-                    return Ok(length);
-                }
-                let capacity = buffer.len();
-                let grown = capacity
-                    .saturating_mul(2)
-                    .saturating_add(capacity / 4)
-                    .max(capacity.saturating_add(1));
-                buffer.resize(grown, 0);
-            }
+            Ok(read) => length += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::NotSeekable => {
                 *fallback = true;
                 return read_fallback(source, buffer);
@@ -96,18 +93,30 @@ pub fn fill<S: Source>(
     }
 }
 
+fn grow(buffer: &mut Vec<u8>) {
+    let capacity = buffer.len();
+    let grown = capacity
+        .saturating_mul(2)
+        .saturating_add(capacity / 4)
+        .max(capacity.saturating_add(1));
+    buffer.resize(grown, 0);
+}
+
 fn read_fallback<S: Source>(source: &mut S, buffer: &mut Vec<u8>) -> io::Result<usize> {
+    if buffer.is_empty() {
+        grow(buffer);
+    }
+    let mut length = source.rewind_read(buffer)?;
     loop {
-        let length = source.rewind_read(buffer)?;
-        if length < buffer.len() {
-            return Ok(length);
+        if length == buffer.len() {
+            grow(buffer);
         }
-        let capacity = buffer.len();
-        let grown = capacity
-            .saturating_mul(2)
-            .saturating_add(capacity / 4)
-            .max(capacity.saturating_add(1));
-        buffer.resize(grown, 0);
+        match source.read_next(&mut buffer[length..]) {
+            Ok(0) => return Ok(length),
+            Ok(read) => length += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -164,6 +173,9 @@ mod tests {
         fn rewind_read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
             Ok(0)
         }
+        fn read_next(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
     }
 
     #[derive(Debug)]
@@ -178,6 +190,86 @@ mod tests {
             self.called = true;
             buffer[..4].copy_from_slice(b"fake");
             Ok(4)
+        }
+        fn read_next(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    #[derive(Debug)]
+    struct ChunkedSource {
+        payload: Vec<u8>,
+        chunk: usize,
+        pos: usize,
+        seekable: bool,
+    }
+
+    impl Source for ChunkedSource {
+        fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+            if !self.seekable {
+                return Err(io::ErrorKind::NotSeekable.into());
+            }
+            let start = offset as usize;
+            let count = self
+                .chunk
+                .min(buffer.len())
+                .min(self.payload.len().saturating_sub(start));
+            buffer[..count].copy_from_slice(&self.payload[start..start + count]);
+            Ok(count)
+        }
+
+        fn rewind_read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.pos = 0;
+            self.read_next(buffer)
+        }
+
+        fn read_next(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self
+                .chunk
+                .min(buffer.len())
+                .min(self.payload.len().saturating_sub(self.pos));
+            buffer[..count].copy_from_slice(&self.payload[self.pos..self.pos + count]);
+            self.pos += count;
+            Ok(count)
+        }
+    }
+
+    fn chunked_source(seekable: bool) -> ChunkedSource {
+        ChunkedSource {
+            payload: (0..26_000).map(|index| (index % 251) as u8).collect(),
+            chunk: 4000,
+            pos: 0,
+            seekable,
+        }
+    }
+
+    #[test]
+    fn fill_reads_short_preads_to_eof() {
+        let mut source = chunked_source(true);
+        let payload = source.payload.clone();
+        let mut buffer = vec![0; 4096];
+        let mut fallback = false;
+
+        let count = fill(&mut source, &mut buffer, &mut fallback).unwrap();
+
+        assert_eq!(count, payload.len());
+        assert_eq!(&buffer[..count], payload);
+        assert!(!fallback);
+    }
+
+    #[test]
+    fn fallback_reads_short_reads_to_eof_and_rewinds_on_reuse() {
+        let mut source = chunked_source(false);
+        let payload = source.payload.clone();
+        let mut buffer = vec![0; 4096];
+        let mut fallback = false;
+
+        for _ in 0..2 {
+            let count = fill(&mut source, &mut buffer, &mut fallback).unwrap();
+
+            assert_eq!(count, payload.len());
+            assert_eq!(&buffer[..count], payload);
+            assert!(fallback);
         }
     }
 
