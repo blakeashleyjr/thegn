@@ -3318,6 +3318,13 @@ api key rides the `x-api-key` header; the ssh private key stays host-side).
   open adopts the live VM and repairs custody without issuing another
   `vm_create`
 
+#### Scenario: A same-named VM thegn did not create is never adopted or destroyed
+
+- **WHEN** a machine0 VM with the sandbox name is listed but this host has
+  neither a pending create record nor managed SSH custody for it
+- **THEN** ensure-exists, resume and destroy fail without provisioning it and
+  without a `vm_destroy` call
+
 #### Scenario: Machine0 create admission survives an ambiguous reply
 
 - **WHEN** a machine0 create request is admitted
