@@ -36,6 +36,7 @@ const TEAM: &str = "team_sentinel1";
 const OTHER_TEAM: &str = "team_other1";
 const PROJECT: &str = "prj_sentinel1";
 const OUTPUT: &str = "out/result.txt";
+const TARGET_OUTPUT: &str = "target/release/x";
 const DEADLINE: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------- the fixture
@@ -669,17 +670,17 @@ async fn a_transient_output_read_failure_is_retried_and_hashed() {
     let reads = Arc::new(AtomicUsize::new(0));
     let seen_reads = reads.clone();
     let mock = Mock::start(move |req| {
-        let path = req.json()["path"].as_str().unwrap_or("");
+        let body = req.json();
+        let path = body["path"].as_str().unwrap_or("");
         if req.method == "POST"
             && req.path().ends_with("/fs/read")
             && path.ends_with(&format!("/{OUTPUT}"))
+            && seen_reads.fetch_add(1, Ordering::SeqCst) == 0
         {
-            if seen_reads.fetch_add(1, Ordering::SeqCst) == 0 {
-                return Reply::json(
-                    "503 Service Unavailable",
-                    serde_json::json!({"error": {"code": "unavailable"}}),
-                );
-            }
+            return Reply::json(
+                "503 Service Unavailable",
+                serde_json::json!({"error": {"code": "unavailable"}}),
+            );
         }
         base(req)
     });
@@ -712,7 +713,8 @@ async fn a_persistent_output_read_failure_is_unreadable_not_missing() {
     let reads = Arc::new(AtomicUsize::new(0));
     let seen_reads = reads.clone();
     let mock = Mock::start(move |req| {
-        let path = req.json()["path"].as_str().unwrap_or("");
+        let body = req.json();
+        let path = body["path"].as_str().unwrap_or("");
         if req.method == "POST"
             && req.path().ends_with("/fs/read")
             && path.ends_with(&format!("/{OUTPUT}"))
@@ -750,7 +752,8 @@ async fn a_missing_output_is_missing_not_unreadable() {
     let reads = Arc::new(AtomicUsize::new(0));
     let seen_reads = reads.clone();
     let mock = Mock::start(move |req| {
-        let path = req.json()["path"].as_str().unwrap_or("");
+        let body = req.json();
+        let path = body["path"].as_str().unwrap_or("");
         if req.method == "POST"
             && req.path().ends_with("/fs/read")
             && path.ends_with(&format!("/{OUTPUT}"))
@@ -777,7 +780,6 @@ async fn a_missing_output_is_missing_not_unreadable() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_target_output_is_read_from_the_home_target_dir() {
     let _state = thegn_core::testenv::IsolatedState::new();
-    const TARGET_OUTPUT: &str = "target/release/x";
     let base = router(
         Arc::new(Mutex::new(State::default())),
         script(vec![stdout_line("built\n"), exit_line(0)]),
@@ -786,23 +788,25 @@ async fn a_target_output_is_read_from_the_home_target_dir() {
     let paths = Arc::new(Mutex::new(Vec::new()));
     let seen_paths = paths.clone();
     let mock = Mock::start(move |req| {
-        let path = req.json()["path"].as_str().unwrap_or("");
-        if req.method == "POST" && req.path().ends_with("/fs/read") {
-            if path.ends_with(&format!("/{TARGET_OUTPUT}")) {
-                seen_paths.lock().unwrap().push(path.to_owned());
-                return if path.contains("/home/") {
-                    Reply {
-                        status: "200 OK",
-                        ctype: "application/octet-stream",
-                        body: b"bin".to_vec(),
-                        no_length: false,
-                        incomplete: false,
-                        hold: Duration::ZERO,
-                    }
-                } else {
-                    Reply::not_found()
-                };
-            }
+        let body = req.json();
+        let path = body["path"].as_str().unwrap_or("");
+        if req.method == "POST"
+            && req.path().ends_with("/fs/read")
+            && path.ends_with(&format!("/{TARGET_OUTPUT}"))
+        {
+            seen_paths.lock().unwrap().push(path.to_owned());
+            return if path.contains("/home/") {
+                Reply {
+                    status: "200 OK",
+                    ctype: "application/octet-stream",
+                    body: b"bin".to_vec(),
+                    no_length: false,
+                    incomplete: false,
+                    hold: Duration::ZERO,
+                }
+            } else {
+                Reply::not_found()
+            };
         }
         base(req)
     });

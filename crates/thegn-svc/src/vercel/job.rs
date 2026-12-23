@@ -1750,13 +1750,14 @@ impl VercelSelectedRunner {
                 }
                 Err(error) if is_not_found(&error) => hashed.missing.push(path.clone()),
                 Err(error) => {
+                    let message = format!("{error:#}");
                     tracing::warn!(
                         target: "thegn::vercel::job",
-                        error = %format!("{error:#}"),
+                        error = %message,
                         output = %path,
                         "cannot read a declared output"
                     );
-                    hashed.unreadable.insert(path.clone(), format!("{error:#}"));
+                    hashed.unreadable.insert(path.clone(), message);
                 }
             }
         }
