@@ -1931,6 +1931,7 @@ pub trait ControlApi: Send + Sync + 'static {
         &self,
         _req: serde_json::Value,
         _approver: String,
+        _allowed_worktrees: Vec<String>,
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
         Box::pin(async { Err(ControlError::Unimplemented("approvals.answer")) })
     }

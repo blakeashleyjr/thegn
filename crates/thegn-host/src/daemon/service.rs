@@ -6081,8 +6081,9 @@ impl ControlApi for DaemonService {
         &self,
         req: serde_json::Value,
         approver: String,
+        allowed_worktrees: Vec<String>,
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        Box::pin(super::lead_caps::approvals::answer(self, req, approver))
+        Box::pin(super::lead_caps::approvals::answer(self, req, approver, allowed_worktrees))
     }
 
     fn merge_drain(

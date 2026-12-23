@@ -53,6 +53,8 @@ pub struct PendingApproval {
     pub notification_id: i64,
     /// The human-readable request text.
     pub message: String,
+    /// Description derived from trusted daemon state, empty when unverified.
+    pub description: String,
 }
 
 /// One recorded approval as `approvals.list` reports it: the record plus its
@@ -93,7 +95,7 @@ pub struct ApprovalRequest {
 }
 
 /// What a human decided.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Decision {
     Approve,
@@ -121,7 +123,7 @@ pub struct ApprovalRedeem {
 }
 
 /// `approvals.answer`: answer one pending request named by its notification id.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalAnswer {
     pub notification_id: i64,

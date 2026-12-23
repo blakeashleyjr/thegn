@@ -253,6 +253,7 @@ impl DevicePolicy {
     }
 
     /// Add approval listing and device answering to this phone policy.
+    #[must_use]
     pub fn with_approvals(mut self) -> Self {
         self.capabilities
             .extend(PHONE_APPROVAL_CAPABILITIES.iter().map(|id| (*id).to_owned()));

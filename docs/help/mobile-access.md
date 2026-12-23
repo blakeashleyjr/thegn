@@ -142,10 +142,10 @@ Create a phone pairing with `thegn pair phone --worktree /path/to/worktree
 `approvals.list` and `approvals.answer`; it never adds `approvals.redeem`.
 The app sees pending approval requests only when their worktree is in the
 pairing allowlist. Approval history is not returned to the device. Answers
-name the notification id shown by the list, and the daemon checks the request's
-worktree again before resolving it. A request's worktree is supplied by the
-requesting agent, so review the trusted approval description in the app before
-answering.
+name the notification id shown by the list, and the daemon checks the stored
+request worktree again before resolving it. The app receives a daemon-derived
+description from the verified approval payload; requester-provided reason text
+is not a trusted description.
 
 The app must pass its biometric gate before sending an answer, regardless of
 the reply setting. The daemon cannot inspect or enforce that app-side gate.

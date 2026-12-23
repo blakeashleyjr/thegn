@@ -1,4 +1,4 @@
-feat(control): let paired devices answer approvals
+fix(control): harden device approval authorization
 
-Add a worktree-filtered approval list and device-only answer route, with the authenticated pairing recorded as approver. Add `pair phone --approvals` and document the app's biometric requirement and requester-supplied worktree boundary.
+Resolve lane request worktrees from the matching dispatch head, return daemon-derived approval descriptions, recheck device worktree policy in daemon resolution, defer device answer success audits, and correct approval route/schema bookkeeping.
 Refs: THE-3194

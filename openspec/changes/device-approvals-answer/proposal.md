@@ -12,8 +12,8 @@ worktree-scoped way to list and answer a pending request.
 
 - `pair phone --approvals` enables `approvals.list` and `approvals.answer`.
 - Device list replies hide approval history and include only pending requests
-  whose supplied worktree is on the device allowlist.
-- Answering checks the selected request's worktree and records the verified
+  whose worktree is resolved from the stored approval notification row.
+- Answering checks the selected request's stored worktree and records the verified
   pairing id as its approver.
 - `approvals.redeem` remains an inbox-only answer path for remote tokens.
 - The mobile app requires biometric confirmation before it sends an answer.

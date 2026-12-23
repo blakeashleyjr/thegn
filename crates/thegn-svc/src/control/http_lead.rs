@@ -136,17 +136,21 @@ async fn lead_post(
     if verb == Verb::ApprovalsList
         && let Some(device) = &ctx.device
     {
-        if !body.is_object() {
-            return bad_request("request body must be a JSON object");
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct DeviceListRequest {
+            #[serde(default)] limit: Option<usize>,
+            #[serde(default)] issue_id: Option<String>,
         }
-        let limit = body
-            .get("limit")
-            .and_then(Value::as_u64)
-            .map(|limit| {
-                limit.clamp(1, thegn_core::approval_request::MAX_LIST_LIMIT as u64) as usize
-            })
-            .unwrap_or(50);
-        let mut full = body.clone();
+        let request: DeviceListRequest = match serde_json::from_value(body) {
+            Ok(request) => request,
+            Err(error) => return bad_request(&error.to_string()),
+        };
+        let limit = request.limit.unwrap_or(50).clamp(1, thegn_core::approval_request::MAX_LIST_LIMIT);
+        let mut full = serde_json::json!({"worktrees": device.policy.worktrees});
+        if let (Some(issue_id), Some(object)) = (request.issue_id, full.as_object_mut()) {
+            object.insert("issue_id".into(), Value::String(issue_id));
+        }
         full["limit"] = serde_json::json!(thegn_core::approval_request::MAX_LIST_LIMIT);
         return match state.api.approvals_list(full).await {
             Ok(reply) => axum::Json(filter_approvals_for_device(&device.policy, reply, limit))
@@ -205,12 +209,8 @@ pub(super) async fn approvals_answer(
     headers: RequestAuth,
     body: axum::Json<Value>,
 ) -> Response {
-    let answer: thegn_core::approval_request::ApprovalAnswer =
-        match serde_json::from_value(body.0.clone()) {
-            Ok(answer) => answer,
-            Err(error) => return ControlError::InvalidArgument(error.to_string()).into_response(),
-        };
-    let target = format!("notification:{}", answer.notification_id);
+    let target = body.0.get("notification_id").and_then(Value::as_i64)
+        .map_or_else(|| "notification:unknown".into(), |id| format!("notification:{id}"));
     let ctx = match authed_target(&state, &headers, Verb::ApprovalsAnswer, &target).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
@@ -221,13 +221,16 @@ pub(super) async fn approvals_answer(
     let Some(device) = &ctx.device else {
         return ControlError::FailedPrecondition(
             "approvals.answer is for paired devices; use approvals.resolve or the push inbox".into(),
-        )
-        .into_response();
+        ).into_response();
+    };
+    let answer: thegn_core::approval_request::ApprovalAnswer = match serde_json::from_value(body.0.clone()) {
+        Ok(answer) => answer,
+        Err(error) => return ControlError::InvalidArgument(error.to_string()).into_response(),
     };
     let pending = match state
         .api
         .approvals_list(
-            serde_json::json!({ "limit": thegn_core::approval_request::MAX_LIST_LIMIT }),
+            serde_json::json!({ "limit": thegn_core::approval_request::MAX_LIST_LIMIT, "worktrees": device.policy.worktrees }),
         )
         .await
     {
@@ -244,6 +247,9 @@ pub(super) async fn approvals_answer(
         ))
         .into_response();
     };
+    if row["description"].as_str().is_none_or(str::is_empty) {
+        return ControlError::FailedPrecondition("approval request is unverified".into()).into_response();
+    }
     let worktree = row["worktree"].as_str();
     let facts = thegn_core::device_policy::TargetFacts {
         verb: Verb::ApprovalsAnswer,
@@ -264,9 +270,10 @@ pub(super) async fn approvals_answer(
             &refusal.to_string(),
         );
     }
+    super::http::audit_lead_allowed(&ctx.pairing_id, &ctx.label, Verb::ApprovalsAnswer, &target);
     match state
         .api
-        .approvals_answer(body.0, format!("device:{}", ctx.pairing_id))
+        .approvals_answer(body.0, format!("device:{}", ctx.pairing_id), device.policy.worktrees.clone())
         .await
     {
         Ok(reply) => axum::Json(reply).into_response(),
