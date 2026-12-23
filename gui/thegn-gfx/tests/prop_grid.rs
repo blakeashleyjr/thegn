@@ -761,3 +761,86 @@ proptest! {
         }
     }
 }
+
+// ---- the shape cache is bounded --------------------------------------------------------
+
+/// One row of `a` cells, each with its own combining marks.
+struct Marks {
+    cells: Vec<String>,
+}
+
+impl GridSource for Marks {
+    fn rows(&self) -> u16 {
+        1
+    }
+    fn cols(&self) -> u16 {
+        self.cells.len() as u16
+    }
+    fn cell(&self, _: u16, _: u16) -> Cell<'_> {
+        Cell {
+            text: "a",
+            fg: color(1),
+            bg: color(0),
+            bold: false,
+            italic: false,
+            underline: false,
+            inverse: false,
+        }
+    }
+    fn cursor(&self) -> Option<GridCursor> {
+        None
+    }
+    fn default_bg(&self) -> Rgba {
+        color(0)
+    }
+    fn cell_extra(&self, _: u16, c: u16) -> CellExtra<'_> {
+        CellExtra::default().with_marks(&self.cells[usize::from(c)])
+    }
+}
+
+/// The `i`-th distinct run of three combining marks (U+0300..=U+036F).
+fn marks(i: u32) -> String {
+    [i / (112 * 112), i / 112, i]
+        .into_iter()
+        .filter_map(|d| char::from_u32(0x300 + d % 112))
+        .collect()
+}
+
+#[test]
+fn distinct_mark_clusters_stay_under_the_shape_cap() {
+    const CLUSTERS: u32 = 100_000;
+    const COLS: u32 = 80;
+    // `SHAPE_CACHE_CAP` in src/grid.rs (private to the crate).
+    const CAP: usize = 8192;
+    let fresh = || {
+        let mut text = FakeText;
+        let r = GridRenderer::new(&mut text, FONT_PX, color(2));
+        (r, text, GlyphAtlas::new(64), DisplayList::default())
+    };
+    let (mut r, mut text, mut atlas, mut list) = fresh();
+    let updates = CLUSTERS / COLS;
+    for u in 0..updates {
+        let src = Marks {
+            cells: (u * COLS..(u + 1) * COLS).map(marks).collect(),
+        };
+        r.update(&src, RowDamage::All, &mut text, &mut atlas, &mut list);
+        assert!(
+            r.cached_shapes() <= CAP,
+            "{} shapes cached after update {u}",
+            r.cached_shapes()
+        );
+        if u % 100 == 0 || u + 1 == updates {
+            let (mut r2, mut text2, mut atlas2, mut want) = fresh();
+            r2.update(&src, RowDamage::All, &mut text2, &mut atlas2, &mut want);
+            let got = snapshot(&list).expect("incremental list");
+            let want = snapshot(&want).expect("scratch list");
+            assert_eq!(got.glyphs.len(), COLS as usize);
+            assert!(got == want, "update {u}:\n{}", explain(&got, &want));
+        }
+    }
+    assert_eq!(
+        r.stats().shaped,
+        u64::from(CLUSTERS),
+        "each distinct cluster was shaped exactly once"
+    );
+}
