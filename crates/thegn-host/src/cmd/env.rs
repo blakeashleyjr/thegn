@@ -603,7 +603,11 @@ fn create_attempt_secret_account() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos());
     let sequence = NEXT_ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("thegn-env-create-{}-{nonce}-{sequence}", std::process::id())
+    format!(
+        "{}{}-{nonce}-{sequence}",
+        crate::secret::ENV_CREATE_ACCOUNT_PREFIX,
+        std::process::id()
+    )
 }
 
 /// A trimmed `--token-env` / `--token-file` value; an empty one would record

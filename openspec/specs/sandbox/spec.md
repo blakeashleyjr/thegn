@@ -2030,10 +2030,19 @@ values entered under another kind.
 
 - **WHEN** the user selects an env row in the System ▸ Environments section
 - **THEN** `enter` binds it to the current worktree, `t` tests it off-loop
-  (status reported via a toast), `x` removes the env and attempts to forget its
-  secret, and `n` opens the wizard. If secret removal fails or times out, a
-  toast says the secret may remain and shows a retry command; backend details
-  are available in System ▸ Logs.
+  (status reported via a toast), and `n` opens the wizard
+- **AND** `x` removes the global `[env.<name>]` table from config.toml and
+  forgets its stored token only when the reference recorded in that removed
+  table names a credential thegn created for this env (a generated
+  `thegn-env-create-*` account or the legacy account named after the env) and
+  no surviving config field still references the same logical account,
+  including its keyring/file aliases
+- **AND** a missing global table fails without forgetting anything, and tokens
+  read from variables, user files or literals, foreign accounts, and shared
+  credentials are preserved
+- **AND** if secret removal fails or times out, a toast says the secret may
+  remain and shows a retry command; backend details are available in System ▸
+  Logs.
 
 #### Scenario: Panel token status reflects the secret store
 

@@ -52,10 +52,16 @@ provider) appear in the panel's **system → environments** section — `↵`
 token (the outcome pops as a toast and is logged), `n` opens the add
 wizard (on the stable channel it offers `local`, `ssh`, `sprites` and `vercel`;
 the other kinds appear on the dev channel), and `x`
-removes it after a confirm (removal also attempts to forget the stored token;
-if the keyring or secrets file refuses or times out, a toast says the token may
-remain and shows a quoted retry command such as
-`thegn secret rm -- 'team dev'`; backend details are in System ▸ Logs). The
+removes it after a confirm. Removal deletes the global `[env.<name>]` table
+and forgets its stored token only when the removed table's `api_key_env`
+names a credential thegn created for this env and no surviving config field
+still references the same account (including keyring/file aliases). Tokens
+read from variables, user files or literals, foreign credentials, and shared
+accounts are left in place; an env defined only by a profile overlay has no
+global table, so removal fails and preserves its credential. If the keyring or
+secrets file refuses or times out, a toast says the token may remain and shows
+a quoted retry command such as `thegn secret rm -- 'team dev'`; backend
+details are in System ▸ Logs. The
 selected env expands into labelled rows: placement and provider, health and
 last check, what it is used for (this worktree and its jobs), target, data
 mode, sandbox overlay, failover, and the token state in words (`present` or
