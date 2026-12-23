@@ -143,7 +143,7 @@ quick pkg="":
 #
 # EACH LEG SKIPS LOUDLY when its toolchain is absent rather than failing, so the
 # recipe (and therefore `just ci`) is runnable on a Mac, where there is no mingw
-# cross-cc. On CI both legs are present, so nothing is silently skipped there.
+# cross-cc. On CI every leg is present, so nothing is silently skipped there.
 check-cross:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -188,12 +188,12 @@ check-cross:
 
 # Typecheck the crates the Android client links for aarch64-linux-android
 # (THE-3212). Check only: no NDK, because thegn-client's WebSocket is TLS-free
-# (no ring). Skips loudly without the dev shell or the target.
+# (no ring). Skips loudly without cargo, rustc or the target's rust-std.
 check-android:
     #!/usr/bin/env bash
     set -euo pipefail
-    if [ -z "${IN_NIX_SHELL:-}" ]; then
-      echo "check-android: SKIP outside 'nix develop' — run inside the dev shell." >&2
+    if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
+      echo "check-android: SKIP — cargo/rustc not on PATH; use 'nix develop'." >&2
       exit 0
     fi
     rustlib="$(rustc --print sysroot)/lib/rustlib"
@@ -204,7 +204,7 @@ check-android:
     fi
     cargo check --target aarch64-linux-android -p thegn-proto -p thegn-term -p thegn-client
 
-# Regression check for check-android's outside-dev-shell SKIP path.
+# Regression check for check-android's skip, exact cargo invocation and failure paths.
 check-android-test:
     bash test/check-android-test.sh
 

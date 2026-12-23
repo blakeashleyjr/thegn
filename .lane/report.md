@@ -1,50 +1,18 @@
-Verdict: partial
-
-Nothing was built or run. Two shell commands were refused by the sandbox, so
-the primary must do these:
-- the lint ratchet command from the brief (it was never run, so no `ERROR`
-  check was done);
-- `chmod +x test/check-android-test.sh` (the justfile runs it via `bash`, so
-  the exec bit is cosmetic).
+Verdict: implementation-ready (fix pass; nothing was compiled or run)
 
 ## Changes
-- `Cargo.toml`: workspace `tokio-tungstenite` now has only `handshake`. The
-  comment is rewritten.
-- `crates/thegn-svc/Cargo.toml`: adds `connect` and `rustls-tls-webpki-roots`
-  on the dependency, so svc behaviour is unchanged.
-- `crates/thegn-client/Cargo.toml`: comment saying the dependency is TLS-free.
-- `flake.nix`: `aarch64-linux-android` added to the default toolchain targets,
-  and the `mobileRustToolchain` comment updated.
-- `justfile`:
-  - new `check-android` and `check-android-test` recipes;
-  - `check-cross` calls `just check-android` and its header comment is updated;
-  - `lint` depends on `check-android-test`.
-- `.github/workflows/ci.yml`: check-cross job gets a "Require Android rust-std"
-  step and a comment update.
-- `test/check-android-test.sh`: new, copied from the wasm test.
-- `docs/just-recipes.md`: `check-cross` row updated, `check-android` row added,
-  stale "(list empty until A2a)" removed.
-- `openspec/changes/add-native-client/tasks.md`: A8 line rewritten and ticked.
 
-## Tests
-- `test/check-android-test.sh`: outside `nix develop`, `just check-android`
-  exits 0, prints the SKIP, and never runs rustc.
-- Not added: the optional `client_websocket_is_tls_free` Rust test.
+- `gui/Cargo.lock`: hand-edited to match the TLS-free `tokio-tungstenite` (`handshake` only). Removed the `rustls`, `rustls-pki-types`, `tokio-rustls`, `webpki-roots` edges from `tokio-tungstenite` and `tungstenite`, then the packages nothing else reaches: `ring`, `rustls`, `rustls-pki-types`, `rustls-webpki`, `tokio-rustls`, `webpki-roots` (0.26.11 and 1.0.12), `untrusted`, `subtle`, `getrandom 0.2.17`. I grepped that `cc`, `once_cell`, `zeroize`, `wasi` and `windows-sys 0.52.0` still have other dependents.
+- `justfile`: `check-android` no longer keys on `IN_NIX_SHELL`. It skips loudly when cargo or rustc is not on PATH, or when the target's rust-std is missing, and otherwise runs the exact three-package `cargo check`. Fixed the "both legs" comment and the test recipe comment.
+- `test/check-android-test.sh`: rewritten with stub `rustc` and `cargo`. Cases: no cargo/rustc (SKIP, exit 0), rustc present with the target missing (SKIP, cargo never called), target present (exact cargo argv), failing cargo (recipe fails).
+- `crates/thegn-core/tests/crate_boundaries.rs`: new `android_crates_never_reach_core_svc_host`. It walks `members()` transitively from proto, term and client. `members()` reads every target table, so this is a superset of the Android normal graph, and it fails on any path to `thegn-core`, `thegn-svc` or `thegn-host`.
+- `openspec/changes/add-native-client/specs/architecture-gates/spec.md`: the requirement now covers the Android check and the graph exclusion.
+- `docs/just-recipes.md`: aligned the table by hand. I read each row's width with `wc -L`, so rows 93-95 match their neighbours. I restored the 143-char Purpose width with a `(PORTABLE_CRATES list)` mention on `check-wasm` and added the missing `;` there. I could not run prettier.
 
-## Unsure / not verified
-- Whether `handshake` alone covers `native.rs`. It uses only
-  `client_async_with_config`, `WebSocketStream` and the `tungstenite` re-export.
-  If the check fails, add `"connect"` to the client's features.
-- `Cargo.lock` should not change, because svc still enables rustls. If it does,
-  the primary commits it.
-- Other users of the workspace dependency: only svc and client declare it.
-- The negative probe (`std::os::linux` use) and the `cargo tree` check were not
-  run. The issue's "unix-only API" probe is wrong as written, because Android
-  is `target_family = "unix"`. Use `std::os::linux`.
-- I did not write the `just agent-context` handoff note.
-- I did not run `openspec-validate` or `delivery_state.py validate`. No new
-  change directory was added.
+## Unsure / unverified
 
-## Choice on TLS
-TLS-free thegn-client WebSocket (no ring), so no NDK is wired. The arm64 Linux
-VM has no NDK host build anyway.
+- I could not run `test/check-android-test.sh`, the ratchet script, prettier or any cargo command, because the shell required approval. Run `bash test/check-android-test.sh` and the ratchets.
+- The `gui/Cargo.lock` edit is by hand. `cargo metadata --locked` in `gui/` should confirm that no rewrite is needed.
+- `crate_boundaries.rs`: `stack` is `Vec<&str>` and `stack.push(dep)` takes `&String`, relying on deref coercion. This should compile.
+- The test script's `rustc` stub only answers `--print sysroot`. `just` is assumed to need only `bash` on PATH.
+- The Linux VM or CI receipt, the target-filtered `cargo tree`, and the negative compile probe are still for the primary.

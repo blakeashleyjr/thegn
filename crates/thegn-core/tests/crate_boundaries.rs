@@ -358,6 +358,33 @@ fn proto_depends_only_on_wire_leaf_deps() {
     );
 }
 
+/// The Android client links `thegn-proto`, `thegn-term` and `thegn-client`
+/// (`just check-android`). `members()` reads every target table, so this walk
+/// is a superset of the `aarch64-linux-android` normal-dependency graph: no
+/// path from those crates, through any target table, may reach core, svc or host.
+#[test]
+fn android_crates_never_reach_core_svc_host() {
+    let members = members();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut stack: Vec<&str> = vec!["thegn-proto", "thegn-term", "thegn-client"];
+    while let Some(krate) = stack.pop() {
+        if !seen.insert(krate) {
+            continue;
+        }
+        // External crates are not workspace members; nothing to walk.
+        let Some(deps) = members.get(krate) else {
+            continue;
+        };
+        for dep in deps {
+            assert!(
+                !matches!(dep.as_str(), "thegn-core" | "thegn-svc" | "thegn-host"),
+                "{krate} depends on `{dep}`; the Android client crates must not reach core, svc or host"
+            );
+            stack.push(dep);
+        }
+    }
+}
+
 #[test]
 fn portable_forbidden_rule_flags_substrates() {
     let deps = [

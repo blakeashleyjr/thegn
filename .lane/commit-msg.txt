@@ -1,10 +1,11 @@
-feat(ci): add just check-android for thegn-proto, thegn-term, thegn-client
+fix(ci): gate check-android on toolchain, cover Android graph, refresh GUI lock
 
-Add `check-android` (cargo check for aarch64-linux-android over the three
-crates the Android client links), call it from `check-cross`, require the
-rust-std in the CI check-cross job, and add the target to the flake
-toolchain. The workspace tokio-tungstenite entry no longer enables TLS, so
-thegn-client is ring-free and the check needs no NDK; thegn-svc re-adds
-`connect` and `rustls-tls-webpki-roots` itself.
+Refresh gui/Cargo.lock for the TLS-free tokio-tungstenite entry (drops rustls,
+rustls-pki-types, rustls-webpki, tokio-rustls, webpki-roots, ring, untrusted,
+subtle and getrandom 0.2.17). check-android now skips on missing cargo/rustc or
+rust-std rather than on IN_NIX_SHELL, with a stub test for skip, exact cargo
+args and failure propagation. Add a boundary test walking the proto/term/client
+graph through every target table for core/svc/host, and update the
+architecture-gates requirement. Re-align the just-recipes table.
 
 Refs: THE-3212
