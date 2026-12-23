@@ -32,6 +32,8 @@ fn kind(choice: &TransportChoice) -> &'static str {
         TransportChoice::Remote(ControlAddr::HttpOrigin { .. }) => "remote-origin",
         TransportChoice::Remote(ControlAddr::Tcp { .. }) => "remote-tcp",
         TransportChoice::Remote(ControlAddr::Unix(_)) => "remote-unix",
+        #[cfg(feature = "iroh")]
+        TransportChoice::Remote(ControlAddr::Iroh { .. }) => "remote-iroh",
         TransportChoice::Existing(_) => "existing",
     }
 }

@@ -27,7 +27,8 @@ enum AnsiState {
     Normal,
     /// Saw ESC.
     Esc,
-    /// Saw an ESC intermediate introducer; swallow one more byte.
+    /// Saw an ESC intermediate byte (0x20..=0x2F); swallow further
+    /// intermediates and then the final byte (0x30..=0x7E).
     EscIntermediate,
     /// Inside a CSI sequence (`ESC [`); accumulating parameter/intermediate bytes.
     Csi,
@@ -157,7 +158,9 @@ impl AnsiStripper {
                     self.state = AnsiState::Other;
                     None
                 }
-                b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/' | b'#' | b'%' => {
+                // Every ECMA-35 intermediate byte, not only the charset
+                // designators: `ESC $ ( B`, `ESC SP F` must not leak bytes.
+                0x20..=0x2f => {
                     self.state = AnsiState::EscIntermediate;
                     None
                 }
@@ -171,12 +174,51 @@ impl AnsiStripper {
                     None
                 }
             },
-            AnsiState::EscIntermediate => {
-                self.state = AnsiState::Normal;
-                None
-            }
+            AnsiState::EscIntermediate => match b {
+                0x1b => {
+                    // ESC abandons the intermediates and starts a new escape.
+                    self.state = AnsiState::Esc;
+                    None
+                }
+                0x18 | 0x1a => {
+                    // CAN / SUB cancel the escape sequence.
+                    self.state = AnsiState::Normal;
+                    None
+                }
+                0x20..=0x2f => None,
+                0x30..=0x7e => {
+                    // Final byte: the whole escape sequence is consumed.
+                    self.state = AnsiState::Normal;
+                    None
+                }
+                0x7f => None,
+                b if b < 0x20 => {
+                    // Ordinary C0 controls execute without leaving the escape
+                    // intermediate state, matching the terminal parser.
+                    match b {
+                        b'\n' => Some(AnsiEvent::Newline),
+                        b'\r' => Some(AnsiEvent::CarriageReturn),
+                        b'\t' => Some(AnsiEvent::Byte(b)),
+                        _ => None,
+                    }
+                }
+                byte => {
+                    self.state = AnsiState::Normal;
+                    self.consume_byte(byte)
+                }
+            },
             AnsiState::Csi => {
-                if b.is_ascii_digit() {
+                if b == 0x1b {
+                    // ESC abandons an unfinished CSI and starts a new escape
+                    // (as terminals do), instead of letting the next `[` act
+                    // as this sequence's final byte.
+                    self.reset_csi();
+                    self.state = AnsiState::Esc;
+                } else if b == 0x18 || b == 0x1a {
+                    // CAN / SUB cancel the sequence.
+                    self.reset_csi();
+                    self.state = AnsiState::Normal;
+                } else if b.is_ascii_digit() {
                     self.param = self
                         .param
                         .saturating_mul(10)
@@ -211,7 +253,8 @@ impl AnsiStripper {
             }
             AnsiState::Other => {
                 // OSC/DCS: terminated by ST (ESC \) or BEL (0x07).
-                if b == 0x07 {
+                if b == 0x07 || b == 0x18 || b == 0x1a {
+                    // BEL terminates; CAN / SUB cancel.
                     self.state = AnsiState::Normal;
                 } else if b == 0x1b {
                     // Could be the ESC of ST (ESC \) — transition to Esc.
@@ -600,6 +643,53 @@ mod tests {
     #[test]
     fn ansi_stripper_reprocesses_non_ascii_after_escape() {
         assert_eq!(strip("\x1bé\n"), "é\n");
+    }
+
+    /// Regression: an unfinished CSI (a program killed mid-write) followed by
+    /// a fresh escape used to treat the new sequence's `[` as its final byte,
+    /// leaking the new sequence's parameters (`1mbold`) into history — and
+    /// hiding an alt-screen switch, so full-screen output was recorded.
+    #[test]
+    fn esc_or_cancel_aborts_an_unfinished_csi() {
+        assert_eq!(strip("\x1b[3\x1b[1mbold\x1b[0m"), "bold");
+        assert_eq!(strip("\x1b[31\x18text"), "text");
+        assert_eq!(strip("\x1b[31\x1atext"), "text");
+
+        let mut buf = make_buf(10);
+        let mut partial = Vec::new();
+        let mut st = AnsiStripper::default();
+        feed_str(
+            "\x1b[3\x1b[?1049hsecret\n\x1b[?1049lafter\n",
+            &mut buf,
+            &mut partial,
+            &mut st,
+        );
+        assert_eq!(buf.iter().collect::<Vec<_>>(), ["after"]);
+    }
+
+    /// Regression: only nine charset intermediates were recognised, so other
+    /// ECMA-35 intermediates (`ESC $`, `ESC SP`) and multi-intermediate
+    /// sequences (`ESC $ ( B`) leaked their trailing bytes as visible text.
+    #[test]
+    fn every_escape_intermediate_is_swallowed_through_its_final_byte() {
+        assert_eq!(strip("\x1b$(Bplain"), "plain");
+        assert_eq!(strip("\x1b$Bplain"), "plain");
+        assert_eq!(strip("\x1b Fok"), "ok");
+        // Ordinary C0 controls keep the intermediates and still emit their
+        // event; DEL is ignored; ESC restarts and CAN / SUB cancel.
+        assert_eq!(strip("\x1b(\nBnext"), "\nnext");
+        assert_eq!(strip("\x1b$(\x7fBplain"), "plain");
+        assert_eq!(strip("\x1b(\x1b[31mred"), "red");
+        assert_eq!(strip("\x1b(\x18next"), "next");
+        assert_eq!(strip("\x1b(\x1anext"), "next");
+    }
+
+    /// Regression: CAN / SUB inside an OSC string did not cancel it, so all
+    /// later output was swallowed until a stray BEL.
+    #[test]
+    fn cancel_ends_an_unterminated_osc() {
+        assert_eq!(strip("\x1b]0;title\x18after"), "after");
+        assert_eq!(strip("\x1b]0;title\x1aafter"), "after");
     }
 
     // ── HistoryBuffer ─────────────────────────────────────────────────────────

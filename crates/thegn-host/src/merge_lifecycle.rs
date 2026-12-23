@@ -419,7 +419,7 @@ pub(crate) fn apply_landed(
     if let Some(text) = hold_notice(&notes) {
         tracing::info!(
             target: "thegn::git_audit",
-            worktree = %worktree,
+            worktree = ?worktree,
             commit = %commit,
             class = "hold",
             "landed cleanup hold recorded"
@@ -618,7 +618,8 @@ fn apply_inner(
     };
     if let Err(error) = result {
         notes.push(LifecycleNote::Warn(format!(
-            "merge lifecycle bookkeeping unavailable: {error}"
+            "merge lifecycle bookkeeping unavailable: {}",
+            crate::merge_sweep::safe_display(&error.to_string())
         )));
     }
     notes
@@ -657,11 +658,9 @@ pub(crate) fn apply_landed_in_place_checked(
 /// alone. Best-effort — sidebar bookkeeping must never fail a queue mutation.
 fn unfile(cfg: &MergeQueueConfig, db: &Db, repo_root: &Path, worktree: &str) -> Result<()> {
     // The worktree's current folder, if any. No row / no folder ⇒ nothing to do.
-    let Some(fid) = db
-        .worktrees()?
-        .into_iter()
-        .find_map(|w| (w.worktree == worktree).then_some(w.folder_id).flatten())
-    else {
+    // A keyed lookup: decoding the whole registry for one row made a bulk
+    // dequeue quadratic, and let one malformed unrelated row block every un-file.
+    let Some(fid) = db.worktree_record(worktree)?.and_then(|w| w.folder_id) else {
         return Ok(());
     };
     // Resolve that folder's name (keyed by the worktree's own workspace string,
@@ -674,6 +673,31 @@ fn unfile(cfg: &MergeQueueConfig, db: &Db, repo_root: &Path, worktree: &str) -> 
         .into_iter()
         .find(|f| f.folder_id == fid)
         .map(|f| f.name);
+    let name = if name.is_some() {
+        name
+    } else {
+        // Older versions could file into an earlier workspace alias that
+        // canonicalized to the same checkout. Keep that saved membership
+        // resolvable when the preferred exact workspace has no such folder.
+        let canonical = std::fs::canonicalize(&repo_path).ok();
+        let mut equivalent_name = None;
+        if let Some(canonical) = canonical {
+            for workspace in db.workspaces()? {
+                if std::fs::canonicalize(&workspace.repo_path).ok().as_ref() != Some(&canonical) {
+                    continue;
+                }
+                equivalent_name = db
+                    .folders_for_workspace(&workspace.repo_path)?
+                    .into_iter()
+                    .find(|f| f.folder_id == fid)
+                    .map(|f| f.name);
+                if equivalent_name.is_some() {
+                    break;
+                }
+            }
+        }
+        equivalent_name
+    };
     let is_lifecycle_folder = |n: &str| {
         let n = n.trim();
         !n.is_empty()
@@ -697,12 +721,20 @@ fn unfile(cfg: &MergeQueueConfig, db: &Db, repo_root: &Path, worktree: &str) -> 
 /// stat is fine.
 fn workspace_repo_path(db: &Db, repo_root: &Path, recorded: Option<&str>) -> Result<String> {
     let rows = db.workspaces()?;
+    // Exact string matches first, across every row: they need no syscall, and an
+    // alias row listed earlier must not outrank the workspace's own string.
+    if let Some(w) = rows
+        .iter()
+        .find(|w| Some(w.repo_path.as_str()) == recorded || Path::new(&w.repo_path) == repo_root)
+    {
+        return Ok(w.repo_path.clone());
+    }
     let want = std::fs::canonicalize(repo_root).ok(); // best-effort: optional input: a vanished path just fails the match; the caller falls back to the raw root
-    if let Some(w) = rows.iter().find(|w| {
-        Some(w.repo_path.as_str()) == recorded
-            || Path::new(&w.repo_path) == repo_root
-            || (want.is_some() && std::fs::canonicalize(&w.repo_path).ok() == want)
-    }) {
+    if let Some(want) = want
+        && let Some(w) = rows
+            .iter()
+            .find(|w| std::fs::canonicalize(&w.repo_path).ok().as_ref() == Some(&want))
+    {
         return Ok(w.repo_path.clone());
     }
     Ok(recorded
@@ -790,7 +822,7 @@ fn audit_cleanup_outcome(worktree: &str, landed: Option<&str>, outcome: &Cleanup
     };
     tracing::info!(
         target: "thegn::git_audit",
-        worktree = %worktree,
+        worktree = ?worktree,
         commit = %landed.unwrap_or(""),
         class,
         "landed cleanup attempt"
@@ -956,7 +988,7 @@ fn retire_row_of_gone_checkout(
     };
     tracing::info!(
         target: "thegn::git_audit",
-        worktree = %worktree,
+        worktree = ?worktree,
         commit = %landed.unwrap_or(""),
         class = "already_gone",
         queue_removed,
@@ -2556,6 +2588,35 @@ mod tests {
         );
     }
 
+    // The exact workspace string outranks an alias row that canonicalizes to
+    // the same checkout, whichever order the registry lists them in (the alias
+    // used to win when listed first, after a canonicalize per earlier row).
+    #[test]
+    fn workspace_repo_path_prefers_exact_row_over_earlier_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("app");
+        std::fs::create_dir(&real).unwrap();
+        let alias = dir.path().join("app-link");
+        if crate::platform::symlink_dir_for_test(&real, &alias).is_err() {
+            return;
+        }
+        let (real_s, alias_s) = (
+            real.to_string_lossy().to_string(),
+            alias.to_string_lossy().to_string(),
+        );
+        for order in [[&alias_s, &real_s], [&real_s, &alias_s]] {
+            let db = Db::open_memory().unwrap();
+            for path in order {
+                db.put_workspace(path, "app", "git").unwrap();
+            }
+            assert_eq!(
+                workspace_repo_path(&db, &real, None).unwrap(),
+                real_s,
+                "registry order {order:?}"
+            );
+        }
+    }
+
     #[test]
     fn vanished_indices_use_only_worker_reported_paths() {
         let session = crate::session::Session {
@@ -2717,6 +2778,39 @@ mod tests {
             },
         ));
         assert!(session.worktrees.is_empty());
+    }
+
+    /// Bookkeeping errors can quote a workspace path (a tombstone refusal names
+    /// it), and lifecycle notes reach toasts, drain warnings and the inbox. Like
+    /// every other note, that text must be display-safe.
+    #[test]
+    fn bookkeeping_error_note_strips_terminal_controls() {
+        let db = Db::open_memory().unwrap();
+        let root = Path::new("/nonexistent/thegn-hunt/repo-\u{1b}]52;c;SGVsbG8=\u{7}");
+        let root_s = root.to_string_lossy().into_owned();
+        db.tombstone_workspace(&root_s).unwrap();
+
+        let notes = apply_reported(
+            &cfg(OnLanded::Move),
+            &db,
+            root,
+            "/nonexistent/thegn-hunt/feat",
+            "feat",
+            LifecycleEvent::Enqueued,
+        );
+
+        let warn = notes
+            .iter()
+            .find_map(|note| match note {
+                LifecycleNote::Warn(text) => Some(text),
+                LifecycleNote::Info(_) => None,
+            })
+            .expect("tombstoned workspace refuses folder bookkeeping");
+        assert!(warn.contains("bookkeeping unavailable"), "{warn}");
+        assert!(
+            !warn.chars().any(char::is_control),
+            "terminal control survived in lifecycle note: {warn:?}"
+        );
     }
 
     #[test]
@@ -3952,6 +4046,100 @@ mod tests {
             LifecycleEvent::Dequeued,
         );
         assert_eq!(folder_of(&db, &root_s, &feat_s), None, "un-filed to root");
+        let _ = std::fs::remove_dir_all(&root); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+        let _ = std::fs::remove_dir_all(&feat); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn dequeue_resolves_saved_folder_from_equivalent_workspace_alias() {
+        let _isolation = TestIsolation::new();
+        for (folder, should_clear) in [("Merging", true), ("My stuff", false)] {
+            let db = Db::open_memory().unwrap();
+            let (root, feat) = repo_with_feat(&db, folder);
+            let root_s = root.to_string_lossy().to_string();
+            let feat_s = feat.to_string_lossy().to_string();
+            let alias = root.with_file_name(format!(
+                "{}-link",
+                root.file_name().unwrap().to_string_lossy()
+            ));
+            if crate::platform::symlink_dir_for_test(&root, &alias).is_err() {
+                let _ = std::fs::remove_file(&alias);
+                let _ = std::fs::remove_dir_all(&root);
+                let _ = std::fs::remove_dir_all(&feat);
+                return;
+            }
+            let alias_s = alias.to_string_lossy().to_string();
+            db.del_workspace(&root_s).unwrap();
+            db.put_workspace(&alias_s, "repo alias", "git").unwrap();
+            db.put_workspace(&root_s, "repo", "git").unwrap();
+            let fid = db
+                .ensure_folder(&alias_s, folder, "repo", "repo")
+                .unwrap();
+            db.set_worktree_folder(&feat_s, Some(fid)).unwrap();
+
+            apply(
+                &cfg(OnLanded::Move),
+                &db,
+                &root,
+                &feat_s,
+                "",
+                LifecycleEvent::Dequeued,
+            );
+
+            let stored_folder_id = db.worktree_record(&feat_s).unwrap().unwrap().folder_id;
+            if should_clear {
+                assert_eq!(stored_folder_id, None, "lifecycle folder cleared");
+            } else {
+                assert_eq!(stored_folder_id, Some(fid), "user folder preserved");
+                assert_eq!(folder_of(&db, &alias_s, &feat_s).as_deref(), Some(folder));
+            }
+            let _ = std::fs::remove_file(&alias);
+            let _ = std::fs::remove_dir_all(&root);
+            let _ = std::fs::remove_dir_all(&feat);
+        }
+    }
+
+    // Un-filing reads only the worktree's own registry row: an unrelated
+    // malformed row (which fails the whole-registry decode) must not strand
+    // the dequeued worktree in its lifecycle folder.
+    #[test]
+    fn dequeue_unfiles_despite_unrelated_malformed_registry_row() {
+        let _isolation = TestIsolation::new();
+        let db = Db::open_memory().unwrap();
+        let (root, feat) = repo_with_feat(&db, "deqbad");
+        let (root_s, feat_s) = (
+            root.to_string_lossy().to_string(),
+            feat.to_string_lossy().to_string(),
+        );
+        apply(
+            &cfg(OnLanded::Move),
+            &db,
+            &root,
+            &feat_s,
+            "feat",
+            LifecycleEvent::Enqueued,
+        );
+        assert_eq!(folder_of(&db, &root_s, &feat_s).as_deref(), Some("Merging"));
+        db.conn_for_test()
+            .execute_batch(
+                "INSERT INTO worktrees(worktree, position) VALUES('/elsewhere/bad', 'malformed')",
+            )
+            .unwrap();
+        assert!(db.worktrees().is_err(), "fixture breaks the registry list");
+        let notes = apply_reported(
+            &cfg(OnLanded::Move),
+            &db,
+            &root,
+            &feat_s,
+            "",
+            LifecycleEvent::Dequeued,
+        );
+        assert!(notes.is_empty(), "un-file reported no failure: {notes:?}");
+        assert_eq!(
+            db.worktree_record(&feat_s).unwrap().unwrap().folder_id,
+            None,
+            "un-filed to root"
+        );
         let _ = std::fs::remove_dir_all(&root); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
         let _ = std::fs::remove_dir_all(&feat); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }

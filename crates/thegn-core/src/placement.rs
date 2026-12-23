@@ -875,7 +875,11 @@ impl Placement {
     /// definite absent answer (`command -v` failed, exit still 0 via `||`) is
     /// distinguishable from ssh never reaching the remote (no sentinel) — see
     /// [`classify_probe`].
+    ///
+    /// `bin` is shell-quoted: it is a parameter of a public probe, and an
+    /// unquoted name would run as script text on the remote host.
     fn probe_argv(&self, bin: &str) -> Vec<String> {
+        let bin = util::sh_quote(bin);
         let probe = vec![
             "/bin/sh".to_string(),
             "-lc".to_string(),
@@ -1045,28 +1049,46 @@ fn run_argv_bounded(argv: &[String], timeout: std::time::Duration) -> Result<(),
             stderr: Some(64 * 1024),
         },
     );
+    // The error reaches `thegn env up/down`, the sandbox-halt surface and
+    // logs. A provider `up_command`/`down_command` can carry a credential
+    // flag, and the command's stderr is remote-controlled text (an API
+    // server's reply), so neither is echoed raw.
+    let shown = lifecycle_command_display(argv);
     match outcome {
-        proc::ProcOutcome::Timeout(_) => Err(format!(
-            "`{}` timed out after {}s",
-            argv.join(" "),
-            timeout.as_secs()
-        )),
-        proc::ProcOutcome::Spawn(_) => Err(format!("`{}` could not run", argv.join(" "))),
+        proc::ProcOutcome::Timeout(_) => {
+            Err(format!("`{shown}` timed out after {}s", timeout.as_secs()))
+        }
+        proc::ProcOutcome::Spawn(_) => Err(format!("`{shown}` could not run")),
         other => {
             let success = other.exit_success();
             match other.into_stderr() {
                 Some((true, _)) => Ok(()),
-                Some((false, stderr)) => {
-                    Err(format!("`{}` failed: {}", argv.join(" "), stderr.trim()))
-                }
+                Some((false, stderr)) => Err(format!(
+                    "`{shown}` failed: {}",
+                    lifecycle_stderr_display(&stderr)
+                )),
                 None if success == Some(true) => Ok(()),
                 None => Err(format!(
-                    "`{}` failed (its exit could not be read cleanly)",
-                    argv.join(" ")
+                    "`{shown}` failed (its exit could not be read cleanly)"
                 )),
             }
         }
     }
+}
+
+/// A lifecycle argv as shown in an error: secret-bearing flag values and
+/// known credential shapes are redacted and terminal controls made inert.
+fn lifecycle_command_display(argv: &[String]) -> String {
+    let joined = crate::ci_log::redact(&crate::log_redact::redact_argv(argv).join(" "));
+    crate::terminal_text::display_text(&joined).into_owned()
+}
+
+/// A lifecycle command's captured stderr as shown in an error: known
+/// credential shapes and separate flag/value pairs redacted, terminal controls
+/// made inert.
+fn lifecycle_stderr_display(stderr: &str) -> String {
+    let redacted = crate::ci_log::redact(&crate::log_redact::redact_text(stderr.trim()));
+    crate::ci_log::inert_controls(&redacted).into_owned()
 }
 
 fn is_already_exists(error: &str) -> bool {
@@ -1171,6 +1193,50 @@ mod tests {
         assert_eq!(
             run_argv_bounded(&[], LIFECYCLE_TIMEOUT),
             Err("empty command".to_string())
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn lifecycle_errors_redact_credentials_and_neutralize_terminal_controls() {
+        // A provider `up_command` may carry an API token flag, and a failing
+        // command's stderr is remote-controlled text. Neither may reach the
+        // `env up` / sandbox-halt error verbatim.
+        let token = format!("ghp_{}", "a".repeat(36));
+        let script = format!(
+            "printf '%s\\033]52;c;cHduZWQ=\\007\\n' 'bad credential {token}' >&2; \
+             printf '%s %s\\n' \"$1\" \"$2\" >&2; exit 1"
+        );
+        let err = run_argv_bounded(
+            &argv(&["sh", "-c", &script, "--api-token", "flag-secret-value"]),
+            LIFECYCLE_TIMEOUT,
+        )
+        .expect_err("non-zero exit is an error");
+        assert!(err.contains("failed:"), "{err}");
+        assert!(err.contains("bad credential"), "stderr lost: {err}");
+        assert!(!err.contains(&token), "stderr token leaked: {err}");
+        assert!(
+            !err.contains("flag-secret-value"),
+            "separate flag value leaked in argv or stderr: {err}"
+        );
+        assert!(!err.contains('\u{1b}'), "raw ESC reached the error: {err}");
+        assert!(!err.contains('\u{7}'), "raw BEL reached the error: {err}");
+
+        let err = run_argv_bounded(
+            &argv(&[
+                "sh",
+                "-c",
+                "sleep 30",
+                "thegn-up",
+                "--token=flag-secret-value",
+            ]),
+            std::time::Duration::from_millis(200),
+        )
+        .expect_err("timeout is an error");
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            !err.contains("flag-secret-value"),
+            "argv token leaked on timeout: {err}"
         );
     }
 
@@ -1448,6 +1514,28 @@ mod tests {
         assert!(decoded.contains("-lc"), "probes via login shell: {decoded}");
         assert!(decoded.contains(PROBE_HIT) && decoded.contains(PROBE_MISS));
         assert!(decoded.contains("command -v podman"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn probe_argv_quotes_the_binary_name_so_it_cannot_run_as_script() {
+        // `probe_runtime` is public; a name carrying shell syntax must be
+        // looked up as one word, never executed on the placement.
+        let argv = Placement::Local.probe_argv("thegn-no-such-bin || printf INJECTED; false");
+        assert_eq!(argv[..2], ["/bin/sh".to_string(), "-lc".to_string()]);
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&argv[2])
+            .output()
+            .expect("run probe script");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains("INJECTED"),
+            "probe ran injected text: {stdout}"
+        );
+        assert_eq!(classify_probe(Some(0), &stdout), RuntimeProbe::Absent);
+        // An ordinary name is unchanged.
+        assert!(Placement::Local.probe_argv("podman")[2].contains("command -v podman "));
     }
 
     #[test]

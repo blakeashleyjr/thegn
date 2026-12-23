@@ -83,6 +83,30 @@ pub(crate) fn safe_theme_name(name: &str) -> bool {
     })
 }
 
+/// Render untrusted file text for an error message. Control and non-printing
+/// characters (the same set [`UserTheme::validate`] refuses in names) are
+/// escaped as `\u{..}` so a hostile file cannot reach the terminal through a
+/// diagnostic, and the result is bounded to `max_chars` characters.
+/// `keep_newlines` preserves line breaks in multi-line parser messages.
+pub(crate) fn display_untrusted(value: &str, max_chars: usize, keep_newlines: bool) -> String {
+    let mut out = String::with_capacity(value.len().min(max_chars));
+    for (index, character) in value.chars().enumerate() {
+        if index == max_chars {
+            out.push('…');
+            break;
+        }
+        let mut buffer = [0; 4];
+        if (keep_newlines && character == '\n')
+            || safe_theme_name(character.encode_utf8(&mut buffer))
+        {
+            out.push(character);
+        } else {
+            out.extend(character.escape_unicode());
+        }
+    }
+    out
+}
+
 /// Errors returned while decoding or validating a user-theme TOML file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserThemeError {
@@ -97,13 +121,20 @@ pub enum UserThemeError {
 impl std::fmt::Display for UserThemeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Toml(error) => write!(f, "invalid user theme TOML: {error}"),
+            Self::Toml(error) => write!(
+                f,
+                "invalid user theme TOML: {}",
+                display_untrusted(error, 1024, true)
+            ),
             Self::UnsupportedVersion(version) => {
                 write!(f, "unsupported user theme version {version}")
             }
-            Self::InvalidHex { field, value } => {
-                write!(f, "invalid hex color for {field}: {value}")
-            }
+            Self::InvalidHex { field, value } => write!(
+                f,
+                "invalid hex color for {}: {}",
+                display_untrusted(field, 64, false),
+                display_untrusted(value, 64, false)
+            ),
             Self::EmptyName => f.write_str("user theme name must not be empty"),
             Self::UnsafeName => {
                 f.write_str("user theme name contains control or non-printing data")
@@ -304,6 +335,24 @@ mod tests {
         let mut missing_current_id = current;
         missing_current_id.meta.id = None;
         assert_eq!(missing_current_id.to_toml(), Err(UserThemeError::InvalidId));
+    }
+
+    #[test]
+    fn hostile_theme_file_errors_escape_control_characters() {
+        let text = UserTheme::from_palette("hostile", &Palette::default())
+            .to_toml()
+            .unwrap();
+        let bad_hex = text.replacen("bg0 = \"", "bg0 = \"\\u001b]0;pwned\\u0007", 1);
+        let raw_toml = text.replacen("name = \"hostile\"", "name = \"\u{1b}[2J\"", 1);
+        for input in [bad_hex, raw_toml] {
+            let error = UserTheme::from_toml(&input).unwrap_err();
+            let rendered = error.to_string();
+            assert!(
+                !rendered.chars().any(|c| c.is_control() && c != '\n'),
+                "{error:?} rendered raw control text: {rendered:?}"
+            );
+            assert!(rendered.contains("\\u{1b}"), "{rendered:?}");
+        }
     }
 
     #[test]

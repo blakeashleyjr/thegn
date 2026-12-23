@@ -47,11 +47,11 @@ pub(crate) struct SpecBatch {
     /// `loading_remote` (the startup-shell watchdog's 8s/300s window) so the
     /// drain never opens SQLite on the compositor loop to find out.
     pub remote: bool,
-    /// The worktree's `worktrees.agent` row, read off-thread beside the specs
-    /// (`remembered_agent_row`). The provider native-exec/ssh restore
-    /// relaunches it; absent/unreadable ⇒ the plain shell it has always fallen
-    /// back to. Carried because the spawn used to open the DB once PER LEAF.
-    pub remembered_agent: Option<String>,
+    /// Each leaf's provider launch decision (ssh / native exec / neither),
+    /// resolved off-thread beside the specs (`crate::provider_route`). The
+    /// resolution reads the state DB and may wait on the keyring or
+    /// `ssh-keygen`; the drain only schedules what it is handed.
+    pub provider_routes: crate::provider_route::ProviderPaneRoutes,
 }
 
 /// Whether `worktree` is on a non-local placement, for a spec worker to carry
@@ -72,14 +72,12 @@ pub(crate) fn worktree_is_remote_in(db: &thegn_core::db::Db, worktree: &str) -> 
 }
 
 /// The worktree's remembered agent (`worktrees.agent`), for a spec worker to
-/// carry in `SpecBatch::remembered_agent`. Opens the state DB, so it belongs
-/// on the worker thread — never the compositor loop.
+/// resolve the routes it carries in `SpecBatch::provider_routes`. Opens the
+/// state DB, so it belongs on the worker thread — never the compositor loop.
 ///
-/// Only a provider-configured host can take the native-exec/ssh restore branch
-/// that reads this, so a config without one reads nothing: the same gate the
-/// on-loop per-leaf read applied. The row is carried UNFILTERED — the `[tools]`
-/// and `shell` exclusions depend on the config live at spawn time, so the spawn
-/// keeps applying them.
+/// Only a provider-configured host needs this row for its native route. The
+/// worker filters it against the config snapshot used to resolve the route;
+/// callers must not treat it as a decision valid after a config reload.
 pub(crate) fn remembered_agent_row(
     cfg: &thegn_core::config::Config,
     worktree: &str,
@@ -391,10 +389,14 @@ pub(crate) fn handle_sandbox_retry_choice(
     wake_loop: std::sync::Arc<dyn Fn() + Send + Sync>,
     start_runtime: RuntimeStarter,
 ) -> bool {
-    let active_key = session
-        .worktrees
-        .get(session.active)
-        .map(|g| (g.name.clone(), g.active_tab));
+    let active_group = session.worktrees.get(session.active);
+    let active_key = active_group.map(|g| (g.name.clone(), g.active_tab));
+    // Only a path-less (terminal) group is pinned by its NAME. The pin registry
+    // shares one namespace between worktree paths and group names, and terminal
+    // names are not deduped against worktree group names, so pinning a worktree
+    // group's name would silently strip the sandbox from a later terminal that
+    // happens to share it.
+    let active_pathless = active_group.is_some_and(|g| g.path.is_empty());
     match choice {
         // Retry: clear the provider failure cooldown + any run-on-host pin so it
         // re-attempts the REAL env; if still down the blocked-launch handler
@@ -406,7 +408,9 @@ pub(crate) fn handle_sandbox_retry_choice(
                 crate::agent::clear_force_host(&wt);
             }
             if let Some(key) = active_key {
-                crate::agent::clear_force_host(&key.0);
+                if active_pathless {
+                    crate::agent::clear_force_host_name(&key.0);
+                }
                 materialize_failed.remove(&key);
                 prewarm_failed.remove(&key);
             }
@@ -455,14 +459,16 @@ pub(crate) fn handle_sandbox_retry_choice(
         // Run on host: pin the worktree to the host so the respawn degrades
         // instead of re-blocking; don't re-prompt (host was chosen explicitly).
         // Terminal groups have no worktree path, and their materialize route
-        // keys the pin by group name. Pin both identities so either launch
-        // route honors the explicit choice.
+        // keys the pin by group name, so a path-less group is pinned by name;
+        // a worktree group is pinned by its path only.
         menu::MenuChoice::SandboxRunOnHost => {
             if let Some(wt) = active_wt {
                 crate::agent::request_force_host(&wt.to_string_lossy());
             }
             if let Some(key) = active_key {
-                crate::agent::request_force_host(&key.0);
+                if active_pathless {
+                    crate::agent::request_force_host_name(&key.0);
+                }
                 materialize_failed.remove(&key);
                 prewarm_failed.remove(&key);
                 halt_dismissed.insert(key);
@@ -590,8 +596,11 @@ fn dormant_halt_body(halt: &crate::agent::SandboxHalt) -> String {
 
 pub(crate) fn sandbox_halt_overlay(halt: &crate::agent::SandboxHalt) -> MenuOverlay {
     let halt_class = crate::env_halt::classify_halt(&halt.placement, &halt.reason);
-    let env_repair = (halt_class == crate::env_halt::HaltClass::UndefinedEnv)
-        .then(|| crate::env_halt::remedy_text_for(halt_class, &halt.env_name, &halt.reason));
+    let env_repair = matches!(
+        halt_class,
+        crate::env_halt::HaltClass::UndefinedEnv | crate::env_halt::HaltClass::RepoOverlay
+    )
+    .then(|| crate::env_halt::remedy_text_for(halt_class, &halt.env_name, &halt.reason));
     if halt.sealed_home {
         let title = format!("⚠ {} unavailable", halt.placement);
         return menu::sandbox_halt_menu(title, sealed_halt_body(halt));
@@ -606,6 +615,47 @@ pub(crate) fn sandbox_halt_overlay(halt: &crate::agent::SandboxHalt) -> MenuOver
             &rt.name,
             rt.start_argv.as_deref(),
         );
+    }
+    // A repo overlay halt names the overlay as the cause; classify before the
+    // runtime-marker checks so user-controlled words in the overlay path can
+    // never route it to a runtime modal or add a host escape the failover mode
+    // did not authorize.
+    if halt_class == crate::env_halt::HaltClass::RepoOverlay {
+        let title = format!("⚠ {} unavailable", halt.placement);
+        let repair = env_repair.as_deref().unwrap_or_default();
+        let conflict = crate::env_halt::overlay_halt_is_conflict(&halt.reason);
+        if halt.ask {
+            let failover_note = if conflict {
+                String::new()
+            } else {
+                format!(
+                    " Set `failover = \"halt\"` under [env.{}] / [sandbox] to skip this \
+                     choice and always refuse a host fallback.",
+                    halt.env_name
+                )
+            };
+            let body = format!(
+                "{} — {repair}; [r] retry after fixing the overlay, or [h] explicitly \
+                 run this worktree on the host for now (you'll see it's degraded in \
+                 the sidebar).{failover_note}",
+                halt.reason
+            );
+            return menu::sandbox_ask_menu(title, body);
+        }
+        let failover_note = if conflict {
+            String::new()
+        } else {
+            format!(
+                ", or set `failover = \"ask\"` under [env.{}] / [sandbox] to offer \
+                 an explicit run-on-host choice",
+                halt.env_name
+            )
+        };
+        let body = format!(
+            "{} — thegn won't drop to the host. {repair} then retry{failover_note}.",
+            halt.reason
+        );
+        return menu::sandbox_halt_menu(title, body);
     }
     // THE-2644: no backend is ready on this host (a clean Mac). The reason
     // already names the backends and their install fix; offer the one-key host
@@ -980,7 +1030,7 @@ pub(crate) fn drain_specs(
             relaunch,
             attach: batch_attach,
             remote: tab_remote,
-            remembered_agent,
+            provider_routes,
         } = batch;
         if request_ids.is_empty() {
             crate::perf_timing::pane_request_phase(request_id, "spec_complete", None);
@@ -1379,7 +1429,7 @@ pub(crate) fn drain_specs(
             &specs,
             ctx.center,
             &attach,
-            remembered_agent.as_deref(),
+            provider_routes,
         );
         ctx.panes.active_request_id = previous_request_id;
         if let Err(e) = materialize_result {
@@ -1590,7 +1640,7 @@ mod tests {
                 relaunch: RelaunchOutcome::NotAttempted,
                 attach: Vec::new(),
                 remote: false,
-                remembered_agent: None,
+                provider_routes: Default::default(),
                 request_id: crate::perf_timing::PaneRequestId::next(),
                 request_ids: Vec::new(),
             })
@@ -2034,7 +2084,7 @@ mod tests {
                 relaunch: RelaunchOutcome::NotAttempted,
                 attach: Vec::new(),
                 remote: false,
-                remembered_agent: None,
+                provider_routes: Default::default(),
             })
             .unwrap();
 
@@ -2139,7 +2189,7 @@ mod tests {
                 relaunch: RelaunchOutcome::NotAttempted,
                 attach: Vec::new(),
                 remote: true,
-                remembered_agent: None,
+                provider_routes: Default::default(),
             })
             .unwrap();
 
@@ -2287,7 +2337,7 @@ mod tests {
                     program: "sh".into(),
                 }],
                 remote: false,
-                remembered_agent: None,
+                provider_routes: Default::default(),
             })
             .unwrap();
 
@@ -2429,7 +2479,7 @@ mod tests {
                     program: "sh".into(),
                 }],
                 remote: false,
-                remembered_agent: None,
+                provider_routes: Default::default(),
             })
             .unwrap();
 
@@ -2545,7 +2595,7 @@ mod tests {
                     program: "claude".into(),
                 }],
                 remote: false,
-                remembered_agent: None,
+                provider_routes: Default::default(),
             })
             .unwrap();
 
@@ -2672,7 +2722,7 @@ mod tests {
                     program: "claude".into(),
                 }],
                 remote: false,
-                remembered_agent: None,
+                provider_routes: Default::default(),
             })
             .unwrap();
 
@@ -2797,7 +2847,7 @@ mod tests {
                     program: "claude".into(),
                 }],
                 remote: false,
-                remembered_agent: None,
+                provider_routes: Default::default(),
             })
             .unwrap();
 
@@ -2911,7 +2961,7 @@ mod tests {
                 relaunch: RelaunchOutcome::NotAttempted,
                 attach: Vec::new(),
                 remote: false,
-                remembered_agent: None,
+                provider_routes: Default::default(),
             })
             .unwrap();
 
@@ -3023,7 +3073,7 @@ mod tests {
                 relaunch: RelaunchOutcome::NotAttempted,
                 attach: Vec::new(),
                 remote: false,
-                remembered_agent: None,
+                provider_routes: Default::default(),
             })
             .unwrap();
 
@@ -3138,7 +3188,7 @@ mod tests {
                 relaunch: RelaunchOutcome::NotAttempted,
                 attach: Vec::new(),
                 remote: false,
-                remembered_agent: None,
+                provider_routes: Default::default(),
             })
             .unwrap();
 
@@ -3251,7 +3301,7 @@ mod tests {
                     relaunch: RelaunchOutcome::NotAttempted,
                     attach: Vec::new(),
                     remote: false,
-                    remembered_agent: None,
+                    provider_routes: Default::default(),
                     request_id: crate::perf_timing::PaneRequestId::next(),
                     request_ids: Vec::new(),
                 })
@@ -3340,7 +3390,7 @@ mod tests {
                 relaunch: RelaunchOutcome::NotAttempted,
                 attach: Vec::new(),
                 remote: false,
-                remembered_agent: None,
+                provider_routes: Default::default(),
             })
             .unwrap();
 
@@ -3626,6 +3676,86 @@ mod tests {
     }
 
     #[test]
+    fn repo_overlay_conflict_modal_shows_overlay_repair_and_no_failover_advice() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo
+            .path()
+            .join(thegn_core::sandbox_floor::NO_BACKEND_MARKER);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".thegn.toml"), "env = \"remote\"\n").unwrap();
+        std::fs::write(root.join(".thegn.yaml"), "env: remote\n").unwrap();
+        let reason = thegn_core::config::repo_overlay_conflict(&root)
+            .expect("conflicting overlay formats must be refused");
+        let halt = crate::agent::SandboxHalt {
+            env_name: "ambiguous repo overlay".into(),
+            placement: "unknown".into(),
+            reason,
+            ask: false,
+            dormant: None,
+            sealed_home: false,
+        };
+        let overlay = sandbox_halt_overlay(&halt);
+        let body = overlay.body().unwrap_or_default();
+        assert!(body.contains("fix the repo overlay"), "{body}");
+        assert!(!body.contains("set its token"), "{body}");
+        assert!(!body.contains("failover"), "{body}");
+        assert!(
+            !body.contains("silently run this pane on the host"),
+            "{body}"
+        );
+        assert_eq!(overlay.title, "⚠ unknown unavailable");
+        let choices = overlay
+            .items()
+            .iter()
+            .map(|item| item.choice.clone())
+            .collect::<Vec<_>>();
+        assert!(choices.contains(&menu::MenuChoice::SandboxRetry), "{choices:?}");
+        assert!(choices.contains(&menu::MenuChoice::Dismiss), "{choices:?}");
+        assert!(
+            !choices.contains(&menu::MenuChoice::SandboxRunOnHost),
+            "{choices:?}"
+        );
+    }
+
+    #[test]
+    fn repo_overlay_parse_modal_respects_ask_flag_even_for_runtime_marker_path() {
+        let path = format!(
+            "/r/{} mosh-server missing/.thegn.toml",
+            thegn_core::sandbox_floor::NO_BACKEND_MARKER
+        );
+        let reason = format!(
+            "{path} failed to parse (unexpected token at line 1); the env selection was dropped"
+        );
+        for ask in [false, true] {
+            let halt = crate::agent::SandboxHalt {
+                env_name: "remote".into(),
+                placement: "provider".into(),
+                reason: reason.clone(),
+                ask,
+                dormant: None,
+                sealed_home: false,
+            };
+            let overlay = sandbox_halt_overlay(&halt);
+            let body = overlay.body().unwrap_or_default();
+            assert!(body.contains("fix the repo overlay"), "{body}");
+            assert!(!body.contains("set its token"), "{body}");
+            assert!(!body.contains("install/start a container runtime"), "{body}");
+            assert!(!body.contains("apt-get install mosh"), "{body}");
+            assert_eq!(overlay.title, "⚠ provider unavailable", "{ask}");
+            let has_host = overlay
+                .items()
+                .iter()
+                .any(|item| item.choice == menu::MenuChoice::SandboxRunOnHost);
+            assert_eq!(has_host, ask, "ask={ask}: {body}");
+            assert_eq!(
+                body.contains("failover = \"ask\""),
+                !ask,
+                "ask={ask}: {body}"
+            );
+        }
+    }
+
+    #[test]
     fn undefined_env_halt_overlay_shows_env_repair_and_keeps_each_variant_choices() {
         for ask in [false, true] {
             let halt = crate::agent::SandboxHalt {
@@ -3881,6 +4011,7 @@ mod tests {
     fn run_on_host_pins_a_pathless_terminal_by_group_name() {
         let group_name = "terminal-run-on-host-regression";
         crate::agent::clear_force_host(group_name);
+        crate::agent::clear_force_host_name(group_name);
         let session = Session {
             worktrees: vec![WorktreeGroup::terminal(group_name)],
             active: 0,
@@ -3910,7 +4041,8 @@ mod tests {
             wake_loop.clone(),
             runner.clone(),
         ));
-        assert!(crate::agent::force_host_requested(group_name));
+        assert!(crate::agent::force_host_name_requested(group_name));
+        assert!(!crate::agent::force_host_requested(group_name));
         assert_eq!(
             status,
             "Running on the host (env unavailable) — retry from the env menu"
@@ -3929,8 +4061,174 @@ mod tests {
             wake_loop,
             runner,
         ));
-        assert!(!crate::agent::force_host_requested(group_name));
+        assert!(!crate::agent::force_host_name_requested(group_name));
+        crate::agent::clear_force_host_name(group_name);
         crate::agent::clear_force_host(group_name);
+    }
+
+    /// Run-on-host for a WORKTREE group pins its path, never its bare group
+    /// name: terminal names are not deduped against worktree group names, and
+    /// the terminal materialize route honors a name pin by dropping the chosen
+    /// sandbox, so a name pin would leak onto a same-named terminal.
+    #[test]
+    fn run_on_host_for_a_worktree_group_does_not_pin_its_group_name() {
+        let group_name = "worktree-run-on-host-name-leak";
+        let path = "/tmp/build-host-1/worktree-run-on-host-name-leak";
+        crate::agent::clear_force_host(group_name);
+        crate::agent::clear_force_host(path);
+        crate::agent::clear_force_host_name(group_name);
+        let session = Session {
+            worktrees: vec![WorktreeGroup::new(group_name, GroupKind::Branch, path)],
+            active: 0,
+            ..Session::default()
+        };
+        let mut materialize_failed = std::collections::HashSet::new();
+        let mut prewarm_failed = std::collections::HashSet::new();
+        let mut halt_dismissed = std::collections::HashSet::new();
+        let mut center_dormant = false;
+        let mut status = String::new();
+        let (start_tx, _start_rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(handle_sandbox_retry_choice(
+            &menu::MenuChoice::SandboxRunOnHost,
+            &thegn_core::config::Config::default(),
+            &session,
+            Some(std::path::Path::new(path)),
+            &mut materialize_failed,
+            &mut prewarm_failed,
+            &mut halt_dismissed,
+            &mut center_dormant,
+            &mut status,
+            &start_tx,
+            std::sync::Arc::new(|| {}),
+            std::sync::Arc::new(crate::sandbox_start::run),
+        ));
+        assert!(crate::agent::force_host_requested(path));
+        assert!(
+            !crate::agent::force_host_requested(group_name),
+            "a worktree group's name must not be pinned to the host"
+        );
+        assert!(
+            !crate::agent::force_host_name_requested(group_name),
+            "a worktree group's name must not be pinned to the host"
+        );
+        assert!(halt_dismissed.contains(&(group_name.to_string(), 0)));
+        crate::agent::clear_force_host(group_name);
+        crate::agent::clear_force_host(path);
+        crate::agent::clear_force_host_name(group_name);
+    }
+
+    #[test]
+    fn retrying_a_worktree_clears_only_its_path_pin() {
+        let group_name = "worktree-retry-name-pin";
+        let path = "/tmp/build-host-1/worktree-retry-name-pin";
+        crate::agent::clear_force_host(path);
+        crate::agent::clear_force_host_name(group_name);
+        crate::agent::request_force_host(path);
+        crate::agent::request_force_host_name(group_name);
+        let session = Session {
+            worktrees: vec![WorktreeGroup::new(group_name, GroupKind::Branch, path)],
+            active: 0,
+            ..Session::default()
+        };
+        let mut materialize_failed = std::collections::HashSet::new();
+        let mut prewarm_failed = std::collections::HashSet::new();
+        let mut halt_dismissed = std::collections::HashSet::new();
+        let mut center_dormant = true;
+        let mut status = String::new();
+        let (start_tx, _start_rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(handle_sandbox_retry_choice(
+            &menu::MenuChoice::SandboxRetry,
+            &thegn_core::config::Config::default(),
+            &session,
+            Some(std::path::Path::new(path)),
+            &mut materialize_failed,
+            &mut prewarm_failed,
+            &mut halt_dismissed,
+            &mut center_dormant,
+            &mut status,
+            &start_tx,
+            std::sync::Arc::new(|| {}),
+            std::sync::Arc::new(crate::sandbox_start::run),
+        ));
+        assert!(!crate::agent::force_host_requested(path));
+        assert!(
+            crate::agent::force_host_name_requested(group_name),
+            "retrying a worktree must not clear a terminal's name pin"
+        );
+        assert_eq!(status, "Retrying environment bring-up…");
+        crate::agent::clear_force_host_name(group_name);
+        crate::agent::clear_force_host(path);
+    }
+
+    /// Even when a worktree path and a terminal name are the exact same string,
+    /// the two pin kinds stay distinct: pinning one never pins the other.
+    #[test]
+    fn terminal_name_and_worktree_path_pins_do_not_collide() {
+        let shared = "/tmp/build-host-1/equal-pin-identity";
+        crate::agent::clear_force_host(shared);
+        crate::agent::clear_force_host_name(shared);
+        let worktree_session = Session {
+            worktrees: vec![WorktreeGroup::new(
+                "equal-pin-worktree",
+                GroupKind::Branch,
+                shared,
+            )],
+            active: 0,
+            ..Session::default()
+        };
+        let mut materialize_failed = std::collections::HashSet::new();
+        let mut prewarm_failed = std::collections::HashSet::new();
+        let mut halt_dismissed = std::collections::HashSet::new();
+        let mut center_dormant = false;
+        let mut status = String::new();
+        let (start_tx, _start_rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(handle_sandbox_retry_choice(
+            &menu::MenuChoice::SandboxRunOnHost,
+            &thegn_core::config::Config::default(),
+            &worktree_session,
+            Some(std::path::Path::new(shared)),
+            &mut materialize_failed,
+            &mut prewarm_failed,
+            &mut halt_dismissed,
+            &mut center_dormant,
+            &mut status,
+            &start_tx,
+            std::sync::Arc::new(|| {}),
+            std::sync::Arc::new(crate::sandbox_start::run),
+        ));
+        assert!(crate::agent::force_host_requested(shared));
+        assert!(
+            !crate::agent::force_host_name_requested(shared),
+            "a worktree path pin must not pin a same-named terminal"
+        );
+
+        crate::agent::clear_force_host(shared);
+        let terminal_session = Session {
+            worktrees: vec![WorktreeGroup::terminal(shared)],
+            active: 0,
+            ..Session::default()
+        };
+        assert!(handle_sandbox_retry_choice(
+            &menu::MenuChoice::SandboxRunOnHost,
+            &thegn_core::config::Config::default(),
+            &terminal_session,
+            None,
+            &mut materialize_failed,
+            &mut prewarm_failed,
+            &mut halt_dismissed,
+            &mut center_dormant,
+            &mut status,
+            &start_tx,
+            std::sync::Arc::new(|| {}),
+            std::sync::Arc::new(crate::sandbox_start::run),
+        ));
+        assert!(crate::agent::force_host_name_requested(shared));
+        assert!(
+            !crate::agent::force_host_requested(shared),
+            "a terminal name pin must not pin a worktree at that path"
+        );
+        crate::agent::clear_force_host_name(shared);
+        crate::agent::clear_force_host(shared);
     }
 
     #[test]

@@ -347,6 +347,14 @@ pub(crate) fn remove_workspace_in_memory(
         })
         .collect();
     targets.sort_unstable_by(|a, b| b.cmp(a));
+    // Each close goes through `switch_to` + `close_active_group`, which moves
+    // `session.active`. Remember the focused group when it survives so
+    // removing another workspace does not shift focus onto an unrelated
+    // group (the same rule `worktree_delete::remove_group` applies).
+    let prior = session
+        .active_group()
+        .filter(|group| crate::sidebar::split_tab(&group.name).is_none_or(|(repo, _)| repo != slug))
+        .map(|group| group.name.clone());
     for gi in targets {
         if gi >= session.worktrees.len() {
             continue;
@@ -368,6 +376,11 @@ pub(crate) fn remove_workspace_in_memory(
         if !dir.is_empty() {
             crate::drawer_state::request_worktree_eviction(Path::new(&dir));
         }
+    }
+    if let Some(name) = prior
+        && let Some(idx) = session.worktrees.iter().position(|g| g.name == name)
+    {
+        session.switch_to(idx);
     }
 }
 
@@ -689,6 +702,35 @@ mod tests {
         assert!(runtime.pool.contains_key(&keys[0]), "app drawer survives");
         assert!(!runtime.pool.contains_key(&keys[1]), "lib/home evicted");
         assert!(!runtime.pool.contains_key(&keys[2]), "lib/feat evicted");
+    }
+
+    /// HUNT2-bug-host-80: closing another workspace's groups walked
+    /// `session.active` through each removed index, so focus landed on an
+    /// unrelated surviving group instead of the one the user was in.
+    #[test]
+    fn workspace_removal_in_memory_keeps_focus_on_a_surviving_group() {
+        let mut session = Session {
+            id: "/tmp/repo-app".into(),
+            worktrees: vec![
+                WorktreeGroup::new("lib/home", GroupKind::Home, "/tmp/focus-lib"),
+                WorktreeGroup::new("lib/feat", GroupKind::Branch, "/tmp/focus-lib-feat"),
+                WorktreeGroup::new("app/home", GroupKind::Home, "/tmp/focus-app"),
+                WorktreeGroup::new("app/feat", GroupKind::Branch, "/tmp/focus-app-feat"),
+            ],
+            active: 3,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel::<PaneEvent>(PANE_EVENT_CHANNEL_CAPACITY);
+        let mut panes = Panes::new(tx);
+
+        remove_workspace_in_memory(&mut session, &mut panes, "lib", None);
+
+        let names: Vec<&str> = session.worktrees.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, vec!["app/home", "app/feat"]);
+        assert_eq!(
+            session.active_group().map(|g| g.name.as_str()),
+            Some("app/feat"),
+            "focus stays on the group the user was in"
+        );
     }
 
     #[test]

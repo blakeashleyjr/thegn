@@ -87,7 +87,9 @@ sp_say() { printf '%s\n' "$*" >&2; }
 sp_timeout() {
   local secs="$1" pid watcher rc
   shift
-  "$@" &
+  # A signal-aware shell wrapper lets timed-out scripts reap their children
+  # (for example log stream started by a shell probe) on stock macOS.
+  sh -c 'trap '\''kill "$child" 2>/dev/null; wait "$child" 2>/dev/null'\'' TERM INT HUP; "$@" & child=$!; wait "$child"' sh "$@" &
   pid=$!
   (
     sleep "$secs"
@@ -148,5 +150,5 @@ sp_have() { command -v "$1" >/dev/null 2>&1; }
 
 # sp_json_str — JSON-escape stdin into a quoted string (no jq dependency).
 sp_json_str() {
-  python3 -c 'import json,sys; print(json.dumps(sys.stdin.read(), ensure_ascii=True), end="")'
+  python3 -c 'import json,sys; print(json.dumps(sys.stdin.read(), ensure_ascii=False), end="")'
 }
