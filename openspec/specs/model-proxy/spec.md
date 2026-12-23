@@ -544,6 +544,14 @@ distinct.
 - **THEN** the oversized line is discarded or the stream terminates, and the
   total deadline still ends the relay without retaining unbounded line data
 
+#### Scenario: A committed stream cut short tells the client and is not audited as success
+
+- **WHEN** the upstream errors, goes idle, hits the total deadline or sends an
+  oversized line after commit
+- **THEN** the client receives one error frame (Anthropic `event: error`,
+  OpenAI error chunk), the audit outcome is `stream_truncated` with the cause
+  as error code, and upstream errors and idle timeouts briefly cool the lane
+
 #### Scenario: Ever-new tool-call indices stay bounded
 
 - **WHEN** an upstream streams tool-call deltas with more than 128 distinct

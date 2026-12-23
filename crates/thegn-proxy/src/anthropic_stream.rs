@@ -17,7 +17,7 @@ use thegn_core::proxy::cost::Usage;
 use thegn_core::proxy::translate::map_stop_reason;
 
 use crate::relay::{
-    OpenAiChunk, StreamSink, ToolProposalSignal, ToolProposalTracker, chunk_has_output,
+    OpenAiChunk, StreamEnd, StreamSink, ToolProposalSignal, ToolProposalTracker, chunk_has_output,
     parse_sse_data_line,
 };
 
@@ -225,6 +225,27 @@ impl StreamSink for AnthropicSink {
         b"event: ping\ndata: {\"type\":\"ping\"}\n\n".to_vec()
     }
 
+    fn error_frame(&self, end: StreamEnd) -> Vec<u8> {
+        let error_type = match end {
+            StreamEnd::UpstreamError | StreamEnd::IdleTimeout => "overloaded_error",
+            StreamEnd::TotalTimeout | StreamEnd::LineCap => "api_error",
+            StreamEnd::Eof | StreamEnd::ClientGone => return Vec::new(),
+        };
+        let mut out = Vec::new();
+        Self::push_event(
+            &mut out,
+            "error",
+            json!({
+                "type": "error",
+                "error": {
+                    "type": error_type,
+                    "message": format!("upstream stream ended early: {}", end.as_str()),
+                },
+            }),
+        );
+        out
+    }
+
     fn process(&mut self, line: &[u8]) -> Vec<u8> {
         self.process_chunk(parse_sse_data_line(line))
     }
@@ -277,6 +298,22 @@ impl StreamSink for AnthropicSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_frame_is_a_single_error_event() {
+        let sink = AnthropicSink::new("msg_1", "claude-x", 10);
+        let frame = sink.error_frame(StreamEnd::LineCap);
+        let text = std::str::from_utf8(&frame).unwrap();
+        assert!(text.starts_with("event: error\n"));
+        assert!(!text.contains("message_stop"));
+        let data = text
+            .strip_prefix("event: error\ndata: ")
+            .and_then(|value| value.strip_suffix("\n\n"))
+            .and_then(|value| serde_json::from_str::<Value>(value).ok())
+            .expect("error event should contain JSON data");
+        assert_eq!(data["type"], "error");
+        assert_eq!(data["error"]["type"], "api_error");
+    }
 
     fn drive(lines: &[&[u8]]) -> String {
         let mut sink = AnthropicSink::new("msg_1", "claude-x", 10);
