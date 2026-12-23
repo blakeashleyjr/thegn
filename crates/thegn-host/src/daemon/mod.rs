@@ -2142,11 +2142,7 @@ async fn run(
         if let Some(window) = idle_exit_window(cfg.daemon.idle_exit_secs, serve.is_some()) {
             tokio::spawn(idle_exit_loop(svc.clone(), shutdown.clone(), window));
         }
-        tokio::spawn(server_maintenance(
-            cfg.clone(),
-            shutdown.clone(),
-            queue_workers::WorkerCtx::of(&svc),
-        ));
+        tokio::spawn(server_maintenance(svc.clone(), shutdown.clone()));
         if serve.is_some() {
             tokio::spawn(server_calendar_reminders(cfg.clone(), shutdown.clone()));
         }
@@ -2189,6 +2185,9 @@ async fn run(
         // `[daemon] headless_producers` is on AND a rule or queue needs one. A
         // server also drives an enabled PR queue (THE-3713): it has no UI to.
         crate::daemon::producers::install(svc.clone(), Arc::new(cfg.clone()), serve.is_some());
+        // The schedulers above read `view_config::current`; start the watcher so
+        // a file edit reaches them with no subscriber (THE-4109).
+        view_config::follow_schedulers(&svc);
         // Answered approvals fire their effects through this handle (b155).
         approval_effects::install(&svc);
         // Lead tool surface (THE-2172): hand the event sender to the opt-in Notice
@@ -2789,11 +2788,14 @@ fn effective_lease_grace_secs(configured_secs: u64, serve_mode: bool) -> u64 {
 /// is no launch to trigger it, so the daemon collects landed worktrees whose
 /// grace period is up. It skips the tick that fires at startup, which a UI
 /// launching alongside covers with its own launch sweep.
+///
+/// Cadences need a restart; everything a pass reads follows a config reload
+/// (THE-4109): each pass reads `view_config::current`.
 async fn server_maintenance(
-    cfg: Config,
+    svc: Arc<DaemonService>,
     shutdown: tokio_util::sync::CancellationToken,
-    queue_workers: queue_workers::WorkerCtx,
 ) {
+    let cfg = view_config::current(&svc);
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut startup_tick = true;
@@ -2809,8 +2811,9 @@ async fn server_maintenance(
         tokio::select! {
             _ = shutdown.cancelled() => return,
             _ = tick.tick() => {
-                let pass_cfg = cfg.clone();
-                let sweep = (!std::mem::take(&mut startup_tick)).then(|| queue_workers.clone());
+                let pass_cfg = view_config::current(&svc);
+                let sweep = (!std::mem::take(&mut startup_tick))
+                    .then(|| queue_workers::WorkerCtx::of(&svc));
                 let pass = tokio::task::spawn_blocking(move || {
                     crate::vps_reaper::tick(&pass_cfg);
                     crate::fly_reaper::tick(&pass_cfg);
@@ -2826,6 +2829,7 @@ async fn server_maintenance(
                 }
             }
             _ = disk_tick.tick() => {
+                let cfg = view_config::current(&svc);
                 crate::measure::disk::spawn_scan(
                     cfg.disk.clone(),
                     thegn_core::disk_reclaim::Policy {
@@ -2839,6 +2843,7 @@ async fn server_maintenance(
                 );
             }
             _ = loc_tick.tick() => {
+                let cfg = view_config::current(&svc);
                 crate::measure::loc::spawn_scan(
                     cfg.loc.clone(),
                     None,

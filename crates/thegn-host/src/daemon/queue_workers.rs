@@ -94,9 +94,11 @@ pub(crate) struct WorkerCtx {
 }
 
 impl WorkerCtx {
+    /// A snapshot of the service's *current* configuration (the boot snapshot
+    /// until a reload, the reloaded one after); build one per pass.
     pub(crate) fn of(svc: &DaemonService) -> Self {
         Self {
-            cfg: svc.config.clone(),
+            cfg: super::view_config::current(svc),
             events: svc.events.clone(),
             shutdown: svc.shutdown.clone(),
         }

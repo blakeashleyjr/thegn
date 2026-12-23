@@ -576,7 +576,13 @@ Every daemon SHALL sweep merged worktrees on its existing maintenance cadence
 with no timer of its own: one read of the queue table per pass, and Git only
 for a repository that has a local, registered, landed worktree whose grace
 period (`on_landed = "expire"`, `merged_ttl_secs`) has elapsed. The pass at
-daemon start is skipped. A daemon sweep is never forced.
+daemon start is skipped. A daemon sweep is never forced. Each pass SHALL read
+the service's current configuration, so a reload of `[merge_queue]` applies at
+the next pass; the `schedule_due` rules, the armed producers' inputs and each
+stage launch follow a reload the same way. Restart-only: scan cadences, the
+install gates (`[daemon] headless_producers`, server-mode `[pr_queue]`, the
+stage executor's enabled check and permit count), the automation event
+subscriber's config, and the stage executor's planner and landing paths.
 
 A daemon started in server mode SHALL arm the PR-queue producer whenever
 `[pr_queue] enabled` is on, without `[daemon] headless_producers`, under the
@@ -603,6 +609,11 @@ server mode alone.
 
 - **WHEN** a landed worktree is still inside `merged_ttl_secs` at a maintenance pass
 - **THEN** the pass runs no Git for its repository and the worktree stays
+
+#### Scenario: A reloaded on_landed stops the daemon sweep
+
+- **WHEN** `[merge_queue] on_landed` is reloaded from `expire` to `off` while a landed worktree is past its `merged_ttl_secs`
+- **THEN** the daemon's next sweep pass keeps the worktree
 
 #### Scenario: A server drives the PR queue without the opt-in
 
