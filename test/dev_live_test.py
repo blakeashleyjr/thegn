@@ -4,6 +4,7 @@
 import importlib.util
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -109,6 +110,7 @@ class DevLiveTests(unittest.TestCase):
             self.assertEqual(build_env["CARGO_TARGET_DIR"], str(target))
             self.assertEqual(build_env["CARGO_BUILD_BUILD_DIR"], str(target / "intermediate"))
             self.assertEqual(build_env["RUSTC_WRAPPER"], "")
+            self.assertEqual(build_env["THEGN_RELEASE_BUILD"], "1")
             self.assertEqual(call.kwargs["cwd"], target.parent.parent)
 
     def test_main_builds_once_then_rebuilds_after_input_edit(self):
@@ -169,6 +171,7 @@ class DevLiveTests(unittest.TestCase):
             "dev_state=.dev/state\n"
             "dev_home=.dev/home\n"
             "dev_config=.config/thegn-dev\n"
+            "root_marker=thegn.instance\n"
         )
         stable = home / ".stable/thegn"
         stable.parent.mkdir(parents=True)
@@ -186,6 +189,10 @@ class DevLiveTests(unittest.TestCase):
 
         self.assertEqual(stable.read_bytes(), b"stable binary")
         self.assertEqual((home / ".dev/bin/thegn").read_bytes(), b"prebuilt dev binary")
+        self.assertEqual((home / ".dev/state/thegn.instance").read_text(), "dev\n")
+        for name in ("thegn-dev", "tg-dev"):
+            self.assertTrue(os.access(home / ".local/bin" / name, os.X_OK))
+        self.assertFalse((home / ".local/bin/thegn").exists())
 
     def test_prebuilt_dev_install_refuses_stable_build_record_destination(self):
         home = self.root / "home"
@@ -198,6 +205,7 @@ class DevLiveTests(unittest.TestCase):
             "dev_state=.dev/state\n"
             "dev_home=.dev/home\n"
             "dev_config=.config/thegn-dev\n"
+            "root_marker=thegn.instance\n"
         )
         stable = home / ".dev/bin/thegn.build.json"
         stable.parent.mkdir(parents=True)
@@ -227,6 +235,7 @@ class DevLiveTests(unittest.TestCase):
             "dev_state=.dev/state\n"
             "dev_home=.dev/home\n"
             "dev_config=.config/thegn-dev\n"
+            "root_marker=thegn.instance\n"
         )
         stable = home / ".dev/bin/.build.lock"
         built = self.root / "built"
@@ -252,6 +261,7 @@ class DevLiveTests(unittest.TestCase):
             "dev_state=.dev/state\n"
             "dev_home=.dev/home\n"
             "dev_config=.config/thegn-dev\n"
+            "root_marker=thegn.instance\n"
         )
         built = self.root / "built"
         built.write_bytes(b"prebuilt dev binary")
@@ -260,6 +270,38 @@ class DevLiveTests(unittest.TestCase):
             with self.assertRaisesRegex(live.Refusal, "matches the stable binary path"):
                 live.install_binary(built, paths, {})
         self.assertFalse(paths["bin"].exists())
+
+    def test_main_routes_validate_stop_and_launch_to_dev_despite_inherited_routing(self):
+        home = self.root / "home"
+        home.mkdir()
+        built = self.root / "built"
+        built.write_bytes(b"prebuilt dev binary")
+        built.chmod(0o755)
+        inherited = {
+            "PATH": os.environ["PATH"], "HOME": "/profile/home", "THEGN_PROFILE": "work",
+            "THEGN_CONFIG_DIR": "/stable/cfg", "THEGN_DIR": "/stable/dir", "THEGN_CHANNEL": "stable",
+            "XDG_STATE_HOME": "/stable/state", "XDG_CONFIG_HOME": "/profile/cfg",
+            "THEGN_SESSION_ID": "", "KEEP_ME": "yes",
+        }
+        validate, stop, execve = MagicMock(), MagicMock(return_value=True), MagicMock()
+        paths = live.dev_paths(home)
+        with patch.object(live, "real_home", return_value=home), patch.object(live, "validate_config", validate), \
+                patch.object(live, "dev_daemons", return_value=[(7, "/old/thegn")]), \
+                patch.object(live.instance_procs, "stop_instance", stop), patch.object(live.os, "execve", new=execve), \
+                patch.dict(live.os.environ, inherited, clear=True):
+            live.main(["--prebuilt", str(built), "--restart-daemon", "--level", "debug"], home=home)
+        seen = {"validate": validate.call_args.args[1], "stop": stop.call_args.args[1], "launch": execve.call_args.args[2]}
+        for what, env in seen.items():
+            for gone in ("THEGN_PROFILE", "XDG_CONFIG_HOME", "THEGN_SESSION_ID"):
+                self.assertNotIn(gone, env, f"{what} inherited {gone}")
+            self.assertEqual(env["HOME"], str(home), what)
+            self.assertEqual(env["XDG_STATE_HOME"], str(paths["state"]), what)
+            self.assertEqual(env["THEGN_CONFIG_DIR"], str(paths["config"]), what)
+            self.assertEqual(env["THEGN_DIR"], str(paths["thegn_dir"]), what)
+            self.assertEqual(env["THEGN_CHANNEL"], "dev", what)
+            self.assertEqual(env["THEGN_INSTANCE"], "dev", what)
+            self.assertEqual(env["THEGN_LOG"], "debug,log=error,tokei=error", what)
+            self.assertEqual(env["KEEP_ME"], "yes", what)
 
     def test_removed_flags_are_refused(self):
         with self.assertRaisesRegex(live.Refusal, "just update stable"):
@@ -305,6 +347,35 @@ class DevLiveTests(unittest.TestCase):
         for name in ("XDG_STATE_HOME", "THEGN_DIR", "THEGN_CONFIG_DIR", "THEGN_CHANNEL", "THEGN_NO_MIGRATE"):
             self.assertEqual(launcher[name], expected[name])
 
+    def test_dev_launchers_start_the_dev_binary_and_keep_foreign_files(self):
+        home = self.root / "ho me"
+        paths = live.dev_paths(home)
+        paths["bin"].parent.mkdir(parents=True)
+        paths["bin"].write_text("#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\"\n")
+        paths["bin"].chmod(0o755)
+        live.install_launchers(home, paths)
+        launcher = home / ".local/bin/thegn-dev"
+        output = subprocess.run([str(launcher), "wt", "a b"], check=True, stdout=subprocess.PIPE, text=True, timeout=30).stdout
+        self.assertEqual(output.splitlines(), [str(paths["bin"]), "--instance", "dev", "wt", "a b"])
+
+        launcher.write_text("#!/bin/sh\necho mine\n")
+        alias = home / ".local/bin/tg-dev"
+        alias.unlink()
+        alias.symlink_to("/nonexistent")
+        live.install_launchers(home, paths)
+        self.assertEqual(launcher.read_text(), "#!/bin/sh\necho mine\n")
+        self.assertTrue(alias.is_symlink())
+
+    def test_mark_root_keeps_an_existing_marker_link(self):
+        state = self.root / "state"
+        live.mark_root(state, "stable")
+        marker = state / "thegn.instance"
+        self.assertEqual(marker.read_text(), "stable\n")
+        marker.unlink()
+        marker.symlink_to("/nonexistent")
+        live.mark_root(state, "stable")
+        self.assertTrue(marker.is_symlink())
+
     def test_dev_daemons_filter_state_and_command(self):
         proc = self.root / "proc"
         state = self.root / "dev-state"
@@ -343,6 +414,41 @@ class DevLiveTests(unittest.TestCase):
                 patch.object(live.shutil, "which", return_value=None):
             with self.assertRaisesRegex(live.Refusal, "--here"):
                 live.main([], home=home)
+
+
+CHANNEL_DEV = re.compile(r"""\bTHEGN_CHANNEL["']?\s*=\s*["']?dev\b""")
+CONFIG_DIR_SET = re.compile(r"""\bTHEGN_CONFIG_DIR["']?\s*=""")
+
+
+def sets_dev_channel_without_config(body: str) -> bool:
+    """True when a recipe body assigns THEGN_CHANNEL=dev (bare or quoted) and never assigns THEGN_CONFIG_DIR.
+
+    Comment lines do not count on either side: a mention of the config dir in a comment sets nothing."""
+    code = "\n".join(line for line in body.splitlines() if not line.lstrip().startswith("#"))
+    return bool(CHANNEL_DEV.search(code)) and not CONFIG_DIR_SET.search(code)
+
+
+class JustfileLintTests(unittest.TestCase):
+    def test_lint_detects_the_usual_channel_and_config_forms(self):
+        for bad in ('THEGN_CHANNEL=dev thegn', 'env THEGN_CHANNEL="dev" thegn', "env THEGN_CHANNEL='dev' thegn",
+                    'exec env "THEGN_CHANNEL=dev" thegn', 'export THEGN_CHANNEL=dev',
+                    'env THEGN_CHANNEL=dev thegn\n# THEGN_CONFIG_DIR is not set here'):
+            self.assertTrue(sets_dev_channel_without_config(bad), bad)
+        for good in ('env THEGN_CHANNEL=dev THEGN_CONFIG_DIR="$cfg" thegn', 'exec env "THEGN_CHANNEL=dev" "THEGN_CONFIG_DIR=$cfg" thegn',
+                     'env THEGN_CHANNEL="dev" THEGN_CONFIG_DIR=/x thegn', 'env THEGN_CHANNEL=stable thegn',
+                     '# THEGN_CHANNEL=dev only in a comment'):
+            self.assertFalse(sets_dev_channel_without_config(good), good)
+
+    def test_no_recipe_sets_the_dev_channel_without_a_config_dir(self):
+        recipe, bodies = None, {}
+        for line in (ROOT / "justfile").read_text().splitlines():
+            if line and not line[0].isspace() and not line.startswith("#"):
+                recipe = line.split(":")[0].split()[0] if ":" in line else None
+                bodies[recipe] = ""
+            elif recipe and line.startswith((" ", "\t")):
+                bodies[recipe] += line + "\n"
+        for name, body in bodies.items():
+            self.assertFalse(sets_dev_channel_without_config(body), f"just {name} sets THEGN_CHANNEL=dev without THEGN_CONFIG_DIR")
 
 
 if __name__ == "__main__":

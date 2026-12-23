@@ -71,6 +71,36 @@ pub(crate) fn skew_policy(required: &[&str], offered: &[String]) -> Skew {
     }
 }
 
+/// The thegn version a remote server must run to offer `feature`.
+///
+/// First release carrying the native-client service features required here.
+/// The current tagged build predates the native-client integration, so using
+/// the package version would recommend a server that still lacks these views.
+pub(crate) const VIEW_FEATURE_SERVER_VERSION: &str = "0.1.0-alpha.184";
+
+pub(crate) fn feature_server_version(_feature: &str) -> &'static str {
+    VIEW_FEATURE_SERVER_VERSION
+}
+
+/// The refusal a frontend shows when a **remote** service lacks any of
+/// `missing` (the required features it did not advertise). A remote server
+/// cannot be fixed by restarting a local daemon, so the message names the
+/// server version to upgrade to instead. `None` when nothing is missing.
+pub(crate) fn remote_feature_refusal(missing: &[String]) -> Option<String> {
+    if missing.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "remote lacks {}; needs thegn >= {}",
+        missing.join(", "),
+        missing
+            .iter()
+            .map(|feature| feature_server_version(feature))
+            .max()
+            .unwrap_or(VIEW_FEATURE_SERVER_VERSION)
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,5 +181,25 @@ mod tests {
                 missing: vec!["a".to_owned()]
             }
         );
+    }
+
+    #[test]
+    fn a_remote_refusal_fits_an_80_column_statusbar_and_names_features_and_minimum() {
+        assert_eq!(remote_feature_refusal(&[]), None);
+        let message = remote_feature_refusal(&[
+            FEATURE_VIEWS_V1.to_owned(),
+            thegn_proto::view::FEATURE_SIDEBAR_V1.to_owned(),
+        ])
+        .expect("missing features are refused");
+        assert!(message.contains("views.v1"), "{message}");
+        assert!(message.contains("sidebar.v1"), "{message}");
+        assert!(
+            message.contains(VIEW_FEATURE_SERVER_VERSION),
+            "{message}"
+        );
+        let visible = crate::seg::take_cols(&message, 78);
+        assert_eq!(visible, message, "statusbar clipped the refusal at 80 columns");
+        assert!(visible.contains("views.v1"), "{visible}");
+        assert!(visible.contains("sidebar.v1"), "{visible}");
     }
 }

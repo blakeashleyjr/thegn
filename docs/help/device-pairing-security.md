@@ -149,10 +149,12 @@ as one byte. The daemon enforces the stored policy's `max_input_bytes`.
 <!-- proof: thegn_core::device_policy::tests::input_over_cap_is_refused and input_at_cap_is_allowed (the 4096 default);
 thegn_svc::control::tests::device_token_input_over_cap_is_403 (uses a stored 512-byte limit, counts Enter, and reports the stored limit) -->
 
-A phone token cannot use gRPC, even over the local Unix socket.
+A phone token is refused over the TCP listener and over the local Unix socket,
+even when local admin is off; it works only from the Iroh peer that redeemed it.
 
-<!-- proof: thegn_svc::control::tests::grpc_refuses_device_credentials_for_tcp_and_matching_unix_peer;
-thegn_svc::control::tests::device_token_is_refused_on_every_grpc_method -->
+<!-- proof: thegn_svc::control::tests::device_token_from_tcp_is_401;
+thegn_svc::control::tests::device_token_from_unix_socket_is_401_even_with_local_admin_off;
+thegn_svc::control::tests::device_token_from_other_iroh_peer_is_401 -->
 
 Device-policy refusals are written to the audit log with the outcome
 `device_policy`. A call refused for insufficient scope is audited as

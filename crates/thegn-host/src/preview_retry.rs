@@ -187,11 +187,13 @@ pub(crate) struct PendingClipboardOob {
 }
 
 impl PendingClipboardOob {
+    /// Returns `true` once the bytes are queued for the writer, not once they
+    /// are delivered; a later abandonment is reported separately.
     pub(crate) fn offer(
         &mut self,
         bytes: Vec<u8>,
         submit: impl FnMut(Vec<u8>) -> Result<(), Vec<u8>>,
-    ) {
+    ) -> bool {
         if bytes.len() > crate::frame_writer::OOB_QUEUE_BYTES {
             self.oversized = Some(bytes.len());
             tracing::warn!(
@@ -199,10 +201,11 @@ impl PendingClipboardOob {
                 bytes = bytes.len(),
                 "dropping oversized host clipboard OSC 52"
             );
-            return;
+            return false;
         }
         self.pending = Some(bytes);
         self.retry(submit);
+        true
     }
 
     pub(crate) fn retry(&mut self, mut submit: impl FnMut(Vec<u8>) -> Result<(), Vec<u8>>) {

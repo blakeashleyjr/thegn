@@ -9,9 +9,9 @@
 //!
 //! Precedence, first match wins:
 //!
-//! 1. an explicit remote origin (`--connect <origin>`, else `THEGN_CONNECT`):
-//!    the frontend is a thin client of that daemon, with its token. Nothing in
-//!    the frontend branches on "remote" after this point; it is another
+//! 1. an explicit remote selection (see [`resolve_connect`]): the frontend is a
+//!    thin client of that daemon, with its token. Nothing in the frontend
+//!    branches on "remote" after this point; it is another
 //!    [`ControlHandle`](super::ControlHandle) over the same calls.
 //! 2. **a command-line caller** ([`Caller::Cli`]): the live service the caller
 //!    found (the socket `THEGN_CONTROL_SOCKET` names, else the daemon's) —
@@ -24,6 +24,21 @@
 //! A remote origin wins over everything because it is an explicit request for
 //! this invocation, while the config key describes the machine's default. A
 //! token without an origin is ignored rather than guessed at.
+//!
+//! The remote selection itself is parsed once ([`resolve_connect`]), first match
+//! wins:
+//!
+//! 1. `--connect <origin|peer:NAME>`;
+//! 2. `THEGN_CONNECT` (same grammar);
+//! 3. the legacy alias `THEGN_CONTROL_ADDR` + `THEGN_CONTROL_TOKEN` (a TCP
+//!    socket address with its bearer token).
+//!
+//! An origin (`http(s)://host[:port]` or `host:port`) takes its token from
+//! `THEGN_CONNECT_TOKEN` / `THEGN_CONNECT_TOKEN_FILE`. `peer:NAME` names a
+//! direct Iroh profile saved by `thegn pair direct redeem NAME`, which carries
+//! its own endpoint and token reference. The terminal UI resolves this once per
+//! process and both its panes and its view stream read that one answer, so
+//! they can never talk to different services.
 
 use thegn_svc::control::client::ControlAddr;
 
@@ -46,14 +61,8 @@ pub(crate) struct SelectInputs {
     pub caller: Caller,
     /// `[daemon] enabled`.
     pub daemon_enabled: bool,
-    /// The `--connect` flag.
-    pub connect_flag: Option<String>,
-    /// `THEGN_CONNECT`.
-    pub connect_env: Option<String>,
-    /// The credential for a remote origin, already read from wherever it lives
-    /// (a flag is a poor place for a secret; the caller reads an env var or a
-    /// file).
-    pub token: Option<String>,
+    /// The parsed remote selection ([`resolve_connect`]), if any.
+    pub remote: Option<ControlAddr>,
     /// A service this caller already found alive and verified: the socket
     /// `THEGN_CONTROL_SOCKET` names, else the local daemon's. Only a
     /// [`Caller::Cli`] consults it.
@@ -75,6 +84,78 @@ pub(crate) enum TransportChoice {
     Existing(ControlAddr),
 }
 
+/// The raw remote-selection inputs, read by the caller from the flag and the
+/// environment. Credentials are read lazily by [`resolve_connect`]'s callers.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ConnectInputs {
+    /// The `--connect` flag.
+    pub connect_flag: Option<String>,
+    /// `THEGN_CONNECT`.
+    pub connect_env: Option<String>,
+    /// The `THEGN_CONTROL_ADDR` + `THEGN_CONTROL_TOKEN` alias, when both are set.
+    pub alias: Option<ControlAddr>,
+}
+
+/// Which remote the inputs name, before any credential is read.
+#[derive(Debug, Clone)]
+pub(crate) enum ConnectTarget {
+    /// An origin or socket address that takes the `THEGN_CONNECT_TOKEN` token.
+    Origin(String),
+    /// `peer:NAME`: a saved direct Iroh profile.
+    Peer(String),
+    /// The legacy `THEGN_CONTROL_ADDR` alias, already complete.
+    Alias(ControlAddr),
+}
+
+/// The prefix that selects a saved direct peer profile.
+pub(crate) const PEER_PREFIX: &str = "peer:";
+
+/// Which remote, if any, the inputs select. Pure: no credential is read.
+pub(crate) fn connect_target(inputs: &ConnectInputs) -> Result<Option<ConnectTarget>, SelectError> {
+    let chosen = [&inputs.connect_flag, &inputs.connect_env]
+        .into_iter()
+        .flatten()
+        .map(|origin| origin.trim())
+        .find(|origin| !origin.is_empty());
+    let Some(chosen) = chosen else {
+        return Ok(inputs.alias.clone().map(ConnectTarget::Alias));
+    };
+    match chosen.strip_prefix(PEER_PREFIX) {
+        Some(name) if is_peer_name(name) => Ok(Some(ConnectTarget::Peer(name.to_owned()))),
+        Some(name) => Err(SelectError::BadPeer(name.to_owned())),
+        None => Ok(Some(ConnectTarget::Origin(chosen.to_owned()))),
+    }
+}
+
+/// Resolve the remote selection to one address. `token` is asked only for an
+/// origin; `peer` only for `peer:NAME` (it reads the saved profile and its
+/// credential, so the caller runs this off the UI loop).
+pub(crate) fn resolve_connect(
+    inputs: &ConnectInputs,
+    token: impl FnOnce() -> Option<String>,
+    peer: impl FnOnce(&str) -> Result<ControlAddr, SelectError>,
+) -> Result<Option<ControlAddr>, SelectError> {
+    match connect_target(inputs)? {
+        None => Ok(None),
+        Some(ConnectTarget::Alias(addr)) => Ok(Some(addr)),
+        Some(ConnectTarget::Peer(name)) => peer(&name).map(Some),
+        Some(ConnectTarget::Origin(origin)) => {
+            let token = token()
+                .as_deref()
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(str::to_owned)
+                .ok_or(SelectError::MissingToken)?;
+            remote_addr(&origin, &token).map(Some)
+        }
+    }
+}
+
+/// A profile name as `thegn pair direct redeem` accepts it.
+pub(crate) fn is_peer_name(name: &str) -> bool {
+    crate::cmd::pair::is_valid_profile_name(name)
+}
+
 /// Why no transport could be chosen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SelectError {
@@ -82,6 +163,14 @@ pub(crate) enum SelectError {
     MissingToken,
     /// The origin is not `http(s)://host[:port]` or `host:port`.
     BadOrigin(String),
+    /// `peer:NAME` with a name no profile can have.
+    BadPeer(String),
+    /// `peer:NAME` could not be turned into an address: no such profile, a
+    /// profile whose token reference is not keyring- or file-backed, or a
+    /// credential that does not resolve.
+    Peer { name: String, reason: String },
+    /// `peer:NAME` in a build without the Iroh transport.
+    PeerUnsupported(String),
     /// A command-line caller found no running service, and must not make one.
     NoService,
 }
@@ -94,7 +183,19 @@ impl std::fmt::Display for SelectError {
             ),
             Self::BadOrigin(origin) => write!(
                 f,
-                "cannot connect to {origin:?}: expected http://host:port, https://host or host:port"
+                "cannot connect to {origin:?}: expected http://host:port, https://host, host:port or peer:NAME"
+            ),
+            Self::BadPeer(name) => write!(
+                f,
+                "cannot connect to peer {name:?}: a peer name is 1–64 ASCII letters, digits, '-' or '_' (see `thegn pair direct redeem`)"
+            ),
+            Self::Peer { name, reason } => write!(
+                f,
+                "cannot connect to peer {name:?}: {reason} (re-pair with `thegn pair direct redeem {name}`)"
+            ),
+            Self::PeerUnsupported(name) => write!(
+                f,
+                "cannot connect to peer {name:?}: this thegn was built without the Iroh transport (build with `--features iroh`)"
             ),
             Self::NoService => f.write_str(
                 "no thegn service is running to talk to — start the pane daemon with `thegn serve` \
@@ -109,19 +210,8 @@ impl std::error::Error for SelectError {}
 
 /// Decide the transport. See the module docs for the precedence.
 pub(crate) fn select_transport(inputs: &SelectInputs) -> Result<TransportChoice, SelectError> {
-    let origin = [&inputs.connect_flag, &inputs.connect_env]
-        .into_iter()
-        .flatten()
-        .map(|origin| origin.trim())
-        .find(|origin| !origin.is_empty());
-    if let Some(origin) = origin {
-        let token = inputs
-            .token
-            .as_deref()
-            .map(str::trim)
-            .filter(|token| !token.is_empty())
-            .ok_or(SelectError::MissingToken)?;
-        return remote_addr(origin, token).map(TransportChoice::Remote);
+    if let Some(remote) = &inputs.remote {
+        return Ok(TransportChoice::Remote(remote.clone()));
     }
     match inputs.caller {
         Caller::Cli => inputs

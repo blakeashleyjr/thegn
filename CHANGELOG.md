@@ -10,6 +10,7 @@ All notable changes to **thegn** are documented here. The format follows
 ### Fixed
 
 - Model proxy returns the upstream 4xx and message when every lane rejects a request, and a 503 listing each lane's reason with `Retry-After` otherwise; malformed JSON is rejected with 400.
+- The server image now takes ownership of a fresh, root-owned `/data` volume before it drops to uid 1000, so a first `fly deploy` onto a new volume can write its state.
 
 ## [0.1.0-alpha.183] — 2026-12-19
 

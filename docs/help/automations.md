@@ -211,6 +211,8 @@ stays `review`; inspect `thegn automations list` for the cap note.
   claim refuses a duplicate stage dispatch.
 - `lead.wake`: wake the Lead with a bounded, delimited block describing the
   event. The prompt template may not reference `{message}`.
+  With no Lead tab open it runs one headless turn; a wake that arrives while
+  another is running, in any thegn process, fails as already running.
 - `autopilot.run`: run `[autopilot]` for the matched issue (`issue_matched`
   only). Config rules only (a Lead-authored rule naming it is refused), capped
   at `review`. Enabling `[autopilot]` for a repo synthesizes an

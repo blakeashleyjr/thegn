@@ -779,16 +779,30 @@ name = \"worker\"
     }
 
     #[test]
-    fn schema_leaf_walker_keeps_recursive_condition_keys_without_unbounded_descent() {
-        let schema = schemars::schema_for!(crate::config::Config);
-        let root = serde_json::to_value(&schema).expect("schema serializes");
+    fn schema_leaf_walker_keeps_recursive_keys_without_unbounded_descent() {
+        // A self-referential table (`Rule.all: Vec<Rule>`, `Rule.not: Rule`),
+        // shaped like schemars output for a recursive config type.
+        let root = serde_json::json!({
+            "type": "object",
+            "properties": { "when": { "$ref": "#/$defs/Rule" } },
+            "$defs": {
+                "Rule": {
+                    "type": "object",
+                    "properties": {
+                        "label": { "type": "string" },
+                        "all": { "type": "array", "items": { "$ref": "#/$defs/Rule" } },
+                        "not": { "$ref": "#/$defs/Rule" },
+                    },
+                },
+            },
+        });
         let defs = root
             .get("$defs")
             .and_then(Value::as_object)
             .expect("schema definitions");
         let mut keys = BTreeSet::new();
         schema_leaf_names(defs, &root, &mut keys);
-        for key in ["when", "all", "any", "not"] {
+        for key in ["label", "all", "not"] {
             assert!(keys.contains(key), "recursive schema key {key:?} was lost");
         }
     }

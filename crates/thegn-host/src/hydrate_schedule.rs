@@ -41,6 +41,7 @@ pub(crate) fn usage_config_changed(
         || old.poll_interval_secs != new.poll_interval_secs
         || old.providers != new.providers
         || old.profile_roots != new.profile_roots
+        || old.codex_homes != new.codex_homes
         || old.accounts != new.accounts
         || alerts_changed
 }
