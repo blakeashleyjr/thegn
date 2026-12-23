@@ -28,6 +28,11 @@ workspace = true
 # `platform::IrohTransport`: the control API over an Iroh QUIC connection
 # (dialed by endpoint id, direct or through the invitation's relay). Native
 # only: the dependency is target-gated, so enabling it on wasm32 links nothing.
+iroh = ["dep:iroh", "thegn-svc/iroh"]
+[features]
+# `platform::IrohTransport`: the control API over an Iroh QUIC connection
+# (dialed by endpoint id, direct or through the invitation's relay). Native
+# only: the dependency is target-gated, so enabling it on wasm32 links nothing.
 # It also gates `invitation` (v1/v2 invitation parsing), which needs `url`.
 iroh = ["dep:iroh", "dep:url", "thegn-svc/iroh"]
 # Test-only: lets `IrohTransport::trust_test_relay` accept the self-signed
