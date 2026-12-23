@@ -95,9 +95,11 @@ pub const DEFAULT_CHECKOUT_ROOT: &str = "/vercel/sandbox/.thegn/jobs";
 /// Prefix of the job-spec alias a `runner:` selects (`vercel-<project>`).
 pub const ALIAS_PREFIX: &str = "vercel-";
 
+// policy: jobs.attempt_deadline_secs
 /// Longest wall clock an attempt may run; the route's deadline is clamped to it.
 pub const DEFAULT_ATTEMPT_DEADLINE: Duration = Duration::from_secs(30 * 60);
 
+// policy: jobs.transfer_budget_secs
 /// Default budget for moving the snapshot into the sandbox. Separate from the
 /// build deadline: a slow transfer never shortens the build.
 pub const DEFAULT_TRANSFER_BUDGET: Duration = Duration::from_secs(15 * 60);
@@ -881,6 +883,15 @@ impl Default for AttemptOptions {
 }
 
 impl AttemptOptions {
+    /// The defaults with the configured attempt deadline and transfer budget.
+    pub fn with_budgets(deadline: Duration, transfer_budget: Duration) -> Self {
+        Self {
+            deadline,
+            transfer_budget,
+            ..Self::default()
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(!self.deadline.is_zero(), "attempt deadline must be nonzero");
         ensure!(
@@ -1032,15 +1043,25 @@ impl VercelSelectedRunner {
         snapshot: Box<dyn SnapshotSource>,
         handle: tokio::runtime::Handle,
     ) -> Result<Self> {
-        let store = AttemptStore::for_project(binding.project());
-        Self::with_options(
+        Self::new_with_options(
             provider,
             binding,
-            store,
             snapshot,
             handle,
             AttemptOptions::default(),
         )
+    }
+
+    /// [`new`](Self::new) with explicit options, in the project's own ledger.
+    pub fn new_with_options(
+        provider: VercelProvider,
+        binding: JobBinding,
+        snapshot: Box<dyn SnapshotSource>,
+        handle: tokio::runtime::Handle,
+        options: AttemptOptions,
+    ) -> Result<Self> {
+        let store = AttemptStore::for_project(binding.project());
+        Self::with_options(provider, binding, store, snapshot, handle, options)
     }
 
     /// [`new`](Self::new) with an explicit ledger directory and options.
@@ -1068,6 +1089,11 @@ impl VercelSelectedRunner {
     /// The job-spec alias this runner answers to.
     pub fn alias(&self) -> &str {
         &self.alias
+    }
+
+    /// The execution parameters every attempt of this runner uses.
+    pub fn options(&self) -> &AttemptOptions {
+        &self.options
     }
 
     /// The durable ledger, readable after the process is gone.
@@ -2231,6 +2257,31 @@ impl SelectedRunner for VercelSelectedRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_config_mirrors_the_vercel_ceiling_slack_and_default_budgets() {
+        use thegn_core::config_jobs as jobs;
+        let secs = Duration::from_secs;
+        assert_eq!(
+            PLAN_MAX_SANDBOX_TIMEOUT,
+            secs(jobs::VERCEL_SESSION_CEILING_SECS)
+        );
+        assert_eq!(SANDBOX_SLACK, secs(jobs::VERCEL_SANDBOX_SLACK_SECS));
+        let options = AttemptOptions::with_budgets(
+            secs(jobs::DEFAULT_ATTEMPT_DEADLINE_SECS),
+            secs(jobs::DEFAULT_TRANSFER_BUDGET_SECS),
+        );
+        assert_eq!(options.deadline, DEFAULT_ATTEMPT_DEADLINE);
+        assert_eq!(options.transfer_budget, DEFAULT_TRANSFER_BUDGET);
+        assert_eq!(
+            options.deadline,
+            crate::sprites::job::DEFAULT_ATTEMPT_DEADLINE
+        );
+        assert_eq!(
+            options.transfer_budget,
+            crate::sprites::job::DEFAULT_TRANSFER_BUDGET
+        );
+    }
 
     #[test]
     fn the_launcher_scrubs_the_environment_and_marks_its_own_failures() {

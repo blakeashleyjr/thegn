@@ -24,6 +24,8 @@
 # explicit reviewed file choice, never an ambient launcher switch.
 # jobs.admission_timeout_secs — owner policy for how long a routed build waits on its
 # runner; a reviewed file choice, never an ambient launcher switch.
+# jobs.{attempt_deadline,transfer_budget}_secs — owner policy bounding what one
+# provider job may spend; a reviewed file choice, never an ambient launcher switch.
 # sidebar.emphasize — a per-user visual preference, not an ambient launcher override.
 # mcp.serve.allowed_envs — owner policy limiting where MCP-launched work may
 # run; a reviewed file choice, never an ambient launcher switch.
@@ -261,7 +263,9 @@ issues.provider
 issues.providers
 issues.ttl_secs
 jobs.admission_timeout_secs
+jobs.attempt_deadline_secs
 jobs.runner
+jobs.transfer_budget_secs
 keymap_preset
 lead.account
 lead.agent

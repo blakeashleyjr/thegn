@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, EnvConfig, EnvProviderKind};
+use crate::config::{Config, EnvConfig, EnvProviderConfig, EnvProviderKind};
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
@@ -18,6 +18,16 @@ pub struct JobsConfig {
     /// Seconds a routed job waits for the runner to admit it before failing
     /// closed (a runner that is transiently unavailable). 0 = do not wait.
     pub admission_timeout_secs: u64,
+    /// Longest wall clock one Sprites or Vercel job attempt may run, in seconds
+    /// (floor 60). A ceiling: a job's own `--deadline` is clamped to it. A
+    /// nonzero `[env.<name>.provider] job_attempt_deadline_secs` wins.
+    #[schemars(range(min = 60, max = "crate::time_policy::MAX_DURATION_SECS"))]
+    pub attempt_deadline_secs: u64,
+    /// Budget for moving a job's snapshot onto a Sprites or Vercel runner, in
+    /// seconds (floor 30). It never counts against the attempt deadline. A
+    /// nonzero `[env.<name>.provider] job_transfer_budget_secs` wins.
+    #[schemars(range(min = 30, max = "crate::time_policy::MAX_DURATION_SECS"))]
+    pub transfer_budget_secs: u64,
 }
 
 impl Default for JobsConfig {
@@ -25,6 +35,8 @@ impl Default for JobsConfig {
         Self {
             runner: String::new(),
             admission_timeout_secs: DEFAULT_ADMISSION_TIMEOUT_SECS,
+            attempt_deadline_secs: DEFAULT_ATTEMPT_DEADLINE_SECS,
+            transfer_budget_secs: DEFAULT_TRANSFER_BUDGET_SECS,
         }
     }
 }
@@ -32,29 +44,149 @@ impl Default for JobsConfig {
 /// Default bound on the admission wait of a routed job.
 pub const DEFAULT_ADMISSION_TIMEOUT_SECS: u64 = 30;
 
+// policy: jobs.attempt_deadline_secs
+/// Default ceiling on one provider job attempt.
+pub const DEFAULT_ATTEMPT_DEADLINE_SECS: u64 = 30 * 60;
+
+// policy: jobs.transfer_budget_secs
+/// Default budget for moving a job's snapshot onto the runner.
+pub const DEFAULT_TRANSFER_BUDGET_SECS: u64 = 15 * 60;
+
+/// Smallest attempt deadline `config validate` accepts.
+pub const MIN_ATTEMPT_DEADLINE_SECS: u64 = 60;
+
+/// Smallest transfer budget `config validate` accepts.
+pub const MIN_TRANSFER_BUDGET_SECS: u64 = 30;
+
+/// Vercel's longest documented paid-plan sandbox session. The Vercel job runner
+/// holds the same ceiling and refuses an attempt that does not fit it.
+pub const VERCEL_SESSION_CEILING_SECS: u64 = 5 * 60 * 60;
+
+/// Teardown room the Vercel job runner adds to the deadline and transfer budget.
+pub const VERCEL_SANDBOX_SLACK_SECS: u64 = 5 * 60;
+
 impl JobsConfig {
+    /// The (attempt deadline, transfer budget) in seconds that a provider env's
+    /// job runner uses: a nonzero per-env value wins, else the `[jobs]` value.
+    pub fn attempt_budgets_secs(&self, pc: &EnvProviderConfig) -> (u64, u64) {
+        let pick = |own: u64, inherited: u64| if own == 0 { inherited } else { own };
+        (
+            pick(pc.job_attempt_deadline_secs, self.attempt_deadline_secs),
+            pick(pc.job_transfer_budget_secs, self.transfer_budget_secs),
+        )
+    }
+
     /// Semantic checks: a selected runner must be a configured Sprites, Vercel,
-    /// or SSH env, so a typo fails at `config validate` and not at the first job.
+    /// or SSH env, so a typo fails at `config validate` and not at the first job;
+    /// and the attempt budgets must respect their floors and the vendor ceiling.
     pub fn validate(&self, prefix: &str, cfg: &Config) -> Vec<String> {
-        let name = self.runner.trim();
-        if name.is_empty() {
-            return Vec::new();
+        let mut errs = validate_runner(&self.runner, prefix, cfg);
+        errs.extend(self.validate_budgets(prefix, cfg));
+        errs
+    }
+
+    fn validate_budgets(&self, prefix: &str, cfg: &Config) -> Vec<String> {
+        let mut errs = Vec::new();
+        let mut floor = |key: String, value: u64, min: u64| {
+            if value < min {
+                errs.push(format!("{key}: {value} is below the {min}-second floor"));
+            }
+        };
+        floor(
+            format!("{prefix}.attempt_deadline_secs"),
+            self.attempt_deadline_secs,
+            MIN_ATTEMPT_DEADLINE_SECS,
+        );
+        floor(
+            format!("{prefix}.transfer_budget_secs"),
+            self.transfer_budget_secs,
+            MIN_TRANSFER_BUDGET_SECS,
+        );
+        for (name, env) in &cfg.env {
+            // 0 = inherit, so only a set override has a floor.
+            let pc = &env.provider;
+            if pc.job_attempt_deadline_secs != 0 {
+                floor(
+                    format!("env.{name}.provider.job_attempt_deadline_secs"),
+                    pc.job_attempt_deadline_secs,
+                    MIN_ATTEMPT_DEADLINE_SECS,
+                );
+            }
+            if pc.job_transfer_budget_secs != 0 {
+                floor(
+                    format!("env.{name}.provider.job_transfer_budget_secs"),
+                    pc.job_transfer_budget_secs,
+                    MIN_TRANSFER_BUDGET_SECS,
+                );
+            }
         }
-        let key = format!("{prefix}.runner");
-        match cfg.env.get(name) {
-            None => vec![format!("{key}: no [env.{name}] is configured")],
-            Some(env) if usable_ssh_target(cfg, name, env) => Vec::new(),
-            Some(env) if env.placement == crate::config::PlacementMode::Ssh => vec![format!(
-                "{key}: [env.{name}] is an SSH placement without a usable SSH host"
-            )],
-            Some(env) => match EnvProviderKind::of(&env.provider.provider) {
-                EnvProviderKind::Sprites | EnvProviderKind::Vercel => Vec::new(),
-                _ => vec![format!(
-                    "{key}: [env.{name}] must use provider \"sprites\" or \"vercel\", \
+        errs.extend(
+            cfg.env
+                .iter()
+                .filter(|(name, env)| self.is_job_env(name, env, cfg))
+                .filter_map(|(name, env)| self.vercel_ceiling_error(name, env)),
+        );
+        errs
+    }
+
+    /// Whether the config makes this env a job runner: a global or per-project
+    /// `runner` names it, or it sets a job budget of its own. An env used only
+    /// for interactive work may keep a `max_lifetime_secs` no job would fit; the
+    /// runner still refuses such a job at submit.
+    fn is_job_env(&self, name: &str, env: &EnvConfig, cfg: &Config) -> bool {
+        self.runner.trim() == name
+            || env.provider.job_attempt_deadline_secs != 0
+            || env.provider.job_transfer_budget_secs != 0
+            || cfg
+                .workspace
+                .values()
+                .any(|ws| ws.jobs.runner.as_deref().map(str::trim) == Some(name))
+    }
+
+    /// A Vercel sandbox lives for transfer + deadline + teardown and is never
+    /// extended, so the three must fit the session ceiling.
+    fn vercel_ceiling_error(&self, name: &str, env: &EnvConfig) -> Option<String> {
+        let pc = &env.provider;
+        if EnvProviderKind::of(&pc.provider) != EnvProviderKind::Vercel {
+            return None;
+        }
+        let (deadline, transfer) = self.attempt_budgets_secs(pc);
+        let ceiling = match pc.max_lifetime_secs {
+            0 => VERCEL_SESSION_CEILING_SECS,
+            lifetime => lifetime.min(VERCEL_SESSION_CEILING_SECS),
+        };
+        let needed = deadline
+            .saturating_add(transfer)
+            .saturating_add(VERCEL_SANDBOX_SLACK_SECS);
+        (needed > ceiling).then(|| {
+            format!(
+                "env.{name}.provider: job attempt deadline {deadline}s + transfer budget \
+                 {transfer}s + {VERCEL_SANDBOX_SLACK_SECS}s teardown exceeds the Vercel session \
+                 ceiling of {ceiling}s"
+            )
+        })
+    }
+}
+
+fn validate_runner(runner: &str, prefix: &str, cfg: &Config) -> Vec<String> {
+    let name = runner.trim();
+    if name.is_empty() {
+        return Vec::new();
+    }
+    let key = format!("{prefix}.runner");
+    match cfg.env.get(name) {
+        None => vec![format!("{key}: no [env.{name}] is configured")],
+        Some(env) if usable_ssh_target(cfg, name, env) => Vec::new(),
+        Some(env) if env.placement == crate::config::PlacementMode::Ssh => vec![format!(
+            "{key}: [env.{name}] is an SSH placement without a usable SSH host"
+        )],
+        Some(env) => match EnvProviderKind::of(&env.provider.provider) {
+            EnvProviderKind::Sprites | EnvProviderKind::Vercel => Vec::new(),
+            _ => vec![format!(
+                "{key}: [env.{name}] must use provider \"sprites\" or \"vercel\", \
                      or be an SSH placement with a host"
-                )],
-            },
-        }
+            )],
+        },
     }
 }
 
@@ -120,11 +252,7 @@ impl JobsOverlay {
     /// Semantic checks, same rule as the global key for `runner`; `route` must
     /// be `"off"` or `"auto"`.
     pub fn validate(&self, prefix: &str, cfg: &Config) -> Vec<String> {
-        let mut errs = JobsConfig {
-            runner: self.runner.clone().unwrap_or_default(),
-            ..JobsConfig::default()
-        }
-        .validate(prefix, cfg);
+        let mut errs = validate_runner(self.runner.as_deref().unwrap_or_default(), prefix, cfg);
         if let Some(route) = self.route.as_deref()
             && RouteMode::parse(route).is_none()
         {
@@ -333,5 +461,141 @@ mod tests {
         assert!(parsed.runner.is_empty());
         let empty: JobsConfig = toml::from_str("").unwrap();
         assert_eq!(empty.admission_timeout_secs, 30);
+    }
+
+    #[test]
+    fn jobs_budget_defaults_are_30_and_15_minutes() {
+        let jobs = JobsConfig::default();
+        assert_eq!(jobs.attempt_deadline_secs, 1800);
+        assert_eq!(jobs.transfer_budget_secs, 900);
+        let empty: JobsConfig = toml::from_str("").unwrap();
+        assert_eq!(
+            empty.attempt_budgets_secs(&EnvProviderConfig::default()),
+            (1800, 900)
+        );
+    }
+
+    #[test]
+    fn env_provider_job_budget_overrides_jobs_defaults() {
+        let cfg: Config = toml::from_str(
+            "[jobs]\nattempt_deadline_secs = 1200\n\
+             [env.a.provider]\nprovider = \"sprites\"\njob_attempt_deadline_secs = 600\n\
+             [env.b.provider]\nprovider = \"vercel\"\n\
+             [env.c.provider]\nprovider = \"vercel\"\njob_transfer_budget_secs = 120\n",
+        )
+        .unwrap();
+        let budgets = |name: &str| cfg.jobs.attempt_budgets_secs(&cfg.env[name].provider);
+        assert_eq!(budgets("a"), (600, 900));
+        assert_eq!(budgets("b"), (1200, 900));
+        assert_eq!(budgets("c"), (1200, 120));
+    }
+
+    #[test]
+    fn jobs_budget_below_floor_is_refused() {
+        let has = |body: &str, want: &str| {
+            let errs = crate::config::validate_str(body);
+            assert_eq!(
+                errs.iter().filter(|error| error.contains(want)).count(),
+                1,
+                "{want}: {errs:?}"
+            );
+        };
+        has(
+            "[jobs]\nattempt_deadline_secs = 10\n",
+            "jobs.attempt_deadline_secs: 10 is below the 60-second floor",
+        );
+        has(
+            "[jobs]\ntransfer_budget_secs = 0\n",
+            "jobs.transfer_budget_secs: 0 is below the 30-second floor",
+        );
+        let env = "[env.ci]\nplacement = \"provider\"\n[env.ci.provider]\nprovider = \"sprites\"\n";
+        has(
+            &format!("{env}job_attempt_deadline_secs = 59\n"),
+            "env.ci.provider.job_attempt_deadline_secs: 59 is below the 60-second floor",
+        );
+        has(
+            &format!("{env}job_transfer_budget_secs = 29\n"),
+            "env.ci.provider.job_transfer_budget_secs: 29 is below the 30-second floor",
+        );
+        let ok = crate::config::validate_str(&format!(
+            "[jobs]\nattempt_deadline_secs = 60\ntransfer_budget_secs = 30\n\
+             {env}job_attempt_deadline_secs = 0\njob_transfer_budget_secs = 30\n"
+        ));
+        assert!(ok.is_empty(), "{ok:?}");
+    }
+
+    #[test]
+    fn a_bad_runner_does_not_hide_a_bad_budget() {
+        let jobs = JobsConfig {
+            runner: "nope".into(),
+            attempt_deadline_secs: 1,
+            ..JobsConfig::default()
+        };
+        let errs = jobs.validate("jobs", &Config::default());
+        assert_eq!(errs.len(), 2, "{errs:?}");
+        assert!(errs[0].contains("no [env.nope]"), "{errs:?}");
+        assert!(errs[1].contains("60-second floor"), "{errs:?}");
+    }
+
+    #[test]
+    fn vercel_job_budget_over_session_ceiling_is_refused() {
+        let ceiling_errs = |cfg: &Config| -> Vec<String> { cfg.jobs.validate("jobs", cfg) };
+        let mut cfg = Config::default();
+        cfg.env.insert("vx".into(), env("vercel"));
+        cfg.jobs.runner = "vx".into();
+        assert!(ceiling_errs(&cfg).is_empty(), "the defaults fit five hours");
+
+        let provider = |cfg: &mut Config, deadline, lifetime| {
+            let pc = &mut cfg.env.get_mut("vx").unwrap().provider;
+            pc.job_attempt_deadline_secs = deadline;
+            pc.max_lifetime_secs = lifetime;
+        };
+        provider(&mut cfg, 18_000, 0);
+        assert_eq!(
+            ceiling_errs(&cfg),
+            [
+                "env.vx.provider: job attempt deadline 18000s + transfer budget 900s + 300s \
+              teardown exceeds the Vercel session ceiling of 18000s"
+            ]
+        );
+        // Exactly the ceiling fits; one second more does not. A lifetime above
+        // the plan maximum does not raise it.
+        provider(&mut cfg, 16_800, 86_400);
+        assert!(ceiling_errs(&cfg).is_empty());
+        provider(&mut cfg, 16_801, 86_400);
+        assert_eq!(ceiling_errs(&cfg).len(), 1);
+        // A shorter lifetime lowers it, even for the default budgets.
+        provider(&mut cfg, 0, 1800);
+        let errs = ceiling_errs(&cfg);
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].ends_with("session ceiling of 1800s"), "{errs:?}");
+        // Overflow saturates into a refusal.
+        provider(&mut cfg, u64::MAX, 0);
+        assert_eq!(ceiling_errs(&cfg).len(), 1);
+    }
+
+    #[test]
+    fn the_vercel_ceiling_binds_only_envs_that_run_jobs() {
+        let mut cfg = Config::default();
+        let mut hobby = env("vercel");
+        hobby.provider.max_lifetime_secs = 2700;
+        cfg.env.insert("vx".into(), hobby);
+        // An interactive-only env capped at 45 minutes was valid before the
+        // budgets existed and stays valid.
+        assert!(cfg.jobs.validate("jobs", &cfg).is_empty());
+        // A project binding makes it a job env, reported once.
+        let mut ws = crate::config::WorkspaceConfig::default();
+        ws.jobs.runner = Some(" vx ".into());
+        cfg.workspace.insert("demo".into(), ws);
+        assert_eq!(cfg.jobs.validate("jobs", &cfg).len(), 1);
+        assert!(
+            cfg.workspace["demo"]
+                .jobs
+                .validate("project.demo.jobs", &cfg)
+                .is_empty()
+        );
+        // The same budgets are fine on a Sprite, which has no session ceiling.
+        cfg.env.get_mut("vx").unwrap().provider.provider = "sprites".into();
+        assert!(cfg.jobs.validate("jobs", &cfg).is_empty());
     }
 }

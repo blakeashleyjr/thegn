@@ -299,6 +299,17 @@ The SSH runner uses the builder's shared queue with `max_heavy = 1`.
 routed job waits for an unavailable runner to admit it; after that it fails
 closed and names `THEGN_JOB_LOCAL=1` as the explicit local escape.
 
+`[jobs] attempt_deadline_secs` (default 1800, floor 60) is the longest one
+Sprites or Vercel job attempt may run, and `[jobs] transfer_budget_secs`
+(default 900, floor 30) is the separate time allowed to upload its snapshot.
+`job_attempt_deadline_secs` and `job_transfer_budget_secs` in
+`[env.<name>.provider]` override them for one env (`0` inherits). The deadline
+is a ceiling on `thegn job run --deadline`, whose own default stays 1800
+seconds, so a longer job needs both. On Vercel the deadline, the transfer budget
+and 300 seconds of teardown must fit the 5-hour session limit and the env's
+`max_lifetime_secs`; `thegn config validate` refuses a job runner env where they
+do not.
+
 A project can bind its own runner in your own config:
 `[project.<slug>.jobs] runner = "<env name>"` (the legacy `[workspace.<slug>.jobs]`
 spelling works too). It wins over `[jobs] runner` for that project only, so two

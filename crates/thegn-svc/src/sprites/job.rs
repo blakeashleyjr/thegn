@@ -117,10 +117,12 @@ pub const DEFAULT_CHECKOUT_ROOT: &str = "/workspace/.thegn/jobs";
 /// Prefix of the job-spec alias a `runner:` selects (`sprites-<sprite>`).
 pub const ALIAS_PREFIX: &str = "sprites-";
 
+// policy: jobs.attempt_deadline_secs
 /// Longest wall clock an attempt may run, and the default when the route
 /// forwards none shorter. The route's deadline is clamped to this.
 pub const DEFAULT_ATTEMPT_DEADLINE: Duration = Duration::from_secs(30 * 60);
 
+// policy: jobs.transfer_budget_secs
 /// Default budget for moving the snapshot onto the sprite. Separate from the
 /// build deadline: a slow transfer never shortens the build.
 pub const DEFAULT_TRANSFER_BUDGET: Duration = Duration::from_secs(15 * 60);
@@ -1621,6 +1623,15 @@ impl Default for AttemptOptions {
 }
 
 impl AttemptOptions {
+    /// The defaults with the configured attempt deadline and transfer budget.
+    pub fn with_budgets(deadline: Duration, transfer_budget: Duration) -> Self {
+        Self {
+            deadline,
+            transfer_budget,
+            ..Self::default()
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(!self.deadline.is_zero(), "attempt deadline must be nonzero");
         ensure!(
@@ -2131,15 +2142,25 @@ impl SpritesSelectedRunner {
         snapshot: Box<dyn SnapshotSource>,
         handle: tokio::runtime::Handle,
     ) -> Result<Self> {
-        let store = AttemptStore::for_project(binding.project());
-        Self::with_options(
+        Self::new_with_options(
             provider,
             binding,
-            store,
             snapshot,
             handle,
             AttemptOptions::default(),
         )
+    }
+
+    /// [`new`](Self::new) with explicit options, in the project's own ledger.
+    pub fn new_with_options(
+        provider: SpritesProvider,
+        binding: ProjectBinding,
+        snapshot: Box<dyn SnapshotSource>,
+        handle: tokio::runtime::Handle,
+        options: AttemptOptions,
+    ) -> Result<Self> {
+        let store = AttemptStore::for_project(binding.project());
+        Self::with_options(provider, binding, store, snapshot, handle, options)
     }
 
     /// [`new`](Self::new) with an explicit ledger directory and options.
@@ -2167,6 +2188,11 @@ impl SpritesSelectedRunner {
     /// The job-spec alias this runner answers to.
     pub fn alias(&self) -> &str {
         &self.alias
+    }
+
+    /// The execution parameters every attempt of this runner uses.
+    pub fn options(&self) -> &AttemptOptions {
+        &self.options
     }
 
     /// The durable ledger, readable after the process is gone.
