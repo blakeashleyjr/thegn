@@ -1,9 +1,0 @@
-fix(remote-health): skip errored machine0 VMs without an idle-sleep clue
-
-Treat machine0's errored state as terminated in the remote health sampler so a
-skipped errored sample does not mark the sandbox cold and misreport the next
-restart as an idle sleep. Record the machine0 fleet-cost billing-state contract
-in the placement spec. Correct the Sprites subnormal-window finding and report
-verdict.
-
-Refs: HUNT2-bug-core-76
