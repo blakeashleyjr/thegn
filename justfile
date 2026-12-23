@@ -1474,10 +1474,10 @@ sandbox-e2e: build
 
 
 # DB audit trail — Tier 1, no podman. Only the CI `sandbox-e2e` job calls this
-# (`just test` already runs these tests in the workspace suite), so `-p` is the
-# cheapest cold build here.
+# (`just test` already runs these tests in the workspace suite); `--workspace`
+# keeps the same feature resolution as that run.
 sandbox-e2e-db:
-    cargo nextest run -p thegn-core --lib --no-tests=fail -E 'test(/^db::tests::container_events/)'
+    cargo nextest run --workspace --no-tests=fail -E 'package(thegn-core) & test(/db::tests::container_events/)'
 
 # Full podman-backed suite (Tier 2). Discovers podman and exits cleanly if absent.
 sandbox-e2e-full: build

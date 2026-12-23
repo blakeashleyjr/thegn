@@ -222,20 +222,25 @@ done
 
 # THE-4309: gate recipes reuse the workspace test build (no `-p` feature
 # re-resolve), and every nextest filter is guarded against matching nothing.
-for recipe in ratchets-all contract-ratchets; do
+for recipe in ratchets-all contract-ratchets sandbox-e2e-db; do
   body="$(cd "$ROOT" && just --show "$recipe")"
+  runs=0
   while IFS= read -r line; do
     [[ $line == *"cargo nextest"* || $line == *"cargo test"* ]] || continue
+    runs=$((runs + 1))
     [[ $line == *" -p "* ]] && fail "$recipe uses -p: $line"
+    [[ $line == *"--workspace"* ]] || fail "$recipe nextest line lacks --workspace: $line"
     [[ $line == *"--no-tests=fail"* ]] || fail "$recipe nextest line lacks --no-tests=fail: $line"
   done <<<"$body"
+  [[ $runs -gt 0 ]] || fail "$recipe runs no tests"
 done
+# The surface-gap ratchet lives in thegn-proto; any other package selects nothing.
+(cd "$ROOT" && just --show contract-ratchets) |
+  grep -Fq 'package(thegn-proto) & test(ratchet_pins_surface_gaps)' ||
+  fail "contract-ratchets must select ratchet_pins_surface_gaps from thegn-proto"
 n="$(cd "$ROOT" && just --show ratchets-all | grep -c 'cargo nextest run' || true)"
 [[ $n -eq 1 ]] || fail "ratchets-all must run exactly one nextest invocation (got $n)"
 ci_header="$(cd "$ROOT" && just --show ci | grep -m1 '^ci:')"
 [[ $ci_header == *sandbox-e2e-db* ]] && fail "ci still depends on sandbox-e2e-db"
-# sandbox-e2e-db keeps `-p`: its only caller is a cold standalone CI job.
-(cd "$ROOT" && just --show sandbox-e2e-db) | grep -q -- '--no-tests=fail' ||
-  fail "sandbox-e2e-db lacks --no-tests=fail"
 
 echo "justfile-bin-test: PASS"
