@@ -575,6 +575,8 @@ pub struct DaytonaProvider {
     client: reqwest::Client,
 }
 
+const DAYTONA_NAME_LABEL: &str = "thegn.name";
+
 impl DaytonaProvider {
     /// `api_base` like `https://app.daytona.io/api`; `token` is the API key
     /// (already resolved from `api_key_env`); `snapshot` is the image/template.
@@ -617,10 +619,15 @@ impl DaytonaProvider {
     }
 
     /// The create body. `snapshot` empty ⇒ the provider's default image.
-    fn create_body(&self) -> serde_json::Value {
+    fn create_body(&self, name: &str) -> serde_json::Value {
         let mut body = serde_json::Map::new();
         if !self.snapshot.trim().is_empty() {
             body.insert("snapshot".into(), self.snapshot.clone().into());
+        }
+        if !name.is_empty() {
+            let mut labels = serde_json::Map::new();
+            labels.insert(DAYTONA_NAME_LABEL.into(), name.into());
+            body.insert("labels".into(), serde_json::Value::Object(labels));
         }
         serde_json::Value::Object(body)
     }
@@ -669,7 +676,12 @@ impl DaytonaProvider {
                     .unwrap_or(sandbox);
                 Ok(SandboxInfo {
                     id,
-                    name: None,
+                    name: obj
+                        .get("labels")
+                        .and_then(|labels| labels.get(DAYTONA_NAME_LABEL))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_string),
                     state: inventory_text(obj, &["status", "state"]),
                     size: inventory_text(obj, &["class", "size"]),
                     region: inventory_text(obj, &["region", "target"]),
@@ -689,46 +701,51 @@ impl DaytonaProvider {
             "--".into(),
         ])
     }
+
+    async fn create_named(&self, name: &str) -> Result<SandboxHandle> {
+        let _permit = CONTROL_GATE.acquire(&self.authority()?).await?;
+        let resp = self
+            .client
+            .post(self.sandbox_url()?)
+            .bearer_auth(&self.token)
+            .timeout(CONTROL_TIMEOUT)
+            .json(&self.create_body(name))
+            .send()
+            .await
+            .context("daytona: POST /sandbox")?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(anyhow!("daytona create failed ({status})"));
+        }
+        let body = response_json(resp, "daytona", "POST /sandbox").await?;
+        let id = Self::parse_id(&body)
+            .ok_or_else(|| anyhow!("daytona create: response did not contain a sandbox id"))?;
+        let exec = Self::exec_for(&id);
+        Ok(SandboxHandle { id, exec })
+    }
 }
 
 impl RemoteProvider for DaytonaProvider {
     fn create<'a>(&'a self) -> BoxFuture<'a, Result<SandboxHandle>> {
-        Box::pin(async move {
-            let _permit = CONTROL_GATE.acquire(&self.authority()?).await?;
-            // Bounded per-request deadline: the shared client only caps *connection*
-            // setup, so a control plane that accepts the connection then withholds
-            // the response would hang provisioning forever (the "hung on startup"
-            // failure CONTROL_TIMEOUT documents). Sprites already guards this; Daytona
-            // was skipped.
-            let resp = self
-                .client
-                .post(self.sandbox_url()?)
-                .bearer_auth(&self.token)
-                .timeout(CONTROL_TIMEOUT)
-                .json(&self.create_body())
-                .send()
-                .await
-                .context("daytona: POST /sandbox")?;
-            let status = resp.status();
-            // Status first: an error answer is often an HTML or plain-text
-            // page, and decoding it as JSON would hide the HTTP status.
-            if !status.is_success() {
-                return Err(anyhow!("daytona create failed ({status})"));
-            }
-            let body = response_json(resp, "daytona", "POST /sandbox").await?;
-            let id = Self::parse_id(&body)
-                .ok_or_else(|| anyhow!("daytona create: response did not contain a sandbox id"))?;
-            let exec = Self::exec_for(&id);
-            Ok(SandboxHandle { id, exec })
-        })
+        Box::pin(async move { self.create_named("").await })
     }
 
     fn destroy<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            self.sandbox_id_url(id)?;
+            let target = match self.find_named(id).await {
+                Ok(Some(real)) => real,
+                Ok(None) => id.to_string(),
+                Err(error) => {
+                    return Err(error.context(format!(
+                        "daytona: cannot resolve sandbox {id} before destroy"
+                    )))
+                }
+            };
             let _permit = CONTROL_GATE.acquire_priority(&self.authority()?).await?;
             let resp = self
                 .client
-                .delete(self.sandbox_id_url(id)?)
+                .delete(self.sandbox_id_url(&target)?)
                 .bearer_auth(&self.token)
                 .timeout(CONTROL_TIMEOUT)
                 .send()
@@ -746,21 +763,39 @@ impl RemoteProvider for DaytonaProvider {
     fn list<'a>(&'a self) -> BoxFuture<'a, Result<Vec<String>>> {
         Box::pin(async move {
             let (inventory, total) = self.list_inventory_detail().await;
-            match inventory {
-                crate::vps::Inventory::Complete(ids) => Ok(ids),
-                crate::vps::Inventory::Partial { rows, .. } => Err(anyhow!(
-                    "daytona: GET /sandbox returned a partial inventory (total {}, got {})",
-                    total.unwrap_or_default(),
-                    rows.len()
-                )),
-                crate::vps::Inventory::Unknown(reason) => Err(anyhow!(reason)),
-                crate::vps::Inventory::UnknownError(error) => Err(error),
-            }
+            complete_rows(inventory, total)
         })
     }
 }
 
 impl DaytonaProvider {
+    async fn find_named(&self, name: &str) -> Result<Option<String>> {
+        let (inventory, total) = self.list_infos_detail().await;
+        let rows = complete_rows(inventory, total)?;
+        let mut matches = rows.into_iter().filter(|row| row.name.as_deref() == Some(name));
+        let first = matches.next().map(|row| row.id);
+        if matches.next().is_some() {
+            let count = 2 + matches.count();
+            return Err(anyhow!(
+                "daytona: {count} sandboxes are labelled {name}; refusing to pick one"
+            ));
+        }
+        Ok(first)
+    }
+
+    pub(crate) async fn ensure_named(&self, name: &str) -> Result<(bool, String)> {
+        if name.trim().is_empty() {
+            bail!("daytona: refusing to ensure a sandbox with an empty name");
+        }
+        match self.find_named(name).await? {
+            Some(id) => Ok((false, id)),
+            None => {
+                let handle = self.create_named(name).await?;
+                Ok((true, handle.id))
+            }
+        }
+    }
+
     /// The sandbox id inventory with its completeness made explicit.
     pub async fn list_inventory(&self) -> crate::vps::Inventory<String> {
         self.list_inventory_detail().await.0
@@ -825,6 +860,22 @@ impl DaytonaProvider {
             ),
             _ => (Inventory::Complete(ids), None),
         }
+    }
+}
+
+fn complete_rows<T>(
+    inventory: crate::vps::Inventory<T>,
+    total: Option<u64>,
+) -> Result<Vec<T>> {
+    match inventory {
+        crate::vps::Inventory::Complete(rows) => Ok(rows),
+        crate::vps::Inventory::Partial { rows, .. } => Err(anyhow!(
+            "daytona: GET /sandbox returned a partial inventory (total {}, got {})",
+            total.unwrap_or_default(),
+            rows.len()
+        )),
+        crate::vps::Inventory::Unknown(reason) => Err(anyhow!(reason)),
+        crate::vps::Inventory::UnknownError(error) => Err(error),
     }
 }
 
@@ -6033,7 +6084,7 @@ fn record_exec_exit(exited: &mut Option<i32>, code: i32) -> Result<bool, ExecPro
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SandboxInfo {
     pub id: String,
-    /// The provider's own handle for the resource (Fly: the machine id).
+    /// Provider-specific name metadata (Fly: machine id; Daytona: the thegn label).
     pub name: Option<String>,
     pub state: Option<String>,
     /// The size key the bundled price table uses (Fly:
@@ -6334,6 +6385,7 @@ impl Provider {
     /// Idempotently ensure a sandbox named `name` exists — the warm-on-open
     /// lifecycle. Returns `true` if it created one, `false` if it already existed.
     /// (List-then-create; a provider with a truly idempotent create can override.)
+    /// Daytona matches server-assigned ids by the `thegn.name` label.
     /// For machine0, a listed VM that still holds this machine's pending create
     /// record is adopted (readiness, provisioning, custody) and the record retired;
     /// an adoption failure is an error and keeps the record.
@@ -6346,6 +6398,9 @@ impl Provider {
     /// As [`Self::ensure_exists`], also returning the exact listed or created
     /// provider object identity used by the lifecycle operation.
     pub async fn ensure_exists_with_object(&self, name: &str) -> Result<(bool, String)> {
+        if let Provider::Daytona(provider) = self {
+            return provider.ensure_named(name).await;
+        }
         if let Provider::Fly(provider) = self {
             return provider.ensure_exists_scoped(name).await;
         }
@@ -11574,6 +11629,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn daytona_ensure_reuses_the_labelled_sandbox_without_post() {
+        let (base, server) = http_sequence_server(
+            vec![(
+                "200 OK".into(),
+                r#"[{"id":"sb-1","labels":{"thegn.name":"wt-a"}}]"#.into(),
+            )],
+            None,
+        )
+        .await;
+        let provider = Provider::Daytona(DaytonaProvider::new(&base, "tok", "snap"));
+        assert_eq!(
+            provider.ensure_exists_with_object("wt-a").await.unwrap(),
+            (false, "sb-1".into())
+        );
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /sandbox HTTP/1.1\r\n"));
+    }
+
+    #[tokio::test]
+    async fn daytona_ensure_refuses_an_empty_name_without_requests() {
+        let (base, server) = http_sequence_server(vec![], None).await;
+        let provider = Provider::Daytona(DaytonaProvider::new(&base, "tok", "snap"));
+        let error = provider
+            .ensure_exists_with_object("  ")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "daytona: refusing to ensure a sandbox with an empty name"
+        );
+        assert!(server.await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn daytona_ensure_creates_with_the_name_label_when_absent() {
+        let (base, server) = http_sequence_server(
+            vec![
+                ("200 OK".into(), r#"[{"id":"other"}]"#.into()),
+                ("201 Created".into(), r#"{"id":"sb-9"}"#.into()),
+            ],
+            None,
+        )
+        .await;
+        let provider = Provider::Daytona(DaytonaProvider::new(&base, "tok", "snap"));
+        assert_eq!(
+            provider.ensure_exists_with_object("wt-a").await.unwrap(),
+            (true, "sb-9".into())
+        );
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].starts_with("POST /sandbox HTTP/1.1\r\n"));
+        assert!(requests[1].contains(r#""thegn.name":"wt-a""#));
+    }
+
+    #[tokio::test]
+    async fn daytona_destroy_by_name_deletes_the_labelled_id() {
+        let (base, server) = http_sequence_server(
+            vec![
+                (
+                    "200 OK".into(),
+                    r#"[{"id":"sb-1","labels":{"thegn.name":"wt-a"}}]"#.into(),
+                ),
+                ("204 No Content".into(), String::new()),
+            ],
+            None,
+        )
+        .await;
+        DaytonaProvider::new(&base, "tok", "snap")
+            .destroy("wt-a")
+            .await
+            .unwrap();
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].starts_with("DELETE /sandbox/sb-1 HTTP/1.1\r\n"));
+    }
+
+    #[tokio::test]
+    async fn daytona_destroy_by_raw_id_still_deletes_it() {
+        let (base, server) = http_sequence_server(
+            vec![
+                ("200 OK".into(), "[]".into()),
+                ("404 Not Found".into(), String::new()),
+            ],
+            None,
+        )
+        .await;
+        DaytonaProvider::new(&base, "tok", "snap")
+            .destroy("sb-7")
+            .await
+            .unwrap();
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].starts_with("DELETE /sandbox/sb-7 HTTP/1.1\r\n"));
+    }
+
+    #[tokio::test]
+    async fn daytona_destroy_refuses_when_inventory_is_unknown() {
+        let (base, server) = http_sequence_server(
+            vec![("500 Internal Server Error".into(), String::new())],
+            None,
+        )
+        .await;
+        let error = DaytonaProvider::new(&base, "tok", "snap")
+            .destroy("wt-a")
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("cannot resolve sandbox"),
+            "{error:#}"
+        );
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn daytona_ensure_refuses_duplicate_labels() {
+        let (base, server) = http_sequence_server(
+            vec![(
+                "200 OK".into(),
+                r#"[{"id":"sb-1","labels":{"thegn.name":"wt-a"}},{"id":"sb-2","labels":{"thegn.name":"wt-a"}}]"#.into(),
+            )],
+            None,
+        )
+        .await;
+        let provider = Provider::Daytona(DaytonaProvider::new(&base, "tok", "snap"));
+        let error = provider
+            .ensure_exists_with_object("wt-a")
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("2 sandboxes are labelled wt-a"),
+            "{error:#}"
+        );
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn daytona_destroy_sends_no_request_for_a_traversing_id() {
         let (base, server) = http_sequence_server(vec![], None).await;
         let error = DaytonaProvider::new(&base, "tok", "snap")
@@ -11609,11 +11803,15 @@ mod tests {
     fn create_body_carries_snapshot_when_set() {
         let p = provider();
         assert_eq!(
-            p.create_body(),
+            p.create_body(""),
             serde_json::json!({"snapshot": "debian:stable"})
         );
+        assert_eq!(
+            p.create_body("wt-a"),
+            serde_json::json!({"snapshot": "debian:stable", "labels": {"thegn.name": "wt-a"}})
+        );
         let bare = DaytonaProvider::new("x", "t", "  ");
-        assert_eq!(bare.create_body(), serde_json::json!({}));
+        assert_eq!(bare.create_body(""), serde_json::json!({}));
     }
 
     #[test]
@@ -13550,7 +13748,7 @@ mod tests {
     #[test]
     fn daytona_parse_infos_reads_optional_fields_tolerantly() {
         let rows = DaytonaProvider::parse_infos(&serde_json::json!({"sandboxes": [
-            {"id": "a", "state": "started", "class": "small", "target": "eu",
+            {"id": "a", "labels": {"thegn.name": "wt-a"}, "state": "started", "class": "small", "target": "eu",
              "createdAt": "2026-11-16T10:00:00Z"},
             {"sandbox": {"id": "b", "status": "stopped", "size": "large", "region": "us",
                          "created_at": 1_700_000_000}},
@@ -13566,7 +13764,7 @@ mod tests {
             vec![
                 SandboxInfo {
                     id: "a".into(),
-                    name: None,
+                    name: Some("wt-a".into()),
                     state: Some("started".into()),
                     size: Some("small".into()),
                     region: Some("eu".into()),
