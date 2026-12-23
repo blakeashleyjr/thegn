@@ -432,6 +432,7 @@ pub(crate) fn exec_command_noshell(
                 .get(std::ffi::OsStr::new("PATH"))
                 .map(std::ffi::OsString::as_os_str),
         );
+        let bare_name = !program.as_bytes().contains(&b'/');
         let mut last_error = None;
         for candidate in candidates {
             let Ok(candidate) = CString::new(candidate.as_os_str().as_bytes()) else {
@@ -442,9 +443,15 @@ pub(crate) fn exec_command_noshell(
             let result = unsafe { libc::execve(candidate.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
             if result == -1 {
                 let error = std::io::Error::last_os_error();
-                // Like execvp: a missing entry or a PATH element that is not a
-                // directory means "not here", not a launch failure to report.
-                if !matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) {
+                // Like execvp: in a PATH search a missing entry or a PATH element
+                // that is not a directory means "not here". An explicit path
+                // reports its own error, including ENOTDIR.
+                let not_here = if bare_name {
+                    matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR))
+                } else {
+                    error.raw_os_error() == Some(libc::ENOENT)
+                };
+                if !not_here {
                     last_error = Some(error);
                 }
             }
@@ -546,6 +553,31 @@ mod noshell_tests {
             noshell_candidates(OsStr::new("tool"), Some(OsStr::new("/a:/b"))),
             [PathBuf::from("/a/tool"), PathBuf::from("/b/tool")]
         );
+    }
+
+    #[test]
+    fn empty_path_and_empty_elements_name_the_current_directory() {
+        assert_eq!(
+            noshell_candidates(OsStr::new("tool"), Some(OsStr::new(""))),
+            [PathBuf::from("tool")]
+        );
+        assert_eq!(
+            noshell_candidates(OsStr::new("tool"), Some(OsStr::new("/a::/b"))),
+            [PathBuf::from("/a/tool"), PathBuf::from("tool"), PathBuf::from("/b/tool")]
+        );
+    }
+
+    #[test]
+    fn explicit_path_through_a_file_reports_enotdir() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        let command = std::process::Command::new(file.join("tool"));
+        let error = exec_command_noshell(command, 1).unwrap_err();
+        let io = error
+            .downcast_ref::<std::io::Error>()
+            .expect("launch failure is an io error");
+        assert_eq!(io.raw_os_error(), Some(libc::ENOTDIR), "{io}");
     }
 
     #[test]
