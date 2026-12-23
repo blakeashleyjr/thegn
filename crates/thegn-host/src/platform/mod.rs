@@ -1204,6 +1204,63 @@ pub(crate) fn write_state_file(path: &std::path::Path, value: &str) {
     }
 }
 
+/// Remove a state file written by `write_state_file`. A missing parent or
+/// entry is already the removed state; existing components are walked without
+/// following a symlink, and nothing is created. An existing owner directory is
+/// repaired to owner-only before unlinking, and a successful removal syncs the
+/// directory.
+pub(crate) fn remove_state_file(path: &std::path::Path) {
+    #[cfg(test)]
+    crate::testenv::refuse_real_state_write(path, "state file");
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return;
+    };
+    let (Some(anchor), Some(rel)) = (parent.parent(), parent.file_name()) else {
+        return;
+    };
+    match thegn_core::fsperm::open_existing_dir_beneath(anchor, std::path::Path::new(rel)) {
+        Ok(Some(dir)) => {
+            // The writer used to restore owner-only permissions while
+            // replacing the entry. Repair an existing loose or non-writable
+            // directory before unlinking so a 0500 directory does not block
+            // the close and a loose one does not stay loose.
+            #[cfg(unix)]
+            let repaired = dir.restrict_to_owner();
+            #[cfg(not(unix))]
+            let repaired = thegn_core::fsperm::restrict_dir_to_owner(dir.path());
+            if let Err(error) = repaired {
+                tracing::debug!(
+                    %error,
+                    path = %path.display(),
+                    "state file parent permission repair failed"
+                );
+            }
+            match dir.remove_file(name) {
+                Ok(true) => {
+                    // Match the atomic writer's directory durability: a crash
+                    // after this close must not resurrect the open entry.
+                    if let Err(error) = dir.sync() {
+                        tracing::debug!(
+                            %error,
+                            path = %path.display(),
+                            "state file directory sync failed"
+                        );
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::debug!(%error, path = %path.display(), "state file removal failed");
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::debug!(%error, path = %path.display(), "state file parent is not a directory");
+        }
+    }
+}
+
 /// A file name that is not valid UTF-8 (`caf\xe9.txt`), where the OS allows
 /// one: Unix names are arbitrary bytes; Windows and others carry only Unicode.
 #[cfg(test)]
@@ -1783,7 +1840,7 @@ mod stderr_log_destination_tests {
 
 #[cfg(test)]
 mod state_file_tests {
-    use super::{test_symlink, test_symlink_supported, write_state_file};
+    use super::{remove_state_file, test_symlink, test_symlink_supported, write_state_file};
     use std::io::Write;
     use std::sync::{Arc, Mutex};
 
@@ -1871,6 +1928,49 @@ mod state_file_tests {
         write_state_file(&leaf.join("state"), "must-not-escape");
 
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn remove_state_file_deletes_the_entry_and_refuses_a_symlinked_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drawer/state");
+        write_state_file(&path, "tool:db");
+        remove_state_file(&path);
+        assert!(!path.exists());
+        remove_state_file(&path); // already absent: a no-op
+
+        if !test_symlink_supported() {
+            return;
+        }
+        let target = dir.path().join("target");
+        let leaf = dir.path().join("leaf");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("state"), "keep-me").unwrap();
+        test_symlink(&target, &leaf).unwrap();
+        remove_state_file(&leaf.join("state"));
+        assert_eq!(
+            std::fs::read_to_string(target.join("state")).unwrap(),
+            "keep-me"
+        );
+    }
+
+    #[test]
+    fn remove_state_file_repairs_a_non_writable_owner_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drawer/state");
+        write_state_file(&path, "tool:db");
+        assert!(path.exists());
+        let parent = path.parent().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+
+        remove_state_file(&path);
+
+        assert!(!path.exists());
+        assert!(owner_only(parent, 0o700));
     }
 
     #[test]
