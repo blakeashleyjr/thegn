@@ -373,13 +373,21 @@ fn explicit_park(app_cfg: &thegn_core::config::Config, worktree: &str, loc: &Git
     let Some(provider) = crate::provider_factory::provider_for_named(pc, &id) else {
         return;
     };
-    match crate::agent::block_on_provider(|| async { provider.suspend(&id).await }) {
+    let outcome = crate::agent::block_on_provider(|| async { provider.suspend(&id).await });
+    if report_park_outcome(worktree, &id, &outcome) {
+        crate::machine0_bridge::clear(&id);
+    }
+}
+
+fn report_park_outcome(worktree: &str, sandbox: &str, outcome: &anyhow::Result<()>) -> bool {
+    match outcome {
         Ok(()) => {
-            crate::machine0_bridge::clear(&id);
-            tracing::debug!(target: "thegn::lifecycle", worktree = %worktree, sandbox = %id, "explicitly parked idle VM");
+            tracing::debug!(target: "thegn::lifecycle", worktree = %worktree, sandbox = %sandbox, "explicitly parked idle VM");
+            true
         }
-        Err(e) => {
-            tracing::debug!(target: "thegn::lifecycle", worktree = %worktree, error = %e, "explicit park failed (best-effort)");
+        Err(error) => {
+            tracing::warn!(target: "thegn::lifecycle", worktree = %worktree, sandbox = %sandbox, error = %format!("{error:#}"), "explicit park failed: the idle VM is still running");
+            false
         }
     }
 }
@@ -2173,6 +2181,98 @@ mod tests {
             park_selection("/wt", Ok(Some("picked".into()))),
             Some(Some("picked".into()))
         );
+    }
+
+    #[test]
+    fn report_park_outcome_warns_with_the_sandbox_on_failure() {
+        use std::io::{self, Write};
+        use std::sync::Arc;
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Self;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        let parked = tracing::subscriber::with_default(subscriber, || {
+            report_park_outcome(
+                "/wt",
+                "tg-sbx-1",
+                &Err(anyhow::anyhow!("fly: GET authentication expired (HTTP 401)")),
+            )
+        });
+
+        assert!(!parked);
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("WARN"));
+        assert!(log.contains("explicit park failed: the idle VM is still running"));
+        assert!(log.contains("tg-sbx-1"));
+        assert!(log.contains("HTTP 401"));
+    }
+
+    #[test]
+    fn report_park_outcome_success_is_not_a_warning() {
+        use std::io::{self, Write};
+        use std::sync::Arc;
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Self;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        let parked = tracing::subscriber::with_default(subscriber, || {
+            report_park_outcome("/wt", "tg-sbx-1", &Ok(()))
+        });
+
+        assert!(parked);
+        assert!(capture.0.lock().unwrap().is_empty());
     }
 }
 
