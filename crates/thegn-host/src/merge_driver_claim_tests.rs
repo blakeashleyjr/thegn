@@ -1025,7 +1025,7 @@ fn transient_renewal_error_does_not_mark_the_claim_lost() {
 }
 
 #[test]
-fn repeated_renewal_errors_stop_the_next_attempt_after_the_confirmed_lease_expires() {
+fn repeated_renewal_errors_stop_the_next_attempt_at_the_confirmed_lease_deadline() {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open_memory().unwrap();
     let claim = std::sync::Mutex::new(held_claim(&db, dir.path()));
@@ -1041,7 +1041,7 @@ fn repeated_renewal_errors_stop_the_next_attempt_after_the_confirmed_lease_expir
     let claim = claim.lock().unwrap();
     assert!(
         !claim::claim_is_lost_at(&claim, &lost, lease_until_ms - 1),
-        "failed renewals must leave the claim usable until its confirmed deadline"
+        "failed renewals must leave the claim usable before its confirmed deadline"
     );
     let attempt_called = std::cell::Cell::new(false);
     let attempt_callback = || attempt_called.set(true);
@@ -1050,8 +1050,9 @@ fn repeated_renewal_errors_stop_the_next_attempt_after_the_confirmed_lease_expir
     }
     assert!(
         !attempt_called.get(),
-        "the next attempt callback must be skipped after the confirmed lease expires"
+        "the next attempt callback must be skipped at the confirmed lease deadline"
     );
+    assert!(claim::claim_is_lost_at(&claim, &lost, lease_until_ms + 1));
     assert!(
         !lost.load(Ordering::Acquire),
         "expiry detection must not depend on a renewal setting the loss flag"
