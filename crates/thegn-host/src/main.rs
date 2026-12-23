@@ -377,8 +377,8 @@ mod theme_rename;
 mod theme_store;
 mod toast;
 mod toolchain_ui;
-mod update_notice;
 mod ui_waker;
+mod update_notice;
 mod usage_budget;
 mod vercel_bridge;
 mod vercel_login;
@@ -829,6 +829,9 @@ pub enum Command {
         /// Remove registry rows proven stale after showing the dry-run plan by default.
         #[arg(long)]
         fix: bool,
+        /// Repair the detected terminal's Ctrl+Shift+C copy binding after confirmation.
+        #[arg(long)]
+        fix_terminal: bool,
         /// Print the tailnet name and control URL verbatim. Doctor redacts them
         /// by default (`***redacted***`) because its output gets pasted into
         /// issues; this flag (alias `--unredacted`) opts into identifying detail.
@@ -3123,11 +3126,18 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             json,
             strict,
             fix,
+            fix_terminal,
             full,
             action,
         } => {
-            if fix && action.is_some() {
-                anyhow::bail!("--fix cannot be combined with a doctor subcommand");
+            if (fix || fix_terminal) && action.is_some() {
+                anyhow::bail!("doctor fix options cannot be combined with a subcommand");
+            }
+            if fix && fix_terminal {
+                anyhow::bail!("--fix and --fix-terminal cannot be combined");
+            }
+            if fix_terminal && json {
+                anyhow::bail!("--fix-terminal cannot be combined with --json");
             }
             match action {
                 Some(DoctorAction::Bundle { args }) => {
@@ -3138,6 +3148,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
                     json,
                     strict,
                     fix,
+                    fix_terminal,
                     full,
                     config_path,
                     repo_context,
