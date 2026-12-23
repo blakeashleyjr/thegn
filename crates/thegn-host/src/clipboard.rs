@@ -33,6 +33,52 @@ pub enum CopyOutcome {
     Failed,
 }
 
+/// What the system-clipboard helper reported, as the copy summary sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelperResult {
+    Succeeded,
+    Failed,
+    /// The helper failed, but this host has no display for it to reach (an ssh
+    /// session): the failure is expected and is not shown.
+    NoDisplay,
+}
+
+impl HelperResult {
+    /// Map the worker outcome, treating a failure without a display as expected.
+    pub fn from_outcome(outcome: CopyOutcome, display_available: bool) -> Self {
+        match (outcome, display_available) {
+            (CopyOutcome::Succeeded, _) => Self::Succeeded,
+            (CopyOutcome::Failed, true) => Self::Failed,
+            (CopyOutcome::Failed, false) => Self::NoDisplay,
+        }
+    }
+}
+
+/// Whether a local helper can reach a display: always off Linux, else a
+/// Wayland or X11 display variable must be set.
+pub fn display_available() -> bool {
+    !cfg!(target_os = "linux")
+        || std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var_os("DISPLAY").is_some()
+}
+
+/// The single final copy toast, combining OSC 52 admission and the helper result.
+pub fn copy_summary(osc52: bool, helper: HelperResult, chars: usize) -> String {
+    match (osc52, helper) {
+        (true, HelperResult::Succeeded) => {
+            format!("Copied {chars} chars (terminal + system clipboard)")
+        }
+        (true, HelperResult::NoDisplay) => format!("Copied {chars} chars (terminal)"),
+        (true, HelperResult::Failed) => {
+            format!("Copied {chars} chars (terminal); system clipboard helper failed")
+        }
+        (false, HelperResult::Succeeded) => format!("Copied {chars} chars (system clipboard)"),
+        (false, HelperResult::Failed | HelperResult::NoDisplay) => {
+            "Copy failed: terminal copy refused and no clipboard helper completed".into()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyError {
     NotStarted,
@@ -652,6 +698,42 @@ fn pipe_to(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_summary_table() {
+        use HelperResult::{Failed, NoDisplay, Succeeded};
+        let cases = [
+            (true, Succeeded, "Copied 5 chars (terminal + system clipboard)"),
+            (true, NoDisplay, "Copied 5 chars (terminal)"),
+            (
+                true,
+                Failed,
+                "Copied 5 chars (terminal); system clipboard helper failed",
+            ),
+            (false, Succeeded, "Copied 5 chars (system clipboard)"),
+            (
+                false,
+                Failed,
+                "Copy failed: terminal copy refused and no clipboard helper completed",
+            ),
+            (
+                false,
+                NoDisplay,
+                "Copy failed: terminal copy refused and no clipboard helper completed",
+            ),
+        ];
+        for (osc52, helper, want) in cases {
+            assert_eq!(copy_summary(osc52, helper, 5), want);
+        }
+        assert_eq!(
+            HelperResult::from_outcome(CopyOutcome::Failed, false),
+            NoDisplay
+        );
+        assert_eq!(
+            HelperResult::from_outcome(CopyOutcome::Failed, true),
+            Failed
+        );
+    }
 
     #[test]
     fn macos_uses_pbcopy() {

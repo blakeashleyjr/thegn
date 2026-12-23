@@ -8480,6 +8480,9 @@ async fn event_loop<T: Terminal>(
     let mut pending_preview_oob = crate::preview_retry::PendingPreviewOob::default();
     let mut pending_corner_oob = crate::preview_retry::PendingCornerOob::default();
     let mut pending_clipboard_oob = crate::preview_retry::PendingClipboardOob::default();
+    // The newest user copy still waiting on the helper outcome: (OSC 52
+    // admitted, chars). The final toast is built when the outcome arrives.
+    let mut pending_copy: Option<(bool, usize)> = None;
     let mut pending_ready_marker = crate::preview_retry::PendingReadyMarker::default();
     let mut pending_bell = crate::preview_retry::PendingBellOob::default();
     // The git mutation runner + the line-cursor document fetches (staging
@@ -16881,12 +16884,24 @@ async fn event_loop<T: Terminal>(
         // and therefore do not produce a stale failure for the UI.
         while let Some(outcome) = crate::clipboard::poll_outcome() {
             loop_perf.tick(crate::perf::WakeSource::Other);
-            model.status = match outcome {
-                crate::clipboard::CopyOutcome::Succeeded => "Copied to clipboard".into(),
-                crate::clipboard::CopyOutcome::Failed => {
-                    "Clipboard copy failed (no helper completed)".into()
-                }
-            };
+            if let Some((osc52, chars)) = pending_copy.take() {
+                let helper = crate::clipboard::HelperResult::from_outcome(
+                    outcome,
+                    crate::clipboard::display_available(),
+                );
+                toasts.info_ttl(
+                    crate::clipboard::copy_summary(osc52, helper, chars),
+                    std::time::Instant::now(),
+                    std::time::Duration::from_secs(5),
+                );
+            } else {
+                model.status = match outcome {
+                    crate::clipboard::CopyOutcome::Succeeded => "Copied to clipboard".into(),
+                    crate::clipboard::CopyOutcome::Failed => {
+                        "Clipboard copy failed (no helper completed)".into()
+                    }
+                };
+            }
             dirty = true;
         }
 
@@ -22671,9 +22686,11 @@ async fn event_loop<T: Terminal>(
                             // SSH); the native tool hits the local
                             // clipboard directly for terminals that
                             // ignore OSC52. Belt and braces.
-                            pending_clipboard_oob.offer(crate::copymode::osc52(&text), |bytes| {
-                                writer.try_submit_host_clipboard(bytes)
-                            });
+                            let osc52_admitted = pending_clipboard_oob
+                                .offer(crate::copymode::osc52(&text), |bytes| {
+                                    writer.try_submit_host_clipboard(bytes)
+                                });
+                            let copy_chars = text.chars().count();
                             let copy_result = crate::clipboard::copy(&text);
                             // Also land in the default register (persisted),
                             // so `PasteRegister "` recalls it across restarts.
@@ -22684,8 +22701,7 @@ async fn event_loop<T: Terminal>(
                                 keymap.config().clipboard.persist_registers,
                             );
                             match copy_result {
-                                Ok(()) => toasts
-                                    .info("Copying text to clipboard…", std::time::Instant::now()),
+                                Ok(()) => pending_copy = Some((osc52_admitted, copy_chars)),
                                 Err(error) => toasts.info_ttl(
                                     format!("Clipboard copy failed: {error}"),
                                     std::time::Instant::now(),
@@ -33733,10 +33749,11 @@ async fn event_loop<T: Terminal>(
                                             )
                                         });
                                     if !text.trim().is_empty() {
-                                        pending_clipboard_oob
+                                        let osc52_admitted = pending_clipboard_oob
                                             .offer(crate::copymode::osc52(&text), |bytes| {
                                                 writer.try_submit_host_clipboard(bytes)
                                             });
+                                        let copy_chars = text.chars().count();
                                         let copy_result = crate::clipboard::copy(&text);
                                         store_yank(
                                             &mut registers,
@@ -33745,10 +33762,9 @@ async fn event_loop<T: Terminal>(
                                             keymap.config().clipboard.persist_registers,
                                         );
                                         match copy_result {
-                                            Ok(()) => toasts.info(
-                                                "Copying text to clipboard…",
-                                                std::time::Instant::now(),
-                                            ),
+                                            Ok(()) => {
+                                                pending_copy = Some((osc52_admitted, copy_chars));
+                                            }
                                             Err(error) => toasts.info_ttl(
                                                 format!("Clipboard copy failed: {error}"),
                                                 std::time::Instant::now(),
