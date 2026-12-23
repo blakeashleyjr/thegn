@@ -40,6 +40,21 @@ when apply/run exits with an ordinary already-exists error.
 - **THEN** the helper remains running, while a command that exceeds its
   deadline still has its process group terminated
 
+### Requirement: Placement lifecycle diagnostics are redacted and inert
+
+thegn SHALL redact credential-bearing argument values, known credential shapes
+and separate secret flag/value pairs from placement lifecycle errors before
+they reach the user interface, and SHALL render terminal control sequences
+inert while preserving ordinary diagnostic text.
+
+#### Scenario: A lifecycle failure echoes a credential or terminal escape
+
+- **WHEN** a provider or Kubernetes lifecycle command fails and its argv or
+  stderr contains a credential, a separate secret flag and value, or terminal
+  control sequences
+- **THEN** the returned error keeps the ordinary diagnostic text with the
+  credential values redacted and terminal controls rendered inert
+
 ### Requirement: Selected worktree placement inspection is read-only and selection-bound
 
 thegn SHALL expose a fresh broker dry-run and the latest recorded placement
