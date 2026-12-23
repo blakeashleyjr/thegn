@@ -2411,27 +2411,87 @@ fn remote_ensure_real_dir(
 
 /// Read-only pins for the worktree files the host later executes (`.claude/`,
 /// `.mcp.json`, `.envrc`, `.vscode/tasks.json`), for profile `standard` and
-/// above. Only entries that exist at launch are pinned. Emit these AFTER the
-/// worktree bind so the sub-path override wins.
-fn host_exec_mounts(worktree: &std::path::Path, profile: SandboxProfile) -> Vec<Mount> {
+/// above. Entries that exist at launch are pinned, and a missing `.claude/`
+/// is created empty first so a sandbox cannot plant Claude hooks there. A
+/// symlinked entry cannot be pinned: it is warned about, and on `sealed` the
+/// worktree bind itself becomes read-only. Emit these AFTER the worktree bind
+/// so the sub-path override wins.
+fn host_exec_mounts(
+    mounts: &mut Vec<Mount>,
+    worktree: &std::path::Path,
+    profile: SandboxProfile,
+) {
+    use crate::host_exec_paths::HostExecPathFacts;
     if profile == SandboxProfile::Open {
-        return Vec::new();
+        return;
     }
-    crate::host_exec_paths::existing_host_exec_pins(
-        worktree,
-        |path| match std::fs::symlink_metadata(path) {
-            Ok(meta) => crate::host_exec_paths::HostExecPathFacts {
-                exists: true,
-                directory: meta.file_type().is_dir(),
-                regular_file: meta.file_type().is_file(),
-                symlink: meta.file_type().is_symlink(),
-            },
-            Err(_) => crate::host_exec_paths::HostExecPathFacts::default(),
+    let fail_closed = matches!(
+        profile,
+        SandboxProfile::Sealed | SandboxProfile::SealedTunnel
+    );
+    let facts = |path: &std::path::Path| match std::fs::symlink_metadata(path) {
+        Ok(meta) => HostExecPathFacts {
+            exists: true,
+            directory: meta.file_type().is_dir(),
+            regular_file: meta.file_type().is_file(),
+            symlink: meta.file_type().is_symlink(),
         },
-    )
-    .iter()
-    .map(|path| path_mount(path, true))
-    .collect()
+        Err(_) => HostExecPathFacts::default(),
+    };
+    let mut worktree_ro = false;
+    let claude = worktree.join(".claude");
+    let worktree_is_dir = std::fs::symlink_metadata(worktree)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false);
+    let claude_missing = matches!(
+        std::fs::symlink_metadata(&claude),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+    );
+    if worktree_is_dir && claude_missing {
+        match std::fs::create_dir(&claude) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                tracing::warn!(
+                    target: "thegn::sandbox",
+                    path = %claude.display(),
+                    %error,
+                    "could not create a read-only .claude placeholder; host-executed config is not pinned"
+                );
+                worktree_ro = fail_closed;
+            }
+        }
+    }
+    let symlinked = crate::host_exec_paths::symlinked_host_exec_entries(worktree, facts);
+    for path in &symlinked {
+        tracing::warn!(
+            target: "thegn::sandbox",
+            path = %path.display(),
+            "host-executed worktree entry is a symlink and cannot be pinned"
+        );
+    }
+    if !symlinked.is_empty() && fail_closed {
+        worktree_ro = true;
+    }
+    if worktree_ro {
+        tracing::warn!(
+            target: "thegn::sandbox",
+            path = %worktree.display(),
+            "worktree mounted read-only: a host-executed entry could not be pinned"
+        );
+        for m in mounts
+            .iter_mut()
+            .filter(|m| std::path::Path::new(&m.dest) == worktree)
+        {
+            m.ro = true;
+        }
+        return;
+    }
+    mounts.extend(
+        crate::host_exec_paths::existing_host_exec_pins(worktree, facts)
+            .iter()
+            .map(|path| path_mount(path, true)),
+    );
 }
 
 /// Empty directory kept inside each writable `refs/heads/<parent>/` and
@@ -2904,7 +2964,7 @@ fn resolve_placed_with(
         // THE-2147: files the host later executes from the worktree, pinned
         // after the worktree bind (local worktrees, profile standard and up).
         if !loc.is_remote() {
-            mounts.extend(host_exec_mounts(&worktree, profile));
+            host_exec_mounts(mounts, &worktree, profile);
         }
     };
     // Inject host toolchain paths (dotfiles, $HOME, /nix/store, etc.) so the

@@ -9784,7 +9784,7 @@ fn host_exec_fixture_mounts(fx: &GitFixture, profile: SandboxProfile) -> Vec<Mou
     std::fs::write(fx.wt.join(".envrc"), "").unwrap();
     std::fs::write(fx.wt.join(".mcp.json"), "{}").unwrap();
     let mut mounts = vec![path_mount(&fx.wt, false)];
-    mounts.extend(host_exec_mounts(&fx.wt, profile));
+    host_exec_mounts(&mut mounts, &fx.wt, profile);
     mounts
 }
 
@@ -9814,7 +9814,8 @@ fn open_profile_does_not_pin_host_exec_files() {
     let argv = argv_for(Backend::Bwrap, &fx, mounts);
     assert!(triple_at(&argv, "--ro-bind", &fx.wt.join(".envrc")).is_none());
     // Sealed is above standard: pinned too.
-    let sealed = host_exec_mounts(&fx.wt, SandboxProfile::Sealed);
+    let mut sealed = vec![path_mount(&fx.wt, false)];
+    host_exec_mounts(&mut sealed, &fx.wt, SandboxProfile::Sealed);
     assert!(
         sealed.iter().any(|m| m.ro && m.dest.ends_with("/.envrc")),
         "{sealed:?}"
@@ -9835,6 +9836,66 @@ fn claude_dir_pinned_as_directory() {
 }
 
 #[test]
+fn missing_claude_dir_is_created_and_ro_pinned() {
+    // THE-4117: a sandbox must not be able to create `.claude/settings.json`
+    // hooks in a worktree that had none. The in-sandbox EROFS check needs a
+    // live bwrap, so the argv assertion is the test.
+    let fx = git_fixture();
+    let claude = fx.wt.join(".claude");
+    assert!(!claude.exists());
+    let mut mounts = vec![path_mount(&fx.wt, false)];
+    host_exec_mounts(&mut mounts, &fx.wt, SandboxProfile::Hardened);
+    assert!(claude.is_dir());
+    assert_eq!(std::fs::read_dir(&claude).unwrap().count(), 0);
+    let argv = argv_for(Backend::Bwrap, &fx, mounts);
+    let wt = triple_at(&argv, "--bind", &fx.wt).expect("worktree");
+    let at = triple_at(&argv, "--ro-bind", &claude).expect(".claude ro-bind");
+    assert!(wt < at, "{argv:?}");
+}
+
+#[test]
+fn open_profile_creates_no_claude_placeholder() {
+    let fx = git_fixture();
+    let mut mounts = vec![path_mount(&fx.wt, false)];
+    host_exec_mounts(&mut mounts, &fx.wt, SandboxProfile::Open);
+    assert!(!fx.wt.join(".claude").exists());
+    assert_eq!(mounts.len(), 1, "{mounts:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_envrc_warns_but_keeps_worktree_writable_on_standard() {
+    let fx = git_fixture();
+    std::os::unix::fs::symlink("target", fx.wt.join(".envrc")).unwrap();
+    let mut mounts = vec![path_mount(&fx.wt, false)];
+    host_exec_mounts(&mut mounts, &fx.wt, SandboxProfile::Hardened);
+    let wt = fx.wt.display().to_string();
+    assert!(mounts.iter().any(|m| m.dest == wt && !m.ro), "{mounts:?}");
+    assert!(
+        !mounts.iter().any(|m| m.dest.ends_with("/.envrc")),
+        "{mounts:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_claude_makes_worktree_ro_on_sealed() {
+    let fx = git_fixture();
+    std::fs::create_dir(fx.wt.join("tools")).unwrap();
+    std::os::unix::fs::symlink("tools", fx.wt.join(".claude")).unwrap();
+    let mut mounts = vec![path_mount(&fx.wt, false)];
+    host_exec_mounts(&mut mounts, &fx.wt, SandboxProfile::Sealed);
+    let wt = fx.wt.display().to_string();
+    let worktree_mounts: Vec<_> = mounts.iter().filter(|m| m.dest == wt).collect();
+    assert_eq!(worktree_mounts.len(), 1, "{mounts:?}");
+    assert!(worktree_mounts[0].ro, "{mounts:?}");
+    assert!(
+        !mounts.iter().any(|m| m.dest.ends_with("/.claude")),
+        "{mounts:?}"
+    );
+}
+
+#[test]
 fn systemd_emits_readonlypaths_for_every_ro_pin() {
     use crate::config::SandboxGitMode;
     let fx = git_fixture();
@@ -9846,7 +9907,7 @@ fn systemd_emits_readonlypaths_for_every_ro_pin() {
         &fx.wt,
         &git_probe(&fx, "tg/lane", Some("main")),
     );
-    mounts.extend(host_exec_mounts(&fx.wt, SandboxProfile::Hardened));
+    host_exec_mounts(&mut mounts, &fx.wt, SandboxProfile::Hardened);
     let mut s = spec(Backend::Systemd);
     s.worktree = fx.wt.clone();
     s.mounts = mounts;
@@ -9869,7 +9930,7 @@ fn oci_pins_are_ro_volumes() {
     pin_fixture_files(&fx);
     let mut mounts = legacy_git_mounts(&fx.wt, Some(&fx.common), Some(&fx.admin), true);
     std::fs::write(fx.wt.join(".envrc"), "").unwrap();
-    mounts.extend(host_exec_mounts(&fx.wt, SandboxProfile::Hardened));
+    host_exec_mounts(&mut mounts, &fx.wt, SandboxProfile::Hardened);
     let mut s = spec(Backend::Podman);
     s.worktree = fx.wt.clone();
     s.mounts = mounts;
