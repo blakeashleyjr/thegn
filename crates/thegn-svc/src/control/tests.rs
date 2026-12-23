@@ -2798,18 +2798,12 @@ async fn device_get_json(rig: &Rig, path: &str, bearer: &str) -> (StatusCode, se
 }
 
 /// POST a JSON body as the device's own bound Iroh peer.
-async fn device_post_json(
+async fn device_post_overview(
     rig: &Rig,
-    path: &str,
     bearer: &str,
     body: serde_json::Value,
 ) -> (StatusCode, serde_json::Value) {
-    let body = body.to_string();
-    let response = device_call_response(rig, "POST", path, Some(bearer), Some(&body)).await;
-    let status = response.status();
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-    (status, value)
+    device_post_json(rig, "/v1/overview", bearer, body).await
 }
 
 fn device_session(id: &str, worktree: Option<&str>) -> SessionInfo {
@@ -2922,9 +2916,8 @@ async fn device_overview_only_shows_allowed_worktrees() {
         .expect("serialize device policy");
     let token = device_token(&r, "phone", Some(&policy));
 
-    let (status, reply) = device_post_json(
+    let (status, reply) = device_post_overview(
         &r,
-        "/v1/overview",
         &token,
         serde_json::json!({ "workspace": ["ignored", "malformed"], "limit": 1 }),
     )
@@ -2945,7 +2938,7 @@ async fn device_overview_drops_cross_worktree_sections() {
     *r.api.overview.lock().unwrap() = Some(device_overview_fixture());
     let token = device_token(&r, "phone", Some(&device_policy_json()));
 
-    let (status, reply) = device_post_json(&r, "/v1/overview", &token, serde_json::json!({})).await;
+    let (status, reply) = device_post_overview(&r, &token, serde_json::json!({})).await;
     assert_eq!(status, StatusCode::OK);
     for key in [
         "roster",
@@ -11466,7 +11459,7 @@ async fn device_answer_is_audited() {
         serde_json::json!({"notification_id":9,"decision":"approve"})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(r.api.calls.lock().unwrap().iter().filter(|call| call.as_str() == format!("approvals_answer:device:{}:9", thegn_core::control::parse_token(&phone).unwrap().1.id)).count(), 1);
-    let successes = captured.records().iter().filter(|record|
+    let successes = captured.records().into_iter().filter(|record|
         record.get("capability").map(String::as_str) == Some("approvals.answer")
             && record.get("outcome").map(String::as_str) == Some("ok")
             && record.get("resource").map(String::as_str) == Some("notification:9"));

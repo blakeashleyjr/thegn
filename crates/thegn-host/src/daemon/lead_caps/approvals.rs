@@ -165,6 +165,7 @@ async fn require_current_lane_head(
 /// Does any readable lane head equal `want` exactly (case-insensitive hex)?
 /// An unreadable head (an older dispatch row whose worktree is gone) only
 /// fails to match: it must not refuse a request a live lane's head satisfies.
+#[cfg(test)]
 fn any_head_matches(heads: &[Result<String, ()>], want: &str) -> bool {
     let want = want.trim();
     heads

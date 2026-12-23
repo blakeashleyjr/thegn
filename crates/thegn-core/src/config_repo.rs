@@ -593,10 +593,7 @@ fn json_string_token(chars: &mut std::str::Chars<'_>) -> Option<String> {
             }
             '\\' => {
                 raw.push('\\');
-                match chars.next() {
-                    Some(escaped) => raw.push(escaped),
-                    None => return None,
-                }
+                raw.push(chars.next()?);
             }
             _ => raw.push(c),
         }

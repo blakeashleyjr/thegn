@@ -57,6 +57,7 @@ pub(crate) fn gather(
         now_ms,
         cfg.pipeline.supervisor.approval_ttl_secs,
         PENDING_FETCH,
+        None,
     )
     .map_err(|e| format!("{e:#}"));
     let runs = db
