@@ -395,9 +395,9 @@ bridge:
     @echo "bridge: installed → target/{debug,release}/thegn-musl ($(du -h target/release/thegn-musl | cut -f1), stripped)"
 
 # Run the native host compositor. Builds it first. Run from a real terminal —
-# it acquires raw mode and owns the screen.
+# it acquires raw mode and owns the screen. Throwaway state (scripts/thegn-debug.sh).
 host *args: build
-    "{{bin}}" {{args}}
+    THEGN_DEBUG_BIN="{{bin}}" "$PWD/scripts/thegn-debug.sh" {{args}}
 
 # Regenerate the help allowlists from the current state: test/help-ratchet.txt
 # (actions no page claims), test/help-prose-ratchet.txt (actions a page claims
@@ -1557,9 +1557,9 @@ smoke-pkg:
 
 # --- run / install --------------------------------------------------------
 
-# Run a subcommand against the debug build, e.g. `just run list`.
+# Run a subcommand against the debug build, e.g. `just run list`. Throwaway state (scripts/thegn-debug.sh).
 run *args: build
-    env THEGN_NO_MIGRATE=1 "{{bin}}" {{args}}
+    THEGN_DEBUG_BIN="{{bin}}" "$PWD/scripts/thegn-debug.sh" {{args}}
 
 # Build and run the native host locally in an isolated state root.
 # Do not override XDG_RUNTIME_DIR: masks and the control-socket guard key off the env runtime dir.
@@ -1618,12 +1618,13 @@ start-dev name="dev": build
       "THEGN_NO_MIGRATE=1" \
       "THEGN_CHANNEL=dev" \
       "{{bin}}"
-# Start the DEV instance with the DEBUG build (`just live` uses a release build). The first launch seeds ~/.config/thegn-dev from the stable config (ports shifted, secrets not copied). See `thegn help two-instances`.
-devel: build
-    exec env THEGN_DEVEL_BIN="{{bin}}" "$PWD/scripts/devel-launch.sh"
 
-# Print the dev instance's environment as `export` lines (no side effects):
-# `eval "$(just devel-env)"` targets the dev instance with CLI calls.
+# Start the DEV instance with the DEBUG build and its own state (~/.thegn-devel-debug): a debug build refuses the dev instance's root, which `just live` runs. The first launch seeds ~/.config/thegn-dev from the stable config (ports shifted, secrets not copied). See `thegn help two-instances`.
+devel: build
+    exec env THEGN_DEVEL_BIN="{{bin}}" "$PWD/scripts/devel-launch.sh" --debug
+
+# Print the dev instance's environment as `export` lines (no side effects), for
+# scripts. For CLI calls use `thegn-dev`; `thegn` on PATH stays stable.
 devel-env:
     @"$PWD/scripts/devel-launch.sh" --print-env
 
