@@ -375,7 +375,8 @@ pub enum Fault {
     /// execs it — and a shim invoked outside its own slot fails migration mode.
     /// Every `git merge` in this checkout fails on hook plumbing until it goes.
     ShimChained,
-    /// Both the hook slot and `.thegn-orig` contain different foreign hooks.
+    /// The hook installation would displace (the slot's, or `.legacy`'s under
+    /// a framework shim) and `.thegn-orig` are different foreign hooks.
     /// Installation preserves both and skips rather than discarding either.
     ChainedConflict,
     /// The guard is not anywhere it will be invoked, so a sandbox merge against
@@ -391,7 +392,8 @@ impl Fault {
                 "delete <hooks>/pre-merge-commit.thegn-orig (thegn removes it on next start)"
             }
             Fault::ChainedConflict => {
-                "combine both hooks into one executable at <hooks>/pre-merge-commit, preserving \
+                "combine both hooks into one executable at <hooks>/pre-merge-commit (or \
+                 pre-merge-commit.legacy when a pre-commit framework owns the slot), preserving \
                  both hooks' behavior; then move the old .thegn-orig aside and restart thegn"
             }
             Fault::NotInstalled => {
@@ -410,7 +412,8 @@ pub struct Audit {
     pub slot: Option<HookKind>,
     pub legacy: Option<HookKind>,
     pub chained: Option<HookKind>,
-    /// Distinct foreign hooks occupy both the slot and `.thegn-orig`.
+    /// Distinct foreign hooks occupy `.thegn-orig` and the path installation
+    /// would displace into it (the slot, or `.legacy` under a framework shim).
     pub chained_conflict: bool,
 }
 
@@ -421,10 +424,19 @@ impl Audit {
             slot: slot.map(classify),
             legacy: legacy.map(classify),
             chained: chained.map(classify),
-            chained_conflict: matches!((slot, chained), (Some(slot), Some(chained))
-                if classify(slot) == HookKind::Foreign
-                    && classify(chained) == HookKind::Foreign
-                    && slot != chained),
+            chained_conflict: {
+                // The hook [`install`] would displace into `.thegn-orig`: the
+                // slot's, or `.legacy`'s when a framework shim owns the slot.
+                let displaced = if slot.map(classify) == Some(HookKind::Shim) {
+                    legacy
+                } else {
+                    slot
+                };
+                matches!((displaced, chained), (Some(displaced), Some(chained))
+                    if classify(displaced) == HookKind::Foreign
+                        && classify(chained) == HookKind::Foreign
+                        && displaced != chained)
+            },
         }
     }
 
@@ -943,6 +955,32 @@ exec "$INSTALL_PYTHON" -mpre_commit "${ARGS[@]}"
         );
         assert!(remedy.contains(".thegn-orig"), "{remedy}");
         assert!(remedy.contains("restart thegn"), "{remedy}");
+    }
+
+    #[test]
+    fn audit_reports_a_collision_at_legacy_under_a_framework_shim() {
+        // Regression: with a shim owning the slot, `install` displaces the
+        // hook at `.legacy`, and refuses when `.thegn-orig` already preserves a
+        // different one. The audit compared only the slot, so `thegn doctor`
+        // reported `NotInstalled` and its consent remedy, which cannot help.
+        let dir = scratch("legacy-collision");
+        let second = "#!/bin/sh\necho a second check\n";
+        std::fs::write(dir.join(HOOK_NAME), PREK_SHIM).unwrap();
+        std::fs::write(dir.join(LEGACY_NAME), second).unwrap();
+        std::fs::write(dir.join(CHAINED_NAME), USER_HOOK).unwrap();
+
+        assert!(install(&dir).is_err(), "must refuse rather than discard");
+        assert_eq!(audit(&dir).unwrap().fault(), Some(Fault::ChainedConflict));
+
+        // The same hook in both places is no collision: install proceeds.
+        let same = Audit::of(Some(b(PREK_SHIM)), Some(b(USER_HOOK)), Some(b(USER_HOOK)));
+        assert!(!same.chained_conflict);
+        assert_eq!(same.fault(), Some(Fault::NotInstalled));
+        // A foreign hook at `.legacy` with no shim above it is never displaced.
+        let unshimmed = Audit::of(None, Some(b(second)), Some(b(USER_HOOK)));
+        assert!(!unshimmed.chained_conflict);
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
