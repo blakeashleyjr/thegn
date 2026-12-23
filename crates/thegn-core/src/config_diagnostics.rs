@@ -1,5 +1,11 @@
 //! Bounded suppression of unchanged runtime configuration diagnostics.
 //! Strict validation still returns every diagnostic on every invocation.
+//!
+//! Within one process [`Recent`] admits each diagnostic once per source
+//! content. A CLI process is short-lived, so the in-process window alone
+//! re-printed every warning on every invocation (THE-4024); an installed
+//! [`install_ledger`] file carries the same fingerprints across processes, so
+//! a warning prints once per change of the file that raised it.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -8,6 +14,7 @@ use std::sync::{Mutex, OnceLock};
 
 const MAX_DIAGNOSTICS: usize = 256;
 thread_local! { static SOURCE: Cell<u64> = const { Cell::new(0) }; }
+thread_local! { static CONTENT: Cell<u64> = const { Cell::new(0) }; }
 thread_local! { static CAPTURE: RefCell<Option<Vec<String>>> = const { RefCell::new(None) }; }
 thread_local! { static SUPPLIED: RefCell<Option<Vec<String>>> = const { RefCell::new(None) }; }
 thread_local! { static QUIET: Cell<bool> = const { Cell::new(false) }; }
@@ -24,19 +31,114 @@ fn fingerprint(value: impl Hash) -> u64 {
 
 /// A scope includes source identity and content. Nested overlays restore their
 /// parent on return; parallel hydration threads never exchange source context.
-pub(crate) struct SourceGuard(u64);
+pub(crate) struct SourceGuard(u64, u64);
 impl Drop for SourceGuard {
     fn drop(&mut self) {
         SOURCE.set(self.0);
+        CONTENT.set(self.1);
     }
 }
 
 pub(crate) fn source(identity: impl Hash, content: &str) -> SourceGuard {
     let identity = fingerprint((SOURCE.get(), identity));
+    let content = fingerprint(content);
     if let Ok(mut seen) = recent().lock() {
-        seen.observe_source(identity, fingerprint(content));
+        seen.observe_source(identity, content);
     }
-    SourceGuard(SOURCE.replace(identity))
+    SourceGuard(SOURCE.replace(identity), CONTENT.replace(content))
+}
+
+/// Cross-process memory of diagnostics already printed, keyed by source
+/// identity, source content and message. Holds only fixed-size fingerprints.
+struct Ledger {
+    path: std::path::PathBuf,
+    keys: VecDeque<u64>,
+}
+
+impl Ledger {
+    fn parse(body: &str) -> VecDeque<u64> {
+        let mut keys: VecDeque<u64> = body
+            .lines()
+            .filter_map(|line| u64::from_str_radix(line.trim(), 16).ok())
+            .collect();
+        while keys.len() > MAX_DIAGNOSTICS {
+            keys.pop_front();
+        }
+        keys
+    }
+
+    fn render(keys: &VecDeque<u64>) -> String {
+        keys.iter().map(|key| format!("{key:016x}\n")).collect()
+    }
+
+    /// Whether `key` is new; a new key is remembered (oldest evicted).
+    fn admit(&mut self, key: u64) -> bool {
+        if self.keys.contains(&key) {
+            return false;
+        }
+        if self.keys.len() == MAX_DIAGNOSTICS {
+            self.keys.pop_front();
+        }
+        self.keys.push_back(key);
+        true
+    }
+
+    fn persist(&self) {
+        // Best-effort: a ledger that cannot be written only means the warning
+        // prints again next time, which is the pre-ledger behaviour.
+        let tmp = self
+            .path
+            .with_extension(format!("tmp-{}", std::process::id()));
+        let written = self
+            .path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&tmp, Self::render(&self.keys)))
+            .and_then(|()| std::fs::rename(&tmp, &self.path));
+        if let Err(error) = written {
+            tracing::debug!(target: "thegn::config", %error, "config warning ledger not saved");
+            if tmp.exists() && std::fs::remove_file(&tmp).is_err() {
+                tracing::debug!(target: "thegn::config", "config warning ledger temp file left");
+            }
+        }
+    }
+}
+
+static LEDGER: OnceLock<Mutex<Ledger>> = OnceLock::new();
+
+/// Remember printed configuration warnings in `path` across processes, so a
+/// CLI verb prints each one once per change of the file that raised it
+/// (THE-4024). Repeats are still logged at debug level (`THEGN_LOG=debug`),
+/// and `thegn config validate` always lists every finding. Blocking: call
+/// once at process start, never from an event loop. A second call is ignored.
+pub fn install_ledger(path: std::path::PathBuf) {
+    let body = std::fs::read_to_string(&path).unwrap_or_default();
+    let keys = Ledger::parse(&body);
+    if LEDGER.set(Mutex::new(Ledger { path, keys })).is_err() {
+        tracing::debug!(target: "thegn::config", "config warning ledger already installed");
+    }
+}
+
+/// Whether the installed ledger lets this diagnostic print. Diagnostics raised
+/// outside any source scope have no content to tie them to, so they are never
+/// suppressed across processes (a fix could not re-arm them).
+fn ledger_admits(diagnostic: &str) -> bool {
+    let Some(ledger) = LEDGER.get() else {
+        return true;
+    };
+    let source = SOURCE.get();
+    if source == 0 {
+        return true;
+    }
+    let Ok(mut ledger) = ledger.lock() else {
+        return true;
+    };
+    if ledger.admit(fingerprint((source, CONTENT.get(), diagnostic))) {
+        ledger.persist();
+        true
+    } else {
+        false
+    }
 }
 
 #[derive(Default)]
@@ -91,8 +193,10 @@ pub(crate) fn warn(message: &str) {
             .lock()
             .map(|mut seen| seen.admit(SOURCE.get(), (std::panic::Location::caller(), &message)))
             .unwrap_or(true);
-    if emit {
+    if emit && ledger_admits(&message) {
         crate::msg::warn(&format!("config: {message}"));
+    } else if emit {
+        tracing::debug!(target: "thegn::config", %message, "config warning already shown for this file");
     }
 }
 
@@ -162,6 +266,65 @@ pub(crate) fn capture_quiet<T>(action: impl FnOnce() -> T) -> (T, Vec<String>, V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ledger_prints_a_warning_once_per_file_content_across_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config-warnings");
+        let key = |content: &str, message: &str| {
+            fingerprint((
+                fingerprint(("/cfg/config.toml",)),
+                fingerprint(content),
+                message,
+            ))
+        };
+        let stage = "pipeline stage \"b\" is not the first stage";
+        // First CLI invocation prints and records it.
+        let mut first = Ledger {
+            path: path.clone(),
+            keys: VecDeque::new(),
+        };
+        assert!(first.admit(key("v1", stage)));
+        first.persist();
+        // Every later invocation reloads the ledger and stays quiet ...
+        for _ in 0..10 {
+            let mut next = Ledger {
+                path: path.clone(),
+                keys: Ledger::parse(&std::fs::read_to_string(&path).unwrap()),
+            };
+            assert!(!next.admit(key("v1", stage)));
+        }
+        // ... until the file changes, which re-arms the same warning once.
+        let mut edited = Ledger {
+            path: path.clone(),
+            keys: Ledger::parse(&std::fs::read_to_string(&path).unwrap()),
+        };
+        assert!(edited.admit(key("v2", stage)));
+        assert!(!edited.admit(key("v2", stage)));
+        // A different warning in the same file is its own entry.
+        assert!(edited.admit(key("v2", "[observe] is no longer supported and is ignored")));
+    }
+
+    #[test]
+    fn ledger_is_bounded_and_ignores_garbage_lines() {
+        let mut body = String::from("not-hex\n\n");
+        for key in 0..(MAX_DIAGNOSTICS as u64 + 20) {
+            body.push_str(&format!("{key:016x}\n"));
+        }
+        let keys = Ledger::parse(&body);
+        assert_eq!(keys.len(), MAX_DIAGNOSTICS);
+        assert_eq!(keys.front(), Some(&20));
+        assert_eq!(Ledger::parse(&Ledger::render(&keys)), keys);
+    }
+
+    #[test]
+    fn warnings_outside_a_source_scope_are_never_suppressed_across_processes() {
+        // No source scope on this test thread: a fix could not re-arm the
+        // warning, so the ledger must not swallow it.
+        assert_eq!(SOURCE.get(), 0);
+        assert!(ledger_admits("unscoped"));
+        assert!(ledger_admits("unscoped"));
+    }
 
     #[test]
     fn content_and_source_determine_deduplication() {
@@ -338,7 +501,10 @@ mod tests {
 
         assert_eq!(supplied, vec!["sandbox.enabled:override"]);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert_eq!(warnings[0], "sandbox.enabled: invalid override value (ignored)");
+        assert_eq!(
+            warnings[0],
+            "sandbox.enabled: invalid override value (ignored)"
+        );
         assert!(!warnings[0].contains(token), "{}", warnings[0]);
     }
 

@@ -48,10 +48,16 @@ pub const DEFAULT_TTL: Duration = Duration::from_millis(2500);
 /// At most this many toasts are kept; older ones drop off the bottom.
 const MAX_TOASTS: usize = 3;
 
+/// How many distinct once-per-config notices are remembered.
+const MAX_NOTICES: usize = 64;
+
 /// A bounded, self-expiring stack of toasts.
 #[derive(Debug, Default)]
 pub struct Toasts {
     stack: Vec<Toast>,
+    /// Fingerprints of the configuration notices already shown under the
+    /// current configuration (THE-4024). Fixed-size hashes, oldest first.
+    notices: std::collections::VecDeque<u64>,
 }
 
 impl Toasts {
@@ -82,6 +88,35 @@ impl Toasts {
     /// A neutral info toast with a caller-chosen TTL (longer-lived notices).
     pub fn info_ttl(&mut self, message: impl Into<String>, now: Instant, ttl: Duration) {
         self.push(INFO, message, now, ttl);
+    }
+
+    /// Toast a configuration diagnostic (a refused trusted overlay, an
+    /// invalid block) at most once per configuration (THE-4024). The same
+    /// refusal is recomputed on every queue pass and worktree switch; only
+    /// the first sighting toasts. Returns `true` when this call showed it, so
+    /// the caller can still put the full text in the status line either way.
+    /// [`Self::forget_notices`] re-arms every notice after a config reload.
+    pub fn notice_once(&mut self, message: impl Into<String>, now: Instant, ttl: Duration) -> bool {
+        use std::hash::{Hash, Hasher};
+        let message = message.into();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        message.hash(&mut hasher);
+        let key = hasher.finish();
+        if self.notices.contains(&key) {
+            return false;
+        }
+        if self.notices.len() == MAX_NOTICES {
+            self.notices.pop_front();
+        }
+        self.notices.push_back(key);
+        self.push(INFO, message, now, ttl);
+        true
+    }
+
+    /// The configuration changed: a diagnostic that is still present after
+    /// the reload is shown once more.
+    pub fn forget_notices(&mut self) {
+        self.notices.clear();
     }
 
     /// Drop every toast whose deadline has passed. Returns `true` when the
@@ -216,6 +251,38 @@ mod tests {
         // At t0+3s the 2s toast is gone but the 5s one survives.
         assert!(toasts.prune(t0 + Duration::from_secs(3)));
         assert_eq!(toasts.lines().len(), 1);
+    }
+
+    #[test]
+    fn config_notice_toasts_once_until_the_config_reloads() {
+        let mut t = Toasts::default();
+        let now = base();
+        let ttl = Duration::from_secs(8);
+        let refusal = "/repo: trusted [project.thegn] overlay refused: add `repo_path`";
+        // Ten worktree switches / queue passes recompute the same refusal.
+        let shown = (0..10)
+            .filter(|i| t.notice_once(refusal, now + Duration::from_secs(*i), ttl))
+            .count();
+        assert_eq!(shown, 1);
+        assert_eq!(t.lines().len(), 1, "one toast, not a stack of repeats");
+        // A different diagnostic is its own notice.
+        assert!(t.notice_once("pipeline stage \"b\" is not the first stage", now, ttl));
+        // A config reload re-arms a diagnostic that is still present.
+        t.forget_notices();
+        assert!(t.notice_once(refusal, now, ttl));
+        assert!(!t.notice_once(refusal, now, ttl));
+    }
+
+    #[test]
+    fn config_notice_ledger_is_bounded() {
+        let mut t = Toasts::default();
+        let now = base();
+        for i in 0..MAX_NOTICES + 5 {
+            t.notice_once(format!("notice {i}"), now, DEFAULT_TTL);
+        }
+        assert_eq!(t.notices.len(), MAX_NOTICES);
+        // The oldest notice fell out of the window and may show again.
+        assert!(t.notice_once("notice 0", now, DEFAULT_TTL));
     }
 
     #[test]

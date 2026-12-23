@@ -796,6 +796,18 @@ validation SHALL continue reporting the complete diagnostic set. Config log
 reconciliation SHALL preserve default third-party warning suppression and SHALL
 NOT override explicit user logging directives.
 
+A CLI invocation SHALL print a config warning tied to a source file at most
+once per change of that file's content: the fingerprints of printed warnings
+(source identity, source content and message, never values) SHALL persist in a
+bounded state-directory ledger, and a repeat SHALL be logged only at debug
+level. A warning raised outside any source scope SHALL NOT be suppressed
+across processes. The interactive host SHALL toast a configuration refusal it
+recomputes on every pass (a refused trusted `[project.*]` overlay seen by the
+PR queue or merge queue) at most once per configuration, with the full text in
+the status line and a pointer to `thegn config validate`; a config reload SHALL
+re-arm it. `thegn config validate` and `thegn doctor` SHALL list preset and
+pipeline warnings and the current repository's overlay refusal until fixed.
+
 #### Scenario: Unchanged legacy configuration is loaded repeatedly
 
 - **WHEN** background hydration reloads an unchanged source with legacy keys
@@ -806,6 +818,21 @@ NOT override explicit user logging directives.
 
 - **WHEN** the source content or actionable diagnostic changes
 - **THEN** the new warning is emitted rather than hidden by an earlier warning
+
+#### Scenario: A CLI warning prints once per file change
+
+- **WHEN** a config file carries an unreachable pipeline stage and ten CLI
+  commands run without the file changing
+- **THEN** the pipeline warning prints on the first command only, and prints
+  once more after the file is edited while the stage is still unreachable
+
+#### Scenario: A refused overlay toasts once
+
+- **WHEN** a trusted `[project.<key>]` block is refused and the PR queue and
+  merge queue recompute the refusal across ten worktree switches
+- **THEN** the refusal is toasted at most once per queue until the config
+  reloads, the status line carries the full text, and `thegn config validate`
+  lists the refusal with its fix
 
 #### Scenario: Log level reconciles without an explicit environment filter
 

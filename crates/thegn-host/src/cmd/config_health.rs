@@ -109,6 +109,11 @@ pub(crate) fn collect(main_path: &Path, repo_context: Option<&Path>) -> ConfigHe
             for warning in crate::agent_run::headless_settings_warnings(&effective_config) {
                 add_warning(&mut health, main_path, warning);
             }
+            // THE-4024: the soft warnings startup prints once per file change
+            // (and the TUI toasts once) stay listed here until fixed.
+            for warning in soft_post_load_warnings(&effective_config, repo_context) {
+                add_warning(&mut health, main_path, warning);
+            }
         }
         Err(detail) if health.problems() == 0 => add_problem(
             &mut health,
@@ -128,6 +133,32 @@ pub(crate) fn collect(main_path: &Path, repo_context: Option<&Path>) -> ConfigHe
     }
 
     health
+}
+
+/// The post-load warnings startup emits outside `Config::load` (presets,
+/// pipeline edges) and the trusted `[project.*]` overlay refusal for the
+/// repository at `repo_context`. These are deduplicated at runtime, so
+/// validation is where they stay visible until fixed (THE-4024).
+fn soft_post_load_warnings(
+    cfg: &thegn_core::config::Config,
+    repo_context: Option<&Path>,
+) -> Vec<String> {
+    let mut out = thegn_core::config_presets::preset_warnings(cfg);
+    out.extend(thegn_core::config_pipeline::pipeline_warnings(cfg));
+    let root = repo_context
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .and_then(|path| thegn_core::repo::main_worktree(&path));
+    if let Some(root) = root
+        && let Some(refusal) = cfg.workspace_overlay_refusal(&root)
+    {
+        out.push(format!(
+            "{}: {refusal} (fix the block in the config file; `thegn config explain <key>` \
+             shows which layer applies)",
+            root.display()
+        ));
+    }
+    out
 }
 
 fn validate_toml_file(health: &mut ConfigHealth, layer: Layer, path: &Path) {
@@ -632,6 +663,36 @@ mod tests {
         // The environment layer's own refusal is covered without mutating
         // this process (`just coverage` runs every test in ONE process) by
         // `config_admission::tests::rejection_detail_names_source_and_key…`.
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture invokes git off the event loop")]
+    fn validate_lists_pipeline_warnings_and_overlay_refusals() {
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.workspace.insert("acme".into(), Default::default());
+        cfg.workspace.insert("ACME".into(), Default::default());
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("acme");
+        std::fs::create_dir_all(&repo).unwrap();
+        let ok = thegn_core::util::git_cmd(&repo)
+            .args(["init", "-q"])
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !ok {
+            return; // no git on this host
+        }
+        let warnings = soft_post_load_warnings(&cfg, Some(&repo));
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("overlay refused") && w.contains("thegn config explain")),
+            "{warnings:?}"
+        );
+        // No repository: no refusal line, and no crash.
+        let empty = tempfile::tempdir().unwrap();
+        let none =
+            soft_post_load_warnings(&thegn_core::config::Config::default(), Some(empty.path()));
+        assert!(none.is_empty(), "{none:?}");
     }
 
     #[test]

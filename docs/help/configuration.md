@@ -722,6 +722,14 @@ thegn keys validate      # chord conflicts; exits non-zero, so it fits a hook
 thegn keys hints --zone sidebar   # what that zone's hint strip renders
 ```
 
+A config warning (a legacy key, an unreachable pipeline stage, a duplicate
+preset) prints once per change of the file that raised it, not on every
+command; `THEGN_LOG=debug` shows the repeats. In the app, a refused trusted
+`[project.<key>]` block that stops the PR or merge queue is toasted once per
+config, with the full text on the status line. `thegn config validate` and
+`thegn doctor` keep listing these warnings and the current repository's overlay
+refusal until they are fixed.
+
 Custom Git command hotkeys in `[[git_commands]]` should avoid `j`, `k` and `q`,
 in either case: those keys move through or cancel the custom-command menu.
 `thegn config validate` warns about them; the command remains available by

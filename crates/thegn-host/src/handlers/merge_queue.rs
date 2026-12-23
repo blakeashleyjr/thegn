@@ -60,6 +60,10 @@ pub(crate) enum DriveMsg {
     Note(String),
     /// The drive (or a pre-drive step) failed outright.
     Failed(String),
+    /// The drive was refused by a configuration diagnostic (a refused trusted
+    /// overlay). Terminal like [`DriveMsg::Failed`], but toasted at most once
+    /// per configuration (THE-4024).
+    ConfigRefused(String),
 }
 
 /// Ensures an off-loop land or drain releases the shared inflight flag even
@@ -78,7 +82,10 @@ impl<'a> DriveTerminalGuard<'a> {
     }
 
     fn send(&mut self, message: DriveMsg) {
-        if matches!(&message, DriveMsg::Done(_) | DriveMsg::Failed(_)) {
+        if matches!(
+            &message,
+            DriveMsg::Done(_) | DriveMsg::Failed(_) | DriveMsg::ConfigRefused(_)
+        ) {
             self.terminal_sent = true;
         }
         (self.send)(message);
@@ -202,33 +209,61 @@ pub(crate) struct DrivePlan {
 /// overlay refusal and the repo's own `enabled` switch, the remote-target
 /// guard, and collect the rows still to drain. `Err` is the refusal to report.
 /// **Blocking** (git and the database).
-pub(crate) fn plan_drive(cfg: &Config, any_path: &std::path::Path) -> Result<DrivePlan, String> {
+/// Why a drain was not planned. A refused trusted overlay is a configuration
+/// diagnostic: it is recomputed on every pass until the config changes, so the
+/// UI shows it once rather than toasting it on every pass (THE-4024).
+pub(crate) enum PlanRefusal {
+    Config(String),
+    Other(String),
+}
+
+impl From<String> for PlanRefusal {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<PlanRefusal> for String {
+    fn from(refusal: PlanRefusal) -> Self {
+        match refusal {
+            PlanRefusal::Config(message) | PlanRefusal::Other(message) => message,
+        }
+    }
+}
+
+pub(crate) fn plan_drive(
+    cfg: &Config,
+    any_path: &std::path::Path,
+) -> Result<DrivePlan, PlanRefusal> {
     let Some(root) = integrate::main_checkout(any_path) else {
-        return Err("not inside a git repository".into());
+        return Err(PlanRefusal::Other("not inside a git repository".into()));
     };
     // THE-515: the dispatch is armed on the GLOBAL `enabled` flag; the
     // repo's resolved policy decides here. A refused (ambiguous) trusted
     // overlay, or a queue the repo's own overlay turned off, drains
     // nothing — no gates, no conflict agents.
     if let Some(refusal) = cfg.workspace_overlay_refusal(&root) {
-        return Err(format!("{}: {refusal}", root.display()));
+        return Err(PlanRefusal::Config(format!(
+            "{}: {refusal}",
+            root.display()
+        )));
     }
     // Repo-resolved, inside the blocking task: the loop must not pay for the
     // git call that derives the workspace slug.
     let mq = cfg.repo_merge_queue(&root);
     if !mq.enabled {
-        return Err(format!(
+        return Err(PlanRefusal::Other(format!(
             "Merge queue disabled for {} by its [project.*.merge_queue] block",
             root.display()
-        ));
+        )));
     }
     let db = Db::open().map_err(|e| format!("db: {e}"))?;
     // The fold runs in the target repo's object store; a remote target must
     // be drained on its own host (see the guidance).
     let push_mode = mq.remote_mode == thegn_core::config::MergeRemoteMode::Push;
     match crate::merge_ops::target_guard_for_mode(&db, &root, push_mode) {
-        Ok(Some(msg)) => return Err(msg),
-        Err(error) => return Err(format!("remote-target guard: {error}")),
+        Ok(Some(msg)) => return Err(msg.into()),
+        Err(error) => return Err(format!("remote-target guard: {error}").into()),
         Ok(None) => {}
     }
     let rows = merge_driver::rows_for_repo(&db, &root)
@@ -255,7 +290,11 @@ pub(crate) fn plan_drive(cfg: &Config, any_path: &std::path::Path) -> Result<Dri
 fn drive_blocking(cfg: &Config, any_path: &std::path::Path, mut send: impl FnMut(DriveMsg)) {
     let plan = match plan_drive(cfg, any_path) {
         Ok(plan) => plan,
-        Err(refusal) => {
+        Err(PlanRefusal::Config(refusal)) => {
+            send(DriveMsg::ConfigRefused(refusal));
+            return;
+        }
+        Err(PlanRefusal::Other(refusal)) => {
             send(DriveMsg::Failed(refusal));
             return;
         }
@@ -274,6 +313,12 @@ fn drive_blocking(cfg: &Config, any_path: &std::path::Path, mut send: impl FnMut
         });
     });
     send(DriveMsg::Done(out));
+}
+
+/// The status/toast text for a configuration refusal: the full diagnostic plus
+/// where to see and fix it, so a truncated toast is still actionable.
+pub(crate) fn config_notice_text(surface: &str, diagnostic: &str) -> String {
+    format!("{surface}: {diagnostic} (see `thegn config validate`)")
 }
 
 // ---------------------------------------------------------------------------
@@ -608,6 +653,15 @@ pub(crate) fn drain_drive_msgs(
                     now,
                     std::time::Duration::from_secs(6),
                 );
+            }
+            DriveMsg::ConfigRefused(e) => {
+                // THE-4024: the full text stays in the status line; the toast
+                // fires once per configuration, not on every drain.
+                *ctx.fold_inflight = false;
+                let text = config_notice_text("Merge queue", &e);
+                ctx.model.status = text.clone();
+                ctx.toasts
+                    .notice_once(text, now, std::time::Duration::from_secs(10));
             }
         }
         *ctx.dirty = true;

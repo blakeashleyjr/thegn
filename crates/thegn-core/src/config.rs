@@ -67,6 +67,24 @@ pub fn config_warn(msg: &str) {
     crate::config_diagnostics::warn(msg);
 }
 
+pub use crate::config_diagnostics::install_ledger as install_warning_ledger;
+
+/// Ties the [`config_warn`] calls made while it is alive to one configuration
+/// file and its content, so they are deduplicated per file change rather than
+/// per process (THE-4024). Drop it to end the scope.
+pub struct WarningScope {
+    _guard: crate::config_diagnostics::SourceGuard,
+}
+
+/// Open a [`WarningScope`] for warnings derived from the file at `path` whose
+/// current text is `content` (soft post-load checks such as pipeline and
+/// preset warnings, which run outside `Config::load`).
+pub fn warning_scope(path: &Path, content: &str) -> WarningScope {
+    WarningScope {
+        _guard: crate::config_diagnostics::source(("post-load", path), content),
+    }
+}
+
 /// Validate a chrono strftime format string.
 ///
 /// `DateTime::format()` is **lazy**: it hands back a `DelayedFormat` that only

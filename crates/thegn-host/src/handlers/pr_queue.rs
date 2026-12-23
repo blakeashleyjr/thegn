@@ -56,13 +56,21 @@ pub(crate) enum PrqMsg {
     /// refused. Unlike [`PrqMsg::Failed`] it never ends a refresh pass: a
     /// mutation can fail while a pass is still running.
     Refused(String),
+    /// The pass was refused by a configuration diagnostic (a refused trusted
+    /// overlay). Ends the pass like [`PrqMsg::Failed`], but the loop toasts
+    /// it at most once per configuration (THE-4024): the ticker recomputes
+    /// the same refusal on every pass.
+    ConfigRefused(String),
 }
 
 impl PrqMsg {
     /// Whether this message ends the in-flight refresh pass (clears the
     /// loop's one-pass-at-a-time latch). Only the pass itself may end it.
     pub(crate) fn ends_refresh(&self) -> bool {
-        matches!(self, PrqMsg::Done(_) | PrqMsg::Failed(_))
+        matches!(
+            self,
+            PrqMsg::Done(_) | PrqMsg::Failed(_) | PrqMsg::ConfigRefused(_)
+        )
     }
 }
 
@@ -336,7 +344,10 @@ pub(crate) fn drive_blocking(
         // refused trusted overlay is reported; a queue the repo turned off is
         // a quiet no-op. Neither talks to the forge or dispatches an agent.
         if let Some(refusal) = cfg.workspace_overlay_refusal(&root) {
-            send(PrqMsg::Failed(format!("{}: {refusal}", root.display())));
+            send(PrqMsg::ConfigRefused(format!(
+                "{}: {refusal}",
+                root.display()
+            )));
             return;
         }
         // Repo-resolved inside the blocking task: the loop must not pay for the
@@ -1091,6 +1102,13 @@ pub(crate) fn drain_msgs(
                     .info_ttl(m, now, std::time::Duration::from_secs(8));
                 *ctx.want_model_refresh = true;
             }
+            PrqMsg::ConfigRefused(m) => {
+                let text = crate::handlers::merge_queue::config_notice_text("PR queue", &m);
+                ctx.model.status = text.clone();
+                ctx.toasts
+                    .notice_once(text, now, std::time::Duration::from_secs(10));
+                *ctx.want_model_refresh = true;
+            }
         }
     }
     more_pending
@@ -1708,7 +1726,7 @@ mod tests {
         let sent = sent.into_inner();
         assert_eq!(sent.len(), 1);
         assert!(
-            matches!(&sent[0], PrqMsg::Failed(m) if m.contains("refused") && m.contains("`ACME`")),
+            matches!(&sent[0], PrqMsg::ConfigRefused(m) if m.contains("refused") && m.contains("`ACME`")),
             "refusal must be reported, not a drive pass"
         );
     }

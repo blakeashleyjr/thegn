@@ -2371,6 +2371,14 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
                 | Command::VercelExec { .. }
         )
     );
+    // THE-4024: a config warning prints once per change of the file that
+    // raised it, not on every CLI invocation. Installed before the first
+    // config load; stdio bridges never print warnings, so skip the read.
+    if !is_stdio_bridge {
+        thegn_core::config::install_warning_ledger(
+            thegn_core::util::xdg_state_home().join("thegn/config-warnings-seen"),
+        );
+    }
     // Resolve MCP's scope ceiling before migration and profile rerooting so
     // only an effective read grant takes the read-only startup path.
     let startup_secret_config = thegn_core::config::Config::load_layered(
@@ -2964,15 +2972,36 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             "release channel neutralised configured experimental features");
     }
     let cfg = cfg;
-    // Best-effort `[[presets]]` warnings (duplicate names, unknown template
-    // refs) — soft, never blocking; hard errors surface in `config validate`.
-    for w in thegn_core::config_presets::preset_warnings(&cfg) {
-        thegn_core::config::config_warn(&w);
-    }
-    // Same soft channel for `[[pipeline.stages]]`: a stage no `next` reaches is
-    // usually a renamed edge, never a reason to refuse to start.
-    for w in thegn_core::config_pipeline::pipeline_warnings(&cfg) {
-        thegn_core::config::config_warn(&w);
+    {
+        let presets = thegn_core::config_presets::preset_warnings(&cfg);
+        let pipeline = thegn_core::config_pipeline::pipeline_warnings(&cfg);
+        // THE-4024: scope these soft post-load warnings to the config file's
+        // content, so the warning ledger prints each once per file change.
+        // Read only when there is something to say.
+        let _scope = (!presets.is_empty() || !pipeline.is_empty()).then(|| {
+            let path = cli
+                .config
+                .clone()
+                .unwrap_or_else(thegn_core::config::Config::path);
+            use crate::config_capture::ConfigSourceReader as _;
+            let content = crate::platform::config_file_capture::startup_reader()
+                .read_bounded(&path, thegn_core::config_budget::MAX_SOURCE_BYTES)
+                .ok()
+                .flatten()
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default();
+            thegn_core::config::warning_scope(&path, &content)
+        });
+        // Best-effort `[[presets]]` warnings (duplicate names, unknown template
+        // refs) — soft, never blocking; hard errors surface in `config validate`.
+        for w in presets {
+            thegn_core::config::config_warn(&w);
+        }
+        // Same soft channel for `[[pipeline.stages]]`: a stage no `next` reaches
+        // is usually a renamed edge, never a reason to refuse to start.
+        for w in pipeline {
+            thegn_core::config::config_warn(&w);
+        }
     }
     crate::forge_handle::install(&cfg);
     crate::provider_factory::install_managed_key_scope(cfg.credentials.ssh.managed_key_scope);
