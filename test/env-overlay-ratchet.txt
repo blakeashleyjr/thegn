@@ -71,6 +71,8 @@
 # public static files mounted by `thegn serve`, so it has its own env knob.
 # serve.device_token_* is credential-lifetime policy reviewed in file config,
 # not an ambient launcher knob.
+# serve.health_bind — a separate unauthenticated probe listener belongs to the
+# reviewed remote-serving trust boundary, never an ambient launcher override.
 # serve.iroh.* — serve authority is global user config only.
 # tools.drawer_* — structured per-entry drawer metadata; list entries have no
 # stable index-addressable THEGN_* environment override.
@@ -512,6 +514,7 @@ serve.bind
 serve.cors_origins
 serve.device_token_idle_days
 serve.device_token_max_days
+serve.health_bind
 serve.iroh.relay
 serve.iroh.relay_urls
 serve.local_admin

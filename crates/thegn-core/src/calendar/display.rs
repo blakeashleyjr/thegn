@@ -88,6 +88,11 @@ impl DisplayText {
             }
         }
         candidate.truncate(last_fitting_end);
+        // The cut can land right after a separator's space; a field never
+        // ends in one (and keeping it would make the policy non-idempotent).
+        while candidate.ends_with(' ') {
+            candidate.pop();
+        }
         Self(candidate)
     }
 
@@ -185,6 +190,18 @@ mod tests {
             );
             assert!(!text.as_str().is_empty());
         }
+    }
+
+    #[test]
+    fn cell_truncation_never_leaves_a_trailing_space() {
+        // 128 wide words: 255 scalars (128 wide characters plus 127 spaces)
+        // but 383 cells, so the cell cut applies, and the longest fitting
+        // prefix ("界 " x 85, 255 cells) ends on the separator space.
+        let raw = "界 ".repeat(300);
+        let text = DisplayText::new(&raw, Field::Title);
+        assert_eq!(text.as_str(), "界 ".repeat(85).trim_end());
+        assert_eq!(text.cells(), 254);
+        assert_eq!(DisplayText::new(text.as_str(), Field::Title), text);
     }
 
     #[test]

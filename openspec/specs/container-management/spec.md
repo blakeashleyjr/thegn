@@ -90,6 +90,12 @@ failures rather than swallowing them.
 - **WHEN** a container runtime reports an `Up` status containing `(Paused)`
 - **THEN** the Containers tab labels it `paused` and does not report it as running
 
+#### Scenario: A bare paused state is shown as paused
+
+- **WHEN** podman reports a container status of `paused` (any case)
+- **THEN** the Containers tab labels it `paused`, not `stopped`, and prune
+  leaves it in place
+
 ### Requirement: Expensive container sampling is gated on visibility
 
 The ambient refresh SHALL keep only the cheap container listing (names,
@@ -193,6 +199,13 @@ sweep) — never on a background schedule.
 #### Scenario: Docker prune removes each owned tag once per image size
 
 - **WHEN** Docker reports one image under two managed tags and a foreign tag
+- **THEN** prune targets both managed references, preserves the foreign
+  reference, and counts the image size once
+
+#### Scenario: Podman prune reads every name of an image
+
+- **WHEN** podman reports one image whose `Names` list a foreign tag followed
+  by two managed tags
 - **THEN** prune targets both managed references, preserves the foreign
   reference, and counts the image size once
 

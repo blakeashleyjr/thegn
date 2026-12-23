@@ -5,7 +5,7 @@
 #
 #   sc_init ITEM OUTDIR        evidence file is OUTDIR/ITEM.evidence.jsonl
 #   sc_case ID EXPECT cmd...   run cmd (timeout $SC_TIMEOUT, default 30 s), append one
-#                              JSON line: {id,macos,arch,thegn_commit,cmd,rc,expect,
+#                              JSON line: {id,macos,arch,thegn_commit,cmd,argv,rc,expect,
 #                              stdout_sha,stdout_head,stderr_head,verdict}
 #                              EXPECT: rc0 | rcnz | <integer rc> | any
 #                              verdict: pass | fail | recorded | skipped-not-installed
@@ -65,14 +65,15 @@ PY
     "$(sc_json "$SC_COMMIT")" "$(sc_source_modified_json)" "$(sc_json "$script_path")" >>"$SP_EVID"
 }
 
-sc_line() { # sc_line ID CMD RC EXPECT SHA OUT ERR VERDICT
-  local command_text command_json stdout_text stderr_text stdout_json stderr_json
+sc_line() { # sc_line ID CMD_JSON RC EXPECT SHA OUT ERR VERDICT [ARGV_JSON [OUTPUTS_JSON]]
+  local command_text command_json stdout_text stderr_text stdout_json stderr_json argv_json
   command_text="$(printf '%s' "$2" | sp_redact)"
   case "$command_text" in
   \[*) command_json="$command_text" ;;
   *) command_json="$(sc_json "$command_text")" ;;
   esac
-  if [ "${9:-0}" = 1 ]; then
+  argv_json="${9:-[]}"
+  if [ "${10:-0}" = 1 ]; then
     stdout_json="$6"
     stderr_json="$7"
   else
@@ -81,36 +82,64 @@ sc_line() { # sc_line ID CMD RC EXPECT SHA OUT ERR VERDICT
     stdout_json="$(sc_json "$stdout_text")"
     stderr_json="$(sc_json "$stderr_text")"
   fi
-  printf '{"id":%s,"macos":%s,"arch":%s,"thegn_commit":%s,"source_modified":%s,"cmd":%s,"rc":%s,"expect":%s,"stdout_sha":%s,"stdout_head":%s,"stderr_head":%s,"verdict":%s}\n' \
+  printf '{"id":%s,"macos":%s,"arch":%s,"thegn_commit":%s,"source_modified":%s,"cmd":%s,"argv":%s,"rc":%s,"expect":%s,"stdout_sha":%s,"stdout_head":%s,"stderr_head":%s,"verdict":%s}\n' \
     "$(sc_json "$1")" "$(sc_json "$SC_MACOS")" "$(sc_json "$SC_ARCH")" "$(sc_json "$SC_COMMIT")" \
-    "$(sc_source_modified_json)" "$command_json" "$3" "$(sc_json "$4")" \
+    "$(sc_source_modified_json)" "$command_json" "$argv_json" "$3" "$(sc_json "$4")" \
     "$(sc_json "$5")" "$stdout_json" "$stderr_json" "$(sc_json "$8")" >>"$SP_EVID"
 }
 
+sc_argv_json() {
+  python3 -c '
+import json, os, re, sys
+args = sys.argv[1:]
+home = os.environ.get("HOME", "")
+user = os.environ.get("SP_REDACT_USER") or os.environ.get("USER", "")
+host = os.environ.get("SP_REDACT_HOST", "")
+values = [(home, "<HOME>"), ("/Users/" + user if user else "", "/Users/<USER>"),
+          ("/home/" + user if user else "", "/home/<USER>"),
+          (os.environ.get("SP_REDACT_EXTRA_1", ""), "<LOCAL>"),
+          (os.environ.get("SP_REDACT_EXTRA_2", ""), "<LOCAL>")]
+for i, value in enumerate(args):
+    for source, replacement in sorted(values, key=lambda pair: len(pair[0]), reverse=True):
+        if source:
+            value = value.replace(source, replacement)
+    for source, replacement in ((user, "<USER>"), (host, "<HOST>")):
+        if source:
+            value = re.sub(r"(?<![A-Za-z0-9_.-])" + re.escape(source) + r"(?![A-Za-z0-9_.-])", replacement, value)
+    args[i] = value
+print(json.dumps(args, ensure_ascii=False), end="")
+' "$@"
+}
+
+sc_classify_rc() { # sc_classify_rc EXPECT RC -> pass | fail | recorded
+  local expect="$1" rc="$2"
+  case "$expect" in
+  rc0) [ "$rc" -eq 0 ] && printf '%s\n' pass || printf '%s\n' fail ;;
+  rcnz) [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] && printf '%s\n' pass || printf '%s\n' fail ;;
+  any) printf '%s\n' recorded ;;
+  *) [ "$rc" -eq "$expect" ] && printf '%s\n' pass || printf '%s\n' fail ;;
+  esac
+}
+
 sc_skip() {
-  sc_line "$1" "[]" -1 skipped "" "" "$2" skipped-not-installed
+  sc_line "$1" "[]" -1 skipped "" "" "$2" skipped-not-installed "[]"
 }
 
 sc_case() {
-  local id="$1" expect="$2" needs rc=0 sha verdict out err base command_text json_fields=0
+  local id="$1" expect="$2" needs rc=0 sha verdict out err base argv_json json_fields=0
   shift 2
   needs="${SC_NEEDS:-$1}"
   base="$SP_OUT/$SP_ITEM/$id"
   if ! command -v "$needs" >/dev/null 2>&1; then
-    command_text="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:], ensure_ascii=True), end="")' "$@")"
-    sc_line "$id" "$command_text" -1 "$expect" "" "" "not installed: $needs" skipped-not-installed
+    argv_json="$(sc_argv_json "$@")"
+    sc_line "$id" "$argv_json" -1 "$expect" "" "" "not installed: $needs" skipped-not-installed "$argv_json"
     return 0
   fi
   sp_timeout "${SC_TIMEOUT:-30}" "$@" >"$base.out" 2>"$base.err" </dev/null || rc=$?
   sp_redact <"$base.out" >"$base.out.r" && mv "$base.out.r" "$base.out"
   sp_redact <"$base.err" >"$base.err.r" && mv "$base.err.r" "$base.err"
   sha="$(shasum -a 256 <"$base.out" 2>/dev/null | cut -d' ' -f1)"
-  case "$expect" in
-  rc0) if [ "$rc" -eq 0 ]; then verdict=pass; else verdict=fail; fi ;;
-  rcnz) if [ "$rc" -ne 0 ]; then verdict=pass; else verdict=fail; fi ;;
-  any) verdict=recorded ;;
-  *) if [ "$rc" -eq "$expect" ]; then verdict=pass; else verdict=fail; fi ;;
-  esac
+  verdict="$(sc_classify_rc "$expect" "$rc")"
   if [ "${SC_SUMMARY_PRIVATE:-0}" = 1 ]; then
     out="[private raw capture omitted from JSONL]"
     err="[private raw capture omitted from JSONL]"
@@ -119,8 +148,8 @@ sc_case() {
     err="$(sc_json_head "$base.err")"
     json_fields=1
   fi
-  command_text="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:], ensure_ascii=True), end="")' "$@")"
-  sc_line "$id" "$command_text" "$rc" "$expect" "$sha" "$out" "$err" "$verdict" "$json_fields"
+  argv_json="$(sc_argv_json "$@")"
+  sc_line "$id" "$argv_json" "$rc" "$expect" "$sha" "$out" "$err" "$verdict" "$argv_json" "$json_fields"
   # shellcheck disable=SC2034 # read by the sourcing scripts
   SC_LAST_RC=$rc
   # shellcheck disable=SC2034

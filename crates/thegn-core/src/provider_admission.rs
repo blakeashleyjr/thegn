@@ -864,6 +864,15 @@ fn dns_label(label: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
 }
 
+/// Whether a VPS `size` string is admitted: an empty string or `"auto"`
+/// selects the vendor default, and any other value must be a lowercase slug.
+pub(crate) fn vps_size_is_admitted(size: &str) -> bool {
+    match size {
+        "" | "auto" => true,
+        raw => check_slug("size", raw, MAX_PROVIDER_FIELD_BYTES, false).is_ok(),
+    }
+}
+
 /// Lowercase vendor slug: `[a-z0-9]` start/end with inner `-` (and `.` when
 /// `allow_dot`), bounded.
 fn check_slug(
@@ -903,8 +912,10 @@ fn check_region(raw: &str) -> Result<(), ProviderAdmissionError> {
 
 /// Validate an HTTP(S) API endpoint: exact lowercase scheme, a DNS/IPv4/
 /// bracketed-IPv6 host, an optional nonzero port, and an optional path of
-/// RFC 3986 path characters. Credentials, queries, fragments, backslashes,
-/// whitespace and control characters are refused. Empty means "default".
+/// RFC 3986 path characters. Plain `http` is accepted only for a loopback host
+/// (`localhost`, `127.0.0.0/8`, `[::1]`). Credentials, queries, fragments,
+/// backslashes, whitespace and control characters are refused. Empty means
+/// "default".
 fn check_endpoint(field: &'static str, raw: &str) -> Result<(), ProviderAdmissionError> {
     if raw.is_empty() {
         return Ok(());
@@ -915,10 +926,10 @@ fn check_endpoint(field: &'static str, raw: &str) -> Result<(), ProviderAdmissio
     if !raw.bytes().all(|byte| byte.is_ascii_graphic()) || raw.contains('\\') {
         return Err(err(field, "endpoint contains a forbidden character"));
     }
-    let rest = if let Some(rest) = raw.strip_prefix("https://") {
-        rest
+    let (rest, plain_http) = if let Some(rest) = raw.strip_prefix("https://") {
+        (rest, false)
     } else if let Some(rest) = raw.strip_prefix("http://") {
-        rest
+        (rest, true)
     } else {
         return Err(err(field, "endpoint must use http or https"));
     };
@@ -932,21 +943,22 @@ fn check_endpoint(field: &'static str, raw: &str) -> Result<(), ProviderAdmissio
     if authority.is_empty() || authority.contains(['@', '%']) {
         return Err(err(field, "endpoint host is missing or has credentials"));
     }
-    let port = if let Some(bracketed) = authority.strip_prefix('[') {
+    let (port, loopback) = if let Some(bracketed) = authority.strip_prefix('[') {
         let Some((host, suffix)) = bracketed.split_once(']') else {
             return Err(err(field, "endpoint IPv6 host is malformed"));
         };
-        if host.parse::<Ipv6Addr>().is_err() {
+        let Ok(address) = host.parse::<Ipv6Addr>() else {
             return Err(err(field, "endpoint IPv6 host is malformed"));
-        }
-        match suffix {
+        };
+        let port = match suffix {
             "" => None,
             _ => Some(
                 suffix
                     .strip_prefix(':')
                     .ok_or(err(field, "endpoint port is malformed"))?,
             ),
-        }
+        };
+        (port, address.is_loopback())
     } else {
         let (host, port) = match authority.split_once(':') {
             Some((host, port)) => (host, Some(port)),
@@ -955,7 +967,11 @@ fn check_endpoint(field: &'static str, raw: &str) -> Result<(), ProviderAdmissio
         if !valid_host(host) {
             return Err(err(field, "endpoint host is malformed"));
         }
-        port
+        let loopback = host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<Ipv4Addr>()
+                .is_ok_and(|address| address.is_loopback());
+        (port, loopback)
     };
     if let Some(port) = port {
         let valid = !port.is_empty()
@@ -968,6 +984,14 @@ fn check_endpoint(field: &'static str, raw: &str) -> Result<(), ProviderAdmissio
     }
     if !valid_path(path) {
         return Err(err(field, "endpoint path is malformed"));
+    }
+    // The endpoint receives the provider API token, so plain HTTP is only for
+    // a loopback mock, matching the service constructors' request-time check.
+    if plain_http && !loopback {
+        return Err(err(
+            field,
+            "endpoint must use https (http is allowed only for loopback)",
+        ));
     }
     Ok(())
 }

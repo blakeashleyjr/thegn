@@ -75,6 +75,8 @@ impl ObjectStore {
     /// Opens a store, creating its directory when needed.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
+        let normalized = path.components().collect::<PathBuf>();
+        let path = normalized.as_path();
         fs::create_dir_all(path)?;
         let metadata = fs::symlink_metadata(path)?;
         ensure!(metadata.is_dir(), "object store root must be a directory");
@@ -549,6 +551,22 @@ mod tests {
         let alias = parent.path().join("alias");
         std::os::unix::fs::symlink(&real, &alias).unwrap();
         assert!(ObjectStore::open(alias.join("store")).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_rejects_symlink_root_with_trailing_separator() {
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let alias = parent.path().join("store");
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+
+        let with_separator = format!("{}/", alias.display());
+        assert!(ObjectStore::open(with_separator).is_err());
+        let real = parent.path().join("real-store");
+        let real_with_separator = format!("{}/", real.display());
+        assert!(ObjectStore::open(real_with_separator).is_ok());
     }
 
     #[test]

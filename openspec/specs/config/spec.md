@@ -30,10 +30,11 @@ own policy.
 
 Repo-overlay keybinds SHALL be treated as untrusted. They MUST NOT bind
 sensitive actions (including remote Git operations, merge queue operations,
-quit, detach, key lock, pane synchronization, deletion, rollback, and port
-sharing), and other repo keybinds MUST have a modified first stroke or a leader
-first stroke followed by another stroke. Each ignored binding SHALL produce a
-warning.
+quit, detach, key lock, pane synchronization, deletion, rollback, port
+sharing, unpinning a pane, and every action that closes a pane, tab or
+worktree or kills a session), and other repo keybinds MUST have a modified
+first stroke or a leader first stroke followed by another stroke. Each ignored
+binding SHALL produce a warning.
 
 #### Scenario: Unsafe repo keybinds are ignored
 
@@ -105,11 +106,16 @@ semantics, so diagnostics name the override that leaves the final candidate
 invalid rather than an earlier override that only creates a temporary invalid
 state. Rejection details SHALL compose the base and selected profile layers
 when attributing overrides and SHALL report environment budget refusals without
-echoing values. A transient profile read failure SHALL remain retryable and
+echoing values. A `--set` override with an empty key SHALL be refused as an
+invalid CLI override rather than an oversized one, with a value-free
+diagnostic. A transient profile read failure SHALL remain retryable and
 MUST NOT be classified as an invalid profile.
 
 The physical-line budget SHALL be inclusive: exactly 65,536 lines are
-accepted, including when the final line is unterminated. Whitespace-only
+accepted, including when the final line is unterminated. A string with no
+closing quote SHALL pass the pre-parse budget scan when all applicable
+admission budgets are satisfied, so that it is refused as a located TOML
+syntax error, not as a size limit. Whitespace-only
 `autopilot.trigger_label` values SHALL be rejected in both global and profile
 configuration. Calendar account capability grants SHALL be validated using the
 calendar plugin capability parser; malformed grants SHALL be rejected with an
@@ -147,6 +153,11 @@ absent.
 
 - **WHEN** the repository has `core.ignorecase = true` and a sandbox ref differs from the merge target, the default branch or a `sandbox.git.deny_refs` glob only in ASCII case (for example `refs/heads/MAIN` against `main`, or a `TG/x` lane against target `tg/main`)
 - **THEN** pull-back, push-lane and the commit-only carve-out treat it as the protected ref, because the loose ref is the same file
+
+#### Scenario: Malformed sandbox lane branch is refused
+
+- **WHEN** a linked-worktree lane branch contains a component git itself refuses, such as `./x`, `refs/heads/tg/./x`, or a component ending in `.lock`
+- **THEN** the mount planner refuses it as a malformed lane branch and the launch falls back to a read-only shared `.git` instead of widening the writable ref carve-out to all of `refs/heads/`; the documented `mode = "full"` structural fallback for a main checkout, detached HEAD or top-level branch is unchanged
 
 #### Scenario: Final config symlink
 
@@ -187,12 +198,21 @@ the typed supplied-value signal rather than detected from warning prose. A
 selected repo overlay that fails to parse SHALL be warned about with its path,
 the line and column when the parser provides them, and a fixed error class
 (syntax or schema); the parser's message and rendered source snippet MUST NOT
-appear in the warning.
+appear in the warning. Repo-overlay validation diagnostics and the public
+repo-overlay parse-error result SHALL likewise carry only a fixed error class
+and optional line/column, never parser messages or source snippets.
 
 #### Scenario: Malformed repo overlay holds a token
 
 - **WHEN** a repository's `.thegn.toml` contains a malformed line holding an unquoted token
 - **THEN** the runtime warning names the file, line and column and does not contain the token
+
+#### Scenario: Validation and parse-error results omit a malformed token
+
+- **WHEN** `validate_repo_overlay` or `repo_overlay_parse_error` inspects a
+  malformed `.thegn.toml` holding an unquoted token
+- **THEN** the diagnostic carries the line and column and does not contain the
+  token
 
 #### Scenario: Invalid environment value
 
@@ -281,7 +301,9 @@ reported as an error. The declared `metrics` serde aliases SHALL be accepted
 in trusted layers and compose as their canonical fields. Non-finite display
 floats in trusted layers SHALL be retained with warnings, while non-finite
 duration values and literal null for required numeric fields SHALL be
-rejected.
+rejected. Validation findings and per-layer success status lines SHALL be
+rendered single-line with terminal controls and line breaks neutralized,
+including untrusted repository paths and repo-derived diagnostic fields.
 
 #### Scenario: Typo'd key
 
@@ -333,6 +355,10 @@ rejected.
   `stats.refresh_rates` to a non-finite float
 - **THEN** admission retains the effective value and reports a warning for
   that display setting
+- **AND** a valid `--set` override of an unrelated or sibling key is admitted
+  while the retained value stays in place
+- **AND** a `--set` override that assigns that display key explicitly replaces
+  the retained value
 - **AND** a non-finite duration remains an admission error
 
 #### Scenario: Literal null is invalid for required numeric fields
@@ -340,6 +366,13 @@ rejected.
 - **WHEN** a JSON or YAML repo overlay sets
   `notifications.sound.volume` to `null`
 - **THEN** validation reports a numeric type error for that field
+
+#### Scenario: Repo text cannot forge validation output
+
+- **WHEN** a repo `.thegn.toml` has a malformed mount containing a newline and
+  escape sequence, or a config path contains terminal controls
+- **THEN** every rendered finding and per-layer status line stays on one line
+  with no terminal-sensitive character, and no forged line appears
 
 ### Requirement: The home-manager module derives from the schema
 
@@ -371,7 +404,10 @@ rejected.
 `thegn config get` and `thegn config set` SHALL include the effective config
 path when reporting an unknown key, parse failure, or validation failure.
 `config get --json` MUST continue to return the effective value with its real
-type, and `config set` MUST retain its atomic rollback behavior.
+type, and `config set` MUST retain its atomic rollback behavior. `config set`
+refusals MUST NOT echo the proposed value or TOML parser source snippets: they
+name the key and config path, so composite values and existing malformed
+credentials are never disclosed, and the file is left unchanged.
 
 #### Scenario: Set failure identifies file
 
@@ -379,6 +415,20 @@ type, and `config set` MUST retain its atomic rollback behavior.
   invalid
 - **THEN** the error names `sandbox.enabled` and the config file path, and the
   invalid value is not written
+
+#### Scenario: Refusal hides a credential inside a composite value
+
+- **WHEN** `thegn config set calendar.accounts` is refused a composite table
+  containing a signed URL and a wrong-typed field
+- **THEN** the error names `calendar.accounts` and the config path without the
+  signed URL or proposed value, and the file is unchanged
+
+#### Scenario: Refusal hides an existing malformed credential
+
+- **WHEN** the config already holds a wrong-typed credential field and an
+  unrelated key is set
+- **THEN** the refusal names the edited key and config path without quoting
+  the existing parsing snippet or credential, and the file is unchanged
 
 #### Scenario: Digit-only value for a string key stays a string
 
@@ -434,6 +484,20 @@ candidates MUST remain visible to config validation and health reporting.
 
 - **WHEN** a repo root contains both `.thegn.toml` and `.thegn.yaml`
 - **THEN** neither file is applied and the diagnostic names both paths
+
+#### Scenario: An ambiguous or malformed repo overlay halts with the overlay repair
+
+- **WHEN** a repo root contains both `.thegn.toml` and `.thegn.yaml`, or its
+  only overlay fails to parse while selecting a non-local env, and pane
+  admission halts
+- **THEN** the halt modal names the repo overlay repair instead of an env
+  token, provider account, missing env, or container runtime remedy
+- **AND** the ambiguous-overlay conflict is unconditional and its modal omits
+  failover advice and the run-on-host choice, while the malformed-overlay halt
+  offers the run-on-host choice only under `failover = "ask"` and otherwise
+  advises setting `failover = "ask"`
+- **AND** user-controlled overlay path words do not change the halt
+  classification or remedy
 
 #### Scenario: An oversized overlay is skipped and reported
 
@@ -620,6 +684,18 @@ Epoch timestamps MUST NOT be interpreted as durations.
 - **WHEN** the base file successfully parses but one duration is outside its supported range
 - **THEN** the runtime retains the parsed security settings and diagnoses the duration
 - **AND** safe consumer conversion or destructive-policy quarantine handles that value without whole-file default fallback
+
+### Requirement: Zero SSH ControlPersist does not disable expiry
+
+A `remote.control_persist_secs` value of `0` SHALL resolve to an SSH
+`ControlPersist` lifetime of one second rather than indefinite persistence.
+Nonzero values SHALL pass through unchanged. The user-facing field description
+and `config/config.toml.example` SHALL document the clamp.
+
+#### Scenario: Zero idle ControlMaster lifetime is clamped
+
+- **WHEN** `remote.control_persist_secs` is `0`
+- **THEN** the resolved SSH tuning uses a one-second `ControlPersist` lifetime
 
 ### Requirement: Shared refresh cadence conversion cannot corrupt unrelated schedules
 
@@ -957,3 +1033,22 @@ for canonical/legacy collisions during the compatibility window.
 - **WHEN** an accepted compatibility spelling appears beside a real schema,
   syntax, type or semantic error
 - **THEN** validation counts the warning separately and fails on the error
+
+### Requirement: SSH destinations cannot be read as ssh options
+
+Validation SHALL refuse a configuration whose `sandbox.remote.host`,
+`env.<name>.ssh.host`, `env.<name>.sandbox.remote.host` or
+`profiles.<name>.sandbox.remote.host` starts with `-` after trimming, or
+contains inner whitespace or a control character. An empty value means unset.
+`host.<name>.ssh.host` keeps its stricter `[user@]host` grammar.
+
+#### Scenario: Option-shaped remote host
+
+- **WHEN** `[sandbox.remote] host = "-oProxyCommand=id"` is validated
+- **THEN** validation fails naming `sandbox.remote.host`, and no ssh command
+  is built from the value
+
+#### Scenario: IPv6 destination outside a host table
+
+- **WHEN** `[env.build.ssh] host = "user@2001:db8::1"` is validated
+- **THEN** the destination rule reports no error

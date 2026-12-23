@@ -9,7 +9,7 @@
 //! See [`thegn_core::project`] for the pure feature-branch/plan logic.
 
 use anyhow::{Context, Result, bail};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use thegn_core::config::Config;
 use thegn_core::db::Db;
 use thegn_core::store::{ProjectDeleteOutcome, ProjectStore, WorkspaceStore};
@@ -76,19 +76,18 @@ pub fn run(_cfg: &Config, action: Action) -> Result<()> {
             outln!("created program {name}");
         }
         Action::Rename { name, new_name } => {
-            let p = find_project(&db, &name)?;
-            db.rename_project(p, &new_name)?;
+            if !db.rename_project_by_name(&name, &new_name)? {
+                bail!("no program named {name:?} (create it with `program create {name}`)");
+            }
             outln!("renamed program {name} → {new_name}");
         }
-        Action::Rm { name, force } => {
-            let p = find_project(&db, &name)?;
-            match db.delete_project(p, force)? {
-                ProjectDeleteOutcome::Deleted => outln!("deleted program {name}"),
-                ProjectDeleteOutcome::RefusedNonEmpty(n) => {
-                    bail!("program {name} still has {n} member(s); reassign them or pass --force")
-                }
+        Action::Rm { name, force } => match db.delete_project_by_name(&name, force)? {
+            Some(ProjectDeleteOutcome::Deleted) => outln!("deleted program {name}"),
+            Some(ProjectDeleteOutcome::RefusedNonEmpty(n)) => {
+                bail!("program {name} still has {n} member(s); reassign them or pass --force")
             }
-        }
+            None => bail!("no program named {name:?} (create it with `program create {name}`)"),
+        },
         Action::Assign { repo, project } => {
             if project.eq_ignore_ascii_case("none") || project == "-" {
                 // Unassigning stays lenient: a repo deleted since it was
@@ -99,12 +98,7 @@ pub fn run(_cfg: &Config, action: Action) -> Result<()> {
                 outln!("unassigned {} from its program", root.display());
             } else {
                 let root = repo_root_arg(repo)?;
-                let root_s = root.to_string_lossy().to_string();
-                let p = find_project(&db, &project)?;
-                // Ensure a workspaces row exists (a repo not yet opened as a
-                // workspace has none, so the assignment would hit 0 rows).
-                db.put_workspace(&root_s, &repo::repo_name(&root), "repo")?;
-                db.assign_workspace_project(&root_s, Some(p))?;
+                assign_to_program(&db, &root, &project)?;
                 outln!("assigned {} → program {project}", root.display());
             }
         }
@@ -112,14 +106,22 @@ pub fn run(_cfg: &Config, action: Action) -> Result<()> {
     Ok(())
 }
 
-fn find_project(db: &Db, name: &str) -> Result<i64> {
-    db.list_projects()?
-        .into_iter()
-        .find(|p| p.name == name)
-        .map(|p| p.project_id)
-        .ok_or_else(|| {
-            anyhow::anyhow!("no program named {name:?} (create it with `program create {name}`)")
-        })
+/// Register (or refresh) the checkout and assign it to the named program in one
+/// immediate transaction. The repo metadata is computed before taking the write
+/// lock; an unknown program name fails inside the closure so registration rolls
+/// back and the ledger is unchanged.
+fn assign_to_program(db: &Db, root: &Path, project: &str) -> Result<()> {
+    let root_s = root.to_string_lossy().to_string();
+    let name = repo::repo_name(root);
+    db.transaction_immediate(|db| {
+        // Ensure a workspaces row exists (a repo not yet opened as a
+        // workspace has none, so the assignment would hit 0 rows).
+        db.put_workspace(&root_s, &name, "repo")?;
+        if !db.assign_workspace_project_by_name(&root_s, project)? {
+            bail!("no program named {project:?} (create it with `program create {project}`)");
+        }
+        Ok(())
+    })
 }
 
 /// The main checkout of the repo at `path` (default: the current directory).
@@ -150,7 +152,7 @@ fn repo_start_arg(path: Option<String>) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{repo_root_arg, unassign_root_arg};
+    use super::{assign_to_program, repo_root_arg, unassign_root_arg};
     use thegn_core::db::Db;
     use thegn_core::store::{ProjectStore, WorkspaceStore};
 
@@ -200,5 +202,48 @@ mod tests {
         db.assign_workspace_project(&resolved.to_string_lossy(), None)
             .unwrap();
         assert!(db.project_of_workspace(&root).unwrap().is_none());
+    }
+
+    #[test]
+    fn assign_unknown_program_leaves_workspace_state_untouched() {
+        let db = Db::open_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        let unregistered = dir.path().join("fresh-checkout");
+        let error = assign_to_program(&db, &unregistered, "missing").unwrap_err();
+        assert!(error.to_string().contains("no program named"));
+        assert!(
+            db.workspaces().unwrap().is_empty(),
+            "failed assignment must not register the checkout"
+        );
+
+        let program = db.create_project("existing", 1).unwrap();
+        let existing = dir.path().join("existing-checkout");
+        let existing_s = existing.to_string_lossy().to_string();
+        db.put_workspace(&existing_s, "kept-name", "repo").unwrap();
+        db.assign_workspace_project(&existing_s, Some(program))
+            .unwrap();
+        let before_workspaces = db.workspaces().unwrap();
+        let before_members = db.project_members(program).unwrap();
+        let before_project = db.project_of_workspace(&existing_s).unwrap();
+
+        let error = assign_to_program(&db, &existing, "missing").unwrap_err();
+        assert!(error.to_string().contains("no program named"));
+
+        let after_workspaces = db.workspaces().unwrap();
+        assert_eq!(after_workspaces.len(), 1);
+        assert_eq!(after_workspaces[0].repo_path, before_workspaces[0].repo_path);
+        assert_eq!(after_workspaces[0].name, "kept-name");
+        assert_eq!(after_workspaces[0].created_at, before_workspaces[0].created_at);
+        assert_eq!(
+            after_workspaces[0].last_active,
+            before_workspaces[0].last_active
+        );
+        assert_eq!(after_workspaces[0].kind, before_workspaces[0].kind);
+        assert_eq!(db.project_members(program).unwrap(), before_members);
+        assert_eq!(
+            db.project_of_workspace(&existing_s).unwrap(),
+            before_project
+        );
     }
 }

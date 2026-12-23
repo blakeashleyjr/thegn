@@ -131,11 +131,44 @@ fn is_go_test_name(name: &str) -> bool {
     false
 }
 
-/// Match Go's Unicode `Lower` table. Rust's derived `Lowercase` property also
-/// includes modifier letters such as U+02B0, which Go does not classify as
-/// lowercase for this naming rule.
+/// Match Go's Unicode `Lower` table (general category `Ll`). Rust's derived
+/// `Lowercase` property is `Ll` plus `Other_Lowercase`: modifier letters such
+/// as U+02B0, the ordinal indicators `ª`/`º`, small roman numerals, circled
+/// letters and the like, none of which Go classifies as lowercase for this
+/// naming rule. The ranges below are Unicode 15's `Other_Lowercase` set.
 fn is_go_lowercase(c: char) -> bool {
-    c.is_lowercase() && !matches!(c, '\u{02B0}')
+    c.is_lowercase()
+        && !matches!(
+            c,
+            '\u{00AA}'
+                | '\u{00BA}'
+                | '\u{02B0}'..='\u{02B8}'
+                | '\u{02C0}'..='\u{02C1}'
+                | '\u{02E0}'..='\u{02E4}'
+                | '\u{0345}'
+                | '\u{037A}'
+                | '\u{10FC}'
+                | '\u{1D2C}'..='\u{1D6A}'
+                | '\u{1D78}'
+                | '\u{1D9B}'..='\u{1DBF}'
+                | '\u{2071}'
+                | '\u{207F}'
+                | '\u{2090}'..='\u{209C}'
+                | '\u{2170}'..='\u{217F}'
+                | '\u{24D0}'..='\u{24E9}'
+                | '\u{2C7C}'..='\u{2C7D}'
+                | '\u{A69C}'..='\u{A69D}'
+                | '\u{A770}'
+                | '\u{A7F2}'..='\u{A7F4}'
+                | '\u{A7F8}'..='\u{A7F9}'
+                | '\u{AB5C}'..='\u{AB5F}'
+                | '\u{AB69}'
+                | '\u{10780}'
+                | '\u{10783}'..='\u{10785}'
+                | '\u{10787}'..='\u{107B0}'
+                | '\u{107B2}'..='\u{107BA}'
+                | '\u{1E030}'..='\u{1E06D}'
+        )
 }
 
 /// Only callable entities are eligible to be flagged "untested" — flagging a
@@ -499,6 +532,24 @@ mod tests {
         assert!(!is_test_entity("pkg/example.ts", "Testʰ"));
         assert!(is_test_entity("pkg/example.go", "Testʰ"));
         assert!(!is_test_entity("pkg/example.go", "Test"));
+    }
+
+    #[test]
+    fn go_test_name_treats_every_other_lowercase_rune_as_non_lowercase() {
+        // Go's `unicode.IsLower` is category Ll only: ordinal indicators,
+        // modifier letters beyond U+02B0, small roman numerals and circled
+        // letters are not lowercase, so these are Go test names.
+        for suffix in ['ª', 'º', 'ʱ', 'ˠ', 'ⁱ', 'ⅰ', 'ⓐ', 'ᴬ'] {
+            let name = format!("Test{suffix}");
+            assert!(is_go_test_name(&name), "{name}");
+            assert!(is_test_entity("pkg/example.go", &name), "{name}");
+        }
+        // Real Ll runes still disqualify the name, including ones with no
+        // simple uppercase mapping.
+        for suffix in ['a', 'ß', 'ĸ', 'ɐ', 'ω'] {
+            let name = format!("Test{suffix}");
+            assert!(!is_go_test_name(&name), "{name}");
+        }
     }
 
     // ─── map_reference_to_entity ──────────────────────────────────────────────

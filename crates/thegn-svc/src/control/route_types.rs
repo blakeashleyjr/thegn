@@ -7,7 +7,11 @@
 /// wire snapshot does not pin), or `—` (none). For query-string routes the
 /// request cell names the query type.
 pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
-    ("me", "—", "{pairing_id, label, scopes, expires_at?, hard_expires_at?}"),
+    (
+        "me",
+        "—",
+        "{pairing_id, label, scopes, expires_at?, hard_expires_at?, device?}",
+    ),
     ("fleet.list", "—", "{generated_ms, view, cost, agents}"),
     (
         "env.status",
@@ -77,6 +81,7 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
     ),
     ("bindings.list", "BindingsQuery", "BindingsReply"),
     ("bindings.set", "BindingSetReq", "BindingsReply"),
+    ("connections.act", "ConnectionActionReq", "BindingsReply"),
     ("pool.target_adjust", "PoolTargetReq", "PoolTargetReply"),
     ("notify.mark_read", "NotifyMarkReadReq", "{ok}"),
     ("notify.mark_all_read", "NotifyMarkAllReadReq", "{ok}"),
@@ -147,6 +152,10 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
         "PrQueueRefreshReq",
         "PrQueueRefreshReply",
     ),
+    ("shares.start", "ShareStartReq", "ShareStartReply"),
+    ("shares.stop", "ShareStopReq", "ShareStopReply"),
+    ("forwards.add", "ForwardAddReq", "ForwardAddReply"),
+    ("forwards.remove", "ForwardRemoveReq", "ForwardRemoveReply"),
     ("info.get", "InfoQuery", "InfoReply"),
     (
         "placement.inspect",
@@ -210,6 +219,7 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
     ("automations.resume", "{}", "{paused}"),
     // b155 Lead spine.
     ("approvals.redeem", "{nonce, decision}", "{resolved}"),
+    ("approvals.answer", "ApprovalAnswer", "{resolved, issue_id, stage}"),
     ("automations.halt", "{keep_sessions}", "{paused, killed}"),
     // Agent-only cloud worker requests (THE-2878) are registered below;
     // response DTOs still need schema-backed snapshot coverage.

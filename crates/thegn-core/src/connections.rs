@@ -8,6 +8,121 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+/// Which subsystem owns a connection's credentials and lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionOrigin {
+    /// An account configured for a native forge or tracker client.
+    NativeAccount,
+    /// An MCP server configured and owned by an agent harness.
+    HarnessMcp,
+    /// The Thegn MCP proxy exposed to connected clients.
+    ThegnMcpProxy,
+}
+
+/// A verification result safe to show without exposing response bodies or secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case", tag = "status")]
+pub enum VerificationStatus {
+    /// Verification completed and the listed permissions were confirmed.
+    Verified { permissions: Vec<String> },
+    /// The provider rejected the account's authentication.
+    AuthenticationFailure,
+    /// Authentication worked, but one or more requested permissions were absent.
+    InsufficientPermissions { missing: Vec<String> },
+    /// The provider could not be reached or returned a transport failure.
+    NetworkFailure,
+    /// No conclusive verification result is available.
+    Unknown,
+}
+
+impl VerificationStatus {
+    /// Short textual form for narrow terminal and native UI rows.
+    pub fn text(&self) -> &'static str {
+        match self {
+            Self::Verified { .. } => "verified",
+            Self::AuthenticationFailure => "authentication failed",
+            Self::InsufficientPermissions { .. } => "insufficient permissions",
+            Self::NetworkFailure => "network unavailable",
+            Self::Unknown => "status unknown",
+        }
+    }
+
+    /// Whether a permission was positively observed in the last verification.
+    pub fn has_permission(&self, permission: &str) -> bool {
+        matches!(
+            self,
+            Self::Verified { permissions }
+                if permissions.iter().any(|item| item == permission)
+        )
+    }
+}
+
+/// The last provider check for one exact account and client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct VerificationRecord {
+    pub identity: ConnectionIdentity,
+    pub status: VerificationStatus,
+    /// Unix time in milliseconds when the check completed.
+    pub checked_at_ms: u64,
+}
+
+/// One configured account, together with its safe associations and last check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AccountRow {
+    pub identity: ConnectionIdentity,
+    pub origin: ConnectionOrigin,
+    pub acting_as: String,
+    pub workspaces: Vec<String>,
+    pub profiles: Vec<String>,
+    pub verification: Option<VerificationRecord>,
+}
+
+/// Account inventory grouped by provider. Credentials never appear in this model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AccountInventory {
+    pub rows: Vec<AccountRow>,
+}
+
+impl AccountInventory {
+    /// Rows for a provider in stable account/client order.
+    pub fn for_provider(&self, provider: &str) -> Vec<&AccountRow> {
+        let mut rows = self
+            .rows
+            .iter()
+            .filter(|row| row.identity.provider.as_str() == provider)
+            .collect::<Vec<_>>();
+        rows.sort_by(|left, right| {
+            (&left.identity.account, &left.identity.client)
+                .cmp(&(&right.identity.account, &right.identity.client))
+        });
+        rows
+    }
+
+    /// Replace the check for the exact identity, leaving sibling accounts untouched.
+    pub fn record_verification(&mut self, record: VerificationRecord) -> Result<(), ActionError> {
+        let matches = self
+            .rows
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(index, row)| (row.identity == record.identity).then_some(index))
+            .collect::<Vec<_>>();
+        let index = match matches.as_slice() {
+            [] => return Err(ActionError::TargetNotFound),
+            [index] => *index,
+            _ => return Err(ActionError::AmbiguousTarget),
+        };
+        let Some(row) = self.rows.get_mut(index) else {
+            return Err(ActionError::AmbiguousTarget);
+        };
+        row.verification = Some(record);
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionIdentity {
@@ -159,8 +274,8 @@ impl fmt::Display for ActionError {
 impl std::error::Error for ActionError {}
 
 fn label(value: &str, what: &'static str) -> Result<String, ActionError> {
-    let value = value.trim();
     if value.is_empty()
+        || value.trim() != value
         || value.len() > 256
         || value.chars().any(|ch| ch.is_control())
         || value.contains("://")
@@ -315,6 +430,18 @@ mod tests {
     }
 
     #[test]
+    fn identity_rejects_whitespace_and_control_normalization() {
+        assert!(ConnectionIdentity::new("linear", " work ", "linear-owner").is_err());
+        assert!(ConnectionIdentity::new("linear", "work\n", "linear-owner").is_err());
+        assert_eq!(
+            ConnectionIdentity::new("linear", "work", "linear-owner")
+                .unwrap()
+                .account,
+            "work"
+        );
+    }
+
+    #[test]
     fn supported_actions_route_to_the_configured_owner() {
         let provider = FixtureOwner {
             name: "linear-provider-owner",
@@ -439,5 +566,61 @@ mod tests {
             inventory.confirm(&identity, ActionKind::Reconnect),
             Err(ActionError::AmbiguousTarget)
         );
+    }
+
+    #[test]
+    fn account_inventory_keeps_multiple_linear_clients_and_exact_check_results() {
+        let identity = |account: &str, client: &str| {
+            ConnectionIdentity::new("linear", account, client).unwrap()
+        };
+        let mut inventory = AccountInventory {
+            rows: [("home", "linear-cli"), ("work", "linear-owner")]
+                .into_iter()
+                .map(|(account, client)| AccountRow {
+                    identity: identity(account, client),
+                    origin: ConnectionOrigin::NativeAccount,
+                    acting_as: format!("{account}@example.test"),
+                    workspaces: vec!["workspace-a".into()],
+                    profiles: vec!["default".into()],
+                    verification: None,
+                })
+                .collect(),
+        };
+
+        inventory
+            .record_verification(VerificationRecord {
+                identity: identity("work", "linear-owner"),
+                status: VerificationStatus::AuthenticationFailure,
+                checked_at_ms: 1234,
+            })
+            .unwrap();
+
+        let rows = inventory.for_provider("linear");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].identity.account, "home");
+        assert_eq!(rows[1].identity.account, "work");
+        assert_eq!(rows[0].verification, None);
+        let check = rows[1].verification.as_ref().unwrap();
+        assert_eq!(check.identity, identity("work", "linear-owner"));
+        assert_eq!(check.status.text(), "authentication failed");
+        assert_eq!(check.checked_at_ms, 1234);
+    }
+
+    #[test]
+    fn verification_status_requires_positive_read_and_write_evidence() {
+        let read_only = VerificationStatus::Verified {
+            permissions: vec!["issues:read".into()],
+        };
+        assert!(read_only.has_permission("issues:read"));
+        assert!(!read_only.has_permission("issues:write"));
+        assert_eq!(
+            VerificationStatus::InsufficientPermissions {
+                missing: vec!["issues:write".into()]
+            }
+            .text(),
+            "insufficient permissions"
+        );
+        assert_eq!(VerificationStatus::NetworkFailure.text(), "network unavailable");
+        assert_eq!(VerificationStatus::Unknown.text(), "status unknown");
     }
 }

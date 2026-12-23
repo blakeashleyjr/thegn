@@ -7,6 +7,12 @@ pub const STATUS_SCHEMA: u32 = 1;
 pub const MAX_STATUS_ROWS: usize = 64;
 pub const MAX_STATUS_BYTES: usize = 64 * 1024;
 pub const MAX_PLUGIN_ID_BYTES: usize = 128;
+/// Most status-bar segments a snapshot carries.
+pub const MAX_STATUS_SEGMENTS: usize = 32;
+/// Longest segment label, in bytes.
+pub const MAX_SEGMENT_LABEL_BYTES: usize = 64;
+/// Longest segment text, in bytes.
+pub const MAX_SEGMENT_TEXT_BYTES: usize = 160;
 
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
@@ -40,6 +46,25 @@ pub struct PluginStatusRow {
     pub sched_overloaded: u64,
 }
 
+/// One plugin-contributed status-bar segment as the runtime last drew it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PluginStatusSegment {
+    pub plugin: String,
+    /// The contribution's declared label.
+    pub label: String,
+    /// The segment's plain text.
+    pub text: String,
+}
+
+/// `value` cut to at most `max` bytes on a character boundary.
+fn clamp_text(value: &str, max: usize) -> String {
+    let mut end = value.len().min(max);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PluginStatusSnapshot {
     pub schema: u32,
@@ -57,12 +82,19 @@ pub struct PluginStatusSnapshot {
     pub pid_boot_id: Option<String>,
     pub published_at_ms: i64,
     pub rows: Vec<PluginStatusRow>,
+    /// Status-bar segments in stable (plugin id, contribution) order. Absent in
+    /// snapshots written before the field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segments: Vec<PluginStatusSegment>,
 }
 
 /// Clamp a snapshot to the wire bounds and serialise it.
 ///
 /// Empty plugin ids are omitted, ids are truncated on a UTF-8 boundary, the
-/// row count is capped, and the schema is set to [`STATUS_SCHEMA`].
+/// row count is capped, and the schema is set to [`STATUS_SCHEMA`]. Segments
+/// of an unnamed plugin are omitted, their label and text are truncated the
+/// same way and their count is capped. Counters outrank segments: a snapshot
+/// that only fits without its segments is written without them.
 pub fn encode(snapshot: &PluginStatusSnapshot) -> Result<Vec<u8>, String> {
     let bounded = PluginStatusSnapshot {
         schema: STATUS_SCHEMA,
@@ -96,9 +128,29 @@ pub fn encode(snapshot: &PluginStatusSnapshot) -> Result<Vec<u8>, String> {
             })
             .take(MAX_STATUS_ROWS)
             .collect(),
+        segments: snapshot
+            .segments
+            .iter()
+            .filter(|segment| !segment.plugin.is_empty())
+            .map(|segment| PluginStatusSegment {
+                plugin: clamp_text(&segment.plugin, MAX_PLUGIN_ID_BYTES),
+                label: clamp_text(&segment.label, MAX_SEGMENT_LABEL_BYTES),
+                text: clamp_text(&segment.text, MAX_SEGMENT_TEXT_BYTES),
+            })
+            .take(MAX_STATUS_SEGMENTS)
+            .collect(),
     };
-    let bytes = serde_json::to_vec(&bounded)
-        .map_err(|error| format!("plugin status snapshot is not valid JSON: {error}"))?;
+    let serialize = |snapshot: &PluginStatusSnapshot| {
+        serde_json::to_vec(snapshot)
+            .map_err(|error| format!("plugin status snapshot is not valid JSON: {error}"))
+    };
+    let mut bytes = serialize(&bounded)?;
+    if bytes.len() > MAX_STATUS_BYTES && !bounded.segments.is_empty() {
+        bytes = serialize(&PluginStatusSnapshot {
+            segments: Vec::new(),
+            ..bounded
+        })?;
+    }
     if bytes.len() > MAX_STATUS_BYTES {
         return Err(format!(
             "plugin status snapshot is {} bytes (max {MAX_STATUS_BYTES})",
@@ -139,14 +191,28 @@ pub fn decode(bytes: &[u8]) -> Result<PluginStatusSnapshot, String> {
             "plugin status snapshot has a plugin id over {MAX_PLUGIN_ID_BYTES} bytes"
         ));
     }
+    if snapshot.segments.len() > MAX_STATUS_SEGMENTS {
+        return Err(format!(
+            "plugin status snapshot has {} segments (max {MAX_STATUS_SEGMENTS})",
+            snapshot.segments.len()
+        ));
+    }
+    if snapshot.segments.iter().any(|segment| {
+        segment.plugin.len() > MAX_PLUGIN_ID_BYTES
+            || segment.label.len() > MAX_SEGMENT_LABEL_BYTES
+            || segment.text.len() > MAX_SEGMENT_TEXT_BYTES
+    }) {
+        return Err("plugin status snapshot has an oversized segment".to_owned());
+    }
     Ok(snapshot)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        BridgeCounts, MAX_PLUGIN_ID_BYTES, MAX_STATUS_BYTES, MAX_STATUS_ROWS, PluginStatusRow,
-        PluginStatusSnapshot, STATUS_SCHEMA, decode, encode,
+        BridgeCounts, MAX_PLUGIN_ID_BYTES, MAX_SEGMENT_LABEL_BYTES, MAX_SEGMENT_TEXT_BYTES,
+        MAX_STATUS_BYTES, MAX_STATUS_ROWS, MAX_STATUS_SEGMENTS, PluginStatusRow,
+        PluginStatusSegment, PluginStatusSnapshot, STATUS_SCHEMA, decode, encode,
     };
 
     fn sample_snapshot() -> PluginStatusSnapshot {
@@ -175,7 +241,103 @@ mod tests {
                 sched_skipped: 13,
                 sched_overloaded: 14,
             }],
+            segments: vec![PluginStatusSegment {
+                plugin: "example".to_owned(),
+                label: "Example".to_owned(),
+                text: "ready".to_owned(),
+            }],
         }
+    }
+
+    #[test]
+    fn a_snapshot_without_segments_decodes_and_omits_the_field() {
+        let mut snapshot = sample_snapshot();
+        snapshot.segments.clear();
+        let bytes = encode(&snapshot).expect("encode snapshot");
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("segments"),
+            "an older reader sees the shape it always did"
+        );
+        assert_eq!(decode(&bytes).expect("decode bytes"), snapshot);
+    }
+
+    #[test]
+    fn encode_clamps_segments_and_drops_unnamed_ones() {
+        let segment = |plugin: &str, text: String| PluginStatusSegment {
+            plugin: plugin.to_owned(),
+            label: "L".repeat(MAX_SEGMENT_LABEL_BYTES + 9),
+            text,
+        };
+        let mut segments = vec![
+            segment("", "unnamed".to_owned()),
+            segment(
+                "clock",
+                format!("{}é", "t".repeat(MAX_SEGMENT_TEXT_BYTES - 1)),
+            ),
+        ];
+        segments.extend((0..MAX_STATUS_SEGMENTS + 4).map(|i| segment("many", i.to_string())));
+        let decoded = decode(
+            &encode(&PluginStatusSnapshot {
+                segments,
+                ..Default::default()
+            })
+            .expect("bounded snapshot"),
+        )
+        .expect("decode bytes");
+        assert_eq!(decoded.segments.len(), MAX_STATUS_SEGMENTS);
+        assert_eq!(decoded.segments[0].plugin, "clock");
+        assert_eq!(decoded.segments[0].label.len(), MAX_SEGMENT_LABEL_BYTES);
+        assert_eq!(
+            decoded.segments[0].text,
+            "t".repeat(MAX_SEGMENT_TEXT_BYTES - 1),
+            "cut on a character boundary"
+        );
+    }
+
+    #[test]
+    fn counters_survive_when_segments_do_not_fit() {
+        // Control characters escape to six bytes each, so maximal rows plus
+        // such segments overflow; the counters must still be published.
+        let rows = maximal_rows();
+        let rows_only = encode(&PluginStatusSnapshot {
+            rows: rows.clone(),
+            ..Default::default()
+        })
+        .expect("rows alone fit");
+        let segments = (0..MAX_STATUS_SEGMENTS)
+            .map(|index| PluginStatusSegment {
+                plugin: format!("p{index}"),
+                label: "l".to_owned(),
+                text: "\u{1}".repeat(MAX_SEGMENT_TEXT_BYTES),
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            rows_only.len() + MAX_STATUS_SEGMENTS * MAX_SEGMENT_TEXT_BYTES * 6 > MAX_STATUS_BYTES,
+            "the fixture must overflow with its segments"
+        );
+        let decoded = decode(
+            &encode(&PluginStatusSnapshot {
+                rows,
+                segments,
+                ..Default::default()
+            })
+            .expect("falls back to counters only"),
+        )
+        .expect("decode bytes");
+        assert_eq!(decoded.rows.len(), MAX_STATUS_ROWS);
+        assert!(decoded.segments.is_empty());
+    }
+
+    #[test]
+    fn decode_refuses_oversized_segments() {
+        let mut snapshot = sample_snapshot();
+        snapshot.segments[0].text = "x".repeat(MAX_SEGMENT_TEXT_BYTES + 1);
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        assert!(decode(&bytes).unwrap_err().contains("oversized segment"));
+        let mut snapshot = sample_snapshot();
+        snapshot.segments = vec![snapshot.segments[0].clone(); MAX_STATUS_SEGMENTS + 1];
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        assert!(decode(&bytes).unwrap_err().contains("segments (max"));
     }
 
     #[test]
@@ -343,6 +505,30 @@ mod tests {
         assert_eq!(decoded.pid_boot_id.as_deref(), Some("test-boot"));
     }
 
+    fn maximal_rows() -> Vec<PluginStatusRow> {
+        (0..MAX_STATUS_ROWS)
+            .map(|index| PluginStatusRow {
+                plugin: format!("{index:03}{}", "p".repeat(MAX_PLUGIN_ID_BYTES - 3)),
+                in_flight: u64::MAX,
+                rejected: u64::MAX,
+                timed_out: u64::MAX,
+                lost: u64::MAX,
+                queue_drops: u64::MAX,
+                coalesced: u64::MAX,
+                bridge: BridgeCounts {
+                    calls: u64::MAX,
+                    timed_out: u64::MAX,
+                    cancelled: u64::MAX,
+                    late_replies: u64::MAX,
+                    malformed: u64::MAX,
+                    closed_wakeups: u64::MAX,
+                },
+                sched_skipped: u64::MAX,
+                sched_overloaded: u64::MAX,
+            })
+            .collect()
+    }
+
     #[test]
     fn maximal_rows_with_scheduler_counters_fit_the_byte_bound() {
         let maximal = PluginStatusSnapshot {
@@ -351,27 +537,8 @@ mod tests {
             pid_start: Some(u64::MAX),
             pid_boot_id: Some("b".repeat(36)),
             published_at_ms: i64::MIN,
-            rows: (0..MAX_STATUS_ROWS)
-                .map(|index| PluginStatusRow {
-                    plugin: format!("{index:03}{}", "p".repeat(MAX_PLUGIN_ID_BYTES - 3)),
-                    in_flight: u64::MAX,
-                    rejected: u64::MAX,
-                    timed_out: u64::MAX,
-                    lost: u64::MAX,
-                    queue_drops: u64::MAX,
-                    coalesced: u64::MAX,
-                    bridge: BridgeCounts {
-                        calls: u64::MAX,
-                        timed_out: u64::MAX,
-                        cancelled: u64::MAX,
-                        late_replies: u64::MAX,
-                        malformed: u64::MAX,
-                        closed_wakeups: u64::MAX,
-                    },
-                    sched_skipped: u64::MAX,
-                    sched_overloaded: u64::MAX,
-                })
-                .collect(),
+            rows: maximal_rows(),
+            segments: Vec::new(),
         };
         let bytes = encode(&maximal).expect("64 maximal rows fit the byte bound");
         assert!(bytes.len() <= MAX_STATUS_BYTES);

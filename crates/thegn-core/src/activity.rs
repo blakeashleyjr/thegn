@@ -59,6 +59,15 @@ static WRITE_LOCK: Mutex<()> = Mutex::new(());
 /// share a pid). See `save`.
 static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Count of default-path snapshot reads by the consumer APIs (`read_states`,
+/// `read_entries`), so a test can prove a hydration does not re-read them.
+static SNAPSHOT_LOADS: AtomicU64 = AtomicU64::new(0);
+
+/// How many consumer reads of the default activity snapshot this process made.
+pub fn snapshot_load_count() -> u64 {
+    SNAPSHOT_LOADS.load(Ordering::Relaxed)
+}
+
 /// Polls closer together than this reuse the previous scan.
 const MIN_SCAN_INTERVAL_SECS: f64 = 1.0;
 
@@ -138,6 +147,7 @@ fn state_path() -> PathBuf {
 /// `"waiting"`, `"read"`, `"none"`). Corrupt or missing snapshots recover from
 /// the last-good backup when one is available.
 pub fn read_states() -> BTreeMap<String, String> {
+    SNAPSHOT_LOADS.fetch_add(1, Ordering::Relaxed);
     read_states_at(&state_path())
 }
 
@@ -173,6 +183,7 @@ pub struct ActivityEntry {
 /// Read the latest activity entries as `worktree_path -> entry`. Corrupt or
 /// missing snapshots recover from the last-good backup when one is available.
 pub fn read_entries() -> BTreeMap<String, ActivityEntry> {
+    SNAPSHOT_LOADS.fetch_add(1, Ordering::Relaxed);
     read_entries_at(&state_path())
 }
 
@@ -302,13 +313,47 @@ fn poll_and_save_at_inputs_with(
     if (0.0..MIN_SCAN_INTERVAL_SECS).contains(&(now - snap.polled_at)) {
         return activity_entries(snap);
     }
+    let before = DotView::of(&snap);
     poll(&mut snap, managed, inputs, now);
-    if publish(path, &snap) {
+    let published = if DotView::of(&snap) == before {
+        // THE-3807: most polls only move `polled_at`, the CPU baselines and
+        // `last_active_at`. Skip the backup copy and directory syncs when the
+        // backup already matches; `save_refresh` repairs a stale/missing one.
+        save_refresh(path, &snap)
+    } else {
+        publish(path, &snap)
+    };
+    if published {
         activity_entries(snap)
     } else {
         // Keep consumers in agreement with the snapshot they can actually read,
         // including a failure after the live rename or recovery from the backup.
         activity_entries(load(path))
+    }
+}
+
+/// The parts of a snapshot that decide what dot each tab shows, per worktree:
+/// `(tab, state, quiet_since, busy_since)`. A poll that leaves this unchanged
+/// is a refresh, not a state transition. `last_active_at` is left out on
+/// purpose: it moves on every busy poll, but recovery still needs it fresh for
+/// the startup stale-state guard, so `save_refresh` checks the backup's
+/// running timestamp separately (see `backup_is_current`).
+#[derive(PartialEq)]
+struct DotView(BTreeMap<String, (String, String, Option<f64>, Option<f64>)>);
+
+impl DotView {
+    fn of(snap: &Snapshot) -> Self {
+        Self(
+            snap.worktrees
+                .iter()
+                .map(|(wt, e)| {
+                    (
+                        wt.clone(),
+                        (e.tab.clone(), e.state.clone(), e.quiet_since, e.busy_since),
+                    )
+                })
+                .collect(),
+        )
     }
 }
 
@@ -467,8 +512,8 @@ fn cpu_delta(prev: &BTreeMap<u32, u64>, cur: &BTreeMap<u32, u64>) -> f64 {
 }
 
 /// Linux `CLK_TCK`: jiffies in one second of one core. `scan_proc` normalizes
-/// every platform to this unit (see the macOS and sysinfo arms), so one core-second
-/// is 100 wherever this runs.
+/// every platform to this unit (see the macOS, Windows and sysinfo arms), so
+/// one core-second is 100 wherever this runs.
 const JIFFIES_PER_CORE_SEC: f64 = 100.0;
 
 /// How long a PID has been holding a core, and what it has cost so far.
@@ -711,7 +756,8 @@ fn scan_targets<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<(PathBuf, S
 /// the reusable core of the activity scan. Also served over the resident bridge
 /// (`proc.list`) so a remote env's *own* processes drive the activity dots.
 /// Longest-prefix wins (a nested worktree over its repo root). Linux reads
-/// /proc; every other platform (Windows, macOS) reads via sysinfo.
+/// /proc; macOS uses libproc, Windows reads the PEB natively, and any other
+/// target falls back to sysinfo.
 pub fn cpu_jiffies_by_path(paths: &[String]) -> BTreeMap<String, u64> {
     cpu_jiffies_by_path_with(paths, scan_proc)
 }
@@ -763,8 +809,9 @@ fn scan_proc(targets: &[(PathBuf, String)]) -> BTreeMap<String, BTreeMap<u32, u6
 
 /// macOS: the same contract straight off libproc.
 ///
-/// This ran through `sysinfo` like Windows, which was ~5 syscalls and a multi-KB
-/// allocation **per process** for the two fields below. sysinfo constructs each
+/// This formerly ran through `sysinfo` (as Windows did before its native arm),
+/// which was ~5 syscalls and a multi-KB allocation **per process** for the two
+/// fields below. sysinfo constructs each
 /// process by reading `KERN_PROCARGS2` (two `sysctl`s plus a `Vec` sized from
 /// `ARG_MAX`) *before* consulting the refresh kind, so
 /// `ProcessRefreshKind::nothing().with_cwd().with_cpu()` did not buy out of it —
@@ -952,12 +999,360 @@ fn attribute_sysinfo_rows<'a>(
     out
 }
 
-/// Windows (and any other non-Linux, non-macOS unix): same contract via sysinfo
-/// (per-process cwd + accumulated CPU time) — the PEB read on Windows.
-/// sysinfo reports milliseconds; we divide by 10 to convert to jiffy-equivalents
-/// (CLK_TCK = 100) so the shared busy threshold — which is expressed in jiffies —
-/// means the same fraction of a core here as it does on Linux.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// Turn per-process reads (cwd + accumulated CPU milliseconds) into the
+/// per-worktree, per-PID jiffies table. A failed read is simply absent from
+/// `read`, so each scan starts from fresh observations: a process whose open
+/// failed (or whose PID is later reused) is retried on the next scan, and a
+/// failed cwd refresh drops the process instead of reusing an old cwd.
+#[cfg(any(test, target_os = "windows"))]
+fn scan_process_rows(
+    targets: &[(PathBuf, String)],
+    pids: impl IntoIterator<Item = u32>,
+    mut read: impl FnMut(u32) -> Option<(PathBuf, u64)>,
+) -> BTreeMap<String, BTreeMap<u32, u64>> {
+    let rows: Vec<(u32, PathBuf, u64)> = pids
+        .into_iter()
+        .filter_map(|pid| read(pid).map(|(cwd, cpu_ms)| (pid, cwd, cpu_ms)))
+        .collect();
+    attribute_sysinfo_rows(
+        targets,
+        rows.iter().map(|(pid, cwd, cpu_ms)| SysProcRow {
+            pid: *pid,
+            cwd: Some(cwd.as_path()),
+            is_thread: false,
+            cpu_ms: *cpu_ms,
+        }),
+    )
+}
+
+/// Windows: a fresh native scan each tick (no retained process table), like the
+/// macOS libproc arm. Enumerating pids and reading each process's PEB afresh
+/// avoids both sysinfo-table hazards: an initially unreadable process whose PID
+/// is reused by a readable one is opened on the next tick, and a failed PEB/cwd
+/// read is skipped rather than carrying a cached cwd into the sample.
+#[cfg(target_os = "windows")]
+fn scan_proc(targets: &[(PathBuf, String)]) -> BTreeMap<String, BTreeMap<u32, u64>> {
+    scan_process_rows(targets, windows_process_ids(), read_windows_process)
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinUnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinCurDir {
+    dos_path: WinUnicodeString,
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinProcessParamsPrefix {
+    maximum_length: u32,
+    length: u32,
+    flags: u32,
+    debug_flags: u32,
+    console_handle: windows_sys::Win32::Foundation::HANDLE,
+    console_flags: u32,
+    std_input: windows_sys::Win32::Foundation::HANDLE,
+    std_output: windows_sys::Win32::Foundation::HANDLE,
+    std_error: windows_sys::Win32::Foundation::HANDLE,
+    current_directory: WinCurDir,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinUnicodeString32 {
+    length: u16,
+    maximum_length: u16,
+    buffer: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinCurDir32 {
+    dos_path: WinUnicodeString32,
+    handle: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinProcessParamsPrefix32 {
+    maximum_length: u32,
+    length: u32,
+    flags: u32,
+    debug_flags: u32,
+    console_handle: u32,
+    console_flags: u32,
+    std_input: u32,
+    std_output: u32,
+    std_error: u32,
+    current_directory: WinCurDir32,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinPebPrefix {
+    flags: [u8; 4],
+    mutant: *mut core::ffi::c_void,
+    image_base_address: *mut core::ffi::c_void,
+    ldr: *mut core::ffi::c_void,
+    process_parameters: *mut core::ffi::c_void,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinPeb32Prefix {
+    flags: [u8; 4],
+    mutant: u32,
+    image_base_address: u32,
+    ldr: u32,
+    process_parameters: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinProcessBasicInfo {
+    exit_status: i32,
+    peb_base_address: *mut core::ffi::c_void,
+    affinity_mask: usize,
+    base_priority: i32,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+}
+
+#[cfg(target_os = "windows")]
+fn windows_process_ids() -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    // SAFETY: no preconditions; a failed snapshot returns INVALID_HANDLE_VALUE.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    let mut pids = Vec::new();
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: snapshot is valid and entry is sized/owned for the call.
+    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+    while more {
+        if entry.th32ProcessID != 0 {
+            pids.push(entry.th32ProcessID);
+        }
+        // SAFETY: same valid snapshot and writable, correctly-sized entry.
+        more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+    }
+    // SAFETY: snapshot was returned by CreateToolhelp32Snapshot and is closed once.
+    unsafe { CloseHandle(snapshot) };
+    pids
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_process(pid: u32) -> Option<(PathBuf, u64)> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    };
+
+    // SAFETY: OpenProcess has no pointer preconditions; null means failure.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
+    let handle = if handle.is_null() {
+        // SAFETY: same as above; the limited-info right still allows cwd reads
+        // when VM_READ is granted alongside it.
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid) }
+    } else {
+        handle
+    };
+    if handle.is_null() {
+        return None;
+    }
+    let result = windows_process_cwd(handle)
+        .and_then(|cwd| windows_process_cpu_ms(handle).map(|cpu_ms| (cwd, cpu_ms)));
+    // SAFETY: handle is non-null, opened by OpenProcess, and closed once here.
+    unsafe { CloseHandle(handle) };
+    result
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn read_process_struct<T>(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    address: *const core::ffi::c_void,
+) -> Option<T> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+
+    if address.is_null() {
+        return None;
+    }
+    let size = std::mem::size_of::<T>();
+    if size == 0 {
+        return None;
+    }
+    let mut value = std::mem::MaybeUninit::<T>::uninit();
+    let mut bytes_read = 0usize;
+    // SAFETY: handle is a live process handle, address is only passed to the
+    // kernel, and value/bytes_read are writable for the exact size requested.
+    let ok = unsafe {
+        ReadProcessMemory(
+            handle,
+            address,
+            value.as_mut_ptr().cast(),
+            size,
+            &mut bytes_read,
+        )
+    };
+    if ok == 0 || bytes_read != size {
+        return None;
+    }
+    // SAFETY: ReadProcessMemory initialized all `size` bytes above.
+    Some(unsafe { value.assume_init() })
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_unicode(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    byte_len: u16,
+    buffer: *const u16,
+) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt as _;
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+
+    let byte_len = usize::from(byte_len);
+    if byte_len == 0 || byte_len % 2 != 0 || buffer.is_null() {
+        return None;
+    }
+    let units = byte_len / 2;
+    let mut buf: Vec<u16> = Vec::with_capacity(units);
+    let mut bytes_read = 0usize;
+    // SAFETY: handle is a live process handle, buffer is only passed to the
+    // kernel, and buf/bytes_read are writable for the exact byte length.
+    let ok = unsafe {
+        ReadProcessMemory(
+            handle,
+            buffer.cast(),
+            buf.as_mut_ptr().cast(),
+            byte_len,
+            &mut bytes_read,
+        )
+    };
+    if ok == 0 || bytes_read != byte_len {
+        return None;
+    }
+    // SAFETY: ReadProcessMemory initialized all `units` u16 values above.
+    unsafe { buf.set_len(units) };
+    while buf.last() == Some(&0) {
+        buf.pop();
+    }
+    if buf.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&buf)))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_process_cwd(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<PathBuf> {
+    use core::ffi::c_void;
+    use std::ptr::null_mut;
+    use windows_sys::Wdk::System::Threading::{
+        NtQueryInformationProcess, ProcessBasicInformation, ProcessWow64Information,
+    };
+
+    let mut wow64: usize = 0;
+    // SAFETY: handle is a live process handle and wow64 is a writable
+    // pointer-sized out-value for ProcessWow64Information.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            ProcessWow64Information,
+            (&raw mut wow64).cast(),
+            std::mem::size_of::<usize>() as u32,
+            null_mut(),
+        )
+    };
+    if status < 0 {
+        return None;
+    }
+    if wow64 != 0 {
+        // SAFETY: wow64 is the target process's 32-bit PEB address, and
+        // read_process_struct validates the full read before returning it.
+        let peb32: WinPeb32Prefix = unsafe { read_process_struct(handle, wow64 as *const c_void)? };
+        // SAFETY: peb32.process_parameters is the target's 32-bit parameter block.
+        let params: WinProcessParamsPrefix32 =
+            unsafe { read_process_struct(handle, peb32.process_parameters as *const c_void)? };
+        let unicode = params.current_directory.dos_path;
+        return read_windows_unicode(handle, unicode.length, unicode.buffer as *const u16);
+    }
+
+    let mut basic = std::mem::MaybeUninit::<WinProcessBasicInfo>::uninit();
+    // SAFETY: handle is live and basic is a writable, correctly-sized output.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            ProcessBasicInformation,
+            basic.as_mut_ptr().cast(),
+            std::mem::size_of::<WinProcessBasicInfo>() as u32,
+            null_mut(),
+        )
+    };
+    if status < 0 {
+        return None;
+    }
+    // SAFETY: the query succeeded, so it initialized the whole structure.
+    let basic = unsafe { basic.assume_init() };
+    // SAFETY: peb_base_address is the target process's PEB pointer.
+    let peb: WinPebPrefix = unsafe { read_process_struct(handle, basic.peb_base_address)? };
+    // SAFETY: process_parameters is the target's native parameter block pointer.
+    let params: WinProcessParamsPrefix =
+        unsafe { read_process_struct(handle, peb.process_parameters)? };
+    let unicode = params.current_directory.dos_path;
+    read_windows_unicode(handle, unicode.length, unicode.buffer.cast_const())
+}
+
+#[cfg(target_os = "windows")]
+fn windows_process_cpu_ms(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: handle is live and all four FILETIME out-pointers are writable.
+    let ok = unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+    if ok == 0 {
+        return None;
+    }
+    let to_u64 = |ft: FILETIME| (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+    let total = to_u64(kernel).saturating_add(to_u64(user));
+    Some(total / 10_000)
+}
+
+/// Non-Linux, non-macOS, non-Windows unix: same contract via a fresh sysinfo
+/// table per call. Platforms whose backend can leave a stale cwd on a failed
+/// refresh stay off any retained cache. sysinfo reports milliseconds; we divide
+/// by 10 to convert to jiffy-equivalents (CLK_TCK = 100) so the shared busy
+/// threshold — which is expressed in jiffies — means the same fraction of a
+/// core here as it does on Linux.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn scan_proc(targets: &[(PathBuf, String)]) -> BTreeMap<String, BTreeMap<u32, u64>> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
     let Ok(mut sys) = sysinfo::System::new() else {
@@ -1085,14 +1480,87 @@ fn save(path: &Path, snap: &Snapshot) -> bool {
     }
 }
 
-fn save_with_sync(
-    path: &Path,
-    snap: &Snapshot,
-    sync_parent: impl Fn(&Path) -> std::io::Result<()>,
-) -> std::io::Result<()> {
+/// Save a poll that changed no dot (see `DotView`): tmp + fsync + rename, so
+/// readers never see a torn file and a crash leaves either this snapshot or
+/// the previous whole one. The backup is only rewritten when it is missing,
+/// unreadable or no longer matches the live dots (plus the running
+/// `last_active_at` the restore guard reads); a current backup lets the tick
+/// skip the backup copy and both directory syncs (THE-3807).
+fn save_refresh(path: &Path, snap: &Snapshot) -> bool {
+    let published = serde_json::to_vec(snap)
+        .map_err(std::io::Error::other)
+        .and_then(|json| {
+            let (tmp, tag) = write_synced_tmp_bytes(path, &json)?;
+            if !backup_is_current(path, snap)
+                && let Err(error) = publish_backup_bytes(path, &tag, &json) {
+                    let _ = std::fs::remove_file(&tmp); // best-effort: stray tmp cleanup
+                    return Err(error);
+                }
+            crate::fsperm::rename_replace(&tmp, path).inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp); // best-effort: stray tmp cleanup
+            })
+        });
+    match published {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(target: "thegn::activity", path = %path.display(), %error, "failed to refresh activity snapshot");
+            false
+        }
+    }
+}
+
+/// Whether `.bak` parses as a valid snapshot carrying the same dots as `snap`
+/// and, for every running/active entry, the same freshness timestamp that the
+/// startup stale-state guard uses to decide whether that dot may survive
+/// resurrection (`last_active_at`, falling back to the poll time when the
+/// entry never recorded one). A missing or corrupt backup is not current.
+fn backup_is_current(path: &Path, snap: &Snapshot) -> bool {
+    let Ok(Some((backup, _))) = read_snapshot_contents(&backup_path(path)) else {
+        return false;
+    };
+    if DotView::of(&backup) != DotView::of(snap) {
+        return false;
+    }
+    snap.worktrees.iter().all(|(wt, e)| {
+        if !matches!(e.state.as_str(), "active" | "running") {
+            return true;
+        }
+        let fresh_at = e.last_active_at.unwrap_or(snap.polled_at);
+        backup.worktrees.get(wt).is_some_and(|b| {
+            b.last_active_at.unwrap_or(backup.polled_at) == fresh_at
+        })
+    })
+}
+
+/// Publish `bytes` as a synced backup beside `path`, syncing the containing
+/// directory so the backup survives a crash before the live replacement.
+fn publish_backup_bytes(path: &Path, tag: &str, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
 
-    let json = serde_json::to_vec(snap).map_err(std::io::Error::other)?;
+    let bak = backup_path(path);
+    let bak_tmp = append_suffix(path, &format!(".{tag}.bak-tmp"));
+    let backup_write = std::fs::File::create(&bak_tmp).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    });
+    if let Err(error) = backup_write {
+        let _ = std::fs::remove_file(&bak_tmp);
+        return Err(error);
+    }
+    if let Err(error) = crate::fsperm::rename_replace(&bak_tmp, &bak)
+        .and_then(|()| crate::fsperm::sync_parent_dir(parent_dir(path)))
+    {
+        let _ = std::fs::remove_file(&bak_tmp);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Write `bytes` into a fresh, fsynced tmp file beside `path`. Returns the tmp
+/// path and its unique tag. The tmp file is removed on failure.
+fn write_synced_tmp_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<(PathBuf, String)> {
+    use std::io::Write as _;
+
     std::fs::create_dir_all(parent_dir(path))?;
     // Unique per write: pid + a monotonic counter, so two threads in the same
     // process (ack + poll) never truncate+write the *same* tmp file and publish
@@ -1101,13 +1569,30 @@ fn save_with_sync(
     let tag = format!("{}.{seq}", std::process::id());
     let tmp = append_suffix(path, &format!(".{tag}.tmp"));
     let written = std::fs::File::create(&tmp).and_then(|mut f| {
-        f.write_all(&json)?;
+        f.write_all(bytes)?;
         f.sync_all()
     });
     if let Err(error) = written {
         let _ = std::fs::remove_file(&tmp);
         return Err(error);
     }
+    Ok((tmp, tag))
+}
+
+/// Serialize `snap` into a fresh, fsynced tmp file beside `path`.
+fn write_synced_tmp(path: &Path, snap: &Snapshot) -> std::io::Result<(PathBuf, String)> {
+    let json = serde_json::to_vec(snap).map_err(std::io::Error::other)?;
+    write_synced_tmp_bytes(path, &json)
+}
+
+fn save_with_sync(
+    path: &Path,
+    snap: &Snapshot,
+    sync_parent: impl Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let (tmp, tag) = write_synced_tmp(path, snap)?;
 
     if let Some((_, previous_bytes)) = read_snapshot_contents(path).ok().flatten() {
         let bak = backup_path(path);
@@ -1794,8 +2279,8 @@ mod tests {
     /// The non-Linux scanner attributes a child process to the worktree it is
     /// running in.
     ///
-    /// This path (sysinfo — `proc_pidinfo` on macOS, the PEB on Windows) had no
-    /// test at all: every scanner test was `#[cfg(target_os = "linux")]`, so the
+    /// This path (libproc on macOS, the PEB scan on Windows) had no test at
+    /// all: every scanner test was `#[cfg(target_os = "linux")]`, so the
     /// implementation used by BOTH other platforms was unverified. It also rests
     /// on a load-bearing OS claim — that macOS exposes a process's cwd to the
     /// same user — which decides whether activity dots work there at all. If
@@ -3055,6 +3540,217 @@ mod tests {
         );
     }
 
+    /// Snapshot with one idle worktree at a path no process lives under.
+    fn idle_fixture(state: &str, busy_since: Option<f64>) -> (Snapshot, Vec<ManagedWorktree>) {
+        let wt = "/nonexistent/the-3807/wt";
+        let mut entry = test_entry("app/idle", state);
+        entry.busy_since = busy_since;
+        let snap = Snapshot {
+            version: 1,
+            polled_at: 1000.0,
+            worktrees: BTreeMap::from([(wt.to_string(), entry)]),
+        };
+        let managed = vec![ManagedWorktree {
+            worktree: wt.into(),
+            tab: "app/idle".into(),
+        }];
+        (snap, managed)
+    }
+
+    /// THE-3807: a poll that changes no dot only refreshes `polled_at`. When the
+    /// backup already carries the same dots it must not be rewritten (the old
+    /// path paid four fsyncs and a second parse every tick). Fails before the
+    /// fix: the backup is replaced.
+    #[test]
+    fn refresh_poll_leaves_backup_untouched() {
+        let path = tmp("refresh-no-backup");
+        let (live, managed) = idle_fixture("none", None);
+        std::fs::write(&path, serde_json::to_vec(&live).unwrap()).unwrap();
+        let mut matching = live.clone();
+        matching.polled_at = 1.0;
+        let sentinel = serde_json::to_vec(&matching).unwrap();
+        std::fs::write(backup_path(&path), &sentinel).unwrap();
+
+        poll_and_save_at(&path, &managed, 1002.0);
+
+        let after = load(&path);
+        assert_eq!(after.polled_at, 1002.0, "the refresh must still publish");
+        assert_eq!(after.worktrees["/nonexistent/the-3807/wt"].state, "none");
+        assert_eq!(
+            std::fs::read(backup_path(&path)).unwrap(),
+            sentinel,
+            "a refresh-only poll must not rewrite a matching backup"
+        );
+    }
+
+    /// THE-3807: a snapshot created from scratch has no `.bak`; the next stable
+    /// poll must establish one rather than leaving recovery absent forever.
+    #[test]
+    fn stable_poll_creates_missing_backup() {
+        let path = tmp("missing-backup");
+        let (_, managed) = idle_fixture("none", None);
+        // First poll creates the snapshot; there is no previous live file to
+        // back up, so no `.bak` exists yet.
+        poll_and_save_at(&path, &managed, 1000.0);
+        assert!(!backup_path(&path).exists());
+
+        poll_and_save_at(&path, &managed, 1002.0);
+        let backup = read_snapshot(&backup_path(&path)).unwrap().unwrap();
+        assert_eq!(backup.worktrees["/nonexistent/the-3807/wt"].state, "none");
+
+        std::fs::write(&path, b"corrupt").unwrap();
+        assert_eq!(
+            read_states_at(&path).get("app/idle").map(String::as_str),
+            Some("none")
+        );
+    }
+
+    /// THE-3807: a poll that does move a dot keeps the durable path, copying the
+    /// replaced snapshot to `.bak` first.
+    #[test]
+    fn transition_poll_still_backs_up_previous_snapshot() {
+        let path = tmp("transition-backup");
+        let (live, managed) = idle_fixture("active", Some(900.0));
+        let live_bytes = serde_json::to_vec(&live).unwrap();
+        std::fs::write(&path, &live_bytes).unwrap();
+        std::fs::write(backup_path(&path), br#"{"polled_at":1.0,"worktrees":{}}"#).unwrap();
+
+        poll_and_save_at(&path, &managed, 1002.0);
+
+        assert!(
+            DotView::of(&load(&path)) != DotView::of(&live),
+            "fixture must produce a transition"
+        );
+        assert_eq!(std::fs::read(backup_path(&path)).unwrap(), live_bytes);
+    }
+
+    /// THE-3807: the first stable poll after a dot transition replaces the
+    /// still-previous-dot backup with one matching the new live dot, so losing
+    /// the live file later recovers the new dot rather than the old one.
+    #[test]
+    fn stable_poll_after_transition_publishes_matching_backup() {
+        let path = tmp("stable-backup");
+        let (mut live, managed) = idle_fixture("active", None);
+        let wt = "/nonexistent/the-3807/wt";
+        live.worktrees.get_mut(wt).unwrap().quiet_since = Some(990.0);
+        std::fs::write(&path, serde_json::to_vec(&live).unwrap()).unwrap();
+        std::fs::write(backup_path(&path), br#"{"polled_at":1.0,"worktrees":{}}"#).unwrap();
+
+        // active with a confirmed-quiet streak past the grace → waiting.
+        poll_and_save_at(&path, &managed, 1002.0);
+        assert_eq!(load(&path).worktrees[wt].state, "waiting");
+        assert_eq!(
+            read_snapshot(&backup_path(&path))
+                .unwrap()
+                .unwrap()
+                .worktrees[wt]
+                .state,
+            "active",
+            "the transition still backs up the previous snapshot"
+        );
+
+        // First stable poll establishes a backup carrying the new dot.
+        poll_and_save_at(&path, &managed, 1004.0);
+        let stable_backup = std::fs::read(backup_path(&path)).unwrap();
+        assert_eq!(
+            read_snapshot(&backup_path(&path))
+                .unwrap()
+                .unwrap()
+                .worktrees[wt]
+                .state,
+            "waiting"
+        );
+
+        // Once current, later stable polls leave the backup untouched.
+        poll_and_save_at(&path, &managed, 1006.0);
+        assert_eq!(std::fs::read(backup_path(&path)).unwrap(), stable_backup);
+
+        // Losing the live snapshot recovers the new dot.
+        std::fs::write(&path, b"corrupt").unwrap();
+        assert_eq!(
+            read_states_at(&path).get("app/idle").map(String::as_str),
+            Some("waiting")
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            read_states_at(&path).get("app/idle").map(String::as_str),
+            Some("waiting")
+        );
+    }
+
+    /// THE-3807: every busy poll moves only `last_active_at`, so a refresh must
+    /// keep the backup's running timestamp fresh too. Otherwise a live loss
+    /// after more than the restore grace resurrects the stale backup, and the
+    /// startup stale-state guard immediately coerces the active dot to `none`.
+    #[test]
+    fn busy_refresh_keeps_backup_fresh_across_restore_grace() {
+        let path = tmp("busy-backup-fresh");
+        let wt = "/nonexistent/the-3807/busy";
+        let mut entry = test_entry("app/busy", "active");
+        entry.busy_since = Some(900.0);
+        entry.last_active_at = Some(1000.0);
+        let live = Snapshot {
+            version: 1,
+            polled_at: 1000.0,
+            worktrees: BTreeMap::from([(wt.to_string(), entry)]),
+        };
+        let live_bytes = serde_json::to_vec(&live).unwrap();
+        std::fs::write(&path, &live_bytes).unwrap();
+        std::fs::write(backup_path(&path), &live_bytes).unwrap();
+        let managed = vec![ManagedWorktree {
+            worktree: wt.into(),
+            tab: "app/busy".into(),
+        }];
+
+        // Sustained busy hints keep the dot fields identical while
+        // `last_active_at` advances past the 600s restore grace.
+        for now in [1200.0, 1400.0, 1600.0, 1700.0] {
+            poll_hints(&path, &managed, &hint(wt, now - 0.5), now);
+        }
+        let snap = load(&path);
+        assert_eq!(snap.worktrees[wt].state, "active");
+        assert_eq!(snap.worktrees[wt].last_active_at, Some(1700.0));
+
+        // Live loss recovers the backup; the startup guard must keep the
+        // recently active dot rather than coercing it to `none`.
+        std::fs::remove_file(&path).unwrap();
+        coerce_stale_states_at(&path, 600_000, 1700.0);
+        assert_eq!(
+            read_states_at(&path).get("app/busy").map(String::as_str),
+            Some("active")
+        );
+    }
+
+    /// `DotView` ignores the per-poll counters and `last_active_at`, and sees
+    /// every field that decides a dot.
+    #[test]
+    fn dot_view_tracks_only_dot_fields() {
+        let (base, _) = idle_fixture("waiting", None);
+        let wt = "/nonexistent/the-3807/wt";
+        let mut refreshed = base.clone();
+        refreshed.polled_at = 2000.0;
+        let e = refreshed.worktrees.get_mut(wt).unwrap();
+        e.cpu_jiffies = 99;
+        e.cpu_baselines.insert(7, 99);
+        e.last_active_at = Some(1999.0);
+        assert!(DotView::of(&refreshed) == DotView::of(&base));
+
+        let edits: [fn(&mut Entry); 4] = [
+            |e| e.state = "read".into(),
+            |e| e.tab = "app/renamed".into(),
+            |e| e.quiet_since = Some(1.0),
+            |e| e.busy_since = Some(1.0),
+        ];
+        for edit in edits {
+            let mut changed = base.clone();
+            edit(changed.worktrees.get_mut(wt).unwrap());
+            assert!(DotView::of(&changed) != DotView::of(&base));
+        }
+        let mut forgotten = base.clone();
+        forgotten.worktrees.clear();
+        assert!(DotView::of(&forgotten) != DotView::of(&base));
+    }
+
     /// A missing snapshot is the first-run case, not corruption: default, no backup read.
     #[test]
     fn read_snapshot_distinguishes_missing_from_corrupt() {
@@ -3062,6 +3758,67 @@ mod tests {
         assert!(matches!(read_snapshot(&path), Ok(None)));
         std::fs::write(&path, "not json").unwrap();
         assert!(read_snapshot(&path).is_err());
+    }
+
+    /// THE-3809: the Windows scanner must open/read each PID afresh every tick.
+    /// An initial handle-open failure (or a PID later reused by a readable
+    /// process) cannot be cached as permanently invisible; once it reads, its
+    /// CPU is attributed to the worktree on that very scan.
+    #[test]
+    fn windows_scanner_recovers_after_failed_handle_and_pid_reuse() {
+        let targets = vec![(PathBuf::from("/w/a"), String::from("a"))];
+        let mut attempts = 0;
+        let mut scan = |tick: u32| {
+            scan_process_rows(&targets, [42], |pid| {
+                assert_eq!(pid, 42);
+                attempts += 1;
+                match tick {
+                    0 => None,
+                    1 => Some((PathBuf::from("/w/a"), 100)),
+                    _ => Some((PathBuf::from("/w/a"), 200)),
+                }
+            })
+        };
+        assert!(
+            scan(0).is_empty(),
+            "failed initial handle acquisition is skipped"
+        );
+        assert_eq!(
+            scan(1),
+            BTreeMap::from([(String::from("a"), BTreeMap::from([(42, 10)]))]),
+            "a readable process at the reused PID appears on the next scan"
+        );
+        assert_eq!(scan(2)["a"][&42], 20);
+        assert_eq!(
+            attempts, 3,
+            "every scan re-reads the PID instead of caching the failure"
+        );
+    }
+
+    /// A successful sample must not make a later failed cwd refresh reuse the
+    /// cached worktree path: the failed read drops the process for that tick,
+    /// and recovery with a new cwd attributes fresh CPU only to the new tree.
+    #[test]
+    fn windows_scanner_skips_failed_cwd_refresh_and_recovers() {
+        let targets = vec![
+            (PathBuf::from("/w/a"), String::from("a")),
+            (PathBuf::from("/w/b"), String::from("b")),
+        ];
+        let scan = |tick: u32| {
+            scan_process_rows(&targets, [7], |_| match tick {
+                0 => Some((PathBuf::from("/w/a"), 120)),
+                1 => None,
+                _ => Some((PathBuf::from("/w/b"), 250)),
+            })
+        };
+        assert_eq!(scan(0)["a"][&7], 12);
+        assert!(
+            scan(1).is_empty(),
+            "a failed cwd refresh must not contribute the cached worktree path"
+        );
+        let recovered = scan(2);
+        assert!(!recovered.contains_key("a"));
+        assert_eq!(recovered["b"][&7], 25);
     }
 
     #[test]

@@ -27,7 +27,11 @@
 # Dropped from the hash: `tests/` directories (goldens are megabytes and the
 # package does not run them), `gui/web` (the wasm shell, built by
 # gui/web/build.sh) and the docs/lint files at the top of `gui/`.
-{lib}: let
+{
+  lib,
+  # Keep `gui/web` (index.html + build.sh), which the browser bundle build needs.
+  withWeb ? false,
+}: let
   roots = [
     "Cargo.toml"
     "gui"
@@ -41,14 +45,14 @@
     "docs/help"
   ];
   dropped = rel:
-    lib.any (re: builtins.match re rel != null) [
-      "gui/target(/.*)?"
-      "gui/web(/.*)?"
-      "gui/[^/]*\\.md"
-      "gui/deny\\.toml"
-      "gui/\\.gitignore"
-      ".*/tests(/.*)?"
-    ];
+    lib.any (re: builtins.match re rel != null) ([
+        "gui/target(/.*)?"
+        "gui/[^/]*\\.md"
+        "gui/deny\\.toml"
+        "gui/\\.gitignore"
+        ".*/tests(/.*)?"
+      ]
+      ++ lib.optional (!withWeb) "gui/web(/.*)?");
   # Keep a path when it IS a root, lives under one, or is a parent on the way
   # to one (nix has to descend `crates/` to reach `crates/thegn-term`).
   keep = rel:

@@ -255,7 +255,6 @@ crates/thegn-host/src/mem_watch.rs
 crates/thegn-host/src/merge_cleanup.rs
 crates/thegn-host/src/merge_driver.rs
 crates/thegn-host/src/merge_driver_claim.rs
-crates/thegn-host/src/merge_lifecycle.rs
 crates/thegn-host/src/merge_notify.rs
 crates/thegn-host/src/merge_ops.rs
 crates/thegn-host/src/merge_remote.rs

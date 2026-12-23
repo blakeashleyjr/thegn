@@ -843,6 +843,15 @@ struct IssueCacheEntryWire {
     partial: Option<IssueCachePartial>,
 }
 
+/// Borrowed write form of [`IssueCacheEntryWire`], so encoding a partial
+/// entry does not deep-clone every cached issue first.
+#[derive(Serialize)]
+struct IssueCacheEntryWireRef<'a> {
+    v: u8,
+    issues: &'a [Issue],
+    partial: Option<&'a IssueCachePartial>,
+}
+
 impl IssueCacheEntry {
     /// Read a legacy complete array or a supported versioned cache wrapper.
     pub fn parse(json: &str) -> Option<Self> {
@@ -863,10 +872,10 @@ impl IssueCacheEntry {
     pub fn to_json(&self) -> serde_json::Result<String> {
         match &self.partial {
             None => serde_json::to_string(&self.issues),
-            Some(partial) => serde_json::to_string(&IssueCacheEntryWire {
+            Some(partial) => serde_json::to_string(&IssueCacheEntryWireRef {
                 v: ISSUE_CACHE_ENTRY_VERSION,
-                issues: self.issues.clone(),
-                partial: Some(partial.clone()),
+                issues: &self.issues,
+                partial: Some(partial),
             }),
         }
     }
@@ -1640,6 +1649,32 @@ mod spec {
         assert_eq!(legacy_partial.partial.unwrap().showing_last_good, None);
         assert_eq!(IssueCacheEntry::parse("{}"), None);
         assert_eq!(IssueCacheEntry::parse("not json"), None);
+    }
+
+    #[test]
+    fn cache_entry_partial_wrapper_bytes_match_the_owned_wire_form() {
+        // `to_json` borrows instead of cloning the issue list; the bytes must
+        // stay exactly what the owned wire struct (the read form) encodes.
+        let entry = IssueCacheEntry {
+            issues: vec![Issue {
+                id: "linear:ABC-1".into(),
+                body: Some("body".into()),
+                ..Default::default()
+            }],
+            partial: Some(IssueCachePartial {
+                account: "work".into(),
+                reason: "page cap".into(),
+                checked_at_ms: 7,
+                showing_last_good: None,
+            }),
+        };
+        let owned = serde_json::to_string(&IssueCacheEntryWire {
+            v: ISSUE_CACHE_ENTRY_VERSION,
+            issues: entry.issues.clone(),
+            partial: entry.partial.clone(),
+        })
+        .unwrap();
+        assert_eq!(entry.to_json().unwrap(), owned);
     }
 
     #[test]

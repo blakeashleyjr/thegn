@@ -266,7 +266,37 @@ pub struct HostCaps {
     pub mem_total_kb: Option<u64>,
 }
 
+/// Whether a probed runtime socket path is safe to append to the
+/// `ssh://host:port` daemon URL. It must be an absolute Unix path: a value
+/// without the leading `/` can extend the URL authority (an `@` could select
+/// another host). `?` starts a query and `#` starts a fragment, so only URL
+/// path characters are accepted after the leading `/`; an `@` there is
+/// ordinary path data (e.g. `/run/user/alice@example.com/podman/podman.sock`).
+fn runtime_socket_is_safe(socket: &str) -> bool {
+    socket.starts_with('/')
+        && socket
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-~!$&'()*+,;=:@".contains(&b))
+}
+
 impl HostCaps {
+    /// Re-apply the probe sanitization rules to capabilities read from
+    /// persistence, so records stored before validation existed cannot reach
+    /// terminal output or the daemon URL unchanged.
+    pub(crate) fn sanitize(&mut self) {
+        self.os.retain(|c| !c.is_control());
+        if let Some(rt) = self.runtime.as_mut() {
+            rt.version.retain(|c| !c.is_control());
+            if rt
+                .socket
+                .as_deref()
+                .is_some_and(|socket| !runtime_socket_is_safe(socket))
+            {
+                rt.socket = None;
+            }
+        }
+    }
+
     /// Parse the probe script's `KEY=VALUE` output (one per line; unknown keys
     /// ignored so probe and core can evolve independently). The script itself
     /// lives in the service crate; this contract is the seam:
@@ -291,9 +321,18 @@ impl HostCaps {
                 continue;
             }
             if let Some((k, v)) = line.split_once('=') {
+                // The probe runs on the remote host (through its login shell),
+                // so every value is untrusted. Values reach `host status`
+                // stdout and the TUI verbatim: drop control characters so a
+                // hostile box cannot inject terminal escape sequences.
+                let v: String = v.chars().filter(|c| !c.is_control()).collect();
                 kv.insert(k.trim().to_string(), v.trim().to_string());
             }
         }
+        // A runtime socket becomes the path of the `podman --url ssh://…`
+        // daemon URL. It must be an absolute URL-safe path so it cannot extend
+        // the authority, start a query, or start a fragment.
+        let socket = |key: &str| kv.get(key).filter(|s| runtime_socket_is_safe(s)).cloned();
         let arch = kv
             .get("ARCH")
             .and_then(|a| Arch::parse_uname(a))
@@ -313,7 +352,7 @@ impl HostCaps {
                 kind: RuntimeKind::Podman,
                 version: v.clone(),
                 rootless: truthy("PODMAN_ROOTLESS"),
-                socket: kv.get("PODMAN_SOCKET").filter(|s| !s.is_empty()).cloned(),
+                socket: socket("PODMAN_SOCKET"),
             })
         } else {
             kv.get("DOCKER")
@@ -322,7 +361,7 @@ impl HostCaps {
                     kind: RuntimeKind::Docker,
                     version: v.clone(),
                     rootless: false,
-                    socket: kv.get("DOCKER_SOCKET").filter(|s| !s.is_empty()).cloned(),
+                    socket: socket("DOCKER_SOCKET"),
                 })
         };
         let egress = match kv.get("EGRESS").map(String::as_str) {
@@ -702,6 +741,66 @@ mod tests {
         )
         .unwrap();
         assert_eq!(caps.runtime.as_ref().unwrap().version, "5.0");
+    }
+
+    /// Regression: probe values come from the remote host's shell and were
+    /// stored verbatim, so `host status` printed a hostile box's escape
+    /// sequences straight to the local terminal.
+    #[test]
+    fn probe_parse_strips_control_characters_from_values() {
+        let caps = HostCaps::parse_probe(
+            "ARCH=x86_64\nOS=lin\x1b]52;c;cHduZWQ=\x07ux\nPODMAN=5.0\x1b[2J\x1b[H\n",
+        )
+        .unwrap();
+        assert!(!caps.os.chars().any(char::is_control), "{:?}", caps.os);
+        let version = &caps.runtime.as_ref().unwrap().version;
+        assert!(!version.chars().any(char::is_control), "{version:?}");
+        assert!(version.starts_with("5.0"));
+    }
+
+    /// Regression: the probed socket path is appended to the
+    /// `ssh://host:port` daemon URL; a relative value or authority-shaped
+    /// `@` re-pointed that URL at another machine, while `?`/`#` changed its
+    /// query/fragment.
+    #[test]
+    fn probe_parse_rejects_non_path_runtime_sockets() {
+        for bad in [
+            "@attacker.example/run/podman.sock",
+            "run/podman.sock",
+            "/run/x?y",
+            "/run/x#y",
+            "/run/a b",
+        ] {
+            let caps = HostCaps::parse_probe(&format!(
+                "ARCH=x86_64\nOS=linux\nPODMAN=5.0\nPODMAN_SOCKET={bad}\n"
+            ))
+            .unwrap();
+            assert_eq!(caps.runtime.unwrap().socket, None, "{bad:?}");
+            let caps = HostCaps::parse_probe(&format!(
+                "ARCH=x86_64\nOS=linux\nDOCKER=24.0\nDOCKER_SOCKET={bad}\n"
+            ))
+            .unwrap();
+            assert_eq!(caps.runtime.unwrap().socket, None, "{bad:?}");
+        }
+        let ok = HostCaps::parse_probe(
+            "ARCH=x86_64\nOS=linux\nPODMAN=5.0\nPODMAN_SOCKET=/run/user/1000/podman/podman.sock\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ok.runtime.unwrap().socket.as_deref(),
+            Some("/run/user/1000/podman/podman.sock")
+        );
+        // `@` after the leading slash is ordinary path data (XDG_RUNTIME_DIR
+        // can contain it), not URL authority information.
+        let at_path = HostCaps::parse_probe(
+            "ARCH=x86_64\nOS=linux\nPODMAN=5.0\n\
+             PODMAN_SOCKET=/run/user/alice@example.com/podman/podman.sock\n",
+        )
+        .unwrap();
+        assert_eq!(
+            at_path.runtime.unwrap().socket.as_deref(),
+            Some("/run/user/alice@example.com/podman/podman.sock")
+        );
     }
 
     #[test]

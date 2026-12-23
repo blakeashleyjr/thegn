@@ -320,11 +320,23 @@ fn add_warning(health: &mut ConfigHealth, path: &Path, message: String) {
     });
 }
 
+/// Render one finding as a single terminal-safe line. Both the file path and
+/// the message can quote untrusted repo overlay content, and `msg::warn` keeps
+/// newlines, so controls and line breaks are neutralized here.
+fn render_finding(finding: &Finding) -> String {
+    let path = finding.path.display().to_string();
+    format!(
+        "{}: {}",
+        thegn_core::terminal_text::display_text(&path),
+        thegn_core::terminal_text::display_text(&finding.message)
+    )
+}
+
 /// Render all findings through the normal CLI diagnostic channel.  File paths
 /// are always emitted here, including for document-level syntax errors.
 pub(crate) fn render_findings(health: &ConfigHealth) {
     for finding in health.findings() {
-        let rendered = format!("{}: {}", finding.path.display(), finding.message);
+        let rendered = render_finding(finding);
         if finding.warning {
             thegn_core::msg::warn(&rendered);
         } else {
@@ -757,5 +769,47 @@ mod tests {
                 && finding.message.contains("sandbox.mounts[")
                 && finding.message.contains("entry is ignored")
         }));
+    }
+
+    #[test]
+    fn malformed_repo_mount_warning_renders_on_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let overlay_path = dir.path().join(".thegn.toml");
+        std::fs::write(
+            &overlay_path,
+            "[sandbox]\nmounts = [\"/srv/data:/data:bad\\nforged warning\\u001b[2J\"]\n",
+        )
+        .unwrap();
+
+        let discovery = thegn_core::config_repo::discover_repo_overlay(dir.path());
+        let mut health = ConfigHealth {
+            main_path: dir.path().join("config.toml"),
+            profile_path: None,
+            repo_path: None,
+            main_present: false,
+            findings: Vec::new(),
+            main_problems: 0,
+            profile_problems: 0,
+            repo_problems: 0,
+            warnings: 0,
+        };
+        collect_repo(&mut health, &discovery);
+        let finding = health
+            .findings()
+            .find(|finding| finding.message.contains("sandbox.mounts["))
+            .expect("malformed mount warning");
+        assert!(finding.message.contains('\n'), "precondition: raw newline");
+        let line = render_finding(finding);
+        assert_eq!(line.lines().count(), 1, "{line:?}");
+        assert!(
+            !line
+                .chars()
+                .any(thegn_core::terminal_text::is_terminal_sensitive),
+            "{line:?}"
+        );
+        assert!(
+            !line.lines().any(|line| line.starts_with("forged warning")),
+            "{line:?}"
+        );
     }
 }

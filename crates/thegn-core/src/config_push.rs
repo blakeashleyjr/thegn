@@ -88,6 +88,17 @@ impl Default for PushConfig {
     }
 }
 
+/// Resolve an ntfy auth token while preserving the distinction between an
+/// intentionally empty (public topic) token and a configured ref that failed
+/// to resolve. `Ok(None)` is an explicit public topic; `Err(())` is a failed
+/// credential lookup and callers must fail closed.
+fn resolve_ntfy_token(token: &str) -> Result<Option<String>, ()> {
+    if token.trim().is_empty() {
+        return Ok(None);
+    }
+    expand_env_ref(token).map(Some).ok_or(())
+}
+
 impl PushConfig {
     /// True when outbound push is usable: an implemented kind with a server and
     /// a topic. A reserved kind or a missing topic ⇒ inert (nothing published).
@@ -98,9 +109,18 @@ impl PushConfig {
     }
 
     /// The resolved auth token (SecretRef expanded), or `None` for a public
-    /// topic. Never returns an empty string.
+    /// topic. Never returns an empty string. Callers that must distinguish an
+    /// intentionally public topic from a failed lookup use `resolve_token`.
     pub fn resolved_token(&self) -> Option<String> {
-        expand_env_ref(&self.token)
+        resolve_ntfy_token(&self.token).ok().flatten()
+    }
+
+    /// Resolve the ntfy auth token, distinguishing an intentionally empty
+    /// public topic (`Ok(None)`) from a configured ref that failed to resolve
+    /// (`Err(())`).
+    #[allow(clippy::result_unit_err)]
+    pub fn resolve_token(&self) -> Result<Option<String>, ()> {
+        resolve_ntfy_token(&self.token)
     }
 
     /// The parsed channel priority floor; garbage falls back to `Notice`.
@@ -146,7 +166,7 @@ impl PushConfig {
         for sink in &sinks {
             let name = sink.name.trim();
             if name.is_empty() {
-                errors.push("[notifications.push.sinks] sink name must not be empty".to_string());
+                // Reported once, with the sink's index, by the loop below.
             } else if name != sink.name {
                 errors.push(format!(
                     "[notifications.push.sinks] sink name {name:?} must not have leading or trailing whitespace"
@@ -243,6 +263,14 @@ impl Default for PushSinkConfig {
 }
 
 impl PushSinkConfig {
+    /// Resolve this sink's ntfy auth token, distinguishing an intentionally
+    /// empty public topic (`Ok(None)`) from a configured ref that failed to
+    /// resolve (`Err(())`).
+    #[allow(clippy::result_unit_err)]
+    pub fn resolve_token(&self) -> Result<Option<String>, ()> {
+        resolve_ntfy_token(&self.token)
+    }
+
     pub fn is_configured(&self) -> bool {
         use crate::seam::Kind;
         if self.kind.is_reserved() {
@@ -567,6 +595,31 @@ mod tests {
     }
 
     #[test]
+    fn unnamed_sink_is_reported_once_with_its_index() {
+        // An unnamed sink used to produce two errors for the one problem.
+        let c = PushConfig {
+            sinks: vec![
+                PushSinkConfig {
+                    name: "phone".into(),
+                    topic: "alerts".into(),
+                    ..Default::default()
+                },
+                PushSinkConfig {
+                    name: "  ".into(),
+                    topic: "alerts".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let errors = c.validate_errors();
+        assert_eq!(
+            errors,
+            vec!["[notifications.push.sinks[1]] name is required".to_string()]
+        );
+    }
+
+    #[test]
     fn token_resolves_as_secret_ref() {
         let mut c = PushConfig::default();
         assert_eq!(c.resolved_token(), None, "empty");
@@ -574,6 +627,43 @@ mod tests {
         // expand_env_ref returns a bare literal as-is (the outbound token
         // follows the lenient convention; the inbox secret does not).
         assert_eq!(c.resolved_token().as_deref(), Some("a-literal"));
+    }
+
+    #[test]
+    fn resolve_token_distinguishes_public_from_unresolved_secret_ref() {
+        let mut c = PushConfig::default();
+        assert_eq!(c.resolve_token(), Ok(None), "empty token is public");
+        c.token = "env:THEGN_PUSH_TOKEN_UNSET_8741".into();
+        assert_eq!(
+            c.resolve_token(),
+            Err(()),
+            "an unset env ref must fail closed, not look public"
+        );
+        let sink = PushSinkConfig {
+            name: "phone".into(),
+            topic: "alerts".into(),
+            token: "env:THEGN_PUSH_TOKEN_UNSET_8741".into(),
+            ..Default::default()
+        };
+        assert_eq!(sink.resolve_token(), Err(()));
+    }
+
+    #[test]
+    fn resolve_token_refuses_a_world_readable_secret_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ntfy-token");
+        std::fs::write(&path, "tok\n").unwrap();
+        match crate::fsperm::set_mode_for_test(&path, 0o644) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => return,
+            Err(error) => panic!("could not set fixture mode: {error}"),
+        }
+        let c = PushConfig {
+            topic: "alerts".into(),
+            token: format!("file:{}", path.display()),
+            ..Default::default()
+        };
+        assert_eq!(c.resolve_token(), Err(()));
     }
 
     #[test]

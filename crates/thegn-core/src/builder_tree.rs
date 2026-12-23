@@ -408,6 +408,8 @@ fn rooted_parent(
 fn validate_symlink_target(root: &Path, link: &str, target: &str) -> Result<(), TreeManifestError> {
     let target_path = Path::new(target);
     if target_path.is_absolute()
+        || target.contains('\\')
+        || target.split('/').any(|part| part.contains(':'))
         || target_path
             .components()
             .any(|c| matches!(c, Component::Prefix(_)))
@@ -431,59 +433,108 @@ fn validate_symlink_target(root: &Path, link: &str, target: &str) -> Result<(), 
             }
         }
     }
-    if is_protected_path(&normalized.to_string_lossy()) {
+    if is_protected_relative_path(&normalized) {
         return Err(TreeManifestError::EscapingPath(link.to_owned()));
     }
-    let resolved = fs::canonicalize(root.join(&normalized)).map_err(TreeManifestError::Io)?;
+    // Resolve the original joined path: on Unix a `..` after a symlink acts on
+    // the resolved directory, not on the lexical form checked above.
+    let resolved = fs::canonicalize(root.join(&joined)).map_err(TreeManifestError::Io)?;
     if !resolved.starts_with(root) {
+        return Err(TreeManifestError::EscapingPath(link.to_owned()));
+    }
+    if let Ok(relative) = resolved.strip_prefix(root)
+        && is_protected_relative_path(relative)
+    {
         return Err(TreeManifestError::EscapingPath(link.to_owned()));
     }
     Ok(())
 }
 
+fn is_protected_relative_path(path: &Path) -> bool {
+    let text = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    is_protected_path(&text)
+}
+
+const PROTECTED_COMPONENTS: &[&str] = &[
+    ".git",
+    ".thegn",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".claude",
+    ".codex",
+    ".kube",
+    ".docker",
+    ".direnv",
+    ".env",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".pgpass",
+    ".dockercfg",
+    ".git-credentials",
+    "credentials.json",
+];
+
+const PROTECTED_SUFFIXES: &[&str] = &[".pem", ".key", ".p12", ".pfx", ".tfvars"];
+
+fn starts_with_ignore_ascii_case(value: &str, prefix: &str) -> bool {
+    value
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+fn ends_with_ignore_ascii_case(value: &str, suffix: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= suffix.len()
+        && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+fn contains_ignore_ascii_case(value: &str, needle: &str) -> bool {
+    let haystack = value.as_bytes();
+    let needle = needle.as_bytes();
+    !needle.is_empty()
+        && needle.len() <= haystack.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 /// Shared secret and credential exclusion policy for worktree snapshots.
 pub fn is_protected_path(path: &str) -> bool {
-    let parts: Vec<_> = path.split('/').collect();
-    parts.iter().enumerate().any(|(index, part)| {
-        let lower = part.to_ascii_lowercase();
-        [
-            ".git",
-            ".thegn",
-            ".ssh",
-            ".aws",
-            ".gnupg",
-            ".claude",
-            ".codex",
-            ".kube",
-            ".docker",
-            ".direnv",
-            ".env",
-            ".netrc",
-            ".npmrc",
-            ".pypirc",
-            ".pgpass",
-            ".dockercfg",
-            ".git-credentials",
-            "credentials.json",
-        ]
-        .contains(&lower.as_str())
-            || (lower.starts_with("id_") && !lower.ends_with(".pub"))
-            || [".pem", ".key", ".p12", ".pfx", ".tfvars"]
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        let next = parts.peek().copied();
+        if PROTECTED_COMPONENTS
+            .iter()
+            .any(|name| part.eq_ignore_ascii_case(name))
+            || (starts_with_ignore_ascii_case(part, "id_")
+                && !ends_with_ignore_ascii_case(part, ".pub"))
+            || PROTECTED_SUFFIXES
                 .iter()
-                .any(|suffix| lower.ends_with(suffix))
-            || lower.starts_with(".env.")
-            || lower.starts_with(".envrc")
-            || lower.contains(".tfstate")
-            || (lower.starts_with("service-account") && lower.ends_with(".json"))
-            || (lower == ".cargo"
-                && parts
-                    .get(index + 1)
-                    .is_some_and(|next| next.to_ascii_lowercase().starts_with("credentials")))
-            || (lower == ".config"
-                && parts
-                    .get(index + 1)
-                    .is_some_and(|next| next.eq_ignore_ascii_case("gh")))
-    })
+                .any(|suffix| ends_with_ignore_ascii_case(part, suffix))
+            || starts_with_ignore_ascii_case(part, ".env.")
+            || starts_with_ignore_ascii_case(part, ".envrc")
+            || contains_ignore_ascii_case(part, ".tfstate")
+            || (starts_with_ignore_ascii_case(part, "service-account")
+                && ends_with_ignore_ascii_case(part, ".json"))
+            || (part.eq_ignore_ascii_case(".cargo")
+                && next.is_some_and(|name| starts_with_ignore_ascii_case(name, "credentials")))
+            || (part.eq_ignore_ascii_case(".config")
+                && next.is_some_and(|name| name.eq_ignore_ascii_case("gh")))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn git_bytes(
@@ -886,6 +937,81 @@ mod tests {
         let inside = dir.path().join("tracked.txt");
         assert!(matches!(
             validate_symlink_target(dir.path(), "link", inside.to_str().unwrap()),
+            Err(TreeManifestError::EscapingPath(path)) if path == "link"
+        ));
+    }
+
+    #[test]
+    fn refuses_symlink_chains_that_resolve_inside_to_protected_files() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join(".ssh")).unwrap();
+        fs::write(dir.path().join(".ssh/id_ed25519"), "dummy").unwrap();
+        if !crate::testenv::symlink_file(Path::new(".ssh/id_ed25519"), &dir.path().join("hop"))
+            .unwrap()
+        {
+            return;
+        }
+        let root = fs::canonicalize(dir.path()).unwrap();
+        assert!(matches!(
+            validate_symlink_target(&root, "link", "hop"),
+            Err(TreeManifestError::EscapingPath(path)) if path == "link"
+        ));
+    }
+
+    #[test]
+    fn refuses_windows_separator_symlink_targets() {
+        if !cfg!(unix) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // On Unix a backslash is an ordinary filename byte, so this target can
+        // exist inside the checkout while a Windows rebuild would traverse out.
+        fs::write(dir.path().join("..\\..\\escape"), "fixture").unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        assert!(matches!(
+            validate_symlink_target(&root, "link", "..\\..\\escape"),
+            Err(TreeManifestError::EscapingPath(path)) if path == "link"
+        ));
+    }
+
+    #[test]
+    fn refuses_symlink_target_through_a_symlink_before_parent_dir() {
+        let dir = base_repo();
+        use std::io::Write as _;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(".git/info/exclude"))
+            .unwrap()
+            .write_all(b"\n.ssh/\n")
+            .unwrap();
+        fs::create_dir_all(dir.path().join(".ssh/subdir")).unwrap();
+        fs::write(dir.path().join(".ssh/note"), "secret").unwrap();
+        fs::write(dir.path().join("note"), "decoy").unwrap();
+        if !crate::testenv::symlink_file(Path::new(".ssh/subdir"), &dir.path().join("hop")).unwrap()
+        {
+            return;
+        }
+        git(dir.path(), &["add", "hop", "note"]);
+        git(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "hop fixture",
+            ],
+        );
+        let base = git(dir.path(), &["rev-parse", "HEAD"]);
+        if !crate::testenv::symlink_file(Path::new("hop/../note"), &dir.path().join("link"))
+            .unwrap()
+        {
+            return;
+        }
+        assert!(matches!(
+            collect(dir.path(), base.trim()),
             Err(TreeManifestError::EscapingPath(path)) if path == "link"
         ));
     }

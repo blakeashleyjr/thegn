@@ -1,6 +1,9 @@
 # DTO required-field ratchet: adding a required field to control-v1.json breaks
-# existing clients. Shrink-only; add serde(default)/Option or make an explicit
-# versioned compatibility change. Update with THEGN_UPDATE_RATCHETS=1 cargo test -p thegn-proto schema_required_fields_do_not_grow.
+# existing clients. These additive paths pin the first v1 definitions for the
+# new shares/forwards routes; later changes still need to preserve them. The
+# routes are additive because they were absent from the prior committed schema.
+# Shrink-only; add serde(default)/Option or make an explicit versioned compatibility
+# change. Update with THEGN_UPDATE_RATCHETS=1 cargo test -p thegn-proto schema_required_fields_do_not_grow.
 schema.AccountBindings.accounts
 schema.AccountBindings.provider
 schema.AccountChoice.authed
@@ -84,6 +87,22 @@ schema.CiRunsReply.worktree
 schema.CommentBody.body
 schema.CommitBody.message
 schema.CommitBody.worktree
+schema.ConnectionActionReq.account
+schema.ConnectionActionReq.action
+schema.ConnectionActionReq.client
+schema.ConnectionActionReq.owner
+schema.ConnectionActionReq.owner_kind
+schema.ConnectionActionReq.provider
+schema.ConnectionActionReq.scope
+schema.ConnectionActionReq.worktree
+schema.ConnectionActionState.action
+schema.ConnectionActionState.supported
+schema.ConnectionRow.account
+schema.ConnectionRow.client
+schema.ConnectionRow.owner
+schema.ConnectionRow.owner_kind
+schema.ConnectionRow.provider
+schema.ConnectionRow.scope
 schema.DetachBody.client_id
 schema.DevicePolicySummary.capability_ids
 schema.DevicePolicySummary.worktree_count
@@ -397,3 +416,20 @@ schema.AccountVerification.checked_at_ms
 schema.AccountVerification.client
 schema.AccountVerification.provider
 schema.AccountVerification.status
+schema.ForwardAddReply.container_port
+schema.ForwardAddReply.host_port
+schema.ForwardAddReply.remapped
+schema.ForwardAddReply.url
+schema.ForwardAddReply.worktree
+schema.ForwardAddReq.container_port
+schema.ForwardAddReq.worktree
+schema.ForwardRemoveReply.removed
+schema.ForwardRemoveReq.container_port
+schema.ForwardRemoveReq.worktree
+schema.ShareStartReply.port
+schema.ShareStartReply.provider
+schema.ShareStartReply.public
+schema.ShareStartReply.worktree
+schema.ShareStartReq.port
+schema.ShareStartReq.worktree
+schema.ShareStopReq.worktree

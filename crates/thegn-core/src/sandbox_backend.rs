@@ -798,18 +798,33 @@ fn listing_availability(
     backend: Backend,
     probe: impl FnOnce() -> RuntimeProbe,
 ) -> RuntimeProbe {
+    listing_availability_with_epoch(cache, backend, probe, observed_recheck_epoch)
+}
+
+/// `listing_availability` with the recheck-epoch source injected, so the
+/// epoch guard is testable without touching the process-wide epoch.
+fn listing_availability_with_epoch(
+    cache: &AvailCache,
+    backend: Backend,
+    probe: impl FnOnce() -> RuntimeProbe,
+    current_epoch: impl Fn() -> i64,
+) -> RuntimeProbe {
     let key = (format!("{:?}", Placement::Local), backend);
     if let Some(&(v, at)) = cache.lock().unwrap().get(&key)
         && listing_cache_usable(v, at.elapsed())
     {
         return v;
     }
+    let epoch = current_epoch();
     let v = probe();
     if avail_cacheable(v) {
-        cache
-            .lock()
-            .unwrap()
-            .insert(key, (v, std::time::Instant::now()));
+        let mut cache = cache.lock().unwrap();
+        // Like `available`: a recheck that cleared the cache while this probe
+        // ran must not be undone by its pre-recheck answer. A local `Absent`
+        // stored here is fresh forever for selection (`cache_is_fresh`).
+        if current_epoch() == epoch {
+            cache.insert(key, (v, std::time::Instant::now()));
+        }
     }
     v
 }
@@ -1225,6 +1240,39 @@ mod tests {
             .insert(key, (RuntimeProbe::Absent, old));
         assert_eq!(ask(&cache), RuntimeProbe::Absent);
         assert_eq!(probes.get(), 2, "stale Absent is re-probed");
+    }
+
+    #[test]
+    fn listing_probe_spanning_a_recheck_does_not_repopulate_the_cache() {
+        // A recheck (epoch advance + cache clear) lands while the listing probe
+        // is in flight. Its pre-recheck `Absent` must not be stored: a local
+        // `Absent` is fresh forever for selection, so it would undo the recheck.
+        let cache = empty_cache();
+        let epoch = std::cell::Cell::new(7_i64);
+        let v = listing_availability_with_epoch(
+            &cache,
+            Backend::Docker,
+            || {
+                epoch.set(8);
+                RuntimeProbe::Absent
+            },
+            || epoch.get(),
+        );
+        assert_eq!(v, RuntimeProbe::Absent);
+        assert!(
+            cache.lock().unwrap().is_empty(),
+            "a probe that spans a recheck must not be cached"
+        );
+
+        // With a stable epoch the answer is cached as before.
+        let v = listing_availability_with_epoch(
+            &cache,
+            Backend::Docker,
+            || RuntimeProbe::Absent,
+            || epoch.get(),
+        );
+        assert_eq!(v, RuntimeProbe::Absent);
+        assert_eq!(cache.lock().unwrap().len(), 1);
     }
 
     #[test]

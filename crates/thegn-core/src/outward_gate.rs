@@ -22,10 +22,21 @@ pub const EXCERPT_CHARS: usize = 200;
 /// How much of the target an owner sees in [`describe`].
 const TARGET_CHARS: usize = 120;
 
-/// `s` with every control character replaced by a space.
+/// `s` with every terminal-sensitive character (C0/C1 controls, bidi overrides
+/// and isolates, zero-width marks, line/paragraph separators) replaced by a
+/// space. The shared predicate deliberately preserves joiners and ordinary RTL
+/// letters, so this neutralizes the selected terminal-sensitive characters but
+/// does not replace every Unicode format character or guarantee that all
+/// Unicode text displays in stored order.
 fn printable(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if crate::terminal_text::is_terminal_sensitive(c) {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -73,8 +84,8 @@ pub fn allowed_without_approval(cap: &str, outward_allow: &[String]) -> bool {
 
 /// The trusted description shown to the owner for an outward call:
 /// `<cap> on <target>: <first 200 characters of the comment or update>`,
-/// control characters replaced. Built by the daemon from the call itself,
-/// never from a caller-supplied reason.
+/// terminal-sensitive characters replaced as in `printable`. Built by the
+/// daemon from the call itself, never from a caller-supplied reason.
 pub fn describe(cap: &str, target: &str, body: &serde_json::Value) -> String {
     let text = match (body.get("body"), body.get("patch")) {
         (Some(serde_json::Value::String(comment)), _) => comment.clone(),
@@ -146,6 +157,23 @@ mod tests {
         assert_eq!(issue, "outward:a b c");
         validate_ids(&issue, &stage, &sha).unwrap();
         let (issue, stage, sha) = approval_ids("issues.comment", "", &body);
+        validate_ids(&issue, &stage, &sha).unwrap();
+    }
+
+    /// A bidi override or zero-width mark in the comment or target could make
+    /// the owner-facing text read differently from what is approved.
+    #[test]
+    fn describe_and_issue_id_strip_format_controls() {
+        let body = json!({"body": "ok \u{202e}eteled\u{202c} done\u{200b}"});
+        let text = describe("issues.comment", "linear:THE-1\u{2066}", &body);
+        assert_eq!(text, "issues.comment on linear:THE-1 : ok  eteled  done ");
+        assert!(
+            !text
+                .chars()
+                .any(crate::terminal_text::is_terminal_sensitive)
+        );
+        let (issue, stage, sha) = approval_ids("issues.comment", "a\u{202e}b", &body);
+        assert_eq!(issue, "outward:a b");
         validate_ids(&issue, &stage, &sha).unwrap();
     }
 

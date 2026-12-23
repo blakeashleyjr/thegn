@@ -33,11 +33,12 @@ pub(crate) fn warn_if_private_tmp(cfg: &Config, worktree: &str, prompt: &str) {
 }
 
 fn safe_warning_lines(env_name: &str, paths: &[String]) -> Vec<String> {
+    let env_name = thegn_core::pipeline_report::display_cell(env_name);
     let paths = paths
         .iter()
         .map(|path| thegn_core::pipeline_report::display_cell(path))
         .collect::<Vec<_>>();
-    thegn_core::sandbox_tmp_hint::warning_lines(env_name, &paths)
+    thegn_core::sandbox_tmp_hint::warning_lines(&env_name, &paths)
 }
 
 fn resolve_spec(
@@ -45,7 +46,7 @@ fn resolve_spec(
     worktree: &str,
 ) -> Option<(String, thegn_core::sandbox::SandboxSpec)> {
     let path = Path::new(worktree);
-    let loc = GitLoc::for_worktree_op(path, "session tmp warning").ok()?;
+    let (loc, opened_db) = GitLoc::for_worktree_op_shared(path, "session tmp warning").ok()?;
     // Resolving a remote GitLoc would run git through its transport. The
     // warning is deliberately a cheap offline hint, so leave those launches
     // silent rather than probing a remote environment from the CLI.
@@ -53,7 +54,10 @@ fn resolve_spec(
         return None;
     }
 
-    let db = Db::open().ok()?;
+    let db = match opened_db {
+        Some(db) => db,
+        None => Db::open().ok()?,
+    };
     let repo_root = db
         .repo_root_for(worktree)
         .ok()
@@ -76,7 +80,9 @@ fn resolve_spec(
 
 #[cfg(test)]
 mod tests {
-    use super::safe_warning_lines;
+    use super::{resolve_spec, safe_warning_lines};
+    use thegn_core::config::Config;
+    use thegn_core::db::Db;
 
     #[test]
     fn warning_paths_cannot_add_terminal_control_or_diagnostic_lines() {
@@ -84,5 +90,31 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(!lines[0].contains('\n'));
         assert!(!lines[0].contains('\u{1b}'));
+    }
+
+    #[test]
+    fn warning_env_name_cannot_add_terminal_control_or_diagnostic_lines() {
+        let lines = safe_warning_lines(
+            "hostile\u{1b}[31m\nforged\u{202e}",
+            &["/tmp/secret".into()],
+        );
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains('\n'));
+        assert!(!lines[0].contains('\u{1b}'));
+        assert!(!lines[0].contains('\u{202e}'));
+    }
+
+    #[test]
+    fn resolve_spec_opens_the_state_database_once() {
+        let _state = crate::testenv::IsolatedState::new();
+        drop(Db::open().expect("create isolated state database"));
+        let worktree = tempfile::tempdir().expect("temporary worktree");
+        let before = thegn_core::db_open_stats::total_opens();
+        let resolved = resolve_spec(
+            &Config::default(),
+            worktree.path().to_str().expect("utf8 worktree path"),
+        );
+        assert!(resolved.is_none(), "an unregistered temp dir has no sandbox");
+        assert_eq!(thegn_core::db_open_stats::total_opens() - before, 1);
     }
 }

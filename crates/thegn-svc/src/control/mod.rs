@@ -53,6 +53,8 @@ pub mod idempotency;
 mod idempotency_http;
 #[cfg(feature = "iroh")]
 pub mod iroh;
+#[cfg(feature = "iroh")]
+mod iroh_session;
 #[cfg(test)]
 mod locality_ratchet_tests;
 pub mod open_fields;
@@ -70,9 +72,10 @@ pub use thegn_core::control_dto::{
     ActionInvokeReply, ActionInvokeReq, ActionRegistryEntry, ActionRouteKind, ActionsListReply,
     AgentLaunch, AttachKind, AutomationOrigin, BindingKind, BindingSetReq, BindingsQuery,
     BindingsReply, CiCancelReply, CiCancelReq, CiControlCaps, CiRerunReply, CiRerunReq,
-    CiRerunScope, CiTriggerReply, CiTriggerReq, ForkSpec, GitDiffAgainst, GitDiffFile,
-    GitDiffFileBody, GitDiffHunk, GitDiffLine, GitDiffLineKind, GitDiffQuery, GitDiffReply,
-    GitDiscardFile, GitDiscardReply, GitDiscardReq, GitDiscardSkipped, GitStageHunk,
+    CiRerunScope, CiTriggerReply, CiTriggerReq, ConnectionAction, ConnectionActionReq,
+    ConnectionActionState, ConnectionOwnerKind, ConnectionRow, ForkSpec, GitDiffAgainst,
+    GitDiffFile, GitDiffFileBody, GitDiffHunk, GitDiffLine, GitDiffLineKind, GitDiffQuery,
+    GitDiffReply, GitDiscardFile, GitDiscardReply, GitDiscardReq, GitDiscardSkipped, GitStageHunk,
     GitStageLinesReply, GitStageLinesReq, GitStageTarget, GitSyncOp, GitSyncReply, GitSyncReq,
     GitUnstageReply, GitUnstageReq, InfoQuery, InfoReply, LaunchCatalogEntry, LaunchCatalogReply,
     LaunchOpenReply, LaunchOpenReq, MAX_PTY_COLS, MAX_PTY_ROWS, NamedBindings,
@@ -86,11 +89,15 @@ pub use thegn_core::control_dto::{
     WaitOutcome, WorkspaceAddReq, WorkspaceInfo, WorkspaceRemoveReply, WorkspaceRemoveReq,
     WorktreeInfo, WorktreeRemoveReply, WorktreeRemoveReq, WorktreeRenameReq,
 };
+pub use thegn_core::control_dto::{
+    ForwardAddReply, ForwardAddReq, ForwardRemoveReply, ForwardRemoveReq, ShareStartReply,
+    ShareStartReq, ShareStopReply, ShareStopReq,
+};
 /// Typed calendar-topic bodies are re-exported with the other control wire
 /// DTOs so HTTP, CLI and thin clients share one published schema.
 pub use thegn_core::view::{
     CalendarClockZone, CalendarDayView, CalendarEventWhen, CalendarView, PipelineRowView,
-    PipelineView, ShareViewItem, SharesView,
+    PipelineView, PluginCountersView, PluginSegmentView, PluginsView, ShareViewItem, SharesView,
 };
 
 /// Metadata-only description of one embedded or configured skill. The control
@@ -256,6 +263,7 @@ pub fn lead_open_shape(spec: &OpenSpec) -> thegn_core::lead_confine::OpenShape<'
             name: a.agent.as_str(),
             prompt_len: a.prompt.len(),
             widen_permissions: a.widen_permissions,
+            permissions_set: !a.permissions.is_empty(),
             fork: a.fork,
             native_session_id: a.native_session_id.is_some(),
             resume: a.resume.is_some(),
@@ -504,12 +512,32 @@ pub struct PushedNote {
 /// Extract the worktree encoded in an agent-hook notification source.
 ///
 /// The source format is `agent-hook:<agent>@<worktree>` for legacy notes that
-/// do not provide the separate worktree field.
+/// do not provide the separate worktree field. An agent name is one path
+/// component, so it holds no `/` or `\` but may hold an `@` (`claude@work`).
+/// The delimiter is an `@` in the agent-name portion whose remainder is an
+/// absolute path (`/…`, `\…`, or a Windows drive prefix); when none matches,
+/// the first `@` splits the source, preserving the legacy relative-path form.
 pub fn agent_hook_worktree(source: &str) -> Option<&str> {
-    source
-        .strip_prefix("agent-hook:")
-        .and_then(|rest| rest.split_once('@'))
-        .map(|(_, worktree)| worktree)
+    let rest = source.strip_prefix("agent-hook:")?;
+    let agent_end = rest.find(['/', '\\']).unwrap_or(rest.len());
+    for (at, _) in rest[..agent_end].match_indices('@') {
+        let worktree = &rest[at + 1..];
+        if is_absolute_worktree(worktree) {
+            return Some(worktree);
+        }
+    }
+    rest.split_once('@').map(|(_, worktree)| worktree)
+}
+
+fn is_absolute_worktree(path: &str) -> bool {
+    if path.starts_with('/') || path.starts_with('\\') {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
 }
 /// One trusted automation rule projected for control clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1701,6 +1729,33 @@ pub trait ControlApi: Send + Sync + 'static {
         })
     }
 
+    /// Start an ingress share the service supervises (`shares.start`).
+    fn shares_start(&self, _req: ShareStartReq) -> BoxFuture<'_, ControlResult<ShareStartReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("shares.start is not enabled")) })
+    }
+
+    /// Stop service-supervised shares on a worktree (`shares.stop`).
+    fn shares_stop(&self, _req: ShareStopReq) -> BoxFuture<'_, ControlResult<ShareStopReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("shares.stop is not enabled")) })
+    }
+
+    /// Forward a sandbox port to a host port from the service (`forwards.add`).
+    fn forwards_add(&self, _req: ForwardAddReq) -> BoxFuture<'_, ControlResult<ForwardAddReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("forwards.add is not enabled")) })
+    }
+
+    /// Remove a service-supervised port forward (`forwards.remove`).
+    fn forwards_remove(
+        &self,
+        _req: ForwardRemoveReq,
+    ) -> BoxFuture<'_, ControlResult<ForwardRemoveReply>> {
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "forwards.remove is not enabled",
+            ))
+        })
+    }
+
     /// The Info report for a registered workspace or worktree (`info.get`).
     /// `full` is the caller's entitlement, decided by the transport from the
     /// authenticated caller (the local admin, or a pairing holding `admin`):
@@ -1870,6 +1925,17 @@ pub trait ControlApi: Send + Sync + 'static {
         _req: serde_json::Value,
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
         Box::pin(async { Err(ControlError::Unimplemented("approvals.resolve")) })
+    }
+
+    /// Answer one pending approval from a paired device. The approver comes
+    /// from the authenticated endpoint identity, never from the request body.
+    fn approvals_answer(
+        &self,
+        _req: serde_json::Value,
+        _approver: String,
+        _allowed_worktrees: Vec<String>,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        Box::pin(async { Err(ControlError::Unimplemented("approvals.answer")) })
     }
 
     /// Start the merge-queue drain for a worktree's repo (`merge.drain`).
@@ -2226,6 +2292,15 @@ pub trait ControlApi: Send + Sync + 'static {
         Box::pin(async { Err(ControlError::Unimplemented("bindings are not available")) })
     }
 
+    /// Apply one confirmed account or agent-access action through its
+    /// configured owner (`connections.act`). The reply is the fresh listing.
+    fn connections_act(
+        &self,
+        _req: ConnectionActionReq,
+    ) -> BoxFuture<'_, ControlResult<BindingsReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("connections are not available")) })
+    }
+
     /// Pin or clear an account, bundle or identity binding (`bindings.set`).
     fn bindings_set(&self, _req: BindingSetReq) -> BoxFuture<'_, ControlResult<BindingsReply>> {
         Box::pin(async { Err(ControlError::Unimplemented("bindings are not available")) })
@@ -2420,6 +2495,35 @@ pub trait ControlApi: Send + Sync + 'static {
 
     /// Graceful daemon shutdown (admin).
     fn shutdown(&self) -> BoxFuture<'_, ()>;
+}
+
+#[cfg(test)]
+mod lead_open_shape_tests {
+    use super::{AgentLaunch, OpenSpec, lead_open_shape};
+
+    #[test]
+    fn per_launch_permissions_mark_the_agent_shape() {
+        let mut spec = OpenSpec {
+            agent: Some(AgentLaunch {
+                agent: "coder".into(),
+                backend: None,
+                prompt: String::new(),
+                headless: None,
+                bind_worktree: false,
+                resume: None,
+                continue_last: false,
+                stage: None,
+                permissions: Vec::new(),
+                widen_permissions: false,
+                fork: false,
+                native_session_id: None,
+            }),
+            ..Default::default()
+        };
+        assert!(!lead_open_shape(&spec).agent.unwrap().permissions_set);
+        spec.agent.as_mut().unwrap().permissions = vec!["Bash".into()];
+        assert!(lead_open_shape(&spec).agent.unwrap().permissions_set);
+    }
 }
 
 #[cfg(test)]

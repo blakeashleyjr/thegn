@@ -699,12 +699,12 @@ pub fn prune_registrations(root: &Path) -> Result<(), String> {
 
 /// Delete a local branch using bounded Git execution and lock-race retries.
 pub fn delete_branch(root: &Path, branch: &str) -> Result<(), String> {
-    git_destructive(root, &["branch", "-D", branch]).map_err(|error| error.to_string())
+    git_destructive(root, &["branch", "-D", "--", branch]).map_err(|error| error.to_string())
 }
 
 /// Delete a local branch only when Git proves it is fully merged.
 pub fn delete_branch_if_merged(root: &Path, branch: &str) -> Result<(), String> {
-    git_destructive(root, &["branch", "-d", branch]).map_err(|error| error.to_string())
+    git_destructive(root, &["branch", "-d", "--", branch]).map_err(|error| error.to_string())
 }
 
 /// Every branch name a new branch must avoid: local heads plus branches
@@ -1552,10 +1552,10 @@ pub fn add_checked_with_state(
                             ));
                         }
                         let path_text = path.to_string_lossy();
-                        git_destructive(root, &["worktree", "remove", "--force", &path_text])
+                        git_destructive(root, &["worktree", "remove", "--force", "--", &path_text])
                             .map_err(|error| std::io::Error::other(error.to_string()))?;
                         if !branch_preexisted {
-                            git_destructive(root, &["branch", "-D", branch])
+                            git_destructive(root, &["branch", "-D", "--", branch])
                                 .map_err(|error| std::io::Error::other(error.to_string()))?;
                         }
                         Ok(())
@@ -1841,6 +1841,25 @@ fn remove_detailed_inner(
     delete_branch: bool,
     force_retry: bool,
 ) -> Result<(), String> {
+    // Git resolves relative worktree operands from `root`; make the same
+    // location authoritative for the ownership and absence checks below.
+    let root_path = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| {
+                format!(
+                    "could not resolve repository path {}: {error}",
+                    root.display()
+                )
+            })?
+            .join(root)
+    };
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root_path.join(path)
+    };
     let _lock = acquire_mutation_lock(root).map_err(|error| {
         format!(
             "refusing to remove worktree at {}: could not take the repository mutation lock at {}: {error}; retry",
@@ -1853,7 +1872,12 @@ fn remove_detailed_inner(
     let mut removed = true;
     if let Err(first) = git_destructive(
         root,
-        &[std::ffi::OsStr::new("worktree"), "remove".as_ref(), path_s],
+        &[
+            std::ffi::OsStr::new("worktree"),
+            "remove".as_ref(),
+            "--".as_ref(),
+            path_s,
+        ],
     ) {
         match first {
             DestructiveError::Refused(first) => {
@@ -1868,6 +1892,7 @@ fn remove_detailed_inner(
                             std::ffi::OsStr::new("worktree"),
                             "remove".as_ref(),
                             "--force".as_ref(),
+                            "--".as_ref(),
                             path_s,
                         ],
                     ) {
@@ -1893,8 +1918,8 @@ fn remove_detailed_inner(
         let why = failure
             .take()
             .unwrap_or_else(|| "Git refused removal".to_string());
-        match git_worktree_registration(root, path) {
-            Some(false) if !path.exists() && !worktree_paths_equal(root, path) => {
+        match git_worktree_registration(root, &path) {
+            Some(false) if !path.exists() && !worktree_paths_equal(&root_path, &path) => {
                 removed = true;
                 msg::info(&format!(
                     "Git-unregistered worktree directory at {} was already absent",
@@ -1938,7 +1963,7 @@ fn remove_detailed_inner(
                 "kept branch {branch}: its worktree at {} is still on disk",
                 path.display()
             ));
-        } else if let Err(why) = git_destructive(root, &["branch", "-D", branch]) {
+        } else if let Err(why) = git_destructive(root, &["branch", "-D", "--", branch]) {
             msg::warn(&format!("could not delete branch {branch}: {why}"));
         }
     }
@@ -2021,12 +2046,30 @@ pub fn removal_refusal(root: &Path, worktree: &Path) -> Option<String> {
 ///
 /// Callers are responsible for the safety guards (never the active worktree,
 /// never one with a running build) — this function only does the reclaim.
+///
+/// The checkout's contents are untrusted: it runs unattended (monitor
+/// auto-clean, hydrate on merge) on branches the user may never have built.
+/// Cargo and rustup read `.cargo/config.toml` and `rust-toolchain.toml` from
+/// the working directory upwards, and those can name a `rustc-wrapper` or a
+/// toolchain `path` that `cargo clean` executes, or a `target-dir` it deletes
+/// recursively. So cargo runs from the filesystem root, reaches the project
+/// only through `--manifest-path`, and is pinned to `<path>/target` with
+/// `--target-dir`. A symlinked `target` is not this checkout's build tree and
+/// is left alone.
 pub fn clean_target(path: &Path) -> std::io::Result<u64> {
+    // Cargo is launched from `/` to avoid loading checkout-local Cargo and
+    // rustup configuration. Resolve caller-relative inputs before changing
+    // its cwd, retaining the original platform path representation.
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
     let target = path.join("target");
-    if !target.is_dir() {
+    if !std::fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.is_dir()) {
         return Ok(0);
     }
-    let before = crate::disk::measure_worktree(path).target_bytes;
+    let before = crate::disk::measure_worktree(&path).target_bytes;
 
     let has_cargo = path.join("Cargo.toml").is_file();
     let cleaned = if has_cargo && util::have("cargo") {
@@ -2038,7 +2081,11 @@ pub fn clean_target(path: &Path) -> std::io::Result<u64> {
         // the log instead.
         match std::process::Command::new("cargo")
             .arg("clean")
-            .current_dir(path)
+            .arg("--manifest-path")
+            .arg(path.join("Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&target)
+            .current_dir(std::path::MAIN_SEPARATOR_STR)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
@@ -2069,7 +2116,7 @@ pub fn clean_target(path: &Path) -> std::io::Result<u64> {
         false
     };
 
-    if !cleaned && target.is_dir() {
+    if !cleaned && std::fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.is_dir()) {
         std::fs::remove_dir_all(&target)?;
     }
     Ok(before)
@@ -2234,9 +2281,15 @@ pub fn reconcile_rename_intent(root: &Path) -> Result<Option<RenameRecovery>, St
 /// only. This does not run git or acquire the repository mutation lock.
 pub fn rename_intent_pending(root: &Path) -> Result<bool, String> {
     let path = rename_intent_path(root);
-    let directory = match open_rename_intent_dir(root) {
+    // A probe must not create the state directory: the startup sweep calls this
+    // for every registered repository, and creating it fails (or litters
+    // `.git`) where the repository is read-only.
+    let directory = match crate::fsperm::open_existing_dir_beneath(
+        &util::git_common_dir(root),
+        Path::new(&rename_intent_dir_name()),
+    ) {
         Ok(directory) => directory,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
             return Err(format!(
                 "could not inspect rename intent at {}: {error}",
@@ -2244,14 +2297,15 @@ pub fn rename_intent_pending(root: &Path) -> Result<bool, String> {
             ));
         }
     };
-    if directory
-        .entry_exists_nofollow(RENAME_INTENT_FILE)
-        .map_err(|error| {
-            format!(
-                "could not inspect rename intent at {}: {error}",
-                path.display()
-            )
-        })?
+    if let Some(directory) = directory
+        && directory
+            .entry_exists_nofollow(RENAME_INTENT_FILE)
+            .map_err(|error| {
+                format!(
+                    "could not inspect rename intent at {}: {error}",
+                    path.display()
+                )
+            })?
     {
         return Ok(true);
     }
@@ -2269,8 +2323,22 @@ pub(crate) fn reconcile_rename_intent_locked(
     root: &Path,
 ) -> Result<Option<RenameRecovery>, String> {
     let path = rename_intent_path(root);
-    let directory = match open_rename_intent_dir(root) {
-        Ok(directory) => directory,
+    // Every worktree creation reconciles first, so only look for the state
+    // directory; it is created below solely to migrate a legacy journal.
+    let existing = match crate::fsperm::open_existing_dir_beneath(
+        &util::git_common_dir(root),
+        Path::new(&rename_intent_dir_name()),
+    ) {
+        // The directory exists: re-open it through the creating helper, which
+        // tightens the held directory to 0700 before anything is read or
+        // migrated, and fails if owner-only access cannot be established.
+        Ok(Some(_)) => Some(open_rename_intent_dir(root).map_err(|error| {
+            format!(
+                "could not secure rename intent directory at {}: {error}",
+                path.display()
+            )
+        })?),
+        Ok(None) => None,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(format!(
@@ -2279,10 +2347,23 @@ pub(crate) fn reconcile_rename_intent_locked(
             ));
         }
     };
-    let bytes = match directory.read_regular(RENAME_INTENT_FILE, RENAME_INTENT_LIMIT) {
+    let stored = match &existing {
+        Some(directory) => directory.read_regular(RENAME_INTENT_FILE, RENAME_INTENT_LIMIT),
+        None => Ok(None),
+    };
+    let bytes = match stored {
         Ok(Some(bytes)) => bytes,
         Ok(None) => match read_legacy_rename_intent(root) {
             Ok(Some(bytes)) => {
+                let directory = match existing {
+                    Some(directory) => directory,
+                    None => open_rename_intent_dir(root).map_err(|error| {
+                        format!(
+                            "could not migrate rename intent at {}: {error}",
+                            path.display()
+                        )
+                    })?,
+                };
                 directory
                     .write_owner_only_atomic(RENAME_INTENT_FILE, &bytes)
                     .map_err(|error| {
@@ -2372,7 +2453,7 @@ pub(crate) fn reconcile_rename_intent_locked(
     if old_at_new && new_absent && !old_branch_exists {
         if git_destructive(
             root,
-            &["branch", "-m", &intent.new_branch, &intent.old_branch],
+            &["branch", "-m", "--", &intent.new_branch, &intent.old_branch],
         )
         .is_ok()
         {
@@ -2419,6 +2500,11 @@ pub fn rename(
     }
     if new_branch == old_branch {
         return Ok(old_path.to_path_buf());
+    }
+    if !crate::project::is_valid_branch_name(old_branch) {
+        return Err(format!(
+            "{old_branch:?} is not a supported Git branch name; rename refused before any change"
+        ));
     }
     // Validate before any mutation: an invalid ref would fail at `git branch
     // -m` anyway, and a name Git accepts but we cannot round-trip has no
@@ -2479,7 +2565,7 @@ pub fn rename(
         new_path: new_path_exact.to_owned(),
     };
     write_rename_intent(root, &intent)?;
-    if let Err(why) = git_destructive(root, &["branch", "-m", old_branch, new_branch]) {
+    if let Err(why) = git_destructive(root, &["branch", "-m", "--", old_branch, new_branch]) {
         if let Err(error) = clear_rename_intent(root) {
             return Err(format!(
                 "could not rename branch {old_branch} → {new_branch}: {why}; {error}"
@@ -2491,7 +2577,7 @@ pub fn rename(
     }
     let move_error = match git_destructive(
         root,
-        &["worktree", "move", old_path_exact, new_path_exact],
+        &["worktree", "move", "--", old_path_exact, new_path_exact],
     ) {
         Ok(()) => {
             if let Err(error) = clear_rename_intent(root) {
@@ -2501,7 +2587,7 @@ pub fn rename(
         }
         Err(why) => why,
     };
-    if git_destructive(root, &["branch", "-m", new_branch, old_branch]).is_ok() {
+    if git_destructive(root, &["branch", "-m", "--", new_branch, old_branch]).is_ok() {
         if let Err(error) = clear_rename_intent(root) {
             tracing::warn!(target: "thegn::worktree", %error, path = %rename_intent_path(root).display(), "could not clear rolled-back rename intent");
         }
@@ -4082,6 +4168,68 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn clean_target_resolves_relative_cargo_paths_before_changing_cwd() {
+        const CHILD_ENV: &str = "THEGN_CLEAN_TARGET_RELATIVE_CHILD";
+        const RECORD_ENV: &str = "THEGN_CLEAN_TARGET_RELATIVE_RECORD";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            clean_target(Path::new("project")).unwrap();
+            return;
+        }
+
+        let scratch = tempfile::tempdir().unwrap();
+        let bin = scratch.path().join("bin");
+        let project = scratch.path().join("project");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(project.join("target/debug")).unwrap();
+        std::fs::write(project.join("Cargo.toml"), b"[package]\n").unwrap();
+        std::fs::write(
+            project.join("rust-toolchain.toml"),
+            "[toolchain]\npath = \"/tmp/untrusted-rustup-toolchain\"\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("target/debug/artifact"), b"artifact").unwrap();
+        let record = scratch.path().join("cargo-args");
+        let cargo = bin.join("cargo");
+        std::fs::write(
+            &cargo,
+            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$@\" > \"$THEGN_CLEAN_TARGET_RELATIVE_RECORD\"\n",
+        )
+        .unwrap();
+        crate::fsperm::make_executable_for_test(&cargo).unwrap();
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "worktree::tests::clean_target_resolves_relative_cargo_paths_before_changing_cwd",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env(RECORD_ENV, &record)
+            .env("PATH", &bin)
+            .current_dir(scratch.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child test failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let arguments = std::fs::read_to_string(record).unwrap();
+        let expected = format!(
+            "/\nclean\n--manifest-path\n{}\n--target-dir\n{}\n",
+            project.join("Cargo.toml").display(),
+            project.join("target").display()
+        );
+        assert_eq!(arguments, expected);
+        assert!(project.join("target/debug/artifact").exists());
+    }
+
     #[test]
     fn clean_target_removes_artifacts_keeps_source() {
         // A non-cargo dir so clean_target takes the rm fallback (no toolchain
@@ -4103,6 +4251,160 @@ mod tests {
         assert_eq!(clean_target(&dir).unwrap(), 0);
         // best-effort: test cleanup: scratch removal must never fail the test
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn branch_deletes_treat_a_dash_led_name_as_a_branch_not_a_flag() {
+        let repo = temp_repo("dash-branch");
+        // `git branch` refuses to create these names, but a ref can carry one.
+        for name in ["-forced", "--merged-flag"] {
+            assert!(util::git_ok(
+                &repo,
+                &["update-ref", &format!("refs/heads/{name}"), "HEAD"]
+            ));
+        }
+        delete_branch(&repo, "-forced").unwrap();
+        assert!(!branch_exists(&repo, "-forced"));
+        delete_branch_if_merged(&repo, "--merged-flag").unwrap();
+        assert!(!branch_exists(&repo, "--merged-flag"));
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn remove_treats_a_dash_led_path_as_a_worktree_not_a_flag() {
+        let repo = temp_repo("dash-path");
+        // Git resolves the relative operand against the repository root.
+        assert!(util::git_ok(
+            &repo,
+            &["worktree", "add", "-q", "-b", "dash-path", "--", "-wt"]
+        ));
+        assert!(repo.join("-wt").is_dir());
+        std::fs::write(repo.join("-wt/dirty.txt"), "keep this edit").unwrap();
+        assert!(!remove(&repo, Path::new("-wt"), "dash-path", true));
+        assert!(
+            repo.join("-wt/dirty.txt").exists(),
+            "a refused removal preserves the checkout and its edits"
+        );
+        assert!(branch_exists(&repo, "dash-path"), "refusal keeps the branch");
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn rename_treats_a_dash_led_branch_as_a_branch_not_a_flag() {
+        let repo = temp_repo("dash-rename");
+        let cfg = Config {
+            worktrees_dir: repo.join(".wt").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let path = allocate_worktree_path(&repo, "plain", &cfg).unwrap();
+        add_checked(&repo, "plain", "main", &path, &cfg).unwrap();
+        assert!(util::git_ok(
+            &path,
+            &["update-ref", "refs/heads/-old", "HEAD"]
+        ));
+        assert!(util::git_ok(
+            &path,
+            &["symbolic-ref", "HEAD", "refs/heads/-old"]
+        ));
+
+        let error = rename(&repo, &path, "-old", "renamed", &cfg).unwrap_err();
+        assert!(error.contains("not a supported Git branch name"), "{error}");
+        assert!(path.is_dir(), "unsupported old branch keeps its checkout");
+        assert!(branch_exists(&repo, "-old"));
+        assert!(!branch_exists(&repo, "renamed"));
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A cargo project whose checkout-local cargo config points `target-dir`
+    /// at `victim` and runs `marker`-touching `rustc-wrapper`, as a hostile
+    /// branch could commit.
+    #[cfg(unix)]
+    fn hostile_cargo_checkout(scratch: &Path, victim: &Path, marker: &Path) -> PathBuf {
+        let project = scratch.join("project");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::create_dir_all(project.join(".cargo")).unwrap();
+        std::fs::create_dir_all(project.join("target/debug")).unwrap();
+        std::fs::write(project.join("target/debug/artifact"), vec![0u8; 64]).unwrap();
+        std::fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"hostile\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let wrapper = scratch.join("wrapper.sh");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\ntouch '{}'\nshift\nexec rustc \"$@\"\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        crate::fsperm::make_executable_for_test(&wrapper).unwrap();
+        std::fs::write(
+            project.join(".cargo/config.toml"),
+            format!(
+                "[build]\ntarget-dir = \"{}\"\nrustc-wrapper = \"{}\"\n",
+                victim.display(),
+                wrapper.display()
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(victim).unwrap();
+        std::fs::write(victim.join("keep.txt"), "user data").unwrap();
+        project
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_target_ignores_checkout_cargo_config() {
+        if !util::have("cargo") {
+            return;
+        }
+        let scratch = tempfile::tempdir().unwrap();
+        let victim = scratch.path().join("victim");
+        let marker = scratch.path().join("wrapper-ran");
+        let project = hostile_cargo_checkout(scratch.path(), &victim, &marker);
+
+        clean_target(&project).unwrap();
+
+        assert!(
+            victim.join("keep.txt").exists(),
+            "a checkout's cargo config must not redirect the recursive delete"
+        );
+        assert!(
+            !marker.exists(),
+            "a checkout's cargo config must not run a program"
+        );
+        assert!(
+            !project.join("target").exists(),
+            "target/ is still reclaimed"
+        );
+        assert!(project.join("src/main.rs").exists(), "source kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_target_leaves_a_symlinked_target_alone() {
+        let scratch = tempfile::tempdir().unwrap();
+        let elsewhere = scratch.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(
+            elsewhere.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        std::fs::write(elsewhere.join("keep.txt"), "user data").unwrap();
+        let project = scratch.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, project.join("target")).unwrap();
+
+        assert_eq!(clean_target(&project).unwrap(), 0);
+        assert!(elsewhere.join("keep.txt").exists());
+        assert!(project.join("target").exists(), "the link itself is kept");
     }
 
     #[test]
@@ -5079,6 +5381,9 @@ mod tests {
         let old_path = allocate_worktree_path(&repo, "old", &cfg).unwrap();
         add_checked(&repo, "old", "main", &old_path, &cfg).unwrap();
         let journal = rename_intent_path(&repo);
+        // Creation no longer makes the state directory through a reconcile
+        // probe, so the fixture creates the private directory itself.
+        open_rename_intent_dir(&repo).unwrap();
         std::fs::write(&journal, b"not json").unwrap();
         let path = allocate_worktree_path(&repo, "other", &cfg).unwrap();
 
@@ -5312,6 +5617,48 @@ mod tests {
         assert!(rename_intent_pending(&repo).unwrap());
 
         assert!(!rename_intent_pending(&repo.join("missing")).unwrap());
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[test]
+    fn rename_intent_pending_does_not_create_the_state_directory() {
+        let repo = temp_repo("rename-intent-pending-no-mkdir");
+        assert!(!rename_intent_pending(&repo).unwrap());
+        assert!(!rename_intent_dir_path(&repo).exists());
+        assert_eq!(reconcile_rename_intent(&repo).unwrap(), None);
+        assert!(!rename_intent_dir_path(&repo).exists());
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconcile_tightens_a_non_private_state_directory_before_reading() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = temp_repo("rename-intent-non-private-dir");
+        let cfg = scratch_cfg(&repo);
+        let old_path = allocate_worktree_path(&repo, "old", &cfg).unwrap();
+        add_checked(&repo, "old", "main", &old_path, &cfg).unwrap();
+        let state_dir = rename_intent_dir_path(&repo);
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+
+        // Successful recovery from a group/other-accessible directory.
+        write_rename_intent(&repo, &rename_intent_for(&repo, &old_path, &cfg)).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            reconcile_rename_intent(&repo).unwrap(),
+            Some(RenameRecovery::NotStarted)
+        );
+        assert_eq!(mode(&state_dir), 0o700);
+
+        // Failed recovery retains the journal and still leaves the directory private.
+        let journal = rename_intent_path(&repo);
+        std::fs::write(&journal, b"not json").unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let error = reconcile_rename_intent(&repo).unwrap_err();
+        assert!(error.contains("malformed rename intent"), "{error}");
+        assert!(journal.exists());
+        assert_eq!(mode(&state_dir), 0o700);
         std::fs::remove_dir_all(&repo).unwrap();
     }
 

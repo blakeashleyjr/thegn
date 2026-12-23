@@ -508,6 +508,9 @@ impl ChordGate {
 
 /// Feed a winit key event through `gate`.
 pub fn gate_key(gate: &mut ChordGate, ev: &KeyEvent) -> Option<KeyInput> {
+    if ev.repeat {
+        return None;
+    }
     let physical = match ev.physical_key {
         PhysicalKey::Code(c) => Some(c),
         PhysicalKey::Unidentified(_) => None,

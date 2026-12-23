@@ -5,6 +5,9 @@
 //! mention consumer). Arming is by need: with nothing that needs a producer
 //! the daemon starts no task, no timer and writes no lease.
 //!
+//! One exception, [`serve_armed`]: a serving daemon drives an enabled PR queue
+//! without the opt-in, because no UI process exists to drive it instead.
+//!
 //! Pure: the daemon gathers [`ArmInputs`] off-loop and calls [`armed_kinds`].
 
 use crate::automation::{AutomationEventKind, AutomationRule};
@@ -71,7 +74,9 @@ pub fn armed(kind: ProducerKind, i: &ArmInputs<'_>) -> bool {
 }
 
 /// A rule fed by the PR poll: PR checks, review requests, landings, or a
-/// notification rule on a PR kind (or on any kind).
+/// notification rule on `pr_state_changed` (or on any kind). `pr_linked` is
+/// not here: it comes from the repo's open-PR list feed, which stays
+/// UI-hosted, so the daemon's PR poll can never feed such a rule.
 fn needs_pr_poll(rule: &AutomationRule) -> bool {
     match rule.event {
         AutomationEventKind::PrChecks
@@ -79,7 +84,7 @@ fn needs_pr_poll(rule: &AutomationRule) -> bool {
         | AutomationEventKind::MergeLanded => true,
         AutomationEventKind::Notification => matches!(
             rule.predicate.notification_kind,
-            None | Some(NotificationKind::PrStateChanged | NotificationKind::PrLinked)
+            None | Some(NotificationKind::PrStateChanged)
         ),
         _ => false,
     }
@@ -92,6 +97,15 @@ fn needs_mentions(rule: &AutomationRule) -> bool {
             rule.predicate.notification_kind,
             None | Some(NotificationKind::Mentioned)
         )
+}
+
+/// True when a serving daemon (`thegn serve`) runs `kind`'s producer whatever
+/// `[daemon] headless_producers` says (THE-3713). A server has no terminal UI
+/// whose ticker could drive the PR queue, so with `[pr_queue] enabled` nothing
+/// else would: the PR queue producer arms on that switch alone. Every other
+/// kind stays behind the opt-in.
+pub fn serve_armed(kind: ProducerKind, pr_queue_enabled: bool) -> bool {
+    kind == ProducerKind::PrQueue && pr_queue_enabled
 }
 
 /// Every armed kind, in [`ProducerKind::ALL`] order.
@@ -262,19 +276,14 @@ mod tests {
             let rules = [rule(event, None)];
             assert_eq!(kinds(&on(&rules)), [ProducerKind::PrPoll], "{event:?}");
         }
-        for kind in [
-            None,
-            Some(NotificationKind::PrStateChanged),
-            Some(NotificationKind::PrLinked),
-        ] {
+        for kind in [None, Some(NotificationKind::PrStateChanged)] {
             let rules = [rule(AutomationEventKind::Notification, kind)];
             assert!(armed(ProducerKind::PrPoll, &on(&rules)), "{kind:?}");
         }
-        let rules = [rule(
-            AutomationEventKind::Notification,
-            Some(NotificationKind::TestFailed),
-        )];
-        assert!(!armed(ProducerKind::PrPoll, &on(&rules)));
+        for kind in [NotificationKind::TestFailed, NotificationKind::PrLinked] {
+            let rules = [rule(AutomationEventKind::Notification, Some(kind))];
+            assert!(!armed(ProducerKind::PrPoll, &on(&rules)), "{kind:?}");
+        }
         for event in [
             AutomationEventKind::AgentNeedsYou,
             AutomationEventKind::ScheduleDue,
@@ -283,6 +292,19 @@ mod tests {
             let rules = [rule(event, None)];
             assert!(!armed(ProducerKind::PrPoll, &on(&rules)), "{event:?}");
         }
+    }
+
+    #[test]
+    fn a_pr_linked_rule_arms_no_producer() {
+        // `pr_linked` is produced only by the UI's open-PR list feed. Arming
+        // the daemon PR poll for it would spend forge calls every tick (and
+        // make the UI yield its PR refresh) without ever feeding the rule.
+        let rules = [rule(
+            AutomationEventKind::Notification,
+            Some(NotificationKind::PrLinked),
+        )];
+        let inputs = with(&rules, false);
+        assert!(kinds(&inputs).is_empty(), "{:?}", kinds(&inputs));
     }
 
     #[test]
@@ -323,6 +345,18 @@ mod tests {
             ..on(&[])
         };
         assert_eq!(kinds(&queue), [ProducerKind::PrQueue]);
+    }
+
+    #[test]
+    fn a_serving_daemon_arms_only_the_pr_queue_and_only_when_it_is_enabled() {
+        for kind in ProducerKind::ALL {
+            assert!(!serve_armed(kind, false), "{kind:?}: [pr_queue] off");
+            assert_eq!(
+                serve_armed(kind, true),
+                kind == ProducerKind::PrQueue,
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]

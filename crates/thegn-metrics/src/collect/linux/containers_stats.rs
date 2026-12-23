@@ -282,6 +282,7 @@ impl<F: CgroupFs> ContainerStatsSampler<F> {
                 );
             }
         }
+        self.fs.end_tick();
         &self.rows
     }
 

@@ -440,9 +440,12 @@ impl KittyRelay {
                 emit(Piece::GfxOther(bytes));
             }
             Piece::GfxDisplay(bytes) => {
-                self.drop_transfer(reservation, &mut None);
+                // A superseded incomplete transfer for the same ID hands over
+                // its fresh reservation; a rejected display must release it.
+                let mut inherited = None;
+                self.drop_transfer(reservation, &mut inherited);
                 if bytes.len() > MAX_TRANSFER_BYTES {
-                    if let Some(slot) = reservation {
+                    for slot in reservation.into_iter().chain(inherited) {
                         self.ids.release(slot);
                     }
                     emit(Piece::Rejected);
@@ -1564,6 +1567,38 @@ mod tests {
 
         let encoded_len = MAX_TRANSFER_BYTES - 8;
         assert_eq!(encoded_len % 4, 0);
+        let height = encoded_len / 4;
+        let payload = "A".repeat(encoded_len);
+        let oversized = apc(&format!("Ga=T,i=999,f=24,s=1,v={height};{payload}"));
+        assert!(oversized.len() <= MAX_APC_BYTES);
+        assert_eq!(relay.feed(&oversized), [Piece::Rejected]);
+        assert!(matches!(
+            relay.feed(&apc("Ga=T,i=1000,f=24,s=1,v=1;AQID")).as_slice(),
+            [Piece::GfxDisplay(_)]
+        ));
+    }
+
+    #[test]
+    fn oversized_single_chunk_display_releases_id_inherited_from_pending_transfer() {
+        let mut relay = KittyRelay::new();
+        for child_id in 1..=14 {
+            let display = format!("Ga=T,i={child_id},f=24,s=1,v=1;AQID");
+            assert!(matches!(
+                relay.feed(&apc(&display)).as_slice(),
+                [Piece::GfxDisplay(_)]
+            ));
+        }
+        // The last free slot is reserved by an incomplete chunked transfer.
+        assert!(
+            relay
+                .feed(&apc("Ga=T,i=999,m=1,f=24,s=1,v=1;AQ"))
+                .is_empty()
+        );
+
+        // A single-chunk display for the same child supersedes it but is too
+        // large to forward. The outer terminal never received image 999, so
+        // the slot must be free again.
+        let encoded_len = MAX_TRANSFER_BYTES - 8;
         let height = encoded_len / 4;
         let payload = "A".repeat(encoded_len);
         let oversized = apc(&format!("Ga=T,i=999,f=24,s=1,v={height};{payload}"));

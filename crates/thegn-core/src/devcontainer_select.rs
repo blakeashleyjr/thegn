@@ -447,14 +447,11 @@ fn is_variant(worktree: &Path, path: &Path) -> bool {
 
 fn selector_matches(worktree: &Path, path: &Path, selector: &str) -> bool {
     let rel = relative_path(worktree, path);
-    let rel_display = rel.to_string_lossy();
-    let folder = rel
-        .parent()
-        .and_then(Path::file_name)
-        .map(|name| name.to_string_lossy());
-    selector == rel_display
-        || selector == rel_display.trim_end_matches("/devcontainer.json")
-        || folder.is_some_and(|name| name == selector)
+    let path_matches = rel.to_str().is_some_and(|rel| {
+        selector == rel || selector == rel.trim_end_matches("/devcontainer.json")
+    });
+    let folder = rel.parent().and_then(Path::file_name);
+    path_matches || folder.is_some_and(|name| name == std::ffi::OsStr::new(selector))
 }
 
 #[cfg(test)]
@@ -610,6 +607,25 @@ mod tests {
 
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_file(outside).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selector_does_not_match_non_utf8_variant_via_lossy_replacement() {
+        use std::os::unix::ffi::OsStringExt;
+        let root = temp();
+        let dir = root
+            .join(".devcontainer")
+            .join(std::ffi::OsString::from_vec(vec![0xff]));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("devcontainer.json"), r#"{"image":"nonutf8"}"#).unwrap();
+        let result = select_and_parse(&root, Some("\u{fffd}"));
+        assert!(result.config.is_none());
+        assert!(matches!(
+            result.error,
+            Some(SelectionError::SelectorNotFound { .. })
+        ));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

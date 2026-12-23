@@ -313,13 +313,14 @@ pub fn shared_admin_fences(common: &Path) -> [PathBuf; 2] {
 
 /// The directory under `refs/heads/` holding `branch`'s loose ref, or an error
 /// for a branch that cannot be confined (top level, malformed).
+///
+/// The parent becomes a filesystem path under the common dir, so the branch
+/// must be a name git itself accepts (the same rules as refs accepted back
+/// from a sandbox). In particular a `.` component is refused: `./x` would
+/// otherwise carve out `refs/heads/.`, which is `refs/heads/` itself.
 fn branch_parent(branch: &str) -> Result<&str, String> {
     let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
-    if branch.is_empty()
-        || branch.contains("..")
-        || branch.contains('*')
-        || branch.split('/').any(str::is_empty)
-    {
+    if !is_branch_ref(&format!("refs/heads/{branch}")) {
         return Err(format!("malformed lane branch {branch:?}"));
     }
     match branch.rsplit_once('/') {
@@ -386,6 +387,9 @@ fn carve_out_conflict(
 /// - `push-lane`: the same binds (pushes go through thegn, not `.git` writes).
 /// - `full`: the same binds plus `credential_wanted`.
 ///
+/// The writable modes refuse an `admin_dir` equal to `common_dir` (a main
+/// checkout has no git dir of its own to carve out).
+///
 /// Residuals (accepted, documented for the sandbox.rs caller):
 /// - lanes share the `refs/heads/tg/` directory, so commit-only protects
 ///   `main`, tags and non-`tg/` branches, not sibling lanes; a sibling ref can
@@ -438,6 +442,15 @@ pub fn plan_git_mounts(
             worktree_ro: true,
             ..GitMountPlan::default()
         });
+    }
+    // The admin dir becomes a writable carve-out: when it is the common dir
+    // itself (a main checkout) that would re-open every ref, `packed-refs`
+    // and the other worktrees' admin dirs.
+    if admin_dir == common_dir {
+        return Err(
+            "the worktree has no git dir of its own (a writable one would be the whole common dir)"
+                .to_string(),
+        );
     }
     let parent = branch_parent(branch)?;
     let carve = format!("refs/heads/{parent}");
@@ -1124,6 +1137,99 @@ mod tests {
         }
     }
 
+    /// HUNT2-sec-core-23: the branch parent is joined onto the common dir, so
+    /// a `.` component must not reach the planner. `./x` used to plan a
+    /// read-write bind of `refs/heads/.` (every branch, the merge target
+    /// included) because no protected ref starts with `refs/heads/./`.
+    #[test]
+    fn dot_component_branches_cannot_widen_the_carve_out() {
+        for mode in [
+            SandboxGitMode::CommitOnly,
+            SandboxGitMode::PushLane,
+            SandboxGitMode::Full,
+        ] {
+            for bad in [
+                "./x",
+                "refs/heads/./x",
+                ".git/x",
+                "tg/./x",
+                "./tg/x",
+                ".hidden/x",
+                "tg/.x/y",
+                "tg/a.lock/x",
+                "tg /x",
+                "tg/x y/z",
+                "tg/a\\b/x",
+                "tg/x\n/y",
+                "tg/a\nb/x",
+                "tg/x.",
+            ] {
+                let err = plan_for(&mode_cfg(mode), bad, Some("main")).unwrap_err();
+                assert!(
+                    err.contains("malformed lane branch"),
+                    "{mode} {bad:?}: {err}"
+                );
+            }
+        }
+        // Ordinary namespaced branches still plan, and never bind refs/heads.
+        let (common, _) = fixture();
+        for good in ["tg/x", "refs/heads/tg/x", "tg/a.b/x", "team-1/feat_x"] {
+            let plan =
+                plan_for(&mode_cfg(SandboxGitMode::CommitOnly), good, Some("main")).expect("plan");
+            assert!(!plan.rw.contains(&common.join("refs/heads")), "{good}");
+        }
+        // The plain spelling is refused for exposing the target; the dotted
+        // one must not be accepted instead.
+        for mode in [
+            SandboxGitMode::CommitOnly,
+            SandboxGitMode::PushLane,
+            SandboxGitMode::Full,
+        ] {
+            let cfg = mode_cfg(mode);
+            assert!(plan_for(&cfg, "tg/lane", Some("tg/integration")).is_err());
+            assert!(plan_for(&cfg, "tg/./lane", Some("tg/integration")).is_err());
+            assert!(plan_for(&cfg, "tg/lane", Some("main")).is_ok());
+        }
+    }
+
+    /// HUNT2-bug-core-23: with the common dir as the admin dir (a main
+    /// checkout) the writable admin carve-out was the whole common dir, over
+    /// the read-only bind: `refs/heads/main` and `packed-refs` were writable.
+    #[test]
+    fn writable_modes_refuse_the_common_dir_as_admin_dir() {
+        let (common, _) = fixture();
+        for mode in [
+            SandboxGitMode::CommitOnly,
+            SandboxGitMode::PushLane,
+            SandboxGitMode::Full,
+        ] {
+            let err = plan_git_mounts(
+                &mode_cfg(mode),
+                &common,
+                &common,
+                Path::new("/wt"),
+                "tg/lane",
+                Some("main"),
+                None,
+                false,
+            )
+            .unwrap_err();
+            assert!(err.contains("no git dir of its own"), "{mode}: {err}");
+        }
+        // read-only makes nothing writable and keeps accepting it.
+        let plan = plan_git_mounts(
+            &mode_cfg(SandboxGitMode::ReadOnly),
+            &common,
+            &common,
+            Path::new("/wt"),
+            "",
+            None,
+            None,
+            false,
+        )
+        .expect("read-only plan");
+        assert!(plan.rw.is_empty());
+    }
     #[test]
     fn carve_out_refuses_merge_target_and_deny_refs() {
         let cfg = SandboxGitConfig::default();
@@ -1408,10 +1514,21 @@ mod tests {
 
     #[test]
     fn git_token_withheld_unless_full_with_token_credential() {
+        let tokens = [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GITLAB_TOKEN",
+            "GITLAB_ACCESS_TOKEN",
+            "OAUTH_TOKEN",
+        ];
         let default = SandboxGitConfig::default();
         assert!(!default.admits_git_token());
-        assert!(!default.admits_env("GH_TOKEN") && !default.admits_env("GITHUB_TOKEN"));
         assert!(default.admits_env("ANTHROPIC_API_KEY") && default.admits_env("TERM"));
+        // HUNT2-bug-core-23: `glab` takes its token from GITLAB_TOKEN,
+        // GITLAB_ACCESS_TOKEN or OAUTH_TOKEN, so every alias is withheld.
+        for key in tokens {
+            assert!(!default.admits_env(key), "{key} withheld by default");
+        }
         // A token credential outside `full`, or `full` without one, still withholds.
         for (mode, credential) in [
             (SandboxGitMode::PushLane, GitCredential::RepoToken),
@@ -1424,7 +1541,9 @@ mod tests {
                 credential,
                 ..SandboxGitConfig::default()
             };
-            assert!(!cfg.admits_env("GH_TOKEN"), "{mode} {credential}");
+            for key in tokens {
+                assert!(!cfg.admits_env(key), "{mode} {credential} {key}");
+            }
         }
         for credential in [GitCredential::RepoToken, GitCredential::UserToken] {
             let cfg = SandboxGitConfig {
@@ -1433,8 +1552,42 @@ mod tests {
                 ..SandboxGitConfig::default()
             };
             assert!(cfg.admits_git_token(), "{credential}");
-            assert!(cfg.admits_env("GH_TOKEN") && cfg.admits_env("GITHUB_TOKEN"));
+            for key in tokens {
+                assert!(cfg.admits_env(key), "{credential} {key}");
+            }
         }
+    }
+
+    /// HUNT2-sec-core-23: glab also reads its token from
+    /// `GITLAB_ACCESS_TOKEN` and `OAUTH_TOKEN`, and its CI auto-login uses
+    /// `CI_JOB_TOKEN`, so a withheld-credential policy must cover them like
+    /// `GITLAB_TOKEN`.
+    #[test]
+    fn every_forge_token_name_is_withheld_by_default() {
+        let default = SandboxGitConfig::default();
+        for key in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
+            "GITLAB_TOKEN",
+            "GITLAB_ACCESS_TOKEN",
+            "OAUTH_TOKEN",
+            "CI_JOB_TOKEN",
+            "GL_TOKEN",
+        ] {
+            assert!(!default.admits_env(key), "{key}");
+        }
+        let granted = SandboxGitConfig {
+            mode: SandboxGitMode::Full,
+            credential: GitCredential::UserToken,
+            ..SandboxGitConfig::default()
+        };
+        assert!(
+            granted.admits_env("GITLAB_ACCESS_TOKEN")
+                && granted.admits_env("OAUTH_TOKEN")
+                && granted.admits_env("CI_JOB_TOKEN")
+        );
     }
 
     #[test]

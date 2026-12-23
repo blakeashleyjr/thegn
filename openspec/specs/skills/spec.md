@@ -83,10 +83,24 @@ discovery and destination survey are complete.
 ### Requirement: Skills are inspectable without mutation
 
 `thegn skills list` SHALL return deterministic metadata and diagnostics, and
-`thegn skills show <name>` SHALL print the canonical document. Neither command
-may write skill files; `seed` SHALL report deterministic per-file results.
+`thegn skills show <name>` SHALL print the canonical document. When standard
+output is an interactive terminal, `show` MAY neutralise terminal control and
+invisible formatting characters; redirected output and `--json` SHALL preserve
+the canonical document bytes. Neither command may write skill files; `seed`
+SHALL report deterministic per-file results.
 
 #### Scenario: Listing is stable
 
 - **WHEN** `thegn skills list --json` runs repeatedly against unchanged config
 - **THEN** it returns the same name-ordered registry and diagnostics
+
+#### Scenario: Redirected output is canonical
+
+- **WHEN** `thegn skills show <name>` writes to a redirected stdout
+- **THEN** the bytes equal the canonical document
+
+#### Scenario: Terminal output is sanitized
+
+- **WHEN** a skill document carries terminal control or invisible formatting
+  characters and stdout is a terminal
+- **THEN** those characters are neutralised before display

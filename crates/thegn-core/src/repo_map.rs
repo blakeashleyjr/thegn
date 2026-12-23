@@ -65,8 +65,14 @@ fn kind_weight(kind: EntityKind) -> u8 {
 /// at construction, so every reader sees the same order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoMap {
-    /// Globally ranked (in-degree desc, then structural fallback).
+    /// Ranked (in-degree desc, then structural fallback), then laid out in
+    /// render order once at construction: grouped by file, the file whose top
+    /// entity ranks highest first, rank order kept within a file. Each file's
+    /// entities are contiguous, so a budgeted render walks only the lines it
+    /// shows instead of regrouping the whole index on every call.
     entities: Vec<MapEntity>,
+    /// Distinct files in `entities` (one header line each).
+    files: usize,
     /// The source index was capped — some files were never crawled.
     partial: bool,
 }
@@ -91,7 +97,12 @@ impl RepoMap {
                 .then_with(|| a.line.cmp(&b.line))
                 .then_with(|| a.name.cmp(&b.name))
         });
-        RepoMap { entities, partial }
+        let (entities, files) = group_by_file(entities);
+        RepoMap {
+            entities,
+            files,
+            partial,
+        }
     }
 
     /// Whether the map has any entity.
@@ -124,46 +135,38 @@ impl RepoMap {
         )
     }
 
-    /// Group the ranked entities by file, preserving global rank order: the file
-    /// whose top entity ranks highest comes first, and within a file entities
-    /// stay in rank order. One pass, so a large index stays cheap.
-    fn groups(&self) -> Vec<(&str, Vec<&MapEntity>)> {
-        let mut groups: Vec<(&str, Vec<&MapEntity>)> = Vec::new();
-        let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-        for e in &self.entities {
-            let i = *index.entry(e.file.as_str()).or_insert_with(|| {
-                groups.push((e.file.as_str(), Vec::new()));
-                groups.len() - 1
-            });
-            groups[i].1.push(e);
-        }
-        groups
-    }
-
     /// The lines that fit within `budget` (headers included), most-important
     /// file first, plus the count of entities elided beyond them. A budget too
     /// small for even one file yields no lines and everything elided — the
-    /// caller still prints the elision marker.
+    /// caller still prints the elision marker. Walks at most `budget` lines of
+    /// the pre-grouped layout, so a large index costs nothing beyond what is
+    /// shown.
     fn shown(&self, budget: usize) -> (Vec<Line<'_>>, usize) {
         let budget = budget.max(1);
-        let groups = self.groups();
-        let mut plan: Vec<Line> = Vec::new();
-        for (file, ents) in &groups {
-            plan.push(Line::Header(file));
-            for e in ents {
-                plan.push(Line::Ent(e));
+        let all = self.entities.len() + self.files;
+        // Everything fits, or truncate reserving one line for the elision
+        // marker.
+        let limit = if all <= budget { all } else { budget - 1 };
+        let mut plan: Vec<Line> = Vec::with_capacity(limit);
+        let mut current: Option<&str> = None;
+        for e in &self.entities {
+            if plan.len() >= limit {
+                break;
             }
+            if current != Some(e.file.as_str()) {
+                current = Some(e.file.as_str());
+                plan.push(Line::Header(&e.file));
+                if plan.len() >= limit {
+                    break;
+                }
+            }
+            plan.push(Line::Ent(e));
         }
-        if plan.len() <= budget {
-            return (plan, 0);
+        // Never leave an orphan trailing header (a file heading with none of
+        // its entities).
+        while matches!(plan.last(), Some(Line::Header(_))) {
+            plan.pop();
         }
-        // Truncate, reserving one line for the elision marker; never leave an
-        // orphan trailing header (a file heading with none of its entities).
-        let mut take = budget - 1;
-        while take > 0 && matches!(plan[take - 1], Line::Header(_)) {
-            take -= 1;
-        }
-        plan.truncate(take);
         let shown_ents = plan.iter().filter(|l| matches!(l, Line::Ent(_))).count();
         (plan, self.entities.len() - shown_ents)
     }
@@ -232,6 +235,32 @@ impl RepoMap {
             })
             .collect()
     }
+}
+
+/// Lay globally ranked entities out by file, preserving rank order: the file
+/// whose top entity ranks highest comes first, and within a file entities stay
+/// in rank order. Returns the layout and its distinct-file count. One pass.
+fn group_by_file(ranked: Vec<MapEntity>) -> (Vec<MapEntity>, usize) {
+    let total = ranked.len();
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut groups: Vec<Vec<MapEntity>> = Vec::new();
+    for e in ranked {
+        let i = match index.get(e.file.as_str()) {
+            Some(&i) => i,
+            None => {
+                index.insert(e.file.clone(), groups.len());
+                groups.push(Vec::new());
+                groups.len() - 1
+            }
+        };
+        groups[i].push(e);
+    }
+    let files = groups.len();
+    let mut laid_out = Vec::with_capacity(total);
+    for group in groups {
+        laid_out.extend(group);
+    }
+    (laid_out, files)
 }
 
 #[cfg(test)]
@@ -411,6 +440,92 @@ mod tests {
         assert_eq!(json["file"], "src/a.rs");
         assert_eq!(json["line"], 12);
         assert_eq!(json["degree"], 3);
+    }
+
+    /// HUNT2-perf-core-85: the map is laid out by file once, at construction,
+    /// so a budgeted render (the symbols panel repaints it) walks only the
+    /// lines it shows instead of regrouping the whole index each call.
+    #[test]
+    fn layout_is_grouped_by_file_once_at_construction() {
+        // Rank order interleaves files: a(9) b(8) a(7) c(6) b(5).
+        let map = RepoMap::new(
+            vec![
+                ent(EntityKind::Function, "a9", "a.rs", 1, 9),
+                ent(EntityKind::Function, "b8", "b.rs", 1, 8),
+                ent(EntityKind::Function, "a7", "a.rs", 2, 7),
+                ent(EntityKind::Function, "c6", "c.rs", 1, 6),
+                ent(EntityKind::Function, "b5", "b.rs", 2, 5),
+            ],
+            false,
+        );
+        let names: Vec<&str> = map.entities.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a9", "a7", "b8", "b5", "c6"]);
+        assert_eq!(map.files, 3);
+        // A tight budget materializes only the lines it shows.
+        let (lines, elided) = map.shown(3);
+        assert_eq!(lines.len(), 2, "header + a9, one line kept for elision");
+        assert_eq!(elided, 4);
+    }
+
+    /// The pre-grouped render is line-for-line what grouping the ranked list
+    /// on every call produced, at every budget.
+    #[test]
+    fn budgeted_render_matches_regrouping_reference() {
+        let mut ents = Vec::new();
+        for i in 0..40u32 {
+            ents.push(ent(
+                EntityKind::Function,
+                &format!("e{i}"),
+                &format!("f{}.rs", i % 7),
+                i,
+                (i * 13) % 11,
+            ));
+        }
+        let map = RepoMap::new(ents.clone(), false);
+        // Reference: rank, group by first appearance, plan, truncate.
+        let mut ranked = ents;
+        ranked.sort_by(|a, b| {
+            b.degree
+                .cmp(&a.degree)
+                .then_with(|| kind_weight(a.kind).cmp(&kind_weight(b.kind)))
+                .then_with(|| a.file.cmp(&b.file))
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+        for e in &ranked {
+            match groups.iter_mut().find(|(f, _)| *f == e.file) {
+                Some((_, v)) => v.push(e.name.clone()),
+                None => groups.push((e.file.clone(), vec![e.name.clone()])),
+            }
+        }
+        let mut plan: Vec<(bool, String)> = Vec::new();
+        for (f, names) in &groups {
+            plan.push((true, f.clone()));
+            plan.extend(names.iter().map(|n| (false, n.clone())));
+        }
+        for budget in 0..60 {
+            let b = budget.max(1);
+            let mut want = plan.clone();
+            if want.len() > b {
+                let mut take = b - 1;
+                while take > 0 && want[take - 1].0 {
+                    take -= 1;
+                }
+                want.truncate(take);
+            }
+            let (lines, elided) = map.shown(budget);
+            let got: Vec<(bool, String)> = lines
+                .iter()
+                .map(|l| match l {
+                    Line::Header(f) => (true, (*f).to_string()),
+                    Line::Ent(e) => (false, e.name.clone()),
+                })
+                .collect();
+            assert_eq!(got, want, "budget {budget}");
+            let shown = want.iter().filter(|(h, _)| !h).count();
+            assert_eq!(elided, 40 - shown, "budget {budget}");
+        }
     }
 
     #[test]

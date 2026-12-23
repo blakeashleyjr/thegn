@@ -458,6 +458,12 @@ fn bindings_reply(
     worktree: &str,
 ) -> anyhow::Result<BindingsReply> {
     let slug = crate::run::bundle_scope_slug(db, worktree)?;
+    let repo_root = db
+        .worktrees()?
+        .into_iter()
+        .find(|row| row.worktree == worktree)
+        .map(|row| row.repo_root)
+        .ok_or_else(|| anyhow::anyhow!("worktree disappeared during bindings read"))?;
     let accounts = thegn_core::account::providers()
         .iter()
         .map(|provider| AccountBindings {
@@ -490,6 +496,9 @@ fn bindings_reply(
             names: cfg.identities.keys().cloned().collect(),
         },
         verification: None,
+        connections: super::native_connections::rows(
+            &super::native_connections::entries(cfg, db, worktree, &repo_root)?,
+        ),
     })
 }
 
@@ -635,7 +644,8 @@ impl DaemonService {
                     .find(|row| row.worktree == worktree)
                     .map(|row| row.repo_root)
                     .ok_or_else(|| anyhow::anyhow!("worktree disappeared during bindings read"))?;
-                Ok((bindings_reply(&cfg, db, &worktree)?, repo_root))
+                let reply = bindings_reply(&cfg, db, &worktree)?;
+                Ok((reply, repo_root))
             })
             .await?;
         if let (Some(provider), Some(account)) = (provider, account) {

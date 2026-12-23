@@ -50,10 +50,12 @@ pub fn parse(bytes: &[u8], out: &mut SoftirqTable) -> bool {
         if id < MAX_CPUS as u64 && out.cpu_count == columns && out.cpu_count < MAX_CPUS {
             out.cpu_ids[out.cpu_count] = id as u16;
             out.cpu_count += 1;
+        } else {
+            out.truncated = true;
         }
         columns += 1;
     }
-    out.truncated = columns > MAX_CPUS;
+    out.truncated |= columns > MAX_CPUS;
     if out.cpu_count == 0 {
         return false;
     }
@@ -133,6 +135,16 @@ mod tests {
         assert_eq!(table.cpu_ids[super::MAX_CPUS - 1], 511);
         assert_eq!(table.counts[1][0], 1);
         assert_eq!(table.counts[1][super::MAX_CPUS - 1], 512);
+    }
+
+    #[test]
+    fn sparse_high_cpu_id_marks_capture_truncated() {
+        let mut table = SoftirqTable::default();
+        assert!(parse(b" CPU0 CPU512\nTIMER: 10 100\n", &mut table));
+        assert_eq!(table.cpu_count, 1);
+        assert_eq!(table.cpu_ids[0], 0);
+        assert!(table.truncated);
+        assert_eq!(table.counts[1][0], 10);
     }
 
     #[test]

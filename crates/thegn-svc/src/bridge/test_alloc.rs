@@ -5,8 +5,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 #[derive(Clone, Copy, Default, Debug)]
-pub(super) struct Counts {
-    pub(super) requested_bytes: u64,
+pub(crate) struct Counts {
+    pub(crate) requested_bytes: u64,
 }
 
 thread_local! { static ACTIVE: Cell<Option<Counts>> = const { Cell::new(None) }; }
@@ -66,7 +66,7 @@ impl Drop for Scope {
     }
 }
 
-pub(super) fn measure<T>(run: impl FnOnce() -> T) -> (T, Counts) {
+pub(crate) fn measure<T>(run: impl FnOnce() -> T) -> (T, Counts) {
     let scope = Scope {
         prior: ACTIVE.with(|slot| slot.replace(Some(Counts::default()))),
     };

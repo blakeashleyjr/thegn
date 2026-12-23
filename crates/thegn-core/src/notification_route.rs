@@ -93,6 +93,11 @@ pub fn decide(
         .collect();
     let mut push_sinks: Vec<String> = all_sinks.iter().map(|s| s.name.clone()).collect();
     let mut sound_allowed = true;
+    // A matching `mute` rule silences the ephemeral channels for good: a later
+    // rule's `route` may still change whether the inbox records, but it must
+    // not re-enable a channel the user muted (e.g. a muted scratch worktree
+    // hit by a kind-wide `route = ["inbox", "toast"]` rule).
+    let mut muted = false;
     // A rule sound override: outer Some = overridden, inner None = explicitly off.
     let mut rule_sound: Option<Option<SoundEmit>> = None;
 
@@ -121,10 +126,7 @@ pub fn decide(
             sound_allowed = chan_has(chans, "sound");
         }
         if rule.mute {
-            desktop = false;
-            toast = false;
-            push_sinks.clear();
-            sound_allowed = false;
+            muted = true;
         }
         if let Some(s) = rule.sound.as_deref() {
             rule_sound = Some(parse_sound_override(s));
@@ -132,6 +134,12 @@ pub fn decide(
         if rule.stop {
             break;
         }
+    }
+    if muted {
+        desktop = false;
+        toast = false;
+        push_sinks.clear();
+        sound_allowed = false;
     }
 
     // Do-not-disturb: suppress ephemeral channels below the allow threshold.
@@ -361,10 +369,15 @@ fn rule_matches(
             _ => return false, // no match, or an invalid pattern ⇒ rule inert
         }
     }
-    if let Some(min) = rule.min_priority.as_deref().and_then(Priority::parse)
-        && base_priority.rank() < min.rank()
-    {
-        return false;
+    if let Some(raw) = rule.min_priority.as_deref() {
+        let Some(min) = Priority::parse(raw) else {
+            // A present but unparseable selector is inert rather than a wildcard,
+            // so tolerant loading (repo overlays) cannot widen the rule.
+            return false;
+        };
+        if base_priority.rank() < min.rank() {
+            return false;
+        }
     }
     if !rule.modes.is_empty() && !rule.modes.iter().any(|m| m == &ctx.active_mode) {
         return false;
@@ -749,6 +762,59 @@ mod tests {
             &ctx(),
         );
         assert!(d2.desktop);
+    }
+
+    #[test]
+    fn mute_survives_a_later_matching_route_rule() {
+        // Regression: a later rule's `route` overwrote the channel state, so a
+        // muted worktree regained its toast/desktop/sound whenever a kind-wide
+        // route rule also matched.
+        let mut cfg = base_cfg();
+        cfg.push.topic = "thegn-alerts".into();
+        cfg.rules.push(NotificationRule {
+            worktree: Some("*/scratch".into()),
+            mute: true,
+            ..Default::default()
+        });
+        cfg.rules.push(NotificationRule {
+            kind: Some("test_failed".into()),
+            route: Some(vec![
+                "inbox".into(),
+                "desktop".into(),
+                "toast".into(),
+                "sound".into(),
+                "push".into(),
+            ]),
+            ..Default::default()
+        });
+        let d = decide(
+            NotificationKind::TestFailed,
+            "wt",
+            "boom",
+            "/wt/scratch",
+            &cfg,
+            &ctx(),
+        );
+        assert!(d.record, "the route still records to the inbox");
+        assert!(!d.desktop, "muted worktree stays off the desktop");
+        assert!(!d.toast, "muted worktree raises no toast");
+        assert_eq!(d.sound, None, "muted worktree stays silent");
+        assert!(d.push_sinks.is_empty(), "muted worktree does not push");
+        // The route rule alone still applies to an unmuted worktree.
+        let d2 = decide(
+            NotificationKind::TestFailed,
+            "wt",
+            "boom",
+            "/wt/app",
+            &cfg,
+            &ctx(),
+        );
+        assert!(d2.desktop && d2.toast);
+        assert_eq!(d2.sound, Some(SoundEmit::Bell));
+        assert!(
+            d2.push_sinks.iter().any(|name| name == "ntfy"),
+            "unmuted worktree still pushes"
+        );
     }
 
     #[test]

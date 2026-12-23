@@ -1,0 +1,38 @@
+[package]
+name = "thegn-mobile-spike-core"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+description = "THE-3156 throwaway spike: the control API over iroh from a phone-shaped client. Deleted by M-SHIP-6."
+
+# Standalone on purpose: an empty [workspace] table stops cargo from adopting
+# this crate into the thegn workspace (and from touching its Cargo.lock).
+[workspace]
+
+[lib]
+name = "spike_core"
+path = "src/lib.rs"
+
+[[example]]
+name = "spike-cli"
+path = "examples/spike-cli.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+iroh = "=1.6.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = [
+  "io-util",
+  "macros",
+  "rt-multi-thread",
+  "sync",
+  "time",
+] }
+# Invitation parsing (THE-3970) comes from the shared client.
+thegn-client = { path = "../../../crates/thegn-client", features = ["iroh"] }

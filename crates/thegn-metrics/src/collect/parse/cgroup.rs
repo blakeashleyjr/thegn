@@ -70,7 +70,24 @@ fn limit(input: &[u8]) -> Option<Limit> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static MAJ_MIN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_maj_min_calls() {
+    MAJ_MIN_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+fn maj_min_calls() -> usize {
+    MAJ_MIN_CALLS.with(|calls| calls.get())
+}
+
 pub fn maj_min(input: &[u8]) -> Option<(u32, u32)> {
+    #[cfg(test)]
+    MAJ_MIN_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
     let colon = input.iter().position(|byte| *byte == b':')?;
     let major = u32::try_from(parse_u64(trim_ascii(&input[..colon])?)?).ok()?;
     let minor = u32::try_from(parse_u64(trim_ascii(&input[colon + 1..])?)?).ok()?;
@@ -85,6 +102,27 @@ fn trim_ascii(input: &[u8]) -> Option<&[u8]> {
 
 pub fn io_stat_sum(input: &[u8], counted: &[(u32, u32)]) -> IoTotals {
     let mut totals = IoTotals::default();
+    if counted.is_empty() {
+        return totals;
+    }
+    if counted.len() <= 64 {
+        let mut matched = 0_u64;
+        for line in input.split(|byte| *byte == b'\n') {
+            let Some(device) = fields(line).next().and_then(maj_min) else {
+                continue;
+            };
+            let Some(index) = counted.iter().position(|candidate| *candidate == device) else {
+                continue;
+            };
+            let bit = 1_u64 << index;
+            if matched & bit != 0 {
+                continue;
+            }
+            matched |= bit;
+            add_io_line(line, &mut totals);
+        }
+        return totals;
+    }
     for (index, device) in counted.iter().enumerate() {
         if counted[..index].contains(device) {
             continue;
@@ -97,24 +135,29 @@ pub fn io_stat_sum(input: &[u8], counted: &[(u32, u32)]) -> IoTotals {
         }) else {
             continue;
         };
-        for field in fields(line).skip(1) {
-            let Some(separator) = field.iter().position(|byte| *byte == b'=') else {
-                continue;
-            };
-            let (key, value) = (&field[..separator], &field[separator + 1..]);
-            let Some(value) = parse_u64(value) else {
-                continue;
-            };
-            match key {
-                b"rbytes" => totals.rbytes = totals.rbytes.saturating_add(value),
-                b"wbytes" => totals.wbytes = totals.wbytes.saturating_add(value),
-                b"rios" => totals.rios = totals.rios.saturating_add(value),
-                b"wios" => totals.wios = totals.wios.saturating_add(value),
-                _ => {}
-            }
-        }
+        add_io_line(line, &mut totals);
     }
     totals
+}
+
+fn add_io_line(line: &[u8], totals: &mut IoTotals) {
+    for field in fields(line).skip(1) {
+        let Some(separator) = field.iter().position(|byte| *byte == b'=') else {
+            continue;
+        };
+        let (key, value) = (&field[..separator], &field[separator + 1..]);
+        let Some(value) = parse_u64(value) else {
+            continue;
+        };
+        let target = match key {
+            b"rbytes" => &mut totals.rbytes,
+            b"wbytes" => &mut totals.wbytes,
+            b"rios" => &mut totals.rios,
+            b"wios" => &mut totals.wios,
+            _ => continue,
+        };
+        *target = (*target).saturating_add(value);
+    }
 }
 
 pub fn pressure(input: &[u8]) -> Option<Pressure> {
@@ -133,7 +176,8 @@ pub fn pressure(input: &[u8]) -> Option<Pressure> {
 #[cfg(test)]
 mod tests {
     use super::{
-        cpu_stat, io_stat_sum, maj_min, mem_events, mem_stat, memory_limit, pids_max, single_u64,
+        cpu_stat, io_stat_sum, maj_min, maj_min_calls, mem_events, mem_stat, memory_limit,
+        pids_max, reset_maj_min_calls, single_u64,
     };
     use crate::collect::model::cgroup::{IoTotals, Limit, Pressure};
 
@@ -221,6 +265,21 @@ mod tests {
                 rios: 7,
                 wios: 8
             }
+        );
+    }
+
+    #[test]
+    fn io_stat_sum_scans_input_once_for_unique_devices() {
+        reset_maj_min_calls();
+        let totals = io_stat_sum(
+            b"259:0 rbytes=5\n254:0 rbytes=6\n253:0 rbytes=7\n252:0 rbytes=8\n",
+            &[(259, 0), (254, 0), (253, 0), (252, 0)],
+        );
+        assert_eq!((totals.rbytes, totals.wbytes), (26, 0));
+        assert_eq!(
+            maj_min_calls(),
+            4,
+            "each input line must be inspected once, not once per counted device"
         );
     }
 

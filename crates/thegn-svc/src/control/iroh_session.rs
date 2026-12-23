@@ -1,0 +1,332 @@
+//! The client's persistent Iroh control session.
+//!
+//! One [`ControlClient`](super::client::ControlClient) owns one session: one
+//! endpoint with a stable key, and one QUIC connection that is dialed on first
+//! use and then shared. Each request or WebSocket is one bidirectional stream
+//! on that connection, so only the first request pays for a handshake. A lost
+//! connection is dialed again by the next request.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::{Context, Result};
+use iroh::endpoint::{Connection, RecvStream, RelayMode, SendStream};
+
+use super::client::{ControlPath, selected_control_path};
+use super::iroh::{CONTROL_ALPN, RelayPolicy};
+
+/// How far the wall clock may run ahead of the monotonic clock between two
+/// uses before the gap counts as a suspend. A monotonic clock stops while the
+/// machine sleeps and the wall clock does not, so a larger gap means that the
+/// peer has very likely timed the connection out.
+const WAKE_SLACK: Duration = Duration::from_secs(5);
+
+/// What a control stream carries, which decides its send priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StreamClass {
+    /// One HTTP request and its reply.
+    Unary,
+    /// The event subscription WebSocket.
+    Events,
+    /// An interactive attach WebSocket: keystrokes must not queue behind a
+    /// large reply or an event burst.
+    Attach,
+}
+
+impl StreamClass {
+    /// The QUIC send priority; a higher value is sent first.
+    pub(super) const fn priority(self) -> i32 {
+        match self {
+            Self::Attach => 2,
+            Self::Unary => 1,
+            Self::Events => 0,
+        }
+    }
+}
+
+/// A snapshot of a client's Iroh session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrohSessionStats {
+    /// The endpoint ID this client presents to the daemon.
+    pub endpoint_id: String,
+    /// How many QUIC handshakes this client has completed.
+    pub handshakes: u64,
+    /// The selected network path, when a connection is open.
+    pub path: Option<ControlPath>,
+    /// The round-trip time of the selected path, when a connection is open.
+    pub rtt: Option<Duration>,
+}
+
+/// The two clocks at the last use of the session.
+#[derive(Debug, Clone, Copy)]
+struct ClockMark {
+    monotonic: Instant,
+    wall: SystemTime,
+}
+
+/// Whether the wall clock moved further than the monotonic clock by more than
+/// [`WAKE_SLACK`], which is how a resume from suspend looks to a process.
+fn woke_between(monotonic: Duration, wall: Duration) -> bool {
+    wall.saturating_sub(monotonic) > WAKE_SLACK
+}
+
+struct Live {
+    endpoint: iroh::Endpoint,
+    connection: Option<Connection>,
+}
+
+pub(super) struct IrohSession {
+    secret: iroh::SecretKey,
+    live: tokio::sync::Mutex<Option<Live>>,
+    handshakes: AtomicU64,
+    last_use: Mutex<Option<ClockMark>>,
+}
+
+impl IrohSession {
+    /// A session with a fresh key, stable for the life of this client.
+    pub(super) fn ephemeral() -> Self {
+        Self::with_key(iroh::SecretKey::generate())
+    }
+
+    /// A session with a caller-supplied key, so the endpoint ID survives a
+    /// restart of the client process.
+    pub(super) fn with_secret(secret: &[u8; 32]) -> Self {
+        Self::with_key(iroh::SecretKey::from_bytes(secret))
+    }
+
+    fn with_key(secret: iroh::SecretKey) -> Self {
+        Self {
+            secret,
+            live: tokio::sync::Mutex::new(None),
+            handshakes: AtomicU64::new(0),
+            last_use: Mutex::new(None),
+        }
+    }
+
+    /// Record a use of the session and report whether the machine slept
+    /// since the previous one.
+    fn note_use(&self) -> bool {
+        let now = ClockMark {
+            monotonic: Instant::now(),
+            wall: SystemTime::now(),
+        };
+        let previous = self
+            .last_use
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .replace(now);
+        previous.is_some_and(|previous| {
+            // A wall clock that went backwards is a clock step, not a wake.
+            now.wall
+                .duration_since(previous.wall)
+                .is_ok_and(|wall| woke_between(now.monotonic - previous.monotonic, wall))
+        })
+    }
+
+    /// Open one bidirectional stream, dialing first if no connection is open.
+    ///
+    /// `relay_mode` is the already validated relay map for `addr`; it is used
+    /// only when the endpoint has to be bound.
+    pub(super) async fn open(
+        &self,
+        addr: &iroh::EndpointAddr,
+        policy: &RelayPolicy,
+        relay_mode: RelayMode,
+        class: StreamClass,
+    ) -> Result<(SendStream, RecvStream)> {
+        self.check_wake().await;
+        let (connection, fresh) = self.connection(addr, policy, relay_mode.clone()).await?;
+        let error = match connection.open_bi().await {
+            Ok(streams) => return Ok(prioritized(streams, class)),
+            Err(error) => error,
+        };
+        if fresh {
+            return Err(error).context("open Iroh control stream");
+        }
+        // The shared connection was lost after its last use (the daemon
+        // restarted, or closed it as idle). Dial once more.
+        self.discard(Some(connection.stable_id()), b"connection lost")
+            .await;
+        let (connection, _) = self.connection(addr, policy, relay_mode).await?;
+        let streams = connection
+            .open_bi()
+            .await
+            .context("open Iroh control stream")?;
+        Ok(prioritized(streams, class))
+    }
+
+    /// Check for a resume and invalidate the connection while holding the
+    /// same lock used to select it for an open. The clock mark is consumed
+    /// only after the connection has been closed synchronously.
+    pub(super) async fn check_wake(&self) {
+        let mut live = self.live.lock().await;
+        if self.note_use()
+            && let Some(connection) = live.as_mut().and_then(|live| live.connection.take())
+        {
+            connection.close(0u32.into(), b"client resumed from suspend");
+        }
+    }
+
+    /// The shared connection, and whether this call dialed it.
+    async fn connection(
+        &self,
+        addr: &iroh::EndpointAddr,
+        policy: &RelayPolicy,
+        relay_mode: RelayMode,
+    ) -> Result<(Connection, bool)> {
+        use iroh::endpoint::presets::Minimal;
+
+        let mut live = self.live.lock().await;
+        if let Some(connection) = live.as_ref().and_then(|live| live.connection.as_ref())
+            && connection.close_reason().is_none()
+        {
+            return Ok((connection.clone(), false));
+        }
+        let endpoint = match live.as_ref() {
+            Some(current) if !current.endpoint.is_closed() => current.endpoint.clone(),
+            _ => {
+                let endpoint = super::iroh::relay_tls(
+                    iroh::Endpoint::builder(Minimal)
+                        .alpns(vec![CONTROL_ALPN.to_vec()])
+                        .secret_key(self.secret.clone())
+                        .relay_mode(relay_mode),
+                    policy,
+                )
+                .clear_address_lookup()
+                .bind()
+                .await
+                .context("bind Iroh control client endpoint")?;
+                *live = Some(Live {
+                    endpoint: endpoint.clone(),
+                    connection: None,
+                });
+                endpoint
+            }
+        };
+        match endpoint.connect(addr.clone(), CONTROL_ALPN).await {
+            Ok(connection) => {
+                self.handshakes.fetch_add(1, Ordering::Relaxed);
+                if let Some(live) = live.as_mut() {
+                    live.connection = Some(connection.clone());
+                }
+                Ok((connection, true))
+            }
+            Err(error) => {
+                // Bind again next time: a failed dial may mean the socket
+                // itself is stale, and the key keeps the endpoint ID stable.
+                *live = None;
+                tokio::spawn(async move { endpoint.close().await });
+                Err(error).context("connect to Iroh control endpoint")
+            }
+        }
+    }
+
+    /// Drop the shared connection. With `only`, drop it only if it is still
+    /// that connection, so a caller that lost a race keeps the new dial.
+    async fn discard(&self, only: Option<usize>, reason: &'static [u8]) {
+        let mut live = self.live.lock().await;
+        let Some(live) = live.as_mut() else { return };
+        if only.is_some_and(|id| {
+            live.connection
+                .as_ref()
+                .is_some_and(|connection| connection.stable_id() != id)
+        }) {
+            return;
+        }
+        if let Some(connection) = live.connection.take() {
+            connection.close(0u32.into(), reason);
+        }
+    }
+
+    pub(super) async fn stats(&self) -> IrohSessionStats {
+        let live = self.live.lock().await;
+        let connection = live
+            .as_ref()
+            .and_then(|live| live.connection.as_ref())
+            .filter(|connection| connection.close_reason().is_none());
+        let (path, rtt) = connection
+            .and_then(|connection| {
+                let paths = connection.paths();
+                let selected = paths.iter().find(|path| path.is_selected())?;
+                let path = selected_control_path(std::iter::once((true, selected.remote_addr())));
+                Some((path, Some(selected.rtt())))
+            })
+            .unwrap_or((None, None));
+        IrohSessionStats {
+            endpoint_id: self.secret.public().to_string(),
+            handshakes: self.handshakes.load(Ordering::Relaxed),
+            path,
+            rtt,
+        }
+    }
+
+    /// Gracefully close the connection and endpoint while the caller's
+    /// runtime is still available to drain Iroh's shutdown work.
+    pub(super) async fn shutdown(&self) {
+        let live = self.live.lock().await.take();
+        if let Some(live) = live {
+            if let Some(connection) = live.connection {
+                connection.close(0u32.into(), b"client closed");
+            }
+            live.endpoint.close().await;
+        }
+    }
+
+    /// Move the recorded wall clock back, as if the machine had slept.
+    #[cfg(test)]
+    pub(super) fn simulate_suspend(&self, slept: Duration) {
+        if let Some(mark) = self
+            .last_use
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_mut()
+        {
+            mark.wall -= slept;
+        }
+    }
+}
+
+impl Drop for IrohSession {
+    fn drop(&mut self) {
+        // Tell the daemon at once instead of leaving it to its idle timeout.
+        if let Some(connection) = self
+            .live
+            .get_mut()
+            .as_mut()
+            .and_then(|live| live.connection.take())
+        {
+            connection.close(0u32.into(), b"client closed");
+        }
+    }
+}
+
+fn prioritized(
+    (send, recv): (SendStream, RecvStream),
+    class: StreamClass,
+) -> (SendStream, RecvStream) {
+    // Only a stream that is already closed refuses a priority.
+    drop(send.set_priority(class.priority()));
+    (send, recv)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wall_clock_jump_beyond_the_slack_is_a_wake() {
+        let second = Duration::from_secs(1);
+        assert!(!woke_between(second, second));
+        assert!(!woke_between(second, second + WAKE_SLACK));
+        assert!(woke_between(second, second * 2 + WAKE_SLACK));
+        // A wall clock that ran slow is not a wake.
+        assert!(!woke_between(second * 60, second));
+    }
+
+    #[test]
+    fn interactive_streams_outrank_requests_and_events() {
+        assert!(StreamClass::Attach.priority() > StreamClass::Unary.priority());
+        assert!(StreamClass::Unary.priority() > StreamClass::Events.priority());
+    }
+}

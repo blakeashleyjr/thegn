@@ -31,6 +31,8 @@ const MODE_EXEC: u32 = 0o755;
 /// NUL-terminated; `type` is `d` (a real directory) or `f` (a regular file).
 /// Framing sentinels make a tail-truncated stdout fail closed. Symlinks and
 /// special files are skipped, so a download never follows a link out of tree.
+/// A regular file whose size cannot be read fails the listing (exit 4) unless
+/// it vanished in between: an unreadable file is never silently left out.
 const LIST_DIR_SCRIPT: &str = r#"cd -- "$1" || exit 2
 printf 'THEGN-LIST-BEGIN\n'
 for f in * .[!.]* ..?*; do
@@ -39,7 +41,10 @@ for f in * .[!.]* ..?*; do
   if [ -d "$f" ]; then
     printf 'd\t0\t%s\0' "$name_hex"
   elif [ -f "$f" ]; then
-    s=$(wc -c < "$f" 2>/dev/null) || continue
+    if ! s=$(wc -c < "$f" 2>/dev/null); then
+      if [ -e "$f" ] || [ -L "$f" ]; then exit 4; fi
+      continue
+    fi
     printf 'f\t%s\t%s\0' "$s" "$name_hex"
   fi
 done
@@ -467,6 +472,77 @@ mod tests {
             parse_list_output("THEGN-LIST-BEGIN\nf\t1\t626164efbfbd6e616d65\0THEGN-LIST-END\n")
                 .expect("literal replacement character is valid UTF-8");
         assert_eq!(entries[0].name, "bad�name");
+    }
+
+    /// Run `LIST_DIR_SCRIPT` on the host `/bin/sh` against `dir`, with
+    /// `prelude` (shell function overrides) defined first.
+    fn run_list_script(dir: &std::path::Path, prelude: &str) -> (Option<i32>, String) {
+        let script = format!("{prelude}\n{LIST_DIR_SCRIPT}");
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .arg("sh")
+            .arg(dir)
+            .output()
+            .expect("run /bin/sh");
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).expect("ascii"),
+        )
+    }
+
+    #[test]
+    fn list_script_lists_files_dirs_and_hidden_entries() {
+        if !cfg!(unix) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"abc").unwrap();
+        std::fs::write(dir.path().join(".hidden"), b"12345").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let (code, out) = run_list_script(dir.path(), "");
+        assert_eq!(code, Some(0), "{out:?}");
+        let mut entries = parse_list_output(&out).expect("parse");
+        entries.sort_by(|l, r| l.name.cmp(&r.name));
+        let got: Vec<(&str, bool, u64)> = entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.is_dir, e.size))
+            .collect();
+        assert_eq!(
+            got,
+            [(".hidden", false, 5), ("a.txt", false, 3), ("sub", true, 0)]
+        );
+    }
+
+    #[test]
+    fn list_script_fails_on_an_unreadable_file_but_skips_a_vanished_one() {
+        if !cfg!(unix) {
+            return;
+        }
+        // A `wc` that cannot read its input, as for a file the sandbox user
+        // may not open (a test running as root cannot make one with chmod).
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("secret"), b"abc").unwrap();
+        let (code, out) = run_list_script(dir.path(), "wc() { return 1; }");
+        assert_eq!(
+            code,
+            Some(4),
+            "an unreadable file must fail the listing, not vanish from it: {out:?}"
+        );
+        assert!(parse_list_output(&out).is_err());
+
+        // A file deleted between the type test and the size read is skipped.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("gone"), b"abc").unwrap();
+        std::fs::write(dir.path().join("kept"), b"12").unwrap();
+        let (code, out) = run_list_script(
+            dir.path(),
+            "wc() { if [ -e gone ]; then rm -f -- gone; return 1; fi; command wc \"$@\"; }",
+        );
+        assert_eq!(code, Some(0), "{out:?}");
+        let entries = parse_list_output(&out).expect("parse");
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["kept"]);
     }
 
     #[test]

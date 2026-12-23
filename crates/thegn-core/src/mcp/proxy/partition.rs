@@ -113,6 +113,46 @@ pub fn partition_key(scope: ProxyScope, ctx: &WorktreeContext) -> Result<String,
 ///   upstream — a config typo must not silently launch a mis-templated server).
 /// - A literal `{{`/`}}` escapes to a single brace.
 pub fn expand_placeholders(template: &str, ctx: &WorktreeContext) -> Result<String, Withheld> {
+    expand(template, ctx).map_err(|e| {
+        Withheld::new(match e {
+            ExpandError::Unterminated => format!("unterminated placeholder in {template:?}"),
+            ExpandError::Unbalanced => {
+                format!("unbalanced }} in {template:?} (use }}}} for a literal brace)")
+            }
+            ExpandError::NoValue(token) => format!(
+                "placeholder {{{token}}} has no value in this connection's \
+                 context — upstream withheld rather than launched empty"
+            ),
+            ExpandError::Unknown(token) => format!(
+                "unknown placeholder {{{token}}} (known: {{workspace}}, \
+                 {{worktree}}, {{repo_root}}, {{worktree_root}}, {{branch}})"
+            ),
+        })
+    })
+}
+
+/// Why a template failed to expand. Carries the offending token so
+/// `expand_placeholders` can name it, while `expand_spec` reports only the
+/// content-free category (its diagnostics must not disclose contents).
+enum ExpandError<'a> {
+    Unterminated,
+    Unbalanced,
+    NoValue(&'a str),
+    Unknown(&'a str),
+}
+
+impl ExpandError<'_> {
+    /// A content-free description of the failure kind.
+    fn category(&self) -> &'static str {
+        match self {
+            ExpandError::Unterminated | ExpandError::Unbalanced => "unbalanced braces",
+            ExpandError::NoValue(_) => "a placeholder with no value in this connection's context",
+            ExpandError::Unknown(_) => "an unknown placeholder",
+        }
+    }
+}
+
+fn expand<'a>(template: &'a str, ctx: &WorktreeContext) -> Result<String, ExpandError<'a>> {
     let bytes = template.as_bytes();
     let mut out = String::with_capacity(template.len());
     let mut i = 0;
@@ -128,33 +168,19 @@ pub fn expand_placeholders(template: &str, ctx: &WorktreeContext) -> Result<Stri
             }
             b'{' => {
                 let Some(end) = template[i + 1..].find('}') else {
-                    return Err(Withheld::new(format!(
-                        "unterminated placeholder in {template:?}"
-                    )));
+                    return Err(ExpandError::Unterminated);
                 };
                 let token = &template[i + 1..i + 1 + end];
                 match ctx.value(token) {
                     Some(v) => out.push_str(v),
                     None if is_known_placeholder(token) => {
-                        return Err(Withheld::new(format!(
-                            "placeholder {{{token}}} has no value in this connection's \
-                             context — upstream withheld rather than launched empty"
-                        )));
+                        return Err(ExpandError::NoValue(token));
                     }
-                    None => {
-                        return Err(Withheld::new(format!(
-                            "unknown placeholder {{{token}}} (known: {{workspace}}, \
-                             {{worktree}}, {{repo_root}}, {{worktree_root}}, {{branch}})"
-                        )));
-                    }
+                    None => return Err(ExpandError::Unknown(token)),
                 }
                 i += 1 + end + 1;
             }
-            b'}' => {
-                return Err(Withheld::new(format!(
-                    "unbalanced }} in {template:?} (use }}}} for a literal brace)"
-                )));
-            }
+            b'}' => return Err(ExpandError::Unbalanced),
             _ => {
                 // Copy one UTF-8 char (bytes[i] is a char boundary here).
                 let ch_len = utf8_len(bytes[i]);
@@ -207,20 +233,30 @@ pub fn expand_spec(
     let exposure = srv.exposure();
     let key = partition_key(exposure.scope, ctx)?;
 
+    // `args` are appended to `command`, never promoted to the program (same
+    // rule as `launch_argv`), so an args-only declaration has nothing to run.
+    if srv.command.is_empty() {
+        return Err(Withheld::new(format!(
+            "upstream `{name}` has no launch command"
+        )));
+    }
+
     let mut argv = Vec::with_capacity(srv.command.len() + srv.args.len());
     for a in srv.command.iter().chain(srv.args.iter()) {
-        argv.push(expand_placeholders(a, ctx).map_err(|_| {
+        argv.push(expand(a, ctx).map_err(|e| {
             Withheld::new(format!(
-                "command argument of upstream `{name}` has a placeholder expansion error"
+                "command argument of upstream `{name}` has a placeholder expansion error: {}",
+                e.category()
             ))
         })?);
     }
 
     let mut env = BTreeMap::new();
     for (k, v) in &srv.env {
-        let expanded = expand_placeholders(v, ctx).map_err(|_| {
+        let expanded = expand(v, ctx).map_err(|e| {
             Withheld::new(format!(
-                "env `{k}` of upstream `{name}` has a placeholder expansion error"
+                "env `{k}` of upstream `{name}` has a placeholder expansion error: {}",
+                e.category()
             ))
         })?;
         // A placeholder value (a directory or branch name) must never turn a
@@ -464,6 +500,16 @@ mod tests {
         assert_eq!(spec.exposure, ["*"]);
     }
 
+    /// Regression: with an empty `command`, the first `args` entry was
+    /// spawned as the upstream program.
+    #[test]
+    fn expand_spec_withholds_an_args_only_server() {
+        let mut srv = server(ProxyScope::Global);
+        srv.command.clear();
+        let err = expand_spec("mem", &srv, &ctx()).unwrap_err();
+        assert!(err.reason.contains("no launch command"), "{}", err.reason);
+    }
+
     #[test]
     fn expand_spec_withholds_on_unsatisfiable_scope() {
         let empty = WorktreeContext::default();
@@ -485,6 +531,32 @@ mod tests {
             err.reason
         );
         assert!(!err.reason.contains("{repo_root}"), "{}", err.reason);
+    }
+
+    #[test]
+    fn expand_spec_withheld_reason_names_the_failure_category() {
+        // A connection outside any repo (normal) must not read the same as a
+        // config typo or a stray brace — the category is reported, contents not.
+        let no_repo = WorktreeContext {
+            repo_root: None,
+            ..ctx()
+        };
+        let err = expand_spec("mem", &server(ProxyScope::Global), &no_repo).unwrap_err();
+        assert!(err.reason.contains("command argument"), "{}", err.reason);
+        assert!(err.reason.contains("no value"), "{}", err.reason);
+        assert!(!err.reason.contains("repo_root"), "{}", err.reason);
+
+        let mut typo = server(ProxyScope::Global);
+        typo.args = vec!["{repo_rot}".into()];
+        let err = expand_spec("mem", &typo, &ctx()).unwrap_err();
+        assert!(err.reason.contains("unknown placeholder"), "{}", err.reason);
+        assert!(!err.reason.contains("repo_rot"), "{}", err.reason);
+
+        let mut stray = server(ProxyScope::Global);
+        stray.env.insert("NAMESPACE".into(), "ns}".into());
+        let err = expand_spec("mem", &stray, &ctx()).unwrap_err();
+        assert!(err.reason.contains("env `NAMESPACE`"), "{}", err.reason);
+        assert!(err.reason.contains("unbalanced braces"), "{}", err.reason);
     }
 
     #[test]

@@ -58,7 +58,7 @@
 
 ## 7. Catalog + CLI
 
-- [x] 7.1 `CATALOG` rows `search.query` (read) / `search.replace` (write) +
+- [x] 7.1 `CATALOG` rows `search.query` (read) / `search.replace` (git) +
       `Verb::SearchQuery`/`SearchReplace`; `every_verb_has_exactly_one_row`,
       the scope table, and the CLI surface gaps updated.
 - [x] 7.2 `thegn search` CLI verb: query mode (JSON), `--replace` plan mode,

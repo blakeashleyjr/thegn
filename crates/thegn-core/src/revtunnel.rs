@@ -60,7 +60,7 @@ pub enum SyncOutcome {
     Synced { skipped: usize, preview: Vec<u8> },
     /// The marker has not arrived yet — feed more bytes and call again.
     NeedMore,
-    /// Scanned past `max_skip` bytes without the marker — treat as fatal.
+    /// No marker was found within the accepted `max_skip` bound — treat as fatal.
     Overflow,
 }
 
@@ -108,8 +108,14 @@ pub fn encode_data_chunked(id: u32, data: &[u8]) -> Vec<u8> {
 #[derive(Debug, Default)]
 pub struct FrameDecoder {
     buf: Vec<u8>,
+    /// Start of the undecoded bytes in `buf`. Decoding advances this cursor
+    /// instead of shifting the buffer per frame; the consumed prefix is
+    /// dropped once, on the next `push` (or before a sync/resync scan).
+    head: usize,
     #[cfg(test)]
     resync_bytes_shifted: usize,
+    #[cfg(test)]
+    compact_bytes_shifted: usize,
 }
 
 /// Why the decoder rejected the stream — a protocol violation the caller should
@@ -128,23 +134,43 @@ impl FrameDecoder {
 
     /// Append freshly-read bytes. Pair with [`next_frame`](Self::next_frame) to drain.
     pub fn push(&mut self, bytes: &[u8]) {
+        self.compact();
         self.buf.extend_from_slice(bytes);
+    }
+
+    /// Drop the already-decoded prefix in one move (or none when everything
+    /// was consumed), so `buf` starts at the undecoded bytes again.
+    fn compact(&mut self) {
+        if self.head == 0 {
+            return;
+        }
+        if self.head >= self.buf.len() {
+            self.buf.clear();
+        } else {
+            #[cfg(test)]
+            {
+                self.compact_bytes_shifted += self.buf.len() - self.head;
+            }
+            self.buf.drain(..self.head);
+        }
+        self.head = 0;
     }
 
     /// Pop the next complete frame, or `Ok(None)` if more bytes are needed.
     pub fn next_frame(&mut self) -> Result<Option<Frame>, DecodeError> {
-        if self.buf.len() < 9 {
+        let buf = &self.buf[self.head..];
+        if buf.len() < 9 {
             return Ok(None);
         }
-        let t = self.buf[0];
+        let t = buf[0];
         // Reject an unknown type before trusting its length: consuming a bogus
         // header's "payload" would swallow the real frames behind it (and wait
         // for bytes that may never come) before `resync` gets a chance.
         if !matches!(t, T_OPEN | T_DATA | T_CLOSE) {
             return Err(DecodeError::UnknownType(t));
         }
-        let id = u32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]);
-        let len = u32::from_be_bytes([self.buf[5], self.buf[6], self.buf[7], self.buf[8]]) as usize;
+        let id = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+        let len = u32::from_be_bytes([buf[5], buf[6], buf[7], buf[8]]) as usize;
         if len > MAX_FRAME_PAYLOAD {
             return Err(DecodeError::PayloadTooLarge(len));
         }
@@ -152,17 +178,23 @@ impl FrameDecoder {
             return Err(DecodeError::InvalidControlFrameLength(len));
         }
         let total = 9 + len;
-        if self.buf.len() < total {
+        if buf.len() < total {
             return Ok(None); // payload not fully arrived yet
         }
-        let payload = self.buf[9..total].to_vec();
-        // Consume the frame from the front of the buffer.
-        self.buf.drain(..total);
-        match t {
-            T_OPEN => Ok(Some(Frame::Open(id))),
-            T_CLOSE => Ok(Some(Frame::Close(id))),
-            _ => Ok(Some(Frame::Data(id, payload))),
+        let frame = match t {
+            T_OPEN => Frame::Open(id),
+            T_CLOSE => Frame::Close(id),
+            _ => Frame::Data(id, buf[9..total].to_vec()),
+        };
+        // Consume the frame by advancing the cursor: draining the front of
+        // the buffer here would shift every byte behind it once per frame,
+        // quadratic over a read that carries many small frames.
+        self.head += total;
+        if self.head == self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
         }
+        Ok(Some(frame))
     }
 
     /// Drain all currently-complete frames.
@@ -176,7 +208,7 @@ impl FrameDecoder {
 
     /// Bytes buffered but not yet a complete frame (for tests / backpressure).
     pub fn pending(&self) -> usize {
-        self.buf.len()
+        self.buf.len() - self.head
     }
 
     /// Skip a startup preamble: discard buffered bytes up to and including the
@@ -185,8 +217,9 @@ impl FrameDecoder {
     /// `max_skip` so a stream that never carries the marker fails fast instead of
     /// buffering forever. See [`SYNC_MAGIC`].
     pub fn sync_to(&mut self, marker: &[u8], max_skip: usize) -> SyncOutcome {
+        self.compact();
         match find_subslice(&self.buf, marker) {
-            Some(pos) => {
+            Some(pos) if pos <= max_skip => {
                 let preview: Vec<u8> = self.buf[..pos.min(PREVIEW_LEN)].to_vec();
                 self.buf.drain(..pos + marker.len());
                 SyncOutcome::Synced {
@@ -194,9 +227,13 @@ impl FrameDecoder {
                     preview,
                 }
             }
+            // The marker arrived past the accepted preamble bound: treat it
+            // the same as never syncing so a contaminated stream cannot
+            // exceed `max_skip` just by carrying a late marker.
+            Some(_) => SyncOutcome::Overflow,
             // Not yet — but if we've buffered well past the bound (and could still
             // hold a partial marker at the tail), give up.
-            None if self.buf.len() > max_skip + marker.len() => SyncOutcome::Overflow,
+            None if self.buf.len() > max_skip.saturating_add(marker.len()) => SyncOutcome::Overflow,
             None => SyncOutcome::NeedMore,
         }
     }
@@ -210,6 +247,7 @@ impl FrameDecoder {
     /// Defense-in-depth beyond the startup handshake; mirrors the LSP framing's
     /// resync-on-garbage behavior.
     pub fn resync(&mut self, max_skip: usize) -> Option<(usize, Vec<u8>)> {
+        self.compact();
         let preview: Vec<u8> = self.buf[..self.buf.len().min(PREVIEW_LEN)].to_vec();
         // Scan for the first plausible offset, then drain once: dropping a
         // byte at a time memmoves the whole buffer per byte, which is
@@ -459,7 +497,7 @@ mod tests {
                 d.next_frame(),
                 Err(DecodeError::InvalidControlFrameLength(1))
             );
-            assert!(!plausible_header(&d.buf));
+            assert!(!plausible_header(&d.buf[d.head..]));
         }
     }
 
@@ -510,6 +548,32 @@ mod tests {
         let mut d = FrameDecoder::new();
         d.push(&[b'x'; 64]);
         assert_eq!(d.sync_to(SYNC_MAGIC, 32), SyncOutcome::Overflow);
+    }
+
+    #[test]
+    fn sync_to_rejects_a_marker_past_the_bound() {
+        // A late marker must not let the accepted preamble exceed max_skip.
+        let mut d = FrameDecoder::new();
+        d.push(&[b'x'; 64]);
+        d.push(SYNC_MAGIC);
+        assert_eq!(d.sync_to(SYNC_MAGIC, 32), SyncOutcome::Overflow);
+        // A marker starting exactly at the bound is still accepted.
+        let mut d = FrameDecoder::new();
+        d.push(&[b'x'; 32]);
+        d.push(SYNC_MAGIC);
+        assert!(matches!(
+            d.sync_to(SYNC_MAGIC, 32),
+            SyncOutcome::Synced { skipped: 32, .. }
+        ));
+    }
+
+    #[test]
+    fn sync_to_saturates_the_bound_without_overflowing() {
+        // `max_skip + marker.len()` overflowed for `usize::MAX`; the saturated
+        // bound must keep a marker-free partial buffer waiting for more bytes.
+        let mut d = FrameDecoder::new();
+        d.push(&[b'x'; 64]);
+        assert_eq!(d.sync_to(SYNC_MAGIC, usize::MAX), SyncOutcome::NeedMore);
     }
 
     #[test]
@@ -564,6 +628,55 @@ mod tests {
         assert_eq!(dropped, MAX_RESYNC_SKIP - 1);
         assert_eq!(d.resync_bytes_shifted, wire.len() - dropped);
         assert!(matches!(d.next_frame(), Ok(Some(Frame::Data(1, _)))));
+    }
+
+    #[test]
+    fn draining_many_small_frames_does_not_shift_the_buffer_per_frame() {
+        // Regression: each decoded frame drained the front of the buffer,
+        // moving every byte behind it — quadratic over one read carrying
+        // thousands of small frames. The cursor moves the bytes at most once.
+        const FRAMES: u32 = 4_000;
+        let mut wire = Vec::new();
+        for id in 0..FRAMES {
+            wire.extend(encode(&Frame::Open(id)));
+            wire.extend(encode(&Frame::Data(id, b"xy".to_vec())));
+        }
+        // A trailing partial frame stays buffered across the next push.
+        let tail = encode(&Frame::Close(7));
+        wire.extend_from_slice(&tail[..4]);
+        let mut d = FrameDecoder::new();
+        d.push(&wire);
+        let frames = d.drain().unwrap();
+        assert_eq!(frames.len(), 2 * FRAMES as usize);
+        assert_eq!(frames[1], Frame::Data(0, b"xy".to_vec()));
+        assert_eq!(d.pending(), 4, "only the partial header is pending");
+        assert_eq!(d.compact_bytes_shifted, 0, "no per-frame shifting");
+        d.push(&tail[4..]);
+        assert!(
+            d.compact_bytes_shifted <= tail.len(),
+            "the consumed prefix is dropped in one move: {}",
+            d.compact_bytes_shifted
+        );
+        assert_eq!(d.drain().unwrap(), vec![Frame::Close(7)]);
+        assert_eq!(d.pending(), 0);
+    }
+
+    #[test]
+    fn decode_error_after_consumed_frames_still_resyncs() {
+        // The cursor must be honoured by error paths: a garbage header after
+        // already-decoded frames resyncs onto the real frame behind it.
+        let mut wire = encode(&Frame::Open(1));
+        wire.extend_from_slice(b"junk");
+        wire.extend(encode(&Frame::Close(1)));
+        let mut d = FrameDecoder::new();
+        d.push(&wire);
+        assert_eq!(d.next_frame(), Ok(Some(Frame::Open(1))));
+        assert_eq!(d.next_frame(), Err(DecodeError::UnknownType(b'j')));
+        assert_eq!(d.pending(), wire.len() - 9);
+        let (dropped, preview) = d.resync(MAX_RESYNC_SKIP).expect("realigns");
+        assert_eq!(dropped, 4);
+        assert!(preview.starts_with(b"junk"));
+        assert_eq!(d.drain().unwrap(), vec![Frame::Close(1)]);
     }
 
     #[test]

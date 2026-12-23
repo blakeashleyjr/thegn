@@ -315,3 +315,63 @@ async fn the_operation_deadline_spans_every_page() {
         "the operation deadline fired before pagination was exercised"
     );
 }
+
+/// HUNT2-perf-svc-23: fetches share one process-wide client. Two backends
+/// (one is built per poll) polling the same host reuse the pooled connection;
+/// a client built per fetch opened a second one.
+#[tokio::test]
+async fn fetches_share_one_client_and_its_connection_pool() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let accepts = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = accepts.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let body = r#"{"results":[{"id":"a1","content":"One"}],"next_cursor":null}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                // Keep-alive: answer every request head on this connection.
+                let mut pending = Vec::new();
+                let mut buf = vec![0u8; 8192];
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => pending.extend_from_slice(&buf[..n]),
+                    }
+                    while let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                        pending.drain(..end + 4);
+                        if sock.write_all(response.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let token_path = dir.path().join("token");
+    let first = backend_with_file_token(&base, &token_path)
+        .fetch("", 10)
+        .await
+        .unwrap();
+    assert_eq!(first.items.len(), 1);
+    // The connection goes back to the pool once its driver task has run.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let second = backend_with_file_token(&base, &token_path)
+        .fetch("", 10)
+        .await
+        .unwrap();
+    assert_eq!(second.items.len(), 1);
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "the second fetch must reuse the first fetch's connection"
+    );
+}

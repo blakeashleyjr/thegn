@@ -32,7 +32,10 @@ pub mod partition;
 pub mod reconcile;
 pub mod route;
 
-pub use aggregate::{Aggregate, UpstreamSummary, UpstreamTools, aggregate, initialize_result};
+pub use aggregate::{
+    Aggregate, UpstreamSummary, UpstreamTools, aggregate, aggregate_with_reserved,
+    initialize_result,
+};
 pub use breaker::{Breaker, BreakerConfig, BreakerState};
 pub use filter::{partition_tools, tool_exposed};
 pub use partition::{Withheld, WorktreeContext, expand_spec, partition_key};
@@ -42,11 +45,13 @@ pub use route::{IdRewriter, PendingId, ToolRoute, unknown_tool_error};
 /// The proxy's stable MCP server name (the `serverInfo.name` an agent sees).
 pub const PROXY_SERVER_NAME: &str = "thegn-mcp-proxy";
 
-/// Build the `<upstream>__<tool>` namespaced tool name. Both segments already
-/// match the MCP name charset (`[A-Za-z0-9_-]`), so the join needs no escaping;
-/// routing is a table lookup (never a re-parse of this string), so the doubled
-/// `_` separator being non-unique across pathological names is harmless — the
-/// aggregator dedupes on the joined string itself.
+/// Build the `<upstream>__<tool>` namespaced tool name. The aggregator validates
+/// both the raw tool name and this joined name against the MCP name charset
+/// (`[A-Za-z0-9_.-]`, 1–128 bytes), so an invalid upstream label or an overlong
+/// join is dropped rather than advertised; routing is a table lookup (never a
+/// re-parse of this string), and the aggregator dedupes on the joined string
+/// itself, refusing a tool name that would reach into a configured sibling
+/// upstream's `<name>__` namespace.
 pub fn namespaced(upstream: &str, tool: &str) -> String {
     format!("{upstream}__{tool}")
 }

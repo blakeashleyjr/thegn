@@ -104,13 +104,12 @@ Recipes:
   fixtures set `[git] auto_fetch = false` so initial per-worktree remote
   discovery stays outside the measurement window. Fixed resource ceilings
   apply to every non-debug procfs run; the CPU ceiling applies to non-debug
-  idle runs. The daemon thread-growth window starts after its thread count has
-  stayed constant for five one-second samples, so lazy Tokio worker creation
-  from initial pane traffic is treated as warm-up; ongoing growth remains gated.
-  In `soak-daemon`, the growth gate measures only the daemon and defaults to the
-  online CPU count, because its Tokio worker pool can add workers lazily up to
-  that parallelism. Other scenarios retain the fixed host thread-growth
-  ceiling. `claim-run.sh` records each stage's exit status in `manifest.json`
+  idle runs. Thread baselines use five equal one-second readings from the
+  platform's native reader, bounded to 20 seconds. In `soak-daemon`, growth
+  gates daemon threads only and defaults to online CPU count; host growth is
+  excluded while the absolute thread high-water ceiling applies to both
+  processes. Thread peaks are sampled in-window and RSS includes both boundary
+  readings and positive in-window samples. `claim-run.sh` records each stage's exit status in `manifest.json`
   and `summary.md`, including ceiling failures that do not abort data collection.
   Cleanup signals a process group only while its tracked launcher is still a
   child of the harness, and only for groups registered by the harness; it does

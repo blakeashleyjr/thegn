@@ -351,6 +351,22 @@ pub(crate) const REGISTRY: &[TopicSpec] = &[
         time_driven: false,
         user_level: true,
     },
+    // Plugin counters and status-bar segments, read from the runtime's
+    // published snapshot. Poked by `view_plugins`' watch of the run directory,
+    // and rebuilt on a slow timer while subscribed so a runtime that died is
+    // noticed. Segment text is whatever a plugin chose to show (an unread
+    // count, an account name): user-level.
+    TopicSpec {
+        kind: "plugins",
+        pacing: Pacing {
+            debounce: Duration::from_millis(100),
+            min_interval: Duration::from_secs(1),
+            max_wait: Duration::from_secs(5),
+        },
+        feed: None,
+        time_driven: true,
+        user_level: true,
+    },
 ];
 
 pub(crate) fn spec_for(topic: &TopicId) -> Option<&'static TopicSpec> {
@@ -1952,6 +1968,7 @@ pub(crate) fn features() -> Vec<String> {
         FEATURE_CALENDAR_V1.to_owned(),
         thegn_core::view::FEATURE_PIPELINE_V1.to_owned(),
         thegn_core::view::FEATURE_SHARES_V1.to_owned(),
+        thegn_core::view::FEATURE_PLUGINS_V1.to_owned(),
         FEATURE_OBSERVER_READONLY.to_owned(),
         "input-ack.v1".to_owned(),
         "idempotency.v1".to_owned(),
@@ -2105,6 +2122,7 @@ impl TopicBuilder for ServiceBuilder {
                     super::view_db_watch::ensure_watching(&svc).await;
                     super::view_shares::build(&svc).await
                 }
+                TopicId::Plugins => super::view_plugins::build(&svc).await,
                 TopicId::Panel(path) => build_panel(&svc, path, PanelSection::Git).await,
                 TopicId::PanelSection { section, .. } => {
                     let Some(path) = svc.views.inner.worktree_path(topic) else {
@@ -2135,6 +2153,7 @@ impl TopicBuilder for ServiceBuilder {
             // Pipeline and shares have no clock: they are poked by writes
             // (`view_db_watch`), never by a timer.
             TopicId::Pipeline | TopicId::Shares => None,
+            TopicId::Plugins => Some(super::view_plugins::LIVENESS_REFRESH),
             TopicId::PanelSection {
                 section: PanelSection::Pr,
                 ..

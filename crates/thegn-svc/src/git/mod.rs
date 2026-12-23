@@ -502,6 +502,7 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     /// Counts relative to an explicitly selected base, including detached
     /// HEADs. The pair is `(ahead, behind)`.
     fn ahead_behind_from_base(&self, loc: &GitLoc, base: &str) -> Result<(usize, usize)> {
+        let base = op::revision(base)?;
         let output = loc.git_text(&[
             "rev-list",
             "--left-right",
@@ -714,7 +715,8 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
             "--",
             path,
         ];
-        let out = match run(loc, &args) {
+        let literal = [("GIT_LITERAL_PATHSPECS", "1")];
+        let out = match run_with_env(loc, &literal, &args) {
             Ok(out) => return Ok(parse_unified_hunks(&out, max_lines)),
             Err(diff_error) if base == "HEAD" => {
                 // Only probe for an unborn HEAD after the ordinary diff fails;
@@ -732,7 +734,7 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
                     "--",
                     path,
                 ];
-                run(loc, &unborn_args)?
+                run_with_env(loc, &literal, &unborn_args)?
             }
             Err(diff_error) => return Err(diff_error),
         };
@@ -954,7 +956,7 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
         if let Some(p) = path {
             args.extend(["--", p]);
         }
-        run(loc, &args)
+        run_with_env(loc, &[("GIT_LITERAL_PATHSPECS", "1")], &args)
     }
 
     /// Full commit metadata and first-parent diff for the read-only detail region.
@@ -1003,13 +1005,18 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     /// the cross-process mutation lock and skip the 60s read-timeout SIGKILL that
     /// would leave a stale `index.lock` — matching `StageOps::stage_all`.
     fn stage(&self, loc: &GitLoc, path: &str) -> Result<()> {
-        run_w(loc, &[], &["add", "--", path]).map(|_| ())
+        run_w(loc, &[("GIT_LITERAL_PATHSPECS", "1")], &["add", "--", path]).map(|_| ())
     }
 
     /// Unstage one path (`git reset -q HEAD -- <path>` — works on every git).
     /// Routed through the write runner for the same reason as `stage`.
     fn unstage(&self, loc: &GitLoc, path: &str) -> Result<()> {
-        run_w(loc, &[], &["reset", "-q", "HEAD", "--", path]).map(|_| ())
+        run_w(
+            loc,
+            &[("GIT_LITERAL_PATHSPECS", "1")],
+            &["reset", "-q", "HEAD", "--", path],
+        )
+        .map(|_| ())
     }
 }
 
@@ -1122,8 +1129,7 @@ pub(super) fn run_with_env(loc: &GitLoc, envs: &[(&str, &str)], args: &[&str]) -
         return run_bridge(&b, loc, args, &envs, true);
     }
     let guarded_args = read_argv(loc, args);
-    let mut command = loc.git_command(&guarded_args);
-    command.envs(envs.iter().copied());
+    let command = loc.git_command_env(envs, &guarded_args);
     let out = output_bounded(command, args).with_context(|| format!("git {}", args.join(" ")))?;
     if !out.status.success() {
         anyhow::bail!(
@@ -1175,14 +1181,33 @@ pub(super) fn run_text_strict(loc: &GitLoc, args: &[&str]) -> Result<String> {
 /// bridge when one is connected, so these no longer pay a per-op `sprite exec` /
 /// `ssh` process spawn — the bridge's `exec` already carries the exit code.
 fn run_status(loc: &GitLoc, args: &[&str]) -> Result<(i32, String)> {
+    run_status_with_env(loc, &[], args)
+}
+
+/// Like `run_status`, but adds explicit environment entries to both the bridge
+/// and CLI command paths so the override reaches the actual git process.
+fn run_status_with_env(
+    loc: &GitLoc,
+    envs: &[(&str, &str)],
+    args: &[&str],
+) -> Result<(i32, String)> {
     if let Some(b) = crate::bridge::for_loc(loc) {
         let argv = bridge_git_argv(loc, args);
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let r = b.exec_read(&refs, None, &[])?; // read: no-upstream/absent-ref probes
+        let envs: Vec<(String, String)> = envs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect();
+        let r = b.exec_read(&refs, None, &envs)?; // read: no-upstream/absent-ref probes
         return Ok((r.exit, decode_strict(r.stdout_bytes()?, args)?));
     }
     let guarded_args = read_argv(loc, args);
-    let out = output_bounded(loc.git_command(&guarded_args), args)
+    let command = if envs.is_empty() {
+        loc.git_command(&guarded_args)
+    } else {
+        loc.git_command_env(envs, &guarded_args)
+    };
+    let out = output_bounded(command, args)
         .with_context(|| format!("git {}", args.join(" ")))?;
     Ok((
         out.status.code().unwrap_or(-1),
@@ -1291,14 +1316,15 @@ fn probe_file(path: &Path) -> Result<bool> {
 }
 
 /// Run an in-process (gix) read under the same budget as the CLI reads
-/// ([`git_read_timeout`]). `f` gets a cooperative interrupt flag that the shared
+/// (`git_read_timeout`). `f` gets a cooperative interrupt flag that the shared
 /// watchdog raises when the deadline passes. A read that honours the flag
 /// returns promptly so the shared scan-pool slot is released and the row
-/// degrades to last-known. `None` disables the deadline.
+/// degrades to last-known. `None` disables the deadline. A read that asks for a
+/// deadline fails rather than running unbounded when the watchdog cannot be armed.
 fn with_read_deadline<T>(
     timeout: Option<std::time::Duration>,
-    f: impl FnOnce(&std::sync::Arc<std::sync::atomic::AtomicBool>) -> T,
-) -> T {
+    f: impl FnOnce(&std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<T>,
+) -> Result<T> {
     read_budget::with_read_deadline(timeout, f)
 }
 
@@ -2230,17 +2256,18 @@ fn should_reprobe_base(cached_age: Option<std::time::Duration>, ttl: std::time::
 /// not checked out locally. `None` means "no base resolvable" — the caller skips
 /// the diff and reports no badge.
 fn base_from_probe(origin_head: Option<&str>, has_local: impl Fn(&str) -> bool) -> Option<String> {
+    // A repository can name a branch starting with `-` (via a hand-edited
+    // symref or an unpacked ref), so validate the resolved base before any
+    // consumer can place it in git argv.
     if let Some(r) = origin_head.map(str::trim).filter(|s| !s.is_empty()) {
         let local = r.strip_prefix("origin/").unwrap_or(r);
-        return Some(if has_local(local) {
-            local.to_string()
-        } else {
-            r.to_string()
-        });
+        let selected = if has_local(local) { local } else { r };
+        return op::revision(selected).ok().map(str::to_string);
     }
     ["main", "master"]
         .into_iter()
         .find(|b| has_local(b))
+        .and_then(|b| op::revision(b).ok())
         .map(str::to_string)
 }
 
@@ -4347,6 +4374,33 @@ mod tests {
         assert!(noprefix_at < diff_at, "-c must precede the subcommand");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn run_with_env_reaches_a_remote_git_process() {
+        let repo = testutil::TestRepo::new("remote-env-passthrough");
+        repo.commit_file("a*.txt", "one", "literal file");
+        repo.commit_file("ab.txt", "two", "sibling file");
+        // A transport that drops the client process environment, like ssh:
+        // the extra env must be carried in the remote command, not set on the
+        // local ssh/provider process.
+        let loc = GitLoc::provider(
+            vec![
+                "sh".into(),
+                "-c".into(),
+                "unset GIT_LITERAL_PATHSPECS; exec \"$@\"".into(),
+                "sh".into(),
+            ],
+            repo.dir.to_string_lossy().into_owned(),
+        );
+        let out = super::run_with_env(
+            &loc,
+            &[("GIT_LITERAL_PATHSPECS", "1")],
+            &["ls-files", "--", "a*.txt"],
+        )
+        .unwrap();
+        assert_eq!(out.trim(), "a*.txt");
+    }
+
     #[test]
     fn parse_status_porcelain_plain_rows() {
         // `-z` uses NUL terminators, XY flags in the first two columns, a space,
@@ -5371,6 +5425,47 @@ mod tests {
         // a ref named "".
         assert_eq!(base_from_probe(Some(""), |_| false), None);
         assert_eq!(base_from_probe(Some("  \n"), |_| false), None);
+    }
+
+    #[test]
+    fn base_from_probe_refuses_an_option_shaped_branch() {
+        assert_eq!(base_from_probe(Some("--output=pwned"), |_| true), None);
+        assert_eq!(
+            base_from_probe(Some("origin/--output=pwned"), |b| b == "--output=pwned"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn glyph_reads_never_passes_an_option_shaped_base_to_git() {
+        let repo = testutil::TestRepo::new("glyph-base-option");
+        repo.commit_file("a.txt", "1", "initial");
+        let sha = repo.out(&["rev-parse", "HEAD"]);
+        std::fs::write(
+            repo.dir.join(".git/refs/heads/--output=pwned"),
+            format!("{sha}\n"),
+        )
+        .unwrap();
+        let origin = repo.dir.join(".git/refs/remotes/origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::write(origin.join("HEAD"), "ref: refs/heads/--output=pwned\n").unwrap();
+        assert_eq!(
+            repo.out(&[
+                "symbolic-ref",
+                "--quiet",
+                "--short",
+                "refs/remotes/origin/HEAD"
+            ]),
+            "--output=pwned"
+        );
+
+        let reads = CliGit.glyph_reads(&repo.loc());
+        assert!(matches!(&reads.branch_diff, Ok(None)), "{:?}", reads.branch_diff);
+        assert!(
+            !repo.dir.join("pwned...HEAD").exists(),
+            "the option-shaped base must not reach git diff"
+        );
     }
 
     #[test]
@@ -6844,6 +6939,96 @@ mod tests {
         assert_eq!(hunks.len(), 1);
         assert!(hunks[0].lines.iter().any(|(o, t)| *o == '+' && t == "two"));
         let _ = std::fs::remove_dir_all(&base); // best-effort: test tmp cleanup
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_treats_a_path_as_literal_not_a_pathspec() {
+        let repo = testutil::TestRepo::new("stage-literal-pathspec");
+        repo.commit_file("a*.txt", "one", "literal file");
+        repo.commit_file("ab.txt", "two", "sibling file");
+        std::fs::write(repo.dir.join("a*.txt"), "changed").unwrap();
+        std::fs::write(repo.dir.join("ab.txt"), "changed").unwrap();
+
+        CliGit.stage(&repo.loc(), "a*.txt").unwrap();
+        let status = CliGit.status(&repo.loc()).unwrap();
+        assert!(
+            status
+                .iter()
+                .any(|f| f.path == "a*.txt" && f.staged == 'M' && f.unstaged == ' '),
+            "{status:?}"
+        );
+        assert!(
+            status
+                .iter()
+                .any(|f| f.path == "ab.txt" && f.staged == ' ' && f.unstaged == 'M'),
+            "the literal path must not stage its wildcard sibling: {status:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unstage_treats_a_path_as_literal_not_a_pathspec() {
+        let repo = testutil::TestRepo::new("unstage-literal-pathspec");
+        repo.commit_file("a*.txt", "one", "literal file");
+        repo.commit_file("ab.txt", "two", "sibling file");
+        std::fs::write(repo.dir.join("a*.txt"), "changed").unwrap();
+        std::fs::write(repo.dir.join("ab.txt"), "changed").unwrap();
+        testutil::git_in(&repo.dir, &["add", "a*.txt", "ab.txt"]);
+
+        CliGit.unstage(&repo.loc(), "a*.txt").unwrap();
+        let status = CliGit.status(&repo.loc()).unwrap();
+        assert!(
+            status
+                .iter()
+                .any(|f| f.path == "a*.txt" && f.staged == ' ' && f.unstaged == 'M'),
+            "{status:?}"
+        );
+        assert!(
+            status
+                .iter()
+                .any(|f| f.path == "ab.txt" && f.staged == 'M' && f.unstaged == ' '),
+            "the literal path must not unstage its wildcard sibling: {status:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_path_diffs_treat_the_path_as_literal() {
+        let repo = testutil::TestRepo::new("diff-literal-pathspec");
+        std::fs::write(repo.dir.join("a*.txt"), "one").unwrap();
+        std::fs::write(repo.dir.join("ab.txt"), "two").unwrap();
+        testutil::git_in(&repo.dir, &["add", "a*.txt", "ab.txt"]);
+        testutil::git_in(&repo.dir, &["commit", "-q", "-m", "add both"]);
+        let sha = repo.out(&["rev-parse", "HEAD"]);
+
+        let diff = CliGit
+            .commit_diff(&repo.loc(), &sha, Some("a*.txt"))
+            .unwrap();
+        assert!(diff.contains("a*.txt"), "{diff}");
+        assert!(
+            !diff.contains("ab.txt"),
+            "the literal path must not include its wildcard sibling: {diff}"
+        );
+
+        std::fs::write(repo.dir.join("a*.txt"), "one changed").unwrap();
+        std::fs::write(repo.dir.join("ab.txt"), "two changed").unwrap();
+        let hunks = CliGit.diff_hunks(&repo.loc(), "HEAD", "a*.txt", 32).unwrap();
+        assert_eq!(hunks.len(), 1, "only the literal file may be diffed");
+    }
+
+    #[test]
+    fn ahead_behind_from_base_rejects_an_option_shaped_base() {
+        let repo = testutil::TestRepo::new("ahead-base-option");
+        repo.commit_file("a.txt", "1", "initial");
+        let error = CliGit
+            .ahead_behind_from_base(&repo.loc(), "--output=pwned")
+            .unwrap_err();
+        assert!(error.to_string().contains("revision"), "{error:#}");
+        assert!(
+            !repo.dir.join("pwned...HEAD").exists(),
+            "the option-shaped base must be rejected before spawning git"
+        );
     }
 
     #[test]

@@ -43,6 +43,40 @@ A pane SHALL support a stream transport whose bytes come from a provider exec se
 - **THEN** the shell changes to that exact directory before running the shell
   command, without interpreting the workdir as shell syntax
 
+### Requirement: The provider pane route is decided off the UI loop
+
+Opening a pane in a worktree with a provider env SHALL decide its route (SSH
+over the provider proxy, native provider exec, a plain shell after an account
+read refusal, or the resolved launch spec) on the spec worker, beside the
+launch specs. The compositor loop MUST only schedule the decision it receives:
+it SHALL NOT open the state database, wait on the keyring, or generate a
+managed SSH key to open a pane. Each spec batch carries its own decision, so a
+route is never reused from an earlier batch.
+
+#### Scenario: The state database is contended while a pane opens
+
+- **WHEN** a spec batch for a provider-configured worktree reaches the loop
+- **THEN** the loop spawns its panes without opening the state database
+
+#### Scenario: The provider credential is missing
+
+- **WHEN** the selected provider env has no usable token and its failover
+  policy requires a halt
+- **THEN** the worker returns the existing sandbox halt and no pane opens
+
+#### Scenario: A permitted launch cannot build a native provider route
+
+- **WHEN** the resolved launch spec is permitted but native provider exec is
+  unavailable for another reason
+- **THEN** the worker carries the resolved launch-spec route to the loop
+
+#### Scenario: The sandbox binding changes between pane batches
+
+- **WHEN** a worktree is bound to a different sandbox before the later batch's
+  route is resolved
+- **THEN** that batch's decision names the newly bound sandbox, and a session
+  persisted for the previous sandbox is not attached
+
 ### Requirement: A per-env exec mode selects native vs CLI
 
 An env's provider config SHALL accept an `exec` mode of `auto`, `api`, or `cli` defaulting to `auto`, where `auto` uses native exec when the provider supports it (else the CLI), `api` forces native exec, and `cli` always uses the vendor CLI bridge.

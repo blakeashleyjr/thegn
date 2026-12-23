@@ -52,10 +52,16 @@ provider) appear in the panel's **system → environments** section — `↵`
 token (the outcome pops as a toast and is logged), `n` opens the add
 wizard (on the stable channel it offers `local`, `ssh`, `sprites` and `vercel`;
 the other kinds appear on the dev channel), and `x`
-removes it after a confirm (removal also attempts to forget the stored token;
-if the keyring or secrets file refuses or times out, a toast says the token may
-remain and shows a quoted retry command such as
-`thegn secret rm -- 'team dev'`; backend details are in System ▸ Logs). The
+removes it after a confirm. Removal deletes the global `[env.<name>]` table
+and forgets its stored token only when the removed table's `api_key_env`
+names a credential thegn created for this env and no surviving config field
+still references the same account (including keyring/file aliases). Tokens
+read from variables, user files or literals, foreign credentials, and shared
+accounts are left in place; an env defined only by a profile overlay has no
+global table, so removal fails and preserves its credential. If the keyring or
+secrets file refuses or times out, a toast says the token may remain and shows
+a quoted retry command such as `thegn secret rm -- 'team dev'`; backend
+details are in System ▸ Logs. The
 selected env expands into labelled rows: placement and provider, health and
 last check, what it is used for (this worktree and its jobs), target, data
 mode, sandbox overlay, failover, and the token state in words (`present` or
@@ -72,9 +78,10 @@ while it is queued, followed by the result, and raising the target stops at
 eight spares for the workspace's environment.
 To fill the pool by hand, run `thegn env pool-fill` (see
 [[cli|the CLI reference]]). A short-lived process (a CLI command or the
-daemon) never refills the pool after a claim: it prints `warm pool for <worktree>
-is one spare short; the thegn TUI refills it, or run: thegn env pool-fill
---worktree <worktree>`. Only the TUI refills in the background. `thegn doctor`
+daemon) never refills the pool after a claim: it prints a hint to run
+`thegn env pool-fill` from the worktree. The hint keeps the command path-free
+so it is safe to paste into the user's shell. Only the TUI refills in the
+background. `thegn doctor`
 shows a `warm pool: N ready, M provisioning` line per provider env (Vercel
 shows `not used for vercel`).
 
@@ -428,7 +435,7 @@ N`, or `not found`; exit 75 when the session is gone). A detached command has
 - **Cost.** `thegn fleet cost` also prices Sprites from the account usage
   API (today, month to date, and an `est.` burn from recent usage at the
   published rates, including sprites this host did not record); an incomplete
-  usage window adds "partial usage window (lower bound)" to that line. It shows a Sprites block with CPU hours and
+  usage window or failed usage read adds "partial usage window (lower bound)" to that line. It shows a Sprites block with CPU hours and
   reserved GB-hours per recorded sprite, read from the Sprites usage API only
   when you run that verb. It is priced only when `[placement.price]` has a
   `sprites` entry; otherwise it is labelled "usage from the Sprites API;
@@ -1042,6 +1049,14 @@ work (git reads, container lifecycle) always uses ssh; the interactive
 pane uses mosh by default, so it survives network changes. `[remote]`
 tunes keepalives, timeouts, and retry backoff for flaky links.
 
+An SSH destination (`[sandbox.remote] host`, `[env.<name>.ssh] host`, and
+the `sandbox.remote.host` of a profile or env) is trimmed before the
+leading-dash and inner-whitespace checks: after trimming it may not start
+with `-` or contain whitespace, and control characters are rejected anywhere.
+Leading and trailing spaces are therefore accepted. Such a value fails
+`thegn config validate` and the config is not loaded, because ssh would read
+a leading-dash value as an option, not a host.
+
 **SSH panes require a persistence transport before launch.** Plain SSH panes
 start only when usable `dtach` is available. Mosh panes start with
 `mosh-server`; if mosh cannot start and the pane falls back to SSH, that
@@ -1065,6 +1080,11 @@ halts and names the fix: install podman or docker there, or set
 to run bare on that host with no sandbox. The halt also offers
 `[h] run on host`, which runs that worktree bare on the ssh host (never on your
 machine) for this session only; nothing is remembered.
+
+For each `[host.*]` SSH host, `thegn doctor` always makes a fresh runtime
+probe even when the earlier persistence probe failed. If a fresh probe
+reports unreachable, the remaining backends are reported as not probed rather
+than as live results.
 
 If the remote host has no `mosh-server`, the pane prints mosh's error and a
 one-line notice saying how to install mosh (or set `transport = "ssh"`), then
@@ -1211,13 +1231,15 @@ restore records SSH custody for the recreated VM. The
 Sprites list follows every page and refuses results over its page or row limit, or an ambiguous
 continuation, rather than treating a partial list as complete. Configured
 provider ids at `env.<name>.provider.id` must be lowercase for Sprites,
-Hetzner, DigitalOcean, Fly and machine0; validation refuses uppercase ids.
+Hetzner, DigitalOcean, Fly, machine0 and Vercel; validation refuses uppercase ids.
 
 Machine0 `provision_flake` accepts an absolute local flake path or a pinned
 `github:`, `gitlab:`, or `sourcehut:` ref with a 40- or 64-digit hexadecimal
-revision. Relative paths, mutable branches and tags, and other remote ref forms
-are refused before upload or activation. Local paths are canonicalized before
-the flake tree is collected.
+revision. Relative paths, mutable branches and tags, other remote ref forms,
+and an explicit empty or whitespace-only output attribute after `#` on a local
+or remote ref are refused before upload or activation. A completely empty
+`provision_flake` skips provisioning. Local paths are canonicalized before the
+flake tree is collected.
 
 VPS and machine0 sandboxes pin their SSH host key on first contact with
 `accept-new` in a per-instance file under `$XDG_STATE_HOME/thegn/vps/known_hosts.d/`, moved once
@@ -1280,12 +1302,18 @@ An SSH `sync` projection pulls the remote tree on its initial mount and pushes
 local changes on refresh and close. A later mount refuses to pull into an
 existing working copy because the projection has no durable baseline to tell
 unchanged cached files from local edits, and an open pane could save during a
-transfer. The error lists the paths it found and leaves both trees untouched.
-Keep the working copy and resolve or copy its files manually before retrying.
+transfer. The error lists the local paths it found, bounded and with terminal
+controls neutralized, and leaves both trees untouched. Keep the working copy
+and resolve or copy its files manually before retrying. A refresh or close push
+also refuses a working copy that is missing, a symlink, or not owned by you.
 
-SSHFS mount and unmount, and the rsync transfers used by `data = "sync"`, have
-deadlines and bounded error output. A transport is refused on platforms where
-thegn cannot terminate its whole process tree safely.
+SSHFS mount and unmount, and the rsync transfers used by `data = "sync"`, reject
+a destination that is not a `[user@]host` name, or whose user or host begins
+with `-` or contains whitespace, control characters, path or operand
+separators, before any mountpoint or manifest side effect; valid IPv6 literals
+are accepted bare or bracketed. They have deadlines and bounded,
+terminal-control-neutralized error output. A transport is refused on platforms
+where thegn cannot terminate its whole process tree safely.
 
 SSHFS and sync projections use separate local working copies for differently
 named environments, even when those environments target the same SSH host and

@@ -150,7 +150,8 @@ rows only: files on disk, git worktrees and branches are never touched.
 The dry run lists every project it would forget and keep, with what goes for
 each: worktree rows, tab groups, pins, queue entries and similar. `--apply`
 first writes a backup to `forget-backup-<UTC time>/thegn.db` in the state dir
-and prints its path; copy it back over `thegn.db` (instance stopped) to undo.
+(owner-private `0600` file inside a `0700` directory) and prints its path; copy
+it back over `thegn.db` (instance stopped) to undo.
 Unfinished agent dispatches and autopilot runs are marked abandoned or stopped
 rather than deleted, so their history stays. Repo trust decisions are kept, so
 they follow the repo to whichever instance opens it. A `--keep` path that

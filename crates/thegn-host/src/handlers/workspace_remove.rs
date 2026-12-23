@@ -100,7 +100,7 @@ pub(crate) fn spawn_delete_workspace_dirs(
 /// loop's switch path.
 ///
 /// The destructive disk-removal is dispatched to a background thread (see
-/// [`spawn_delete_workspace_dirs`]) so the compositor never blocks on git/ssh/fs.
+/// `spawn_delete_workspace_dirs`) so the compositor never blocks on git/ssh/fs.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn remove_workspace(
     session: &mut crate::session::Session,
@@ -181,7 +181,7 @@ pub(crate) fn remove_workspace(
 }
 
 /// After removing the *active* workspace, empty the session. The caller lands
-/// on the next workspace via [`landing_after_removal`] and the loop's switch
+/// on the next workspace via `landing_after_removal` and the loop's switch
 /// path (warm from the resident pool, otherwise cold on the DB writer), never
 /// through a synchronous switch here.
 pub(crate) fn land_after_workspace_removed(session: &mut crate::session::Session) {
@@ -192,7 +192,7 @@ pub(crate) fn land_after_workspace_removed(session: &mut crate::session::Session
 
 /// Pick the first remaining workspace for the caller's normal switch path.
 /// `workspaces` is `model.sidebar_workspaces` after
-/// [`forget_workspace_in_model`] has removed the deleted workspace, in display
+/// `forget_workspace_in_model` has removed the deleted workspace, in display
 /// order.
 pub(crate) fn landing_after_removal(
     was_active: bool,
@@ -208,6 +208,27 @@ pub(crate) fn landing_after_removal(
         .map(|(_, _, _, repo_path)| repo_path)
         .find(|repo_path| !repo_path.is_empty() && repo_path.as_str() != removed_repo)
         .cloned()
+}
+
+/// Route removal to the focused sidebar project when the sidebar owns focus.
+/// `None` leaves the caller free to use the active project path; `Some(Err)`
+/// means the focused row is not a removable project and must not fall through.
+pub(crate) fn focused_sidebar_project_removal(
+    sb: &crate::handlers::sidebar_persist::SidebarState,
+    model: &FrameModel,
+) -> Option<Result<crate::handlers::sidebar_keys::SidebarOutcome, ()>> {
+    sb.focused
+        .then(|| sb.selected_project_removal(model).ok_or(()))
+}
+
+/// Whether closing the last worktree should end the loop. Removing the active
+/// project clears `session.id`, leaving the splash visible while a landing
+/// switch loads or while no projects remain.
+pub(crate) fn session_closed_last_worktree(
+    session: &crate::session::Session,
+    pending_switch: &crate::workspace_switch_prep::PendingSwitch,
+) -> bool {
+    session.worktrees.is_empty() && !session.id.is_empty() && !pending_switch.in_flight()
 }
 
 /// The status line after a workspace removal. Non-destructive (`keep_files`)
@@ -233,7 +254,7 @@ pub(crate) fn workspace_removed_status(
     }
 }
 
-/// Engine for [`remove_workspace`], split from the process-global `Db::open()`
+/// Engine for `remove_workspace`, split from the process-global `Db::open()`
 /// so tests can inject an isolated DB. Closes the workspace's live groups
 /// (always, reaping their panes) and — when a `db` is present — prunes every DB
 /// trace and persists the trimmed layout. Non-destructive: never touches the
@@ -326,6 +347,14 @@ pub(crate) fn remove_workspace_in_memory(
         })
         .collect();
     targets.sort_unstable_by(|a, b| b.cmp(a));
+    // Each close goes through `switch_to` + `close_active_group`, which moves
+    // `session.active`. Remember the focused group when it survives so
+    // removing another workspace does not shift focus onto an unrelated
+    // group (the same rule `worktree_delete::remove_group` applies).
+    let prior = session
+        .active_group()
+        .filter(|group| crate::sidebar::split_tab(&group.name).is_none_or(|(repo, _)| repo != slug))
+        .map(|group| group.name.clone());
     for gi in targets {
         if gi >= session.worktrees.len() {
             continue;
@@ -347,6 +376,11 @@ pub(crate) fn remove_workspace_in_memory(
         if !dir.is_empty() {
             crate::drawer_state::request_worktree_eviction(Path::new(&dir));
         }
+    }
+    if let Some(name) = prior
+        && let Some(idx) = session.worktrees.iter().position(|g| g.name == name)
+    {
+        session.switch_to(idx);
     }
 }
 
@@ -438,7 +472,7 @@ pub(crate) fn clear_sidebar_segment(prefix: &str, name: &str) {
 /// Drop a just-removed workspace (and the registered-worktree rows its
 /// empty-live-groups branch would re-render) from the cached sidebar lists that
 /// `refresh_tab_model` rebuilds from. Without this the row lingers until the
-/// next full hydration re-reads the DB, so [`remove_workspace`] appears to do
+/// next full hydration re-reads the DB, so `remove_workspace` appears to do
 /// nothing. Kept as a free fn so the prune is exercised by the same code the
 /// event loop runs, not a copy.
 pub(crate) fn forget_workspace_in_model(model: &mut FrameModel, slug: &str, repo_path: &str) {
@@ -668,6 +702,35 @@ mod tests {
         assert!(runtime.pool.contains_key(&keys[0]), "app drawer survives");
         assert!(!runtime.pool.contains_key(&keys[1]), "lib/home evicted");
         assert!(!runtime.pool.contains_key(&keys[2]), "lib/feat evicted");
+    }
+
+    /// HUNT2-bug-host-80: closing another workspace's groups walked
+    /// `session.active` through each removed index, so focus landed on an
+    /// unrelated surviving group instead of the one the user was in.
+    #[test]
+    fn workspace_removal_in_memory_keeps_focus_on_a_surviving_group() {
+        let mut session = Session {
+            id: "/tmp/repo-app".into(),
+            worktrees: vec![
+                WorktreeGroup::new("lib/home", GroupKind::Home, "/tmp/focus-lib"),
+                WorktreeGroup::new("lib/feat", GroupKind::Branch, "/tmp/focus-lib-feat"),
+                WorktreeGroup::new("app/home", GroupKind::Home, "/tmp/focus-app"),
+                WorktreeGroup::new("app/feat", GroupKind::Branch, "/tmp/focus-app-feat"),
+            ],
+            active: 3,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel::<PaneEvent>(PANE_EVENT_CHANNEL_CAPACITY);
+        let mut panes = Panes::new(tx);
+
+        remove_workspace_in_memory(&mut session, &mut panes, "lib", None);
+
+        let names: Vec<&str> = session.worktrees.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, vec!["app/home", "app/feat"]);
+        assert_eq!(
+            session.active_group().map(|g| g.name.as_str()),
+            Some("app/feat"),
+            "focus stays on the group the user was in"
+        );
     }
 
     #[test]
@@ -936,5 +999,61 @@ mod tests {
             "the workspace's pins go, its sibling's survive"
         );
         crate::client_prefs::reset_for_test();
+    }
+    #[test]
+    fn focused_project_removal_refusal_does_not_fall_through_to_active_project() {
+        use crate::sidebar::{RowKind, SidebarRow};
+
+        let model = FrameModel {
+            sidebar_workspaces: vec![(
+                "terminals".into(),
+                "terminals".into(),
+                "repo".into(),
+                "/projects/terminals".into(),
+            )],
+            sidebar_rows: vec![
+                SidebarRow::base(RowKind::Workspace, 0, "terminals", "terminals"),
+                SidebarRow::base(RowKind::SectionHeading, 0, "TERMINALS", "terminals"),
+                SidebarRow::base(RowKind::EmptyHint, 1, "No terminals", "terminals"),
+            ],
+            ..Default::default()
+        };
+        for cursor in [1, 2] {
+            let sb = crate::handlers::sidebar_persist::SidebarState {
+                focused: true,
+                cursor,
+                ..Default::default()
+            };
+            assert!(matches!(
+                focused_sidebar_project_removal(&sb, &model),
+                Some(Err(()))
+            ));
+        }
+    }
+
+    #[test]
+    fn removing_the_last_project_does_not_quit() {
+        use crate::workspace_switch_prep::{AfterSwitch, PendingSwitch, SwitchRequestSpec};
+
+        let idle = PendingSwitch::default();
+        let mut loading = PendingSwitch::default();
+        loading.begin(SwitchRequestSpec {
+            target: "/r/next".into(),
+            group: None,
+            after: AfterSwitch::default(),
+        });
+        // Project removal leaves the splash visible with or without a landing
+        // switch.
+        let removed = Session::default();
+        assert!(!session_closed_last_worktree(&removed, &idle));
+        assert!(!session_closed_last_worktree(&removed, &loading));
+
+        // Closing the last worktree inside a live project still ends the loop.
+        let closed = Session {
+            id: "/r/app".into(),
+            ..Default::default()
+        };
+        assert!(session_closed_last_worktree(&closed, &idle));
+        assert!(!session_closed_last_worktree(&closed, &loading));
     }
 }

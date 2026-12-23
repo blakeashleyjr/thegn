@@ -1128,7 +1128,11 @@ pub fn agent_glyph(name: &str, style: AgentGlyphStyle) -> String {
         other => other
             .chars()
             .next()
-            .filter(|c| !c.is_control() && unicode_width::UnicodeWidthChar::width(*c) == Some(1))
+            .filter(|c| {
+                !c.is_control()
+                    && !crate::terminal_text::is_format(*c)
+                    && unicode_width::UnicodeWidthChar::width(*c) == Some(1)
+            })
             .map(|c| c.to_ascii_uppercase().to_string())
             .unwrap_or_else(fallback),
     }

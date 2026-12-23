@@ -128,21 +128,24 @@ impl Db {
     /// Delete every row whose account is not in `keep`. Returns the number
     /// deleted.
     pub fn prune_inbox_states(&self, keep: &[&str]) -> Result<usize> {
-        let tx = self.conn().unchecked_transaction()?;
-        let mut stmt = tx.prepare("SELECT account FROM inbox_account_state")?;
-        let accounts = stmt
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()?;
-        drop(stmt);
-        let mut removed = 0;
-        for account in accounts.iter().filter(|a| !keep.contains(&a.as_str())) {
-            removed += tx.execute(
-                "DELETE FROM inbox_account_state WHERE account = ?1",
-                [account],
-            )?;
-        }
-        tx.commit()?;
-        Ok(removed)
+        // Read and delete in one immediate write transaction: a deferred
+        // read-to-write upgrade under WAL contention fails with
+        // SQLITE_BUSY_SNAPSHOT instead of waiting for the busy handler.
+        self.transaction_immediate(|db| {
+            let accounts = {
+                let mut stmt = db.conn().prepare("SELECT account FROM inbox_account_state")?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<String>>>()?
+            };
+            let mut removed = 0;
+            for account in accounts.iter().filter(|a| !keep.contains(&a.as_str())) {
+                removed += db.conn().execute(
+                    "DELETE FROM inbox_account_state WHERE account = ?1",
+                    [account],
+                )?;
+            }
+            Ok(removed)
+        })
     }
 }
 
@@ -250,6 +253,48 @@ mod tests {
         assert_eq!(names, ["mid"]);
         assert_eq!(db.prune_inbox_states(&["mid"]).unwrap(), 0);
         assert_eq!(db.prune_inbox_states(&[]).unwrap(), 1);
+        assert!(db.inbox_states().unwrap().is_empty());
+    }
+
+    #[test]
+    fn prune_avoids_wal_read_to_write_upgrade_under_contention() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inbox.db");
+        let mut db = Db::open_at(&path).unwrap();
+        let writer = Db::open_at(&path).unwrap();
+        db.put_inbox_state(&state("old")).unwrap();
+        writer.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer.put_inbox_state(&state("committed")).unwrap();
+
+        // The handler signals only when prune actually contests the writer's
+        // lock, so the writer commits exactly when the transaction needs it.
+        static BUSY_SEEN: AtomicBool = AtomicBool::new(false);
+        BUSY_SEEN.store(false, Ordering::Release);
+        fn note_busy(_: i32) -> bool {
+            BUSY_SEEN.store(true, Ordering::Release);
+            true
+        }
+        db.conn_mut().busy_handler(Some(note_busy)).unwrap();
+
+        let prune = std::thread::spawn(move || {
+            let result = db.prune_inbox_states(&["kept"]);
+            (result, db)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !BUSY_SEEN.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let contention_seen = BUSY_SEEN.load(Ordering::Acquire);
+        writer.conn().execute_batch("COMMIT").unwrap();
+        let (result, db) = prune.join().expect("prune worker must not panic");
+        assert!(
+            contention_seen,
+            "prune never contested the write lock before reading accounts"
+        );
+        assert_eq!(result.unwrap(), 2);
         assert!(db.inbox_states().unwrap().is_empty());
     }
 }

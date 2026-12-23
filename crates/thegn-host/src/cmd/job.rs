@@ -281,6 +281,32 @@ fn head_commit(worktree: &std::path::Path) -> Result<String> {
     Ok(commit)
 }
 
+/// The env `job run` submits to: a non-blank `--runner`, else the project's
+/// effective choice (its binding, or the global key when it has none).
+///
+/// The choice already folds in the global key, so nothing here falls back to
+/// it again. That matters for a refused (ambiguous) project block, which
+/// selects no runner: reading `[jobs] runner` afterwards would run the job on
+/// the global runner while `thegn job route` reports the project as refused.
+fn requested_runner(
+    flag: Option<&str>,
+    choice: &thegn_core::config::RunnerChoice,
+) -> Result<String> {
+    if let Some(name) = flag.map(str::trim).filter(|name| !name.is_empty()) {
+        return Ok(name.to_owned());
+    }
+    if let thegn_core::config::RunnerSource::Refused(_) = choice.source {
+        bail!(
+            "{}. Fix the project block, or name the runner with --runner <env>",
+            choice.reason()
+        );
+    }
+    if choice.env.is_empty() {
+        return Err(selected_runner::RunnerError::NotSelected.into());
+    }
+    Ok(choice.env.clone())
+}
+
 pub(crate) fn run_recipe(cfg: &Config, args: &RunArgs) -> Result<()> {
     refuse_recursion(selected_job::inside_selected_job())?;
     let worktree = super::resolve_worktree(None);
@@ -292,11 +318,8 @@ pub(crate) fn run_recipe(cfg: &Config, args: &RunArgs) -> Result<()> {
     })?;
     // `--runner` wins, then this project's binding, then the global key.
     let choice = cfg.repo_job_runner(&repo_root);
-    let requested = args
-        .runner
-        .clone()
-        .or_else(|| (!choice.env.is_empty()).then(|| choice.env.clone()));
-    let env_name = selected_runner::select_env(cfg, requested.as_deref())?;
+    let requested = requested_runner(args.runner.as_deref(), &choice)?;
+    let env_name = selected_runner::select_env(cfg, Some(requested.as_str()))?;
     refuse_agent_only_runner(cfg, env_name)?;
     let project = selected_runner::project_key(&repo_root).ok_or_else(|| {
         anyhow!(
