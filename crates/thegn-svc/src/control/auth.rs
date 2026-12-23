@@ -226,8 +226,8 @@ pub fn implicit_local_admin(
 /// Strip the `Bearer` auth scheme from an `Authorization` value and return the
 /// trimmed credential. The scheme is matched case-insensitively (RFC 9110
 /// §11.1: auth schemes are case-insensitive), so `bearer <t>` and
-/// `BEARER <t>` are accepted like `Bearer <t>`. Shared by the HTTP and gRPC
-/// adapters so both transports parse the header identically.
+/// `BEARER <t>` are accepted like `Bearer <t>`. Shared by the HTTP adapters
+/// so every route parses the header identically.
 pub fn strip_bearer_scheme(value: &str) -> Option<&str> {
     const SCHEME: &str = "bearer";
     let scheme = value.get(..SCHEME.len())?;
@@ -1098,6 +1098,9 @@ pub(super) mod tests {
         }
         fn bind_pairing_peer(&self, pairing_id: &str, peer: &str) -> anyhow::Result<bool> {
             self.0.bind_pairing_peer(pairing_id, peer)
+        }
+        fn has_live_bound_peer(&self, peer: &str, now_ms: i64) -> anyhow::Result<bool> {
+            self.0.has_live_bound_peer(peer, now_ms)
         }
         fn pending_pairing(
             &self,

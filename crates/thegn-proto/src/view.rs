@@ -926,6 +926,16 @@ pub struct UsageWindowView {
     pub resets_at: Option<i64>,
     /// The window's own length in minutes, when the provider states it.
     pub window_minutes: Option<u32>,
+    /// Provider-declared scope; absent in snapshots written before this field.
+    pub scope: Option<UsageWindowScopeView>,
+}
+
+/// Whether a usage window applies to every model or a scoped model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageWindowScopeView {
+    General,
+    ModelScoped,
 }
 
 /// Whether an account's usage is known. Unknown values from a newer daemon read

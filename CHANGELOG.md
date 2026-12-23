@@ -11,6 +11,7 @@ All notable changes to **thegn** are documented here. The format follows
 
 - `model_credentials = "none"` set explicitly on a Fly, VPS, machine0, Daytona or custom provider env now withholds host model API keys and agent logins. Before, it was ignored. Envs that leave the key unset are unchanged.
 
+- The server image now takes ownership of a fresh, root-owned `/data` volume before it drops to uid 1000, so a first `fly deploy` onto a new volume can write its state.
 ## [0.1.0-alpha.183] — 2026-12-19
 
 ### Fixed

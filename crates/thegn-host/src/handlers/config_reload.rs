@@ -480,14 +480,13 @@ mod tests {
             ),
             (
                 ReloadHook::Bars,
-                // `[usage]` is opt-in on main, so the edit that changes
-                // something is turning it on.
-                "[usage]\nenabled = true\n",
+                // Exercise the config change that disables usage gathering.
+                "[usage]\nenabled = false\n",
                 |fx, out, _, _| {
                     // The badge and the panel section follow `[usage]` at once;
                     // the gather itself is the service's (`view_feed` drops the
                     // topic when the widget is off).
-                    out.bars_dirty && fx.model.usage_cfg.enabled
+                    out.bars_dirty && !fx.model.usage_cfg.enabled
                 },
             ),
             (
@@ -688,6 +687,7 @@ mod tests {
         for edit in [
             "[usage]\nallow_network = true\n",
             "[usage]\nprofile_roots = [\"/synthetic/usage-root\"]\n",
+            "[usage]\ncodex_homes = [\"/synthetic/codex-home\"]\n",
             "[[usage.accounts]]\nname = \"synthetic\"\nprovider = \"codex\"\ndir = \"/synthetic/account\"\n",
         ] {
             let old = Config::default();

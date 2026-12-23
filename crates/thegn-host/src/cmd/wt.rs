@@ -176,7 +176,10 @@ pub enum Action {
         /// Allow destroying a provider sandbox when its pull fails or it has uncommitted changes.
         #[arg(long)]
         discard_sandbox: bool,
-        /// Deprecated: same as --yes --discard-sandbox.
+        /// Allow discarding uncommitted and untracked files in the local checkout.
+        #[arg(long)]
+        discard_changes: bool,
+        /// Deprecated: same as --yes --discard-sandbox --discard-changes.
         #[arg(long)]
         force: bool,
     },
@@ -270,19 +273,21 @@ pub fn run_with_config(cfg: &Config, action: Action, config_path: &std::path::Pa
             delete_branch,
             yes,
             discard_sandbox,
+            discard_changes,
             force,
         } => {
             if force {
                 tracing::warn!(message = %rm_force_warning());
             }
-            let (yes, discard_sandbox, legacy_force) =
-                rm_action_policy(yes, discard_sandbox, force);
+            let (yes, discard_sandbox, legacy_force, discard_changes) =
+                rm_action_policy(yes, discard_sandbox, discard_changes, force);
             rm(
                 cfg,
                 &target,
                 delete_branch,
                 yes,
                 discard_sandbox,
+                discard_changes,
                 legacy_force,
             )
         }
@@ -302,16 +307,22 @@ pub fn run_with_config(cfg: &Config, action: Action, config_path: &std::path::Pa
     }
 }
 
-fn rm_action_policy(yes: bool, discard_sandbox: bool, force: bool) -> (bool, bool, bool) {
+fn rm_action_policy(
+    yes: bool,
+    discard_sandbox: bool,
+    discard_changes: bool,
+    force: bool,
+) -> (bool, bool, bool, bool) {
     (
         yes || force,
         discard_sandbox || force,
         force || (yes && discard_sandbox),
+        discard_changes || force,
     )
 }
 
 fn rm_force_warning() -> &'static str {
-    "warning: wt rm --force is deprecated; use --yes --discard-sandbox"
+    "warning: wt rm --force is deprecated; use --yes --discard-sandbox --discard-changes"
 }
 
 /// `wt new` — the TUI wizard's creation pipeline (wizard.rs `run_worker`)
@@ -1703,6 +1714,7 @@ pub(super) fn rm(
     delete_branch: bool,
     yes: bool,
     discard_sandbox: bool,
+    discard_changes: bool,
     legacy_force: bool,
 ) -> Result<()> {
     rm_with(
@@ -1711,6 +1723,7 @@ pub(super) fn rm(
         delete_branch,
         yes,
         discard_sandbox,
+        discard_changes,
         legacy_force,
         true,
     )
@@ -1818,11 +1831,12 @@ fn resolve_rm_matches<'a, 'b>(
 
 /// The control API's `worktrees.remove` (delete leg): the same transaction as
 /// `wt rm --yes`, never prompting and never printing. The caller has already
-/// confirmed; `force` keeps its `wt rm --force` meaning (through
-/// [`rm_action_policy`]: hooks may not block and a bound sandbox is discarded).
+/// confirmed; `force` keeps its `wt rm --force` meaning: hooks may not block,
+/// a bound sandbox is discarded, and local changes are discarded.
 pub(crate) fn rm_for_control(cfg: &Config, target: &str, force: bool) -> Result<()> {
-    let (yes, discard_sandbox, legacy_force) = rm_action_policy(true, false, force);
-    rm_with(cfg, target, false, yes, discard_sandbox, legacy_force, false)
+    let (yes, discard_sandbox, legacy_force, discard_changes) =
+        rm_action_policy(true, false, false, force);
+    rm_with(cfg, target, false, yes, discard_sandbox, discard_changes, legacy_force, false)
 }
 
 /// Resolve `wt rm <target>` to a registered row by path. Rows are checked in
@@ -1860,12 +1874,14 @@ fn find_registered_path_match_with<'a>(
 
 /// `rm` with control over the stdout `removed <path>` line (`wt prune --json`
 /// keeps stdout to a single JSON object).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn rm_with(
     cfg: &Config,
     target: &str,
     mut delete_branch: bool,
     yes: bool,
     discard_sandbox: bool,
+    discard_changes: bool,
     legacy_force: bool,
     announce: bool,
 ) -> Result<()> {
@@ -2100,14 +2116,20 @@ pub(super) fn rm_with(
                 )
             })
             .unwrap_or_default();
+        let local_loss = if discard_changes {
+            "; discard uncommitted and untracked files in the checkout"
+        } else {
+            ""
+        };
         let prompt = format!(
-            "remove worktree {path} (branch {branch}{}){}?",
+            "remove worktree {path} (branch {branch}{}){}{}?",
             if delete_branch {
                 ", branch deleted"
             } else {
                 ""
             },
-            sandbox_loss
+            sandbox_loss,
+            local_loss
         );
         // Without a TTY there's no way to answer the prompt — refuse (non-zero)
         // rather than silently no-op on a piped/scripted invocation that forgot
@@ -2141,7 +2163,7 @@ pub(super) fn rm_with(
     // not stand in for the DB-assigned identity when the slug store is broken.
     let workspace = removal_workspace_slug(&db, &root)?;
     // `--yes` controls only confirmation. Legacy `--force` retains its former
-    // hook policy while sandbox loss requires the explicit discard choice.
+    // hook policy, while sandbox loss and local changes have separate choices.
     let mode = crate::worktree_lifecycle::mode_for_user(legacy_force, false);
     let (removed, message) = crate::worktree_lifecycle::destroy_one_with_file_sync_discard(
         cfg,
@@ -2153,10 +2175,11 @@ pub(super) fn rm_with(
         delete_branch,
         mode,
         discard_sandbox,
+        discard_changes,
         Some(&db),
     );
     if !removed {
-        let recovery = rm_recovery_suffix(&message, yes, discard_sandbox);
+        let recovery = rm_recovery_suffix(&message, yes, discard_sandbox, discard_changes);
         anyhow::bail!("{message}{recovery}");
     }
 
@@ -2190,7 +2213,15 @@ fn require_rm_confirmation_tty(has_tty: bool, prompt: &str) -> Result<()> {
     Ok(())
 }
 
-fn rm_recovery_suffix(message: &str, yes: bool, discard_sandbox: bool) -> String {
+fn rm_recovery_suffix(
+    message: &str,
+    yes: bool,
+    discard_sandbox: bool,
+    discard_changes: bool,
+) -> String {
+    if !discard_changes && message.contains("modified or untracked files") {
+        return "; to discard local changes, retry with --discard-changes".to_string();
+    }
     if discard_sandbox || !rm_refusal_needs_discard(message) {
         return String::new();
     }
@@ -2341,34 +2372,163 @@ mod rm_tests {
         (state, base, db, cfg, worktree, worktree_s)
     }
 
+    fn rm_local_fixture() -> (
+        crate::testenv::IsolatedState,
+        tempfile::TempDir,
+        Db,
+        Config,
+        std::path::PathBuf,
+        String,
+    ) {
+        let state = crate::testenv::IsolatedState::new();
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("repo");
+        let worktree = base.path().join("feature");
+        std::fs::create_dir_all(&root).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "test"],
+            &["config", "user.email", "test@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "--allow-empty", "-q", "-m", "base"],
+        ] {
+            assert!(thegn_core::util::git_ok(&root, args));
+        }
+        let worktree_s = worktree.to_string_lossy().into_owned();
+        assert!(thegn_core::util::git_ok(
+            &root,
+            &["worktree", "add", "-q", "-b", "feature", &worktree_s]
+        ));
+        std::fs::write(worktree.join("notes.txt"), "keep me").unwrap();
+        let db = Db::open().unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        db.slug_for_repo(&root_s, "repo").unwrap();
+        db.put_worktree(
+            "repo/feature",
+            &root_s,
+            &worktree_s,
+            "feature",
+            Some("local"),
+            None,
+        )
+        .unwrap();
+        (
+            state, base, db, Config::default(), worktree, worktree_s
+        )
+    }
+
+    #[test]
+    fn rm_yes_discard_sandbox_keeps_local_untracked_files() {
+        let (_state, _base, db, cfg, worktree, worktree_s) = rm_local_fixture();
+        let error = run_with_config(
+            &cfg,
+            Action::Rm {
+                target: worktree_s.clone(),
+                delete_branch: false,
+                yes: true,
+                discard_sandbox: true,
+                discard_changes: false,
+                force: false,
+            },
+            std::path::Path::new("/tmp/thegn.toml"),
+        )
+        .expect_err("sandbox discard must not remove local untracked files")
+        .to_string();
+
+        assert!(error.contains("--discard-changes"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("notes.txt")).unwrap(),
+            "keep me"
+        );
+        assert!(db
+            .worktrees()
+            .unwrap()
+            .iter()
+            .any(|row| row.worktree == worktree_s));
+    }
+
+    #[test]
+    fn rm_discard_changes_removes_local_untracked_files() {
+        let (_state, _base, db, cfg, worktree, worktree_s) = rm_local_fixture();
+        run_with_config(
+            &cfg,
+            Action::Rm {
+                target: worktree_s.clone(),
+                delete_branch: false,
+                yes: true,
+                discard_sandbox: false,
+                discard_changes: true,
+                force: false,
+            },
+            std::path::Path::new("/tmp/thegn.toml"),
+        )
+        .expect("explicit local discard removes the dirty worktree");
+
+        assert!(!worktree.exists());
+        assert!(db
+            .worktrees()
+            .unwrap()
+            .iter()
+            .all(|row| row.worktree != worktree_s));
+    }
+
     #[test]
     fn rm_recovery_advice_preserves_the_refusal_and_matches_the_flags() {
         let refusal = "could not pull sandbox sandbox-a; nothing was destroyed";
         assert_eq!(
-            rm_recovery_suffix(refusal, true, false),
+            rm_recovery_suffix(refusal, true, false, false),
             "; to accept sandbox loss, retry with --discard-sandbox"
         );
         assert_eq!(
-            rm_recovery_suffix(refusal, false, false),
+            rm_recovery_suffix(refusal, false, false, false),
             "; to accept sandbox loss, retry with --discard-sandbox and confirm, or pass --yes --discard-sandbox"
         );
-        assert!(rm_recovery_suffix("pre-destroy hook failed", true, false).is_empty());
-        assert!(rm_recovery_suffix(refusal, true, true).is_empty());
+        assert!(rm_recovery_suffix("pre-destroy hook failed", true, false, false).is_empty());
+        assert!(rm_recovery_suffix(refusal, true, true, false).is_empty());
         let file_sync = "provider sync box: provider sync journal baseline is unreadable";
         assert_eq!(
-            rm_recovery_suffix(file_sync, true, false),
+            rm_recovery_suffix(file_sync, true, false, false),
             "; to accept sandbox loss, retry with --discard-sandbox"
         );
         let uncertain = "could not prove whether worktree's sandbox is present after the pull failed; nothing was destroyed because sandbox identity or presence is uncertain";
-        assert!(rm_recovery_suffix(uncertain, true, false).is_empty());
+        assert!(rm_recovery_suffix(uncertain, true, false, false).is_empty());
+        assert_eq!(
+            rm_recovery_suffix(
+                "contains modified or untracked files, use --force to delete it",
+                true,
+                false,
+                false,
+            ),
+            "; to discard local changes, retry with --discard-changes"
+        );
+        assert!(rm_recovery_suffix(
+            "contains modified or untracked files, use --force to delete it",
+            true,
+            false,
+            true,
+        )
+        .is_empty());
     }
 
     #[test]
     fn rm_force_alias_preserves_legacy_forced_removal_behavior() {
-        assert_eq!(rm_action_policy(true, false, false), (true, false, false));
-        assert_eq!(rm_action_policy(true, true, false), (true, true, true));
-        assert_eq!(rm_action_policy(false, false, true), (true, true, true));
-        assert!(rm_force_warning().contains("--yes --discard-sandbox"));
+        assert_eq!(
+            rm_action_policy(true, false, false, false),
+            (true, false, false, false)
+        );
+        assert_eq!(
+            rm_action_policy(true, true, false, false),
+            (true, true, true, false)
+        );
+        assert_eq!(
+            rm_action_policy(true, false, true, false),
+            (true, false, false, true)
+        );
+        assert_eq!(
+            rm_action_policy(false, false, false, true),
+            (true, true, true, true)
+        );
+        assert!(rm_force_warning().contains("--yes --discard-sandbox --discard-changes"));
     }
 
     #[test]
@@ -2435,7 +2595,7 @@ mod rm_tests {
                 }),
             );
 
-        let error = rm_with(&cfg, &worktree_s, false, true, false, false, false)
+        let error = rm_with(&cfg, &worktree_s, false, true, false, false, false, false)
             .expect_err("--yes alone must refuse the failed provider file pull")
             .to_string();
 
@@ -2464,7 +2624,7 @@ mod rm_tests {
                 }),
             );
 
-        rm_with(&cfg, &worktree_s, false, true, true, false, false)
+        rm_with(&cfg, &worktree_s, false, true, true, false, false, false)
             .expect("explicit discard authorizes the completed file pull failure");
 
         assert_eq!(teardown.destroy_calls(), 1);
@@ -2490,7 +2650,7 @@ mod rm_tests {
                 }),
             );
 
-        rm_with(&cfg, &worktree_s, false, true, false, false, false)
+        rm_with(&cfg, &worktree_s, false, true, false, false, false, false)
             .expect("confirmed provider absence permits cleanup under --yes");
 
         assert_eq!(teardown.destroy_calls(), 0);

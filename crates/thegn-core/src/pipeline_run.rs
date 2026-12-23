@@ -706,7 +706,9 @@ pub fn row_liveness(row: &crate::issue::AgentDispatch, now_ms: i64) -> RowLivene
     }
     // An exit stamp is the only positive evidence that the worker is gone. Its
     // ABSENCE means "unknown", never "exited" — a row from before v63, or one
-    // whose daemon died before it could stamp, must not be reported as finished.
+    // whose host is unknown, must not be reported as finished. A run whose
+    // daemon died gets its stamp from the next daemon
+    // (`Db::reconcile_dispatch_epochs`).
     match (row.exit_code, row.exited_at_ms) {
         (None, None) => RowLiveness::Live,
         (exit_code, exited_at_ms) => RowLiveness::ExitedUnverified {

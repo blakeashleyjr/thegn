@@ -59,8 +59,9 @@ const CHUNK: usize = 1 << 20;
 
 /// Local content-addressed archive cache.
 fn local_cache_dir() -> PathBuf {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
+    // An instance-owned cache root outranks the shell's `XDG_CACHE_HOME` (THE-4034).
+    thegn_core::util::instance_cache_home()
+        .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from))
         .unwrap_or_else(|| {
             std::env::var_os("HOME")
                 .map(|h| PathBuf::from(h).join(".cache"))
