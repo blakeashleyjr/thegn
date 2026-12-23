@@ -956,6 +956,112 @@ fn config_path_expansion_rejects_non_utf8_home() {
     assert!(error.to_string().contains("non-UTF-8"));
 }
 
+/// Regression: a bare relative `config_path` is refused when planning instead
+/// of becoming `-v wg0.conf:dest`, which the runtime reads as a named volume.
+/// Explicit relative paths beginning with `.` remain bind sources, and a
+/// leading `/` is accepted regardless of the host's native path syntax.
+#[test]
+fn config_path_bind_mount_sources_require_an_explicit_path() {
+    let home = Path::new("/home/build-host-1");
+    for bare in ["wg0.conf", "vpn/dev.conf", "~other/dev.conf"] {
+        let error = host_config_path(bare, home).unwrap_err();
+        assert!(error.to_string().contains("must be absolute"), "{error}");
+    }
+    for explicit in ["./dev.ovpn", "../dev.ovpn", ".hidden"] {
+        assert_eq!(host_config_path(explicit, home).unwrap(), explicit);
+    }
+    assert_eq!(
+        host_config_path("/etc/wireguard/wg0.conf", home).unwrap(),
+        "/etc/wireguard/wg0.conf"
+    );
+    let mut wg = VpnConfig {
+        provider: VpnProviderKind::Wireguard,
+        ..VpnConfig::default()
+    };
+    wg.wireguard.config_path = "wg0.conf".into();
+    assert!(for_provider(&spec(wg)).sidecar_plan("c-tgvpn").is_err());
+}
+
+/// Regression: an empty or relative `XDG_STATE_HOME` is ignored, as XDG
+/// requires, so records and staged secrets never land under the cwd.
+#[test]
+fn state_root_ignores_empty_and_relative_xdg_state_home() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let home_value = home.to_string_lossy().into_owned();
+    let home_env = || Some(home_value.clone());
+    let fallback = home.join(".local/state").join("thegn");
+    for invalid in ["", "relative/state", "./state"] {
+        assert_eq!(
+            state_root_path_from(Some(invalid.into()), home_env()).unwrap(),
+            fallback
+        );
+    }
+    assert_eq!(state_root_path_from(None, home_env()).unwrap(), fallback);
+    let absolute = tmp.path().join("state");
+    let absolute_value = absolute.to_string_lossy().into_owned();
+    assert_eq!(
+        state_root_path_from(Some(absolute_value), home_env()).unwrap(),
+        absolute.join("thegn")
+    );
+    assert!(state_root_path_from(Some("relative".into()), Some("relative-home".into())).is_err());
+    assert!(state_root_path_from(None, None).is_err());
+}
+
+/// The previous resolver accepted a relative `XDG_STATE_HOME`; it must still
+/// be identified as the legacy root while absolute and fallback roots are not.
+#[test]
+fn legacy_relative_xdg_state_home_maps_to_the_previous_root() {
+    let abs_home = Some("/home/build-host-1");
+    let home_root = PathBuf::from("/home/build-host-1/.local/state/thegn");
+    assert_eq!(
+        legacy_state_root_path_from(Some("./state"), abs_home, &home_root),
+        Some(PathBuf::from("./state").join("thegn"))
+    );
+    assert_eq!(
+        legacy_state_root_path_from(Some(""), abs_home, &home_root),
+        None
+    );
+    assert_eq!(legacy_state_root_path_from(None, abs_home, &home_root), None);
+    let absolute_root = PathBuf::from("/var/state/thegn");
+    assert_eq!(
+        legacy_state_root_path_from(Some("/var/state"), abs_home, &absolute_root),
+        None
+    );
+}
+
+/// Regression: VPN state under a legacy relative root keeps its pending
+/// teardown and staged secrets after the state-root correction moves it.
+#[test]
+fn legacy_relative_state_root_migration_preserves_pending_and_staged_secrets() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let new_root = state_root_path().unwrap();
+    let legacy = tempfile::tempdir().unwrap();
+    let legacy_root = legacy.path().join("state/thegn");
+    let legacy_records = legacy_root.join("vpn-runtime");
+    thegn_core::fsperm::ensure_private_dir(&legacy_records).unwrap();
+    let dir = thegn_core::fsperm::open_private_dir(&legacy_records).unwrap();
+    let record = format!(
+        r#"{{"version":1,"container":"c-tgvpn","prefix":["podman"],"id":"{}","worktree":"/w","generation":1,"placement":"local","pending_teardown":[443]}}"#,
+        "a".repeat(64)
+    );
+    dir.write_owner_only_atomic(&sidecar_record_name("c-tgvpn"), record.as_bytes())
+        .unwrap();
+    drop(dir);
+    let legacy_secrets = legacy_root.join("vpn/c-tgvpn");
+    thegn_core::fsperm::ensure_private_dir(&legacy_secrets).unwrap();
+    std::fs::write(legacy_secrets.join("f0"), b"secret").unwrap();
+
+    assert_eq!(migrate_legacy_vpn_state(&legacy_root, &new_root), new_root);
+    assert_eq!(pending_teardowns("c-tgvpn").unwrap(), vec![443]);
+    assert!(!legacy_root.join("vpn-runtime").exists());
+    assert!(!legacy_root.join("vpn").exists());
+    assert!(new_root.join("vpn/c-tgvpn/f0").exists());
+
+    cleanup_staged("c-tgvpn");
+    assert!(!new_root.join("vpn/c-tgvpn").exists());
+}
+
 #[test]
 fn in_container_mode_moves_caps_to_worktree() {
     let mut c = ts_cfg();
@@ -1240,6 +1346,9 @@ fn stage_files_are_0600_in_0700_dir_and_cleaned_up() {
 #[cfg(unix)]
 #[test]
 fn run_output_timed_kills_hung_child() {
+    if !bounded_runner_available() {
+        return;
+    }
     // `sleep 30` stands in for a wedged `podman exec`.
     let argv = vec!["sleep".to_string(), "30".to_string()];
     let start = std::time::Instant::now();
@@ -1257,6 +1366,9 @@ fn run_output_timed_kills_hung_child() {
 #[cfg(unix)]
 #[test]
 fn readiness_deadline_bounds_a_successful_exec_attempt() {
+    if !bounded_runner_available() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("slow-runtime.sh");
     std::fs::write(&script, "sleep 2\nexit 0\n").unwrap();
@@ -1271,10 +1383,40 @@ fn readiness_deadline_bounds_a_successful_exec_attempt() {
     assert!(start.elapsed() < Duration::from_secs(1));
 }
 
+/// A readiness timeout names the last runner error, such as a missing runtime.
+#[test]
+fn readiness_timeout_reports_the_last_exec_failure() {
+    if !bounded_runner_available() {
+        return;
+    }
+    let runtime = OciRuntime::new(vec!["thegn-vpn-test-no-such-runtime".into()]);
+    let probe = ReadyProbe {
+        argv: vec!["probe".into()],
+        when: ReadyWhen::ExitZero,
+    };
+
+    let error = poll_ready(&runtime, "c-tgvpn", &probe, Duration::from_millis(100))
+        .expect_err("a runtime that cannot spawn never becomes ready");
+    let text = format!("{error:#}");
+    assert!(
+        error
+            .to_string()
+            .starts_with("vpn: tunnel 'c-tgvpn' did not become ready"),
+        "{text}"
+    );
+    assert!(
+        text.contains("spawn thegn-vpn-test-no-such-runtime"),
+        "{text}"
+    );
+}
+
 /// A fast command still returns its output normally under the timeout.
 #[cfg(unix)]
 #[test]
 fn run_output_timed_returns_fast_command_output() {
+    if !bounded_runner_available() {
+        return;
+    }
     let argv = vec![
         "sh".to_string(),
         "-c".to_string(),
@@ -1289,6 +1431,9 @@ fn run_output_timed_returns_fast_command_output() {
 #[cfg(unix)]
 #[test]
 fn run_output_timed_allows_stderr_over_capture_limit() {
+    if !bounded_runner_available() {
+        return;
+    }
     let argv = vec![
         "sh".to_string(),
         "-c".to_string(),
@@ -1302,6 +1447,9 @@ fn run_output_timed_allows_stderr_over_capture_limit() {
 #[cfg(unix)]
 #[test]
 fn bounded_runner_closes_pipe_held_by_descendant() {
+    if !bounded_runner_available() {
+        return;
+    }
     let argv = vec![
         "sh".to_string(),
         "-c".to_string(),
@@ -1316,6 +1464,9 @@ fn bounded_runner_closes_pipe_held_by_descendant() {
 #[cfg(unix)]
 #[test]
 fn bounded_runner_drains_flood_and_caps_capture() {
+    if !bounded_runner_available() {
+        return;
+    }
     let argv = vec![
         "sh".to_string(),
         "-c".to_string(),
@@ -1330,6 +1481,9 @@ fn bounded_runner_drains_flood_and_caps_capture() {
 #[cfg(unix)]
 #[test]
 fn bounded_runner_timeout_kills_descendant() {
+    if !bounded_runner_available() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(
         dir.path(),

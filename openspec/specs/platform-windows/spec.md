@@ -346,6 +346,14 @@ bare argv.
 - **THEN** the pane spawns `pwsh.exe` with no arguments (no `-i`, no `-l`)
   under ConPTY
 
+#### Scenario: Unix last-resort shell probe uses the current user
+
+- **WHEN** no configured or `$SHELL` shell resolves on unix
+- **THEN** the probe chain includes the NixOS per-user profile shell for the
+  name in `USER`
+- **AND** an empty `USER`, or one containing `/`, `.` or `..` components, is
+  skipped rather than used to build a path
+
 ### Requirement: Display-path basenames are separator-agnostic
 
 Anywhere a display name is derived from a filesystem-absolute path (tab

@@ -33,6 +33,8 @@ status is specified, listings SHALL include backlog, todo, and in-progress
 issues and exclude done and canceled issues. The `open` status alias SHALL
 mean those same three active statuses. Unknown status names SHALL return an
 invalid argument error on the HTTP and gRPC control surfaces.
+Linear issue searches SHALL apply the configured team pin to every provider
+page.
 
 An explicit team SHALL override the configured team. Callers SHALL be able to
 filter by one or more label names. `state` SHALL be accepted as an alias for
@@ -61,8 +63,21 @@ as partial.
 - **AND** a conflicting request is rejected before the tracker is queried
 - **AND** the requested states, labels, project and query still apply
 
+#### Scenario: A team key is matched without regard to letter case
+
+- **WHEN** a caller supplies a team key in a different letter case than Linear
+  stores, such as `the` for team `THE`
+- **THEN** the pin check and the listing both match that team, so an accepted
+  request never lists nothing because of case alone
+
 Multiple supplied labels use any-match semantics: an issue is included when it
 has at least one of the requested label names.
+
+#### Scenario: A search stays within the configured pin
+
+- **WHEN** a caller searches a Linear account that has a team pin
+- **THEN** every page of the provider request carries the pinned team filter
+- **AND** an account without a team pin searches the whole workspace
 
 #### Scenario: A caller requests an issue limit above one provider page
 
@@ -190,9 +205,14 @@ blocker connection is complete.
 Branch-from-issue actions SHALL retain the issue link for each concurrent
 worktree creation, resolve the canonical workspace root off the event loop, and
 retain the issue link when a recoverable sandbox failure keeps the worktree.
-Kaneo label removal SHALL reject an empty label name before calling the
-provider. Agent dispatch failures SHALL be surfaced as alert notifications with
-the failure detail.
+Start-from-issue actions SHALL resolve their workspace candidate to the main
+worktree off the event loop before registering a new worktree, skipping empty
+home candidates. A failed pre-launch agent dispatch SHALL roll back its
+checkout, retire its roster row only while it is still queued so a concurrent
+verdict is preserved, and remove only the issue link the dispatch itself
+inserted, keeping pre-existing and account-scoped links. Kaneo label removal
+SHALL reject an empty label name before calling the provider. Agent dispatch
+failures SHALL be surfaced as alert notifications with the failure detail.
 
 #### Scenario: Concurrent issue branches retain both links
 
@@ -207,6 +227,29 @@ the failure detail.
   workspace
 - **THEN** `b` resolves the canonical main worktree on a blocking worker before
   it starts creation
+
+#### Scenario: Starting from a subdirectory or linked checkout uses the main worktree
+
+- **WHEN** the session names a home subdirectory or a legacy session focuses a
+  linked checkout
+- **THEN** `s` skips any empty home candidate and resolves the canonical main
+  worktree on a blocking worker before it starts creation
+
+#### Scenario: A failed pre-launch dispatch retires its new row and link
+
+- **WHEN** a waiting post-create hook fails after an agent dispatch queued its
+  roster row and inserted its issue link
+- **THEN** the checkout and registry row are rolled back, the queued row becomes
+  terminal, and only the newly inserted link is removed
+- **AND** a pre-existing account-scoped link survives, and a concurrent status
+  verdict is not overwritten
+
+#### Scenario: A failed rollback preserves registry and link state
+
+- **WHEN** rolling back a failed pre-launch dispatch does not remove the
+  checkout
+- **THEN** the queued roster row is retired while the registry row and issue
+  link are left intact
 
 #### Scenario: A halted issue branch retains its link
 
@@ -276,8 +319,9 @@ SHALL be resolved to the provider's issue id before the create mutation.
 ### Requirement: Router reads validate tracker identity per row and per request
 
 The issue router SHALL validate each returned row's provider/id identity
-individually. A row that fails validation SHALL be dropped with a warning and
-SHALL NOT remove the account's other rows from merged listings or search
+individually, and each row's provider SHALL match the provider of the account
+that returned it. A row that fails validation SHALL be dropped with a warning
+and SHALL NOT remove the account's other rows from merged listings or search
 results. A per-account listing used for caching that dropped a row SHALL be
 reported as a partial listing carrying the remaining rows, never as complete.
 If a complete nonempty listing has no rows left after identity validation, the
@@ -295,6 +339,13 @@ refuse a response from a provider other than the one the id routed to.
   match its provider
 - **THEN** `list` and `search` return the account's other rows
 - **AND** the per-account listing is partial with those rows
+
+#### Scenario: An account returns a row from another provider
+
+- **WHEN** an account's listing contains a well-formed row whose provider is
+  not that account's provider
+- **THEN** the router drops the row
+- **AND** the per-account listing is partial with the remaining rows
 
 #### Scenario: A complete listing contains only invalid rows
 
@@ -340,6 +391,53 @@ closed and is never sent as a literal bearer token.
   resolver is installed
 - **THEN** the backend sends no bearer derived from the reference text
 
+### Requirement: Kaneo device login waits are bounded
+
+`thegn kaneo login` SHALL wait at most one hour for browser approval, even
+when the server supplies a longer `expires_in` value. When the server omits
+`expires_in` or supplies zero, the login SHALL use a 15-minute timeout.
+
+#### Scenario: Server omits or zeroes expires_in
+
+- **WHEN** the device-code response omits `expires_in` or sets it to zero
+- **THEN** `thegn kaneo login` waits at most 15 minutes for approval
+
+#### Scenario: Server supplies a longer expiry
+
+- **WHEN** the device-code response supplies an `expires_in` value above one
+  hour
+- **THEN** `thegn kaneo login` waits at most one hour for approval
+
+### Requirement: Kaneo status reports the named instance's API key
+
+`thegn kaneo status` SHALL report whether an API key is configured for the
+instance it names. It SHALL select the first active Kaneo account whose
+`base_url` matches that instance and report that account's own `token` even
+when the token is empty (meaning the backend uses the stored device-flow
+login). It SHALL fall back to the legacy `[issues.kaneo].api_key` only when
+`[issues.kaneo].base_url` names the same instance, and SHALL NOT report a
+legacy key configured for another instance.
+
+#### Scenario: An empty named token means device-flow auth
+
+- **WHEN** the named Kaneo account for the resolved instance has an empty
+  token and the legacy `[issues.kaneo]` table carries a literal API key for a
+  different instance
+- **THEN** `kaneo status` reports `API key: not set` for the named instance
+  rather than reporting the legacy key as configured
+
+#### Scenario: An unrelated explicit base URL does not borrow a key
+
+- **WHEN** `thegn kaneo status --base-url https://other.example` names an
+  instance with no matching active account and no matching legacy base URL
+- **THEN** `kaneo status` reports `API key: not set`
+
+#### Scenario: The legacy table answers for its own instance
+
+- **WHEN** no named account matches the resolved instance and
+  `[issues.kaneo].base_url` names that instance with a usable `api_key`
+- **THEN** `kaneo status` reports the legacy key's configured state
+
 #### Scenario: An update result keeps the issue's blockers
 
 - **WHEN** a Linear issue update is verified and the issue has a `blocks`
@@ -353,6 +451,9 @@ closed and is never sent as a literal bearer token.
 Linear issue reads SHALL follow attachment cursors so `integration_urls`
 includes links past the first attachment page, and SHALL fail a read when
 attachment pagination metadata is missing or a follow-up page cannot be read.
+This applies to listings, including the cursor-paged listing, as well as to
+single-issue reads; a paged listing that has already completed earlier rows
+returns those rows as a partial list instead.
 A status update SHALL request the issue's team workflow states at Linear's page
 maximum and SHALL fail with a clear error, without writing, when Linear reports
 more states than one page holds or omits the pagination metadata.
@@ -367,3 +468,15 @@ more states than one page holds or omits the pagination metadata.
 - **WHEN** Linear reports another page of the issue's team workflow states
 - **THEN** the status update fails before the write instead of choosing a
   state from the partial catalog
+
+#### Scenario: The onboarding wizard keeps credentials provider-specific
+
+- **WHEN** the user changes the issue provider in the onboarding wizard after typing a token
+- **THEN** the token draft is cleared and is not written to the account for the new provider
+- **AND** fields the chosen provider does not use are written empty
+
+#### Scenario: An issue account changes provider
+
+- **WHEN** the config writer upserts an existing account under a different provider
+- **THEN** the previous provider's token and provider-specific fields are removed from the entry
+- **AND** a same-provider edit keeps fields it does not set

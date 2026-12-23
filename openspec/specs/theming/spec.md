@@ -222,7 +222,8 @@ failing pairs as warnings, MUST cap the input file size and parse untrusted
 input without panicking, and MUST funnel every color through hex parsing to
 numeric channels so an imported file cannot inject terminal escape sequences.
 JSON imports SHALL reject duplicate keys instead of silently choosing one
-value.
+value. The metadata fields stock Gogh files carry (`author`, `author_name`,
+`author_url`, `hash`, `hash_bg`) SHALL be accepted as strings and ignored.
 Saved user themes use the user-theme TOML form; there is no export command.
 Import is local-file only; no network access is performed.
 
@@ -330,3 +331,8 @@ overrides MUST NOT be gated by the contract; it binds only what thegn ships.
   their background
 - **THEN** the override applies unchanged (the contract gates shipped presets,
   not user configuration)
+
+#### Scenario: A built-in theme is matched by its shared identity
+
+- **WHEN** a configured theme name or preset spelling differs only by case or separators from a built-in preset
+- **THEN** the splash and the onboarding wizard resolve it to that preset through the shared theme identity

@@ -531,6 +531,73 @@ fn typed_validation_preserves_raw_intermediate_text() {
     );
     assert!(!ui.forms.values().next().unwrap().errors.is_empty());
 }
+fn integer_form(value: &str) -> AppView {
+    let mut view = form("a", "1", value);
+    if let Widget::Form { fields, .. } = &mut view.root {
+        fields[0].kind = FieldKind::Integer;
+    }
+    view
+}
+fn painted(ui: &UiEngine) -> String {
+    let mut buffer = Buffer::empty(ui.area);
+    ui.paint(&mut buffer);
+    buffer.content.iter().map(|cell| cell.symbol()).collect()
+}
+#[test]
+fn clean_refresh_with_new_value_clears_stale_local_validation_error() {
+    let mut ui = ui(integer_form("abc"));
+    ui.input(ctrl(Key::Enter));
+    assert!(
+        ui.forms
+            .values()
+            .next()
+            .unwrap()
+            .errors
+            .contains_key("title")
+    );
+    assert!(painted(&ui).contains("Enter a whole number"));
+    // Same clean value again: the error still describes what is shown.
+    ui.replace_view(integer_form("abc")).unwrap();
+    assert!(
+        ui.forms
+            .values()
+            .next()
+            .unwrap()
+            .errors
+            .contains_key("title")
+    );
+    ui.replace_view(integer_form("42")).unwrap();
+    assert!(ui.forms.values().next().unwrap().errors.is_empty());
+    assert!(!painted(&ui).contains("Enter a whole number"));
+}
+#[test]
+fn removed_field_validation_error_does_not_return_with_the_field() {
+    let mut ui = ui(integer_form("abc"));
+    ui.input(ctrl(Key::Enter));
+    assert!(
+        ui.forms
+            .values()
+            .next()
+            .unwrap()
+            .errors
+            .contains_key("title")
+    );
+    let mut without: AppView = integer_form("abc");
+    if let Widget::Form { fields, .. } = &mut without.root {
+        fields[0].id = "other".into();
+    }
+    ui.replace_view(without).unwrap();
+    assert!(
+        !ui.forms
+            .values()
+            .next()
+            .unwrap()
+            .errors
+            .contains_key("title")
+    );
+    ui.replace_view(integer_form("abc")).unwrap();
+    assert!(!painted(&ui).contains("Enter a whole number"));
+}
 #[test]
 fn weighted_splits_collapse_to_focused_branch_and_report_grid_viewport() {
     let view:AppView=serde_json::from_value(json!({"revision":1,"root":{"kind":"weighted_split","id":"root","children":[{"widget":{"kind":"text","id":"text","title":"Text","text":"hello"},"weight":1,"min_size":20},{"widget":{"kind":"grid","id":"grid","width":100,"height":20,"cells":[],"cursor":[2,2]},"weight":2,"min_size":30}]}})).unwrap();
@@ -1016,6 +1083,37 @@ fn single_line_selection_and_caret_stay_off_scrolled_helper_row() {
         .collect::<String>();
     assert!(rendered.contains("helper text"));
     assert!(!rendered.contains("draft"));
+}
+#[test]
+fn recovery_index_is_clamped_when_a_refresh_shrinks_recoveries() {
+    let rendered = |ui: &UiEngine| {
+        let mut buffer = Buffer::empty(ui.area);
+        ui.paint(&mut buffer);
+        buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+    };
+    let mut ui = ui(form("a", "1", ""));
+    ui.input(InputEvent::key(Key::Char('x')));
+    ui.replace_view(form("a", "2", "")).unwrap();
+    ui.input(InputEvent::key(Key::Char('y')));
+    ui.replace_view(form("a", "3", "")).unwrap();
+    assert_eq!(ui.recovery_count(), 2);
+    ui.toggle_recovery();
+    ui.input(InputEvent::key(Key::Right));
+    assert_eq!(ui.recovery_index, 1);
+    // The refresh makes draft a/2 current again, so only a/1 is recoverable.
+    ui.replace_view(form("a", "2", "")).unwrap();
+    assert_eq!(ui.recovery_count(), 1);
+    assert_eq!(ui.recovery_index, 0);
+    let screen = rendered(&ui);
+    assert!(screen.contains("Record 1/1"), "{screen}");
+    assert!(!screen.contains("No removed unsaved forms"));
+    ui.input(ctrl(Key::Delete));
+    assert_eq!(ui.recovery_count(), 0);
+    assert!(ui.recovery_values("a", "edit", "1").is_none());
 }
 
 #[test]

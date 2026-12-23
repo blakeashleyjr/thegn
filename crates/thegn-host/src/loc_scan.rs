@@ -109,6 +109,11 @@ pub(crate) fn scan_excluding(path: &Path, submodule_paths: &[String]) -> ScanOut
 /// Return Tokei roots that cannot contain any submodule boundary. Only parents
 /// of boundaries are descended; all other paths retain Tokei's normal ignore
 /// handling. Equality and prefix checks are native path-component operations.
+///
+/// A walker never filters the roots it is handed, so each descended level is
+/// listed through the same hidden/gitignore/`.tokeignore` rules Tokei applies
+/// below a root. A plain `read_dir` here made `.git/` and a gitignored
+/// `target/` explicit roots, walked in full on every count.
 fn scan_roots_excluding(root: &Path, boundaries: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
     fn visit(
         root: &Path,
@@ -117,11 +122,14 @@ fn scan_roots_excluding(root: &Path, boundaries: &[std::path::PathBuf]) -> Vec<s
         roots: &mut Vec<std::path::PathBuf>,
     ) {
         let directory = root.join(relative);
-        let Ok(entries) = std::fs::read_dir(&directory) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
+        let entries = ignore::WalkBuilder::new(&directory)
+            .max_depth(Some(1))
+            .add_custom_ignore_filename(".tokeignore")
+            .build()
+            .flatten()
+            .filter(|entry| entry.depth() == 1);
+        for entry in entries {
+            let name = entry.file_name().to_os_string();
             let child = relative.join(name);
             if boundaries.iter().any(|boundary| boundary == &child) {
                 continue;
@@ -130,13 +138,13 @@ fn scan_roots_excluding(root: &Path, boundaries: &[std::path::PathBuf]) -> Vec<s
                 .iter()
                 .any(|boundary| boundary.starts_with(&child))
             {
-                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                if entry.file_type().is_some_and(|kind| kind.is_dir()) {
                     visit(root, &child, boundaries, roots);
                 } else {
-                    roots.push(entry.path());
+                    roots.push(entry.path().to_path_buf());
                 }
             } else {
-                roots.push(entry.path());
+                roots.push(entry.path().to_path_buf());
             }
         }
     }
@@ -365,6 +373,45 @@ mod tests {
         };
         assert_eq!(report.total_code, 2);
         assert_eq!(report.langs.iter().map(|lang| lang.files).sum::<usize>(), 1);
+    }
+
+    /// Pruning around a submodule hands Tokei the boundary's siblings as
+    /// explicit roots, and a walker never filters its own roots. So a repo
+    /// with any submodule had its `.git/` object store and its gitignored
+    /// `target/` walked (and counted) on every LOC refresh; the pruned scan
+    /// must skip exactly what the unpruned walk skips.
+    #[test]
+    fn pruned_scan_skips_hidden_and_gitignored_siblings_of_a_boundary() {
+        let dir = tempfile::Builder::new()
+            .prefix("loc-scan")
+            .tempdir()
+            .unwrap();
+        for (file, body) in [
+            ("src/main.rs", "fn main() {}\n"),
+            ("vendor/lib/v.rs", "fn v() {}\n"),
+            (".git/hooks/h.rs", "fn hidden() {}\n"),
+            ("target/debug/build/out.rs", "fn generated() {}\n"),
+            ("vendor/cache/c.rs", "fn ignored_below() {}\n"),
+        ] {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        std::fs::write(dir.path().join(".gitignore"), "/target\n").unwrap();
+        std::fs::write(dir.path().join("vendor/.gitignore"), "cache/\n").unwrap();
+        std::fs::write(
+            dir.path().join(".gitmodules"),
+            "[submodule \"lib\"]\npath = vendor/lib\nurl = example\n",
+        )
+        .unwrap();
+        let ScanOutcome::Complete(Some(report)) = scan(dir.path()) else {
+            panic!("superproject source is countable");
+        };
+        assert_eq!(
+            report.langs.iter().map(|lang| lang.files).sum::<usize>(),
+            1,
+            "only src/main.rs: .git, gitignored target/ and vendor/cache stay unwalked"
+        );
     }
 
     #[test]

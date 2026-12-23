@@ -300,6 +300,35 @@ minimum size at which the modal is rendered.
 - **WHEN** the terminal is resized below its minimum dimensions while rollback is open
 - **THEN** pressing Enter does not enqueue a discard
 
+#### Scenario: Rollback batch fails part-way
+
+- **WHEN** a rollback batch discards earlier paths and then a later path fails
+- **THEN** the error reports how many files were already rolled back and the failing path
+- **AND** the operation stops on the failing path and leaves later paths untouched
+
+### Requirement: Refused untracked line staging preserves index and worktree state
+
+Partial line staging of an untracked file SHALL validate the worktree against
+the preview and then enter the selected lines in the index with a single
+cached apply that refuses an existing entry. A refused stage SHALL leave the
+index exactly as it was before the attempt, including an unborn branch and a
+staged deletion, and SHALL leave the worktree contents untouched.
+
+#### Scenario: Untracked file changes after its preview
+
+- **WHEN** an untracked file's content changes after its preview is captured and the stale stage runs
+- **THEN** the operation refuses and preserves the edited worktree file without adding an index entry
+
+#### Scenario: Untracked file is staged after its preview
+
+- **WHEN** another writer stages the file after its untracked preview is captured and the stale stage runs
+- **THEN** the operation refuses and preserves the staged blob and worktree contents
+
+#### Scenario: Refused staging on an unborn branch or staged deletion
+
+- **WHEN** untracked line staging is refused in a repository with an unborn HEAD or a staged deletion of the same path
+- **THEN** the pre-existing index absence is preserved, so the unborn index stays empty and the staged deletion remains staged
+
 ### Requirement: Key references do not displace panel content
 
 The PANE KEYS and LAYOUT KEYS reference blocks SHALL render only when the panel
@@ -321,6 +350,20 @@ and show `1` when it has exactly one section.
 - **WHEN** the user opens the panel keys reference on a tab with zero or one section
 - **THEN** no jump row appears for zero sections and the row shows `1` for one section
 
+### Requirement: Full Keys keeps group order and resolves every row
+
+The Full Keys cheatsheet SHALL split its key groups across two columns without reordering them, so reading the left column then the right column yields the groups in their declared order. Pressing `↵` on a row in either column SHALL resolve that row's binding, not only rows in the left column.
+
+#### Scenario: Groups spill into the right column
+
+- **WHEN** the groups `a`, `b` and `c` do not fit in one column and `b` is long
+- **THEN** the left column holds `a` and the right column holds `b` then `c`, never `a, c | b`
+
+#### Scenario: Enter on a right-column key
+
+- **WHEN** the cursor is on a key that renders in the right column and the user presses `↵`
+- **THEN** the panel shows where that key is bound
+
 ### Requirement: Issues aggregate across multiple trackers
 
 The panel SHALL aggregate issues from all active tracker providers (the `IssueRouter` fans out and concatenates), and a failing provider MUST contribute an empty result rather than breaking the others.
@@ -339,6 +382,16 @@ When the loaded issues span more than one team key (`THE` in `THE-12`), the Issu
 
 - **WHEN** the tracker returns issues from teams `THE` and another team, with more `THE` issues and no linked issue
 - **THEN** the Issues section lists only the `THE` issues and labels the scope `[team THE]`
+
+#### Scenario: Filters hide every loaded issue
+
+- **WHEN** the tracker returned issues but the team or project filter leaves none visible
+- **THEN** the Issues section says no issues match the current filters, not that there are no open issues, in every list width
+
+#### Scenario: Tracker is genuinely empty
+
+- **WHEN** the tracker loaded successfully and returned no issues
+- **THEN** the Issues section says there are no open issues
 
 #### Scenario: Enter opens the fetched issue
 
@@ -482,6 +535,12 @@ outdated, deleted-side, and general feedback MUST remain visible in explicitly
 unanchored buckets rather than being guessed onto a line or silently dropped.
 Thread rows MUST be selectable for navigation, reply, IDE location, and agent
 handoff. Files and panel review summaries MUST expose unresolved counts.
+Git-quoted diff paths SHALL decode valid UTF-8 exactly. A pathname whose bytes
+are not valid UTF-8 MUST remain distinct from every other pathname and MUST NOT
+be coerced onto a replacement-character spelling that could name another file
+or become an actionable file path. Cached PR diffs SHALL apply the same checked
+line-number advancement as freshly parsed diffs, so malformed headers and
+counters past the `u64` limit carry no anchors rather than wrapped values.
 
 All GitHub writes MUST run off the event loop and, on completion, MUST trigger a
 PR refresh that re-hydrates the panel cache and re-fetches the open view's data
@@ -523,6 +582,16 @@ cannot present feedback that no longer matches the visible data.
 
 - **WHEN** a thread is outdated, has a deleted/missing line, names an absent path, or has no path
 - **THEN** it remains visible in an explicitly unanchored bucket and is never attached to a guessed line
+
+#### Scenario: Non-UTF-8 diff paths remain distinct
+
+- **WHEN** a PR diff contains distinct Git-quoted pathnames whose bytes are not valid UTF-8
+- **THEN** each parsed pathname remains distinct and cannot be acted on as another file's path
+
+#### Scenario: Legacy cached overflow anchors are cleared
+
+- **WHEN** a cached PR diff holds wrapped line anchors after a counter reaches the `u64` limit
+- **THEN** loading the snapshot clears those post-overflow anchors while keeping later hunks usable
 
 #### Scenario: Resolved threads stay out of the way
 
@@ -637,6 +706,12 @@ staged and unstaged changes and SHALL leave the index unchanged.
   unstaged tracked changes
 - **AND** the index remains unchanged
 
+#### Scenario: Trailing diff whitespace is preserved
+
+- **WHEN** a working-tree comparison hunk ends in a blank context line or a
+  final added line with trailing whitespace
+- **THEN** the parsed diff keeps that final line and its whitespace
+
 ### Requirement: Review feedback can be handed to the active worktree's agent
 
 From a selected review-thread row in the PR view, `p` SHALL format that thread
@@ -654,9 +729,14 @@ confirmation and dispatch the same selected or all-unresolved feedback through
 the existing off-loop `PrReview` runner and sandbox/isolation-floor policy. With
 no target, or on a fail-closed isolation-floor miss, the action SHALL report why
 and do nothing. Remote text entering a PTY SHALL have terminal controls stripped
-and embedded 7-bit or 8-bit bracketed-paste terminators neutralized.
-Review metadata such as paths SHALL use the shared single-line terminal text
-policy; ordinary line breaks in framed comment and diff bodies SHALL remain
+and embedded 7-bit or 8-bit bracketed-paste terminators neutralized. Text from
+comments, submitted reviews, and diff hunks, whether sent to a live pane or a
+headless agent, SHALL have shared `is_format` format controls removed, with
+U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR visibly replaced by U+FFFD
+rather than silently dropped. Sanitization SHALL run before data-frame tag
+defanging so no invisible format control can hide a frame tag from the defang
+scan. Review metadata such as paths SHALL use the shared single-line terminal
+text policy; ordinary line breaks in framed comment and diff bodies SHALL remain
 readable. Feedback SHALL be bounded to 32 KiB of UTF-8 bytes, report both
 aggregate and per-field clipping with a truncation marker, and close any open
 data frames before that marker.
@@ -680,6 +760,15 @@ data frames before that marker.
 
 - **WHEN** a comment contains terminal controls or an embedded bracketed-paste terminator
 - **THEN** the controls are stripped and the marker is neutralized before one non-submitting paste is written
+
+#### Scenario: Invisible format controls are stripped from hostile feedback
+
+- **WHEN** a comment, submitted-review, or diff-hunk body contains Unicode tag
+  characters, bidi overrides, zero-width characters, or U+2028/U+2029, including
+  a frame tag split by an invisible character
+- **THEN** the shared `is_format` controls are removed, U+2028/U+2029 are
+  replaced visibly with U+FFFD, and data-frame tags are defanged after
+  sanitization so the emitted frames stay balanced
 
 #### Scenario: Review feedback is clipped safely
 

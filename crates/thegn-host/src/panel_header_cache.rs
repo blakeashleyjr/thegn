@@ -104,6 +104,9 @@ fn cache() -> &'static Mutex<LruMap<HeaderRow>> {
 #[derive(Clone, Default)]
 struct ListRow {
     status: Vec<FileStatus>,
+    /// Full conflict count of the last successful status read, kept apart
+    /// from the bounded `status` rows so a failed re-read cannot shrink it.
+    conflicts: usize,
     log: Vec<LogRow>,
     incoming: std::collections::HashSet<String>,
 }
@@ -137,6 +140,9 @@ pub(crate) fn remove_worktree(path: &str) {
 pub(crate) struct MergedLists {
     pub status: Vec<FileStatus>,
     pub status_unavailable: bool,
+    /// Conflicts in the live status read, or the last-known full count when
+    /// that read failed (never derived from the bounded retained rows).
+    pub conflicts: usize,
     pub log: Vec<LogRow>,
     pub log_unavailable: bool,
     pub incoming: std::collections::HashSet<String>,
@@ -159,38 +165,40 @@ pub(crate) fn merge_lists(
     let any_success =
         status.is_ok() || log.as_ref().is_some_and(|result| result.is_ok()) || incoming.is_ok();
     let log_requested = log.is_some();
-    let (mut status, status_unavailable) = match status {
-        Ok(value) => (value, false),
-        Err(()) => (prior.status.clone(), true),
+    let (status, status_unavailable, conflicts) = match status {
+        Ok(value) => {
+            let count = thegn_svc::git::conflict_count(&value);
+            (value, false, count)
+        }
+        Err(()) => (prior.status.clone(), true, prior.conflicts),
     };
-    let (mut log, log_unavailable) = match log {
+    let (log, log_unavailable) = match log {
         Some(Ok(value)) => (value, false),
         Some(Err(())) => (prior.log.clone(), true),
         None => (Vec::new(), false),
     };
-    let (mut incoming, incoming_unavailable) = match incoming {
+    let (incoming, incoming_unavailable) = match incoming {
         Ok(value) => (value, false),
         Err(()) => (prior.incoming.clone(), true),
     };
-    status.truncate(MAX_STATUS_ROWS);
-    log.truncate(MAX_LOG_ROWS);
-    if incoming.len() > MAX_INCOMING_ROWS {
-        incoming = incoming.into_iter().take(MAX_INCOMING_ROWS).collect();
-    }
     if any_success {
         map.evict_for(path);
     }
     if any_success {
+        // The row bounds apply to the RETAINED copy only: a successful live
+        // read is returned whole, so a large worktree's change list, conflict
+        // count and incoming tags are never silently cut.
         {
             let row = map.entries.entry(path.to_string()).or_default();
             if !status_unavailable {
-                row.status.clone_from(&status);
+                row.status = status.iter().take(MAX_STATUS_ROWS).cloned().collect();
+                row.conflicts = conflicts;
             }
             if log_requested && !log_unavailable {
-                row.log.clone_from(&log);
+                row.log = log.iter().take(MAX_LOG_ROWS).cloned().collect();
             }
             if !incoming_unavailable {
-                row.incoming.clone_from(&incoming);
+                row.incoming = incoming.iter().take(MAX_INCOMING_ROWS).cloned().collect();
             }
         }
         map.touch(path);
@@ -198,6 +206,7 @@ pub(crate) fn merge_lists(
     MergedLists {
         status,
         status_unavailable,
+        conflicts,
         log,
         log_unavailable,
         incoming,
@@ -513,6 +522,47 @@ mod tests {
         let failed = merge_lists(p, Ok(Vec::new()), None, Err(()));
         assert!(failed.incoming.contains("src/incoming.rs"));
         assert!(failed.incoming_unavailable);
+    }
+
+    #[test]
+    fn successful_large_list_reads_are_returned_whole_and_retained_bounded() {
+        let _guard = isolated_caches();
+        let p = "successful_large_list_reads_are_returned_whole_and_retained_bounded";
+        let rows: Vec<FileStatus> = (0..MAX_STATUS_ROWS + 5)
+            .map(|index| status(&format!("src/f{index}.rs")))
+            .collect();
+        let incoming: HashSet<String> = (0..MAX_INCOMING_ROWS + 5)
+            .map(|index| format!("src/in{index}.rs"))
+            .collect();
+        let merged = merge_lists(p, Ok(rows.clone()), None, Ok(incoming.clone()));
+        assert_eq!(merged.status.len(), rows.len(), "live status rows were cut");
+        assert_eq!(merged.incoming, incoming, "live incoming tags were cut");
+
+        let map = list_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let retained = &map.entries[p];
+        assert_eq!(retained.status.len(), MAX_STATUS_ROWS);
+        assert_eq!(retained.incoming.len(), MAX_INCOMING_ROWS);
+    }
+
+    #[test]
+    fn failed_status_read_keeps_the_full_last_known_conflict_count() {
+        let _guard = isolated_caches();
+        let p = "failed_status_read_keeps_the_full_last_known_conflict_count";
+        let mut rows: Vec<FileStatus> = (0..MAX_STATUS_ROWS)
+            .map(|index| status(&format!("src/f{index}.rs")))
+            .collect();
+        rows.extend((0..5).map(|index| FileStatus {
+            path: format!("src/conflict{index}.rs"),
+            staged: 'U',
+            unstaged: 'U',
+        }));
+        let live = merge_lists(p, Ok(rows), None, Ok(Default::default()));
+        assert_eq!(live.conflicts, 5);
+
+        let failed = merge_lists(p, Err(()), None, Ok(Default::default()));
+        assert!(failed.status_unavailable);
+        assert!(failed.status.len() <= MAX_STATUS_ROWS, "row bound kept");
+        assert_eq!(failed.conflicts, 5, "failed read must not report resolved conflicts");
     }
 
     #[test]

@@ -286,10 +286,19 @@ fn load_or_create_locked(
         return load_pair(&secret, &public);
     }
     if public.exists() {
-        // A prior attempt may have stopped after publishing the public key.
-        // Validate it without following links, then replace it with the pair
-        // produced below. The directory is private and owner-validated above.
-        let _existing_public = load_public(&public)?;
+        // A prior attempt may have stopped after publishing the public key,
+        // possibly before its bytes were written (an empty or truncated
+        // file). Refuse links and non-regular files, but replace any regular
+        // leftover whatever its content with the pair produced below: it has
+        // no secret, so it can never be loaded. The directory is private and
+        // owner-validated above.
+        let _existing_public = thegn_core::fsperm::open_regular_file_nofollow(&public)
+            .with_context(|| {
+                format!(
+                    "open incomplete Nix signing public key {}",
+                    public.display()
+                )
+            })?;
         std::fs::remove_file(&public).with_context(|| {
             format!(
                 "remove incomplete Nix signing public key {}",
@@ -945,6 +954,32 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.join("secret-key")).unwrap(),
             SECRET
+        );
+    }
+
+    /// Regression: an empty `public-key` left by a crash between its creation
+    /// and its write (with no secret) used to fail every later provision.
+    #[test]
+    fn truncated_public_key_without_secret_is_replaced() {
+        let state = thegn_core::testenv::IsolatedState::new();
+        let dir = state.root().join("keys");
+        private_dir(&dir);
+        thegn_core::fsperm::write_owner_only_new(&dir.join("public-key"), b"").unwrap();
+        let mut calls = 0;
+        let actual = load_or_create_in(
+            &dir,
+            || {
+                calls += 1;
+                Ok((SECRET.into(), PUBLIC.into()))
+            },
+            |_| Ok(PUBLIC.into()),
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(actual.public, PUBLIC);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("public-key")).unwrap(),
+            PUBLIC
         );
     }
 

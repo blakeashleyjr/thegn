@@ -24,7 +24,7 @@ pub(crate) mod issues;
 pub(crate) mod keys;
 pub(crate) mod logs;
 mod media;
-mod merge_queue;
+pub(crate) mod merge_queue;
 mod misc;
 pub(crate) mod my_work;
 pub(crate) mod notifications;
@@ -295,7 +295,9 @@ pub(super) fn list_len(section: Section, ctx: &SectionCtx) -> Option<usize> {
             Some(notifications::visible_indices(&ctx.model.panel, ctx.ui).len())
         }
         Section::Logs => Some(logs::visible_lines(&ctx.model.panel, ctx.ui).count()),
-        Section::MergeQueue => Some(ctx.model.panel.merge_queue.len()),
+        Section::MergeQueue => {
+            Some(merge_queue::visible_indices(ctx.model, ctx.pipeline_lane.as_deref()).len())
+        }
         Section::Share => Some(ctx.model.shares.len()),
         Section::Forward => {
             Some(ctx.model.forwards.len() + usize::from(ctx.model.preview.is_some()))

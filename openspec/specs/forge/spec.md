@@ -93,6 +93,23 @@ mention list and count as a successful poll.
 - **WHEN** `pr_status` returns `ForgeError::Offline`
 - **THEN** the panel state is `Offline`, `is_transient()` is true, and the cache keeps its previous definitive row
 
+#### Scenario: A quoted identifier does not select an error class
+
+- **WHEN** a CLI error message names a quoted repository, branch, or ref containing a class keyword such as `authentication`
+- **THEN** words inside quoted spans, including escaped double quotes, do not select that class
+- **AND** the failure is classified from the text outside the quotes
+
+#### Scenario: An HTTP answer is not a transport failure
+
+- **WHEN** the CLI reports an explicit HTTP server-error status such as `http 504: operation timed out`
+- **THEN** the error is classified as `Other`, not `Offline`, even if the message contains timeout or reset wording
+- **AND** genuine DNS, TCP, TLS, or SSH transport failures are classified as `Offline`
+
+#### Scenario: A silent nonzero CLI exit reports a diagnostic
+
+- **WHEN** the CLI exits nonzero with no stderr output
+- **THEN** the error is `Other` with a message naming the command and the exit status
+
 ### Requirement: Forges are routed per host and probed
 
 A `ForgeSet` SHALL hold one forge per `[[forges]]` entry keyed by host plus the GitHub default, SHALL select by the worktree's `origin` host, and every forge SHALL implement `Probe` so `thegn doctor` lists it. Reserved kinds (`forgejo`, `gitea`) MUST NOT produce a forge; doctor reports them as reserved.
@@ -284,3 +301,10 @@ deadlines SHALL record global failure evidence.
 - **WHEN** the native GitHub client transport fails or the request deadline expires
 - **THEN** shared connectivity records failure evidence and the operation remains Offline
 - **AND** fallback is not attempted as though the native implementation were absent
+
+#### Scenario: The onboarding wizard writes only fields the forge kind uses
+
+- **WHEN** the wizard adds a `github` forge
+- **THEN** its host and token are written empty
+- **AND** an existing entry of the same name that changes kind loses its previous host and token
+

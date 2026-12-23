@@ -257,3 +257,159 @@ fn explicit_decisions_produce_a_dispatchable_chunk() {
     assert!(out.contains("**READY — every conflict has an explicit decision.**"));
     assert!(!out.contains("_(state it)_"));
 }
+
+#[test]
+fn a_heading_underline_in_the_base_is_not_the_separator() {
+    // Regression: markers were matched by prefix, so a reStructuredText
+    // underline (`==========`) in the base section was taken for the `=======`
+    // separator. The base then looked empty and a rewrite of existing text was
+    // reported as a concurrent addition, with the rest of the base and the
+    // real separator folded into "their" side.
+    let rst = concat!(
+        "<<<<<<< HEAD\n",
+        "Usage (new)\n",
+        "||||||| base\n",
+        "==========\n",
+        "Old usage text\n",
+        "=======\n",
+        "Usage (theirs)\n",
+        ">>>>>>> main\n",
+    );
+    let hunks = classify_file(rst);
+    assert_eq!(hunks.len(), 1);
+    assert_eq!(hunks[0].class, HunkClass::Restructure);
+    assert_eq!(hunks[0].ours_hint, "Usage (new)");
+    assert_eq!(hunks[0].theirs_hint, "Usage (theirs)");
+}
+
+#[test]
+fn a_heading_underline_on_our_side_keeps_the_base_section() {
+    let rst = concat!(
+        "<<<<<<< HEAD\n",
+        "Title\n",
+        "==========\n",
+        "||||||| base\n",
+        "=======\n",
+        "Other title\n",
+        ">>>>>>> main\n",
+    );
+    let hunks = classify_file(rst);
+    assert_eq!(hunks.len(), 1);
+    assert_eq!(hunks[0].class, HunkClass::ConcurrentAdd);
+    assert_eq!(hunks[0].theirs_hint, "Other title");
+}
+
+#[test]
+fn a_larger_conflict_marker_size_pairs_its_own_markers() {
+    // `conflict-marker-size=9`: every marker of the hunk is nine wide, and a
+    // seven-wide run inside the hunk is content.
+    let wide = concat!(
+        "<<<<<<<<< HEAD\n",
+        "ours\n",
+        "||||||||| base\n",
+        "=======\n",
+        "=========\n",
+        "theirs\n",
+        ">>>>>>>>> main\n",
+    );
+    let hunks = classify_file(wide);
+    assert_eq!(hunks.len(), 1);
+    assert_eq!(hunks[0].class, HunkClass::Restructure);
+    assert_eq!(hunks[0].theirs_hint, "theirs");
+}
+
+#[test]
+fn a_labeled_separator_is_content_not_the_separator() {
+    // Git's `=======` separator never has a label, so a line starting with it
+    // followed by text belongs to the section (here the base) rather than
+    // ending it.
+    let base = concat!(
+        "<<<<<<< HEAD\n",
+        "ours\n",
+        "||||||| base\n",
+        "======= not the separator\n",
+        "original content\n",
+        "=======\n",
+        "theirs\n",
+        ">>>>>>> main\n",
+    );
+    let hunks = classify_file(base);
+    assert_eq!(hunks.len(), 1);
+    assert_eq!(hunks[0].class, HunkClass::Restructure);
+    assert_eq!(hunks[0].ours_hint, "ours");
+    assert_eq!(hunks[0].theirs_hint, "theirs");
+}
+
+#[test]
+fn a_larger_hunk_ignores_a_smaller_marker_shaped_content_line() {
+    // A nine-wide hunk carrying a literal seven-wide opening-like line in its
+    // ours section is still one complete hunk.
+    let wide = concat!(
+        "<<<<<<<<< HEAD\n",
+        "before\n",
+        "<<<<<<< example\n",
+        "after\n",
+        "||||||||| base\n",
+        "base\n",
+        "=========\n",
+        "theirs\n",
+        ">>>>>>>>> main\n",
+    );
+    let hunks = classify_file(wide);
+    assert_eq!(hunks.len(), 1);
+    assert_eq!(hunks[0].class, HunkClass::Restructure);
+    assert_eq!(hunks[0].ours_hint, "before");
+    assert_eq!(hunks[0].theirs_hint, "theirs");
+}
+
+#[test]
+fn malformed_report_tracks_only_recognized_openings() {
+    let labeled_separator = concat!(
+        "<<<<<<< HEAD\n",
+        "ours\n",
+        "||||||| base\n",
+        "======= not the separator\n",
+        "original content\n",
+        "=======\n",
+        "theirs\n",
+        ">>>>>>> main\n",
+    );
+    let (hunks, malformed) = classify_file_with_malformed(labeled_separator);
+    assert_eq!(hunks.len(), 1);
+    assert!(!malformed);
+
+    let wide = concat!(
+        "<<<<<<<<< HEAD\n",
+        "before\n",
+        "<<<<<<< example\n",
+        "after\n",
+        "||||||||| base\n",
+        "base\n",
+        "=========\n",
+        "theirs\n",
+        ">>>>>>>>> main\n",
+    );
+    let (hunks, malformed) = classify_file_with_malformed(wide);
+    assert_eq!(hunks.len(), 1);
+    assert!(!malformed);
+
+    let (hunks, malformed) = classify_file_with_malformed("<<<<<<< HEAD\nours\n");
+    assert!(hunks.is_empty());
+    assert!(malformed);
+
+    let tangled = concat!(
+        "<<<<<<< HEAD\n",
+        "ours\n",
+        "<<<<<<< HEAD\n",
+        "ours2\n",
+        "||||||| base\n",
+        "b\n",
+        "=======\n",
+        "theirs2\n",
+        ">>>>>>> main\n",
+    );
+    let (hunks, malformed) = classify_file_with_malformed(tangled);
+    assert_eq!(hunks.len(), 1);
+    assert_eq!(hunks[0].class, HunkClass::Restructure);
+    assert!(malformed, "the outer incomplete opening is still reported");
+}

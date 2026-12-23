@@ -163,6 +163,14 @@ pub(crate) fn provision_managed(
         )
     })?;
     let name = auto_host_name(&template.size, nonce);
+    // A long `size` makes the generated name an invalid provider name. Say so
+    // here: later steps would misreport it as a missing token or managed key.
+    thegn_svc::vps::registry::checked_name(&name).map_err(|error| {
+        anyhow!(
+            "autoscale lane {}: engine host name {name} is not a valid provider name ({error}); use a shorter size",
+            template.lane_key()
+        )
+    })?;
     let pc = lane_provider_config(template);
     let provider = crate::provider_factory::vps_provider_for(&pc, &name)
         .ok_or_else(|| anyhow!("no API token / managed key for {}", template.provider))?;
@@ -338,7 +346,7 @@ fn cool_lane(db: &Db, template: &ManagedTemplate, reason: &str, cfg: &Config) {
         .health_get(&key)
         .ok()
         .flatten()
-        .map(|m| m.consecutive + 1)
+        .map(|m| m.consecutive.saturating_add(1))
         .unwrap_or(1);
     let base = cfg.placement.autoscale.cooldown_secs.max(1);
     let mult = 2u64
@@ -896,6 +904,23 @@ mod tests {
     }
 
     #[test]
+    fn provision_reports_an_overlong_size_as_an_invalid_name() {
+        let _state = crate::testenv::IsolatedState::new();
+        let cfg = Config::default();
+        let db = Db::open_memory().unwrap();
+        // "tg-auto-" + 40 + "-" + 16 hex = 65 bytes, past the 63-byte limit.
+        let t = ManagedTemplate {
+            provider: "hetzner".into(),
+            size: "x".repeat(40),
+            ..Default::default()
+        };
+        let err = format!("{:#}", provision_managed(&cfg, &db, &t).unwrap_err());
+        assert!(err.contains("not a valid provider name"), "{err}");
+        assert!(!err.contains("API token"), "{err}");
+        assert!(db.live_compute_meters().unwrap().is_empty());
+    }
+
+    #[test]
     fn cooldown_escalates_and_caps() {
         let cfg = Config::default(); // cooldown_secs = 60
         let db = Db::open_memory().unwrap();
@@ -920,6 +945,33 @@ mod tests {
             m.retry_at_ms - m.since_ms,
             (60 * COOLDOWN_CAP_MULT * 1000) as i64,
             "escalation capped"
+        );
+    }
+
+    #[test]
+    fn cooldown_escalation_saturates_a_corrupt_count() {
+        let cfg = Config::default();
+        let db = Db::open_memory().unwrap();
+        let t = ManagedTemplate {
+            provider: "hetzner".into(),
+            size: "cx32".into(),
+            ..Default::default()
+        };
+        db.health_mark(&HealthMarker {
+            key: t.lane_key(),
+            kind: "create_failure".into(),
+            reason: "boom".into(),
+            since_ms: 1000,
+            retry_at_ms: 5000,
+            consecutive: u32::MAX,
+        })
+        .unwrap();
+        cool_lane(&db, &t, "boom again", &cfg);
+        let m = db.health_get(&t.lane_key()).unwrap().unwrap();
+        assert_eq!(m.consecutive, u32::MAX);
+        assert_eq!(
+            m.retry_at_ms - m.since_ms,
+            (60 * COOLDOWN_CAP_MULT * 1000) as i64
         );
     }
 

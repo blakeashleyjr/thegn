@@ -32,6 +32,7 @@ pub(super) fn state_glyph(s: CiState) -> Seg {
 /// never disagree. History stays reachable through the drill-in (`↵`/`v`).
 /// The event-loop dispatch (`actions::CiActionCtx`) resolves the row cursor
 /// through this same list so Enter/`o`/`r`/`c` hit the run the user sees.
+#[allow(dead_code)]
 pub(crate) fn display_runs(panel: &crate::panel::PanelData) -> Vec<&thegn_core::ci::CiRun> {
     thegn_core::ci::latest_per_workflow(&panel.ci_runs)
 }
@@ -42,16 +43,26 @@ pub(crate) fn display_runs_for_lane<'a>(
     panel: &'a crate::panel::PanelData,
     lane: Option<&str>,
 ) -> Vec<&'a thegn_core::ci::CiRun> {
-    display_runs(panel)
-        .into_iter()
-        .filter(|run| {
-            lane.is_none_or(|key| {
-                run.branch
-                    .to_ascii_lowercase()
-                    .contains(&key.to_ascii_lowercase())
-            })
-        })
-        .collect()
+    thegn_core::ci::latest_per_workflow_where(&panel.ci_runs, |run| {
+        lane.is_none_or(|key| branch_names_lane(&run.branch, key))
+    })
+}
+
+/// Whether `branch` names the lane `key` as a whole token (case-insensitive):
+/// the match must not continue into a neighbouring letter or digit, so lane
+/// `THE-69` claims `thegn/worker/THE-69` and `the-69-fix` but never another
+/// lane's `THE-694` branch.
+fn branch_names_lane(branch: &str, key: &str) -> bool {
+    if key.is_empty() {
+        return true;
+    }
+    let branch = branch.to_ascii_lowercase();
+    let key = key.to_ascii_lowercase();
+    let is_word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    branch.match_indices(key.as_str()).any(|(at, _)| {
+        !is_word(branch[..at].chars().next_back())
+            && !is_word(branch[at + key.len()..].chars().next())
+    })
 }
 
 /// The rollup summary line shared by the list and full views: per-state counts
@@ -395,6 +406,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn lane_filter_matches_whole_lane_keys_only() {
+        let run = |name: &str, branch: &str| CiRun {
+            name: name.into(),
+            branch: branch.into(),
+            ..Default::default()
+        };
+        let data = crate::panel::PanelData {
+            ci_runs: vec![
+                run("mine", "thegn/worker/THE-69"),
+                run("suffixed", "the-69-fix"),
+                run("other lane", "thegn/worker/THE-694"),
+                run("prefixed", "xTHE-69"),
+            ],
+            ..Default::default()
+        };
+        let names: Vec<&str> = display_runs_for_lane(&data, Some("THE-69"))
+            .iter()
+            .map(|run| run.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["mine", "suffixed"]);
+        assert_eq!(display_runs_for_lane(&data, None).len(), 4);
+    }
+
+    #[test]
+    fn lane_filter_runs_before_workflow_dedupe() {
+        // Newest-first, same workflow: the newer THE-694 run must not hide
+        // the lane's own THE-69 run.
+        let run = |name: &str, branch: &str| CiRun {
+            name: name.into(),
+            branch: branch.into(),
+            ..Default::default()
+        };
+        let data = crate::panel::PanelData {
+            ci_runs: vec![
+                run("CI", "thegn/worker/THE-694"),
+                run("CI", "thegn/worker/THE-69"),
+            ],
+            ..Default::default()
+        };
+        let got = display_runs_for_lane(&data, Some("THE-69"));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].branch, "thegn/worker/THE-69");
     }
 
     #[test]

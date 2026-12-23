@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use thegn_core::config::Config;
 use thegn_core::plugin_api::{
     API_VERSION, CadenceHint, Capability, ExtensionPoint, HOST_EXTENSION_SUPPORT, HostContract,
-    NegotiatedManifest, PluginSpec, SupportState, WorktreeFieldCaps,
+    NegotiatedManifest, PluginSpec, RejectionKind, SupportState, WorktreeFieldCaps,
 };
 
 pub use thegn_core::plugin_api::MAX_PLUGIN_TIMEOUT_SECS;
@@ -113,6 +113,9 @@ pub(crate) fn directory_cwd_problem(plugin: &LoadedPlugin) -> Option<String> {
     if !candidate.starts_with(&canonical_dir) {
         return Some("directory plugin cwd resolves outside its plugin directory".into());
     }
+    if !candidate.is_dir() {
+        return Some("directory plugin cwd is not a directory".into());
+    }
     None
 }
 
@@ -121,6 +124,8 @@ pub(crate) fn directory_cwd_problem(plugin: &LoadedPlugin) -> Option<String> {
 pub struct SpecProblem {
     pub plugin: String,
     pub problem: String,
+    /// Stable negotiation classification when the problem came from a rejected contribution.
+    pub rejection_kind: Option<RejectionKind>,
 }
 
 /// Admission decision for one discovered plugin specification.
@@ -167,17 +172,17 @@ pub fn clamp_sub_floor_intervals(plugin: &mut LoadedPlugin) -> Vec<(String, u64)
 }
 
 impl AdmittedPluginSet {
-    /// Return negotiated plugins when set-wide validation passed. Invalid dot
-    /// IDs are refused individually; disabled and untrusted plugins remain
-    /// non-startable.
+    /// Return negotiated plugins when set-wide validation passed. Plugins with
+    /// invalid IDs are refused individually; disabled and untrusted plugins
+    /// remain non-startable.
     pub fn startable(&self) -> Result<Vec<(&LoadedPlugin, &NegotiatedManifest)>, Vec<SpecProblem>> {
         let mut problems = self.set_problems.clone();
         for admitted in &self.plugins {
             if let PluginDecision::Invalid(invalid) = &admitted.decision {
-                // Dot IDs are reported by `plugin check` and refused as
+                // Invalid IDs are reported by `plugin check` and refused as
                 // individual plugins; they must not prevent valid siblings
                 // from starting.
-                if !matches!(admitted.plugin.spec.manifest.id.as_str(), "." | "..") {
+                if valid_plugin_id(admitted.plugin.spec.manifest.id.as_str()) {
                     problems.extend(invalid.iter().cloned());
                 }
             }
@@ -265,6 +270,7 @@ pub fn admit_with_backend(
                                 rejected.contribution.id.as_str(),
                                 rejected.reason
                             ),
+                            rejection_kind: Some(rejected.kind),
                         }
                     }));
                     if problems.is_empty() {
@@ -277,6 +283,7 @@ pub fn admit_with_backend(
                     problems.push(SpecProblem {
                         plugin: id,
                         problem,
+                        rejection_kind: None,
                     });
                     PluginDecision::Invalid(problems)
                 }
@@ -350,7 +357,12 @@ fn read_manifest(path: &Path) -> Result<(String, String), String> {
 
 impl std::fmt::Display for SpecProblem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.plugin, self.problem)
+        if let Some(RejectionKind::Unsupported { state }) = self.rejection_kind {
+            let state = state.map_or("unknown", SupportState::as_str);
+            write!(f, "{}: unsupported ({state}): {}", self.plugin, self.problem)
+        } else {
+            write!(f, "{}: {}", self.plugin, self.problem)
+        }
     }
 }
 
@@ -389,6 +401,7 @@ fn discover_with_digests(
                 problems.push(SpecProblem {
                     plugin: plugin.spec.manifest.id.as_str().to_string(),
                     problem: format!("could not digest [[plugins]] entry: {error}"),
+                    rejection_kind: None,
                 });
                 source_digests.push(String::new());
             }
@@ -523,6 +536,7 @@ fn discovery_problem(path: &Path, problem: String) -> SpecProblem {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string()),
         problem,
+        rejection_kind: None,
     }
 }
 
@@ -615,6 +629,7 @@ fn duplicate_id_problems<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<SpecProb
                 } else {
                     format!("duplicate plugin id (differs only by case from {first:?})")
                 },
+                rejection_kind: None,
             });
         } else {
             seen.insert(canonical, id.to_string());
@@ -637,6 +652,7 @@ pub fn check_spec(p: &LoadedPlugin) -> Vec<SpecProblem> {
         Err(e) => out.push(SpecProblem {
             plugin: p.spec.manifest.id.as_str().to_string(),
             problem: e,
+            rejection_kind: None,
         }),
         Ok(neg) => {
             for rejected in &neg.rejected_contributions {
@@ -647,11 +663,21 @@ pub fn check_spec(p: &LoadedPlugin) -> Vec<SpecProblem> {
                         rejected.contribution.id.as_str(),
                         rejected.reason
                     ),
+                    rejection_kind: Some(rejected.kind),
                 });
             }
         }
     }
     out
+}
+
+fn valid_plugin_id(id: &str) -> bool {
+    (MIN_PLUGIN_ID_BYTES..=MAX_PLUGIN_ID_BYTES).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        && id != "."
+        && id != ".."
 }
 
 fn check_spec_fields(p: &LoadedPlugin) -> Vec<SpecProblem> {
@@ -661,6 +687,7 @@ fn check_spec_fields(p: &LoadedPlugin) -> Vec<SpecProblem> {
         out.push(SpecProblem {
             plugin: id.clone(),
             problem,
+            rejection_kind: None,
         })
     };
     if let Some(problem) = directory_cwd_problem(p) {
@@ -670,13 +697,7 @@ fn check_spec_fields(p: &LoadedPlugin) -> Vec<SpecProblem> {
     // The id names the plugin's private state directory (`plugins/<id>`), so
     // the dot segments `ensure_plugin_state_dir` refuses at launch are refused
     // here too rather than passing `plugin check` and never starting.
-    if !(MIN_PLUGIN_ID_BYTES..=MAX_PLUGIN_ID_BYTES).contains(&id.len())
-        || !id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-        || id == "."
-        || id == ".."
-    {
+    if !valid_plugin_id(&id) {
         push(format!(
             "plugin id must be {MIN_PLUGIN_ID_BYTES}..={MAX_PLUGIN_ID_BYTES} ASCII bytes using [A-Za-z0-9._-], and not \".\" or \"..\""
         ));
@@ -874,6 +895,7 @@ pub fn native_trust_refusal_with(
     Some(SpecProblem {
         plugin: plugin.spec.manifest.id.as_str().to_string(),
         problem,
+        rejection_kind: None,
     })
 }
 
@@ -900,7 +922,8 @@ mod tests {
     use super::*;
     use std::fmt::Write as _;
     use thegn_core::plugin_api::{
-        ApiVersion, Contribution, ExtensionPoint, HOST_VERB_SUPPORT, PluginManifest,
+        ADAPTER_DISPOSITIONS, AdapterDecision, ApiVersion, Contribution, ExtensionPoint,
+        HOST_VERB_SUPPORT, PluginManifest, PluginMode, RejectionKind,
     };
 
     /// The missing-backend reason these tests admit against, so they behave
@@ -1068,6 +1091,24 @@ mod tests {
     }
 
     #[test]
+    fn directory_plugin_relative_cwd_must_be_a_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins/hello");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("plugin.toml"), "").unwrap();
+        let mut plugin = LoadedPlugin {
+            spec: spec("dir-hello", vec!["true".into()]),
+            dir: Some(dir),
+            trusted_native_ignored: false,
+        };
+        plugin.spec.cwd = "plugin.toml".into();
+        assert_eq!(
+            directory_cwd_problem(&plugin).as_deref(),
+            Some("directory plugin cwd is not a directory")
+        );
+    }
+
+    #[test]
     fn check_flags_missing_command_bad_api_and_duplicates() {
         let tmp = tempfile::tempdir().unwrap();
         let mut cfg = Config::default();
@@ -1124,6 +1165,30 @@ mod tests {
                 .iter()
                 .any(|problem| problem.problem.contains("plugin id must be"))
         );
+    }
+
+    #[test]
+    fn invalid_id_is_reported_without_blocking_a_valid_sibling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut hello = spec("hello", vec!["true".into()]);
+        hello.trusted_native = true;
+        let cfg = Config {
+            plugins: vec![spec("has:delimiter", vec!["true".into()]), hello],
+            ..Default::default()
+        };
+
+        let problems = check_specs(&cfg, tmp.path());
+        assert!(problems.iter().any(|problem| {
+            problem.plugin == "has:delimiter" && problem.problem.contains("plugin id must be")
+        }));
+
+        let admitted = admit(&cfg, tmp.path());
+        let startable = admitted.startable().unwrap();
+        assert_eq!(startable.len(), 1);
+        assert_eq!(startable[0].0.spec.manifest.id.as_str(), "hello");
+        assert!(admitted.problems().iter().any(|problem| {
+            problem.plugin == "has:delimiter" && problem.problem.contains("plugin id must be")
+        }));
     }
 
     #[test]
@@ -1768,6 +1833,9 @@ cadence = { kind = "interval", millis = 250 }
         let contract = host_contract();
         let developer_guide = include_str!("../../../../docs/extending/plugin.md");
         let help = include_str!("../../../../docs/help/plugins.md");
+        assert!(help.contains("../extending/plugin.md#current-host-support-api-06"));
+        assert!(!help.contains("are reserved wire vocabulary"));
+        assert!(!help.contains("are deferred wire vocabulary"));
         for row in HOST_EXTENSION_SUPPORT {
             let name = row.extension_point.wire_name();
             assert!(
@@ -1881,26 +1949,41 @@ cadence = { kind = "interval", millis = 250 }
             );
         }
 
-        for (name, capability) in [
-            ("Automation", "surface:automation"),
-            ("HarnessAdapter", "surface:harness"),
-            ("ProgramAdapter", "surface:program"),
-            ("CiProvider", "surface:provider"),
-            ("ForgeProvider", "surface:provider"),
-        ] {
+        for disposition in ADAPTER_DISPOSITIONS {
+            let name = disposition.extension_point.wire_name();
             let row = developer_guide.lines().find_map(|line| {
                 let cells = line
                     .strip_prefix('|')?
                     .split('|')
                     .map(str::trim)
                     .collect::<Vec<_>>();
-                (cells.len() >= 8 && cells[0].trim_matches('`') == name).then_some(cells)
+                // Eight columns plus the empty cell after the closing pipe;
+                // the seven-column support matrix never matches.
+                (cells.len() >= 9 && cells[0].trim_matches('`') == name).then_some(cells)
             });
-            let row = row.unwrap_or_else(|| panic!("deferred disposition omits {name}"));
-            assert_eq!(row[1], "defer", "wrong disposition for {name}");
-            assert_eq!(row[2], "THE-200", "wrong owner issue for {name}");
-            assert_eq!(row[3].trim_matches('`'), capability);
-            assert_eq!(row[4], "none", "unexpected host-call scopes for {name}");
+            let row = row.unwrap_or_else(|| panic!("adapter disposition omits {name}"));
+            assert_eq!(
+                row[1],
+                disposition.decision.as_str(),
+                "wrong disposition for {name}"
+            );
+            assert_eq!(
+                row[2], disposition.owner_issue,
+                "wrong owner issue for {name}"
+            );
+            assert_eq!(row[3].trim_matches('`'), disposition.capability);
+            if disposition.host_call_scopes.is_empty() {
+                assert_eq!(row[4], "none", "unexpected host-call scopes for {name}");
+            }
+            assert_eq!(
+                row[6], disposition.lifecycle_and_resources,
+                "wrong lifecycle and resource boundary for {name}"
+            );
+            assert_eq!(
+                row[7], disposition.trust_boundary,
+                "wrong trust boundary for {name}"
+            );
+            assert!(help.contains(name), "plugin help omits {name}");
         }
 
         let example: PluginSpec = toml::from_str(include_str!(
@@ -1909,6 +1992,148 @@ cadence = { kind = "interval", millis = 250 }
         .unwrap();
         assert_eq!(example.manifest.api, API_VERSION);
         assert!(negotiate(&example).is_ok());
+    }
+
+    #[test]
+    fn plugin_check_reports_every_non_adopted_adapter_as_typed_unsupported() {
+        for disposition in ADAPTER_DISPOSITIONS
+            .iter()
+            .filter(|row| row.decision != AdapterDecision::Adopt)
+        {
+            let name = disposition.extension_point.wire_name();
+            let mut plugin_spec = spec("adapter-check", vec!["true".into()]);
+            plugin_spec.mode = PluginMode::Resident;
+            plugin_spec
+                .manifest
+                .capabilities
+                .push(Capability::parse(disposition.capability).unwrap());
+            plugin_spec.manifest.contributions.push(Contribution {
+                id: thegn_core::plugin_api::ContributionId::new("adapter-check.row"),
+                extension_point: disposition.extension_point.clone(),
+                label: "Adapter".into(),
+                surface: Some(thegn_core::plugin_api::SurfaceId::new(
+                    "adapter-check.surface",
+                )),
+                cadence: CadenceHint::OnDemand,
+                metadata: Default::default(),
+                caps: serde_json::Value::Null,
+                chord: None,
+            });
+
+            let negotiated = negotiate(&plugin_spec).unwrap();
+            assert!(negotiated.accepted_contributions.is_empty(), "{name}");
+            assert!(
+                !negotiated
+                    .supported_extension_points
+                    .contains(&disposition.extension_point),
+                "{name} must not be registrable at runtime"
+            );
+            assert_eq!(
+                negotiated.rejected_contributions[0].kind,
+                RejectionKind::Unsupported {
+                    state: Some(SupportState::Reserved)
+                },
+                "{name}"
+            );
+
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = Config {
+                plugins: vec![plugin_spec.clone()],
+                ..Default::default()
+            };
+            let admitted = admit(&cfg, tmp.path());
+            let admitted_problems = admitted.problems();
+            assert_eq!(
+                admitted_problems[0].rejection_kind,
+                Some(RejectionKind::Unsupported {
+                    state: Some(SupportState::Reserved)
+                }),
+                "admission must preserve the unsupported type for {name}"
+            );
+            assert!(
+                admitted_problems[0]
+                    .to_string()
+                    .contains("unsupported (reserved):"),
+                "plugin check output must expose a stable unsupported result: {admitted_problems:?}"
+            );
+            assert!(admitted.startable().is_err(), "{name} must not start");
+
+            let problems = check_spec(&LoadedPlugin {
+                spec: plugin_spec,
+                dir: None,
+                trusted_native_ignored: false,
+            });
+            assert!(
+                problems.iter().any(|problem| problem
+                    .problem
+                    .contains(&format!("unsupported extension point {name}: reserved"))),
+                "plugin check must report {name} unsupported: {problems:?}"
+            );
+            assert_eq!(
+                problems[0].rejection_kind,
+                Some(RejectionKind::Unsupported {
+                    state: Some(SupportState::Reserved)
+                }),
+                "standalone check must preserve the unsupported type for {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_manifest_with_deferred_adapter_is_typed_and_non_startable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut plugin_spec = spec("mixed-adapter", vec!["true".into()]);
+        plugin_spec.mode = PluginMode::Resident;
+        plugin_spec
+            .manifest
+            .capabilities
+            .extend([
+                Capability::new("surface", "statusbar"),
+                Capability::new("surface", "provider"),
+            ]);
+        plugin_spec
+            .manifest
+            .contributions
+            .push(interval_contribution("mixed-adapter.status", 1_000));
+        plugin_spec.manifest.contributions.push(Contribution {
+            id: thegn_core::plugin_api::ContributionId::new("mixed-adapter.ci"),
+            extension_point: ExtensionPoint::CiProvider,
+            label: "CI".into(),
+            surface: Some(thegn_core::plugin_api::SurfaceId::new("mixed-adapter.ci")),
+            cadence: CadenceHint::OnDemand,
+            metadata: Default::default(),
+            caps: serde_json::Value::Null,
+            chord: None,
+        });
+        let cfg = Config {
+            plugins: vec![plugin_spec],
+            ..Default::default()
+        };
+        let negotiated = negotiate(&cfg.plugins[0]).unwrap();
+        assert_eq!(negotiated.accepted_contributions.len(), 1);
+        assert_eq!(negotiated.rejected_contributions.len(), 1);
+
+        let admitted = admit(&cfg, tmp.path());
+        assert_eq!(
+            admitted.plugins[0]
+                .plugin
+                .spec
+                .manifest
+                .contributions
+                .len(),
+            2
+        );
+        let PluginDecision::Invalid(problems) = &admitted.plugins[0].decision else {
+            panic!("a rejected deferred adapter must invalidate the whole plugin");
+        };
+        assert_eq!(problems.len(), 1);
+        assert_eq!(
+            problems[0].rejection_kind,
+            Some(RejectionKind::Unsupported {
+                state: Some(SupportState::Reserved)
+            })
+        );
+        assert!(admitted.startable().is_err());
     }
 
     #[test]

@@ -141,14 +141,14 @@ search-global	Local	-
 search-pane	Local	-
 search-replace-open	Local	-
 setup-wizard	CatalogMissing	config.set
-share-worktree-port	CatalogMissing	shares.start
+share-worktree-port	Catalog	shares.start
 show-diff	Catalog	git.diff
 shrink-strip	Local	-
 sidebar-narrower	Local	-
 sidebar-wider	Local	-
 split-down	Session	SplitPane
 split-right	Session	SplitPane
-stop-worktree-share	CatalogMissing	shares.stop
+stop-worktree-share	Catalog	shares.stop
 swap-pane-down	Session	SwapPanes
 swap-pane-left	Session	SwapPanes
 swap-pane-right	Session	SwapPanes

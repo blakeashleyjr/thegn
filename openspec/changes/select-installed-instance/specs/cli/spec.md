@@ -28,11 +28,30 @@ issues.list` with dev overrides in its environment
 - **THEN** git and its hooks receive the stable environment, preserve argv
   boundaries, and return the command's exit status unchanged
 
+#### Scenario: Unix no-shell program lookup
+
+- **WHEN** `thegn instance exec` runs a bare program name on Unix
+- **THEN** it searches the child's `PATH` in order, treating an empty program as
+  not found and skipping entries that are missing or not directories
+- **AND** an explicitly empty `PATH` or empty element names the current
+  directory, while a `PATH` absent from the effective environment searches
+  `/bin:/usr/bin`
+- **AND** a program containing `/` is executed as named and reports its own
+  error, including `ENOTDIR`
+
 #### Scenario: Unknown or uninstalled instance
 
 - **WHEN** an unknown instance is selected or its binary is unavailable
 - **THEN** the CLI exits with status 3 and reports known instance names or an
   installation hint
+
+#### Scenario: Non-absolute PATH entries never select an installation
+
+- **WHEN** `PATH` contains a relative or drive-rooted (non-absolute) entry that
+  holds a `thegn` executable
+- **THEN** discovery ignores that entry, falling back to the managed stable
+  binary when no absolute PATH installation exists, and selects an absolute
+  PATH installation when one is present
 
 #### Scenario: Schema mismatch
 

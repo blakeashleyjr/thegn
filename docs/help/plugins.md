@@ -22,8 +22,8 @@ Two equivalent homes:
   fields. Its `cwd` defaults to that directory, and a relative `cwd` is
   resolved against that directory. It must resolve inside the plugin directory;
   parent paths and symlinks that leave the directory are refused. A one-shot
-  launch refuses a configured or default `cwd` that no longer exists (say the
-  directory was renamed).
+  or resident launch refuses a configured or default `cwd` that no longer
+  exists (say the directory was renamed).
 
 Plugins start with a clean environment: only PATH, HOME, the user, locale,
 time-zone, terminal, and temp-directory variables (plus the Windows system
@@ -31,7 +31,12 @@ variables a process needs) are passed through, along with the plugin's own
 `env` map. Tokens, agent sockets, and thegn's own variables are not passed
 through unless the user's `[[plugins]]` entry sets `trusted_native = true`,
 which keeps the full environment, including variables whose name or value
-is not UTF-8. In particular, untrusted plugins do not receive `XDG_*`
+is not UTF-8. The repo-targeting Git variables (`GIT_DIR`, `GIT_WORK_TREE`,
+`GIT_INDEX_FILE`, `GIT_COMMON_DIR`, `GIT_NAMESPACE`, `GIT_OBJECT_DIRECTORY`,
+`GIT_ALTERNATE_OBJECT_DIRECTORIES`) are always removed, even when inherited or
+set in `env`, so a plugin never acts on the repository thegn has open;
+sandboxed plugins also lose `SSH_AUTH_SOCK` even when `env` sets it. In
+particular, untrusted plugins do not receive `XDG_*`
 config, state, data, or runtime paths; `DISPLAY`,
 `WAYLAND_DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`, `SHELL`, `SSL_CERT_FILE`,
 `NIX_SSL_CERT_FILE`, `RUST_LOG`, or proxy variables. Notification and GUI
@@ -49,7 +54,11 @@ secret-looking names such as `*_TOKEN`.
 Every plugin gets `THEGN_PLUGIN_STATE_DIR`, a private (owner-only) directory
 under thegn's state directory (`plugins/<id>`), created before the plugin
 starts; if it cannot be created safely (for example a symlink sits in its
-place) that plugin is refused and the others still start. It is a place to
+place) that plugin is refused and the others still start. The host always
+overwrites this variable: a `THEGN_PLUGIN_STATE_DIR` entry in a `[[plugins]]`
+config entry is ignored without parsing or resolving its value, so even an
+unresolved secret reference there does not refuse the plugin. A directory
+`plugin.toml` still refuses a secret reference for this key. It is a place to
 keep state, not a sandbox. The plugin sandbox, below, is what contains the
 process.
 
@@ -98,9 +107,11 @@ admitted with.
   100 ms are rejected; intervals from 100 through 999 ms are raised to 1 second
   when the plugin loads, with a warning naming the plugin. Each tick of a
   one-shot plugin spawns a process, so choose the longest cadence that is useful.
-  Output still unread at the reader deadline is discarded; messages already read are kept. Each run accepts at most 20,000
-  lines, 1 MiB per line, 8 MiB of retained stdout, and keeps up to 8 KiB of
-  stderr.
+  Output still unread at the reader deadline is discarded; messages already read
+  are kept. Each run accepts at most 20,000 non-blank records (blank lines are
+  ignored and do not count toward the limit), 1 MiB per record, 8 MiB of retained
+  stdout, and keeps up to 8 KiB of stderr. Extra non-blank records and oversized
+  records mark the output truncated.
   At most four one-shot runs, scheduled or started from the palette,
   run at once across all plugins. Each plugin's first one-shot run uses the
   same limit: if the cap is full, it stays pending until a later scheduler
@@ -126,7 +137,7 @@ notification center; a `PaletteAction` contribution appears as a row in the
 log surface them.
 
 A view over 256 rows, 4096 spans or 128 KiB of text is rejected, and the
-previous view stays in place. JSON frames nested more than 32 levels are
+previous view stays in place. JSON frames nested more than 64 levels are
 rejected before parsing.
 
 Plugin declarations are bounded too: a manifest may have up to 64 contributions
@@ -176,12 +187,8 @@ dropped.
 It requires `surface:rowfield`; its `caps.field` name uses
 `[a-z0-9_-]{1,32}`, and each `update` replaces the field's row values.
 
-The general compositor host accepts `WorktreeField`, `AppTab`,
-`StatusBarSegment`, `NotificationSource`, `PaletteAction`, and `IssueProvider`
-extension points. `PanelSection`, `SidebarTab`,
-`Theme`, `Automation`, `HarnessAdapter`, `ProgramAdapter`, `CiProvider`,
-`ForgeProvider`, and `DebugAdapter` are wire vocabulary only there:
-`thegn plugin check` rejects them until their host runtime lands. `DataSource`
+The generated [plugin support and disposition matrix](../extending/plugin.md#current-host-support-api-06)
+lists the support state for every extension point and host verb. `DataSource`
 has a separate, calendar-account-specific command adapter; it is not a general
 UI contribution. Native theme files and configured drawer tools are not runtime
 plugin surfaces.
@@ -280,19 +287,13 @@ existing issue JSON shapes and maps an RPC `unsupported` reply to the same
 typed unsupported behavior. Unanswered calls time out at the plugin's
 `timeout_secs` (clamped to 1–3600 seconds with a warning) and surface like any
 provider error. Re-invoking a running one-shot reports that the contribution
-is already running. `CiProvider`/`ForgeProvider`
-are reserved wire vocabulary for the same pattern.
+is already running. The support and disposition matrix records the CI and
+forge provider decisions.
 
-`Automation`, `HarnessAdapter`, and `ProgramAdapter` are also deferred wire
-vocabulary. The native automation engine owns rule evaluation; the harness
-registry is not open to plugins; and the program selector has no plugin
-lifecycle contract. `CiProvider` and `ForgeProvider` remain unsupported because
-their selectors cannot choose dynamic plugin providers. All five are rejected
-before adapter activation, allocate no adapter-specific resources, and gain no
-execution or network authority from their surface capability. An independently
-accepted contribution may still use the same plugin process. Each needs an owned
-implementation issue, a defined lifecycle/resource/trust contract, and
-conformance fixtures before host support can change.
+Any rejected contribution makes the whole enabled plugin invalid, so a
+manifest that combines a deferred adapter with an otherwise accepted
+contribution cannot start. The generated matrix is the canonical list of
+adapter decisions, lifecycle and resource boundaries, and trust limits.
 
 A manifest that is a symlink, or that lists the same capability twice, is
 refused. An issue plugin's update reply is checked against the requested
@@ -302,9 +303,11 @@ one issue id twice is refused.
 The standalone `thegn doctor` does not start resident plugins. Use
 `thegn plugin list --json` or `thegn plugin check` to inspect per-plugin
 containment; the human-readable plugin list shows trust, validation status,
-source, and `gated by`, with a generic containment note. The human-readable
-doctor report shows trust and `gated_by`; `thegn doctor --json` includes
-per-plugin containment and detailed admission status.
+source, and `gated by`, with a generic containment note. Human-readable plugin
+inspection output neutralizes terminal controls and bidi/invisible formatting
+in manifest- and plugin-derived text and redacts secret-shaped values. The
+human-readable doctor report shows trust and `gated_by`; `thegn doctor --json`
+includes per-plugin containment and detailed admission status.
 
 Plugin issue providers are served only by the running UI; the standalone
 `thegn issue list --status …` uses only your configured `[issues]` accounts
@@ -351,10 +354,13 @@ under a Seatbelt profile thegn generates for that plugin and runs through
 - **Filesystem.** Your home directory, thegn's own config, state, data and
   cache directories, the agent harness homes (`~/.claude`, `~/.codex`,
   `~/.pi`), `$XDG_RUNTIME_DIR` and the daemon's control-socket directory are
-  hidden. The plugin sees its own directory (or configured `cwd`, a relative
-  one resolved against the host's working directory, where it also starts)
-  and its program read-only by default, and its `THEGN_PLUGIN_STATE_DIR`
-  read-write. A
+  hidden. The plugin sees its own directory and its program read-only by
+  default, and its `THEGN_PLUGIN_STATE_DIR` read-write. An absolute configured
+  `cwd` is also bound read-only. A discovered directory plugin's relative
+  `cwd` resolves against its own directory and is bound read-only with it; a
+  config-declared plugin's relative `cwd` resolves against the host's working
+  directory, where bwrap also binds it read-only while macOS starts there
+  without adding a Seatbelt path grant. A
   permitted writable grant can cover the plugin directory or program. An
   `fs` capability names an absolute path: `fs:/srv/notes` (read-only) or
   `fs:rw:/srv/out` (read-write). Ordinary subpaths of your home may be

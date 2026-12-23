@@ -394,8 +394,8 @@ fn streaming_start_error(
     deadline: Instant,
 ) -> StreamingStartError {
     let remaining = deadline.saturating_duration_since(Instant::now());
-    let phase = remaining / 2;
-    let cleanup = owner.map(|owner| owner.stop(Duration::ZERO, phase));
+    let kill_settle = streaming_cleanup_kill_settle(remaining);
+    let cleanup = owner.map(|owner| owner.stop(Duration::ZERO, kill_settle));
     let stdout_reader_joined = join_reader_until(stdout_reader, deadline);
     let stderr_reader_joined = join_reader_until(stderr_reader, deadline);
     StreamingStartError {
@@ -406,6 +406,18 @@ fn streaming_start_error(
         stdout_reader_joined,
         stderr_reader_joined,
     }
+}
+
+/// Number of independent `kill_settle`-bounded phases in `TreeOwner::stop`
+/// when `term_grace` is zero: waiting for the container to empty after the
+/// kill, then reaping the leader.
+const TREE_STOP_KILL_SETTLE_PHASES: u32 = 2;
+
+/// Per-phase `kill_settle` for startup cleanup. Process-tree cleanup may use
+/// at most half of the remaining startup budget in total, summed across every
+/// bounded stop phase, so started readers keep the other half to join.
+fn streaming_cleanup_kill_settle(remaining: Duration) -> Duration {
+    remaining / (2 * TREE_STOP_KILL_SETTLE_PHASES)
 }
 
 fn join_reader_until(reader: Option<JoinHandle<()>>, deadline: Instant) -> bool {
@@ -705,6 +717,28 @@ mod streaming_start_tests {
         let mut command = Command::new("sh");
         command.args(["-c", "sleep 30 & wait"]);
         command
+    }
+
+    #[test]
+    fn streaming_cleanup_stop_budget_leaves_half_for_reader_joins() {
+        for remaining in [
+            Duration::ZERO,
+            Duration::from_nanos(3),
+            Duration::from_millis(1),
+            Duration::from_millis(999),
+            Duration::from_secs(60),
+        ] {
+            let kill_settle = super::streaming_cleanup_kill_settle(remaining);
+            let worst_case_stop = kill_settle * super::TREE_STOP_KILL_SETTLE_PHASES;
+            assert!(
+                worst_case_stop <= remaining / 2,
+                "stop may use {worst_case_stop:?} of {remaining:?}, starving reader joins"
+            );
+        }
+        assert_eq!(
+            super::streaming_cleanup_kill_settle(Duration::from_secs(8)),
+            Duration::from_secs(2)
+        );
     }
 
     #[test]

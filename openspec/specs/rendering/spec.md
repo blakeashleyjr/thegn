@@ -52,6 +52,28 @@ statusbar item list SHALL be the same list consumed by painting and hit testing.
 - **THEN** fitting reserves the same one-cell separator that painting emits,
   and the widget's hit span begins after that separator
 
+### Requirement: Chrome text clipping and label reservation use painted cells
+
+Direct chrome text primitives and the worktree/issue-label layout SHALL
+measure and clip text by the surface's painted-cell advance, reserving one cell
+for a standalone zero-width grapheme, so clipped text cannot overwrite an
+adjacent cell and reserved labels cannot overlap a neighboring badge or tab
+chip.
+
+#### Scenario: A leading combining mark is clipped beside a sentinel cell
+
+- **WHEN** a chrome text primitive paints a string beginning with a standalone
+  combining mark into a one-cell budget beside a sentinel cell
+- **THEN** the combining mark occupies its reserved cell and the sentinel cell
+  remains untouched
+
+#### Scenario: A worktree label begins with a combining mark
+
+- **WHEN** a worktree leaf begins with a standalone combining mark and an issue
+  badge follows it
+- **THEN** the full label and badge are painted without overlap, and the first
+  tab chip starts after the reserved gap
+
 ### Requirement: Statusbar keeper chips fit together under width pressure
 
 When key locking is active, the statusbar SHALL keep both the lock indication
@@ -374,3 +396,15 @@ navigation and Enter.
 - **WHEN** a custom command is configured with `j`, `k`, or `q` in either case
 - **THEN** its hotkey is omitted and the command remains reachable by selection
   and Enter
+
+#### Scenario: The owl's first splash frame has open eyes
+
+- **WHEN** the splash owl is sampled for the first time
+- **THEN** its eyes are open, because the blink window closes each cycle instead of opening it
+- **AND** an idle splash never holds the eyes shut
+
+#### Scenario: A blink schedules no wake
+
+- **WHEN** the owl blinks
+- **THEN** the blink only changes the frame drawn on a wake that already happens
+- **AND** it never schedules a wake of its own

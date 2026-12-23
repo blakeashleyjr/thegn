@@ -128,9 +128,9 @@ fn env_halt_reason_with(
         );
         return Some(SandboxHalt {
             env_name: pe.selected_env.clone(),
-            placement: format!("{:?}", envc.placement).to_lowercase(),
+            placement: envc.placement.as_str().to_string(),
             reason: format!(
-                "{} failed to parse ({}); the env selection was dropped",
+                "{} failed to parse ({}){OVERLAY_PARSE_DROPPED}",
                 pe.path.display(),
                 pe.error.lines().next().unwrap_or("").trim(),
             ),
@@ -286,6 +286,23 @@ fn env_halt_reason_with(
     None
 }
 
+/// Suffix of the halt reason for a repo overlay that failed to parse while it
+/// was selecting a non-local env (see `env_halt_reason_with`).
+const OVERLAY_PARSE_DROPPED: &str = "; the env selection was dropped";
+
+/// Prefix of the core `repo_overlay_conflict` message (two overlay formats).
+const OVERLAY_CONFLICT_PREFIX: &str = "multiple repo overlay formats are present";
+
+/// Suffix of the halt reason for a selected env that did not resolve (see
+/// `unresolved_env_reason`).
+const UNRESOLVED_ENV_SUFFIX: &str = "; its selection was dropped";
+
+/// True when the reason is the unconditional repo-overlay conflict: several
+/// overlay formats are present, so failover choices cannot change the gate.
+pub(crate) fn overlay_halt_is_conflict(reason: &str) -> bool {
+    reason.starts_with(OVERLAY_CONFLICT_PREFIX)
+}
+
 /// The halt reason for a provider env whose API token is unavailable. An empty
 /// `var` means there is nothing to resolve at all: no `api_key_env` and no
 /// built-in default for the provider, so name the missing setting instead of a
@@ -296,8 +313,17 @@ fn missing_token_reason(env_name: &str, provider: &str, var: &str) -> String {
             "no api_key_env set in [env.{env_name}.provider] and provider '{provider}' has no default token variable"
         )
     } else {
-        format!("API token {var} could not be resolved")
+        format!("API token {var}{TOKEN_UNRESOLVED_SUFFIX}")
     }
+}
+
+const TOKEN_UNRESOLVED_SUFFIX: &str = " could not be resolved";
+
+/// True for the reason `missing_token_reason` builds for a named token source.
+/// The source name is user-chosen (`api_key_env`), so its words must not be
+/// read as provider evidence (a `file:/srv/balance/fly.tok` is not a funds error).
+fn is_unresolved_token_reason(reason: &str) -> bool {
+    reason.starts_with("API token ") && reason.ends_with(TOKEN_UNRESOLVED_SUFFIX)
 }
 
 /// An unreadable worktree selection is a typed halt: the sandbox pin cannot be
@@ -326,10 +352,10 @@ pub(crate) fn remote_features_clamped() -> bool {
 pub(crate) fn unresolved_env_reason(name: &str) -> String {
     if remote_features_clamped() {
         format!(
-            "env '{name}' is not available on the stable channel: Kubernetes ([env.{name}] placement = \"k8s\"), cloud-provider environments other than Sprites and Vercel, and agent-only cloud workers are dev-channel only, so thegn dropped it (ssh and mosh environments are stable; to use this one set THEGN_CHANNEL=dev), or [env.{name}] is missing; its selection was dropped"
+            "env '{name}' is not available on the stable channel: Kubernetes ([env.{name}] placement = \"k8s\"), cloud-provider environments other than Sprites and Vercel, and agent-only cloud workers are dev-channel only, so thegn dropped it (ssh and mosh environments are stable; to use this one set THEGN_CHANNEL=dev), or [env.{name}] is missing{UNRESOLVED_ENV_SUFFIX}"
         )
     } else {
-        format!("env '{name}' is not defined ([env.{name}] missing); its selection was dropped")
+        format!("env '{name}' is not defined ([env.{name}] missing){UNRESOLVED_ENV_SUFFIX}")
     }
 }
 
@@ -344,12 +370,13 @@ pub(crate) fn mosh_server_hint(reason: &str) -> Option<&'static str> {
     )
 }
 
-/// remedy_text plus a `mosh-server` install hint when the halt reason names it.
+/// remedy_text plus a `mosh-server` install hint for a remote halt whose reason
+/// names the missing server.
 pub(crate) fn remedy_text_for(class: HaltClass, env_name: &str, reason: &str) -> String {
     let base = remedy_text(class, env_name);
-    match mosh_server_hint(reason) {
-        Some(hint) => format!("{hint}; {base}"),
-        None => base,
+    match (class, mosh_server_hint(reason)) {
+        (HaltClass::Remote, Some(hint)) => format!("{hint}; {base}"),
+        _ => base,
     }
 }
 
@@ -363,12 +390,19 @@ pub(crate) enum HaltClass {
     LocalRuntime,
     /// The selected env has no `[env.<name>]` table (or the channel dropped it).
     UndefinedEnv,
+    /// The repo `.thegn.*` overlay is ambiguous (several formats) or failed to
+    /// parse while selecting a non-local env: the fix is the file, not the env.
+    RepoOverlay,
 }
 
 pub(crate) fn classify_halt(placement: &str, reason: &str) -> HaltClass {
     // `unresolved_env_reason`: the selection named an env that does not resolve.
-    if reason.contains("its selection was dropped") {
+    // Match only the fixed suffix so user-controlled path/token words cannot win.
+    if reason.ends_with(UNRESOLVED_ENV_SUFFIX) {
         return HaltClass::UndefinedEnv;
+    }
+    if overlay_halt_is_conflict(reason) || reason.ends_with(OVERLAY_PARSE_DROPPED) {
+        return HaltClass::RepoOverlay;
     }
     let placement = placement.to_ascii_lowercase();
     // `Placement::label()` shapes: `local`, `ssh:<host>`, `mosh:<host>`,
@@ -390,7 +424,7 @@ pub(crate) fn classify_halt(placement: &str, reason: &str) -> HaltClass {
         return HaltClass::LocalRuntime;
     }
     let r = reason.to_ascii_lowercase();
-    if r.contains("no api_key_env set in [env.") {
+    if r.contains("no api_key_env set in [env.") || is_unresolved_token_reason(reason) {
         return HaltClass::ProviderAuth;
     }
     let has = |keys: &[&str]| keys.iter().any(|k| r.contains(k));
@@ -425,6 +459,10 @@ pub(crate) fn remedy_text(class: HaltClass, env_name: &str) -> String {
         HaltClass::UndefinedEnv => format!(
             "define it (`thegn env create {env_name} …` or [env.{env_name}] in config.toml), or choose another env (`thegn env set`)"
         ),
+        HaltClass::RepoOverlay => {
+            "fix the repo overlay named above (keep a single `.thegn.*` file and make it parse)"
+                .to_string()
+        }
     }
 }
 
@@ -461,6 +499,158 @@ mod tests {
             .expect("ambiguous repo placement must halt pane admission");
         assert!(halt.reason.contains(&toml_path.display().to_string()));
         assert!(halt.reason.contains(&yaml_path.display().to_string()));
+    }
+
+    #[test]
+    fn repo_overlay_halts_name_the_overlay_fix_not_a_container_runtime() {
+        // Regression: an ambiguous overlay (placement `unknown`) and an overlay
+        // parse error on an agent-only env (placement `agentonly`) classed as a
+        // local-runtime halt, so the text told the user to install a container
+        // runtime; a parse error on a provider env read keywords out of the
+        // path/parse error (e.g. `token`) and gave an unrelated remedy.
+        let _state = crate::testenv::IsolatedState::new();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join(".thegn.toml"), "env = \"remote\"\n").unwrap();
+        std::fs::write(repo.path().join(".thegn.yaml"), "env: remote\n").unwrap();
+        let worktree = repo.path().to_string_lossy();
+        let conflict = env_halt_reason(&thegn_core::config::Config::default(), worktree.as_ref())
+            .expect("ambiguous repo placement must halt pane admission");
+        assert_eq!(
+            classify_halt(&conflict.placement, &conflict.reason),
+            HaltClass::RepoOverlay
+        );
+        let text = conflict.to_string();
+        assert!(!text.contains("container runtime"), "{text}");
+        assert!(text.contains("fix the repo overlay"), "{text}");
+
+        for placement in ["agent-only", "provider"] {
+            let reason = format!(
+                "/r/.thegn.toml failed to parse (unexpected token at line 1){}",
+                super::OVERLAY_PARSE_DROPPED
+            );
+            assert_eq!(
+                classify_halt(placement, &reason),
+                HaltClass::RepoOverlay,
+                "{placement}"
+            );
+            for ask in [false, true] {
+                let text = halt(placement, &reason, ask).to_string();
+                assert!(!text.contains("container runtime"), "{text}");
+                assert!(!text.contains("check the provider token"), "{text}");
+                assert!(text.contains("fix the repo overlay"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn unresolved_token_halt_stays_auth_whatever_the_token_source_is_named() {
+        // Regression: the user-chosen token source is part of the reason, so a
+        // ref such as `file:/srv/balance/fly.tok` classed the halt as a funds
+        // problem and told the user to top up the account.
+        for var in [
+            "file:/srv/balance/fly.tok",
+            "file:/srv/its selection was dropped/token",
+            "file:/srv/mosh-server/missing.tok",
+            "env:PROVISIONING_KEY",
+            "FLY_API_TOKEN",
+        ] {
+            let reason = missing_token_reason("fly", "fly", var);
+            let class = classify_halt("fly:", &reason);
+            assert_eq!(class, HaltClass::ProviderAuth, "{var}");
+            let remedy = remedy_text_for(class, "fly", &reason);
+            assert!(remedy.contains("check the provider token"), "{remedy}");
+            assert!(!remedy.contains("top up the provider account"), "{remedy}");
+            assert!(!remedy.contains("thegn env create"), "{remedy}");
+            assert!(!remedy.contains("install mosh-server"), "{remedy}");
+        }
+    }
+
+    #[test]
+    fn misleading_overlay_path_words_do_not_change_halt_class_or_remedy() {
+        // Regression: an overlay in a directory named with unresolved-env or
+        // provider/funds/mosh keywords must stay RepoOverlay and get the
+        // overlay remedy, not the keyword-matched remedy.
+        let _state = crate::testenv::IsolatedState::new();
+        let base = tempfile::tempdir().unwrap();
+        let misleading = "its selection was dropped balance mosh-server missing \
+                          no sandbox backend is ready";
+
+        let conflict_root = base.path().join(format!("conflict {misleading}"));
+        std::fs::create_dir_all(&conflict_root).unwrap();
+        std::fs::write(conflict_root.join(".thegn.toml"), "env = \"remote\"\n").unwrap();
+        std::fs::write(conflict_root.join(".thegn.yaml"), "env: remote\n").unwrap();
+        let conflict_path = conflict_root.to_string_lossy().into_owned();
+        let conflict = env_halt_reason(
+            &thegn_core::config::Config::default(),
+            &conflict_path,
+        )
+        .expect("ambiguous repo placement must halt pane admission");
+        assert_eq!(conflict.placement, "unknown");
+        assert_eq!(
+            classify_halt(&conflict.placement, &conflict.reason),
+            HaltClass::RepoOverlay
+        );
+        let conflict_remedy =
+            remedy_text_for(HaltClass::RepoOverlay, &conflict.env_name, &conflict.reason);
+        assert!(
+            conflict_remedy.contains("fix the repo overlay"),
+            "{conflict_remedy}"
+        );
+        assert!(
+            !conflict_remedy.contains("check the provider token")
+                && !conflict_remedy.contains("top up the provider account")
+                && !conflict_remedy.contains("thegn env create")
+                && !conflict_remedy.contains("install mosh-server"),
+            "{conflict_remedy}"
+        );
+
+        let parse_root = base.path().join(format!("parse {misleading}"));
+        std::fs::create_dir_all(&parse_root).unwrap();
+        std::fs::write(
+            parse_root.join(".thegn.toml"),
+            "env = \"remote\"\n[[[not toml\n",
+        )
+        .unwrap();
+        let cfg: thegn_core::config::Config = toml::from_str(
+            "[sandbox]\nfailover = \"halt\"\n[env.remote]\nplacement = \"provider\"\n[env.remote.provider]\nprovider = \"machine0\"\n",
+        )
+        .unwrap();
+        let parse_path = parse_root.to_string_lossy().into_owned();
+        let parse = env_halt_reason(&cfg, &parse_path)
+            .expect("malformed repo overlay selecting a remote env must halt");
+        assert_eq!(parse.placement, "provider");
+        assert_eq!(
+            classify_halt(&parse.placement, &parse.reason),
+            HaltClass::RepoOverlay
+        );
+        let parse_remedy =
+            remedy_text_for(HaltClass::RepoOverlay, &parse.env_name, &parse.reason);
+        assert!(parse_remedy.contains("fix the repo overlay"), "{parse_remedy}");
+        assert!(
+            !parse_remedy.contains("check the provider token")
+                && !parse_remedy.contains("top up the provider account")
+                && !parse_remedy.contains("thegn env create")
+                && !parse_remedy.contains("install mosh-server"),
+            "{parse_remedy}"
+        );
+    }
+
+    #[test]
+    fn mosh_install_hint_only_applies_to_remote_halts() {
+        let reason = "mosh-server: command not found on the remote host";
+        for class in [
+            HaltClass::ProviderAuth,
+            HaltClass::ProviderFunds,
+            HaltClass::Unprovisioned,
+            HaltClass::LocalRuntime,
+            HaltClass::UndefinedEnv,
+            HaltClass::RepoOverlay,
+        ] {
+            let text = remedy_text_for(class, "box", reason);
+            assert!(!text.contains("apt-get install mosh"), "{class:?}: {text}");
+        }
+        let remote = remedy_text_for(HaltClass::Remote, "box", reason);
+        assert!(remote.contains("apt-get install mosh"), "{remote}");
     }
 
     #[test]

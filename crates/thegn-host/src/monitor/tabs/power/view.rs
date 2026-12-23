@@ -564,6 +564,30 @@ fn fill_battery(row: &mut BatteryRow, supply: &SupplyReading) {
     }
 }
 
+/// Rows for each battery history graph, or 0 when there is no room for them.
+/// The graphs sit at the bottom of the panel and must stay below the battery,
+/// draw and adapter rows that `paint_battery` writes from the top, or they
+/// paint over those details.
+fn battery_graph_rows(inner_rows: usize, model: &PowerModel) -> usize {
+    if inner_rows < 14 {
+        return 0;
+    }
+    let text_rows = if model.batteries.is_empty() {
+        1
+    } else {
+        model
+            .batteries
+            .len()
+            .saturating_mul(2)
+            .saturating_add(1)
+            .saturating_add(model.adapters.len())
+    };
+    let rows = (inner_rows.saturating_sub(5) / 2)
+        .min(6)
+        .min(inner_rows.saturating_sub(text_rows) / 2);
+    if rows >= 2 { rows } else { 0 }
+}
+
 fn state_direction(state: Option<EffectiveState>) -> Option<bool> {
     match state {
         Some(EffectiveState::Charging) => Some(true),
@@ -636,8 +660,8 @@ impl TabView for PowerView<'_> {
             rect.x,
             rect.y,
         );
-        if placed.id == BATTERY && inner.rows >= 14 {
-            let graph_rows = (inner.rows.saturating_sub(5) / 2).min(6);
+        let graph_rows = battery_graph_rows(inner.rows, self.0);
+        if placed.id == BATTERY && graph_rows > 0 {
             let graph_y = rect.y + inner.y + inner.rows - graph_rows * 2;
             let graph_x = rect.x + inner.x;
             let charge_label = if self.0.telemetry_battery_history.is_empty() {

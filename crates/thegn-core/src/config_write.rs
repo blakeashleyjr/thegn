@@ -129,6 +129,17 @@ pub fn write_document_fenced(
     write_document_fenced_checked(path, doc, expected, |_, _| Ok(()))
 }
 
+#[cfg(test)]
+thread_local! {
+    static WRITE_SERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn serialize_write_doc(doc: &DocumentMut) -> String {
+    #[cfg(test)]
+    WRITE_SERIALIZATIONS.with(|calls| calls.set(calls.get() + 1));
+    doc.to_string()
+}
+
 fn write_document_fenced_checked(
     path: &Path,
     doc: &DocumentMut,
@@ -140,14 +151,14 @@ fn write_document_fenced_checked(
         .transpose()
         .context("config is not UTF-8")?
         .unwrap_or("");
-    let next = doc.to_string();
+    let next = serialize_write_doc(doc);
     crate::config_duration::introduced(
         &crate::config_duration::errors_for_str(prior),
         crate::config_duration::errors_for_str(&next),
     )
     .map_err(anyhow::Error::msg)?;
     crate::custom_cmd::validate_write(prior, &next).map_err(anyhow::Error::msg)?;
-    write_doc_fenced(path, doc, expected, check)
+    write_doc_fenced(path, prior, &next, expected, check)
 }
 
 fn config_lock_path(path: &Path) -> Result<std::path::PathBuf> {
@@ -224,9 +235,58 @@ pub fn seed_if_absent(path: &Path, bytes: &[u8]) -> Result<bool> {
     Ok(true)
 }
 
+fn read_config_generation(path: &Path) -> Result<Option<Vec<u8>>> {
+    match crate::fsperm::open_regular_file_nofollow(path) {
+        Ok(mut file) => {
+            let metadata = file.metadata().context("inspect config destination")?;
+            anyhow::ensure!(
+                crate::fsperm::owned_by_current_user(&metadata),
+                "config destination is not owned by the current user"
+            );
+            reject_shared_hard_link(&metadata)?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)
+                .context("read config generation")?;
+            Ok(Some(bytes))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(config_path_error(path, error)),
+    }
+}
+
+/// Verify the writer lock and that the config generation still matches
+/// `expected`, without replacing the file. Used by no-op removals so credential
+/// cleanup cannot race a writer that is publishing a reference to the entry.
+fn check_config_generation(path: &Path, expected: Option<&[u8]>) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match std::fs::symlink_metadata(parent) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // No parent means no config and no writer can hold a lock there.
+            anyhow::ensure!(
+                expected.is_none(),
+                "config changed during edit; retry the operation"
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(error).with_context(|| format!("inspect {}", parent.display())),
+    }
+    let _writer_lock = lock_config_writer(path)?;
+    let current = read_config_generation(path)?;
+    anyhow::ensure!(
+        current.as_deref() == expected,
+        "config changed during edit; retry the operation"
+    );
+    Ok(())
+}
+
 fn write_doc_fenced(
     path: &Path,
-    doc: &DocumentMut,
+    prior: &str,
+    next: &str,
     expected: Option<&[u8]>,
     check: impl FnOnce(&str, &str) -> Result<()>,
 ) -> Result<()> {
@@ -243,34 +303,13 @@ fn write_doc_fenced(
         Err(error) => return Err(error).with_context(|| format!("inspect {}", parent.display())),
     }
     let _writer_lock = lock_config_writer(path)?;
-    let current = match crate::fsperm::open_regular_file_nofollow(path) {
-        Ok(mut file) => {
-            let metadata = file.metadata().context("inspect config destination")?;
-            anyhow::ensure!(
-                crate::fsperm::owned_by_current_user(&metadata),
-                "config destination is not owned by the current user"
-            );
-            reject_shared_hard_link(&metadata)?;
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)
-                .context("read config generation")?;
-            Some(bytes)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(config_path_error(path, error)),
-    };
+    let current = read_config_generation(path)?;
     anyhow::ensure!(
         current.as_deref() == expected,
         "config changed during edit; retry the operation"
     );
 
-    let prior = expected
-        .map(std::str::from_utf8)
-        .transpose()
-        .context("config is not UTF-8")?
-        .unwrap_or("");
-    let next = doc.to_string();
-    check(prior, &next)?;
+    check(prior, next)?;
 
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = parent.join(format!(
@@ -440,8 +479,36 @@ pub fn env_in_file(config_path: &Path, name: &str) -> Result<bool> {
 /// Remove `[env.<name>]` from the global config. Ok if it wasn't there.
 pub fn remove_env(config_path: &Path, name: &str) -> Result<()> {
     let (mut doc, expected) = read_doc(config_path)?;
-    remove_key_at(doc.as_table_mut(), &["env", name]);
+    if !remove_key_at(doc.as_table_mut(), &["env", name]) {
+        return check_config_generation(config_path, expected.as_deref());
+    }
     write_doc(config_path, &doc, expected.as_deref())
+}
+
+/// Remove `[env.<name>]` from the global config and return the
+/// `provider.api_key_env` reference recorded in the removed table, if any.
+/// Errors when no global `[env.<name>]` table exists, so an env that lives only
+/// in a profile overlay (or was concurrently removed) is not mistaken for a
+/// removed global table whose credential can be forgotten.
+pub fn remove_env_with_token_ref(config_path: &Path, name: &str) -> Result<Option<String>> {
+    let (mut doc, expected) = read_doc(config_path)?;
+    let token_ref = doc
+        .get("env")
+        .and_then(Item::as_table_like)
+        .and_then(|env| env.get(name))
+        .and_then(Item::as_table_like)
+        .and_then(|table| table.get("provider"))
+        .and_then(Item::as_table_like)
+        .and_then(|provider| provider.get("api_key_env"))
+        .and_then(Item::as_str)
+        .map(str::trim)
+        .filter(|reference| !reference.is_empty())
+        .map(str::to_owned);
+    if !remove_key_at(doc.as_table_mut(), &["env", name]) {
+        anyhow::bail!("no [env.{name}] table in the global config");
+    }
+    write_doc(config_path, &doc, expected.as_deref())?;
+    Ok(token_ref)
 }
 
 /// Infer the TOML scalar type of a raw CLI string so `config set foo.enabled
@@ -783,20 +850,22 @@ pub fn remove_array_entry(config_path: &Path, array: &str, name: &str) -> Result
     for seg in &parts[..parts.len() - 1] {
         match node.get_mut(seg).and_then(Item::as_table_mut) {
             Some(t) => node = t,
-            None => return write_doc(config_path, &doc, expected.as_deref()), // path absent → nothing to remove
+            None => return Ok(()), // path absent → nothing to remove
         }
     }
-    if let Some(aot) = node
+    let Some(aot) = node
         .get_mut(parts[parts.len() - 1])
         .and_then(Item::as_array_of_tables_mut)
-    {
-        let idx = aot
-            .iter()
-            .position(|t| t.get("name").and_then(|v| v.as_str()) == Some(name.trim()));
-        if let Some(i) = idx {
-            aot.remove(i);
-        }
-    }
+    else {
+        return Ok(());
+    };
+    let Some(i) = aot
+        .iter()
+        .position(|t| t.get("name").and_then(|v| v.as_str()) == Some(name.trim()))
+    else {
+        return Ok(());
+    };
+    aot.remove(i);
     write_doc(config_path, &doc, expected.as_deref())
 }
 
@@ -816,6 +885,19 @@ pub fn upsert_issue_account(
     project_key: &str,
 ) -> Result<()> {
     upsert_named_array_entry(config_path, "issues.issue_accounts", name, |t| {
+        // A provider change must not inherit the old provider's fields.
+        if t.get("provider").and_then(|v| v.as_str()) != Some(provider) {
+            for k in [
+                "token",
+                "team_id",
+                "workspace_slug",
+                "base_url",
+                "email",
+                "project_key",
+            ] {
+                t.remove(k);
+            }
+        }
         t.insert("provider", value(provider));
         put_str_ref(t, "token", token_ref);
         put_str_ref(t, "team_id", team_id);
@@ -1020,6 +1102,11 @@ pub fn upsert_forge(
     token_ref: &str,
 ) -> Result<()> {
     upsert_named_array_entry(config_path, "forges", name, |t| {
+        // A kind change must not inherit the old kind's host or token.
+        if t.get("kind").and_then(|v| v.as_str()) != Some(kind) {
+            t.remove("host");
+            t.remove("token");
+        }
         t.insert("kind", value(kind));
         put_str_ref(t, "host", host);
         put_str_ref(t, "token", token_ref);
@@ -1290,6 +1377,65 @@ mod tests {
 
         set_key(&p, "picker", "auto").unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "picker = \"auto\"\n");
+    }
+
+    #[test]
+    fn removing_absent_env_does_not_rewrite_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        let original = b"[env.dev]\nplacement = \"local\"\n";
+        std::fs::write(&p, original).unwrap();
+        let lock_path = config_lock_path(&p).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .unwrap();
+        held.try_lock().unwrap();
+
+        assert!(
+            remove_env(&p, "absent").is_err(),
+            "an absent-env removal must still respect the writer lock"
+        );
+        assert_eq!(std::fs::read(&p).unwrap(), original);
+        drop(held);
+
+        WRITE_SERIALIZATIONS.with(|calls| calls.set(0));
+        remove_env(&p, "absent").unwrap();
+        assert_eq!(
+            WRITE_SERIALIZATIONS.with(|calls| calls.get()),
+            0,
+            "an uncontended absent removal must skip the rewrite funnel"
+        );
+        assert_eq!(std::fs::read(&p).unwrap(), original);
+    }
+
+    #[test]
+    fn removing_absent_array_entry_does_not_rewrite_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        let original = b"[[forges]]\nname = \"work\"\nkind = \"github\"\n";
+        std::fs::write(&p, original).unwrap();
+        let lock_path = config_lock_path(&p).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .unwrap();
+        held.try_lock().unwrap();
+
+        remove_array_entry(&p, "forges", "absent").unwrap();
+        remove_array_entry(&p, "missing.table", "absent").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), original);
+    }
+
+    #[test]
+    fn write_funnel_serializes_proposed_document_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        WRITE_SERIALIZATIONS.with(|calls| calls.set(0));
+        set_key(&p, "picker", "first").unwrap();
+        assert_eq!(WRITE_SERIALIZATIONS.with(|calls| calls.get()), 1);
     }
 
     #[test]
@@ -1698,6 +1844,45 @@ mod tests {
     }
 
     #[test]
+    fn upsert_forge_kind_change_drops_stale_host_and_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("forges.toml");
+        upsert_forge(&p, "corp", "ghe", "git.corp.example", "env:GHE").unwrap();
+        upsert_forge(&p, "corp", "github", "", "").unwrap();
+        let doc = std::fs::read_to_string(&p)
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        let f = doc["forges"].as_array_of_tables().unwrap().get(0).unwrap();
+        assert_eq!(f["kind"].as_str(), Some("github"));
+        assert!(f.get("host").is_none());
+        assert!(f.get("token").is_none());
+    }
+
+    #[test]
+    fn upsert_issue_account_provider_change_drops_stale_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("accts.toml");
+        upsert_issue_account(&p, "w", "jira", "env:J", "", "", "https://j.example", "a@b.c", "P")
+            .unwrap();
+        upsert_issue_account(&p, "w", "linear", "", "TEAM", "", "", "", "").unwrap();
+        let doc = std::fs::read_to_string(&p)
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        let a = doc["issues"]["issue_accounts"]
+            .as_array_of_tables()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(a["provider"].as_str(), Some("linear"));
+        assert_eq!(a["team_id"].as_str(), Some("TEAM"));
+        for k in ["token", "base_url", "email", "project_key"] {
+            assert!(a.get(k).is_none(), "{k} kept");
+        }
+    }
+
+    #[test]
     fn upsert_issue_account_rejects_empty_name() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("issue-empty.toml");
@@ -1856,6 +2041,41 @@ mod tests {
         let text = std::fs::read_to_string(&p).unwrap();
         let doc = text.parse::<DocumentMut>().unwrap();
         assert!(doc.get("sandbox").is_none(), "{text}");
+    }
+
+    #[test]
+    fn remove_env_with_token_ref_returns_the_removed_generations_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("remove_rotated_env.toml");
+        let config = |reference: &str| {
+            format!(
+                "[env.fly]\nplacement = \"provider\"\n[env.fly.provider]\nprovider = \"fly\"\napi_key_env = \"{reference}\"\n"
+            )
+        };
+        std::fs::write(&p, config("keyring:thegn-env-create-1-1-1")).unwrap();
+        // Simulate a concurrent token rotation before the removal reads the
+        // config. Cleanup must bind to the reference in the generation that
+        // is actually removed, not one a caller cached earlier.
+        std::fs::write(&p, config("keyring:thegn-env-create-2-2-2")).unwrap();
+
+        let token_ref = remove_env_with_token_ref(&p, "fly").unwrap();
+
+        assert_eq!(token_ref.as_deref(), Some("keyring:thegn-env-create-2-2-2"));
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(!text.contains("env.fly"), "{text}");
+    }
+
+    #[test]
+    fn remove_env_with_token_ref_rejects_a_missing_global_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("profile_only_env.toml");
+        let original = "[env.other]\nplacement = \"local\"\n";
+        std::fs::write(&p, original).unwrap();
+
+        let error = remove_env_with_token_ref(&p, "fly").unwrap_err();
+
+        assert!(error.to_string().contains("no [env.fly] table"), "{error}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), original);
     }
 
     #[test]
