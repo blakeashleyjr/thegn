@@ -414,9 +414,18 @@ fn terminate_and_reap_parts_with(
     // child itself; the non-reaping probe then fails with ECHILD forever, and
     // reading that as "still running" slept through the whole grace for a
     // child that was already gone. `try_wait` returns the cached status there.
+    // Grouped children keep the non-reaping probe only (see below).
     let mut probe = |child: &mut Box<dyn portable_pty::Child + Send + Sync>| {
         exited(&mut **child)
-            .or_else(|_| child.try_wait().map(|status| status.is_some()))
+            .or_else(|err| {
+                // Grouped teardown must never reap the leader before the final
+                // group signal: a reaped PGID could be reused.
+                if group.is_some() {
+                    Err(err)
+                } else {
+                    child.try_wait().map(|status| status.is_some())
+                }
+            })
             .unwrap_or(false)
     };
     let child_exited = child.as_deref_mut().is_some_and(&mut probe);
@@ -928,8 +937,10 @@ mod tests {
         handle.reader.join();
     }
 
+    #[cfg(unix)]
     struct PanickingSink;
 
+    #[cfg(unix)]
     impl crate::emulator::FeedSink for PanickingSink {
         fn advance(&mut self, _bytes: &[u8]) {
             panic!("injected grid feed panic");
@@ -1688,6 +1699,50 @@ mod tests {
             "teardown slept through the grace for an already-reaped child: {:?}",
             started.elapsed()
         );
+    }
+
+    /// A failing non-reaping probe on a grouped child must not fall back to the
+    /// reaping `try_wait`: the leader stays waitable until the final group signal.
+    #[test]
+    fn grouped_teardown_failed_probe_does_not_reap_the_leader() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let pty = portable_pty::native_pty_system();
+        let pair = pty
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open test PTY");
+        let mut command = CommandBuilder::new("sh");
+        command.args(["-c", "exit 0"]);
+        let mut child = pair.slave.spawn_command(command).expect("spawn test child");
+        let group = crate::platform::pty_group(&*child);
+        assert!(group.is_some(), "test child must be grouped");
+        drop(pair.slave);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !crate::platform::pty_child_exited(&mut *child).expect("probe child") {
+            assert!(std::time::Instant::now() < deadline, "child never exited");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut still_waitable = true;
+        terminate_and_reap_parts_with(
+            Some(&mut child),
+            group.as_ref(),
+            std::time::Duration::from_millis(100),
+            |child| {
+                still_waitable &= matches!(crate::platform::pty_child_exited(child), Ok(true));
+                Err(std::io::Error::other("injected probe failure"))
+            },
+        );
+        assert!(
+            still_waitable,
+            "failed probe reaped the grouped leader before the final group signal"
+        );
+        drop(pair.master);
     }
 
     #[test]
