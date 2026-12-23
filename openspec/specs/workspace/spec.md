@@ -982,7 +982,7 @@ deletion and leave a branch intact when Git cannot prove it is merged.
 #### Scenario: Only explicitly ignored thegn metadata is dirty
 
 - **WHEN** `--ignore-thegn-metadata` is supplied and all reported changed paths
-  are under `.thegn/`
+  are untracked files under `.thegn/`
 - **THEN** dry run treats those paths as disposable metadata, and apply removes
   the metadata directory only after checking its canonical containment
 
