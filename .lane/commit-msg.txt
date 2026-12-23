@@ -1,5 +1,0 @@
-fix(mem-watch): clear stale badge on dead PID replacement
-
-Clear the cached memory badge when a sampled PID is gone, even if the same pane leaf now points to a replacement PID. Preserve the replacement target and cover both replacement and ordinary cleanup cases.
-
-Refs: HUNT2-bug-host-109
