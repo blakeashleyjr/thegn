@@ -9,7 +9,7 @@
 //!   1. [`detect`] reads a worktree's common env-defining files → [`EnvRequirements`].
 //!   2. [`plan`] compiles those into an ordered, fidelity-tiered [`EnvPlan`] of
 //!      [`ProvisionStep`]s (clone, install Nix, activate the devShell, sync
-//!      dotfiles, checkpoint).
+//!      dotfiles, checkpoint, then agent logins and atuin history).
 //!
 //! The host applies the plan to a placement via its exec/fs APIs (the only
 //! backend-specific seam). Everything here is pure + unit-tested.
@@ -549,7 +549,8 @@ pub struct PlanOpts {
     /// land on `PATH` by name. Empty ⇒ none.
     pub home_profile_installs: Vec<String>,
     /// Opt-in: carry the host's atuin credentials + config into the sandbox so its
-    /// shell history joins atuin sync. Emits an `atuin_sync` step after `tools`.
+    /// shell history joins atuin sync. Emits `atuin_sync` after `tools` and the
+    /// checkpoint, when enabled.
     pub atuin: bool,
     /// Deprecated compatibility flag. Host-side devShell transfer is disabled;
     /// target-side provisioning is the only source of this behavior.
@@ -734,13 +735,13 @@ pub struct EnvPlan {
 pub const PROVISION_MARKER: &str = ".thegn-provisioned";
 
 /// Step ids a shell does not need. Prompt-first runs them after the pane's
-/// prompt (agents' CLIs and logins, shell history, the base checkpoint).
+/// prompt (agents' CLIs, the base checkpoint, agent logins and shell history).
 pub const DEFERRED_STEP_IDS: &[&str] = &[
     "agents_install",
+    "checkpoint",
     "agents_config",
     "agents_integrate",
     "atuin_sync",
-    "checkpoint",
 ];
 
 /// Whether a provisioning step can run after the shell prompt appears.
@@ -1133,34 +1134,13 @@ pub fn plan(req: &EnvRequirements, opts: &PlanOpts) -> EnvPlan {
             kind: StepKind::Exec(opts.setup.join("\n")),
         });
     }
-    // Coding agents out-of-the-box: install known CLIs, then upload their
-    // config/creds so they're logged-in in the sandbox.
+    // Install coding agents before the checkpoint so the heavy install is
+    // one-time. Upload their config/creds after it so snapshots stay clean.
     if !opts.agents.is_empty() {
         steps.push(ProvisionStep {
             id: "agents_install".into(),
             label: "Install coding agents".into(),
             kind: StepKind::Exec(agents_install_script(&opts.agents)),
-        });
-        steps.push(ProvisionStep {
-            id: "agents_config".into(),
-            label: "Sync agent logins".into(),
-            kind: StepKind::AgentConfigs(opts.agents.clone()),
-        });
-        steps.push(ProvisionStep {
-            id: "agents_integrate".into(),
-            label: "Configure agent integrations".into(),
-            kind: StepKind::AgentIntegrations(opts.agents.clone()),
-        });
-    }
-
-    // atuin shell-history sync (opt-in): carry the host's atuin creds + config so
-    // the sandbox's history joins atuin's own sync. After `tools` (atuin must be
-    // installed) and before the checkpoint. Best-effort, host-executed.
-    if personal && opts.atuin {
-        steps.push(ProvisionStep {
-            id: "atuin_sync".into(),
-            label: "Sync atuin history".into(),
-            kind: StepKind::AtuinSync,
         });
     }
 
@@ -1243,12 +1223,39 @@ pub fn plan(req: &EnvRequirements, opts: &PlanOpts) -> EnvPlan {
         });
     }
 
-    // 5. Checkpoint so the heavy install is one-time.
+    // Checkpoint so the heavy install is one-time. Taken BEFORE the login,
+    // integration and history steps below, so a base checkpoint, image or warm
+    // spare never holds agent or atuin credentials (THE-4088).
     if opts.checkpoint {
         steps.push(ProvisionStep {
             id: "checkpoint".into(),
             label: "Snapshot environment".into(),
             kind: StepKind::Checkpoint,
+        });
+    }
+
+    if !opts.agents.is_empty() {
+        steps.push(ProvisionStep {
+            id: "agents_config".into(),
+            label: "Sync agent logins".into(),
+            kind: StepKind::AgentConfigs(opts.agents.clone()),
+        });
+        steps.push(ProvisionStep {
+            id: "agents_integrate".into(),
+            label: "Configure agent integrations".into(),
+            kind: StepKind::AgentIntegrations(opts.agents.clone()),
+        });
+    }
+
+    // atuin shell-history sync (opt-in): carry the host's atuin creds + config so
+    // the sandbox's history joins atuin's own sync. After `tools` (atuin must be
+    // installed) and after the checkpoint (it carries creds). Best-effort,
+    // host-executed.
+    if personal && opts.atuin {
+        steps.push(ProvisionStep {
+            id: "atuin_sync".into(),
+            label: "Sync atuin history".into(),
+            kind: StepKind::AtuinSync,
         });
     }
 
@@ -2998,7 +3005,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_atuin_sync_after_tools_before_checkpoint_when_opted_in() {
+    fn plan_atuin_sync_after_tools_and_checkpoint_when_opted_in() {
         let opts = PlanOpts {
             tools: vec!["atuin".into()],
             atuin: true,
@@ -3017,13 +3024,34 @@ mod tests {
             .position(|i| *i == "checkpoint")
             .expect("checkpoint");
         assert!(
-            tools < atuin && atuin < chk,
-            "atuin_sync after tools, before checkpoint: {ids:?}"
+            tools < chk && chk < atuin,
+            "atuin_sync after the checkpoint: {ids:?}"
         );
         assert!(matches!(
             p.steps.iter().find(|s| s.id == "atuin_sync").unwrap().kind,
             StepKind::AtuinSync
         ));
+    }
+
+    #[test]
+    fn plan_checkpoint_precedes_credential_steps() {
+        let opts = PlanOpts {
+            agents: vec!["claude".into(), "codex".into()],
+            atuin: true,
+            tools: vec!["atuin".into()],
+            checkpoint: true,
+            dotfiles: vec![".zshrc".into()],
+            ..Default::default()
+        };
+        let p = plan(&EnvRequirements::default(), &opts);
+        let ids: Vec<&str> = p.steps.iter().map(|step| step.id.as_str()).collect();
+        let pos = |id: &str| ids.iter().position(|step| *step == id).expect(id);
+
+        assert!(pos("agents_install") < pos("checkpoint"), "{ids:?}");
+        assert!(pos("checkpoint") < pos("agents_config"), "{ids:?}");
+        assert!(pos("checkpoint") < pos("atuin_sync"), "{ids:?}");
+        assert_eq!(pos("agents_config") + 1, pos("agents_integrate"), "{ids:?}");
+        assert!(pos("dotfiles") < pos("checkpoint"), "{ids:?}");
     }
 
     #[test]
@@ -4336,10 +4364,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 "agents_install",
+                "checkpoint",
                 "agents_config",
                 "agents_integrate",
-                "atuin_sync",
-                "checkpoint"
+                "atuin_sync"
             ]
         );
         assert_eq!(

@@ -18,7 +18,7 @@
     "Sandbox & Remote 05: macOS",
     "Sandbox & Remote 06: Windows",
     "Host Lifecycle & Reliability",
-    "Thegn hosted execution — pools and recovery"
+    "Thegn hosted execution \u2014 pools and recovery"
   ],
   "entries": [
     {
@@ -198,7 +198,7 @@
       "owners": [
         {
           "issue": "THE-2854",
-          "project": "Thegn hosted execution — pools and recovery"
+          "project": "Thegn hosted execution \u2014 pools and recovery"
         }
       ],
       "summary": "Claude Cloud task dispatch, follow-ups, routine triggers, and safe provider diagnostics."
@@ -214,39 +214,39 @@
         },
         {
           "issue": "THE-2874",
-          "project": "Thegn hosted execution — pools and recovery"
+          "project": "Thegn hosted execution \u2014 pools and recovery"
         },
         {
           "issue": "THE-2876",
-          "project": "Thegn hosted execution — pools and recovery"
+          "project": "Thegn hosted execution \u2014 pools and recovery"
         },
         {
           "issue": "THE-2877",
-          "project": "Thegn hosted execution — pools and recovery"
+          "project": "Thegn hosted execution \u2014 pools and recovery"
         },
         {
           "issue": "THE-2880",
-          "project": "Thegn hosted execution — pools and recovery"
+          "project": "Thegn hosted execution \u2014 pools and recovery"
         },
         {
           "issue": "THE-2881",
-          "project": "Thegn hosted execution — pools and recovery"
+          "project": "Thegn hosted execution \u2014 pools and recovery"
         },
         {
           "issue": "THE-2882",
-          "project": "Thegn hosted execution — pools and recovery"
+          "project": "Thegn hosted execution \u2014 pools and recovery"
         },
         {
           "issue": "THE-2868",
-          "project": "Thegn hosted execution — pools and recovery"
+          "project": "Thegn hosted execution \u2014 pools and recovery"
         },
         {
           "issue": "THE-2875",
-          "project": "Thegn hosted execution — pools and recovery"
+          "project": "Thegn hosted execution \u2014 pools and recovery"
         },
         {
           "issue": "THE-2887",
-          "project": "Thegn hosted execution — pools and recovery"
+          "project": "Thegn hosted execution \u2014 pools and recovery"
         }
       ],
       "summary": "Substrate-free worker contract and routing policy, with Codex Cloud and OpenAI Agents kind registration, config, admission, and channel gating; provider adapters and transport verification remain open."
@@ -383,7 +383,7 @@
         },
         {
           "issue": "THE-2575",
-          "project": "Thegn hosted execution — pools and recovery"
+          "project": "Thegn hosted execution \u2014 pools and recovery"
         }
       ],
       "summary": "Shared job contracts and durable, verified CAS pins are specified; durable queue and executor conformance remain open."
@@ -1154,7 +1154,7 @@
       "owners": [
         {
           "issue": "THE-2332",
-          "project": "Thegn hosted execution — pools and recovery"
+          "project": "Thegn hosted execution \u2014 pools and recovery"
         }
       ],
       "summary": "SQLite persists attempt history and acknowledged artifact references; managed pool failover and independent data recovery remain open."
@@ -1254,7 +1254,7 @@
           "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "First-party worker dictation adds embedded Whisper, rolling previews, pinned models and HTTP. THE-1510 parents THE-1511–THE-1515; THE-148 owns reconciliation. Locked Linux native build, HTTP and synthetic worker evidence is in docs/voice-verification.md; real-platform latency, routing, permissions and release gates remain open."
+      "summary": "First-party worker dictation adds embedded Whisper, rolling previews, pinned models and HTTP. THE-1510 parents THE-1511\u2013THE-1515; THE-148 owns reconciliation. Locked Linux native build, HTTP and synthetic worker evidence is in docs/voice-verification.md; real-platform latency, routing, permissions and release gates remain open."
     },
     {
       "change": "add-vps-providers",
@@ -1857,6 +1857,18 @@
         }
       ],
       "summary": "Bound sidebar, theme, and key-zone plugin contracts without claiming arbitrary rendering."
+    },
+    {
+      "change": "default-catalog-rows-to-every-surface",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3965",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Catalog rows reach every surface unless they state why not; plugin and MCP doors authorise by the caller's own scopes. Daemon-side principal binding, which would re-expose info.get and sessions.layout to plugins, remains open."
     },
     {
       "change": "defer-usage-token-rollup",
@@ -2521,7 +2533,7 @@
           "project": "Client API & Remote Access"
         }
       ],
-      "summary": "The native GUI Iroh transport (caller-persisted peer identity, static stream classes, timed-out upgrade and deadline regressions) and the shared v1/v2 invitation parser are implemented; the direct and relay integration runs, RT-5 session integration and central verification remain pending."
+      "summary": "The native GUI Iroh transport supports caller-persisted peer identity and static stream classes; RT-5 session integration, timed-out upgrade and deadline regression coverage, and central verification remain pending. The native GUI Iroh transport (caller-persisted peer identity, static stream classes, timed-out upgrade and deadline regressions) and the shared v1/v2 invitation parser are implemented; the direct and relay integration runs, RT-5 session integration and central verification remain pending."
     },
     {
       "change": "harden-git-control-pins",
@@ -3904,6 +3916,10 @@
         {
           "issue": "THE-2977",
           "project": "Agent & Workflow Platform"
+        },
+        {
+          "issue": "THE-4033",
+          "project": "Agent & Workflow Platform"
         }
       ],
       "summary": "Select stable or dev installations before startup and run commands with isolated paths, credentials and native argv."
@@ -4227,18 +4243,6 @@
       "summary": "Terminal history overlay searches rendered emulator text so cursor movement and overwrites do not create false hits."
     },
     {
-      "change": "the-2437-private-forwards",
-      "lifecycle": "active",
-      "disposition": "alpha-delivery",
-      "owners": [
-        {
-          "issue": "THE-2437",
-          "project": "Client API & Remote Access"
-        }
-      ],
-      "summary": "Generation-bound SSH private forward lifecycle and loopback stream ownership; browser open/copy integration remains a later THE-2437 lane."
-    },
-    {
       "change": "the-2425-worktree-preview-identity",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -4249,6 +4253,18 @@
         }
       ],
       "summary": "Specify worktree-bound browser file previews, scoped file grants, isolated browser origins, bounded resources and release behavior; implementation and browser/provider qualification remain open."
+    },
+    {
+      "change": "the-2437-private-forwards",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2437",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Generation-bound SSH private forward lifecycle and loopback stream ownership; browser open/copy integration remains a later THE-2437 lane."
     },
     {
       "change": "the-250c-compose-runtime-attestation",
@@ -4630,13 +4646,25 @@
       "summary": "Add the isolated serve health probe, host-neutral server operating contract and runbook, and the validated Fly server recipe."
     },
     {
+      "change": "the-3730-mac-host-recipe",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3730",
+          "project": "Distribution & Release Readiness"
+        }
+      ],
+      "summary": "Run thegn serve on a Mac as a kept-alive launchd agent with a loopback or tailnet health bind and a login-Keychain seal key source."
+    },
+    {
       "change": "the-527-s1-s1-version-warm-spares",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
       "owners": [
         {
           "issue": "THE-527",
-          "project": "Thegn hosted execution — pools and recovery"
+          "project": "Thegn hosted execution \u2014 pools and recovery"
         }
       ],
       "summary": "Durable warm-spare ownership uses canonical scope and attempt identity with versioned mutations."
@@ -4778,9 +4806,13 @@
         {
           "issue": "THE-2988",
           "project": "Workspace Product & Observability"
+        },
+        {
+          "issue": "THE-4023",
+          "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "Usage polling defaults off, credential and provider I/O require opt-in, and proxy budget checks stay independent of account gathering."
+      "summary": "Local usage and the statusbar gauge default on; live provider fetches remain separately consent-gated with one inline overlay hint, explicit opt-out, and independent proxy budget checks."
     },
     {
       "change": "validate-path-identities",

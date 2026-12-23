@@ -18,6 +18,36 @@ An oversized copy request SHALL supersede pending and in-flight native
 clipboard work, and its refusal SHALL remain the reported outcome if older
 work completes afterward.
 
+When the compositor enables mouse reporting, it SHALL enable XTSHIFTESCAPE so
+terminals that support the mode, including Ghostty, pass Shift-modified mouse
+events to host selection handling. It SHALL reset XTSHIFTESCAPE during normal
+and panic teardown. Kitty and WezTerm require their respective mouse reporting
+configuration to pass Shift-drag through: grabbed Shift+left mouse mappings in
+kitty and a non-Shift `bypass_mouse_reporting_modifiers` value in WezTerm. A
+Shift drag over a mouse-reporting pane SHALL select pane text instead of being
+forwarded to the pane application when the outer terminal passes the gesture
+through.
+
+#### Scenario: Shift drag selects text in a mouse-aware pane
+
+- **WHEN** the user Shift-drags inside a pane whose application requested mouse
+  reporting and the outer terminal supports or is configured to pass the
+  gesture through
+- **THEN** the host creates or extends its pane text selection
+
+#### Scenario: Shift escape mode is restored at exit
+
+- **WHEN** the compositor starts and later exits, including through panic
+  restoration
+- **THEN** it emits `CSI > 1 s` on startup and `CSI > 0 s` on teardown
+
+#### Scenario: Repair terminal copy binding after confirmation
+
+- **WHEN** doctor identifies Ghostty, kitty, or WezTerm and the user confirms
+  `thegn doctor --fix-terminal`
+- **THEN** it appends a binding that copies a terminal selection and passes
+  Ctrl+Shift+C through when the terminal selection is empty
+
 #### Scenario: Copy a selected range with a key binding
 
 - **WHEN** the user selects text in the focused pane and invokes `copy-pane`
@@ -28,6 +58,71 @@ work completes afterward.
 
 - **WHEN** the user invokes `copy-pane` with no selection in the focused pane
 - **THEN** the pane's visible screen is sent through the normal copy destinations
+
+#### Scenario: Copy the highlighted text after output
+
+- **WHEN** a released selection is still highlighted, output scrolls the pane
+  and the user invokes `copy-pane`
+- **THEN** the text that was selected is copied
+
+### Requirement: A released mouse selection stays highlighted
+
+A mouse selection SHALL stay highlighted after the button is released, over the
+same text while output or the user scrolls the pane. It SHALL clear on the next
+key or left click in the terminal area, when its pane is resized or hidden, and
+when its text is erased or its first line leaves the scrollback. A selection
+whose cells no longer show the copied text at release SHALL NOT be highlighted.
+
+Releasing the button SHALL copy the selection when `[clipboard] copy_on_select`
+is `true` (the default) and SHALL write nothing when it is `false`; the
+`copy-pane` action copies the selection in both cases.
+
+#### Scenario: Output arrives after the release
+
+- **WHEN** the user selects text, releases the button and the pane prints more
+  lines
+- **THEN** the highlight moves up with the selected text
+
+#### Scenario: Copy on select is off
+
+- **WHEN** `[clipboard] copy_on_select = false` and the user drags over text
+- **THEN** the text is highlighted and no clipboard, PRIMARY selection or
+  register is written
+
+### Requirement: Multi-click selects words and lines
+
+Two presses on one cell within 400 ms SHALL select the word under the pointer,
+bounded by the characters in `[clipboard] word_separators`; three SHALL select
+the whole logical line. Both SHALL cross soft wraps, and dragging with the
+button held SHALL grow the selection by the same unit. A double click on a blank
+cell SHALL select nothing.
+
+Text copied from a pane SHALL join rows that the terminal soft-wrapped, without
+a line break, and SHALL contain each wide glyph once.
+
+#### Scenario: Double-click a wrapped path
+
+- **WHEN** a path is wrapped over two rows and the user double-clicks it
+- **THEN** the whole path is selected and copied without a line break
+
+### Requirement: Middle click pastes the PRIMARY selection
+
+When copy-on-select copies text, thegn SHALL also store it as the PRIMARY
+selection on platforms that have one, best-effort. A middle click on a pane
+whose program does not take mouse reports (or with `Shift` held) SHALL paste
+PRIMARY into that pane through the bracketed-paste hardening, falling back to
+the clipboard's text when PRIMARY is empty or unsupported. The read SHALL run
+off the event loop, and only in response to that click.
+
+#### Scenario: Middle click in a shell
+
+- **WHEN** the user selects text and middle-clicks a pane at a shell prompt
+- **THEN** the selected text is pasted into the pane under the pointer
+
+#### Scenario: Nothing to paste
+
+- **WHEN** neither PRIMARY nor the clipboard holds text
+- **THEN** nothing is sent and a status message says so
 
 ### Requirement: Pasting a clipboard image drops a file and pastes its path
 

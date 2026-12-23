@@ -1044,13 +1044,6 @@ fn parse_layer(
         .map_err(|_| layer_error(layer, ConfigAdmissionError::Oversized))?;
     let mut json = serde_json::to_value(&raw)
         .map_err(|_| layer_error(layer, ConfigAdmissionError::ParseInvalid))?;
-    if json
-        .get("workflows")
-        .and_then(serde_json::Value::as_object)
-        .is_some_and(|workflows| workflows.contains_key("pipeline"))
-    {
-        return Err(layer_error(layer, ConfigAdmissionError::SchemaInvalid));
-    }
     normalize_metrics_aliases(&mut json);
     replace_non_finite_display_values(&mut json, &raw);
     // One shared config.toml is read by builds of different ages: an unknown
@@ -1412,11 +1405,6 @@ fn validate_and_apply_overrides(
         let Some((key, value)) = override_value.split_once('=') else {
             return Err(ConfigAdmissionError::CliInvalid);
         };
-        let canonical_key = crate::config_compat::canonical_key(key);
-        if canonical_key == "workflows.pipeline" || canonical_key.starts_with("workflows.pipeline.")
-        {
-            return Err(ConfigAdmissionError::CliInvalid);
-        }
         if key.is_empty() {
             return Err(ConfigAdmissionError::CliInvalid);
         }
@@ -1457,9 +1445,6 @@ fn validate_and_apply_overrides(
             });
             result.map_err(|_| ConfigAdmissionError::CliInvalid)
         })?;
-        if key == "workflows" && cfg.workflows.contains_key("pipeline") {
-            return Err(ConfigAdmissionError::CliInvalid);
-        }
         check_config_bounds(cfg)?;
     }
     Ok(synthetic_identity_from_strings("cli", overrides))

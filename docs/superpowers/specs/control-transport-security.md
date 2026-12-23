@@ -5,7 +5,7 @@ Status: accepted architecture decision for THE-101.
 ## Decision
 
 Thegn does not terminate TLS natively in this release. `thegn serve` exposes
-one plaintext backend carrying HTTP, WebSocket/SSE, and gRPC. Confidential
+one plaintext backend carrying HTTP and WebSocket/SSE. Confidential
 remote access uses a strict, explicitly declared TLS-termination or encrypted-
 tunnel boundary. In either secure topology the backend bind must be loopback;
 startup and config validation reject a public backend even if an advertised URL
@@ -17,7 +17,7 @@ confidentiality and authorization are independent controls.
 ## Threat model
 
 The control plane transports terminal output and scrollback, keystrokes,
-commands, repository metadata, event feeds, gRPC messages, bearer tokens, and
+commands, repository metadata, event feeds, bearer tokens, and
 short-lived pairing codes. A passive observer on a plaintext path can read all
 of them. An active intermediary can alter commands and terminal streams,
 downgrade a connection, steal and replay a bearer until revocation/expiry, or
@@ -46,7 +46,7 @@ bind = "127.0.0.1:5380"
 topology = "direct"
 ```
 
-The client-facing schemes are `http`, `ws`, and `grpc`. This is safe only as a
+The client-facing schemes are `http` and `ws`. This is safe only as a
 same-host endpoint and is the default. An SSH client may also forward this port
 without changing server configuration, but pairing URLs will describe the
 server-local endpoint unless the tunnel topology is declared.
@@ -68,10 +68,10 @@ advertise_port = 443
 ```
 
 The operator-owned reverse proxy listens publicly with TLS and forwards all of
-HTTP, WebSocket upgrades/SSE, and gRPC (HTTP/2) to the loopback backend. The
+HTTP and WebSocket upgrades/SSE to the loopback backend. The
 proxy owns certificate issuance, renewal, private-key custody, TLS versions,
-and public trust. Pairing advertises `https`; WebSocket and gRPC diagnostics
-advertise `wss` and `grpcs`. External termination uses normal platform trust,
+and public trust. Pairing advertises `https`; WebSocket diagnostics
+advertise `wss`. External termination uses normal platform trust,
 so the native fingerprint field remains empty. Private-CA deployments must
 install that CA in clients.
 
@@ -91,7 +91,7 @@ advertise_port = 5380
 
 The operator owns and authenticates the SSH or equivalent encrypted tunnel.
 The advertised endpoint is the address a client sees at its end of the tunnel,
-so its application schemes remain `http`, `ws`, and `grpc`; the encrypted
+so its application schemes remain `http` and `ws`; the encrypted
 outer tunnel owns confidentiality. Thegn neither provisions nor asserts the
 health of that external tunnel.
 

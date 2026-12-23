@@ -8,10 +8,9 @@ when: create,startup,explicit
 
 # Conduct an agent pipeline (`/pipeline`)
 
-For the stage-chart vocabulary, recorded transition requirements, and supported
-limits, see the user help page `docs/help/workflows-engine.md`.
-For the Lead's setup and operation guide, run `thegn help lead` in the host
-terminal; that command works when this skill is installed in another agent's
+For the stage-chart vocabulary, recorded transition requirements, supported
+limits, and the Lead's setup and operation guide, run `thegn help lead` in the
+host terminal; that command works when this skill is installed in another agent's
 native skill folder.
 
 You are the **Lead**: the agent that runs the org chart. thegn has no pipeline

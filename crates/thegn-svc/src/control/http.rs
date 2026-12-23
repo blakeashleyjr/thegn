@@ -1,5 +1,5 @@
 //! The control API's axum HTTP + WebSocket/SSE surface — a thin adapter over
-//! [`ControlApi`] (the same seam the gRPC surface and the CLI client use).
+//! [`ControlApi`] (the same seam the CLI client uses).
 //!
 //! Auth: every handler resolves the caller's [`AuthCtx`] and checks
 //! [`required_scope`] through one helper (`authed`) *before* touching the
@@ -189,6 +189,8 @@ pub(super) struct RequestAuth {
     /// It is only the routed-verb cross-check: the caller stays the local
     /// owner. Never accepted from an external HTTP peer.
     pub(super) owner_capability: Option<String>,
+    /// Set by the Iroh listener; promoted once a request passes credential auth (THE-4101).
+    pub(super) iroh_promotion: Option<super::promotion::IrohPromotion>,
 }
 
 /// Capability admitted by the authenticated push-inbox envelope. It is an
@@ -223,6 +225,7 @@ where
                 .extensions
                 .get::<OwnerCapability>()
                 .map(|cap| cap.0.clone()),
+            iroh_promotion: parts.extensions.get::<super::promotion::IrohPromotion>().cloned(),
         })
     }
 }
@@ -296,10 +299,10 @@ pub fn router(state: ControlState) -> Router {
 
 /// Add HTTP rejection normalization around a fully assembled daemon router.
 ///
-/// The host adds Tonic routes and may add a browser bundle after `router`,
-/// which replaces the control router's fallback. Wrapping the assembled
-/// router keeps unknown HTTP paths in the control error envelope while
-/// leaving successful Tonic fallback responses and browser assets intact.
+/// The host may add a browser bundle after `router`, which replaces the
+/// control router's fallback. Wrapping the assembled router keeps unknown
+/// HTTP paths in the control error envelope while leaving browser assets
+/// intact.
 pub fn normalize_assembled_router(router: Router) -> Router {
     router.layer(axum::middleware::from_fn(normalize_http_rejection))
 }
@@ -308,24 +311,7 @@ pub fn normalize_assembled_router(router: Router) -> Router {
 /// handler errors. Axum's extractors and router fallback otherwise return
 /// plain text, which leaves HTTP clients without a machine-readable code.
 async fn normalize_http_rejection(request: Request, next: Next) -> Response {
-    let request_is_grpc = request
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("application/grpc"));
     let response = next.run(request).await;
-    let response_is_grpc = response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("application/grpc"));
-    if response_is_grpc && !request_is_grpc {
-        return error_json(
-            StatusCode::NOT_FOUND,
-            ControlErrorCode::NotFound,
-            "unknown route",
-        );
-    }
     if response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -358,7 +344,7 @@ async fn normalize_http_rejection(request: Request, next: Next) -> Response {
     error_json(status, code, message)
 }
 
-/// Apply the required TCP Host policy after all HTTP and gRPC routes have been
+/// Apply the required TCP Host policy after all HTTP routes have been
 /// merged. Keeping this as an explicit outer wrapper prevents newly merged
 /// services from escaping the rebinding check.
 pub fn apply_host_policy(router: Router, policy: HostPolicy) -> Router {
@@ -1189,6 +1175,9 @@ pub(super) async fn authenticate(
             "admitted capability does not match the routed method",
         ));
     }
+    if let Some(promotion) = &headers.iroh_promotion {
+        promotion.promote();
+    }
     Ok(ctx)
 }
 
@@ -1443,6 +1432,10 @@ pub(super) fn request_auth_from_parts(parts: &Parts) -> RequestAuth {
             .extensions
             .get::<OwnerCapability>()
             .map(|cap| cap.0.clone()),
+        iroh_promotion: parts
+            .extensions
+            .get::<super::promotion::IrohPromotion>()
+            .cloned(),
     }
 }
 
