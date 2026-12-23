@@ -1,8 +1,9 @@
-test(core): make the attention batch tests detect per-row commits
+docs(openspec): require same-instance cross-pane rootfs check for smolvm read-only-root
 
-Seed live session hands for every worktree and assert only the targeted ones
-are cleared. Install a commit hook and assert one commit per batch. The
-notification batch test now dismisses two of three rows and checks the
-remaining unread id.
+Review fix: a discard-on-stop overlay could pass the stop/start check while a
+later pane of the running VM sees modified executables or config. The
+acceptance scenario, a new negative scenario and task 1.3 now require a
+same-instance cross-pane check; unverified or failing keeps sealed refusal.
+Proposal and design summaries now count three requirements.
 
-Refs: THE-3816
+Refs: THE-2162

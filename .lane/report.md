@@ -1,8 +1,8 @@
 Verdict: implementation-ready
 
-Fix pass, test-only change in `crates/thegn-core/src/db_tests.rs`:
-- Added helper `count_commits` (commit_hook counter, same pattern as `resolve_orphan_attention_prepares_one_update`).
-- `ack_attention_many_acks_and_retires_every_target_in_one_commit`: seeds a notification and a live session hand for three worktrees, acks two, asserts exactly one commit, two acks, one unread (`/wt/c`) and only hand `sc` left.
-- `mark_notifications_read_many_marks_only_the_given_ids_in_one_commit`: seeds three rows, dismisses two, asserts one commit and that the remaining unread id is the third.
+Fix pass, docs only (OpenSpec `add-smolvm-backend`):
+- `specs/sandbox/spec.md`: requirement text and positive scenario now require a same-instance cross-pane check (write in one pane, read from later enters of the running instance, and after stop/start). Added a negative scenario for a writable overlay discarded only after the next pane could observe it; the control stays unsupported and sealed refuses, as it does when the check is unverified.
+- `tasks.md`: the manual verification task (1.3) now specifies the cross-pane check.
+- `proposal.md`, `design.md`: summaries say three requirements and cite O23.
 
-Unsure points: `conn_mut` is `pub(crate)` and db_tests is in-crate; the `hand(session, path, body, since)` helper signature was read at db_tests.rs:6942. Not compiled or run, per lane rules. The ratchet script was not run.
+Tests: none (spec text). Nothing compiled or run; the lint ratchets and strict `openspec validate` were not run in this pass.
