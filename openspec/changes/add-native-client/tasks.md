@@ -43,7 +43,8 @@ unit.
 - [ ] A4b (THE-3209) add client input encoding and action transport.
 - [ ] A5 (THE-3210) move the compositor model into `thegn-ui-core`.
 - [ ] A6 (THE-3211) extract the host session seam and route structural operations.
-- [ ] A8 (THE-3212) complete desktop client transport integration.
+- [x] A8 (THE-3212) aarch64-linux-android compile check (`just check-android` in `check-cross`; TLS-free client WebSocket).
+  - Alias `GUI-CATCHUP-CLIENT-CRATES`; the iroh `Transport` stays with the Android programme.
 
 ### B — client and terminal foundation
 

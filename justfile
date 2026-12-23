@@ -138,6 +138,9 @@ quick pkg="":
 # use; the C build scripts use the mingw-w64 cc the dev shells wire via
 # CC_x86_64_pc_windows_gnu. The msvc truth gate is the opt-in `windows` CI job.
 #
+# The wasm32 and aarch64-linux-android legs typecheck the crates shared with the
+# graphical and Android clients (`check-wasm`, `check-android`).
+#
 # EACH LEG SKIPS LOUDLY when its toolchain is absent rather than failing, so the
 # recipe (and therefore `just ci`) is runnable on a Mac, where there is no mingw
 # cross-cc. On CI both legs are present, so nothing is silently skipped there.
@@ -180,6 +183,30 @@ check-cross:
     # The browser leg: the crates shared with the graphical client must build
     # for wasm32 (see `check-wasm`). Same skip-loudly rule as the legs above.
     just check-wasm
+    # The Android leg: the crates the Android client links (see `check-android`).
+    just check-android
+
+# Typecheck the crates the Android client links for aarch64-linux-android
+# (THE-3212). Check only: no NDK, because thegn-client's WebSocket is TLS-free
+# (no ring). Skips loudly without the dev shell or the target.
+check-android:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -z "${IN_NIX_SHELL:-}" ]; then
+      echo "check-android: SKIP outside 'nix develop' — run inside the dev shell." >&2
+      exit 0
+    fi
+    rustlib="$(rustc --print sysroot)/lib/rustlib"
+    if [ ! -d "$rustlib/aarch64-linux-android" ]; then
+      echo "check-android: SKIP aarch64-linux-android — no rust-std for that target." >&2
+      echo "  Use 'nix develop' — the flake toolchain declares it." >&2
+      exit 0
+    fi
+    cargo check --target aarch64-linux-android -p thegn-proto -p thegn-term -p thegn-client
+
+# Regression check for check-android's outside-dev-shell SKIP path.
+check-android-test:
+    bash test/check-android-test.sh
 
 # Typecheck the crates a browser client links for wasm32-unknown-unknown. The
 # list is PORTABLE_CRATES in crates/thegn-core/tests/crate_boundaries.rs
@@ -1091,7 +1118,7 @@ ratchets-all: ratchets
     cargo nextest run -p thegn-metrics -E 'test(/ratchet/)'
     cargo nextest run -p thegn-proc -E 'test(/ratchet/)'
 
-lint: ratchets perf-selftest check-wasm-test
+lint: ratchets perf-selftest check-wasm-test check-android-test
     @for t in treefmt shellcheck yamllint taplo; do command -v "$t" >/dev/null 2>&1 || { echo "lint: '$t' not found — run inside 'nix develop' (or 'direnv allow'); 'just doctor' for details"; exit 1; }; done
     # Formatting gate (treefmt, fail-on-change) — FIRST so drift fails fast before
     # the clippy compile. This is what makes `just lint` (and thus the merge-queue
