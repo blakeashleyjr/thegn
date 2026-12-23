@@ -417,7 +417,7 @@ zone reads: `openspec/changes/add-native-client/api-bypass-inventory.md`.
 | `shared-frontend-io`                                             | Shared crates stay free of tokio, rusqlite, `std::process` and `std::fs`, except the native client module, Unix socket permission checks and test fixtures/snapshots.                                                                                  |
 | `gui-direct-io`                                                  | GUI source outside `shell/`, `web.rs` and `live/` does no filesystem, process, socket, HTTP-client or browser fetch/WebSocket I/O.                                                                                                                     |
 | `gui-purity`                                                     | App, view, surfaces and UI code do not read clocks, environment or randomness directly.                                                                                                                                                                |
-| `gui-route-literal`                                              | `/v1/` URL literals stay inside `gui/thegn-gui/src/net/`; UI actions use typed client commands and catalog routes.                                                                                                                                     |
+| `gui-route-literal`                                              | `/v1/` URL literals live in `thegn_client::api`; GUI drivers build typed requests there. `net/` and the conformance fake daemon are not scanned.                                                                                                       |
 | `frontend-db`                                                    | Host frontend code outside daemon/database/CLI maintenance boundaries does not open the state database. This typed gate supersedes the DB matches in `api-bypass`.                                                                                     |
 | `frontend-git`                                                   | Host frontend code routes git and provider work through control verbs. This typed gate supersedes git/provider matches in `api-bypass`.                                                                                                                |
 | `daemon-import`                                                  | Existing gate: no frontend `crate::daemon::` or `super::daemon::` imports outside the service and ControlHandle. It already covers the requested import pattern.                                                                                       |
@@ -428,7 +428,7 @@ The shell ratchets are seeded with today's baseline (RG5, on the gate box):
 state database and runs git itself: the migration debt, mostly top-level
 `crates/thegn-host/src` files and `cmd/`), `gui-purity` 23, `cli-direct-connect`
 8, `gui-direct-io` 3, `shared-frontend-io` 3, `daemon-view-timer` 2,
-`gui-route-literal` 1. Test files are excluded by path where the scan is
+`gui-route-literal` 0. Test files are excluded by path where the scan is
 file-level. A baseline is file-granular: a pinned file can gain more violations
 unnoticed, so burn the list down rather than treating a pinned file as clean.
 Do not run `just ratchet-update` blind: it rewrites every baseline and drops the

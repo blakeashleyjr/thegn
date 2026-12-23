@@ -44,6 +44,7 @@ use std::time::Duration;
 use futures::channel::{mpsc, oneshot};
 use futures::future::{self, Either};
 use futures::{FutureExt, StreamExt};
+use thegn_client::api::{self, ApiRequest};
 use thegn_client::platform::{
     AuthVerdict, HEALTHY_AFTER, TokenStanding, classify_auth_failure, jitter_unit, monotonic_ms,
 };
@@ -51,13 +52,15 @@ use thegn_client::{
     AttachKind, Client, ClientError, EventFrame, FeedFilter, LiveStream, SessionInfo, StreamItem,
     StreamSender,
 };
-use thegn_proto::control_dto::{OpenSpec, SessionActivityEvent};
+use thegn_proto::control_dto::{
+    InfoQuery, OpenSpec, PlacementInspectQuery, SandboxProfileQuery, SessionActivityEvent,
+};
 use web_time::Instant;
 
 use crate::net::fault::describe;
 use crate::net::{
     Affects, DaemonFeatures, Fault, NetCmd, NetEvent, NetSink, OpenKind, PaneChannel, PaneId,
-    PaneStatus, PaneTerm, ToolKind, routes,
+    PaneStatus, PaneTerm, ToolKind,
 };
 use crate::platform::{sleep, spawn};
 
@@ -547,14 +550,8 @@ pub async fn run(
             NetCmd::Kill { session } => {
                 let ctx = ctx.clone();
                 spawn(Box::pin(async move {
-                    let killed = calls::once(
-                        &ctx,
-                        "DELETE",
-                        routes::session(&session),
-                        None,
-                        calls::Budget::Quick,
-                    )
-                    .await;
+                    let request = Ok(api::sessions_kill(&session));
+                    let killed = calls::once_typed(&ctx, request, calls::Budget::Quick).await;
                     if let Err(e) = &killed {
                         calls::announce_unknown(&ctx, e, Affects::Sessions, "kill session");
                     }
@@ -1039,21 +1036,13 @@ async fn open_drawer(
 
 /// `GET /v1/worktrees/sandbox-profile`: the worktree's pinned profile.
 async fn read_sandbox_profile(ctx: Rc<Ctx>, req: u64, worktree: String) {
-    let result = calls::read(
-        &ctx,
-        "isolation profile",
-        "GET",
-        routes::sandbox_profile(&worktree),
-        None,
-        calls::Budget::Read,
-    )
-    .await
-    .map(|v| {
-        v.get("profile")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-    })
-    .map_err(|e| describe(&e));
+    let request = api::worktrees_sandbox_profile(&SandboxProfileQuery {
+        worktree: worktree.clone(),
+    });
+    let result = calls::read_typed(&ctx, "isolation profile", request, calls::Budget::Read)
+        .await
+        .map(|reply| reply.profile)
+        .map_err(|e| describe(&e));
     ctx.sink.send(NetEvent::SandboxProfileRead {
         req,
         worktree,
@@ -1063,16 +1052,14 @@ async fn read_sandbox_profile(ctx: Rc<Ctx>, req: u64, worktree: String) {
 
 /// `GET /v1/info`: the worktree's Info report, as the daemon answered it.
 async fn read_info(ctx: Rc<Ctx>, req: u64, worktree: String) {
-    let result = calls::read(
-        &ctx,
-        "info report",
-        "GET",
-        routes::info(&worktree),
-        None,
-        calls::Budget::Read,
-    )
-    .await
-    .map_err(|e| describe(&e));
+    let request = api::info_get(&InfoQuery {
+        workspace: None,
+        worktree: Some(worktree.clone()),
+    })
+    .map(ApiRequest::untyped);
+    let result = calls::read_typed(&ctx, "info report", request, calls::Budget::Read)
+        .await
+        .map_err(|e| describe(&e));
     ctx.sink.send(NetEvent::InfoRead {
         req,
         worktree,
@@ -1082,21 +1069,12 @@ async fn read_info(ctx: Rc<Ctx>, req: u64, worktree: String) {
 
 /// `POST /v1/placement/inspect`: plan computation and trace lookup are read-only.
 async fn read_placement_inspect(ctx: Rc<Ctx>, req: u64, worktree: String) {
-    let body = serde_json::json!({ "worktree": worktree.clone() });
-    let result = calls::read(
-        &ctx,
-        "placement inspection",
-        "POST",
-        routes::placement_inspect(),
-        Some(&body),
-        calls::Budget::Read,
-    )
-    .await
-    .and_then(|value| {
-        serde_json::from_value(value)
-            .map_err(|error| ClientError::InvalidResponse(format!("placement inspection: {error}")))
-    })
-    .map_err(|error| describe(&error));
+    let request = api::placement_inspect(&PlacementInspectQuery {
+        worktree: worktree.clone(),
+    });
+    let result = calls::read_typed(&ctx, "placement inspection", request, calls::Budget::Read)
+        .await
+        .map_err(|error| describe(&error));
     ctx.sink.send(NetEvent::PlacementInspectRead {
         req,
         worktree,
@@ -1106,19 +1084,9 @@ async fn read_placement_inspect(ctx: Rc<Ctx>, req: u64, worktree: String) {
 
 /// `POST /v1/sessions` under the slow budget: opening starts a process.
 async fn open_session(ctx: &Ctx, spec: &OpenSpec) -> Result<SessionInfo, ClientError> {
-    let body = serde_json::to_value(spec)
-        .map_err(|e| ClientError::InvalidResponse(format!("open spec: {e}")))?;
-    let value = calls::once(
-        ctx,
-        "POST",
-        routes::SESSIONS.into(),
-        Some(&body),
-        calls::Budget::Slow,
-    )
-    .await
-    .inspect_err(|e| calls::announce_unknown(ctx, e, Affects::Sessions, "open session"))?;
-    serde_json::from_value(value)
-        .map_err(|e| ClientError::InvalidResponse(format!("opened session: {e}")))
+    calls::once_typed(ctx, api::sessions_open(spec), calls::Budget::Slow)
+        .await
+        .inspect_err(|e| calls::announce_unknown(ctx, e, Affects::Sessions, "open session"))
 }
 
 #[allow(clippy::too_many_arguments)]

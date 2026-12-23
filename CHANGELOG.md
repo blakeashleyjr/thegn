@@ -7,6 +7,10 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- GUI: control requests are built from typed `thegn-client` routes.
+
 ## [0.1.0-alpha.183] — 2026-12-19
 
 ### Fixed

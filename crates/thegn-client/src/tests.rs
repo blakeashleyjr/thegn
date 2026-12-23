@@ -1594,3 +1594,76 @@ fn transport_options_are_safe_by_default_and_read_the_documented_variable() {
     assert!(TransportOptions::from_value(Some("true")).allow_plaintext_remote);
     assert_eq!(ALLOW_PLAINTEXT_REMOTE_ENV, "THEGN_ALLOW_PLAINTEXT_REMOTE");
 }
+
+#[test]
+fn send_decodes_the_reply_and_names_the_cap_on_failure() {
+    let ok = |body: &str| {
+        Ok(HttpResponse {
+            status: 200,
+            body: body.as_bytes().to_vec(),
+        })
+    };
+    let (t, log) = Scripted::http(vec![
+        ok(r#"{"worktree":"/w","profile":"sealed"}"#),
+        ok(r#"{"profile":7}"#),
+    ]);
+    let client = crate::Client::new(t);
+    let req = api::worktrees_sandbox_profile(&thegn_proto::control_dto::SandboxProfileQuery {
+        worktree: "/w".into(),
+    })
+    .unwrap();
+    let options = CallOptions {
+        timeout: Some(Duration::from_secs(3)),
+        idempotency_key: None,
+    };
+    let reply = block_on(client.send(&req, options.clone())).unwrap();
+    assert_eq!(reply.profile.as_deref(), Some("sealed"));
+    {
+        let log = log.lock().unwrap();
+        assert_eq!(
+            (log.requests[0].method, log.requests[0].path.as_str()),
+            ("GET", "/v1/worktrees/sandbox-profile?worktree=%2Fw")
+        );
+        assert_eq!(log.requests[0].timeout, Some(Duration::from_secs(3)));
+    }
+    let Err(ClientError::InvalidResponse(why)) = block_on(client.send(&req, options)) else {
+        panic!("a reply of another shape must not decode");
+    };
+    assert!(why.starts_with("worktrees.sandbox_profile: "), "{why}");
+}
+
+#[test]
+fn call_cap_refuses_unknown_and_parameterised_caps() {
+    let (t, log) = Scripted::http(vec![Ok(HttpResponse {
+        status: 200,
+        body: br#"{"queued":true}"#.to_vec(),
+    })]);
+    let client = crate::Client::new(t);
+    for (cap, why) in [
+        ("no.such_cap", "unknown capability"),
+        (
+            "sessions.kill",
+            "route has a path parameter; use its typed builder",
+        ),
+        ("views.subscribe", "capability is a stream, not a request"),
+    ] {
+        assert_eq!(
+            block_on(client.call_cap(cap, &(), CallOptions::default())),
+            Err(ClientError::InvalidRequestOption(why)),
+            "{cap}"
+        );
+    }
+    assert!(log.lock().unwrap().requests.is_empty(), "nothing was sent");
+
+    let body = thegn_proto::control_dto::MergeBody {
+        worktree: "/w".into(),
+    };
+    let reply = block_on(client.call_cap("merge.add", &body, CallOptions::default())).unwrap();
+    assert_eq!(reply["queued"], true);
+    let log = log.lock().unwrap();
+    assert_eq!(log.requests[0].path, "/v1/merge/add");
+    assert_eq!(
+        log.requests[0].body.as_deref(),
+        Some(&br#"{"worktree":"/w"}"#[..])
+    );
+}

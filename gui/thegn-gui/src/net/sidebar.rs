@@ -10,7 +10,13 @@
 //! a project. Against a daemon that does not advertise `sidebar.v1` the app
 //! refuses the commands that need it up front ([`SidebarCmd::needs_sidebar_v1`]).
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use thegn_client::ClientError;
+use thegn_client::api::{self, ApiRequest};
+use thegn_proto::control_dto::{
+    FolderAssignReq, SidebarReorderReq, WorkspaceAddReq, WorkspaceRemoveReq, WorktreeCreateReq,
+    WorktreeRemoveReq, WorktreeRenameReq,
+};
 
 use crate::sidebar_state::MovePlan;
 
@@ -119,30 +125,64 @@ impl SidebarCmd {
         }
     }
 
-    /// The route and JSON body of the request, or why no daemon row can take it.
-    pub fn request(&self) -> Result<(&'static str, Value), String> {
-        Ok(match self {
-            Self::CreateWorktree { repo_root, branch, base, template } => {
-                let mut body = json!({"repo": repo_root, "branch": branch});
-                if let Some(base) = base {
-                    body["base"] = json!(base);
-                }
-                if let Some(template) = template {
-                    body["template"] = json!(template);
-                }
-                ("/v1/worktrees", body)
-            }
-            Self::AssignFolder { worktree, folder: Some(f) } => ("/v1/worktrees/folder", json!({"worktree": worktree, "folder": f})),
+    /// The request, or why no daemon row can take it. The answer stays JSON:
+    /// the caller reads only the path some rows answer with.
+    pub fn request(&self) -> Result<ApiRequest<Value>, String> {
+        fn untyped<R>(
+            req: Result<ApiRequest<R>, ClientError>,
+        ) -> Result<ApiRequest<Value>, String> {
+            req.map(ApiRequest::untyped).map_err(|e| e.to_string())
+        }
+        match self {
+            Self::CreateWorktree {
+                repo_root,
+                branch,
+                base,
+                template,
+            } => untyped(api::worktrees_create(&WorktreeCreateReq {
+                repo: Some(repo_root.clone()),
+                branch: Some(branch.clone()),
+                base: base.clone(),
+                template: template.clone(),
+                ..Default::default()
+            })),
             // Clearing is explicit, never an absent folder.
-            Self::AssignFolder { worktree, folder: None } => ("/v1/worktrees/folder", json!({"worktree": worktree, "clear": true})),
-            Self::RemoveWorktree { path, delete_files } => ("/v1/worktrees/remove", json!({"worktree": path, "delete_files": delete_files})),
-            Self::Rename { target: RenameTarget::Worktree(path), to } => ("/v1/worktrees/rename", json!({"worktree": path, "to": to})),
-            Self::Rename { .. } => return Err("the catalog has no row to rename a folder or a project (folders.rename, workspaces.rename)".into()),
-            Self::Pin { .. } => return Err("pins are a per-seat client preference, not daemon state: there is no sidebar.pin row".into()),
-            Self::Move(m) => ("/v1/sidebar/reorder", json!({"kind": "worktree", "worktree": m.path, "before": m.before, "folder": m.folder})),
-            Self::AddProject { path } => ("/v1/workspaces", json!({"path": path})),
-            Self::RemoveProject { root } => ("/v1/workspaces/remove", json!({"repo": root})),
-        })
+            Self::AssignFolder { worktree, folder } => {
+                untyped(api::folders_assign(&FolderAssignReq {
+                    worktree: worktree.clone(),
+                    folder: folder.clone(),
+                    clear: folder.is_none(),
+                }))
+            }
+            Self::RemoveWorktree { path, delete_files } => {
+                untyped(api::worktrees_remove(&WorktreeRemoveReq {
+                    worktree: path.clone(),
+                    delete_files: *delete_files,
+                    force: false,
+                }))
+            }
+            Self::Rename {
+                target: RenameTarget::Worktree(path),
+                to,
+            } => untyped(api::worktrees_rename(&WorktreeRenameReq {
+                worktree: path.clone(),
+                to: to.clone(),
+            })),
+            Self::Rename { .. } => Err("the catalog has no row to rename a folder or a project (folders.rename, workspaces.rename)".into()),
+            Self::Pin { .. } => Err("pins are a per-seat client preference, not daemon state: there is no sidebar.pin row".into()),
+            Self::Move(m) => untyped(api::sidebar_reorder(&SidebarReorderReq::Worktree {
+                worktree: m.path.clone(),
+                before: m.before.clone(),
+                folder: m.folder.clone(),
+                direction: None,
+            })),
+            Self::AddProject { path } => {
+                untyped(api::workspaces_add(&WorkspaceAddReq { path: path.clone() }))
+            }
+            Self::RemoveProject { root } => {
+                untyped(api::workspaces_remove(&WorkspaceRemoveReq { repo: root.clone() }))
+            }
+        }
     }
 
     /// What succeeded, for the status line.
@@ -184,7 +224,18 @@ impl SidebarCmd {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    /// The path and body of the `POST` a command becomes.
+    fn sent(cmd: &SidebarCmd) -> (String, Value) {
+        let req = cmd
+            .request()
+            .unwrap_or_else(|e| panic!("{}: {e}", cmd.verb()));
+        assert_eq!((req.cap, req.method), (cmd.verb(), "POST"));
+        (req.path, req.body.expect("a body"))
+    }
 
     #[test]
     fn only_the_verbs_the_daemon_has_go_without_the_feature() {
@@ -233,8 +284,12 @@ mod tests {
             template: None,
         };
         assert_eq!(
-            plain.request(),
-            Ok(("/v1/worktrees", json!({"repo": "/r", "branch": "tg/x"})))
+            sent(&plain),
+            (
+                "/v1/worktrees".into(),
+                json!({"repo": "/r", "branch": "tg/x", "issue": null, "env_name": null})
+            ),
+            "no base or template key"
         );
         assert_eq!(plain.verb(), "worktrees.create");
         let full = SidebarCmd::CreateWorktree {
@@ -244,11 +299,14 @@ mod tests {
             template: Some("hotfix".into()),
         };
         assert_eq!(
-            full.request(),
-            Ok((
-                "/v1/worktrees",
-                json!({"repo": "/r", "branch": "x", "base": "dev", "template": "hotfix"})
-            ))
+            sent(&full),
+            (
+                "/v1/worktrees".into(),
+                json!({
+                    "repo": "/r", "branch": "x", "base": "dev", "template": "hotfix",
+                    "issue": null, "env_name": null
+                })
+            )
         );
     }
 
@@ -259,22 +317,22 @@ mod tests {
             folder: Some("wip".into()),
         };
         assert_eq!(
-            file.request(),
-            Ok((
-                "/v1/worktrees/folder",
-                json!({"worktree": "/w", "folder": "wip"})
-            ))
+            sent(&file),
+            (
+                "/v1/worktrees/folder".into(),
+                json!({"worktree": "/w", "folder": "wip", "clear": false})
+            )
         );
         let unfile = SidebarCmd::AssignFolder {
             worktree: "/w".into(),
             folder: None,
         };
         assert_eq!(
-            unfile.request(),
-            Ok((
-                "/v1/worktrees/folder",
-                json!({"worktree": "/w", "clear": true})
-            )),
+            sent(&unfile),
+            (
+                "/v1/worktrees/folder".into(),
+                json!({"worktree": "/w", "folder": null, "clear": true})
+            ),
             "clearing is explicit, never an absent folder"
         );
     }
@@ -325,16 +383,18 @@ mod tests {
             ),
         ];
         for (cmd, route, verb) in &routed {
-            let (path, _) = cmd.request().unwrap_or_else(|e| panic!("{verb}: {e}"));
-            assert_eq!((path, cmd.verb()), (*route, *verb));
+            assert_eq!((sent(cmd).0.as_str(), cmd.verb()), (*route, *verb));
         }
-        let moved = routed[2].0.request().unwrap().1;
+        let moved = sent(&routed[2].0).1;
         assert_eq!(
             moved,
             json!({"kind": "worktree", "worktree": "/r/x", "before": "/r/y", "folder": null})
         );
-        let removed = routed[0].0.request().unwrap().1;
-        assert_eq!(removed, json!({"worktree": "/r/x", "delete_files": true}));
+        let removed = sent(&routed[0].0).1;
+        assert_eq!(
+            removed,
+            json!({"worktree": "/r/x", "delete_files": true, "force": false})
+        );
         for refused in [
             SidebarCmd::Pin {
                 path: "/r/x".into(),

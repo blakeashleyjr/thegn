@@ -1737,6 +1737,161 @@ pub struct PrQueueRefreshReply {
     pub retry_after_ms: Option<u64>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorktreeQuery {
+    pub worktree: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct StageBody {
+    pub worktree: String,
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CommitBody {
+    pub worktree: String,
+    pub message: String,
+    /// Refuse (`failed_precondition`) unless the staged index is this tree, as
+    /// `panel:<wt>:git` reported it. Absent commits whatever is staged.
+    #[serde(default)]
+    pub expected_index_tree: Option<String>,
+}
+
+/// POST body for the merge add/clear verbs — scoped to one worktree's repo.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MergeBody {
+    pub worktree: String,
+}
+
+/// `?repo=/absolute/repository/root` — read the persisted PR queue for one repo.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PrQueueQuery {
+    pub repo: String,
+}
+
+/// Query params for `issues.list` — a subset of `IssueFilter` a supervisor
+/// filters a batch by, plus optional repo context. Statuses is a
+/// comma-separated list of the snake_case status ids (`todo,in_progress`), or
+/// `open` for backlog, todo, and in-progress issues; `state` aliases `status`.
+/// Unknown query parameters and status names are rejected. `repo`, when
+/// present, applies that repository's `[issues]` overlay (a filesystem path on
+/// the daemon host).
+/// `team` selects a Linear team key or ID within the configured team pin;
+/// `label` accepts comma-separated Linear label names and matches any supplied
+/// name. Cursor continuation is currently unsupported by the daemon route.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IssuesQuery {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub team: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Reserved continuation cursor; nonempty values are currently rejected.
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Filesystem path on the daemon host used to apply a repo's `[issues]` overlay.
+    #[serde(default)]
+    pub repo: Option<String>,
+}
+
+/// The `worktrees.create` verb payload (THE-57). Creates a worktree, optionally
+/// from a tracker issue — deriving the branch from the issue's provider hint and
+/// linking the issue to the new worktree — the headless twin of the `D` key's
+/// dispatch pipeline, sharing the same branch-derivation rule so the two cannot
+/// drift.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorktreeCreateReq {
+    /// A path inside the repo to anchor to (any worktree of it). Empty ⇒ the
+    /// daemon resolves the repo from its own cwd.
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// Tracker issue id (`"<provider>:<key>"`). When given and `branch` is
+    /// empty, the branch derives from the issue's `branch_hint` (naming fallback
+    /// otherwise) and the issue is linked to the new worktree.
+    #[serde(default)]
+    pub issue: Option<String>,
+    /// Explicit branch name. Overrides issue-hint derivation when set.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Optional `[env.<name>]` selection recorded on the created worktree.
+    #[serde(default)]
+    pub env_name: Option<String>,
+    /// Ref to branch the worktree from. Omitted: the template's `base`, else
+    /// the configured or auto-resolved base. Must name an existing commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// A `[[worktree_templates]]` name. The service applies the template's
+    /// `base`; its layout, pins, preset, agent and sandbox are session-side
+    /// choices the client applies to the new worktree's tab. Unknown: refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+}
+
+/// Assign or clear a worktree's repo-local sidebar folder (`folders.assign`).
+/// A name is resolved within the worktree's own repository. Clearing is always
+/// explicit (`clear: true`) and never deletes the folder; supplying neither or
+/// both of `folder` / `clear` is an invalid argument, so a malformed request can
+/// never silently unfile a worktree.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FolderAssignReq {
+    /// Absolute path to a Git worktree.
+    pub worktree: String,
+    /// Folder name to assign. Mutually exclusive with `clear`.
+    #[serde(default)]
+    pub folder: Option<String>,
+    /// `true` to unfile the worktree (the folder itself is kept). Mutually
+    /// exclusive with `folder`.
+    #[serde(default)]
+    pub clear: bool,
+}
+
+/// Query for `worktrees.sandbox_profile`: which worktree's pin to read. The
+/// path is matched exactly as registered (no canonicalization).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxProfileQuery {
+    /// Absolute path of a registered worktree, exactly as registered.
+    pub worktree: String,
+}
+
+/// A worktree's pinned sandbox profile; `profile` is null when nothing is
+/// pinned (the configured policy applies).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SandboxProfileReply {
+    /// The worktree path the pin belongs to.
+    pub worktree: String,
+    /// The pinned profile's wire name, or null when inheriting.
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiRunsQuery {
+    #[serde(default)]
+    pub worktree: String,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiLogsQuery {
+    #[serde(default)]
+    pub worktree: String,
+    pub run: String,
+    pub job: String,
+    pub tail_lines: Option<usize>,
+}
+
 #[cfg(test)]
 mod program_tests {
     use super::*;

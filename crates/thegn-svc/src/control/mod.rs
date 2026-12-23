@@ -86,6 +86,10 @@ pub use thegn_core::control_dto::{
     WorktreeInfo, WorktreeRemoveReply, WorktreeRemoveReq, WorktreeRenameReq,
 };
 pub use thegn_core::control_dto::{
+    CiLogsQuery, CiRunsQuery, CommitBody, FolderAssignReq, IssuesQuery, MergeBody, PrQueueQuery,
+    SandboxProfileQuery, SandboxProfileReply, StageBody, WorktreeCreateReq, WorktreeQuery,
+};
+pub use thegn_core::control_dto::{
     ForwardAddReply, ForwardAddReq, ForwardRemoveReply, ForwardRemoveReq, ShareStartReply,
     ShareStartReq, ShareStopReply, ShareStopReq,
 };
@@ -651,67 +655,6 @@ pub struct McpProxyReloadReport {
     pub tools_changed: bool,
 }
 
-/// The `worktrees.create` verb payload (THE-57). Creates a worktree, optionally
-/// from a tracker issue — deriving the branch from the issue's provider hint and
-/// linking the issue to the new worktree — the headless twin of the `D` key's
-/// dispatch pipeline, sharing the same branch-derivation rule so the two cannot
-/// drift.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct WorktreeCreateReq {
-    /// A path inside the repo to anchor to (any worktree of it). Empty ⇒ the
-    /// daemon resolves the repo from its own cwd.
-    #[serde(default)]
-    pub repo: Option<String>,
-    /// Tracker issue id (`"<provider>:<key>"`). When given and `branch` is
-    /// empty, the branch derives from the issue's `branch_hint` (naming fallback
-    /// otherwise) and the issue is linked to the new worktree.
-    #[serde(default)]
-    pub issue: Option<String>,
-    /// Explicit branch name. Overrides issue-hint derivation when set.
-    #[serde(default)]
-    pub branch: Option<String>,
-    /// Optional `[env.<name>]` selection recorded on the created worktree.
-    #[serde(default)]
-    pub env_name: Option<String>,
-    /// Ref to branch the worktree from. Omitted: the template's `base`, else
-    /// the configured or auto-resolved base. Must name an existing commit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base: Option<String>,
-    /// A `[[worktree_templates]]` name. The service applies the template's
-    /// `base`; its layout, pins, preset, agent and sandbox are session-side
-    /// choices the client applies to the new worktree's tab. Unknown: refused.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub template: Option<String>,
-}
-
-/// Assign or clear a worktree's repo-local sidebar folder (`folders.assign`).
-/// A name is resolved within the worktree's own repository. Clearing is always
-/// explicit (`clear: true`) and never deletes the folder; supplying neither or
-/// both of `folder` / `clear` is an invalid argument, so a malformed request can
-/// never silently unfile a worktree.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct FolderAssignReq {
-    /// Absolute path to a Git worktree.
-    pub worktree: String,
-    /// Folder name to assign. Mutually exclusive with `clear`.
-    #[serde(default)]
-    pub folder: Option<String>,
-    /// `true` to unfile the worktree (the folder itself is kept). Mutually
-    /// exclusive with `folder`.
-    #[serde(default)]
-    pub clear: bool,
-}
-
-/// Query for `worktrees.sandbox_profile`: which worktree's pin to read. The
-/// path is matched exactly as registered (no canonicalization).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct SandboxProfileQuery {
-    /// Absolute path of a registered worktree, exactly as registered.
-    pub worktree: String,
-}
-
 /// Pin or clear a worktree's sandbox profile (`worktrees.sandbox_profile_set`).
 /// Clearing is always explicit (`clear: true`), and unknown keys are refused, so
 /// a misspelled `profile` can never silently clear a pin. The path is matched
@@ -747,16 +690,6 @@ impl SandboxProfileSetReq {
             )),
         }
     }
-}
-
-/// A worktree's pinned sandbox profile; `profile` is null when nothing is
-/// pinned (the configured policy applies).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct SandboxProfileReply {
-    /// The worktree path the pin belongs to.
-    pub worktree: String,
-    /// The pinned profile's wire name, or null when inheriting.
-    pub profile: Option<String>,
 }
 
 /// List configured zones, optionally including one repository's assignment.
@@ -826,10 +759,11 @@ pub enum FolderAction<'a> {
     Clear,
 }
 
-impl FolderAssignReq {
-    /// Exactly one of `{folder: Some, clear: true}` is valid.
-    pub fn action(&self) -> ControlResult<FolderAction<'_>> {
-        match (self.folder.as_deref(), self.clear) {
+impl<'a> FolderAction<'a> {
+    /// The intent of `req`: exactly one of `{folder: Some, clear: true}` is
+    /// valid.
+    pub fn of(req: &'a FolderAssignReq) -> ControlResult<Self> {
+        match (req.folder.as_deref(), req.clear) {
             (Some(name), false) => Ok(FolderAction::Assign(name)),
             (None, true) => Ok(FolderAction::Clear),
             (Some(_), true) => Err(ControlError::InvalidArgument(

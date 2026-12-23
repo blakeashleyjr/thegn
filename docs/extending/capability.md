@@ -47,8 +47,10 @@ control_schema`). Changes are additive within `/v1` unless an accepted
 8. **GUI action routing**: when a GUI `UiAction` changes daemon state, map it
    through a typed `NetCmd`/`thegn-client` operation backed by a capability
    catalog route. Keep `test/action-routes.tsv` in 1:1 correspondence with the
-   action specs; the GUI source ratchet rejects `/v1/` URL literals outside
-   `gui/thegn-gui/src/net/`.
+   action specs. Every route needs its `ROUTE_PATHS` row in
+   `crates/thegn-client/src/api.rs` (a test compares it with `API_CALLS`); one
+   the GUI calls also needs a `typed_routes!` row there. The GUI source ratchet
+   rejects `/v1/` URL literals.
 
 **Gates:** `every_verb_has_exactly_one_row`, `admin_caps_never_reach_mcp_or_plugin`,
 `gaps_are_real_and_unique`, the four per-surface `coverage_problems`

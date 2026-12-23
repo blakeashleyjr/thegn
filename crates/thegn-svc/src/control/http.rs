@@ -42,6 +42,8 @@ use super::{
     ForkSpec, LaunchOpenReq, LayoutDelta, LayoutUpdate, OpenSpec, PlacementInspectQuery,
     PreviewFetchRequest, RecordSpec, SessionModel, SplitDir, WaitCondition,
 };
+// Declared in `thegn-proto` so clients build the same requests; still named here.
+pub use super::{CommitBody, IssuesQuery, MergeBody, PrQueueQuery, StageBody, WorktreeQuery};
 use crate::ipc::{IpcConnectInfo, PeerIdentity};
 
 fn audit_resource(target: &str) -> &str {
@@ -3326,7 +3328,7 @@ pub(super) async fn assign_worktree_folder(
     if let Err(r) = authed_target(&state, &headers, Verb::FolderAssign, &body.0.worktree).await {
         return r;
     }
-    if let Err(e) = body.0.action() {
+    if let Err(e) = super::FolderAction::of(&body.0) {
         return e.into_response();
     }
     match state.api.folder_assign(body.0).await {
@@ -3722,41 +3724,6 @@ pub(super) async fn notify_mark_all_read(
 }
 
 // ── agent orchestration: issues (THE-57) ─────────────────────────────────────
-
-/// Query params for `issues.list` — a subset of `IssueFilter` a supervisor
-/// filters a batch by, plus optional repo context. Statuses is a
-/// comma-separated list of the snake_case status ids (`todo,in_progress`), or
-/// `open` for backlog, todo, and in-progress issues; `state` aliases `status`.
-/// Unknown query parameters and status names are rejected. `repo`, when
-/// present, applies that repository's `[issues]` overlay (a filesystem path on
-/// the daemon host).
-/// `team` selects a Linear team key or ID within the configured team pin;
-/// `label` accepts comma-separated Linear label names and matches any supplied
-/// name. Cursor continuation is currently unsupported by the daemon route.
-#[derive(Default, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct IssuesQuery {
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    state: Option<String>,
-    #[serde(default)]
-    limit: Option<usize>,
-    #[serde(default)]
-    project: Option<String>,
-    #[serde(default)]
-    query: Option<String>,
-    #[serde(default)]
-    team: Option<String>,
-    #[serde(default)]
-    label: Option<String>,
-    /// Reserved continuation cursor; nonempty values are currently rejected.
-    #[serde(default)]
-    cursor: Option<String>,
-    /// Filesystem path on the daemon host used to apply a repo's `[issues]` overlay.
-    #[serde(default)]
-    repo: Option<String>,
-}
 
 /// Repo and account context, for `issues.get` / `update` / `comment` — they take no
 /// status/limit/project/query/cursor filters, so those must not even parse.
@@ -4209,11 +4176,6 @@ pub(super) async fn dispatch_note(
     }
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
-pub struct WorktreeQuery {
-    worktree: String,
-}
-
 pub(super) async fn git_status(
     State(state): State<ControlState>,
     headers: HeaderMap,
@@ -4228,12 +4190,6 @@ pub(super) async fn git_status(
     }
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
-pub struct StageBody {
-    worktree: String,
-    paths: Vec<String>,
-}
-
 pub(super) async fn git_stage(
     State(state): State<ControlState>,
     headers: HeaderMap,
@@ -4246,16 +4202,6 @@ pub(super) async fn git_stage(
         Ok(()) => axum::Json(json!({ "staged": body.paths.len() })).into_response(),
         Err(e) => e.into_response(),
     }
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-pub struct CommitBody {
-    worktree: String,
-    message: String,
-    /// Refuse (`failed_precondition`) unless the staged index is this tree, as
-    /// `panel:<wt>:git` reported it. Absent commits whatever is staged.
-    #[serde(default)]
-    expected_index_tree: Option<String>,
 }
 
 pub(super) async fn git_commit(
@@ -4281,12 +4227,6 @@ pub(super) async fn git_commit(
 }
 
 // ── merge queue ───────────────────────────────────────────────────────────────
-
-/// POST body for the merge add/clear verbs — scoped to one worktree's repo.
-#[derive(Deserialize, schemars::JsonSchema)]
-pub struct MergeBody {
-    worktree: String,
-}
 
 pub(super) async fn merge_list(
     State(state): State<ControlState>,
@@ -4381,12 +4321,6 @@ pub(super) async fn pr_status(State(state): State<ControlState>, headers: Header
         Ok(rows) => axum::Json(json!({ "prs": rows })).into_response(),
         Err(e) => e.into_response(),
     }
-}
-
-/// `?repo=/absolute/repository/root` — read the persisted PR queue for one repo.
-#[derive(Deserialize, schemars::JsonSchema)]
-pub struct PrQueueQuery {
-    repo: String,
 }
 
 pub(super) async fn pr_queue_list(

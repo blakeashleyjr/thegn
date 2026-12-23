@@ -1,5 +1,7 @@
 //! Payloads for the existing daemon action invocation route.
 
+use thegn_proto::control_dto::ActionInvokeReq;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Invoke {
     pub id: String,
@@ -9,13 +11,14 @@ pub struct Invoke {
     pub req: u64,
 }
 
-pub fn body(action: &Invoke) -> serde_json::Value {
-    serde_json::json!({
-        "id": action.id,
-        "session": action.session,
-        "worktree": action.worktree,
-        "args": action.args,
-    })
+pub fn body(action: &Invoke) -> ActionInvokeReq {
+    ActionInvokeReq {
+        id: action.id.clone(),
+        worktree: action.worktree.clone(),
+        session: action.session.clone(),
+        path: None,
+        args: action.args.clone(),
+    }
 }
 
 #[cfg(test)]
@@ -32,8 +35,9 @@ mod tests {
             req: 9,
         };
         let value = body(&action);
-        assert_eq!(value["id"], "warm-pool-increment");
-        assert_eq!(value["worktree"], "/repo/wt");
-        assert_eq!(value["args"]["delta"], 1);
+        assert_eq!(value.id, "warm-pool-increment");
+        assert_eq!(value.worktree.as_deref(), Some("/repo/wt"));
+        assert_eq!((value.session, value.path), (None, None));
+        assert_eq!(value.args["delta"], 1);
     }
 }

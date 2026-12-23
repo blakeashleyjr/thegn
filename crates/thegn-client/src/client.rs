@@ -6,9 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use thegn_proto::control_wire::FeedFilter;
 use thegn_proto::view::{TopicId, ViewReply};
 
+use crate::api::{self, ApiRequest};
 use crate::backoff::ReconnectPolicy;
 use crate::dto::{
     AttachKind, DetachBody, InputBody, ResizeBody, SessionInfo, SessionRoster, WorktreeList,
@@ -381,6 +383,31 @@ impl Client {
         }
         serde_json::from_slice(&bytes)
             .map_err(|e| ClientError::InvalidResponse(format!("response body: {e}")))
+    }
+
+    /// Send a request built by [`crate::api`] and decode its answer.
+    pub async fn send<R: DeserializeOwned>(
+        &self,
+        req: &ApiRequest<R>,
+        options: CallOptions,
+    ) -> Result<R, ClientError> {
+        let reply = self
+            .call_json_with(req.method, req.path.clone(), req.body.as_ref(), options)
+            .await?;
+        req.decode(reply)
+    }
+
+    /// Call any routed capability by id, untyped: `req` is the query of a
+    /// `GET` and the JSON body of anything else. For a capability
+    /// [`crate::api`] has no builder for. An unknown id, a stream, or a route
+    /// with a path parameter is refused before anything is sent.
+    pub async fn call_cap(
+        &self,
+        cap: &str,
+        req: &impl Serialize,
+        options: CallOptions,
+    ) -> Result<serde_json::Value, ClientError> {
+        self.send(&api::build(cap, req)?, options).await
     }
 
     /// `GET /v1/worktrees` — every registered worktree.
