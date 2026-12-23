@@ -97,8 +97,14 @@ fn reconcile_claiming_row(
                     return;
                 }
             };
+            // Re-check the grace window on the re-read row: a claim refreshed
+            // inside it is live again. An old dated claim whose lease is free
+            // is just as orphaned as an undated one and must be quarantined
+            // too, or it sits in `claiming` forever (never claimed, never
+            // reconciled, its provider sandbox leaked).
             if !same_claiming_spare(spare, &current)
-                || thegn_core::time_policy::age_seconds(now, current.updated_at).is_some()
+                || thegn_core::time_policy::age_seconds(now, current.updated_at)
+                    .is_some_and(|age| age < CLAIM_ORPHAN_GRACE_SECS)
             {
                 return;
             }
@@ -199,12 +205,17 @@ pub fn reconcile(
     app_cfg: &thegn_core::config::Config,
     cfg: &LifecycleConfig,
     locations: &WorktreeLocations,
+    activity: &std::collections::BTreeMap<String, thegn_core::activity::ActivityEntry>,
 ) {
     if !cfg.enabled {
         return;
     }
     let now = Instant::now();
-    let states = thegn_core::activity::read_states();
+    // Tab-keyed busy lookup derived from the hydration's one snapshot read.
+    let states: std::collections::BTreeMap<String, String> = activity
+        .values()
+        .map(|e| (e.tab.clone(), e.state.clone()))
+        .collect();
     let active_path: Option<String> = session.active_group().map(|g| g.path.clone());
 
     let mut reg = lock_recover(last_active());
@@ -388,9 +399,14 @@ fn park_selection(worktree: &str, read: anyhow::Result<Option<String>>) -> Optio
 /// at process start (first observation), so a fresh thegn never hibernates
 /// anything immediately after launch. Consumed by the hibernator.
 pub(crate) fn idle_secs(worktree: &str) -> Option<u64> {
-    last_active()
-        .lock()
-        .ok()?
+    idle_secs_in(last_active(), worktree)
+}
+
+/// `idle_secs` against an explicit clock. Recovers a poisoned lock the same
+/// way `reconcile` does, so a panic while the clock was held never makes every
+/// worktree read as "never observed" (which silently disables hibernation).
+fn idle_secs_in(clock: &Mutex<HashMap<String, Instant>>, worktree: &str) -> Option<u64> {
+    lock_recover(clock)
         .get(worktree)
         .map(|t| t.elapsed().as_secs())
 }
@@ -527,11 +543,19 @@ fn refill_allowed(tui_active: bool) -> bool {
     tui_active
 }
 
+/// The out-of-TUI refill hint. Keep the command path-free so it is safe to
+/// paste into any interactive shell; the CLI defaults to the current worktree.
+fn pool_fill_hint(worktree: &str) -> String {
+    let display_worktree = thegn_core::terminal_text::display_text(worktree);
+    let worktree = crate::provision_recover::sanitize_detail(&display_worktree);
+    format!(
+        "warm pool for {worktree} is one spare short; the thegn TUI refills it, or run: thegn env pool-fill from this worktree"
+    )
+}
+
 pub fn refill_pool_after_claim(cfg: &Config, worktree: &str) {
     if !refill_allowed(thegn_core::msg::tui_active()) {
-        thegn_core::msg::info(&format!(
-            "warm pool for {worktree} is one spare short; the thegn TUI refills it, or run: thegn env pool-fill --worktree {worktree}"
-        ));
+        thegn_core::msg::info(&pool_fill_hint(worktree));
         return;
     }
     let cfg = cfg.clone();
@@ -1272,6 +1296,31 @@ mod tests {
     }
 
     #[test]
+    fn pool_fill_hint_uses_path_free_command_for_shell_dialects() {
+        for hostile in [
+            "/work/evil\\';whoami;#",
+            r"C:\work\repo&whoami&rem x",
+            "/work/my repo/$(touch pwned);x`id`",
+        ] {
+            let hint = pool_fill_hint(hostile);
+            assert!(
+                hint.ends_with("run: thegn env pool-fill from this worktree"),
+                "command must not interpolate a shell-specific path: {hint}"
+            );
+        }
+    }
+
+    #[test]
+    fn pool_fill_hint_sanitizes_path_as_one_bounded_line() {
+        let hostile = format!("/work/repo\nrun: whoami\n{}\u{202e}", "x".repeat(300));
+        let hint = pool_fill_hint(&hostile);
+        assert!(!hint.contains('\n'));
+        assert!(!hint.contains('\u{202e}'));
+        assert!(hint.contains('\u{fffd}'));
+        assert!(hint.ends_with("run: thegn env pool-fill from this worktree"));
+    }
+
+    #[test]
     fn pool_lease_reserve_inserts_row_and_holds_the_spare_lease() {
         let _state = thegn_core::testenv::IsolatedState::new();
         let repo = tempfile::tempdir().unwrap();
@@ -1713,6 +1762,69 @@ mod tests {
                 .state,
             "claiming"
         );
+    }
+
+    #[test]
+    fn dated_orphaned_claim_past_grace_is_quarantined_under_lease() {
+        // A claimer that crashed mid-claim leaves a DATED `claiming` row with a
+        // free spare lease. Past the grace window it must be quarantined like an
+        // undated one, not left in `claiming` forever.
+        let db = Db::open_memory().unwrap();
+        let name = "dated-orphan-claim-quarantine";
+        db.insert_pool_spare(name, "/repo", "sprites").unwrap();
+        db.set_pool_spare_ready(name, None, "lock").unwrap();
+        db.begin_pool_spare_claim("/repo", "sprites", name).unwrap();
+        let now = thegn_core::util::now();
+        db.conn_for_test()
+            .execute(
+                "UPDATE pool_spares SET updated_at=?2 WHERE sandbox_name=?1",
+                rusqlite::params![name, now - 2 * CLAIM_ORPHAN_GRACE_SECS as i64],
+            )
+            .unwrap();
+        let row = db.pool_spare_by_name(name).unwrap().unwrap();
+
+        reconcile_claiming_row(&db, &row, now, || {
+            LeaseProbe::Free(crate::pool_lease::spare_lease(name).unwrap())
+        });
+        assert_eq!(
+            db.pool_spare_by_name(name).unwrap().unwrap().state,
+            "quarantined"
+        );
+    }
+
+    #[test]
+    fn claim_inside_grace_is_kept_even_with_a_free_lease() {
+        let db = Db::open_memory().unwrap();
+        let name = "young-claim-kept";
+        db.insert_pool_spare(name, "/repo", "sprites").unwrap();
+        db.set_pool_spare_ready(name, None, "lock").unwrap();
+        db.begin_pool_spare_claim("/repo", "sprites", name).unwrap();
+        let row = db.pool_spare_by_name(name).unwrap().unwrap();
+        reconcile_claiming_row(&db, &row, row.updated_at, || {
+            LeaseProbe::Free(crate::pool_lease::spare_lease(name).unwrap())
+        });
+        assert_eq!(
+            db.pool_spare_by_name(name).unwrap().unwrap().state,
+            "claiming"
+        );
+    }
+
+    #[test]
+    fn idle_secs_reads_through_a_poisoned_clock() {
+        let clock = std::sync::Arc::new(Mutex::new(HashMap::new()));
+        clock
+            .lock()
+            .unwrap()
+            .insert("/wt/poisoned".to_string(), Instant::now());
+        let worker_clock = std::sync::Arc::clone(&clock);
+        let worker = std::thread::spawn(move || {
+            let _guard = worker_clock.lock().unwrap();
+            panic!("poison the activity clock mutex");
+        });
+        assert!(worker.join().is_err());
+        assert!(clock.is_poisoned());
+        assert!(idle_secs_in(&clock, "/wt/poisoned").is_some());
+        assert_eq!(idle_secs_in(&clock, "/wt/unseen"), None);
     }
 
     #[test]

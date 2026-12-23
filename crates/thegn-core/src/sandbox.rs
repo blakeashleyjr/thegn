@@ -160,11 +160,76 @@ fn redact_stderr(mut stderr: String, secrets: &[String]) -> String {
 
 /// Redact values delivered through the secret stdin payload, including short
 /// values that the general diagnostic redactor treats as too common to mask.
-fn redact_payload_stderr(mut stderr: String, secrets: &[String]) -> String {
+///
+/// Every occurrence of every value is located in the ORIGINAL text before
+/// anything is replaced, and each maximal covered run becomes one marker.
+/// Replacing value by value instead lets a short value (`DEBUG=1`) cut a
+/// longer one (`ghp_a1b2…`) into pieces that no longer match, leaving the
+/// rest of the longer secret in the diagnostic.
+///
+/// Each value is preprocessed once and matched in a single linear pass, and
+/// covered byte ranges are merged before replacing, so repetitive payloads
+/// cannot make redaction quadratic.
+fn redact_payload_stderr(stderr: String, secrets: &[String]) -> String {
+    let haystack = stderr.as_bytes();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
     for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
-        stderr = stderr.replace(secret.as_str(), "[REDACTED]");
+        let needle = secret.as_bytes();
+        // KMP prefix function: preprocess each value once so overlapping
+        // matches are found in one linear scan rather than restarting `find`.
+        let mut prefix = vec![0usize; needle.len()];
+        let mut matched = 0usize;
+        for index in 1..needle.len() {
+            while matched > 0 && needle[index] != needle[matched] {
+                matched = prefix[matched - 1];
+            }
+            if needle[index] == needle[matched] {
+                matched += 1;
+            }
+            prefix[index] = matched;
+        }
+        matched = 0;
+        for (index, &byte) in haystack.iter().enumerate() {
+            while matched > 0 && byte != needle[matched] {
+                matched = prefix[matched - 1];
+            }
+            if byte == needle[matched] {
+                matched += 1;
+            }
+            if matched == needle.len() {
+                let end = index + 1;
+                ranges.push((end - needle.len(), end));
+                // Fall back to the longest proper border so overlapping
+                // occurrences are recorded too.
+                matched = prefix[matched - 1];
+            }
+        }
     }
-    stderr
+    if ranges.is_empty() {
+        return stderr;
+    }
+    ranges.sort_unstable_by_key(|&(start, _)| start);
+    let mut redacted = String::with_capacity(stderr.len());
+    let mut cursor = 0usize;
+    let mut ranges = ranges.into_iter();
+    if let Some((mut run_start, mut run_end)) = ranges.next() {
+        for (start, end) in ranges {
+            if start <= run_end {
+                run_end = run_end.max(end);
+                continue;
+            }
+            redacted.push_str(&stderr[cursor..run_start]);
+            redacted.push_str("[REDACTED]");
+            cursor = run_end;
+            run_start = start;
+            run_end = end;
+        }
+        redacted.push_str(&stderr[cursor..run_start]);
+        redacted.push_str("[REDACTED]");
+        cursor = run_end;
+    }
+    redacted.push_str(&stderr[cursor..]);
+    redacted
 }
 
 /// Runtime backend (resolved from the config-facing [`SandboxBackend`]; this set
@@ -1141,36 +1206,41 @@ pub fn sealed_view(spec: &SandboxSpec) -> std::borrow::Cow<'_, SandboxSpec> {
     };
     let home = std::path::Path::new(home);
     let allow_issue_handoff = spec.backend == Backend::Bwrap && spec.placement.is_local();
-    // Warn once per path per process, and never for the built-in agent-config
-    // carve (`~/.claude`/`~/.codex`), which a sealed launch always drops.
-    let ok = |m: &Mount| {
-        let keep = crate::sandbox_mounts::sealed_mount_still_ok_for_worktree(
-            m,
-            home,
-            &spec.worktree,
-            allow_issue_handoff,
-        );
-        if !keep && !crate::sandbox_mounts::is_builtin_agent_carve(&m.host) {
-            warn_dropped_mount_once(
-                &m.host,
-                &m.host,
-                "sealed profile mount reaches a protected $HOME path",
-            );
-        }
-        keep
-    };
-    if spec.mounts.iter().all(|m| {
+    sealed_view_with(spec, |m| {
         crate::sandbox_mounts::sealed_mount_still_ok_for_worktree(
             m,
             home,
             &spec.worktree,
             allow_issue_handoff,
         )
-    }) {
+    })
+}
+
+/// [`sealed_view`] with the per-mount verdict injected. The verdict canonicalizes
+/// paths (filesystem I/O), so it is evaluated exactly once per mount: the
+/// verdicts decide both whether the spec is borrowed and which mounts survive.
+fn sealed_view_with(
+    spec: &SandboxSpec,
+    mut still_ok: impl FnMut(&Mount) -> bool,
+) -> std::borrow::Cow<'_, SandboxSpec> {
+    let keep: Vec<bool> = spec.mounts.iter().map(&mut still_ok).collect();
+    if keep.iter().all(|keep| *keep) {
         return std::borrow::Cow::Borrowed(spec);
     }
+    // Warn once per path per process, and never for the built-in agent-config
+    // carve (`~/.claude`/`~/.codex`), which a sealed launch always drops.
+    for (m, _) in spec.mounts.iter().zip(&keep).filter(|(_, keep)| !**keep) {
+        if !crate::sandbox_mounts::is_builtin_agent_carve(&m.host) {
+            warn_dropped_mount_once(
+                &m.host,
+                &m.host,
+                "sealed profile mount reaches a protected $HOME path",
+            );
+        }
+    }
     let mut v = spec.clone();
-    v.mounts.retain(|m| ok(m));
+    let mut verdicts = keep.into_iter();
+    v.mounts.retain(|_| verdicts.next().unwrap_or(true));
     std::borrow::Cow::Owned(v)
 }
 
@@ -3559,33 +3629,37 @@ fn container_info(name: String, image: String, status: String, backend: &str) ->
 /// profile-aware name and the backend match a known worktree.
 #[derive(Debug, Clone, Default)]
 pub struct OwnedContainers {
-    identities: Vec<(String, Option<Backend>)>,
+    // Exact container names per proven backend. The host rebuilds this set on
+    // the event loop for every hydrate and container refresh, so lookups stay
+    // O(1) per listed row instead of scanning every worktree's identities.
+    identities: std::collections::HashMap<Backend, std::collections::HashSet<String>>,
 }
 
 impl OwnedContainers {
     /// Build identities from worktree paths and their last observed backends.
-    /// Backends that cannot list OCI containers do not establish ownership.
+    /// Backends that cannot list OCI containers do not establish ownership, so
+    /// those worktrees are skipped before their names are derived.
     pub fn new<'a>(
         profile: &str,
         worktrees: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
     ) -> Self {
-        let identities = worktrees
-            .into_iter()
-            .flat_map(|(path, observed)| {
-                let backend = observed.and_then(Backend::parse).filter(|backend| {
-                    matches!(
-                        backend,
-                        Backend::Podman | Backend::PodmanRootful | Backend::Docker
-                    )
-                });
-                let base = container_name_for_config_profile(path, profile);
-                [
-                    (base.clone(), backend),
-                    (vpn_sidecar_name(&base), backend),
-                    (agent_container_name(&base), backend),
-                ]
-            })
-            .collect();
+        let mut identities: std::collections::HashMap<Backend, std::collections::HashSet<String>> =
+            std::collections::HashMap::new();
+        for (path, observed) in worktrees {
+            let Some(backend) = observed.and_then(Backend::parse).filter(|backend| {
+                matches!(
+                    backend,
+                    Backend::Podman | Backend::PodmanRootful | Backend::Docker
+                )
+            }) else {
+                continue;
+            };
+            let base = container_name_for_config_profile(path, profile);
+            let names = identities.entry(backend).or_default();
+            names.insert(vpn_sidecar_name(&base));
+            names.insert(agent_container_name(&base));
+            names.insert(base);
+        }
         Self { identities }
     }
 
@@ -3594,9 +3668,9 @@ impl OwnedContainers {
         let Some(backend) = Backend::parse(backend) else {
             return false;
         };
-        self.identities.iter().any(|(known_name, known_backend)| {
-            known_name == name && *known_backend == Some(backend)
-        })
+        self.identities
+            .get(&backend)
+            .is_some_and(|names| names.contains(name))
     }
 
     /// Lower prefix candidates that are not proven, then keep the listing order.
@@ -3604,7 +3678,13 @@ impl OwnedContainers {
         for row in rows.iter_mut() {
             row.ours = row.ours && self.owns(&row.name, &row.backend);
         }
-        rows.sort_by_key(|row| (!row.ours, row.name.clone()));
+        rows.sort_by(|a, b| (!a.ours, &a.name).cmp(&(!b.ours, &b.name)));
+    }
+
+    /// Number of proven container identities (test-only introspection).
+    #[cfg(test)]
+    fn identity_count(&self) -> usize {
+        self.identities.values().map(|names| names.len()).sum()
     }
 }
 
@@ -5424,10 +5504,16 @@ fn systemd_mount_props_with_carveouts(
         }
         // $HOME is otherwise read-only; carve the same narrow writable state
         // dirs as bwrap. Sealed profiles omit these because HOME is a tmpfs.
+        // A read-only carve member (an executable-config pin) must stay
+        // read-only: emitted as `ReadOnlyPaths=`, never reopened writable.
         for cv in carveouts {
+            let name = if cv.ro {
+                "ReadOnlyPaths"
+            } else {
+                "ReadWritePaths"
+            };
             props.push(crate::sandbox_mounts::systemd_path_property(
-                "ReadWritePaths",
-                &cv.dest,
+                name, &cv.dest,
             )?);
         }
     }

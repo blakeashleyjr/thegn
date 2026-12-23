@@ -12,7 +12,8 @@ use thegn_core::db_clone_provenance::{
     CloneProvenance, ProvenanceStatus, classify_clone_provenance,
 };
 use thegn_core::remote::GitLoc;
-use thegn_core::store::{RepoTrustStore, WorkspaceStore};
+use thegn_core::store::{RepoTrustRow, RepoTrustStore, WorkspaceStore};
+use thegn_core::terminal_text::display_text;
 use thegn_core::{outln, repo, repo_trust, util};
 
 #[derive(clap::Subcommand, Clone)]
@@ -282,6 +283,83 @@ fn pending_repo_requests(
     pending.extend(lifecycle.pending);
     pending
 }
+
+/// One `repo trust` pending-request row, with repo-overlay text made inert.
+fn trust_pending_line(request: &GatedRequest) -> String {
+    format!(
+        "  pending [{}] {}: {}",
+        repo_trust::request_id(&request.canonical()),
+        display_text(&request.key),
+        display_text(&request.summary),
+    )
+}
+
+/// One `repo trust` recorded-decision row, with stored JSON made inert.
+fn trust_decision_line(decision: &str, request_id: &str, request_json: &str) -> String {
+    format!(
+        "  {} {} ({})",
+        display_text(decision),
+        display_text(request_id),
+        display_text(request_json),
+    )
+}
+
+/// Render `repo trust` list mode, with untrusted repo-overlay and path text
+/// made inert. The caller prints these lines; lookups and approvals keep the
+/// original repo path.
+fn trust_review_lines(
+    cfg: &Config,
+    root: &std::path::Path,
+    root_s: &str,
+    resolved: &thegn_core::config_resolve::ResolvedRepoSandbox,
+    pending: &[GatedRequest],
+    decided: &[RepoTrustRow],
+) -> Vec<String> {
+    let display_root = display_text(root_s);
+    let mut lines = Vec::new();
+    lines.push(format!("repo: {display_root}"));
+    // THE-515: the trusted overlay is part of this repo's authority; say so
+    // when it is refused rather than silently omitting its hooks/mounts.
+    match cfg.workspace_overlay(root) {
+        thegn_core::workspace_overlay::WorkspaceOverlay::Selected { key, .. } => {
+            lines.push(format!(
+                "  trusted overlay: [project.{}]",
+                display_text(key)
+            ));
+        }
+        thegn_core::workspace_overlay::WorkspaceOverlay::Refused(refusal) => {
+            let refusal = refusal.to_string();
+            lines.push(format!("  REFUSED {}", display_text(&refusal)));
+        }
+        thegn_core::workspace_overlay::WorkspaceOverlay::Unconfigured => {}
+    }
+    if resolved.events.is_empty() && pending.is_empty() {
+        lines.push("  no denied or pending overlay requests".into());
+    }
+    for line in thegn_core::config_resolve::summarize_events(&resolved.events) {
+        lines.push(format!("  {}", display_text(&line)));
+    }
+    for request in pending {
+        lines.push(trust_pending_line(request));
+    }
+    if !decided.is_empty() {
+        lines.push("  ── decisions ──".into());
+        for row in decided {
+            lines.push(trust_decision_line(
+                &row.decision,
+                &row.request_id,
+                &row.request_json,
+            ));
+        }
+    }
+    if !pending.is_empty() {
+        lines.push(format!(
+            "approve with: thegn repo trust {display_root} --approve <id>"
+        ));
+    }
+    lines
+}
+
 /// `thegn repos trust [path] [--approve <id>] [--revoke <id>]` — review and
 /// decide all gated requests a repo `.thegn.*` overlay makes. With no flag,
 /// lists the current denials, pending requests (with ids), and recorded
@@ -341,54 +419,19 @@ pub fn trust(
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "no pending request with id {id:?}; run `repo trust {}` to list",
-                    root.display()
+                    display_text(&root_s)
                 )
             })?;
         let (rid, canonical) = repo_trust::storage_key(req);
         db.repo_trust_decide(&root_s, &rid, &canonical, "approved", util::now())?;
-        outln!("approved {id}: {}", req.summary);
+        outln!("approved {id}: {}", display_text(&req.summary));
         return Ok(());
     }
 
     // List mode.
-    outln!("repo: {}", root.display());
-    // THE-515: the trusted overlay is part of this repo's authority; say so
-    // when it is refused rather than silently omitting its hooks/mounts.
-    match cfg.workspace_overlay(&root) {
-        thegn_core::workspace_overlay::WorkspaceOverlay::Selected { key, .. } => {
-            outln!("  trusted overlay: [project.{key}]");
-        }
-        thegn_core::workspace_overlay::WorkspaceOverlay::Refused(refusal) => {
-            outln!("  REFUSED {refusal}");
-        }
-        thegn_core::workspace_overlay::WorkspaceOverlay::Unconfigured => {}
-    }
-    if resolved.events.is_empty() && pending.is_empty() {
-        outln!("  no denied or pending overlay requests");
-    }
-    for line in thegn_core::config_resolve::summarize_events(&resolved.events) {
-        outln!("  {line}");
-    }
-    for p in &pending {
-        outln!(
-            "  pending [{}] {}: {}",
-            repo_trust::request_id(&p.canonical()),
-            p.key,
-            p.summary
-        );
-    }
     let decided = db.repo_trust_list(&root_s)?;
-    if !decided.is_empty() {
-        outln!("  ── decisions ──");
-        for d in decided {
-            outln!("  {} {} ({})", d.decision, d.request_id, d.request_json);
-        }
-    }
-    if !pending.is_empty() {
-        outln!(
-            "approve with: thegn repo trust {} --approve <id>",
-            root.display()
-        );
+    for line in trust_review_lines(cfg, &root, &root_s, &resolved, &pending, &decided) {
+        outln!("{line}");
     }
     Ok(())
 }
@@ -418,6 +461,58 @@ mod tests {
                 action: Action::Recent { count: Some(3), .. }
             })
         ));
+    }
+
+    #[test]
+    fn repo_trust_rows_neutralize_terminal_controls_from_the_overlay() {
+        let request = GatedRequest {
+            key: "sandbox.mounts".into(),
+            value: serde_json::json!("/etc:/etc"),
+            summary: concat!(
+                "mount /etc:/etc\u{1b}]52;c;cHduZWQ=\u{7}\n",
+                "  pending [deadbeef] hooks.post_create: run 1"
+            )
+            .into(),
+        };
+        let pending = trust_pending_line(&request);
+        assert!(!pending.contains('\u{1b}'), "{pending:?}");
+        assert!(!pending.contains('\u{7}'), "{pending:?}");
+        assert!(!pending.contains('\n'), "{pending:?}");
+        assert!(pending.contains("pending ["), "{pending:?}");
+
+        let decided =
+            trust_decision_line("approved", "deadbeef", "{\"value\":\"\u{1b}[31m\"}");
+        assert!(!decided.contains('\u{1b}'), "{decided:?}");
+
+        let cfg = Config::default();
+        let hostile = concat!(
+            "/repo/example-host\u{1b}]52;c;cHduZWQ=\u{7}\n",
+            "  pending [deadbeef] hooks.post_create: run 1"
+        );
+        let root = std::path::Path::new(hostile);
+        let resolved = cfg.repo_sandbox_resolved(root, &Approvals::deny_all());
+        let lines = trust_review_lines(
+            &cfg,
+            root,
+            hostile,
+            &resolved,
+            std::slice::from_ref(&request),
+            &[],
+        );
+        let rendered = lines.join("\n");
+        assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+        assert!(!rendered.contains('\u{7}'), "{rendered:?}");
+        let header = lines
+            .iter()
+            .find(|line| line.starts_with("repo: "))
+            .expect("listing has a repo header");
+        assert!(!header.contains('\n'), "{header:?}");
+        let hint = lines
+            .iter()
+            .find(|line| line.starts_with("approve with: "))
+            .expect("pending requests include an approval hint");
+        assert!(!hint.contains('\n'), "{hint:?}");
+        assert!(!hint.contains('\u{1b}'), "{hint:?}");
     }
 
     #[test]

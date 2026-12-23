@@ -145,6 +145,26 @@ fn budget_scope_configured(cfg: &Config, scope: &str) -> bool {
     false
 }
 
+/// Terminal-safe display of text from config, the state DB or argv: redact
+/// secret-shaped values and neutralize controls and bidi/invisible formats.
+fn safe_text(text: &str) -> String {
+    let redacted = thegn_core::log_redact::redact_text_line(text);
+    thegn_core::terminal_text::display_text(&redacted).into_owned()
+}
+
+/// Pretty JSON for terminal display with control and format characters escaped
+/// inside strings, keeping the parsed value unchanged.
+fn terminal_safe_json<T: serde::Serialize + ?Sized>(value: &T) -> Result<String> {
+    let json = serde_json::to_string_pretty(value)?;
+    Ok(thegn_core::pipeline_report::json_terminal_safe(&json).into_owned())
+}
+
+/// One candidate row, sanitizing each untrusted field before it is placed next
+/// to the CLI's fixed `host: outcome` wording.
+fn candidate_line(host: &str, outcome: &str) -> String {
+    format!("  {}: {}", safe_text(host), safe_text(outcome))
+}
+
 fn budget(
     cfg: &Config,
     scope: &str,
@@ -168,45 +188,54 @@ fn budget(
     if let Some(limit) = set_limit {
         let cap = (limit > 0.0).then_some(limit);
         db.set_compute_budget_limits(scope, "monthly", cap, 0)?;
-        outln!(
-            "{scope}: cap {}",
-            cap.map(|c| format!("{c:.2} USD/mo"))
-                .unwrap_or("cleared".into())
-        );
+        let cap = cap
+            .map(|c| format!("{c:.2} USD/mo"))
+            .unwrap_or("cleared".into());
+        let label = safe_text(scope);
+        outln!("{label}: cap {cap}");
     }
     if kill {
         db.set_compute_kill_switch(scope, true)?;
-        outln!("{scope}: kill-switch ON (all paid lanes refused)");
+        let label = safe_text(scope);
+        outln!("{label}: kill-switch ON (all paid lanes refused)");
     }
     if unkill {
         db.set_compute_kill_switch(scope, false)?;
-        outln!("{scope}: kill-switch off");
+        let label = safe_text(scope);
+        outln!("{label}: kill-switch off");
     }
     db.recover_compute_budget_window(scope, now_ms)?;
     match db.compute_budget(scope)? {
-        Some(b) => outln!(
-            "{}: spent {} USD / cap {}  killed: {}",
-            b.scope,
-            budget_spend_for_display(&b, now_ms),
-            b.limit_cost
+        Some(b) => {
+            let limit = b
+                .limit_cost
                 .map(|l| format!("{l:.2}"))
-                .unwrap_or("none".into()),
-            b.killed,
-        ),
-        None => outln!("{scope}: no spend recorded"),
+                .unwrap_or("none".into());
+            let label = safe_text(&b.scope);
+            outln!(
+                "{label}: spent {} USD / cap {limit}  killed: {}",
+                budget_spend_for_display(&b, now_ms),
+                b.killed,
+            );
+        }
+        None => {
+            let label = safe_text(scope);
+            outln!("{label}: no spend recorded");
+        }
     }
     // Live meters give the "what is billing right now" answer.
     for m in db.live_compute_meters()? {
+        let provider = if m.rate_hourly == 0.0 {
+            "unpriced"
+        } else {
+            &m.provider
+        };
         outln!(
             "  meter {}  {}  {:.4} USD/h  ({})",
-            m.resource,
-            m.category,
+            safe_text(&m.resource),
+            safe_text(&m.category),
             m.rate_hourly,
-            if m.rate_hourly == 0.0 {
-                "unpriced"
-            } else {
-                &m.provider
-            },
+            safe_text(provider),
         );
     }
     Ok(())
@@ -313,7 +342,7 @@ fn list(cfg: &Config, json: bool) -> Result<()> {
         });
     }
     if json {
-        outln!("{}", serde_json::to_string_pretty(&views)?);
+        outln!("{}", terminal_safe_json(&views)?);
         return Ok(());
     }
     if views.is_empty() {
@@ -334,14 +363,14 @@ fn list(cfg: &Config, json: bool) -> Result<()> {
         let lane = if v.lane.is_empty() {
             String::new()
         } else {
-            format!("  [{}]", v.lane)
+            format!("  [{}]", safe_text(&v.lane))
         };
         outln!(
             "{}  {}  {}  trust: {}  spec: {}  reserved: {:.1} cpu / {} MiB ({} tenant(s)){}",
-            v.host,
-            v.ownership,
-            v.state,
-            v.trust,
+            safe_text(&v.host),
+            safe_text(&v.ownership),
+            safe_text(&v.state),
+            safe_text(&v.trust),
             spec,
             v.reserved["cpu_milli"].as_u64().unwrap_or(0) as f64 / 1000.0,
             v.reserved["mem_mb"].as_u64().unwrap_or(0),
@@ -349,7 +378,7 @@ fn list(cfg: &Config, json: bool) -> Result<()> {
             lane,
         );
         for t in &v.tenants {
-            outln!("    · {t}");
+            outln!("    · {}", safe_text(t));
         }
         if let Some(m) = &v.measured {
             outln!(
@@ -371,16 +400,25 @@ fn plan(cfg: &Config, worktree: Option<String>, json: bool) -> Result<()> {
         .into_owned();
     let out = crate::placement_flow::plan(cfg, &wt)?;
     if json {
-        outln!("{}", serde_json::to_string_pretty(&out)?);
+        outln!("{}", terminal_safe_json(&out)?);
     } else {
         match &out {
             Some(p) => {
-                outln!("decision: {} → {}", p.decision, p.chosen);
+                outln!(
+                    "decision: {} → {}",
+                    safe_text(&p.decision),
+                    safe_text(&p.chosen)
+                );
                 for c in &p.candidates {
-                    outln!("  {}: {}", c.host, c.outcome);
+                    outln!("{}", candidate_line(&c.host, &c.outcome));
                 }
             }
-            None => outln!("(placement engine off or not applicable for {wt})"),
+            None => {
+                outln!(
+                    "(placement engine off or not applicable for {})",
+                    safe_text(&wt)
+                );
+            }
         }
     }
     Ok(())
@@ -394,30 +432,33 @@ fn explain(worktree: Option<String>, json: bool) -> Result<()> {
         return Ok(());
     };
     if json {
-        outln!(
-            "{}",
-            serde_json::json!({
-                "ts": e.ts, "worktree": e.worktree, "decision": e.decision,
-                "chosen": e.chosen,
-                "candidates": serde_json::from_str::<serde_json::Value>(&e.trace_json)
-                    .unwrap_or(serde_json::Value::Null),
-            })
-        );
+        super::emit_json(&serde_json::json!({
+            "ts": e.ts, "worktree": e.worktree, "decision": e.decision,
+            "chosen": e.chosen,
+            "candidates": serde_json::from_str::<serde_json::Value>(&e.trace_json)
+                .unwrap_or(serde_json::Value::Null),
+        }))?;
         return Ok(());
     }
+    let chosen = if e.chosen.is_empty() {
+        "-".to_owned()
+    } else {
+        safe_text(&e.chosen)
+    };
     outln!(
-        "{}  {} → {}  ({})",
-        e.worktree,
-        e.decision,
-        if e.chosen.is_empty() { "-" } else { &e.chosen },
+        "{}  {} → {chosen}  ({})",
+        safe_text(&e.worktree),
+        safe_text(&e.decision),
         thegn_core::util::age(e.ts),
     );
     if let Ok(cands) = serde_json::from_str::<Vec<serde_json::Value>>(&e.trace_json) {
         for c in cands {
             outln!(
-                "  {}: {}",
-                c["host"].as_str().unwrap_or("?"),
-                c["outcome"].as_str().unwrap_or("?")
+                "{}",
+                candidate_line(
+                    c["host"].as_str().unwrap_or("?"),
+                    c["outcome"].as_str().unwrap_or("?")
+                )
             );
         }
     }
@@ -428,6 +469,52 @@ fn explain(worktree: Option<String>, json: bool) -> Result<()> {
 mod tests {
     use super::budget_spend_for_display;
     use thegn_core::store::ComputeBudgetRow;
+
+    #[test]
+    fn terminal_safe_text_and_json_neutralize_controls() {
+        let hostile = "host\u{1b}[2J\u{202e} --token supersecret";
+        let text = super::safe_text(&format!("row {hostile}"));
+        let sensitive = |value: &str| {
+            value
+                .chars()
+                .any(thegn_core::terminal_text::is_terminal_sensitive)
+        };
+        assert!(!sensitive(&text));
+        assert!(text.contains(thegn_core::log_redact::REDACTED));
+        assert!(!text.contains("supersecret"));
+
+        let value = serde_json::json!({
+            "host": hostile,
+            "worktree": "/wt/\u{202e}evil"
+        });
+        let json = super::terminal_safe_json(&value).unwrap();
+        let json_sensitive = |value: &str| {
+            value
+                .chars()
+                .any(|ch| ch != '\n' && thegn_core::terminal_text::is_terminal_sensitive(ch))
+        };
+        assert!(!json_sensitive(&json), "{json:?}");
+        assert!(!json.contains('\u{202e}'), "{json:?}");
+        assert!(json.contains("\\u202e"), "{json:?}");
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, value);
+    }
+
+    #[test]
+    fn candidate_line_keeps_outcome_for_sensitive_looking_host() {
+        assert_eq!(super::candidate_line("cookie", "packed"), "  cookie: packed");
+        let hostile = "host\u{1b}[2J\u{202e} --token supersecret";
+        let line = super::candidate_line("cookie", hostile);
+        assert!(line.starts_with("  cookie: "), "{line:?}");
+        assert!(
+            !line
+                .chars()
+                .any(thegn_core::terminal_text::is_terminal_sensitive),
+            "{line:?}"
+        );
+        assert!(line.contains(thegn_core::log_redact::REDACTED), "{line:?}");
+        assert!(!line.contains("supersecret"), "{line:?}");
+    }
 
     #[test]
     fn budget_display_uses_zero_spend_after_an_expired_breach() {
@@ -451,12 +538,16 @@ fn events(limit: usize) -> Result<()> {
         outln!("(no placement decisions recorded)");
     }
     for e in events {
+        let chosen = if e.chosen.is_empty() {
+            "-".to_owned()
+        } else {
+            safe_text(&e.chosen)
+        };
         outln!(
-            "{}  {}  {} → {}",
+            "{}  {}  {} → {chosen}",
             thegn_core::util::age(e.ts),
-            e.worktree,
-            e.decision,
-            if e.chosen.is_empty() { "-" } else { &e.chosen },
+            safe_text(&e.worktree),
+            safe_text(&e.decision),
         );
     }
     Ok(())

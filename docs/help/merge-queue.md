@@ -22,7 +22,7 @@ release candidate from the folded checkout.
 
 ## Queueing
 
-A worktree with pipeline rows is admitted only when its newest row that is not failed or abandoned is finished and has a trusted gate attestation for the enqueued commit. A refusal for a finished row directs the operator to run `thegn dispatch gate <row>` on the committed HEAD. An unfinished or unrecognized row must first be completed or reconciled; its refusal directs the operator to `thegn dispatch verify <row>` and an allowed `thegn dispatch set-status <row> <status>` transition. `thegn merge add <worktree> --admin --why <reason>` records an override on that pipeline row.
+A worktree with pipeline rows is admitted only when its newest row that is not failed, abandoned or superseded is finished and has a trusted gate attestation for the enqueued commit. A worktree whose pipeline rows all failed, were abandoned or were superseded is refused, not treated as a worktree without a pipeline. A refusal for a finished row directs the operator to run `thegn dispatch gate <row>` on the committed HEAD. An unfinished or unrecognized row must first be completed or reconciled; its refusal directs the operator to `thegn dispatch verify <row>` and an allowed `thegn dispatch set-status <row> <status>` transition. `thegn merge add <worktree> --admin --why <reason>` records an override on that pipeline row.
 
 Add the current worktree's branch from the [[panel]]'s _merge_ section,
 the sidebar row menu, or `thegn merge add` in the pane. The queue is
@@ -327,10 +327,16 @@ else. A week is how long you have to notice.
   once the changes are committed or discarded. `--force` retires only its
   landed row ("edited since landing") and leaves the worktree and branch for
   you to remove; nothing collects it afterwards.
-- The sweep runs at startup and after each land. There is no timer, so
-  something that comes due while thegn is closed is collected at the next
+- The sweep runs at startup and after each land. The terminal UI has no timer,
+  so something that comes due while thegn is closed is collected at the next
   launch rather than at the stroke of the deadline.
   Sweep results appear in the status line; an empty startup sweep is silent.
+- The pane daemon also sweeps, with no window open: on its five-minute
+  maintenance pass it reads the queue and sweeps any repository that has a
+  landed worktree past its grace period. That is what collects merged
+  worktrees on a `thegn serve` host nobody launches a UI on. A daemon sweep
+  never forces, logs what it collected, and records a worktree it had to keep
+  as an unread **queue held** notification (once, until you read it).
   **Sweep merged** from the palette reports `merge queue: nothing to sweep`
   when there is nothing to do.
   After an in-app drain or panel land, worktree cleanup results appear as
@@ -338,7 +344,8 @@ else. A week is how long you have to notice.
   `--json` `warnings` array.
 
 Set `merged_ttl_secs = 0` to keep merged worktrees indefinitely (the same
-as `on_landed = "move"`), or `on_landed = "remove"` to delete immediately
+as `on_landed = "move"`: neither `--force` nor the panel's **`c`** removes
+them; **`c`** clears only the landed rows), or `on_landed = "remove"` to delete immediately
 with no grace period at all.
 
 A one-shot **`thegn land`** (the blessed alternative to `git checkout main

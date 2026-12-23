@@ -27,7 +27,11 @@ per-kind priorities decide what reaches you. Add `"push"` to a rule's
 `route` to include or exclude it; `min_priority` is the channel floor.
 Delivery is best-effort (bounded retry, dropped on overload) — the inbox
 row is always the durable record. The token is a **SecretRef**
-(`env:NTFY_TOKEN` / `file:…`), never a raw token in config.
+(`env:NTFY_TOKEN` / `file:…`), never a raw token in config. An ntfy token ref
+that cannot be resolved fail-closes that sink instead of publishing without
+authorization; an empty token keeps an intentionally public topic for ordinary
+notifications only. Command-inbox replies always use the configured outbound
+ntfy server, token, and `reply_topic`, never a named outbound sink.
 
 > The ntfy server sees your notification text. Self-host it and reach it
 > over your tailnet; keep secrets out of notification bodies.

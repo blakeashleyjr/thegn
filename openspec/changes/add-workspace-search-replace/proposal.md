@@ -51,7 +51,7 @@ editor seam.
   stream over a channel with `TerminalWaker` pulses, and are cancelled by
   generation tokens on every query edit; the loop never blocks or polls.
 - **Capability catalog rows**: `search.query` (read scope) and
-  `search.replace` (write scope) projected as `thegn search` CLI verbs
+  `search.replace` (git scope) projected as `thegn search` CLI verbs
   (headless `--replace --apply` mode included); the MCP projection of
   `search.replace` depends on the in-flight write-MCP scope-gating work.
 - **Palette handoff**: an action (an `ActionSpec`, per the palette contract)

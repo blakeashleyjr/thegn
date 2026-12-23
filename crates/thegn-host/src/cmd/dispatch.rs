@@ -307,6 +307,10 @@ pub enum Action {
     /// wake primitive). A session that already exited answers immediately from
     /// the daemon's tombstone; one reaped past the tombstone TTL reports as
     /// gone. Exit 0 on the wake, 2 (retryable) on timeout.
+    ///
+    /// `--rows 12,13,14 --all` is the join: it returns only once every listed
+    /// row's session has exited and reports each row's exit status. A timeout
+    /// exits 2 and lists the rows still running.
     Wait {
         /// The roster row to wait on (see `dispatch list`).
         #[arg(long)]
@@ -315,6 +319,19 @@ pub enum Action {
         /// default when neither flag is given; the first exit wakes.
         #[arg(long, conflicts_with = "row")]
         any: bool,
+        /// The roster rows to join, comma-separated; needs `--all`. A row
+        /// that already finished counts as exited; an unknown row is refused
+        /// before any waiting starts.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            requires = "all",
+            conflicts_with_all = ["row", "any"]
+        )]
+        rows: Vec<i64>,
+        /// Wait until every row in `--rows` has exited, not just the first.
+        #[arg(long, requires = "rows", conflicts_with_all = ["row", "any"])]
+        all: bool,
         /// Milliseconds before giving up (exit 2). Omit to wait forever.
         #[arg(long)]
         timeout: Option<i64>,
@@ -746,10 +763,18 @@ fn run_with_db(cfg: &Config, action: Action, db_override: Option<&Db>) -> Result
         } => crate::cmd::dispatch_commit::run(cfg, id, &msg_file, &trailer, json),
         Action::Gate { id, json } => gate::run(cfg, id, json),
         Action::Wait {
+            rows,
+            all: true,
+            timeout,
+            json,
+            ..
+        } => wait_all(cfg, &rows, timeout, json),
+        Action::Wait {
             row,
             any,
             timeout,
             json,
+            ..
         } => wait(cfg, row, any, timeout, json),
         Action::Report { id, text, json } => report(cfg, id, &text, json),
         Action::Note { id, text, json } => note(id, &text, json),
@@ -1197,7 +1222,13 @@ pub(crate) fn dispatch_identity(issue_id: &str, worktree: &str) -> Result<(Strin
             worktree
         );
     }
-    Ok((issue, canonical.to_string_lossy().into_owned()))
+    let canonical_text = canonical.to_str().ok_or_else(|| {
+        anyhow::anyhow!(
+            "worktree '{}' resolves to a path that cannot be represented as UTF-8; a pipeline row needs a UTF-8 worktree path",
+            worktree
+        )
+    })?;
+    Ok((issue, canonical_text.to_owned()))
 }
 
 #[cfg(test)]
@@ -2372,6 +2403,8 @@ fn verify_facts_observed(
             report_commit_binding: pipeline_run::ReportCommitBinding::Unbound,
         };
     };
+    #[cfg(test)]
+    VERIFY_GIT_PASSES.with(|passes| passes.set(passes.get() + 1));
     let wt = std::path::Path::new(&row.worktree_path);
     let head_before = observe_head(wt);
     // `symlink_metadata`, not `is_file`/`exists`: the final component must be
@@ -2540,6 +2573,23 @@ fn verify_facts_observed(
         facts.artifact_snapshot_moved = true;
     }
     facts
+}
+
+// How many times this thread ran the Git-backed half of
+// `verify_facts_observed`: a test seam for callers that must not shell out.
+#[cfg(test)]
+thread_local! {
+    static VERIFY_GIT_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Live-session membership probes a reap plan made: a test seam that
+    // catches per-row scans of the roster.
+    static REAP_SESSION_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `session` is in the plan's shared live-session set.
+fn reap_session_is_live(live: &std::collections::HashSet<&str>, session: &str) -> bool {
+    #[cfg(test)]
+    REAP_SESSION_PROBES.with(|probes| probes.set(probes.get() + 1));
+    live.contains(session)
 }
 
 fn observe_head(wt: &std::path::Path) -> Option<String> {
@@ -2907,30 +2957,86 @@ fn reap_facts(
     }
 }
 
+/// The facts for a row whose verdict never reads the artifact or report: every
+/// artifact fact is the "nothing observed" value and only `worker` is real.
+fn reap_facts_without_artifact(worker: pipeline_reap::WorkerLiveness) -> pipeline_reap::ReapFacts {
+    pipeline_reap::ReapFacts {
+        worker,
+        artifact_exists: false,
+        artifact_tracked: false,
+        artifact_probe_unknown: false,
+        artifact_snapshot_moved: false,
+        artifact_ok: false,
+        report_present: false,
+        report_verdict: pipeline_report::Verdict::None,
+        report_gate_valid: false,
+        worktree_unknown: false,
+        trusted_gate_ok: false,
+    }
+}
+
+/// What the daemon's live roster and the row's exit stamp say about its worker.
+fn reap_worker_liveness(
+    row: &AgentDispatch,
+    live: Option<&std::collections::HashSet<&str>>,
+) -> pipeline_reap::WorkerLiveness {
+    if row
+        .session_id
+        .as_deref()
+        .is_some_and(|s| live.is_some_and(|ids| reap_session_is_live(ids, s)))
+    {
+        pipeline_reap::WorkerLiveness::Live
+    } else if row.exit_code.is_some()
+        || row.exited_at_ms.is_some()
+        || (row.status == AgentDispatchStatus::WaitingHuman
+            && row.stage.is_none()
+            && row
+                .session_id
+                .as_deref()
+                .is_some_and(|session| !session.is_empty())
+            && live.is_some())
+    {
+        pipeline_reap::WorkerLiveness::Exited
+    } else {
+        pipeline_reap::WorkerLiveness::Unknown
+    }
+}
+
+/// Whether `pipeline_reap::classify` reads the artifact, report or worktree
+/// facts for this row. It does so only for a spawning or running row whose
+/// worker has positively exited; a live or unknown worker, and every other
+/// status, is decided from the row and its liveness alone, so gathering the
+/// facts for those rows would spend about ten `git` subprocesses on a result
+/// nobody reads.
+fn reap_reads_artifact_facts(row: &AgentDispatch, worker: pipeline_reap::WorkerLiveness) -> bool {
+    worker == pipeline_reap::WorkerLiveness::Exited
+        && matches!(
+            row.status,
+            AgentDispatchStatus::Spawning | AgentDispatchStatus::Running
+        )
+}
+
 /// Plan from a caller-owned row snapshot. The periodic daemon uses this form
 /// so no database mutex is held while `verify_facts` performs filesystem and
-/// git reads for each row.
+/// git reads for each row. Only rows whose worker has exited are verified
+/// against the filesystem and git.
 pub(crate) fn reap_plan_rows(
     rows: &[AgentDispatch],
     live_ids: Option<&[String]>,
     evidence: &HashMap<i64, ReapRowEvidence>,
 ) -> Vec<pipeline_reap::Reap> {
+    // One set for the whole roster: a membership scan per row is quadratic in
+    // a roster where most rows have a live session.
+    let live: Option<std::collections::HashSet<&str>> =
+        live_ids.map(|ids| ids.iter().map(String::as_str).collect());
     let mut bindings = HashMap::new();
     let mut plan = pipeline_reap::plan(rows, |r| {
         if is_daemon_parked_row(r) {
-            return pipeline_reap::ReapFacts {
-                worker: pipeline_reap::WorkerLiveness::Unknown,
-                artifact_exists: false,
-                artifact_tracked: false,
-                artifact_probe_unknown: false,
-                artifact_snapshot_moved: false,
-                artifact_ok: false,
-                report_present: false,
-                report_verdict: pipeline_report::Verdict::None,
-                report_gate_valid: false,
-                worktree_unknown: false,
-                trusted_gate_ok: false,
-            };
+            return reap_facts_without_artifact(pipeline_reap::WorkerLiveness::Unknown);
+        }
+        let worker = reap_worker_liveness(r, live.as_ref());
+        if !reap_reads_artifact_facts(r, worker) {
+            return reap_facts_without_artifact(worker);
         }
         let mut verify_row = r.clone();
         if let Some(fence) = evidence.get(&r.id).and_then(|e| e.done_fence.as_ref()) {
@@ -2946,25 +3052,6 @@ pub(crate) fn reap_plan_rows(
                 .and_then(|fence| fence.report_head_oid.as_deref()),
         );
         bindings.insert(r.id, facts.report_commit_binding);
-        let worker = if r
-            .session_id
-            .as_deref()
-            .is_some_and(|s| live_ids.is_some_and(|ids| ids.iter().any(|id| id == s)))
-        {
-            pipeline_reap::WorkerLiveness::Live
-        } else if r.exit_code.is_some()
-            || r.exited_at_ms.is_some()
-            || (r.status == AgentDispatchStatus::WaitingHuman
-                && r.stage.is_none()
-                && r.session_id
-                    .as_deref()
-                    .is_some_and(|session| !session.is_empty())
-                && live_ids.is_some())
-        {
-            pipeline_reap::WorkerLiveness::Exited
-        } else {
-            pipeline_reap::WorkerLiveness::Unknown
-        };
         let trusted_gate_ok = if facts.tracked
             && facts.report_present
             && facts.report_gate_valid
@@ -2985,14 +3072,17 @@ pub(crate) fn reap_plan_rows(
         if !is_daemon_parked_row(row) {
             continue;
         }
-        reap.verdict = match live_ids {
+        reap.verdict = match live.as_ref() {
             None => pipeline_reap::ReapVerdict::Unknown {
                 why: "daemon liveness is unavailable; retry `thegn dispatch reap` when the daemon is reachable",
             },
             Some(ids)
-                if row.session_id.as_deref().is_some_and(|session| {
-                    !session.is_empty() && ids.iter().any(|id| id == session)
-                }) =>
+                if row
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|session| {
+                        !session.is_empty() && reap_session_is_live(ids, session)
+                    }) =>
             {
                 pipeline_reap::ReapVerdict::Live
             }
@@ -3104,33 +3194,50 @@ fn reap(cfg: &Config, apply: bool, json: bool) -> Result<()> {
     if !apply {
         return Ok(());
     }
-    apply_reap_plan(&db, &plan, &run_refs, &evidence)
+    apply_reap_plan_with_output(&db, &plan, &run_refs, &evidence, !json)
 }
 
+#[cfg(test)]
+#[cfg(test)]
 pub(crate) fn apply_reap_plan(
     db: &Db,
     plan: &[pipeline_reap::Reap],
     run_refs: &HashMap<i64, thegn_core::issue::DispatchRunRef>,
     evidence: &HashMap<i64, ReapRowEvidence>,
 ) -> Result<()> {
+    apply_reap_plan_with_output(db, plan, run_refs, evidence, true)
+}
+
+fn apply_reap_plan_with_output(
+    db: &Db,
+    plan: &[pipeline_reap::Reap],
+    run_refs: &HashMap<i64, thegn_core::issue::DispatchRunRef>,
+    evidence: &HashMap<i64, ReapRowEvidence>,
+    emit: bool,
+) -> Result<()> {
+    let say = |line: String| {
+        if emit {
+            outln!("{line}");
+        }
+    };
     for r in plan {
         match &r.verdict {
             pipeline_reap::ReapVerdict::CloseDone => {
                 // Plain, gated `done`: it passes unforced precisely because the
                 // artifact is committed and a report exists.
                 let Some(run) = run_refs.get(&r.id) else {
-                    outln!(
+                    say(format!(
                         "dispatch {} skipped (run changed or spawning; decide by hand)",
                         r.id
-                    );
+                    ));
                     continue;
                 };
                 let Some(fence) = evidence.get(&r.id).and_then(|row| row.done_fence.as_ref())
                 else {
-                    outln!(
+                    say(format!(
                         "dispatch {} skipped (done-gate evidence changed or unavailable)",
                         r.id
-                    );
+                    ));
                     continue;
                 };
                 if db.compare_and_set_dispatch_status_run_fenced(
@@ -3139,20 +3246,20 @@ pub(crate) fn apply_reap_plan(
                     fence,
                     None,
                 )? {
-                    outln!("dispatch {} → done", r.id);
+                    say(format!("dispatch {} → done", r.id));
                 } else {
-                    outln!(
+                    say(format!(
                         "dispatch {} skipped (run changed or spawning; decide by hand)",
                         r.id
-                    );
+                    ));
                 }
             }
             pipeline_reap::ReapVerdict::MarkFailed { why } => {
                 let Some(run) = run_refs.get(&r.id) else {
-                    outln!(
+                    say(format!(
                         "dispatch {} skipped (run changed or spawning; decide by hand)",
                         r.id
-                    );
+                    ));
                     continue;
                 };
                 let note = format!("reaped: {why}");
@@ -3172,12 +3279,12 @@ pub(crate) fn apply_reap_plan(
                     )?,
                 };
                 if applied {
-                    outln!("dispatch {} → failed", r.id);
+                    say(format!("dispatch {} → failed", r.id));
                 } else {
-                    outln!(
+                    say(format!(
                         "dispatch {} skipped (run changed or spawning; decide by hand)",
                         r.id
-                    );
+                    ));
                 }
             }
             _ => {}
@@ -3509,6 +3616,14 @@ fn note_json(id: i64, note: &DispatchNote) -> serde_json::Value {
     })
 }
 
+/// How many newest notes `dispatch status` loads per row. Row mode prints the
+/// newest 20; the roster forms show only the latest note of each row (the count
+/// comes from its own query), so loading 20 bodies for every row of a roster
+/// page would read text that is never shown.
+fn status_note_fetch_limit(row_mode: bool) -> usize {
+    if row_mode { 20 } else { 1 }
+}
+
 /// The row-mode status display is bounded to the newest notes. The digest
 /// itself receives the bounded suffix; `read_status` supplies the full
 /// matching count separately from SQL.
@@ -3571,12 +3686,7 @@ fn read_status(
 
     let row_mode = row.is_some();
     let overrides = db.dispatch_overrides()?;
-    let mut notes_map: HashMap<i64, Vec<DispatchNote>> = HashMap::new();
-    let mut note_counts = HashMap::new();
-    for r in &rows {
-        note_counts.insert(r.id, db.dispatch_note_count(r.id, since_ms)?);
-        notes_map.insert(r.id, db.newest_dispatch_notes(r.id, since_ms, 20)?);
-    }
+    let (notes_map, note_counts) = load_status_notes(db, &rows, since_ms, row_mode)?;
     let mut digests = pipeline_report::digest(&rows, &notes_map, since_ms);
     for digest in &mut digests {
         digest.note_count = note_counts.get(&digest.id).copied().unwrap_or_default();
@@ -3661,6 +3771,26 @@ fn read_status(
         thegn_core::msg::warn(&hint);
     }
     Ok(())
+}
+
+/// Load the bounded notes and full matching counts for one status page. Row
+/// mode gets the newest 20 notes for its one row; roster forms get only the
+/// latest note per row (the count comes from its own query).
+#[allow(clippy::type_complexity)]
+fn load_status_notes(
+    db: &Db,
+    rows: &[AgentDispatch],
+    since_ms: Option<i64>,
+    row_mode: bool,
+) -> Result<(HashMap<i64, Vec<DispatchNote>>, HashMap<i64, usize>)> {
+    let note_limit = status_note_fetch_limit(row_mode);
+    let mut notes_map = HashMap::with_capacity(rows.len());
+    let mut note_counts = HashMap::with_capacity(rows.len());
+    for r in rows {
+        note_counts.insert(r.id, db.dispatch_note_count(r.id, since_ms)?);
+        notes_map.insert(r.id, db.newest_dispatch_notes(r.id, since_ms, note_limit)?);
+    }
+    Ok((notes_map, note_counts))
 }
 
 fn attach_note_quota_status(value: &mut serde_json::Value, notes_total: usize, notes_shown: usize) {
@@ -3916,22 +4046,14 @@ where
     }
 }
 
-async fn wait_wake(
-    cfg: &Config,
+/// One daemon `exited` wait per target, each bounded by `timeout` when given.
+/// Dropping the returned set cancels the waits still pending.
+fn spawn_exit_waits(
+    client: thegn_svc::control::client::ControlClient,
     targets: Vec<FencedWaitTarget>,
     timeout: Option<i64>,
-    json: bool,
-) -> Result<()> {
-    let client = match crate::cmd::session::connect(cfg).await {
-        Ok(c) => c,
-        Err(e) => {
-            if json {
-                outln!("{}", serde_json::json!({ "error": "no_daemon" }));
-            }
-            return Err(e);
-        }
-    };
-    // One wait per target; the client is shared behind an Arc.
+) -> tokio::task::JoinSet<(FencedWaitTarget, anyhow::Result<serde_json::Value>)> {
+    // The client is shared behind an Arc.
     let client = std::sync::Arc::new(client);
     let mut set = tokio::task::JoinSet::new();
     for t in targets {
@@ -3962,6 +4084,25 @@ async fn wait_wake(
             (t, out)
         });
     }
+    set
+}
+
+async fn wait_wake(
+    cfg: &Config,
+    targets: Vec<FencedWaitTarget>,
+    timeout: Option<i64>,
+    json: bool,
+) -> Result<()> {
+    let client = match crate::cmd::session::connect(cfg).await {
+        Ok(c) => c,
+        Err(e) => {
+            if json {
+                outln!("{}", serde_json::json!({ "error": "no_daemon" }));
+            }
+            return Err(e);
+        }
+    };
+    let mut set = spawn_exit_waits(client, targets, timeout);
     // The first wake wins and dropping the set cancels the remaining waits
     // (JoinSet's cancel-on-drop). A `matched: false` is a timeout answer, not a
     // wake: keep listening for the others until every target has answered, so
@@ -4040,6 +4181,225 @@ async fn wait_wake(
         outln!("timeout waiting on the dispatch wake");
     }
     std::process::exit(crate::cmd::EXIT_RETRYABLE);
+}
+
+/// `dispatch wait --rows … --all` — the join. Like the single-row form, the
+/// roster read and the selection stay synchronous and before the connect, so
+/// an unknown row is refused before any waiting starts and a join whose rows
+/// all finished already answers from the roster without a daemon.
+fn wait_all(cfg: &Config, ids: &[i64], timeout: Option<i64>, json: bool) -> Result<()> {
+    if timeout.is_some_and(|ms| ms <= 0) {
+        return Err(crate::public_refusal(
+            "dispatch wait --timeout must be greater than zero milliseconds",
+        ));
+    }
+    let db = Db::open()?;
+    let (rows, live) = join_selection(&db, ids)?;
+    let rt = tokio::runtime::Runtime::new()?;
+    let rows = rt.block_on(wait_join(cfg, rows, live, timeout, json))?;
+    let infrastructure_unknown = rows
+        .iter()
+        .any(|r| r.handoff == Some(pipeline_run::HandoffOutcome::InfrastructureUnknown));
+    let running = join_running(&rows);
+    if json {
+        super::emit_json(&join_json(&rows))?;
+    } else {
+        for line in join_human(&rows) {
+            outln!("{line}");
+        }
+    }
+    if !running.is_empty() || infrastructure_unknown {
+        std::process::exit(crate::cmd::EXIT_RETRYABLE);
+    }
+    Ok(())
+}
+
+/// One listed row's state in a join.
+#[derive(Debug, Clone)]
+struct JoinRow {
+    target: WaitTarget,
+    /// False only for a row still running when the timeout fired.
+    exited: bool,
+    exit_code: Option<i64>,
+    /// The daemon had already reaped the session (HTTP 404 on the wait).
+    gone: bool,
+    handoff: Option<pipeline_run::HandoffOutcome>,
+    report: Option<String>,
+    artifact: Option<String>,
+}
+
+/// Read and select the listed rows: the per-row join state in listed order
+/// (finished rows already filled in from the roster) plus the fenced live
+/// targets still to be awaited.
+fn join_selection(db: &Db, ids: &[i64]) -> Result<(Vec<JoinRow>, Vec<FencedWaitTarget>)> {
+    let mut roster = Vec::new();
+    for &id in ids {
+        if !roster.iter().any(|r: &AgentDispatch| r.id == id) {
+            roster.extend(db.get_dispatch(id)?);
+        }
+    }
+    let selected = pipeline_run::wait_all_candidates(&roster, ids)
+        .map_err(|error| crate::public_refusal(error.to_string()))?;
+    let mut rows = Vec::new();
+    let mut live = Vec::new();
+    for selected in selected {
+        match selected {
+            pipeline_run::JoinTarget::Live(target) => {
+                live.push(target.clone());
+                rows.push(JoinRow {
+                    target,
+                    exited: false,
+                    exit_code: None,
+                    gone: false,
+                    handoff: None,
+                    report: None,
+                    artifact: None,
+                });
+            }
+            pipeline_run::JoinTarget::Exited { target, exit_code } => {
+                let row = roster.iter().find(|r| r.id == target.id);
+                rows.push(JoinRow {
+                    exited: true,
+                    exit_code,
+                    gone: false,
+                    handoff: None,
+                    report: row.and_then(|r| r.report.clone()),
+                    artifact: row.and_then(|r| r.artifact_path.clone()),
+                    target,
+                });
+            }
+        }
+    }
+    Ok((rows, fence_wait_targets(db, live)?))
+}
+
+/// Await every live target and fold its answer into `rows`. A target that
+/// answers `matched: false` (the timeout) stays `exited: false`; any control
+/// failure other than a reaped session is retryable, never a false exit.
+async fn wait_join(
+    cfg: &Config,
+    mut rows: Vec<JoinRow>,
+    live: Vec<FencedWaitTarget>,
+    timeout: Option<i64>,
+    json: bool,
+) -> Result<Vec<JoinRow>> {
+    if live.is_empty() {
+        return Ok(rows);
+    }
+    let client = match crate::cmd::session::connect(cfg).await {
+        Ok(c) => c,
+        Err(e) => {
+            if json {
+                outln!("{}", serde_json::json!({ "error": "no_daemon" }));
+            }
+            return Err(e);
+        }
+    };
+    let mut set = spawn_exit_waits(client, live, timeout);
+    while let Some(joined) = set.join_next().await {
+        let (t, outcome) = joined.map_err(|e| anyhow::anyhow!("wait task failed: {e}"))?;
+        let (matched, exit_code, gone) = classify_wait_outcome(outcome)
+            .map_err(|e| anyhow::Error::new(crate::cmd::Retryable(e)))?;
+        if !matched {
+            continue;
+        }
+        // The same wake-time read and fence as the single-row wake.
+        let (handoff, report, artifact) = if gone {
+            let (handoff, report, artifact) = wake_handoff(Db::open(), &t);
+            (Some(handoff), report, artifact)
+        } else {
+            let (report, artifact) = row_report_artifact(t.target.id)
+                .map_err(|e| anyhow::Error::new(crate::cmd::Retryable(e)))?;
+            (None, report, artifact)
+        };
+        if let Some(row) = rows.iter_mut().find(|r| r.target.id == t.target.id) {
+            row.exited = true;
+            row.exit_code = exit_code;
+            row.gone = gone;
+            row.handoff = handoff;
+            row.report = report;
+            row.artifact = artifact;
+        }
+    }
+    Ok(rows)
+}
+
+/// The listed rows still running, in listed order.
+fn join_running(rows: &[JoinRow]) -> Vec<i64> {
+    rows.iter()
+        .filter(|r| !r.exited)
+        .map(|r| r.target.id)
+        .collect()
+}
+
+/// The join's JSON answer: `matched` is true only when every row exited,
+/// `rows` carries each listed row's exit status and `running` names the rows
+/// a timeout left behind.
+fn join_json(rows: &[JoinRow]) -> serde_json::Value {
+    let running = join_running(rows);
+    let listed: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|r| {
+            let session = (!r.target.session_id.is_empty()).then_some(&r.target.session_id);
+            let mut v = serde_json::json!({
+                "row": r.target.id,
+                "session": session,
+                "stage": r.target.stage,
+                "issue": r.target.issue_id,
+                "exited": r.exited,
+                "exit_code": r.exit_code,
+                "report": r.report,
+                "artifact": r.artifact,
+            });
+            if let Some(handoff) = r.handoff {
+                v["gone"] = serde_json::json!(r.gone);
+                v["handoff_outcome"] = serde_json::json!(handoff);
+                v["handoff_present"] = serde_json::json!(handoff.handoff_present());
+            }
+            v
+        })
+        .collect();
+    serde_json::json!({
+        "matched": running.is_empty(),
+        "all": true,
+        "rows": listed,
+        "running": running,
+    })
+}
+
+/// The join's human answer: one line per listed row (its report underneath),
+/// then the rows a timeout left running.
+fn join_human(rows: &[JoinRow]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for r in rows {
+        let id = r.target.id;
+        let (stage, report) = wait_human_text(
+            r.target.stage.as_deref().unwrap_or("-"),
+            r.report.as_deref(),
+        );
+        lines.push(match (r.exited, r.handoff, r.exit_code) {
+            (false, _, _) => format!("dispatch {id} ({stage}) still running"),
+            (true, Some(handoff), _) => format!(
+                "dispatch {id} ({stage}) session is gone: {}",
+                handoff_message(handoff)
+            ),
+            (true, None, Some(code)) => format!("dispatch {id} ({stage}) exited {code}"),
+            (true, None, None) => format!("dispatch {id} ({stage}) exited ?"),
+        });
+        if let Some(text) = report {
+            lines.push("report:".to_string());
+            lines.push(text);
+        }
+    }
+    let running = join_running(rows);
+    if !running.is_empty() {
+        let ids: Vec<String> = running.iter().map(i64::to_string).collect();
+        lines.push(format!(
+            "timeout waiting on dispatch rows still running: {}",
+            ids.join(", ")
+        ));
+    }
+    lines
 }
 
 fn handoff_message(outcome: pipeline_run::HandoffOutcome) -> &'static str {
@@ -5108,6 +5468,88 @@ mod tests {
         assert_eq!(shown.first().map(|n| n.id), Some(1));
         assert_eq!(shown.last().map(|n| n.id), Some(20));
         assert_eq!(notes.len(), 21);
+    }
+
+    /// The shared note load feeds both display modes: roster mode materializes
+    /// one note per row, row mode keeps the newest 20, and the digest carries
+    /// the full matching count and latest note from the same fetch.
+    #[test]
+    fn status_note_loading_matches_roster_row_and_digest_contract() {
+        assert_eq!(status_note_fetch_limit(true), 20);
+        assert_eq!(status_note_fetch_limit(false), 1);
+
+        let (_d, db) = db("status-note-limit");
+        let long = put(&db, NewDispatch::new("linear:A", "/wt/a", "claude")).unwrap();
+        for i in 0..25 {
+            write_note(&db, long.id, &format!("note-{i:02}"), false).unwrap();
+        }
+        let short = put(&db, NewDispatch::new("linear:B", "/wt/b", "claude")).unwrap();
+        for text in ["first", "second", "third"] {
+            write_note(&db, short.id, text, false).unwrap();
+        }
+        let rows = vec![
+            db.get_dispatch(long.id).unwrap().unwrap(),
+            db.get_dispatch(short.id).unwrap().unwrap(),
+        ];
+
+        let (roster_notes, roster_counts) =
+            load_status_notes(&db, &rows, None, false).unwrap();
+        assert_eq!(roster_notes[&long.id].len(), 1);
+        assert_eq!(roster_notes[&long.id][0].text, "note-24");
+        assert_eq!(roster_notes[&short.id].len(), 1);
+        assert_eq!(roster_notes[&short.id][0].text, "third");
+        assert_eq!(roster_counts[&long.id], 25);
+        assert_eq!(roster_counts[&short.id], 3);
+
+        let mut roster_digests = pipeline_report::digest(&rows, &roster_notes, None);
+        for digest in &mut roster_digests {
+            digest.note_count = roster_counts.get(&digest.id).copied().unwrap_or_default();
+        }
+        assert_eq!(roster_digests[0].note_count, 25);
+        assert_eq!(
+            roster_digests[0]
+                .latest_note
+                .as_ref()
+                .map(|(_, text)| text.as_str()),
+            Some("note-24")
+        );
+        assert_eq!(roster_digests[1].note_count, 3);
+        assert_eq!(
+            roster_digests[1]
+                .latest_note
+                .as_ref()
+                .map(|(_, text)| text.as_str()),
+            Some("third")
+        );
+
+        let row_rows = std::slice::from_ref(&rows[0]);
+        let (row_notes, row_counts) = load_status_notes(&db, row_rows, None, true).unwrap();
+        let page = &row_notes[&long.id];
+        assert_eq!(page.len(), 20);
+        assert_eq!(page.first().map(|n| n.text.as_str()), Some("note-05"));
+        assert_eq!(page.last().map(|n| n.text.as_str()), Some("note-24"));
+        assert_eq!(row_counts[&long.id], 25);
+        let mut row_digest = pipeline_report::digest(row_rows, &row_notes, None);
+        row_digest[0].note_count = row_counts[&long.id];
+        assert_eq!(row_digest[0].note_count, 25);
+        assert_eq!(
+            row_digest[0]
+                .latest_note
+                .as_ref()
+                .map(|(_, text)| text.as_str()),
+            Some("note-24")
+        );
+
+        read_status(&db, None, None, false, HistoryPage::default(), false).unwrap();
+        read_status(
+            &db,
+            Some(long.id),
+            None,
+            false,
+            HistoryPage::default(),
+            false,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -6638,6 +7080,131 @@ mod tests {
         );
     }
 
+    /// A live or unknown worker is decided without the artifact facts, so the
+    /// plan must not shell out to git for it: only the exited row is verified.
+    #[test]
+    fn reap_plan_verifies_only_rows_whose_worker_has_exited() {
+        let (_d, root) = git_repo("reap-skip-live");
+        commit_artifact(&root);
+        let row = |id: i64, session: &str, exit_code: Option<i64>| {
+            let mut row = row_in(&root, Some(ARTIFACT));
+            row.id = id;
+            row.session_id = Some(session.into());
+            row.exit_code = exit_code;
+            row
+        };
+        let rows = vec![
+            row(1, "live-session", None),
+            row(2, "absent-session", None),
+            row(3, "exited-session", Some(0)),
+        ];
+        let live_ids = vec!["live-session".to_string()];
+        let passes = || VERIFY_GIT_PASSES.with(std::cell::Cell::get);
+
+        let before = passes();
+        let plan = reap_plan_rows(&rows, Some(&live_ids), &HashMap::new());
+        assert_eq!(
+            passes() - before,
+            1,
+            "only the exited row's worktree may be read through git"
+        );
+        let tokens: Vec<_> = plan.iter().map(|reap| reap.verdict.token()).collect();
+        // The exited row's artifact is committed but it has no report.
+        assert_eq!(tokens, ["live", "unknown", "needs-decision"]);
+
+        // Without a daemon roster nothing is live, and the rows without an
+        // exit stamp are still decided without git.
+        let before = passes();
+        let plan = reap_plan_rows(&rows, None, &HashMap::new());
+        assert_eq!(passes() - before, 1);
+        let tokens: Vec<_> = plan.iter().map(|reap| reap.verdict.token()).collect();
+        assert_eq!(tokens, ["unknown", "unknown", "needs-decision"]);
+    }
+
+    #[test]
+    fn reap_plan_uses_one_live_set_lookup_per_row() {
+        let live_ids: Vec<String> = (0..16).map(|i| format!("live-{i}")).collect();
+        let mut rows = Vec::new();
+        let mut expected = Vec::new();
+        let mut id = 0;
+        for live in [true, false] {
+            for i in 0..16 {
+                id += 1;
+                let mut row = row_in(std::path::Path::new("/unused"), None);
+                row.id = id;
+                row.status = AgentDispatchStatus::Running;
+                row.session_id = Some(if live {
+                    format!("live-{i}")
+                } else {
+                    format!("gone-{i}")
+                });
+                rows.push(row);
+                expected.push(if live { "live" } else { "unknown" });
+            }
+        }
+        for live in [true, false] {
+            for i in 0..16 {
+                id += 1;
+                let mut row = row_in(std::path::Path::new("/unused"), None);
+                row.id = id;
+                row.status = AgentDispatchStatus::WaitingHuman;
+                row.session_id = Some(if live {
+                    format!("live-{i}")
+                } else {
+                    format!("gone-{i}")
+                });
+                row.note = Some("reaped (daemon): worker exited without a handoff".into());
+                rows.push(row);
+                expected.push(if live { "live" } else { "mark-failed" });
+            }
+        }
+
+        let before = REAP_SESSION_PROBES.with(std::cell::Cell::get);
+        let plan = reap_plan_rows(&rows, Some(&live_ids), &HashMap::new());
+        assert_eq!(
+            REAP_SESSION_PROBES.with(std::cell::Cell::get) - before,
+            rows.len(),
+            "one shared-set lookup per row, not a roster scan"
+        );
+        let tokens: Vec<_> = plan.iter().map(|reap| reap.verdict.token()).collect();
+        assert_eq!(tokens, expected);
+    }
+
+    #[test]
+    fn reap_worker_liveness_and_fact_need_follow_the_classifier() {
+        use pipeline_reap::WorkerLiveness;
+        let live: std::collections::HashSet<&str> = ["s-live"].into_iter().collect();
+        let mut row = row_in(std::path::Path::new("/wt/none"), Some(ARTIFACT));
+        row.session_id = Some("s-live".into());
+        assert_eq!(
+            reap_worker_liveness(&row, Some(&live)),
+            WorkerLiveness::Live
+        );
+        assert_eq!(reap_worker_liveness(&row, None), WorkerLiveness::Unknown);
+        row.session_id = Some("s-gone".into());
+        assert_eq!(
+            reap_worker_liveness(&row, Some(&live)),
+            WorkerLiveness::Unknown
+        );
+        row.exited_at_ms = Some(1);
+        assert_eq!(
+            reap_worker_liveness(&row, Some(&live)),
+            WorkerLiveness::Exited
+        );
+
+        assert!(reap_reads_artifact_facts(&row, WorkerLiveness::Exited));
+        assert!(!reap_reads_artifact_facts(&row, WorkerLiveness::Live));
+        assert!(!reap_reads_artifact_facts(&row, WorkerLiveness::Unknown));
+        // A parked plain row is failed or kept on liveness alone.
+        row.status = AgentDispatchStatus::WaitingHuman;
+        row.stage = None;
+        assert_eq!(
+            reap_worker_liveness(&row, Some(&live)),
+            WorkerLiveness::Exited
+        );
+        assert!(!reap_reads_artifact_facts(&row, WorkerLiveness::Exited));
+    }
+
     #[test]
     fn reap_plan_skips_spawning_rows_with_stale_exit_stamps() {
         let (_dir, db) = db("reap-spawning-stale-exit");
@@ -6852,6 +7419,8 @@ mod tests {
                 Action::Wait {
                     row: Some(1),
                     any: false,
+                    rows: Vec::new(),
+                    all: false,
                     timeout: None,
                     json: false,
                 },
@@ -7815,6 +8384,159 @@ mod tests {
     }
 
     #[test]
+    fn wait_all_cli_takes_a_comma_list_and_needs_both_flags() {
+        use clap::Parser as _;
+        let parse = |args: &[&str]| {
+            crate::Cli::try_parse_from(["thegn", "dispatch", "wait"].iter().chain(args))
+        };
+        assert!(parse(&["--rows", "12,13,14", "--all"]).is_ok());
+        assert!(parse(&["--rows", "12,13,14", "--all", "--timeout", "5", "--json"]).is_ok());
+        // Each flag needs the other, and the join excludes the first-wake forms.
+        assert!(parse(&["--rows", "12,13"]).is_err());
+        assert!(parse(&["--all", "--timeout", "5"]).is_err());
+        assert!(parse(&["--rows", "12", "--all", "--any"]).is_err());
+        assert!(parse(&["--rows", "12", "--all", "--row", "12"]).is_err());
+        assert!(parse(&["--rows", "12,x", "--all"]).is_err());
+    }
+
+    #[test]
+    fn wait_all_refuses_an_unknown_row_before_waiting() {
+        let (_dir, db) = db("wait-all-unknown-row");
+        let running = put(
+            &db,
+            NewDispatch {
+                session_id: Some("session-running"),
+                ..NewDispatch::new("linear:THE-3907", "/wt/running", "reviewer")
+            },
+        )
+        .unwrap();
+        db.update_dispatch_status(running.id, AgentDispatchStatus::Running)
+            .unwrap();
+        // Selection is the step before the daemon connect: a refusal here
+        // means nothing was waited on.
+        let error = join_selection(&db, &[running.id, 999_999]).unwrap_err();
+        let message = crate::user_error_message(&error);
+        assert!(message.contains("999999"), "{message}");
+        assert!(message.contains("does not exist"), "{message}");
+    }
+
+    #[test]
+    fn wait_all_selects_live_rows_to_await_and_finished_rows_from_the_roster() {
+        let (_dir, db) = db("wait-all-selection");
+        let running = put(
+            &db,
+            NewDispatch {
+                session_id: Some("session-running"),
+                ..NewDispatch::new("linear:THE-3907", "/wt/running", "reviewer")
+            },
+        )
+        .unwrap();
+        db.update_dispatch_status(running.id, AgentDispatchStatus::Running)
+            .unwrap();
+        let failed = put(
+            &db,
+            NewDispatch {
+                session_id: Some("session-failed"),
+                ..NewDispatch::new("linear:THE-3907", "/wt/failed", "reviewer")
+            },
+        )
+        .unwrap();
+        db.update_dispatch_status(failed.id, AgentDispatchStatus::Failed)
+            .unwrap();
+
+        let (rows, live) = join_selection(&db, &[failed.id, running.id, failed.id]).unwrap();
+        // Listed order, a repeated row once.
+        let ids: Vec<i64> = rows.iter().map(|r| r.target.id).collect();
+        assert_eq!(ids, vec![failed.id, running.id]);
+        assert!(rows[0].exited, "a finished row needs no wait");
+        assert!(!rows[1].exited, "a live row is not exited until its wake");
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].target.id, running.id);
+        assert_eq!(live[0].target.session_id, "session-running");
+        assert_eq!(join_running(&rows), vec![running.id]);
+    }
+
+    fn join_row(id: i64, exited: bool, exit_code: Option<i64>) -> JoinRow {
+        JoinRow {
+            target: WaitTarget {
+                id,
+                session_id: format!("s{id}"),
+                stage: Some("review".into()),
+                issue_id: "linear:THE-3907".into(),
+            },
+            exited,
+            exit_code,
+            gone: false,
+            handoff: None,
+            report: None,
+            artifact: None,
+        }
+    }
+
+    #[test]
+    fn wait_all_json_lists_every_rows_exit_status() {
+        let rows = vec![
+            join_row(12, true, Some(0)),
+            join_row(13, true, Some(3)),
+            join_row(14, true, None),
+        ];
+        let v = join_json(&rows);
+        assert_eq!(v["matched"], true);
+        assert_eq!(v["all"], true);
+        assert_eq!(v["running"], serde_json::json!([]));
+        let listed = v["rows"].as_array().unwrap();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[0]["row"], 12);
+        assert_eq!(listed[0]["exit_code"], 0);
+        assert_eq!(listed[0]["session"], "s12");
+        assert_eq!(listed[1]["exit_code"], 3);
+        assert!(listed[2]["exit_code"].is_null());
+        assert!(listed.iter().all(|r| r["exited"] == true));
+        assert_eq!(
+            join_human(&rows),
+            vec![
+                "dispatch 12 (review) exited 0",
+                "dispatch 13 (review) exited 3",
+                "dispatch 14 (review) exited ?",
+            ]
+        );
+    }
+
+    #[test]
+    fn wait_all_timeout_lists_the_rows_still_running() {
+        let rows = vec![
+            join_row(12, true, Some(0)),
+            join_row(13, false, None),
+            join_row(14, false, None),
+        ];
+        let v = join_json(&rows);
+        // Not matched is what sends the verb to exit 2.
+        assert_eq!(v["matched"], false);
+        assert_eq!(v["running"], serde_json::json!([13, 14]));
+        assert_eq!(v["rows"][0]["exited"], true);
+        assert_eq!(v["rows"][1]["exited"], false);
+        assert_eq!(join_running(&rows), vec![13, 14]);
+        let human = join_human(&rows);
+        assert_eq!(human[1], "dispatch 13 (review) still running");
+        assert_eq!(
+            human.last().unwrap(),
+            "timeout waiting on dispatch rows still running: 13, 14"
+        );
+    }
+
+    #[test]
+    fn wait_all_reports_a_reaped_session_with_its_handoff() {
+        let mut gone = join_row(12, true, None);
+        gone.gone = true;
+        gone.handoff = Some(pipeline_run::HandoffOutcome::Absent);
+        let v = join_json(&[gone.clone()]);
+        assert_eq!(v["matched"], true);
+        assert_eq!(v["rows"][0]["gone"], true);
+        assert_eq!(v["rows"][0]["handoff_present"], false);
+        assert!(join_human(&[gone])[0].contains("session is gone"));
+    }
+
+    #[test]
     fn active_readers_list_without_active_still_reads_history() {
         let (_dir, db) = db("active-readers-list-history-control");
         let terminal = put(
@@ -8172,6 +8894,34 @@ mod tests {
             std::path::PathBuf::from(worktree),
             std::fs::canonicalize(root).unwrap()
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn dispatch_identity_rejects_non_utf8_canonical_worktree_path() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir
+            .path()
+            .join(OsString::from_vec(b"non-utf8-\xff".to_vec()));
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(git_ok(&repo, &["init", "-q"]), "git init");
+        assert!(git_ok(&repo, &["config", "user.email", "t@t"]));
+        assert!(git_ok(&repo, &["config", "user.name", "t"]));
+        assert!(git_ok(&repo, &["config", "commit.gpgsign", "false"]));
+        assert!(git_ok(
+            &repo,
+            &["commit", "--allow-empty", "-q", "-m", "init"]
+        ));
+        let alias = dir.path().join("utf8-alias");
+        std::os::unix::fs::symlink(&repo, &alias).unwrap();
+
+        let error = dispatch_identity("linear:X-1", alias.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("UTF-8"), "{error}");
     }
 
     #[test]

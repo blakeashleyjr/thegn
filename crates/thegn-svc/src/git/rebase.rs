@@ -1,10 +1,11 @@
 //! Interactive rebase, driven without an editor: we generate the TODO
 //! ourselves, write it to a scratch file inside the repo's private gitdir,
-//! and hand git `GIT_SEQUENCE_EDITOR='cp <scratch>'` — git invokes the
-//! editor as `$GIT_SEQUENCE_EDITOR <todo-path>`, so the cp overwrites the
-//! todo with our prepared content. Content never crosses a shell-quoting
-//! boundary (it travels via `write_git_path`), and the same mechanism works
-//! locally, in tests, and over ssh.
+//! and hand git `GIT_SEQUENCE_EDITOR='mv -f <scratch>'` — git invokes the
+//! editor as `$GIT_SEQUENCE_EDITOR <todo-path>`, so the move overwrites the
+//! todo with our prepared content and removes the scratch to prove this
+//! invocation's sequence-editor handoff ran. Content never crosses a
+//! shell-quoting boundary (it travels via `write_git_path`), and the same
+//! mechanism works locally, in tests, and over ssh.
 //!
 //! Once-off actions (squash/fixup/drop/reword/edit/move on a single commit,
 //! amend-old-commit) compile into a generated todo over `<target>^..HEAD`.
@@ -247,8 +248,8 @@ fn rebase_with_todo_inner(
     rebase_with_todo_pinned(loc, base, todo, opts, &mut || {})
 }
 
-/// `before_launch` runs after the todo scratch is written and before git is started. Production passes a no-op; a test uses
-/// it to move HEAD in exactly that window.
+/// `before_launch` runs after the todo scratch is written and before git is started. Production passes a no-op; tests use
+/// it to move HEAD or start another rebase in exactly that window.
 fn rebase_with_todo_pinned(
     loc: &GitLoc,
     base: &str,
@@ -259,6 +260,15 @@ fn rebase_with_todo_pinned(
     if loc.is_remote() || crate::bridge::for_loc(loc).is_some() {
         bail!(
             "interactive rebase requires a local stable sequence-editor handoff; this placement cannot pin the approved todo bytes, so nothing was changed"
+        );
+    }
+    // git refuses a second rebase, but that non-zero exit would then be
+    // classified from the OTHER rebase's markers and reported as this one's
+    // pause or conflict; callers that amend and continue at "their" edit stop
+    // would rewrite the commit the other rebase stopped at. Refuse up front.
+    if has_rebase_state(loc).context("check for a rebase already in progress")? {
+        bail!(
+            "a rebase or sequencer is already in progress; finish or abort it before starting another history rewrite"
         );
     }
     if let Some(entry) = todo.iter().find(|entry| entry.action.is_commit())
@@ -299,14 +309,14 @@ fn rebase_with_todo_pinned(
         }
         // Panel-built todos carry abbreviated ids. Compare canonical commit ids
         // and ignore structural/no-op actions that have no commit identity.
-        let mut planned = Vec::new();
-        for entry in todo.iter().filter(|entry| entry.action.is_commit()) {
-            let expression = format!("{}^{{commit}}", entry.sha);
-            let oid = run_read(loc, &["rev-parse", "--verify", &expression])?;
-            planned.push(canonical_commit_id(oid.trim(), "planned todo")?);
-        }
         let expected_set: std::collections::HashSet<_> =
             expected.iter().map(String::as_str).collect();
+        let planned =
+            planned_commit_ids(todo, pinned_head.len(), &expected_set, &mut |expressions| {
+                let mut args = vec!["rev-parse"];
+                args.extend(expressions.iter().map(String::as_str));
+                run_read(loc, &args)
+            })?;
         let planned_set: std::collections::HashSet<_> =
             planned.iter().map(String::as_str).collect();
         if expected_set != planned_set
@@ -365,7 +375,15 @@ fn rebase_with_todo_pinned(
                 head_now.get(..12).unwrap_or(&head_now)
             );
         }
-        let editor = format!("cp {}", sh_quote(&scratch));
+        if has_rebase_state(loc).context("check for a rebase already in progress")? {
+            bail!(
+                "a rebase or sequencer is already in progress; finish or abort it before starting another history rewrite"
+            );
+        }
+        // The move removes the unique scratch file. If git refuses the rebase
+        // without invoking our sequence editor (another rebase started in the
+        // window above), the scratch remains and no foreign state is accepted.
+        let editor = format!("mv -f {}", sh_quote(&scratch));
         let mut args = gpg_args(opts.override_gpg).to_vec();
         args.extend([
             "rebase",
@@ -378,7 +396,29 @@ fn rebase_with_todo_pinned(
             ("GIT_SEQUENCE_EDITOR", editor.as_str()),
             ("GIT_EDITOR", ":"),
         ];
-        classify(loc, run_w(loc, &envs, &args))
+        let run = run_w(loc, &envs, &args);
+        let handoff_ran = match std::fs::symlink_metadata(&scratch) {
+            Ok(_) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => return Err(error).context("probe rebase todo handoff"),
+        };
+        if !handoff_ran {
+            if has_rebase_state(loc)
+                .context("check for a rebase already in progress before classifying")?
+            {
+                bail!(
+                    "a rebase or sequencer is already in progress; finish or abort it before starting another history rewrite"
+                );
+            }
+            let outcome = classify(loc, run)?;
+            if outcome != RebaseOutcome::Done {
+                bail!(
+                    "a rebase or sequencer is already in progress; finish or abort it before starting another history rewrite"
+                );
+            }
+            return Ok(outcome);
+        }
+        classify(loc, run)
     })();
     match cleanup_path {
         Some(path) if matches!(loc, GitLoc::Local(_)) => match std::fs::remove_file(&path) {
@@ -405,6 +445,74 @@ fn rebase_with_todo_pinned(
         }
     }
     result
+}
+
+/// Expressions passed to one `git rev-parse` process at most. Keeps a long
+/// todo to a handful of spawns.
+const PLANNED_ID_BATCH: usize = 512;
+
+/// Maximum total `<sha>^{commit}` expression bytes (including one separator
+/// per expression) passed to one `git rev-parse` process. Well below the
+/// Windows 32,767-character command-line limit once the executable, fixed
+/// options and worktree path are added. A longer expression goes alone.
+const PLANNED_ID_ARG_BUDGET: usize = 8 * 1024;
+
+/// Canonical commit ids of the todo's commit entries, in no particular order.
+///
+/// An entry that already carries a canonical full object id (`full_len` hex
+/// digits, the repository's id length) present in `expected` needs no git
+/// process: the caller's range comparison proves it names a commit of the
+/// range. Every other entry is resolved through `resolve` so abbreviated and
+/// full tag/peeled ids keep their commit-ish semantics. One
+/// `<sha>^{commit}` expression per entry, batched by count and total argument
+/// bytes, must answer one id per line. Spawning one `rev-parse` per entry
+/// made a long plan cost a process per commit.
+fn planned_commit_ids(
+    todo: &[TodoEntry],
+    full_len: usize,
+    expected: &std::collections::HashSet<&str>,
+    resolve: &mut dyn FnMut(&[String]) -> Result<String>,
+) -> Result<Vec<String>> {
+    let mut planned = Vec::new();
+    let mut abbreviated = Vec::new();
+    for entry in todo.iter().filter(|entry| entry.action.is_commit()) {
+        if entry.sha.starts_with('-') {
+            // Never let a todo id reach git as an option.
+            bail!("planned todo entry {:?} is not a commit id", entry.sha);
+        }
+        if entry.sha.len() == full_len && entry.sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            let canonical = entry.sha.to_ascii_lowercase();
+            if expected.contains(canonical.as_str()) {
+                planned.push(canonical);
+                continue;
+            }
+        }
+        abbreviated.push(format!("{}^{{commit}}", entry.sha));
+    }
+    let mut start = 0;
+    while start < abbreviated.len() {
+        let mut end = start;
+        let mut bytes = 0usize;
+        while end < abbreviated.len() && end - start < PLANNED_ID_BATCH {
+            let next = abbreviated[end].len() + 1;
+            if end > start && bytes + next > PLANNED_ID_ARG_BUDGET {
+                break;
+            }
+            bytes += next;
+            end += 1;
+        }
+        let batch = &abbreviated[start..end];
+        let out = resolve(batch)?;
+        let before = planned.len();
+        for oid in out.lines() {
+            planned.push(canonical_commit_id(oid.trim(), "planned todo")?);
+        }
+        if planned.len() - before != batch.len() {
+            bail!("git did not resolve every planned todo entry to one commit");
+        }
+        start = end;
+    }
+    Ok(planned)
 }
 
 fn canonical_commit_id(value: &str, source: &str) -> Result<String> {
@@ -885,9 +993,13 @@ pub trait RebaseOps: GitBackend {
         };
         Ok(RebaseState::Running(RebaseStatus {
             onto: text(Some(onto)),
-            head_name: text(Some(head_name))
-                .trim_start_matches("refs/heads/")
-                .to_string(),
+            head_name: {
+                let head_name = text(Some(head_name));
+                head_name
+                    .strip_prefix("refs/heads/")
+                    .map(str::to_owned)
+                    .unwrap_or(head_name)
+            },
             stopped_sha: stopped_sha
                 .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
                 .filter(|sha| !sha.is_empty()),
@@ -1133,7 +1245,12 @@ fn parse_author_metadata(
             if parsed.timestamp() < 0 {
                 bail!("author date must not be before the Unix epoch");
             }
-            Some(parsed.format("%s %z").to_string())
+            // The leading `@` marks git's raw `<seconds> <zone>` form. A bare
+            // number is only read as a Unix timestamp when it has nine or more
+            // digits, so earlier dates would silently become "now". Fractional
+            // RFC3339 seconds normalize to the whole second; the offset is
+            // preserved.
+            Some(parsed.format("@%s %z").to_string())
         }
         None => None,
     };
@@ -1270,6 +1387,11 @@ fn amend_author_date_within<T: RebaseOps + ?Sized>(
     })
 }
 
+fn rebase_marker_present(loc: &GitLoc, rel: &str) -> Result<bool> {
+    loc.git_path_present_checked(rel)
+        .with_context(|| format!("probe sequencer marker {rel}"))
+}
+
 fn has_rebase_state(loc: &GitLoc) -> Result<bool> {
     for marker in [
         "rebase-merge/onto",
@@ -1278,12 +1400,12 @@ fn has_rebase_state(loc: &GitLoc) -> Result<bool> {
         "rebase-merge/done",
         "rebase-merge/stopped-sha",
     ] {
-        if read_rebase_marker(loc, marker)?.is_some() {
+        if rebase_marker_present(loc, marker)? {
             return Ok(true);
         }
     }
     for marker in APPLY_BACKEND_MARKERS {
-        if read_rebase_marker(loc, marker)?.is_some() {
+        if rebase_marker_present(loc, marker)? {
             return Ok(true);
         }
     }
@@ -1657,6 +1779,79 @@ mod tests {
         assert_eq!(r.subjects(), ["c4", "c3", "c2", "c1"]);
     }
 
+    /// Regression: another process can start a rebase after the initial
+    /// preflight. Even when it stops at the current HEAD so HEAD's object id is
+    /// unchanged, the launch must refuse and leave that rebase's state intact.
+    #[test]
+    fn launch_refuses_a_rebase_started_after_preflight_with_unchanged_head() {
+        let r = linear("rebase-started-before-launch");
+        let c2 = r.sha_of("c2");
+        let base = base_for(&r.loc(), &c2).unwrap();
+        let todo = CliGit.rebase_todo_for(&r.loc(), &c2).unwrap();
+        let head = r.head();
+        let todo_path = r.dir.join(".git/rebase-merge/git-rebase-todo");
+        let stop_base = base_for(&r.loc(), &head).unwrap();
+        let committer = r.out(&["show", "-s", "--format=%cd", "--date=raw", &head]);
+        let editor = r.dir.join(".git/seq-editor-stop.sh");
+        std::fs::write(
+            &editor,
+            format!("#!/bin/sh\nprintf 'edit {head} c4\\n' > \"$1\"\n"),
+        )
+        .unwrap();
+
+        let mut foreign_todo = Vec::new();
+        let mut started = false;
+        let error = rebase_with_todo_pinned(&r.loc(), &base, &todo, &opts(), &mut || {
+            let out = thegn_core::util::git_cmd(&r.dir)
+                .args(["rebase", "-i", stop_base.as_str()])
+                .env("GIT_SEQUENCE_EDITOR", "sh .git/seq-editor-stop.sh")
+                .env("GIT_EDITOR", ":")
+                .env("GIT_COMMITTER_DATE", &committer)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@e")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@e")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "start paused rebase: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(r.head(), head, "the paused rebase rewrote HEAD");
+            foreign_todo = std::fs::read(&todo_path).unwrap();
+            started = true;
+        })
+        .unwrap_err();
+
+        assert!(started);
+        assert!(
+            format!("{error:#}").contains("already in progress"),
+            "{error:#}"
+        );
+        assert_eq!(r.head(), head, "the other rebase's HEAD was changed");
+        assert_eq!(r.subjects(), ["c4", "c3", "c2", "c1"]);
+        assert!(
+            r.dir.join(".git/rebase-merge/onto").exists(),
+            "the other rebase's state was removed"
+        );
+        assert_eq!(
+            std::fs::read(&todo_path).unwrap(),
+            foreign_todo,
+            "the other rebase's todo was replaced"
+        );
+        assert!(std::fs::read_dir(r.dir.join(".git")).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("thegn-todo-")
+        }));
+        CliGit.rebase_abort(&r.loc()).unwrap();
+    }
+
     #[test]
     fn rebase_todo_since_plans_commits_after_the_mark() {
         let r = repo("marked-base-todo");
@@ -1700,6 +1895,163 @@ mod tests {
                 .to_string()
                 .contains("marked base no longer exists; press B to re-mark")
         );
+    }
+
+    fn entry(action: TodoAction, sha: &str) -> TodoEntry {
+        TodoEntry {
+            action,
+            sha: sha.to_string(),
+            subject: "s".to_string(),
+        }
+    }
+
+    /// Regression: verifying a plan spawned one `git rev-parse` per todo
+    /// entry. Full ids already in the range need no process, and abbreviated
+    /// ids share one.
+    #[test]
+    fn planned_commit_ids_resolve_without_a_process_per_entry() {
+        let full: Vec<String> = (0..300)
+            .map(|i| format!("{:08x}{:032x}", i + 1, 0))
+            .collect();
+        let expected: std::collections::HashSet<&str> = full.iter().map(String::as_str).collect();
+        let mut todo: Vec<TodoEntry> = full
+            .iter()
+            .map(|sha| entry(TodoAction::Pick, sha))
+            .collect();
+        todo.push(entry(TodoAction::Break, ""));
+        let mut calls = 0;
+        let planned = planned_commit_ids(&todo, 40, &expected, &mut |_| {
+            calls += 1;
+            Ok(String::new())
+        })
+        .unwrap();
+        assert_eq!(calls, 0, "full ids in the range must not spawn git");
+        assert_eq!(planned, full);
+
+        // Panel-style abbreviated ids: one batched resolve for all of them.
+        for item in &mut todo {
+            item.sha.truncate(8);
+        }
+        let mut batches = Vec::new();
+        let planned = planned_commit_ids(&todo, 40, &expected, &mut |expressions| {
+            batches.push(expressions.len());
+            Ok(expressions
+                .iter()
+                .map(|expression| {
+                    let short = expression.strip_suffix("^{commit}").unwrap();
+                    format!("{short:0<40}\n")
+                })
+                .collect())
+        })
+        .unwrap();
+        assert_eq!(batches, [300], "300 entries must share one git process");
+        assert_eq!(planned, full);
+    }
+
+    /// Regression: 512 long SHA-256 abbreviations overflow the Windows command
+    /// line. Batches are bounded by bytes and still resolve every entry.
+    #[test]
+    fn planned_commit_ids_bound_sha256_argument_batches() {
+        let count = 600;
+        let todo: Vec<TodoEntry> = (0..count)
+            .map(|i| entry(TodoAction::Pick, &format!("{:063x}", i + 1)))
+            .collect();
+        let expected_ids: Vec<String> = (0..count).map(|i| format!("{:064x}", i + 1)).collect();
+        let none: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut batch_sizes: Vec<usize> = Vec::new();
+        let planned = planned_commit_ids(&todo, 64, &none, &mut |expressions| {
+            for expression in expressions {
+                assert_eq!(expression.len(), 63 + "^{commit}".len());
+            }
+            let bytes: usize = expressions.iter().map(|expression| expression.len() + 1).sum();
+            assert!(bytes <= PLANNED_ID_ARG_BUDGET, "batch argv too large: {bytes}");
+            batch_sizes.push(bytes);
+            Ok(expressions
+                .iter()
+                .map(|expression| {
+                    let short = expression.strip_suffix("^{commit}").unwrap();
+                    let value = usize::from_str_radix(short, 16).unwrap();
+                    format!("{value:064x}\n")
+                })
+                .collect())
+        })
+        .unwrap();
+        assert_eq!(planned, expected_ids);
+        assert!(batch_sizes.len() > 1, "must split into multiple processes");
+        assert!(batch_sizes.iter().all(|&bytes| bytes > 0));
+
+        // An over-budget expression still resolves, in its own process.
+        let long = format!("HEAD~{}", "a".repeat(PLANNED_ID_ARG_BUDGET));
+        let mut long_batches = Vec::new();
+        let planned = planned_commit_ids(
+            &[
+                entry(TodoAction::Pick, &long),
+                entry(TodoAction::Pick, "abc1234"),
+            ],
+            40,
+            &none,
+            &mut |expressions| {
+                long_batches.push(expressions.len());
+                Ok(expressions
+                    .iter()
+                    .map(|_| format!("{:040x}\n", 7))
+                    .collect())
+            },
+        )
+        .unwrap();
+        assert_eq!(long_batches, [1, 1]);
+        assert_eq!(planned, [format!("{:040x}", 7), format!("{:040x}", 7)]);
+    }
+
+    #[test]
+    fn planned_commit_ids_refuse_unresolved_or_option_shaped_entries() {
+        let todo = [
+            entry(TodoAction::Pick, "abc1234"),
+            entry(TodoAction::Drop, "def5678"),
+        ];
+        let none: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        // git answered for only one of the two expressions.
+        let error = planned_commit_ids(&todo, 40, &none, &mut |_| Ok(format!("{:040x}\n", 1)))
+            .unwrap_err();
+        assert!(error.to_string().contains("every planned todo entry"));
+        // A 40-digit id is still an abbreviation in a 64-digit repository.
+        let mut asked = 0;
+        let sha1_len = format!("{:040x}", 7);
+        planned_commit_ids(
+            &[entry(TodoAction::Pick, &sha1_len)],
+            64,
+            &none,
+            &mut |batch| {
+                asked += batch.len();
+                Ok(format!("{:064x}\n", 7))
+            },
+        )
+        .unwrap();
+        assert_eq!(asked, 1);
+        // A full-length id outside the expected range still goes through git
+        // (it may be an annotated tag object id).
+        let full_not_in_range = format!("{:040x}", 9);
+        let mut resolved = 0;
+        let planned = planned_commit_ids(
+            &[entry(TodoAction::Pick, &full_not_in_range)],
+            40,
+            &none,
+            &mut |batch| {
+                resolved += batch.len();
+                Ok(format!("{:040x}\n", 7))
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved, 1);
+        assert_eq!(planned, [format!("{:040x}", 7)]);
+        let mut calls = 0;
+        let error = planned_commit_ids(&[entry(TodoAction::Pick, "--all")], 40, &none, &mut |_| {
+            calls += 1;
+            Ok(String::new())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("not a commit id"));
+        assert_eq!(calls, 0);
     }
 
     #[test]
@@ -1793,6 +2145,29 @@ mod tests {
         for entry in &mut todo {
             entry.sha.truncate(8);
         }
+
+        assert_eq!(
+            CliGit
+                .rebase_interactive(&r.loc(), &base, &todo, &opts())
+                .unwrap(),
+            RebaseOutcome::Done
+        );
+        assert_eq!(r.subjects(), ["c4", "c3", "c2", "c1"]);
+    }
+
+    #[test]
+    fn interactive_rebase_resolves_annotated_tag_object_id_todo() {
+        let r = linear("annotated-tag-todo");
+        let c2 = r.sha_of("c2");
+        let base = base_for(&r.loc(), &c2).unwrap();
+        r.out(&["tag", "-a", "-m", "tag c2", "tag-c2", &c2]);
+        let tag_oid = r.out(&["rev-parse", "tag-c2"]);
+        assert_ne!(tag_oid, c2);
+        let mut todo = CliGit.rebase_todo_for(&r.loc(), &c2).unwrap();
+        todo.iter_mut()
+            .find(|entry| entry.sha == c2)
+            .expect("todo has c2")
+            .sha = tag_oid;
 
         assert_eq!(
             CliGit
@@ -1950,6 +2325,50 @@ mod tests {
         ));
     }
 
+    /// Regression: the active-sequencer preflight only needs presence, so a
+    /// nonregular marker such as a FIFO must refuse promptly rather than block
+    /// opening it while holding the mutation lock.
+    #[cfg(unix)]
+    #[test]
+    fn nonregular_rebase_marker_is_refused_promptly_without_mutation() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let r = linear("fifo-rebase-marker");
+        let rebase_dir = r.dir.join(r.out(&["rev-parse", "--git-path", "rebase-merge"]));
+        std::fs::create_dir_all(&rebase_dir).unwrap();
+        let fifo = rebase_dir.join("head-name");
+        let path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path` is a valid nul-terminated path and the mode is a valid
+        // permission mask for the FIFO fixture.
+        let result = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+        assert_eq!(
+            result,
+            0,
+            "create FIFO fixture: {}",
+            std::io::Error::last_os_error()
+        );
+        let head = r.head();
+        let c2 = r.sha_of("c2");
+        let loc = r.loc();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = CliGit
+                .reword(&loc, &c2, "c2 reworded", &opts())
+                .map_err(|error| format!("{error:#}"));
+            tx.send(outcome).unwrap();
+        });
+        let outcome = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("rebase preflight blocked on a nonregular marker");
+        let error = outcome.expect_err("a nonregular marker must refuse");
+        assert!(error.contains("already in progress"), "{error}");
+        assert_eq!(r.head(), head);
+        assert_eq!(r.subjects(), ["c4", "c3", "c2", "c1"]);
+        assert!(!rebase_dir.join("onto").exists());
+        assert!(CliGit.stash_list(&r.loc()).unwrap().is_empty());
+    }
+
     #[test]
     fn rebase_status_before_first_command_reports_empty_done() {
         let r = linear("rebase-status-no-done");
@@ -1971,6 +2390,35 @@ mod tests {
         };
         assert!(status.done.is_empty());
         assert_eq!(status.remaining.len(), 1);
+    }
+
+    /// Regression: `trim_start_matches` strips the prefix repeatedly, so a
+    /// branch whose own name starts with `refs/heads/` lost part of its name.
+    #[test]
+    fn rebase_status_strips_only_the_ref_namespace_from_head_name() {
+        let r = linear("rebase-status-head-name");
+        let c2 = r.sha_of("c2");
+        let c3 = r.sha_of("c3");
+        let rel = r.out(&["rev-parse", "--git-path", "rebase-merge"]);
+        let rebase_dir = r.dir.join(rel.trim());
+        std::fs::create_dir_all(&rebase_dir).unwrap();
+        std::fs::write(rebase_dir.join("onto"), format!("{c2}\n")).unwrap();
+        std::fs::write(
+            rebase_dir.join("git-rebase-todo"),
+            format!("pick {c3} c3\n"),
+        )
+        .unwrap();
+        for (head_name, expected) in [
+            ("refs/heads/main\n", "main"),
+            ("refs/heads/refs/heads/odd\n", "refs/heads/odd"),
+            ("detached HEAD\n", "detached HEAD"),
+        ] {
+            std::fs::write(rebase_dir.join("head-name"), head_name).unwrap();
+            let RebaseState::Running(status) = CliGit.rebase_status(&r.loc()).unwrap() else {
+                panic!("rebase markers indicate an active rebase");
+            };
+            assert_eq!(status.head_name, expected);
+        }
     }
 
     #[test]
@@ -2498,6 +2946,146 @@ mod tests {
         assert_eq!(std::fs::read(todo_path).unwrap(), live_todo);
         assert_eq!(r.out_bytes(&["diff", "--cached", "--binary"]), staged_patch);
         CliGit.rebase_abort(&r.loc()).unwrap();
+    }
+
+    /// A paused rebase at an `edit` stop of HEAD (`c4`), as another flow or
+    /// the user's own terminal would leave it.
+    fn paused_at_head(r: &TestRepo) {
+        let stop_at = r.head();
+        let base = base_for(&r.loc(), &stop_at).unwrap();
+        let todo = todo_for(&r.loc(), &base).unwrap();
+        let todo = retag(&todo, &[&stop_at], TodoAction::Edit).unwrap();
+        assert_eq!(
+            CliGit
+                .rebase_interactive(&r.loc(), &base, &todo, &opts())
+                .unwrap(),
+            RebaseOutcome::Paused
+        );
+    }
+
+    /// Regression: git refuses a second `rebase -i`, and the exit was then
+    /// classified from the FIRST rebase's markers as this one's `Paused`, so
+    /// reword amended the commit the other rebase had stopped at and
+    /// continued that rebase.
+    #[test]
+    fn reword_during_a_paused_rebase_leaves_the_stopped_commit_alone() {
+        let r = linear("reword-existing-rebase");
+        paused_at_head(&r);
+        let head = r.head();
+        let todo_path = r.dir.join(".git/rebase-merge/git-rebase-todo");
+        let live_todo = std::fs::read(&todo_path).unwrap();
+
+        let error = CliGit
+            .reword(&r.loc(), &r.sha_of("c2"), "c2 reworded", &opts())
+            .unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains("already in progress"),
+            "{error:#}"
+        );
+        assert_eq!(r.head(), head, "the stopped commit was rewritten");
+        assert_eq!(r.subjects(), ["c4", "c3", "c2", "c1"]);
+        assert_eq!(
+            std::fs::read(&todo_path).unwrap(),
+            live_todo,
+            "the other rebase must stay paused, not be continued"
+        );
+        CliGit.rebase_abort(&r.loc()).unwrap();
+    }
+
+    /// Regression: an older-commit reword parks staged changes before the
+    /// active-sequencer refusal. The existing rebase keeps its HEAD and todo,
+    /// while the index is left clean and the changes stay in the reword stash.
+    #[test]
+    fn reword_during_paused_rebase_parks_staged_changes_with_recovery() {
+        let r = linear("reword-existing-rebase-staged");
+        paused_at_head(&r);
+        let head = r.head();
+        let todo_path = r.dir.join(".git/rebase-merge/git-rebase-todo");
+        let live_todo = std::fs::read(&todo_path).unwrap();
+        std::fs::write(r.dir.join("staged.txt"), "staged\n").unwrap();
+        git_in(&r.dir, &["add", "staged.txt"]);
+
+        let error = CliGit
+            .reword(&r.loc(), &r.sha_of("c2"), "c2 reworded", &opts())
+            .unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(message.contains("already in progress"), "{message}");
+        assert!(message.contains("thegn reword"), "{message}");
+        assert_eq!(r.head(), head, "the stopped commit was rewritten");
+        assert_eq!(r.subjects(), ["c4", "c3", "c2", "c1"]);
+        assert_eq!(
+            std::fs::read(&todo_path).unwrap(),
+            live_todo,
+            "the other rebase must stay paused, not be continued"
+        );
+        assert!(r.out(&["diff", "--cached"]).is_empty());
+        let stashes = r.out(&["stash", "list"]);
+        assert!(stashes.contains("thegn reword"), "{stashes}");
+        assert!(
+            r.out(&["stash", "show", "--name-only", "stash@{0}"])
+                .contains("staged.txt")
+        );
+        CliGit.rebase_abort(&r.loc()).unwrap();
+        git_in(&r.dir, &["stash", "pop", "--index", "-q"]);
+        assert_eq!(r.out(&["status", "--porcelain"]), "A  staged.txt");
+    }
+
+    /// Regression: every todo-driven rewrite reported the other rebase's
+    /// pause as its own outcome instead of refusing.
+    #[test]
+    fn new_interactive_rebase_is_refused_while_another_is_paused() {
+        let r = linear("retag-existing-rebase");
+        paused_at_head(&r);
+        let head = r.head();
+        let c2 = r.sha_of("c2");
+
+        for result in [
+            CliGit.rebase_retag(&r.loc(), &c2, &[&c2], TodoAction::Edit, &opts()),
+            CliGit.rebase_move(&r.loc(), &r.sha_of("c3"), true, &opts()),
+        ] {
+            let error = result.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("already in progress"),
+                "{error:#}"
+            );
+        }
+        assert_eq!(r.head(), head);
+        assert!(r.dir.join(".git/rebase-merge/onto").exists());
+        CliGit.rebase_abort(&r.loc()).unwrap();
+    }
+
+    /// Regression: the normalized `<seconds> <zone>` form was handed to git
+    /// bare, and git only reads a bare number as a Unix timestamp when it has
+    /// nine or more digits. Earlier dates (before March 1973) were silently
+    /// replaced with the current time.
+    #[test]
+    fn amend_author_date_accepts_timestamps_below_nine_digits() {
+        let r = linear("author-date-early");
+        for (date, expected) in [
+            ("1971-01-01T00:00:00Z", "31536000 +0000"),
+            ("1971-01-01T00:00:00.5Z", "31536000 +0000"),
+            ("1970-01-01T00:00:00Z", "0 +0000"),
+            ("1973-03-03T15:16:39+05:30", "99999999 +0530"),
+        ] {
+            CliGit
+                .amend_author_date(&r.loc(), &r.head(), None, Some(date), &opts())
+                .unwrap();
+            assert_eq!(
+                r.out(&["show", "-s", "--format=%ad", "--date=raw"]),
+                expected
+            );
+        }
+        // An older commit takes the same path through the edit stop.
+        let c2 = r.sha_of("c2");
+        CliGit
+            .amend_author_date(&r.loc(), &c2, None, Some("1972-06-15T12:00:00Z"), &opts())
+            .unwrap();
+        assert_eq!(
+            r.out(&["show", "-s", "--format=%ad", "--date=raw", "HEAD~2"]),
+            "77457600 +0000"
+        );
     }
 
     #[test]

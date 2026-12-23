@@ -80,6 +80,16 @@ pub enum Fingerprint {
     },
 }
 
+/// Upper bound on Git metadata files read in-process (`.git` pointers and
+/// `commondir`): Git itself caps these paths well below this.
+const MAX_METADATA_FILE_BYTES: u64 = 64 * 1024;
+
+/// Read one small Git metadata file through the bounded regular-file seam, so
+/// a FIFO or device at `.git` or `commondir` cannot block the caller.
+pub(crate) fn read_metadata_text(path: &Path) -> std::io::Result<String> {
+    crate::fsperm::read_regular_text_bounded(path, MAX_METADATA_FILE_BYTES)
+}
+
 /// Per-worktree git dir named by a `.git` file's `gitdir:` line.
 pub(crate) fn gitdir_from_dot_git_file(worktree: &Path, content: &str) -> Option<PathBuf> {
     let p = content
@@ -106,7 +116,7 @@ pub fn git_dir(dir: &Path) -> Option<PathBuf> {
     if meta.is_dir() {
         return Some(dot_git);
     }
-    let content = std::fs::read_to_string(&dot_git).ok()?;
+    let content = read_metadata_text(&dot_git).ok()?;
     gitdir_from_dot_git_file(dir, &content).filter(|g| g.is_dir())
 }
 
@@ -127,13 +137,13 @@ pub fn fingerprint(dir: &Path) -> Option<Fingerprint> {
             head: stamp(&dot_git.join("HEAD")),
         });
     }
-    let content = std::fs::read_to_string(&dot_git).ok()?;
+    let content = read_metadata_text(&dot_git).ok()?;
     let gitdir = gitdir_from_dot_git_file(dir, &content)?;
     let commondir_path = gitdir.join("commondir");
     Some(Fingerprint::DotGitFile {
         dot_git: stamp(&dot_git),
         commondir: stamp(&commondir_path),
-        commondir_content: std::fs::read_to_string(&commondir_path).ok(),
+        commondir_content: read_metadata_text(&commondir_path).ok(),
         content,
     })
 }
@@ -152,7 +162,8 @@ const MAX_INCLUDE_DEPTH: usize = 8;
 /// the repo's shared config, a per-worktree config), every file those pull in
 /// through `include`/`includeIf` (over-approximated: ALL referenced files are
 /// folded in, whether or not the condition holds, so a change to any of them
-/// invalidates), the legacy `remotes/origin` file, and the config-bearing
+/// invalidates), the legacy `remotes/origin` and `branches/origin` files, and
+/// the config-bearing
 /// environment.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct OriginInputs {
@@ -176,6 +187,40 @@ fn read_config(path: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// Read a legacy URL file (`.git/branches/origin`, `.git/remotes/origin`)
+/// without blocking on a FIFO: `Ok(None)` when absent, `Err(())` when present
+/// but unreadable, over the size cap, or not a regular file.
+fn read_legacy_origin_file(path: &Path) -> Result<Option<String>, ()> {
+    use std::io::Read;
+    let f = match crate::fsperm::open_regular_file_following(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let mut buf = Vec::new();
+    f.take(MAX_CONFIG_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| ())?;
+    if buf.len() > MAX_CONFIG_BYTES {
+        return Err(());
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+/// Fold a legacy URL file's bounded contents into the fingerprint. Its line is
+/// a URL, never git config, so it never pulls in `include` directives.
+fn push_legacy_origin_file(
+    path: PathBuf,
+    files: &mut Vec<(PathBuf, Option<(usize, u64)>)>,
+) -> Option<()> {
+    if files.iter().any(|(p, _)| *p == path) {
+        return Some(());
+    }
+    let content = read_legacy_origin_file(&path).ok()?;
+    files.push((path, content.as_deref().map(hash_text)));
+    Some(())
+}
+
 /// `path = <value>` lines of `[include]` / `[includeIf "..."]` sections.
 fn include_paths(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -183,8 +228,7 @@ fn include_paths(text: &str) -> Vec<String> {
     for line in text.lines() {
         let l = line.trim();
         if l.starts_with('[') {
-            let head = l.trim_start_matches('[').to_ascii_lowercase();
-            in_include = head.starts_with("include");
+            in_include = starts_with_ignore_ascii_case(l.trim_start_matches('['), "include");
             // `[include] path = x` on one line.
             if in_include
                 && let Some((_, rest)) = l.split_once(']')
@@ -197,6 +241,25 @@ fn include_paths(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Equivalent to `haystack.to_ascii_lowercase().contains(needle)` for a
+/// lowercase ASCII `needle`, without allocating.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    needle.is_empty()
+        || haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Equivalent to `s.to_ascii_lowercase().starts_with(prefix)` for a lowercase
+/// ASCII `prefix`, without allocating.
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 fn key_value(line: &str, key: &str) -> Option<String> {
@@ -252,18 +315,18 @@ fn push_config(
     }
     // `includeIf "onbranch:..."` depends on the CURRENT branch, which the
     // over-approximation by file list cannot model: bypass.
+    // Scanned in place: this runs for every config file on every origin /
+    // checkout fingerprint (several per hydration tick per worktree), so a
+    // lowercased copy of the file, or of each line, is pure allocation churn.
     if content
         .as_deref()
-        .is_some_and(|c| c.to_ascii_lowercase().contains("onbranch:"))
+        .is_some_and(|c| contains_ignore_ascii_case(c, "onbranch:"))
     {
         return None;
     }
     *conditional |= content.as_deref().is_some_and(|text| {
-        text.lines().any(|line| {
-            line.trim_start()
-                .to_ascii_lowercase()
-                .starts_with("[includeif")
-        })
+        text.lines()
+            .any(|line| starts_with_ignore_ascii_case(line.trim_start(), "[includeif"))
     });
     let includes = content.as_deref().map(include_paths).unwrap_or_default();
     files.push((path.clone(), content.as_deref().map(hash_text)));
@@ -278,7 +341,7 @@ fn push_config(
             home?.join(rest)
         } else if inc.starts_with('~')
             || inc.starts_with("%(prefix)")
-            || inc.to_ascii_lowercase().starts_with(":(optional)")
+            || starts_with_ignore_ascii_case(&inc, ":(optional)")
         {
             // `~user/…`, `%(prefix)/…`, `:(optional)…`: not modelled; a relative
             // reading would make a real include look absent.
@@ -713,7 +776,7 @@ fn capture_git_discovery(
         .as_ref()
         .ok()
         .filter(|meta| !meta.is_dir())
-        .and_then(|_| std::fs::read_to_string(&dot_git).ok());
+        .and_then(|_| read_metadata_text(&dot_git).ok());
     let gitdir_target = if dot_git_meta.as_ref().is_ok_and(|meta| meta.is_dir()) {
         Some(dot_git.clone())
     } else {
@@ -724,7 +787,7 @@ fn capture_git_discovery(
     let gitdir = gitdir_target.as_ref().filter(|path| path.is_dir()).cloned();
     let commondir_content = gitdir_target
         .as_ref()
-        .and_then(|gitdir| std::fs::read_to_string(gitdir.join("commondir")).ok());
+        .and_then(|gitdir| read_metadata_text(&gitdir.join("commondir")).ok());
     let common = if dot_git_meta.as_ref().is_ok_and(|meta| meta.is_dir()) {
         dot_git.clone()
     } else if let (Some(gitdir), Some(commondir)) = (&gitdir_target, &commondir_content) {
@@ -767,7 +830,7 @@ fn capture_git_discovery(
 fn git_discovery_unchanged(inputs: &[GitDiscoveryInput]) -> bool {
     inputs.iter().all(|input| {
         stamp(&input.path) == input.stamp
-            && std::fs::read_to_string(&input.path).ok() == input.content
+            && read_metadata_text(&input.path).ok() == input.content
     })
 }
 
@@ -813,13 +876,10 @@ pub fn origin_inputs(dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> Option
             &mut conditional,
         )?;
     }
-    push_config(
-        common.join("remotes/origin"),
-        home.as_deref(),
-        0,
-        &mut files,
-        &mut conditional,
-    )?;
+    push_legacy_origin_file(common.join("remotes/origin"), &mut files)?;
+    // git also falls back to the even older `branches/origin` file (one URL
+    // line) when no config or `remotes/` entry defines the remote.
+    push_legacy_origin_file(common.join("branches/origin"), &mut files)?;
     let mut envs: Vec<(String, String)> = [
         "HOME",
         "XDG_CONFIG_HOME",
@@ -883,7 +943,7 @@ pub fn head_inputs(dir: &Path) -> Option<HeadInputs> {
     if common.join("reftable").exists() {
         return None;
     }
-    let head = std::fs::read_to_string(gitdir.join("HEAD")).ok()?;
+    let head = read_metadata_text(&gitdir.join("HEAD")).ok()?;
     let mut loose = Vec::new();
     if let Some(name) = head.trim().strip_prefix("ref: refs/heads/") {
         if name.is_empty() || name.split('/').any(|c| c == ".." || c == ".") {
@@ -1489,6 +1549,80 @@ mod tests {
     }
 
     #[test]
+    fn origin_print_follows_the_legacy_branches_file() {
+        // `git remote get-url origin` answers from `.git/branches/origin` when
+        // no config or `remotes/` entry defines origin; the `branches/`
+        // directory already exists, so neither `.git` nor HEAD moves.
+        let base = tmp("origin-branches-file");
+        let repo = repo_with_config(&base, "");
+        std::fs::create_dir_all(repo.join(".git/branches")).unwrap();
+        let env = isolated_origin_env(&base);
+        let before = origin_fingerprint(&repo, &env).expect("complete print");
+        std::fs::write(
+            repo.join(".git/branches/origin"),
+            "https://example.test/legacy.git\n",
+        )
+        .unwrap();
+        let after = origin_fingerprint(&repo, &env).expect("complete print");
+        assert_ne!(before, after, "a new branches/origin must invalidate");
+        std::fs::write(
+            repo.join(".git/branches/origin"),
+            "https://example.test/moved.git\n",
+        )
+        .unwrap();
+        assert_ne!(after, origin_fingerprint(&repo, &env).unwrap());
+
+        // A legacy URL line is not git config: include-looking text must not
+        // pull another file into the print.
+        let extra = repo.join(".git/branches/extra.cfg");
+        std::fs::write(&extra, "x\n").unwrap();
+        std::fs::write(
+            repo.join(".git/branches/origin"),
+            "[include]\n\tpath = extra.cfg\n",
+        )
+        .unwrap();
+        let included = origin_fingerprint(&repo, &env).unwrap();
+        std::fs::write(&extra, "y\n").unwrap();
+        assert_eq!(
+            origin_fingerprint(&repo, &env).unwrap(),
+            included,
+            "branches/origin must not be parsed as config includes"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_branches_fifo_bypasses_the_origin_memo_without_blocking() {
+        let base = tmp("origin-branches-fifo");
+        let repo = repo_with_config(
+            &base,
+            "[remote \"origin\"]\n\turl = https://example.test/r.git\n",
+        );
+        std::fs::create_dir_all(repo.join(".git/branches")).unwrap();
+        let fifo = repo.join(".git/branches/origin");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        let env = isolated_origin_env(&base);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repo_for = repo.clone();
+        std::thread::spawn(move || {
+            tx.send(origin_fingerprint(&repo_for, &env)).unwrap();
+        });
+        let found = rx.recv_timeout(std::time::Duration::from_secs(5));
+        if found.is_err() {
+            // Unblock a stuck FIFO reader without blocking if it has already exited.
+            if let Ok(fd) = nix::fcntl::open(
+                &fifo,
+                nix::fcntl::OFlag::O_WRONLY | nix::fcntl::OFlag::O_NONBLOCK,
+                nix::sys::stat::Mode::empty(),
+            ) {
+                drop(fd);
+            }
+        }
+        let result = found.expect("reading branches/origin blocked on a FIFO");
+        assert_eq!(result, None, "a FIFO legacy origin file must bypass the memo");
+    }
+
+    #[test]
     fn origin_nested_mixed_case_include_if_disables_shared_memo() {
         let base = tmp("origin-nested-include-if");
         let repo = repo_with_config(&base, "[include]\n\tpath = nested.cfg\n");
@@ -1873,6 +2007,58 @@ mod tests {
             let b = origin_fingerprint(&repo, &env(truthy)).unwrap();
             assert_eq!(a, b, "NOSYSTEM={truthy:?} ignores it");
         }
+    }
+
+    #[test]
+    fn ascii_case_insensitive_scans_match_the_lowercased_forms() {
+        for (hay, needle) in [
+            ("[includeIf \"OnBranch:main\"]", "onbranch:"),
+            ("x onbranch: y", "onbranch:"),
+            ("no branch here", "onbranch:"),
+            ("onbranch", "onbranch:"),
+            ("é ONBRANCH:é", "onbranch:"),
+            ("", "onbranch:"),
+            ("anything", ""),
+        ] {
+            assert_eq!(
+                contains_ignore_ascii_case(hay, needle),
+                hay.to_ascii_lowercase().contains(needle),
+                "{hay:?} / {needle:?}"
+            );
+        }
+        for (s, prefix) in [
+            ("[IncludeIf \"gitdir:/x/\"]", "[includeif"),
+            ("[include]", "[includeif"),
+            ("[INCLUDE]", "include"),
+            (":(Optional)x.cfg", ":(optional)"),
+            ("é[includeif", "[includeif"),
+            ("[inc", "[includeif"),
+            ("", "include"),
+        ] {
+            assert_eq!(
+                starts_with_ignore_ascii_case(s, prefix),
+                s.to_ascii_lowercase().starts_with(prefix),
+                "{s:?} / {prefix:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_case_onbranch_include_still_bypasses() {
+        let base = tmp("onbranch-mixed-case");
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[IncludeIf \"OnBranch:main\"]\n\tpath = extra.cfg\n",
+        )
+        .unwrap();
+        let repo = repo_with_config(&base, "");
+        let env = env_of(&[
+            ("HOME", home.to_str().unwrap()),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ]);
+        assert_eq!(origin_fingerprint(&repo, &env), None);
     }
 
     #[test]
