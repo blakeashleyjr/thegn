@@ -1140,36 +1140,41 @@ pub fn sealed_view(spec: &SandboxSpec) -> std::borrow::Cow<'_, SandboxSpec> {
     };
     let home = std::path::Path::new(home);
     let allow_issue_handoff = spec.backend == Backend::Bwrap && spec.placement.is_local();
-    // Warn once per path per process, and never for the built-in agent-config
-    // carve (`~/.claude`/`~/.codex`), which a sealed launch always drops.
-    let ok = |m: &Mount| {
-        let keep = crate::sandbox_mounts::sealed_mount_still_ok_for_worktree(
-            m,
-            home,
-            &spec.worktree,
-            allow_issue_handoff,
-        );
-        if !keep && !crate::sandbox_mounts::is_builtin_agent_carve(&m.host) {
-            warn_dropped_mount_once(
-                &m.host,
-                &m.host,
-                "sealed profile mount reaches a protected $HOME path",
-            );
-        }
-        keep
-    };
-    if spec.mounts.iter().all(|m| {
+    sealed_view_with(spec, |m| {
         crate::sandbox_mounts::sealed_mount_still_ok_for_worktree(
             m,
             home,
             &spec.worktree,
             allow_issue_handoff,
         )
-    }) {
+    })
+}
+
+/// [`sealed_view`] with the per-mount verdict injected. The verdict canonicalizes
+/// paths (filesystem I/O), so it is evaluated exactly once per mount: the
+/// verdicts decide both whether the spec is borrowed and which mounts survive.
+fn sealed_view_with(
+    spec: &SandboxSpec,
+    mut still_ok: impl FnMut(&Mount) -> bool,
+) -> std::borrow::Cow<'_, SandboxSpec> {
+    let keep: Vec<bool> = spec.mounts.iter().map(&mut still_ok).collect();
+    if keep.iter().all(|keep| *keep) {
         return std::borrow::Cow::Borrowed(spec);
     }
+    // Warn once per path per process, and never for the built-in agent-config
+    // carve (`~/.claude`/`~/.codex`), which a sealed launch always drops.
+    for (m, _) in spec.mounts.iter().zip(&keep).filter(|(_, keep)| !**keep) {
+        if !crate::sandbox_mounts::is_builtin_agent_carve(&m.host) {
+            warn_dropped_mount_once(
+                &m.host,
+                &m.host,
+                "sealed profile mount reaches a protected $HOME path",
+            );
+        }
+    }
     let mut v = spec.clone();
-    v.mounts.retain(|m| ok(m));
+    let mut verdicts = keep.into_iter();
+    v.mounts.retain(|_| verdicts.next().unwrap_or(true));
     std::borrow::Cow::Owned(v)
 }
 
@@ -3558,33 +3563,37 @@ fn container_info(name: String, image: String, status: String, backend: &str) ->
 /// profile-aware name and the backend match a known worktree.
 #[derive(Debug, Clone, Default)]
 pub struct OwnedContainers {
-    identities: Vec<(String, Option<Backend>)>,
+    // Exact container names per proven backend. The host rebuilds this set on
+    // the event loop for every hydrate and container refresh, so lookups stay
+    // O(1) per listed row instead of scanning every worktree's identities.
+    identities: std::collections::HashMap<Backend, std::collections::HashSet<String>>,
 }
 
 impl OwnedContainers {
     /// Build identities from worktree paths and their last observed backends.
-    /// Backends that cannot list OCI containers do not establish ownership.
+    /// Backends that cannot list OCI containers do not establish ownership, so
+    /// those worktrees are skipped before their names are derived.
     pub fn new<'a>(
         profile: &str,
         worktrees: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
     ) -> Self {
-        let identities = worktrees
-            .into_iter()
-            .flat_map(|(path, observed)| {
-                let backend = observed.and_then(Backend::parse).filter(|backend| {
-                    matches!(
-                        backend,
-                        Backend::Podman | Backend::PodmanRootful | Backend::Docker
-                    )
-                });
-                let base = container_name_for_config_profile(path, profile);
-                [
-                    (base.clone(), backend),
-                    (vpn_sidecar_name(&base), backend),
-                    (agent_container_name(&base), backend),
-                ]
-            })
-            .collect();
+        let mut identities: std::collections::HashMap<Backend, std::collections::HashSet<String>> =
+            std::collections::HashMap::new();
+        for (path, observed) in worktrees {
+            let Some(backend) = observed.and_then(Backend::parse).filter(|backend| {
+                matches!(
+                    backend,
+                    Backend::Podman | Backend::PodmanRootful | Backend::Docker
+                )
+            }) else {
+                continue;
+            };
+            let base = container_name_for_config_profile(path, profile);
+            let names = identities.entry(backend).or_default();
+            names.insert(vpn_sidecar_name(&base));
+            names.insert(agent_container_name(&base));
+            names.insert(base);
+        }
         Self { identities }
     }
 
@@ -3593,9 +3602,9 @@ impl OwnedContainers {
         let Some(backend) = Backend::parse(backend) else {
             return false;
         };
-        self.identities.iter().any(|(known_name, known_backend)| {
-            known_name == name && *known_backend == Some(backend)
-        })
+        self.identities
+            .get(&backend)
+            .is_some_and(|names| names.contains(name))
     }
 
     /// Lower prefix candidates that are not proven, then keep the listing order.
@@ -3603,7 +3612,13 @@ impl OwnedContainers {
         for row in rows.iter_mut() {
             row.ours = row.ours && self.owns(&row.name, &row.backend);
         }
-        rows.sort_by_key(|row| (!row.ours, row.name.clone()));
+        rows.sort_by(|a, b| (!a.ours, &a.name).cmp(&(!b.ours, &b.name)));
+    }
+
+    /// Number of proven container identities (test-only introspection).
+    #[cfg(test)]
+    fn identity_count(&self) -> usize {
+        self.identities.values().map(|names| names.len()).sum()
     }
 }
 
