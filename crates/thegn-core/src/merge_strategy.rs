@@ -16,9 +16,13 @@ use serde_json::Value;
 /// location are kept ours-first. Deletions and reordered base text fail closed.
 pub fn union(base: &str, ours: &str, theirs: &str) -> Result<String, String> {
     fn split(text: &str) -> Vec<&str> {
+        if text.is_empty() {
+            return Vec::new();
+        }
         let text = text.strip_suffix('\n').unwrap_or(text);
         if text.is_empty() {
-            Vec::new()
+            // The input was a single newline: one blank line, not an empty file.
+            vec![""]
         } else {
             text.split('\n').collect()
         }
@@ -51,10 +55,10 @@ pub fn union(base: &str, ours: &str, theirs: &str) -> Result<String, String> {
             output.push(base_lines[index]);
         }
     }
+    let trailing_newline = !output.is_empty()
+        && (base.ends_with('\n') || ours.ends_with('\n') || theirs.ends_with('\n'));
     let mut result = output.join("\n");
-    if (base.ends_with('\n') || ours.ends_with('\n') || theirs.ends_with('\n'))
-        && !result.is_empty()
-    {
+    if trailing_newline {
         result.push('\n');
     }
     Ok(result)
@@ -985,6 +989,17 @@ mod tests {
             union("base\n", "base\nours\n", "base\ntheirs\n").expect("union succeeds"),
             "base\nours\ntheirs\n"
         );
+    }
+
+    #[test]
+    fn text_union_treats_a_single_newline_as_one_blank_line() {
+        assert_eq!(union("\n", "\n", "\n").expect("unchanged blank line"), "\n");
+        assert!(
+            union("\n", "\n", "x\n").is_err(),
+            "deleting the shared blank line must fail closed"
+        );
+        assert_eq!(union("", "\n", "").expect("added blank line"), "\n");
+        assert_eq!(union("\n", "\n", "\nx\n").expect("append after blank line"), "\nx\n");
     }
 
     #[test]
