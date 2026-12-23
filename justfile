@@ -919,6 +919,9 @@ e2e-update:
     #!/usr/bin/env bash
     {{_e2e_binary}}
     {{_e2e_env}}
+    if [ "$(uname -s)" = Darwin ]; then
+        echo "e2e-update: WARNING — recording __macos baselines into the repo; the committed set is Linux-only, do not commit them" >&2
+    fi
     PATH="$E2E_BIN_DIR:$PATH" muse run test/muse/specs/*.yaml \
         --reporter pretty --workers 1 --deadline-ms 20000 --case-timeout-ms 180000 \
         --update-snapshots --snapshots-dir test/muse/snapshots --artifacts "$E2E_RESULTS"

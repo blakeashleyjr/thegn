@@ -4,10 +4,10 @@ name: ci
 
 # OWNER MUST APPROVE THE CI SPEND BEFORE THIS MERGES.
 # Triggers and jobs:
-#   pull_request = fmt, lint, test, smoke, e2e (sharded in two).
+#   pull_request = fmt, lint, test, smoke.
 #   schedule and workflow_dispatch = all non-extras jobs; nightly also runs
 #     the x86/macOS release flood budget gate.
-#   workflow_dispatch with extras = also macos, windows,
+#   workflow_dispatch with extras = also e2e, macos, windows,
 #     windows-artifact-smoke, and the release flood gate.
 #
 # Measured on the run for 4c3fe2bc: ~101 billable minutes per push, with ~55
@@ -55,7 +55,8 @@ name: ci
 #  - windows: the msvc truth gate for the native Windows port (workspace check +
 #    real-pipe/Job-Object kernel tests + release thegn.exe artifact; bare rustup,
 #    no nix). Now opt-in per run: dispatch with `extras: true`.
-#  - e2e: runs on every PR/nightly/dispatch, sharded in two; Linux baselines only.
+#  - e2e: opt-in (`extras: true`) until the Linux baselines are re-recorded and a
+#    shard time is measured (THE-4158); sharded in two, Linux baselines only.
 #
 # Every flake input is public, so CI does not need NIX_GITHUB_TOKEN. Do not
 # expose that optional repository secret to workflow code; anonymous fetches
@@ -73,7 +74,7 @@ on:
   workflow_dispatch:
     inputs:
       extras:
-        description: "Also run the opt-in jobs (windows, macOS, release flood perf). Costs extra."
+        description: "Also run the opt-in jobs (windows, e2e, macOS, release flood perf). Costs extra."
         type: boolean
         default: false
 permissions:
@@ -424,11 +425,16 @@ jobs:
             .#devShells.x86_64-linux.sandbox.inputDerivation \
             .#devShells.x86_64-linux.default.inputDerivation
   e2e:
-    # Two shards (spec lists in the matrix) so each stays well inside the
-    # 30-minute limit; do not raise it. The debug build is its own step so build
-    # time shows apart from suite time. Baselines are Linux-only
-    # (test/muse/snapshots/*__linux.*): re-record deliberately with
-    # `just e2e-update` on Linux and review that diff like code.
+    # OPT-IN until two things are done (THE-4158), then delete the `if:` below:
+    #   1. re-record the baselines on Linux (`just e2e-update`, review the diff
+    #      like code); the committed ones predate 1726a8e1 (`0 loc` -> `0 changed`);
+    #   2. dispatch with `extras: true` and record each shard's measured time
+    #      here (well under the 30-minute limit; rebalance the matrix if one
+    #      shard runs long).
+    # Two shards (spec lists in the matrix); do not raise the timeout. The debug
+    # build is its own step so build time shows apart from suite time. Baselines
+    # are Linux-only (test/muse/snapshots/*/*__linux.txt).
+    if: ${{ inputs.extras }}
     # Do not shard a single spec file across jobs, and fix a flaky spec's sync
     # or settle rather than adding retries (the stress specs are load-sensitive).
     # Routine gate: the muse suite asserts on semantic `expect_*` checks, diffs

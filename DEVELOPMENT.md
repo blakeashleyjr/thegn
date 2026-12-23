@@ -254,8 +254,8 @@ enforce this automatically:
   full-workspace gates by hand while iterating.
 - **CI-only** (`just ci`): coverage (`cargo llvm-cov` — the heaviest gate,
   instrumented recompile), cross/feature/MSRV checks, docs, term-check,
-  nix-build, and `just test-doc`. e2e is in `just ci-local` only (CI runs it as its own
-  sharded job — see the e2e note below). Run
+  nix-build, and `just test-doc`. e2e is in `just ci-local` only (opt-in in CI — see
+  the e2e note below). Run
   `just coverage` locally on demand before a PR if you want the gate early.
 
 **`just test` is nextest only — doctests are `just test-doc`, CI-only.** The doc
@@ -506,10 +506,9 @@ part of the shipped `thegn` binary.
   `just ratchet-update` regenerates after a burn-down.)
 - **Remote CI is LEAN on pull requests; the heavy gates are dispatch/nightly.**
   `.github/workflows/ci.yml` runs `fmt`, `lint` (clippy), `test` (nextest) and
-  `smoke` and the sharded `e2e` suite on `pull_request` to `main`; the remaining
-  jobs run on the nightly schedule and with
-  `gh workflow run ci.yml --ref <branch>`. Add `-f extras=true` to opt into
-  macOS, Windows and windows-artifact-smoke.
+  `smoke` on `pull_request` to `main`; the remaining jobs run on the nightly
+  schedule and with `gh workflow run ci.yml --ref <branch>`. Add
+  `-f extras=true` to opt into macOS, Windows, e2e and windows-artifact-smoke.
   The pre-push hook (`cargo test` + `clippy` + `smoke`) remains the gate before
   code leaves the machine and must stay enabled. A push to `main` does not run
   CI; the nightly schedule covers it. The original spend reasoning (~101
@@ -519,10 +518,11 @@ part of the shipped `thegn` binary.
   The macOS job remains opt-in at 10x cost and has never completed a run. The
   other cheap wins still stand: self-hosted runners with the fork-PR caveat in
   the workflow, lean dev shells, and tiering.
-- **e2e (`just e2e`) gates anything that alters a frame.** CI runs it on every
-  pull request, nightly and on dispatch, as two shards (`just e2e <specs>`).
-  The committed baselines are `__linux` only, recorded with `just e2e-update`
-  on Linux. **On a Mac the snapshot diffs are skipped** with a printed notice
+- **e2e (`just e2e`) gates anything that alters a frame; in CI it stays opt-in
+  until the baselines are re-recorded.** The job (two shards, `just e2e <specs>`)
+  runs on dispatch with `-f extras=true`. The committed baselines are stale
+  (`1726a8e1` changed the UI without re-recording) and `__linux` only, recorded
+  with `just e2e-update` on Linux. **On a Mac the snapshot diffs are skipped** with a printed notice
   (throwaway baselines go to a temp dir); semantic asserts and the log guard
   still run, so `just ci-local` can pass there.
   muse drives the built binary in a
