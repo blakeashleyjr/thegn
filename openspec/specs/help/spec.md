@@ -75,6 +75,22 @@ alongside their heading outlines.
 - **THEN** the generated keybindings page replaces each control character with
   a space and keeps the label inside one intact two-column table row
 
+### Requirement: Help markdown tables preserve escaped endings and block boundaries
+
+Pipe-table parsing SHALL preserve a trailing backslash and a final escaped pipe
+(`\|`) in the last cell. A table SHALL end before any line that opens another
+block, including a blockquote containing a pipe.
+
+#### Scenario: Escaped final pipe and trailing backslash
+
+- **WHEN** a table row's final cell ends with a trailing backslash or an escaped pipe
+- **THEN** the parser keeps the literal backslash or pipe in that cell
+
+#### Scenario: Following block ends a table
+
+- **WHEN** a pipe-containing blockquote immediately follows a table
+- **THEN** the table ends before the blockquote and the quote parses as its own block
+
 ### Requirement: Actions, zones and panel contexts are documented
 
 Every bindable action id SHALL be claimed by some non-generated page's `actions:` list and MUST be mentioned in that page's body (by chord, id or a distinctive label word); every `zone:*` context SHALL be claimed by a page; every `panel:*` context SHALL be claimed or pinned in `test/help-context-ratchet.txt`. The action and prose allowlists (`test/help-ratchet.txt`, `test/help-prose-ratchet.txt`) are shrink-only.

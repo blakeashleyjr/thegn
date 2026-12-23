@@ -70,7 +70,21 @@ pub enum Block {
 fn table_cells(line: &str) -> Vec<String> {
     let t = line.trim();
     let t = t.strip_prefix('|').unwrap_or(t);
-    let t = t.strip_suffix('|').unwrap_or(t);
+    let t = match t.strip_suffix('|') {
+        Some(without) => {
+            let backslashes = without
+                .bytes()
+                .rev()
+                .take_while(|&b| b == b'\\')
+                .count();
+            if backslashes.is_multiple_of(2) {
+                without
+            } else {
+                t
+            }
+        }
+        None => t,
+    };
     let mut cells = vec![String::new()];
     let mut escaped = false;
     for c in t.chars() {
@@ -86,6 +100,9 @@ fn table_cells(line: &str) -> Vec<String> {
                 cells.last_mut().expect("non-empty").push(c);
             }
         }
+    }
+    if escaped {
+        cells.last_mut().expect("non-empty").push('\\');
     }
     cells.into_iter().map(|c| c.trim().to_string()).collect()
 }
@@ -247,7 +264,7 @@ pub fn parse(body: &str) -> Vec<Block> {
             let mut rows: Vec<Vec<Vec<Inline>>> = Vec::new();
             while i < lines.len() {
                 let rt = lines[i].trim();
-                if rt.starts_with("<!--") || rt.is_empty() || !rt.contains('|') {
+                if rt.is_empty() || !rt.contains('|') || starts_block(rt, None) {
                     break;
                 }
                 let mut cells: Vec<Vec<Inline>> =
@@ -659,6 +676,33 @@ mod tests {
         };
         assert_eq!(rows[0][0], vec![text("x | y")]);
         assert_eq!(rows[0][1], vec![text("z")]);
+    }
+
+    #[test]
+    fn escaped_final_pipe_and_trailing_backslash_stay_in_the_cell() {
+        assert_eq!(
+            table_cells("a | b \\"),
+            vec!["a".to_string(), "b \\".to_string()]
+        );
+        assert_eq!(
+            table_cells("a | b \\|"),
+            vec!["a".to_string(), "b |".to_string()]
+        );
+        assert_eq!(
+            table_cells("| a | b \\|"),
+            vec!["a".to_string(), "b |".to_string()]
+        );
+    }
+
+    #[test]
+    fn table_stops_before_another_block_with_a_pipe() {
+        let blocks = parse("| a | b |\n| - | - |\n| 1 | 2 |\n> quote | text\n");
+        let Block::Table { rows, .. } = &blocks[0] else {
+            panic!("expected a table, got {blocks:?}");
+        };
+        assert_eq!(rows.len(), 1, "{blocks:?}");
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        assert!(matches!(&blocks[1], Block::Quote(spans) if plain(spans) == "quote | text"));
     }
 
     /// Links in cells are reachable by the registry's validator, so they must
