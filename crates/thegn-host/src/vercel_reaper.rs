@@ -392,9 +392,17 @@ impl VercelLedger for LiveLedger<'_> {
             .unwrap_or(false)
     }
     fn mark_expired(&mut self, rec: &registry::VpsRecord) -> Result<()> {
+        // Locked compare-and-write: the stop above is a network call, and a
+        // record retired meanwhile (`thegn env down`) must not be resurrected.
         let mut expired = rec.clone();
         expired.state = STATE_EXPIRED.to_string();
-        registry::write(&expired)
+        registry::update_locked_at(&registry::dir(), &rec.name, |existing| {
+            anyhow::ensure!(
+                existing.as_ref() == Some(rec),
+                "the ledger record changed before the expired mark was recorded"
+            );
+            Ok(Some(expired))
+        })
     }
     fn mark_deleting(&mut self, rec: &registry::VpsRecord) -> Result<()> {
         let mut deleting = rec.clone();
@@ -413,7 +421,12 @@ impl VercelLedger for LiveLedger<'_> {
     fn retire(&mut self, name: &str) -> Result<()> {
         registry::remove(name);
         match registry::read_checked(name) {
-            Ok(None) => Ok(()),
+            Ok(None) => {
+                // The sandbox is confirmed gone: its unpulled-results marker
+                // can never be pulled, as `env down` / `env reap` also clear.
+                crate::vercel_pull_marker::clear(name);
+                Ok(())
+            }
             Ok(Some(_)) => anyhow::bail!("the ledger record is still present after removal"),
             Err(error) => Err(error.context("ledger re-read after removal failed")),
         }
@@ -1168,6 +1181,38 @@ mod tests {
             fake.calls(),
             ["view", "revoke", "mark_deleting", "delete", "retire"]
         );
+    }
+
+    #[test]
+    fn mark_expired_never_resurrects_a_record_retired_during_the_stop() {
+        let _state = crate::testenv::IsolatedState::new();
+        let pc = EnvProviderConfig::default();
+        let mut ledger = LiveLedger { pc: &pc };
+        let rec = record("ready", "acct1-a");
+        registry::write(&rec).unwrap();
+        // A concurrent `env down` retires the record while the stop runs.
+        registry::remove(&rec.name);
+        assert!(ledger.mark_expired(&rec).is_err());
+        assert_eq!(registry::read_checked(&rec.name).unwrap(), None);
+
+        // The unchanged record is marked expired.
+        registry::write(&rec).unwrap();
+        ledger.mark_expired(&rec).unwrap();
+        let stored = registry::read_checked(&rec.name).unwrap().expect("record");
+        assert_eq!(stored.state, STATE_EXPIRED);
+    }
+
+    #[test]
+    fn retire_clears_the_unpulled_marker_of_the_deleted_sandbox() {
+        let _state = crate::testenv::IsolatedState::new();
+        let pc = EnvProviderConfig::default();
+        let mut ledger = LiveLedger { pc: &pc };
+        let rec = record("ready", "acct1-a");
+        registry::write(&rec).unwrap();
+        crate::vercel_pull_marker::mark(&rec.name);
+        assert!(crate::vercel_pull_marker::is_marked(&rec.name));
+        ledger.retire(&rec.name).unwrap();
+        assert!(!crate::vercel_pull_marker::is_marked(&rec.name));
     }
 
     #[test]
