@@ -20,7 +20,7 @@ operators can open the authored guide with `F1` and search with `/`.
 `thegn lead login` and `thegn lead login --mcp <server>` require the
 operator's interactive terminal; they refuse a thegn caller, a pipeline
 stage, or non-TTY stdin. Check the exact syntax with
-`THEGN_CHANNEL=dev thegn lead login --help`.
+`thegn lead login --help`.
 
 With `[daemon] headless_producers = true`, enabled producer rules can fire
 without a window. The setting defaults to false; enable the daemon and restart

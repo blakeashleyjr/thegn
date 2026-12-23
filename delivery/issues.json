@@ -2777,6 +2777,13 @@
       "changes": [
         "gui-client-iroh-transport"
       ]
+    },
+    {
+      "issue": "THE-4043",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "lead-stable-preview-gate"
+      ]
     }
   ]
 }

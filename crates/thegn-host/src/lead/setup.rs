@@ -940,7 +940,7 @@ impl Host for RealHost<'_> {
 /// A pane starts from a scrubbed env: carry a dev channel over so the verb
 /// sees `[lead]` the way this process does. Stable needs nothing (the setup's
 /// `preview = true` marker keeps `[lead]`), and nothing here forces dev.
-fn pane_argv_for(exe: &str, dev: bool, verb: &[&str]) -> Vec<String> {
+pub(crate) fn pane_argv_for(exe: &str, dev: bool, verb: &[&str]) -> Vec<String> {
     let mut argv = Vec::new();
     if dev {
         argv.push("env".to_string());

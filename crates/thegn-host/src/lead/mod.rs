@@ -41,10 +41,7 @@ fn disabled_reason_with(
     channel: thegn_core::channel::Channel,
     sandbox: impl FnOnce() -> Result<(), String>,
 ) -> Option<String> {
-    let preview = cfg.lead.as_ref().is_some_and(|lead| lead.preview);
-    if !(thegn_core::channel::Feature::Lead.allowed_in(channel)
-        || channel == thegn_core::channel::Channel::Stable && preview)
-    {
+    if !thegn_core::channel::lead_enabled(cfg, channel) {
         return Some("disabled on stable; press Alt i to set up the preview".into());
     }
     if let Err(reason) = sandbox() {
@@ -58,6 +55,16 @@ fn disabled_reason_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lead_docs_do_not_force_the_dev_channel() {
+        for doc in [
+            include_str!("../../../../docs/help/lead.md"),
+            include_str!("../../../../extensions/skills/lead/SKILL.md"),
+        ] {
+            assert!(!doc.contains("THEGN_CHANNEL=dev"));
+        }
+    }
+
     #[test]
     fn sidebar_readiness_does_not_require_an_external_network_tool() {
         let reason = super::disabled_reason(&thegn_core::config::Config::default());

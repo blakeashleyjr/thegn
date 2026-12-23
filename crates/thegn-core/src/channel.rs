@@ -234,6 +234,14 @@ impl Feature {
     }
 }
 
+/// Whether the Lead may run: always on dev; on stable only when the effective
+/// config carries the in-app setup's explicit `[lead] preview = true` opt-in.
+/// The single predicate behind the config clamp, the sidebar readiness reason
+/// and (through the clamp) `thegn lead login`.
+pub fn lead_enabled(cfg: &crate::config::Config, channel: Channel) -> bool {
+    Feature::Lead.allowed_in(channel) || cfg.lead.as_ref().is_some_and(|lead| lead.preview)
+}
+
 impl fmt::Display for Feature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.id())
@@ -267,6 +275,29 @@ mod tests {
                 "{f} must be denied in stable"
             );
             assert!(f.allowed_in(Channel::Dev), "{f} must be allowed in dev");
+        }
+    }
+
+    #[test]
+    fn lead_enabled_table() {
+        use crate::config::Config;
+        use crate::config_lead::LeadConfig;
+
+        let with = |preview: bool| Config {
+            lead: Some(LeadConfig {
+                preview,
+                ..Default::default()
+            }),
+            ..Config::default()
+        };
+        let cases = [
+            (Config::default(), true, false),
+            (with(false), true, false),
+            (with(true), true, true),
+        ];
+        for (cfg, dev, stable) in cases {
+            assert_eq!(lead_enabled(&cfg, Channel::Dev), dev);
+            assert_eq!(lead_enabled(&cfg, Channel::Stable), stable);
         }
     }
 
