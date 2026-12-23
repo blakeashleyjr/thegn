@@ -110,6 +110,9 @@ pub fn run(cfg: &Config, action: Action, config_path: PathBuf) -> Result<()> {
             if adopted > 0 {
                 outln!("adopted {adopted} managed file secret(s) without an identity sidecar");
             }
+            if adopted > 0 && !crate::secret_seal::enabled() {
+                return Ok(());
+            }
             let sealed = secret::seal_file_entries()?;
             outln!("sealed {sealed} managed file secret(s)");
             Ok(())

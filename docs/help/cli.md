@@ -392,7 +392,8 @@ managed file entries with authenticated encryption. The environment variable
 is removed from the host process during startup; the key file must be
 owner-only. `thegn secret seal` adopts managed file entries that predate identity
 sidecars when the filename proves the account, then encrypts existing managed
-file entries. Keep the key source available to resolve sealed entries after
+file entries. Adoption does not require a key source; configure one to encrypt
+the entries. Keep the key source available to resolve sealed entries after
 restart.
 
 Remote calendar account tokens appear in `thegn secret list` and `audit` as

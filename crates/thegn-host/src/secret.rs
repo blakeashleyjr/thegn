@@ -4513,14 +4513,18 @@ mod tests {
         let path = token_path_in(temp.path(), "acct").unwrap();
         write_private(&path, "v2-value").unwrap();
 
-        let before = resolve_managed_file_ref_in(&path, temp.path()).unwrap().unwrap_err();
+        let before = resolve_managed_file_ref_in(&path, temp.path())
+            .unwrap()
+            .unwrap_err();
         assert!(before.message().contains("thegn secret seal"));
         let private = open_secrets_in(temp.path()).unwrap();
         assert_eq!(adopt_sidecarless_entries_with(&private).unwrap(), 1);
 
         assert_eq!(std::fs::read(account_path(&path)).unwrap(), b"acct");
         assert_eq!(
-            resolve_managed_file_ref_in(&path, temp.path()).unwrap().unwrap(),
+            resolve_managed_file_ref_in(&path, temp.path())
+                .unwrap()
+                .unwrap(),
             "v2-value"
         );
         assert_eq!(file_list_at(temp.path()).unwrap(), vec!["acct"]);
@@ -4532,14 +4536,18 @@ mod tests {
         let path = legacy_token_path_in(temp.path(), "acct").unwrap();
         write_private(&path, "legacy-value").unwrap();
 
-        let before = resolve_managed_file_ref_in(&path, temp.path()).unwrap().unwrap_err();
+        let before = resolve_managed_file_ref_in(&path, temp.path())
+            .unwrap()
+            .unwrap_err();
         assert!(before.message().contains("thegn secret seal"));
         let private = open_secrets_in(temp.path()).unwrap();
         assert_eq!(adopt_sidecarless_entries_with(&private).unwrap(), 1);
 
         assert_eq!(std::fs::read(account_path(&path)).unwrap(), b"acct");
         assert_eq!(
-            resolve_managed_file_ref_in(&path, temp.path()).unwrap().unwrap(),
+            resolve_managed_file_ref_in(&path, temp.path())
+                .unwrap()
+                .unwrap(),
             "legacy-value"
         );
         assert_eq!(file_list_at(temp.path()).unwrap(), vec!["acct"]);
