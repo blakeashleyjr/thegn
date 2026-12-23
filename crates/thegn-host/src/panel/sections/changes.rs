@@ -773,17 +773,19 @@ fn expand_tabs(text: &str) -> String {
     if !text.contains('\t') {
         return text.to_string();
     }
+    // Sanitize each tab-free span first and measure the text that will
+    // actually render (joined graphemes, control replacement glyphs).
     let mut out = String::with_capacity(text.len() + PREVIEW_TAB_WIDTH);
     let mut col = 0usize;
-    for ch in text.chars() {
-        if ch == '\t' {
+    for (i, span) in text.split('\t').enumerate() {
+        if i > 0 {
             let pad = PREVIEW_TAB_WIDTH - col % PREVIEW_TAB_WIDTH;
             out.extend(std::iter::repeat_n(' ', pad));
             col += pad;
-        } else {
-            out.push(ch);
-            col += UnicodeWidthChar::width(ch).unwrap_or(0);
         }
+        let shown = display_cell(span);
+        col += UnicodeWidthStr::width(shown.as_str());
+        out.push_str(&shown);
     }
     out
 }
@@ -796,6 +798,21 @@ mod tests {
     /// Concatenated text of a built seg run, for asserting on rendered content.
     fn segs_text(segs: &[Seg]) -> String {
         segs.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    #[test]
+    fn wrap_preview_tab_stops_use_rendered_width() {
+        let text_of = |rows: &[PanelRow]| match &rows[0].line {
+            Line::Segs(segs) => segs_text(segs),
+            _ => panic!("expected Segs"),
+        };
+        // Joined emoji is 2 cells: tab pads to column 4 with two spaces.
+        let rows = wrap_preview(t(), "+ ", "👩\u{200d}💻\tx", 40);
+        assert_eq!(text_of(&rows), "  + 👩\u{200d}💻  x");
+        // A control renders as a one-cell glyph: three spaces follow it.
+        let rows = wrap_preview(t(), "+ ", "\u{1b}\tx", 40);
+        let got = text_of(&rows);
+        assert!(got.ends_with("   x") && !got.ends_with("    x"), "{got:?}");
     }
 
     #[test]
