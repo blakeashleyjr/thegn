@@ -75,13 +75,29 @@ class FakeCtx(upd.Ctx):
         self.spawned = []
         self.stop_code = 0
         self.session_json = None
-        self.instance_env = {}   # name -> `thegn instance env <name> --json` "set" map; absent = resolver fails
+        # name -> `thegn instance env <name> --json` "set" map; an absent name makes the resolver fail.
+        self.instance_env = {
+            "stable": {"HOME": str(home), "THEGN_BIN": str(self.stable_bin), "PATH": f"{self.stable_bin.parent}:/usr/bin",
+                       "THEGN_CONFIG_DIR": str(home / ".config/thegn"), "XDG_STATE_HOME": str(home / ".local/state")},
+            "dev": {"HOME": str(home), "THEGN_BIN": str(self.dev_bin), "PATH": f"{self.dev_bin.parent}:/usr/bin",
+                    "XDG_STATE_HOME": str(home / ".thegn-devel/state"), "THEGN_DIR": str(home / ".thegn-devel/home"),
+                    "THEGN_CONFIG_DIR": str(home / ".config/thegn-dev"), "THEGN_NO_MIGRATE": "1", "THEGN_CHANNEL": "dev"},
+        }
+        self.broken_resolvers = set()   # binary paths (str) whose `instance env` fails
+        self.resolver_calls = []   # (argv, env) of every `instance env` call
+        self.stop_envs = []
+        self.spawn_envs = []
         self.procs = lambda state, binary, unset_ok=False: list(self.proc_list)
         self.stop = self._fake_stop
-        self.spawn = lambda argv, env, log=None, cwd=None: self.spawned.append((list(argv), log))
+        self.spawn = self._fake_spawn
         self.environ = {"PATH": "/usr/bin"}
 
+    def _fake_spawn(self, argv, env, log=None, cwd=None):
+        self.spawned.append((list(argv), log))
+        self.spawn_envs.append(dict(env))
+
     def _fake_stop(self, binary, env, find, say=print, **kw):
+        self.stop_envs.append(dict(env))
         self.calls.append(("stop", str(binary)))
         self.proc_list = []
         return True
@@ -97,6 +113,9 @@ class FakeCtx(upd.Ctx):
     def _fake_run(self, argv, **kwargs):
         self.calls.append(("run", list(argv)))
         if argv[1:3] == ["instance", "env"]:
+            self.resolver_calls.append((list(argv), dict(kwargs.get("env") or {})))
+            if argv[0] in self.broken_resolvers:   # a binary that predates `thegn instance env`
+                return done("error: unrecognized subcommand 'instance'", 2)
             if argv[3] not in self.instance_env:
                 return done("", 1)
             return done(json.dumps({"instance": argv[3], "set": self.instance_env[argv[3]], "unset": []}))
@@ -824,7 +843,7 @@ class RestartTests(Base):
 
     def test_in_pane_uses_a_detached_helper(self):
         ctx = self.ctx(tty=True)
-        ctx.environ.update(THEGN_SESSION_ID="s1", THEGN_CHANNEL="dev")
+        ctx.environ.update(THEGN_SESSION_ID="s1", THEGN_INSTANCE="dev")
         self.stale(ctx)
         self.assertEqual(upd.restart_after_update(ctx, "dev", True, True), 0)
         self.assertNotIn("stop", [c[0] for c in ctx.calls])
@@ -834,29 +853,149 @@ class RestartTests(Base):
 
     def test_pane_of_the_other_instance_restarts_inline(self):
         ctx = self.ctx(tty=True)
-        ctx.environ.update(THEGN_SESSION_ID="s1", THEGN_CHANNEL="dev")
+        ctx.environ.update(THEGN_SESSION_ID="s1", THEGN_INSTANCE="dev")
         self.stale(ctx)
         upd.restart_after_update(ctx, "stable", True, True)
         self.assertIn(("stop", str(ctx.stable_bin)), ctx.calls)
         self.assertEqual(ctx.spawned, [])
 
-    def test_stable_env_from_a_dev_pane_caller_has_no_dev_values(self):
-        ctx = self.ctx(tty=True)
-        ctx.environ.update(PATH="/usr/bin", HOME="/h", THEGN_SESSION_ID="s1", THEGN_CHANNEL="dev",
-                           THEGN_CONFIG_DIR="/dev/cfg", THEGN_DIR="/dev/home", XDG_STATE_HOME="/dev/state")
-        env = upd.instance(ctx, "stable")["env"]
-        for key in ("THEGN_CHANNEL", "THEGN_CONFIG_DIR", "THEGN_DIR", "XDG_STATE_HOME", "THEGN_SESSION_ID"):
-            self.assertNotIn(key, env)
-        self.assertEqual(env["PATH"], "/usr/bin")
+    def test_pane_identity_is_the_marker_not_the_channel_or_state_root(self):
+        # A dev pane whose channel or state root were changed, and a stable pane running in dev
+        # mode, are still identified by THEGN_INSTANCE alone.
+        cases = [
+            # (marker, conflicting env, restarted instance, expect detached helper)
+            ("dev", {"THEGN_CHANNEL": "stable", "XDG_STATE_HOME": "/stable/state"}, "dev", True),
+            ("dev", {"THEGN_CHANNEL": "dev", "XDG_STATE_HOME": "/home/x/.thegn-devel/state"}, "stable", False),
+            ("stable", {"THEGN_CHANNEL": "dev", "XDG_STATE_HOME": "/home/x/.thegn-devel/state"}, "stable", True),
+            ("stable", {"THEGN_CHANNEL": "dev", "XDG_STATE_HOME": "/home/x/.thegn-devel/state"}, "dev", False),
+        ]
+        for marker, conflicting, name, detached in cases:
+            with self.subTest(marker=marker, name=name, conflicting=conflicting):
+                ctx = self.ctx(tty=True)
+                ctx.environ.update(THEGN_SESSION_ID="s1", THEGN_INSTANCE=marker, **conflicting)
+                self.stale(ctx)
+                self.assertEqual(upd.restart_after_update(ctx, name, True, True), 0)
+                self.assertEqual(bool(ctx.spawned), detached)
+                self.assertEqual(any(c[0] == "stop" for c in ctx.calls), not detached)
 
-    def test_resolver_values_replace_the_callers_and_dev_stays_dev(self):
+    def test_pane_with_a_missing_or_unknown_marker_takes_the_safe_detached_path(self):
+        for extra in ({}, {"THEGN_INSTANCE": ""}, {"THEGN_INSTANCE": "other"}, {"THEGN_CHANNEL": "dev"}):
+            for name in ("stable", "dev"):
+                with self.subTest(extra=extra, name=name):
+                    ctx = self.ctx(tty=True)
+                    ctx.environ.update(THEGN_SESSION_ID="s1", **extra)
+                    self.stale(ctx)
+                    self.assertEqual(upd.restart_after_update(ctx, name, True, True), 0)
+                    self.assertEqual(len(ctx.spawned), 1)
+                    self.assertNotIn("stop", [c[0] for c in ctx.calls])
+
+    def test_outside_a_pane_never_uses_the_helper_whatever_the_marker(self):
         ctx = self.ctx(tty=True)
-        ctx.environ.update(PATH="/usr/bin", THEGN_CONFIG_DIR="/wrong")
-        ctx.instance_env = {"stable": {"THEGN_CONFIG_DIR": "/stable/cfg"}}
-        self.assertEqual(upd.instance(ctx, "stable")["env"]["THEGN_CONFIG_DIR"], "/stable/cfg")
-        dev = upd.instance(ctx, "dev")["env"]
-        self.assertEqual(dev["THEGN_CHANNEL"], "dev")
-        self.assertNotEqual(dev["THEGN_CONFIG_DIR"], "/wrong")
+        ctx.environ.update(THEGN_INSTANCE="dev")
+        self.stale(ctx)
+        upd.restart_after_update(ctx, "dev", True, True)
+        self.assertEqual(ctx.spawned, [])
+        self.assertIn(("stop", str(ctx.dev_bin)), ctx.calls)
+
+    def dev_pane_environ(self, ctx):
+        ctx.environ.update(
+            PATH="/usr/bin", HOME="/pane/home", THEGN_SESSION_ID="s1", THEGN_INSTANCE="dev", THEGN_CHANNEL="dev",
+            THEGN_CONFIG_DIR="/dev/cfg", THEGN_DIR="/dev/home", XDG_STATE_HOME="/dev/state", XDG_CONFIG_HOME="/dev/xdg",
+            THEGN_PROFILE="work", THEGN_DEVEL_BIN="/dev/bin/thegn", THEGN_NO_MIGRATE="1")
+
+    def test_stable_restart_from_a_dev_pane_uses_only_the_stable_resolver_env(self):
+        ctx = self.ctx(tty=True)
+        ctx.which = lambda name: "/usr/bin/" + name
+        tg = self.home / ".local/bin/tg"
+        tg.parent.mkdir(parents=True)
+        tg.write_text("#!/bin/sh\n")
+        self.dev_pane_environ(ctx)
+        self.stale(ctx)
+        self.assertEqual(upd.restart_after_update(ctx, "stable", True, False), 0)
+        # the resolver itself ran on a scrubbed base with the ACCOUNT home, not the pane's
+        (argv, resolver_env) = ctx.resolver_calls[0]
+        self.assertEqual(argv, [str(ctx.stable_bin), "instance", "env", "stable", "--json"])
+        self.assertEqual(resolver_env, {"PATH": "/usr/bin", "HOME": str(self.home)})
+        # nothing of the dev pane reaches the stop or the relaunch
+        (stop_env,) = ctx.stop_envs
+        (launch_env,) = ctx.spawn_envs
+        for env in (stop_env, launch_env):
+            self.assertEqual(env["HOME"], str(self.home))
+            self.assertEqual(env["XDG_STATE_HOME"], str(self.home / ".local/state"))
+            self.assertEqual(env["THEGN_CONFIG_DIR"], str(self.home / ".config/thegn"))
+            self.assertEqual(env["THEGN_INSTANCE"], "stable")
+            for key in ("THEGN_CHANNEL", "THEGN_DIR", "THEGN_PROFILE", "THEGN_DEVEL_BIN", "THEGN_NO_MIGRATE",
+                        "XDG_CONFIG_HOME", "THEGN_SESSION_ID"):
+                self.assertNotIn(key, env)
+
+    def test_dev_restart_keeps_resolver_roots_and_the_explicit_logging_settings(self):
+        ctx = self.ctx(tty=True)
+        self.dev_pane_environ(ctx)
+        ctx.environ.update(THEGN_PROFILE="work", THEGN_CONFIG_DIR="/stable/cfg", THEGN_CHANNEL="stable", THEGN_INSTANCE="stable")
+        self.stale(ctx)
+        self.assertEqual(upd.restart_after_update(ctx, "dev", True, False), 0)
+        (stop_env,) = ctx.stop_envs
+        self.assertEqual(stop_env["HOME"], str(self.home))
+        self.assertEqual(stop_env["XDG_STATE_HOME"], str(self.home / ".thegn-devel/state"))
+        self.assertEqual(stop_env["THEGN_CONFIG_DIR"], str(self.home / ".config/thegn-dev"))
+        self.assertEqual(stop_env["THEGN_DIR"], str(self.home / ".thegn-devel/home"))
+        self.assertEqual(stop_env["THEGN_CHANNEL"], "dev")
+        self.assertEqual(stop_env["THEGN_INSTANCE"], "dev")
+        self.assertEqual(stop_env["THEGN_PERF"], "1")
+        self.assertEqual(stop_env["THEGN_LOG"], "info,log=error,tokei=error")
+        self.assertNotIn("THEGN_PROFILE", stop_env)
+        self.assertNotIn("XDG_CONFIG_HOME", stop_env)
+
+    def test_resolver_failure_refuses_the_restart_and_prints_explicit_commands(self):
+        ctx = self.ctx(tty=True)
+        self.dev_pane_environ(ctx)
+        ctx.instance_env = {}
+        ctx.session_json = json.dumps([{"id": 1}])
+        self.stale(ctx)
+        self.assertEqual(upd.restart_after_update(ctx, "stable", True, False), 1)
+        self.assertEqual(ctx.stop_envs, [])
+        self.assertEqual(ctx.spawned, [])
+        self.assertFalse([c for c in ctx.calls if c[0] == "run" and c[1][1:3] == ["session", "list"]])
+        err = ctx.err.getvalue()
+        self.assertIn("NOT restarted", err)
+        self.assertIn(f"{ctx.stable_bin} instance exec stable -- thegn daemon stop", err)
+        self.assertIn(f"{ctx.stable_bin} instance exec stable -- tg", err)
+
+    def test_rollback_to_a_binary_without_the_resolver_uses_the_other_instances_binary(self):
+        ctx = self.ctx(tty=True)
+        ctx.broken_resolvers = {str(ctx.stable_bin)}
+        self.stale(ctx)
+        self.assertEqual(upd.restart_after_update(ctx, "stable", True, True), 0)
+        self.assertEqual([argv[0] for argv, _ in ctx.resolver_calls], [str(ctx.stable_bin), str(ctx.dev_bin)])
+        (stop_env,) = ctx.stop_envs
+        self.assertEqual(stop_env["XDG_STATE_HOME"], str(self.home / ".local/state"))
+
+    def test_every_resolver_failing_or_misrouted_refuses_before_any_stop(self):
+        ctx = self.ctx(tty=True)
+        ctx.broken_resolvers = {str(ctx.stable_bin), str(ctx.dev_bin)}
+        self.stale(ctx)
+        self.assertEqual(upd.restart_after_update(ctx, "stable", True, True), 1)
+        self.assertEqual(ctx.stop_envs, [])
+        # an answer naming another instance's roots is refused, never merged
+        ctx2 = self.ctx(tty=True)
+        ctx2.instance_env["stable"]["XDG_STATE_HOME"] = str(self.home / ".thegn-devel/state")
+        self.stale(ctx2)
+        self.assertEqual(upd.restart_after_update(ctx2, "stable", True, True), 1)
+        self.assertEqual(ctx2.stop_envs, [])
+        self.assertIn("XDG_STATE_HOME", ctx2.err.getvalue())
+        ctx3 = self.ctx(tty=True)
+        ctx3.instance_env["stable"]["THEGN_CHANNEL"] = "dev"
+        self.stale(ctx3)
+        self.assertEqual(upd.restart_after_update(ctx3, "stable", True, True), 1)
+        self.assertEqual(ctx3.stop_envs, [])
+
+    def test_status_does_not_need_the_resolver(self):
+        script_binary(self.home / ".thegn-devel/bin/thegn", "0.1.0-alpha.130")
+        ctx = self.ctx()
+        ctx.instance_env = {}
+        self.stale(ctx)
+        self.assertEqual(upd.cmd_status(ctx), 0)
+        self.assertEqual(ctx.resolver_calls, [])
 
     def test_no_launch_skips_relaunch_and_launch_spawns_standalone(self):
         ctx = self.ctx(tty=True)

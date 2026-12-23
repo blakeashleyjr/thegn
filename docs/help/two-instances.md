@@ -22,7 +22,7 @@ can be rebuilt and restarted freely without touching the stable one.
 
 Each instance has its own daemon, database, worktrees and config.
 
-`just start` remains a throwaway instance with their own state but the shared config.
+`just start` remains a throwaway instance for poking at a build. It has its own home, config and state under `~/.thegn-<name>`, and never reads the stable config.
 
 ## Set it up
 

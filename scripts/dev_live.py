@@ -28,7 +28,8 @@ LIVE_CACHE = "live-cache"   # target/live-cache, shared with the old installer's
 PANE_VARS = ("THEGN_SESSION_ID", "THEGN_CONTROL_SOCKET", "THEGN_WORKTREE", "THEGN_BRANCH", "THEGN_WORKSPACE",
              "THEGN_REPO_ROOT", "THEGN_SANDBOX", "THEGN_SANDBOX_NETWORK", "THEGN_SANDBOX_ENABLED", "THEGN_FORKED_FROM",
              "THEGN_FORK_SCROLLBACK", "THEGN_ROUTE_TOKEN", "THEGN_ROUTE_ORIGIN", "THEGN_PROMPT", "THEGN_EVENT", "THEGN_BIN")  # devel-launch.sh:13 (b173)
-REMOVED_FLAGS = ("--relink-launchers", "--install-dir", "--yes", "--no-scope")
+ROUTING_XDG = ("XDG_STATE_HOME", "XDG_CONFIG_HOME")  # moved to the dev roots by dev_env
+REMOVED_FLAGS =("--relink-launchers", "--install-dir", "--yes", "--no-scope")
 MAX_RECORD = 64 * 1024
 INSTANCE_LAYOUT_FILE = Path(__file__).resolve().parent.parent / "instance-layout.txt"
 
@@ -63,6 +64,7 @@ def dev_paths(home: Path) -> dict:
         "lock": root / "bin" / ".build.lock",
         "config": home / instance_layout_path("dev_config"),
         "runfile": root / "run",
+        "home": home,
     }
 
 
@@ -229,10 +231,13 @@ def install_binary(built: Path, paths: dict, record: dict) -> None:
 
 
 def dev_env(env: dict, paths: dict, level: str, size_mb: int, files: int) -> dict:
-    result = dict(env)
-    for name in PANE_VARS:
-        result.pop(name, None)
+    # Routing never comes from the caller: every THEGN_* variable (pane vars, THEGN_PROFILE, a
+    # stable THEGN_CONFIG_DIR, ...) and both XDG roots are dropped, and HOME is the account home,
+    # so a launch from a named-profile or redirected-HOME pane still finds the dev state it stops.
+    result = {k: v for k, v in env.items() if not k.startswith("THEGN_") and k not in ROUTING_XDG}
     result.update(
+        HOME=str(paths["home"]),
+        THEGN_INSTANCE="dev",  # the pane identity `just update` compares (scripts/update_instance.py in_own_pane)
         XDG_STATE_HOME=str(paths["state"]),
         THEGN_DIR=str(paths["thegn_dir"]),
         THEGN_CONFIG_DIR=str(paths["config"]),

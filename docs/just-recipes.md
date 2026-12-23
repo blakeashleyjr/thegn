@@ -131,7 +131,7 @@ Anything that compiles runs on the Mac (see the guard note below).
 | `start-term-release`  | `[name backend]`               | Same rig with a release binary and maxed logging (daily-driver launcher).                                                                                             | Mac                                     | OK     |
 | `dev-tui`             | `[name=dev]`                   | `cargo watch` that relaunches `start-term` on save.                                                                                                                   | Mac                                     | OK     |
 | `dev`                 | `[what=shell]`                 | `nix develop` (or `dev tui` for `dev-tui`).                                                                                                                           | light                                   | OK     |
-| `install`             | `*bindir`                      | Standalone (non-Nix) install via `install.sh`: builds release and installs `tg`, `tg-tui`, `thegn`.                                                                   | Mac                                     | OK     |
+| `operator-install`    | `*bindir`                      | Operator install of the stable entry point via `install.sh`: builds release and installs `tg`, `tg-tui`, `thegn`.                                                                | Mac                                     | OK     |
 | `clean-install-check` | `--tag TAG` (optional)         | Download the published release, verify checksums, install into clean podman containers (ubuntu, debian, fedora, musl) and smoke-test (`test/clean-install-check.sh`). | light (network, podman)                 | OK     |
 | `_apply-backend`      | `backend`                      | Private: write a sandbox-backend overlay for this repo used by `start-term*`.                                                                                         | light                                   | OK     |
 
@@ -314,7 +314,7 @@ symbol was checked in the tree.
 
 ### DUPLICATE or overlapping
 
-- `attach` is an alias of `start`. `start-dev` and `install-clean` were deleted (THE-4038): they ran the dev channel or a random sandbox with the stable config. `attach` and `start-mq` are referenced by no doc, script or workflow.
+- `attach` is an alias of `start`. `start-dev` and `install-clean` were deleted (THE-4038): they ran the dev channel or a random sandbox with the stable config. The kept `start`, `attach`, `start-mq`, `start-term` and `start-term-release` launchers now run with their own `HOME`, `THEGN_CONFIG_DIR`, `THEGN_DIR` and state under `~/.thegn-<name>`, never the stable config. `start-mq` is referenced only by `test/dev-tui-plan.sh`; `attach` by no doc, script or workflow.
 - `devel` (debug build) and `live` (release build) both run the dev instance through `devel-launch.sh`; `host` and `run` overlap `start`.
 - `fmt-check` (`nix fmt -- --ci`) duplicates the `treefmt --ci` step inside `lint`.
 - `ratchets-all` runs `ratchets` plus the Rust ratchet tests that `test` already runs; `contract-ratchets` repeats three tests that `test` also selects (kept deliberately as a labelled preflight).

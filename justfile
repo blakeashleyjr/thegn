@@ -1507,9 +1507,12 @@ run *args: build
 # Build and run the native host locally in an isolated state root.
 # Do not override XDG_RUNTIME_DIR: masks and the control-socket guard key off the env runtime dir.
 start name="dev": build
-    state="$HOME/.thegn-{{name}}/state"; run="$HOME/.thegn-{{name}}/run"; pidfile="$run/thegn.pid"; mkdir -p "$state" "$run"; \
+    base="$HOME/.thegn-{{name}}"; state="$base/state"; run="$base/run"; pidfile="$run/thegn.pid"; mkdir -p "$state" "$run" "$base/home" "$base/config" "$base/dir"; \
       . "$PWD/test/lib/instance.sh"; INST_STATE="$state" inst_restart "$pidfile" $$ || exit 1; exec env \
       "THEGN_ALACRITTY_CONFIG=$PWD/config/alacritty.toml" \
+      "HOME=$base/home" \
+      "THEGN_CONFIG_DIR=$base/config" \
+      "THEGN_DIR=$base/dir" \
       "XDG_STATE_HOME=$state" \
       "THEGN_NO_MIGRATE=1" \
       "{{bin}}"
@@ -1639,9 +1642,12 @@ demo-media-check:
 # ~5s after an agent finishes. Override the gate with `gate='just test'` etc.
 # Do not override XDG_RUNTIME_DIR: masks and the control-socket guard key off the env runtime dir.
 start-mq name="dev" gate="cargo build --workspace": build
-    state="$HOME/.thegn-{{name}}/state"; run="$HOME/.thegn-{{name}}/run"; pidfile="$run/thegn.pid"; mkdir -p "$state" "$run"; \
+    base="$HOME/.thegn-{{name}}"; state="$base/state"; run="$base/run"; pidfile="$run/thegn.pid"; mkdir -p "$state" "$run" "$base/home" "$base/config" "$base/dir"; \
       . "$PWD/test/lib/instance.sh"; INST_STATE="$state" inst_restart "$pidfile" $$ || exit 1; exec env \
       "THEGN_ALACRITTY_CONFIG=$PWD/config/alacritty.toml" \
+      "HOME=$base/home" \
+      "THEGN_CONFIG_DIR=$base/config" \
+      "THEGN_DIR=$base/dir" \
       "XDG_STATE_HOME=$state" \
       "THEGN_NO_MIGRATE=1" \
       "{{bin}}" --set merge_queue.enabled=true \
@@ -1667,7 +1673,7 @@ start-mq name="dev" gate="cargo build --workspace": build
 # managed provider (e.g. `just start-term dev backend=sprites`) — see
 # `_apply-backend`. Empty (the default) leaves config untouched.
 start-term name="dev" backend="": build-profiling (_apply-backend backend)
-    state="$HOME/.thegn-{{name}}/state"; run="$HOME/.thegn-{{name}}/run"; pidfile="$run/thegn.pid"; mkdir -p "$state" "$run"; \
+    base="$HOME/.thegn-{{name}}"; state="$base/state"; run="$base/run"; pidfile="$run/thegn.pid"; mkdir -p "$state" "$run" "$base/home" "$base/config" "$base/dir"; \
       if [ -f "$PWD/.envrc.local" ]; then set -a; . "$PWD/.envrc.local"; set +a; fi; \
       . "$PWD/test/lib/instance.sh"; INST_STATE="$state" inst_restart "$pidfile" || exit 1; \
       echo "profiler: 'kill -USR2 \$(pgrep -n thegn)' to start sampling, again to dump → $state/thegn/profiles/"; \
@@ -1678,6 +1684,9 @@ start-term name="dev" backend="": build-profiling (_apply-backend backend)
       _detach ghostty --config-default-files=false --config-file="$PWD/config/ghostty.config" -e sh -lc \
       'pidfile="$1"; lib="$2"; shift 2; . "$lib"; inst_record "$pidfile" $$ || exit 1; exec env "$@"' \
       sh "$pidfile" "$PWD/test/lib/instance.sh" \
+      "HOME=$base/home" \
+      "THEGN_CONFIG_DIR=$base/config" \
+      "THEGN_DIR=$base/dir" \
       "XDG_STATE_HOME=$state" \
       "SPRITES_TOKEN=${SPRITES_TOKEN:-}" \
       "THEGN_LOG=info,thegn::frame=debug,thegn::hydrate=debug,thegn::perf=debug" \
@@ -1703,7 +1712,7 @@ start-term name="dev" backend="": build-profiling (_apply-backend backend)
 # `.thegn.toml` overlay at the main worktree); empty leaves config untouched.
 # See `_apply-backend` for the full mechanics.
 start-term-release name="dev" backend="": release-profiling (_apply-backend backend)
-    state="$HOME/.thegn-{{name}}/state"; run="$HOME/.thegn-{{name}}/run"; pidfile="$run/thegn.pid"; logs="$state/thegn/logs"; mkdir -p "$state" "$run" "$logs"; \
+    base="$HOME/.thegn-{{name}}"; state="$base/state"; run="$base/run"; pidfile="$run/thegn.pid"; logs="$state/thegn/logs"; mkdir -p "$state" "$run" "$logs" "$base/home" "$base/config" "$base/dir"; \
       if [ -f "$PWD/.envrc.local" ]; then set -a; . "$PWD/.envrc.local"; set +a; fi; \
       . "$PWD/test/lib/instance.sh"; INST_STATE="$state" inst_restart "$pidfile" || exit 1; \
       : "ROTATE the release daemon + detached pane shells before relaunch — otherwise the persisted daemon reattaches OLD-binary pane sessions and a rebuild is never reflected (the 'restarted but still bwrap/sh-5.3' trap)."; \
@@ -1717,6 +1726,9 @@ start-term-release name="dev" backend="": release-profiling (_apply-backend back
       _detach ghostty --config-default-files=false --config-file="$PWD/config/ghostty.config" -e sh -lc \
       'pidfile="$1"; errlog="$2"; lib="$3"; shift 3; . "$lib"; inst_record "$pidfile" $$ || exit 1; exec env "$@" 2>"$errlog"' \
       sh "$pidfile" "$logs/stderr.log" "$PWD/test/lib/instance.sh" \
+      "HOME=$base/home" \
+      "THEGN_CONFIG_DIR=$base/config" \
+      "THEGN_DIR=$base/dir" \
       "XDG_STATE_HOME=$state" \
       "SPRITES_TOKEN=${SPRITES_TOKEN:-}" \
       "RUST_BACKTRACE=full" \
@@ -1871,8 +1883,10 @@ test-third-party-notices:
 # builds release artifacts, installs `tg` as the dedicated alacritty launcher,
 # `tg-tui` for the current terminal window, and the direct `thegn`
 # native-host binary. Pass a bindir to override the default (~/.local/bin),
-# e.g. `just install ~/bin`.
-install *bindir:
+# e.g. `just operator-install ~/bin`. This is a source-based OPERATOR install of the stable
+# entry point, not part of the dev workflow: `just live` is the dev instance and
+# `just update stable` installs a verified release.
+operator-install *bindir:
     ./install.sh {{bindir}}
 
 # Enter the dev shell (default), or `just dev tui` for the auto-refreshing
