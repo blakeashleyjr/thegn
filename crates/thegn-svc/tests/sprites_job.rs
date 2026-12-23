@@ -85,6 +85,7 @@ struct Mock {
     read_status: Arc<Mutex<Option<u16>>>,
     fail_reads: Arc<Mutex<Option<(String, u16)>>>,
     drop_reads: Arc<Mutex<Option<String>>>,
+    lists: Arc<Mutex<ListGauge>>,
 }
 
 #[derive(Clone)]
@@ -102,7 +103,17 @@ struct State {
     read_status: Arc<Mutex<Option<u16>>>,
     fail_reads: Arc<Mutex<Option<(String, u16)>>>,
     drop_reads: Arc<Mutex<Option<String>>>,
+    lists: Arc<Mutex<ListGauge>>,
     scripts: Arc<Mutex<VecDeque<Script>>>,
+}
+
+/// How `fs/list` calls overlap: an injected per-call delay, the calls in
+/// flight now, and the most that were ever in flight at once.
+#[derive(Debug, Default)]
+struct ListGauge {
+    delay_ms: u64,
+    in_flight: usize,
+    peak: usize,
 }
 
 fn start_mock(scripts: Vec<Script>) -> Mock {
@@ -121,6 +132,7 @@ fn start_mock(scripts: Vec<Script>) -> Mock {
     let read_status = Arc::new(Mutex::new(None));
     let fail_reads = Arc::new(Mutex::new(None));
     let drop_reads = Arc::new(Mutex::new(None));
+    let lists = Arc::new(Mutex::new(ListGauge::default()));
     let state = State {
         fs: Arc::clone(&fs),
         execs: Arc::clone(&execs),
@@ -135,6 +147,7 @@ fn start_mock(scripts: Vec<Script>) -> Mock {
         read_status: Arc::clone(&read_status),
         fail_reads: Arc::clone(&fail_reads),
         drop_reads: Arc::clone(&drop_reads),
+        lists: Arc::clone(&lists),
         scripts: Arc::new(Mutex::new(VecDeque::from(scripts))),
     };
     thread::spawn(move || {
@@ -158,7 +171,13 @@ fn start_mock(scripts: Vec<Script>) -> Mock {
         read_status,
         fail_reads,
         drop_reads,
+        lists,
     }
+}
+
+/// Make every `fs/list` take this long, so overlapping listings are visible.
+fn slow_lists(mock: &Mock, millis: u64) {
+    mock.lists.lock().unwrap().delay_ms = millis;
 }
 
 /// Make every `fs/write` take this long, to model a slow transfer.
@@ -337,6 +356,16 @@ fn serve(mut stream: TcpStream, state: State) {
         return;
     }
     if head.method == "GET" && head.target.contains("/fs/list?") {
+        let delay_ms = {
+            let mut gauge = state.lists.lock().unwrap();
+            gauge.in_flight += 1;
+            gauge.peak = gauge.peak.max(gauge.in_flight);
+            gauge.delay_ms
+        };
+        if delay_ms > 0 {
+            thread::sleep(Duration::from_millis(delay_ms));
+        }
+        state.lists.lock().unwrap().in_flight -= 1;
         let below = format!("{path}/");
         let mut entries: std::collections::BTreeMap<String, bool> = Default::default();
         for key in state.fs.lock().unwrap().keys() {
@@ -1624,6 +1653,36 @@ async fn transfer_time_is_not_charged_to_the_build_deadline() {
 
     assert_eq!(receipt.completion, SelectedCompletion::Exited(0));
     assert!(receipt.elapsed_ms >= 400, "{}", receipt.elapsed_ms);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_checkout_listing_overlaps_directory_lists() {
+    // One `fs/list` per snapshot directory is a provider round trip each; a
+    // tree with many directories must not verify them one at a time.
+    let mock = start_mock(vec![script(vec![session_info(), Out::Exit(0)])]);
+    slow_lists(&mock, 150);
+    let (_dir, store) = store();
+    let runner = runner(&mock, store, outputs_options(DEADLINE));
+    let mut content = SnapshotContent::new();
+    content.insert("Cargo.toml", CARGO_TOML.to_vec()).unwrap();
+    for dir in ["a", "b", "c", "d", "e"] {
+        content
+            .insert(&format!("{dir}/lib.rs"), MAIN_RS.to_vec())
+            .unwrap();
+    }
+    let pin = content.digest().unwrap();
+
+    let receipt = runner
+        .run(Recipe::CargoBuild, &pin, &content, DEADLINE)
+        .await
+        .unwrap();
+
+    assert_eq!(receipt.completion, SelectedCompletion::Exited(0));
+    let peak = mock.lists.lock().unwrap().peak;
+    assert!(
+        peak > 1,
+        "the six checkout directories were listed one at a time (peak {peak})"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

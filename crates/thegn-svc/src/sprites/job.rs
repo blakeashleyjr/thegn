@@ -2803,24 +2803,32 @@ impl SpritesSelectedRunner {
                 }
             }
         }
-        for (dir, wanted) in &expected {
-            let remote = join_remote(checkout, dir);
-            let listed = self
-                .provider
-                .list_dir(self.binding.sprite(), &remote)
-                .await
-                .with_context(|| format!("sprites: cannot list {remote}"))?;
-            let held: BTreeSet<(String, bool)> = listed
-                .into_iter()
-                .filter(|entry| entry.name != "." && entry.name != "..")
-                .map(|entry| (entry.name, entry.is_dir))
-                .collect();
-            ensure!(
-                &held == wanted,
-                "sprites: the checkout directory {remote} does not hold exactly the snapshot's \
-                 entries"
-            );
-        }
+        // One list per directory is a provider round trip; run them with the
+        // same bounded concurrency as the writes instead of one at a time.
+        let sprite = self.binding.sprite();
+        let provider = &self.provider;
+        stream::iter(&expected)
+            .map(|(dir, wanted)| async move {
+                let remote = join_remote(checkout, dir);
+                let listed = provider
+                    .list_dir(sprite, &remote)
+                    .await
+                    .with_context(|| format!("sprites: cannot list {remote}"))?;
+                let held: BTreeSet<(String, bool)> = listed
+                    .into_iter()
+                    .filter(|entry| entry.name != "." && entry.name != "..")
+                    .map(|entry| (entry.name, entry.is_dir))
+                    .collect();
+                ensure!(
+                    &held == wanted,
+                    "sprites: the checkout directory {remote} does not hold exactly the \
+                     snapshot's entries"
+                );
+                Ok::<_, anyhow::Error>(())
+            })
+            .buffer_unordered(TRANSFER_CONCURRENCY)
+            .try_collect::<Vec<()>>()
+            .await?;
         Ok(())
     }
 
