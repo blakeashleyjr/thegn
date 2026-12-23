@@ -32,6 +32,8 @@ pub const MAX_WORKTREE: usize = 4096;
 pub const MAX_REASON: usize = 500;
 /// The longest approver label a resolve may record (bytes).
 pub const MAX_APPROVER: usize = 128;
+/// Maximum number of rows an approval list may return.
+pub const MAX_LIST_LIMIT: usize = 500;
 
 /// One outstanding approval request: a human has been asked to approve
 /// `stage` of `issue_id` at `commit_sha` and has not answered yet.
@@ -51,6 +53,8 @@ pub struct PendingApproval {
     pub notification_id: i64,
     /// The human-readable request text.
     pub message: String,
+    /// Description derived from trusted daemon state, empty when unverified.
+    pub description: String,
 }
 
 /// One recorded approval as `approvals.list` reports it: the record plus its
@@ -91,7 +95,7 @@ pub struct ApprovalRequest {
 }
 
 /// What a human decided.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Decision {
     Approve,
@@ -115,6 +119,14 @@ pub struct ApprovalResolve {
 #[serde(deny_unknown_fields)]
 pub struct ApprovalRedeem {
     pub nonce: String,
+    pub decision: Decision,
+}
+
+/// `approvals.answer`: answer one pending request named by its notification id.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalAnswer {
+    pub notification_id: i64,
     pub decision: Decision,
 }
 
@@ -397,5 +409,18 @@ mod tests {
         );
         a.revoked_at_ms = Some(1_500);
         assert_eq!(ApprovalView::evaluate(a, 2_000, 0).state, "revoked");
+    }
+
+    #[test]
+    fn answer_body_is_strict() {
+        let valid = serde_json::json!({ "notification_id": 7, "decision": "approve" });
+        assert!(serde_json::from_value::<ApprovalAnswer>(valid.clone()).is_ok());
+        for body in [
+            serde_json::json!({ "notification_id": 7, "decision": "approve", "approver": "forged" }),
+            serde_json::json!({ "notification_id": 7, "decision": "approve", "issue_id": "x" }),
+            serde_json::json!({ "notification_id": 7 }),
+        ] {
+            assert!(serde_json::from_value::<ApprovalAnswer>(body).is_err());
+        }
     }
 }

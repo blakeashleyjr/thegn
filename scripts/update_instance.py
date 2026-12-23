@@ -468,6 +468,7 @@ def instance(ctx: Ctx, name: str) -> dict:
         env = dev_live.dev_env(ctx.environ, paths, "info", 20, 5)
         return {"name": name, "binary": paths["bin"], "state": paths["state"], "env": env, "unset_ok": False}
     base.pop("XDG_STATE_HOME", None)
+    base.pop("THEGN_STATE_DIR", None)
     return {"name": name, "binary": ctx.stable_bin, "state": ctx.stable_state, "env": base, "unset_ok": True}
 
 
@@ -491,7 +492,7 @@ def in_own_pane(ctx: Ctx, inst: dict) -> bool:
     """True when this command runs inside a pane of the instance about to be restarted."""
     if not ctx.environ.get("THEGN_SESSION_ID"):
         return False
-    state = ctx.environ.get("XDG_STATE_HOME")
+    state = ctx.environ.get("THEGN_STATE_DIR") or ctx.environ.get("XDG_STATE_HOME")
     return Path(state) == inst["state"] if state else inst["unset_ok"]
 
 

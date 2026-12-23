@@ -280,9 +280,16 @@ fn rotate_log_if_over_checked(
         use nix::unistd::geteuid;
         use std::fs::File;
         use std::os::unix::ffi::OsStrExt;
-        let parent = path.parent().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "log path has no parent")
-        })?;
+        let parent = match path.parent() {
+            Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+            Some(parent) => parent,
+            None => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "log path has no parent",
+                ));
+            }
+        };
         let name = path.file_name().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "log path has no name")
         })?;
@@ -1400,6 +1407,17 @@ pub fn sync_parent_dir(_parent: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Spell `path` through its final normal component, dropping a trailing
+/// separator or `.` component. `Path::components` already ignores those, but
+/// the kernel resolves `link/` and `link/.` through a leaf symlink even with
+/// `O_NOFOLLOW`; path-based helpers must pass the bare leaf name instead.
+/// Trim the ignored suffix from the original path slice instead of rebuilding
+/// it with `parent().join(name)`, which on Windows reparses a drive-relative
+/// leaf such as `C:other` as a new prefix and drops the parent.
+fn path_without_trailing_separator_or_dot(path: &Path) -> PathBuf {
+    path.components().as_path().to_path_buf()
+}
+
 /// Make `path` a private (owner-only) real directory, creating it if absent.
 ///
 /// Missing components are created owner-only from the start, so a permissive
@@ -1412,8 +1430,9 @@ pub fn sync_parent_dir(_parent: &Path) -> std::io::Result<()> {
 /// [`ensure_private_dir_beneath`] when the ancestor path can be hostile or
 /// replaced concurrently.
 pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+    let inspected = path_without_trailing_separator_or_dot(path);
     let mut missing = Vec::new();
-    let mut cursor = path;
+    let mut cursor = inspected.as_path();
     loop {
         match std::fs::symlink_metadata(cursor) {
             Ok(_) => break,
@@ -1434,7 +1453,7 @@ pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
             Err(error) => return Err(error),
         }
     }
-    let meta = std::fs::symlink_metadata(path)?;
+    let meta = std::fs::symlink_metadata(&inspected)?;
     if meta.file_type().is_symlink() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1457,7 +1476,7 @@ pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
             ));
         }
     }
-    restrict_dir_to_owner(path)
+    restrict_dir_to_owner(&inspected)
 }
 
 /// A private directory held open so later operations stay anchored to the
@@ -1500,10 +1519,7 @@ impl PrivateDir {
         }
         #[cfg(not(unix))]
         {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "cannot establish owner-only directory permissions on this platform",
-            ))
+            restrict_dir_to_owner(&self.path)
         }
     }
 
@@ -2516,6 +2532,7 @@ mod private_write_fault_tests {
 /// Open an existing owner-only directory without following its leaf symlink.
 /// The leaf is pinned by the returned handle; ancestors are trusted.
 pub fn open_private_dir(path: &Path) -> std::io::Result<PrivateDir> {
+    let opened_path = path_without_trailing_separator_or_dot(path);
     #[cfg(unix)]
     {
         use nix::fcntl::{OFlag, open};
@@ -2523,7 +2540,7 @@ pub fn open_private_dir(path: &Path) -> std::io::Result<PrivateDir> {
         use nix::unistd::geteuid;
 
         let fd = open(
-            path,
+            opened_path.as_path(),
             OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::empty(),
         )
@@ -2550,7 +2567,7 @@ pub fn open_private_dir(path: &Path) -> std::io::Result<PrivateDir> {
     }
     #[cfg(not(unix))]
     {
-        let metadata = std::fs::symlink_metadata(path)?;
+        let metadata = std::fs::symlink_metadata(&opened_path)?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -2566,12 +2583,13 @@ pub fn open_private_dir(path: &Path) -> std::io::Result<PrivateDir> {
 /// Open a real directory for configured log destinations without changing or
 /// requiring private parent permissions. Child log files remain owner checked.
 pub fn open_log_dir(path: &Path) -> std::io::Result<PrivateDir> {
+    let opened_path = path_without_trailing_separator_or_dot(path);
     #[cfg(unix)]
     {
         use nix::fcntl::{OFlag, open};
         use nix::sys::stat::{Mode, SFlag, fstat};
         let fd = open(
-            path,
+            opened_path.as_path(),
             OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::empty(),
         )
@@ -2590,7 +2608,7 @@ pub fn open_log_dir(path: &Path) -> std::io::Result<PrivateDir> {
     }
     #[cfg(not(unix))]
     {
-        let metadata = std::fs::symlink_metadata(path)?;
+        let metadata = std::fs::symlink_metadata(&opened_path)?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -2791,6 +2809,7 @@ pub struct RootedDir {
 
 /// Open an existing directory without following its leaf symlink.
 pub fn open_rooted_dir(path: &Path) -> std::io::Result<RootedDir> {
+    let opened_path = path_without_trailing_separator_or_dot(path);
     #[cfg(unix)]
     {
         use nix::fcntl::{OFlag, open};
@@ -2798,7 +2817,7 @@ pub fn open_rooted_dir(path: &Path) -> std::io::Result<RootedDir> {
         use nix::unistd::geteuid;
 
         let fd = open(
-            path,
+            opened_path.as_path(),
             OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::empty(),
         )
@@ -2823,7 +2842,7 @@ pub fn open_rooted_dir(path: &Path) -> std::io::Result<RootedDir> {
     }
     #[cfg(not(unix))]
     {
-        let metadata = std::fs::symlink_metadata(path)?;
+        let metadata = std::fs::symlink_metadata(&opened_path)?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -2841,13 +2860,14 @@ pub fn open_rooted_dir(path: &Path) -> std::io::Result<RootedDir> {
 /// such as shared temporary directories; individual entries are still checked
 /// and staged relative to the held directory handle.
 pub fn open_rooted_dir_for_publication(path: &Path) -> std::io::Result<RootedDir> {
+    let opened_path = path_without_trailing_separator_or_dot(path);
     #[cfg(unix)]
     {
         use nix::fcntl::{OFlag, open};
         use nix::sys::stat::{Mode, SFlag, fstat};
 
         let fd = open(
-            path,
+            opened_path.as_path(),
             OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::empty(),
         )
@@ -2866,7 +2886,7 @@ pub fn open_rooted_dir_for_publication(path: &Path) -> std::io::Result<RootedDir
     }
     #[cfg(not(unix))]
     {
-        let metadata = std::fs::symlink_metadata(path)?;
+        let metadata = std::fs::symlink_metadata(&opened_path)?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -2921,7 +2941,7 @@ impl RootedDir {
     /// On Linux/Android the entry is opened `O_PATH | O_NOFOLLOW` (no read
     /// access, no device side effects) and stat'ed through that fd, so the
     /// answer is pinned to this directory. Other platforms fall back to a
-    /// path-based `symlink_metadata`, like the non-unix [`Self::remove_file`].
+    /// path-based `symlink_metadata`.
     pub fn metadata_nofollow(&self, name: &str) -> std::io::Result<Option<std::fs::Metadata>> {
         let name_path = single_component(name)?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -3988,17 +4008,34 @@ pub fn restore_normal_directory_mode(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn skip_directory_chmod(
+    is_dir: bool,
+    owner_uid: u32,
+    effective_uid: u32,
+    mode: u32,
+    unix_mode: u32,
+) -> bool {
+    is_dir && owner_uid == effective_uid && mode & 0o7777 == unix_mode
+}
+
 #[cfg_attr(windows, allow(unused_variables))]
 fn restrict(path: &Path, unix_mode: u32) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         // Skip a redundant chmod: concurrent writers all re-assert the same mode on
         // a shared registry root, and on macOS a chmod racing an `openat(O_CREAT)`
-        // in that directory can make the open fail spuriously with ENOENT.
+        // in that directory can make the open fail spuriously with ENOENT. Only
+        // skip our own directory: a foreign owner must still fail the chmod.
         if let Ok(meta) = std::fs::metadata(path)
-            && meta.is_dir()
-            && meta.permissions().mode() & 0o7777 == unix_mode
+            && skip_directory_chmod(
+                meta.is_dir(),
+                meta.uid(),
+                nix::unistd::geteuid().as_raw(),
+                meta.permissions().mode(),
+                unix_mode,
+            )
         {
             return Ok(());
         }
@@ -6218,6 +6255,133 @@ mod tests {
         assert_eq!(
             hard_linked_paths(vec![gone, linked.clone()], hard_link_entry_extra).unwrap(),
             vec![(linked, 1)]
+        );
+    }
+
+    #[test]
+    fn startup_log_rotation_accepts_a_bare_relative_name() {
+        let name = format!(
+            "thegn-rotate-relative-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let active = PathBuf::from(&name);
+        let rotated = PathBuf::from(format!("{name}.1"));
+        if active.exists() {
+            std::fs::remove_file(&active).unwrap();
+        }
+        if rotated.exists() {
+            std::fs::remove_file(&rotated).unwrap();
+        }
+        std::fs::write(&active, b"0123456789").unwrap();
+        restrict_to_owner(&active).unwrap();
+
+        let result = rotate_log_if_over(&active, 4);
+        let rotated_contents = std::fs::read(&rotated).ok();
+        let active_exists = active.exists();
+        if active.exists() {
+            std::fs::remove_file(&active).unwrap();
+        }
+        if rotated.exists() {
+            std::fs::remove_file(&rotated).unwrap();
+        }
+
+        assert!(result.unwrap());
+        assert!(!active_exists);
+        assert_eq!(rotated_contents.as_deref(), Some(&b"0123456789"[..]));
+    }
+
+    #[test]
+    fn ensure_private_dir_refuses_symlink_with_trailing_separator_or_dot() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = root.path().join("link");
+        create_symlink(&target, &link, true).unwrap();
+
+        for suffix in ["/", "/.", "//", "/./"] {
+            let mut text = link.as_os_str().to_os_string();
+            text.push(suffix);
+            let candidate = PathBuf::from(text);
+            assert!(
+                ensure_private_dir(&candidate).is_err(),
+                "symlink accepted with suffix {suffix:?}"
+            );
+        }
+        assert_eq!(mode_bits(&target).unwrap(), Some(0o755));
+    }
+
+    #[test]
+    fn directory_openers_refuse_symlink_with_trailing_separator_or_dot() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        restrict_dir_to_owner(&outside).unwrap();
+        let link = root.path().join("link");
+        create_symlink(&outside, &link, true).unwrap();
+        let with_suffix = |path: &Path, suffix: &str| {
+            let mut text = path.as_os_str().to_os_string();
+            text.push(suffix);
+            PathBuf::from(text)
+        };
+
+        for suffix in ["/", "/.", "//", "/./"] {
+            let candidate = with_suffix(&link, suffix);
+            assert!(
+                open_private_dir(&candidate).is_err(),
+                "open_private_dir opened symlink with suffix {suffix:?}"
+            );
+            assert!(
+                open_rooted_dir(&candidate).is_err(),
+                "open_rooted_dir opened symlink with suffix {suffix:?}"
+            );
+            assert!(
+                open_rooted_dir_for_publication(&candidate).is_err(),
+                "open_rooted_dir_for_publication opened symlink with suffix {suffix:?}"
+            );
+            assert!(
+                open_log_dir(&candidate).is_err(),
+                "open_log_dir opened symlink with suffix {suffix:?}"
+            );
+        }
+
+        let trailing_outside = with_suffix(&outside, "/");
+        assert!(open_private_dir(&trailing_outside).is_ok());
+        assert!(open_rooted_dir(&trailing_outside).is_ok());
+        assert!(open_rooted_dir_for_publication(&trailing_outside).is_ok());
+        assert!(open_log_dir(&trailing_outside).is_ok());
+        let dotted_outside = with_suffix(&outside, "/.");
+        assert!(open_rooted_dir(&dotted_outside).is_ok());
+    }
+
+    #[test]
+    fn directory_chmod_skip_requires_current_owner() {
+        assert!(skip_directory_chmod(true, 5, 5, 0o700, 0o700));
+        assert!(!skip_directory_chmod(true, 6, 5, 0o700, 0o700));
+        assert!(!skip_directory_chmod(false, 5, 5, 0o600, 0o600));
+        assert!(!skip_directory_chmod(true, 5, 5, 0o750, 0o700));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::path_without_trailing_separator_or_dot;
+    use std::path::Path;
+
+    #[test]
+    fn path_trimming_preserves_the_original_windows_spelling() {
+        assert_eq!(
+            path_without_trailing_separator_or_dot(Path::new(r"C:\safe\C:other\")),
+            Path::new(r"C:\safe\C:other")
+        );
+        assert_eq!(
+            path_without_trailing_separator_or_dot(Path::new(r"C:\safe\C:other\.")),
+            Path::new(r"C:\safe\C:other")
+        );
+        assert_eq!(
+            path_without_trailing_separator_or_dot(Path::new(r"\\?\C:\safe\C:other\")),
+            Path::new(r"\\?\C:\safe\C:other")
         );
     }
 }

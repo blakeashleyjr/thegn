@@ -69,7 +69,8 @@ macOS; absent from musl and the Linux release tarball). See [voice help](help/vo
 [release verification](voice-verification.md).
 
 `thegn api list [--json]` prints the capability catalog, and
-`thegn api coverage [--json]` prints the per-surface coverage ledger.
+`thegn api coverage [--json]` prints the per-surface coverage ledger. Its JSON
+form also includes the current counts for the API dogfooding ratchets.
 `thegn api schema` prints the control wire schema.
 `thegn api call <cap> [--params '<json-object>']` calls a nonstreaming HTTP
 capability over the control socket; `--params` is a JSON object and is optional

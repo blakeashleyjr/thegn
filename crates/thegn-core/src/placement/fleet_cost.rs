@@ -154,18 +154,13 @@ pub fn rate_for(
                 && usable(row.usd_per_hour)
         })
     };
-    if let Some(size) = size {
-        if let Some(region) = region
-            && let Some(row) = find(size, Some(region))
-        {
-            return Some(bundled_rate(row));
-        }
-        if let Some(row) = find(size, None) {
-            return Some(bundled_rate(row));
-        }
-        return None;
+    let want_size = size.unwrap_or("");
+    if let Some(region) = region
+        && let Some(row) = find(want_size, Some(region))
+    {
+        return Some(bundled_rate(row));
     }
-    find("", None).map(bundled_rate)
+    find(want_size, None).map(bundled_rate)
 }
 
 /// Cost of running at `rate` from `created_ms` to `now_ms` (0 for skew,
@@ -177,7 +172,7 @@ pub fn accrued_usd(rate_usd_per_hour: f64, created_ms: i64, now_ms: i64) -> f64 
 
 /// Start of the UTC day containing `now_ms`, in epoch ms.
 pub fn utc_day_start_ms(now_ms: i64) -> i64 {
-    now_ms - now_ms.rem_euclid(86_400_000)
+    now_ms.saturating_sub(now_ms.rem_euclid(86_400_000))
 }
 
 /// Start of the UTC month containing `now_ms`, in epoch ms.
@@ -430,6 +425,9 @@ pub fn is_stopped_state(state: Option<&str>) -> bool {
                 | "failed"
                 | "aborted"
                 | "suspended"
+                | "suspend"
+                | "paused"
+                | "errored"
                 | "destroyed"
                 | "destroying"
                 | "off"
@@ -845,6 +843,35 @@ mod tests {
     }
 
     #[test]
+    fn region_specific_flat_rate_applies_when_size_is_absent() {
+        let bundled_rows = &[
+            PriceRow {
+                provider: "p",
+                size: "",
+                region: None,
+                usd_per_hour: 0.5,
+                source: "x",
+            },
+            PriceRow {
+                provider: "p",
+                size: "",
+                region: Some("r"),
+                usd_per_hour: 0.75,
+                source: "x",
+            },
+        ];
+        let none = BTreeMap::new();
+        assert_eq!(
+            rate_for(bundled_rows, &none, "p", None, Some("r")),
+            bundled(0.75)
+        );
+        assert_eq!(
+            rate_for(bundled_rows, &none, "p", None, Some("other")),
+            bundled(0.5)
+        );
+    }
+
+    #[test]
     fn unusable_rates_are_unpriced() {
         let bad: BTreeMap<String, f64> =
             [("q".to_string(), -1.0), ("q:s".to_string(), f64::INFINITY)]
@@ -1035,6 +1062,14 @@ mod tests {
         assert_eq!(utc_day_start_ms(now), ms("2026-11-15T00:00:00Z"));
         assert_eq!(utc_month_start_ms(now), ms("2026-11-01T00:00:00Z"));
         assert_eq!(utc_month_start_ms(i64::MAX), utc_day_start_ms(i64::MAX));
+    }
+
+    #[test]
+    fn extreme_negative_timestamps_do_not_overflow_day_or_month_start() {
+        assert_eq!(utc_day_start_ms(i64::MIN), i64::MIN);
+        assert_eq!(utc_month_start_ms(i64::MIN), i64::MIN);
+        assert!(close(today_usd(1.0, None, i64::MIN), 0.0));
+        assert!(close(month_to_date_usd(1.0, None, i64::MIN), 0.0));
     }
 
     #[test]
@@ -1281,11 +1316,35 @@ mod tests {
     fn stopped_states() {
         assert!(is_stopped_state(Some(" Stopped ")));
         assert!(is_stopped_state(Some("suspended")));
+        assert!(is_stopped_state(Some("suspend")));
+        assert!(is_stopped_state(Some("paused")));
+        assert!(is_stopped_state(Some("errored")));
         assert!(is_stopped_state(Some("warm")));
         assert!(is_stopped_state(Some("COLD")));
         assert!(!is_stopped_state(Some("started")));
         assert!(!is_stopped_state(None));
         assert!(!is_stopped_state(Some("stopping")));
+    }
+
+    #[test]
+    fn machine0_paused_suspend_and_errored_vms_do_not_burn() {
+        let overrides: BTreeMap<String, f64> =
+            [("machine0".to_string(), 0.5)].into_iter().collect();
+        let view = FleetView {
+            rows: ["paused", "suspend", "errored"]
+                .into_iter()
+                .map(|state| FleetRow {
+                    provider: "machine0".into(),
+                    id: state.into(),
+                    size: Some("small".into()),
+                    state: Some(state.into()),
+                    ..FleetRow::default()
+                })
+                .collect(),
+            ..FleetView::default()
+        };
+        let cost = fleet_cost(&view, BUNDLED_PRICES, &overrides, 3_600_000);
+        assert!(close(cost.total_hourly, 0.0), "{}", cost.total_hourly);
     }
 
     /// Vercel reports an ended sandbox as `failed` or `aborted` (the provider

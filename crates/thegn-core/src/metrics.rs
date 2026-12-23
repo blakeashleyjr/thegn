@@ -118,7 +118,9 @@ fn parse_labels(s: &str) -> Option<BTreeMap<String, String>> {
             return None;
         }
         let (value, consumed) = parse_quoted(&rest[1..])?;
-        labels.insert(key.to_string(), value);
+        if labels.insert(key.to_string(), value).is_some() {
+            return None;
+        }
         rest = rest[1 + consumed..].trim_start();
         if rest.is_empty() {
             break;
@@ -332,6 +334,8 @@ go_goroutines 42
         assert!(parse_metrics("m{a=\"1\" b=\"2\"} 5\n").is_empty());
         // Unterminated quoted value (parse_quoted returns None).
         assert!(parse_metrics("m{a=\"unterminated} 5\n").is_empty());
+        // Duplicate label names are invalid in a Prometheus label set.
+        assert!(parse_metrics("m{a=\"1\",a=\"2\"} 5\n").is_empty());
     }
 
     #[test]

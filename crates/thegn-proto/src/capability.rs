@@ -104,8 +104,10 @@ impl SurfaceSet {
     }
 }
 
-/// Stable external id: `<domain>.<action>`, snake_case, never renamed (a
-/// rename is a deprecation + a new row).
+/// Stable external id: `<plural-resource>.<verb>`, snake_case, with the verb
+/// from a closed set (see the capability-catalog spec; enforced by the
+/// catalog grammar test), never renamed (a rename is a deprecation + a new
+/// row).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(transparent)]
 pub struct CapId(pub &'static str);
@@ -868,6 +870,12 @@ pub const CATALOG: &[HostCapability] = &[
     .restricted(
         SurfaceSet::of(&[Surface::Http, Surface::Cli]),
         "the phone's answer to an approval: never an agent door (the Lead is refused in lead_confine)",
+    ),
+    cap(
+        "approvals.answer",
+        Verb::ApprovalsAnswer,
+        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
+        "Answer a pending approval from a paired device (device only; never MCP or plugin)",
     ),
     // b155 (6f): the operator's kill switch. Admin, HTTP + CLI only.
     cap(
@@ -2572,6 +2580,297 @@ mod tests {
         assert_eq!(CapId("sessions.list").tool_name(), "sessions_list");
     }
 
+    /// The closed verb vocabulary of the id grammar
+    /// `<plural-resource>.<verb>`: the CRUD verbs every resource may use.
+    const GRAMMAR_CRUD_VERBS: &[&str] = &["list", "get", "create", "update", "delete"];
+
+    /// Named domain verbs: actions that are not CRUD on the resource but are
+    /// the resource's own vocabulary. Growing this list is a design decision
+    /// (review the spec's grammar requirement), not a way to excuse an id.
+    const GRAMMAR_DOMAIN_VERBS: &[&str] = &[
+        "attach",
+        "detach",
+        "input",
+        "run",
+        "invoke",
+        "subscribe",
+        "search",
+        "cancel",
+    ];
+
+    /// Reviewed plural resource names for `<plural-resource>.<verb>`. Add a
+    /// resource here only when its name is grammatically plural; a trailing
+    /// `s` alone is not enough (`status`, `process`, and `address` are singular).
+    /// Growing this vocabulary is a deliberate grammar change documented in
+    /// `openspec/specs/capability-catalog/spec.md`.
+    const GRAMMAR_PLURAL_RESOURCES: &[&str] = &[
+        "actions",
+        "agents",
+        "approvals",
+        "automations",
+        "bindings",
+        "connections",
+        "containers",
+        "dispatches",
+        "events",
+        "folders",
+        "forwards",
+        "issues",
+        "leases",
+        "notifications",
+        "pairings",
+        "plugins",
+        "producers",
+        "sessions",
+        "shares",
+        "tools",
+        "views",
+        "workers",
+        "workspaces",
+        "worktrees",
+        "zones",
+    ];
+
+    /// Catalog ids that predate the grammar. Shrink-only: a new id outside
+    /// the grammar fails `capability_ids_follow_the_grammar`, and an entry
+    /// that no longer names a violating catalog row fails it too, so the
+    /// list can only get shorter. Never add to it — rename via a deprecated
+    /// alias row plus a new grammatical id instead.
+    const GRAMMAR_VIOLATORS_ALLOWLIST: &[&str] = &[
+        "agent.dispatch",
+        "agent.list",
+        "agent.sessions",
+        "approvals.redeem",
+        "approvals.request",
+        "approvals.resolve",
+        "auth.ws_ticket",
+        "automations.enable",
+        "automations.halt",
+        "automations.pause",
+        "automations.put",
+        "automations.resume",
+        "automations.rm",
+        "automations.runs",
+        "automations.test",
+        "autopilot.status",
+        "bindings.set",
+        "calendar.clocks",
+        "calendar.events",
+        "ci.cancel",
+        "ci.logs",
+        "ci.rerun",
+        "ci.runs",
+        "ci.trigger",
+        "connections.act",
+        "containers.control",
+        "containers.prune",
+        "daemon.shutdown",
+        "dispatches.note",
+        "dispatches.put",
+        "dispatches.report",
+        "dispatches.set_status",
+        "dispatches.status",
+        "dispatches.verify",
+        "dispatches.wait",
+        "doctor.bundle",
+        "editor.open",
+        "env.status",
+        "fleet.list",
+        "folders.assign",
+        "forwards.add",
+        "forwards.remove",
+        "git.commit",
+        "git.diff",
+        "git.discard",
+        "git.stage",
+        "git.stage_lines",
+        "git.status",
+        "git.sync",
+        "git.unstage",
+        "hello",
+        "host.discover",
+        "info.get",
+        "issues.comment",
+        "launch.catalog",
+        "launch.open",
+        "launch.preset",
+        "mcp_proxy.profile_env",
+        "mcp_proxy.reload",
+        "mcp_proxy.status",
+        "me",
+        "merge.add",
+        "merge.clear",
+        "merge.drain",
+        "merge.list",
+        "model_proxy.start",
+        "model_proxy.stats",
+        "model_proxy.status",
+        "model_proxy.stop",
+        "notifications.ack",
+        "notify.mark_all_read",
+        "notify.mark_read",
+        "notify.push",
+        "overview.get",
+        "pairings.approve",
+        "pairings.issue",
+        "pairings.revoke",
+        "placement.inspect",
+        "plugins.status",
+        "pool.target_adjust",
+        "pr.status",
+        "pr_queue.add",
+        "pr_queue.list",
+        "pr_queue.refresh",
+        "preview.fetch",
+        "producers.status",
+        "program.assign",
+        "program.create",
+        "program.list",
+        "program.new_feature",
+        "program.rename",
+        "program.rm",
+        "project.assign",
+        "project.create",
+        "project.list",
+        "project.new_feature",
+        "project.rename",
+        "project.rm",
+        "search.query",
+        "search.replace",
+        "secret.audit",
+        "secret.list",
+        "secret.migrate",
+        "secret.rm",
+        "secret.set",
+        "secret.ssh.rotate",
+        "semantic.blast_radius",
+        "semantic.map",
+        "session.apply_layout",
+        "session.model",
+        "session.subscribe_layout",
+        "sessions.fork",
+        "sessions.kill",
+        "sessions.layout",
+        "sessions.layout_update",
+        "sessions.migrate",
+        "sessions.open",
+        "sessions.record",
+        "sessions.resize",
+        "sessions.snapshot",
+        "sessions.split",
+        "sessions.wait",
+        "shares.start",
+        "shares.stop",
+        "sidebar.reorder",
+        "skills.seed",
+        "workers.approve",
+        "workers.collect",
+        "workers.interrupt",
+        "workers.send",
+        "workers.spawn",
+        "workers.status",
+        "workers.transcript",
+        "workspaces.add",
+        "workspaces.remove",
+        "worktrees.open",
+        "worktrees.remove",
+        "worktrees.rename",
+        "worktrees.sandbox_profile",
+        "worktrees.sandbox_profile_set",
+        "zones.assign",
+    ];
+
+    /// Why `id` does not match `<plural-resource>.<verb>`, if it does not.
+    fn grammar_violation(id: &str) -> Option<String> {
+        let Some((resource, verb)) = id.split_once('.') else {
+            return Some("has no `.` separating resource and verb".into());
+        };
+        if verb.contains('.') {
+            return Some("has more than one `.`".into());
+        }
+        let snake = |s: &str| {
+            !s.is_empty()
+                && !s.starts_with('_')
+                && !s.ends_with('_')
+                && !s.contains("__")
+                && s.chars().all(|ch| ch.is_ascii_lowercase() || ch == '_')
+        };
+        if !snake(resource) || !snake(verb) {
+            return Some("resource and verb must be snake_case".into());
+        }
+        if !GRAMMAR_PLURAL_RESOURCES.contains(&resource) {
+            return Some(format!("resource `{resource}` is not plural"));
+        }
+        if !GRAMMAR_CRUD_VERBS.contains(&verb) && !GRAMMAR_DOMAIN_VERBS.contains(&verb) {
+            return Some(format!("verb `{verb}` is not in the closed verb set"));
+        }
+        None
+    }
+
+    #[test]
+    fn grammar_accepts_and_rejects_as_specified() {
+        for ok in [
+            "sessions.list",
+            "agents.get",
+            "sessions.attach",
+            "actions.invoke",
+            "views.subscribe",
+            "work_items.get",
+        ] {
+            assert_eq!(grammar_violation(ok), None, "{ok}");
+        }
+        for bad in [
+            "me",
+            "hello",
+            "session.model",
+            "sessions.kill",
+            "automations.rm",
+            "secrets.ssh.rotate",
+            "sessions.layout_update",
+            "Sessions.list",
+            "_sessions.list",
+            "status.get",
+            "process.list",
+            "address.create",
+            "session.list",
+        ] {
+            assert!(grammar_violation(bad).is_some(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn capability_ids_follow_the_grammar() {
+        let allow: BTreeSet<&str> = GRAMMAR_VIOLATORS_ALLOWLIST.iter().copied().collect();
+        assert_eq!(
+            allow.len(),
+            GRAMMAR_VIOLATORS_ALLOWLIST.len(),
+            "duplicate entry in GRAMMAR_VIOLATORS_ALLOWLIST"
+        );
+        let mut new_violations = Vec::new();
+        let mut violators = BTreeSet::new();
+        for c in CATALOG {
+            if let Some(why) = grammar_violation(c.id.0) {
+                violators.insert(c.id.0);
+                if !allow.contains(c.id.0) {
+                    new_violations.push(format!("{}: {why}", c.id));
+                }
+            }
+        }
+        assert!(
+            new_violations.is_empty(),
+            "capability ids must be `<plural-resource>.<verb>` with a verb from the closed \
+             set (see openspec/specs/capability-catalog/spec.md); the allowlist is \
+             shrink-only:\n  {}",
+            new_violations.join("\n  ")
+        );
+        let stale: Vec<&str> = allow.difference(&violators).copied().collect();
+        assert!(
+            stale.is_empty(),
+            "GRAMMAR_VIOLATORS_ALLOWLIST entries no longer name a violating catalog id; \
+             remove them: {stale:?}"
+        );
+    }
+
     #[test]
     fn restricted_rows_state_a_reason() {
         for c in CATALOG {
@@ -2890,6 +3189,7 @@ mod tests {
         use crate::control::{Scope, required_scope};
         for (cap, scope) in [
             ("approvals.redeem", Scope::Write),
+            ("approvals.answer", Scope::Write),
             ("automations.halt", Scope::Admin),
             ("mcp_proxy.profile_env", Scope::Read),
         ] {

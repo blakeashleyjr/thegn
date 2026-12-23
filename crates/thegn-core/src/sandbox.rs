@@ -1131,7 +1131,7 @@ fn bwrap_bind_dest(
     // `$PWD` and `$HOME` name the alias).
     let Some(root) = roots
         .iter()
-        .filter(|root| dest.starts_with(root))
+        .filter(|root| root.as_path() != dest && dest.starts_with(root.as_path()))
         .max_by_key(|root| root.components().count())
     else {
         return DestFix::Keep;
@@ -1152,8 +1152,9 @@ fn bwrap_bind_dest(
 /// Apply [`bwrap_bind_dest`] to every bind of a local bwrap/systemd view,
 /// dropping (never rewriting) a bind whose destination is symlinked under a
 /// visible root. The visible roots for one mount are every OTHER mount's
-/// destination, plus the bwrap substrate (bwrap) or the host root (systemd,
-/// which sees the host fs).
+/// destination that strictly contains it (a duplicate destination is not a
+/// root for itself), plus the bwrap substrate (bwrap) or the host root
+/// (systemd, which sees the host fs).
 fn fix_bind_dests(view: &mut SandboxSpec, resolve: &dyn Fn(&std::path::Path) -> Option<PathBuf>) {
     let base: Vec<PathBuf> = match view.backend.profile().family {
         BackendFamily::Systemd => vec![PathBuf::from("/")],
@@ -1617,9 +1618,9 @@ pub enum HostnameRulesPolicy {
     Refuse,
 }
 
-/// SD-3 (THE-799, owner decision O14 still open): hostname lists warn as
-/// unenforced and the launch proceeds. Flip to `Refuse` for the audit design;
-/// one line.
+/// SD-3 (THE-799, owner decision O14): hostname lists warn as unenforced and
+/// the launch proceeds, until the WS04 egress allowlist exists. Flip to
+/// `Refuse` for the fail-closed design; one line.
 pub const HOSTNAME_RULES: HostnameRulesPolicy = HostnameRulesPolicy::WarnUnenforced;
 
 /// Whether a placement lowers `network_allow`/`network_block` to a provider
@@ -6324,14 +6325,23 @@ fn backend_enter_argv_guarded_with_env(
                 ) {
                     let dir = state_home.join("thegn/sandbox-env");
                     let guard = SecretEnvFile::adopt(dir, envfile);
-                    v.extend([
-                        "-p".into(),
-                        format!("EnvironmentFile={}", guard.path().display()),
-                    ]);
+                    let envfile_prop = systemd_unit_path(guard.path()).ok_or_else(|| {
+                        refusal(
+                            spec,
+                            RefusalClass::SystemdMountPath,
+                            Some(guard.path().display().to_string()),
+                            "the systemd secret env file path cannot be expressed in an EnvironmentFile property (it contains $, %, ;, a control character, or is not UTF-8); refusing to launch rather than leave the secret file behind".into(),
+                        )
+                    })?;
                     match util::which_path("rm")
                         .and_then(|rm| systemd_env_cleanup_prop(&rm, guard.path()))
                     {
-                        Some(property) => v.extend(["-p".into(), property]),
+                        Some(property) => v.extend([
+                            "-p".into(),
+                            format!("EnvironmentFile={envfile_prop}"),
+                            "-p".into(),
+                            property,
+                        ]),
                         None => {
                             return Err(refusal(
                                 spec,
@@ -6553,10 +6563,21 @@ enum EnvFileSyntax {
     Systemd,
 }
 
-/// One env-file record, or `None` when the value cannot be carried: neither
-/// syntax can express a `\n` or `\r` (the remainder would become a new record).
+/// Whether a secret name can be written as an env-file record key without
+/// splitting or forging a record in either syntax.
+fn env_file_key_safe(key: &str) -> bool {
+    !key.is_empty()
+        && !key.starts_with(['#', ';'])
+        && !key
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '=')
+}
+
+/// One env-file record, or `None` when the name or value cannot be carried:
+/// neither syntax can express a control character, a whitespace or `=` in a
+/// key, or a `\n` / `\r` in a value (the remainder would become a new record).
 fn env_file_record(syntax: EnvFileSyntax, key: &str, value: &str) -> Option<String> {
-    if value.contains(['\n', '\r']) {
+    if !env_file_key_safe(key) || value.contains(['\n', '\r']) {
         return None;
     }
     Some(match syntax {
@@ -6574,23 +6595,24 @@ fn env_file_record(syntax: EnvFileSyntax, key: &str, value: &str) -> Option<Stri
     })
 }
 
-/// Split off host-sourced secrets whose values no env-file can carry (a `\n`
-/// or `\r` would split into a second record), warning with keys only. The
-/// returned keys are omitted from the pane rather than delivered mangled.
+/// Split off host-sourced secrets whose names or values no env-file can carry
+/// (a line break or record-breaking name would split or forge a record),
+/// warning with keys only. The returned keys are omitted from the pane rather
+/// than delivered mangled.
 fn split_env_file_unsafe_secrets<'a>(
     name: &str,
     secret: EnvPairs<'a>,
 ) -> (EnvPairs<'a>, Vec<String>) {
     let (unsafe_pairs, safe): (EnvPairs<'a>, EnvPairs<'a>) = secret
         .into_iter()
-        .partition(|(_, value)| value.contains(['\n', '\r']));
+        .partition(|(key, value)| !env_file_key_safe(key) || value.contains(['\n', '\r']));
     let keys: Vec<String> = unsafe_pairs.iter().map(|(k, _)| k.to_string()).collect();
     if !keys.is_empty() {
         tracing::warn!(
             target: "thegn::sandbox",
             name = %name,
             keys = %secret_keys(&unsafe_pairs),
-            "host-sourced secret values containing a line break cannot be carried in an env-file; omitting them"
+            "host-sourced secret names or values that cannot be carried in an env-file are omitted"
         );
     }
     (safe, keys)
@@ -6675,30 +6697,44 @@ fn tighten_owned_state_dir(_path: &std::path::Path) {
     }
 }
 
-fn systemd_env_cleanup_prop(rm: &str, path: &std::path::Path) -> Option<String> {
-    if !std::path::Path::new(rm).is_absolute() || !path.is_absolute() {
+/// A path encoded for a systemd unit property value (`EnvironmentFile=`,
+/// `ExecStopPost=`): unquoted when it is plain, otherwise double-quoted with
+/// `\` and `"` escaped. `None` for a relative or non-UTF-8 path, a control
+/// character, or systemd expansion/separator syntax (`$`, `%`, `;`).
+fn systemd_unit_path(path: &std::path::Path) -> Option<String> {
+    if !path.is_absolute() {
         return None;
     }
     let path = path.to_str()?;
-    let rm_is_plain = rm
+    if path
         .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '+' | '-'));
-    if !rm_is_plain
-        || path
-            .chars()
-            .any(|ch| ch.is_control() || matches!(ch, '$' | '%' | ';'))
+        .any(|ch| ch.is_control() || matches!(ch, '$' | '%' | ';'))
     {
         return None;
     }
     let path_is_plain = path
         .chars()
         .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '+' | '-'));
-    if path_is_plain {
-        Some(format!("ExecStopPost=-+{rm} -f -- {path}"))
+    Some(if path_is_plain {
+        path.to_string()
     } else {
         let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
-        Some(format!("ExecStopPost=-+{rm} -f -- \"{escaped}\""))
+        format!("\"{escaped}\"")
+    })
+}
+
+fn systemd_env_cleanup_prop(rm: &str, path: &std::path::Path) -> Option<String> {
+    if !std::path::Path::new(rm).is_absolute() {
+        return None;
     }
+    let rm_is_plain = rm
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '+' | '-'));
+    if !rm_is_plain {
+        return None;
+    }
+    let path = systemd_unit_path(path)?;
+    Some(format!("ExecStopPost=-+{rm} -f -- {path}"))
 }
 
 /// Remove secret env-file residue older than this bound. A crash can therefore
@@ -7630,9 +7666,10 @@ pub(crate) fn cpu_limit_for(backend: Backend, cpus: &str) -> String {
 /// connection flag when `[sandbox] oci_host` is set (drives a remote daemon
 /// instead of SSH-wrapping the whole argv). podman takes `--url <ssh://…>` (or
 /// `--connection <name>` for a configured connection); docker takes `-H <host>`.
-/// Falls back to the plain [`backend_prefix`] for the local daemon or a non-OCI
-/// backend. Used by every container lifecycle/exec call so create, inspect, exec
-/// and teardown all target the same daemon.
+/// Falls back to the plain [`backend_prefix`] for the local daemon, a non-OCI
+/// backend, or an engine with no podman/docker connection option (Apple,
+/// reserved kinds). Used by every container lifecycle/exec call so create,
+/// inspect, exec and teardown all target the same daemon.
 pub(crate) fn oci_prefix(spec: &SandboxSpec) -> Vec<String> {
     oci_prefix_for(spec.backend, spec.oci_host.as_deref())
 }
@@ -7645,7 +7682,10 @@ pub(crate) fn oci_prefix_for(backend: Backend, oci_host: Option<&str>) -> Vec<St
     let Some(host) = oci_host.map(str::trim).filter(|h| !h.is_empty()) else {
         return v;
     };
-    if !backend.is_oci() {
+    if !matches!(
+        backend,
+        Backend::Podman | Backend::PodmanRootful | Backend::Docker
+    ) {
         return v;
     }
     // Insert the global connection flag right after the binary (before the

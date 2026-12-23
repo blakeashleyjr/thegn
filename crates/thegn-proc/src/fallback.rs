@@ -572,6 +572,16 @@ struct ReaderCompletion {
     stderr_failed: bool,
 }
 
+impl ReaderCompletion {
+    /// Record that `which` ended without EOF: a read error, or no reader thread to read it.
+    fn mark_failed(&mut self, which: Which) {
+        match which {
+            Which::Stdout => self.stdout_failed = true,
+            Which::Stderr => self.stderr_failed = true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DrainOutcome {
     limit: Option<Which>,
@@ -625,22 +635,50 @@ fn reader<R: Read + Send + 'static>(
     }
 }
 
+/// Start a reader thread for `pipe` through `spawn`. Returns `false` when a pipe was given but no
+/// reader thread could be created: the pipe is dropped (closed) and no `Eof` or `ReadError` will
+/// ever arrive for `which`, so the caller must record the stream as failed.
 fn start_reader<R: Read + Send + 'static>(
     pipe: Option<R>,
     which: Which,
     tx: &SyncSender<Message>,
     sink: &Arc<AtomicBool>,
-) {
-    if let Some(pipe) = pipe {
-        let sender = tx.clone();
-        let sink = Arc::clone(sink);
-        let result = thread::Builder::new()
-            .name("thegn-proc-read".to_owned())
-            .spawn(move || reader(pipe, which, sender, sink));
-        if let Err(_spawn_error) = result {
-            // The pipe closes when its owner is dropped; no reader was created.
-        }
+    spawn: &mut dyn FnMut(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+) -> bool {
+    let Some(pipe) = pipe else {
+        return true;
+    };
+    let sender = tx.clone();
+    let sink = Arc::clone(sink);
+    spawn(Box::new(move || reader(pipe, which, sender, sink))).is_ok()
+}
+
+/// Start the stdout and stderr readers, marking a stream whose reader could not be spawned as
+/// failed so stream completion does not wait for a message that can never come.
+fn start_readers<O, E>(
+    stdout: Option<O>,
+    stderr: Option<E>,
+    tx: &SyncSender<Message>,
+    sink: &Arc<AtomicBool>,
+    completion: &mut ReaderCompletion,
+    spawn: &mut dyn FnMut(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+) where
+    O: Read + Send + 'static,
+    E: Read + Send + 'static,
+{
+    if !start_reader(stdout, Which::Stdout, tx, sink, spawn) {
+        completion.mark_failed(Which::Stdout);
     }
+    if !start_reader(stderr, Which::Stderr, tx, sink, spawn) {
+        completion.mark_failed(Which::Stderr);
+    }
+}
+
+fn spawn_reader_thread(work: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    thread::Builder::new()
+        .name("thegn-proc-read".to_owned())
+        .spawn(work)
+        .map(drop)
 }
 
 fn append(capture: &mut Capture, stream: Stream, bytes: &[u8]) -> bool {
@@ -1065,17 +1103,14 @@ fn run_inner(
     let (tx, rx) = mpsc::sync_channel(DRAIN_BATCH);
     let sink = Arc::new(AtomicBool::new(false));
     let mut child = Some(child);
-    start_reader(
+    let mut completion = ReaderCompletion::default();
+    start_readers(
         child.as_mut().and_then(|child| child.stdout.take()),
-        Which::Stdout,
-        &tx,
-        &sink,
-    );
-    start_reader(
         child.as_mut().and_then(|child| child.stderr.take()),
-        Which::Stderr,
         &tx,
         &sink,
+        &mut completion,
+        &mut spawn_reader_thread,
     );
     let start = Instant::now();
     let mut run = Run {
@@ -1088,7 +1123,6 @@ fn run_inner(
         containment: active_containment(),
         idle_expired: false,
     };
-    let mut completion = ReaderCompletion::default();
     let mut status = None;
     let mut leader_exit_at: Option<Instant> = None;
     let mut terminate_remaining = false;
@@ -2523,6 +2557,69 @@ mod tests {
         assert_eq!(outcome.limit, None);
         assert!(outcome.drained);
         assert!(streams_done(&run, &completion, &limits));
+    }
+
+    #[test]
+    fn reader_spawn_failure_marks_the_stream_failed() {
+        let limits = Limits {
+            stdout: Stream::Tail { cap: 8 },
+            stderr: Stream::Tail { cap: 8 },
+            ..Limits::silent(Duration::from_secs(1))
+        };
+        let run = Run {
+            end: End::LeaderExited,
+            group: GroupState::Drained,
+            leader: Leader::NotSpawned,
+            leader_exited_first: false,
+            stdout: Capture::default(),
+            stderr: Capture::default(),
+            containment: Containment::DirectChildOnly,
+            idle_expired: false,
+        };
+        let (tx, rx) = mpsc::sync_channel(4);
+        let sink = Arc::new(AtomicBool::new(false));
+        let mut completion = ReaderCompletion::default();
+        // No reader thread can be created for either stream.
+        let mut spawn = |_work: Box<dyn FnOnce() + Send>| -> io::Result<()> {
+            Err(io::Error::other("no threads"))
+        };
+        start_readers(
+            Some(io::empty()),
+            Some(io::empty()),
+            &tx,
+            &sink,
+            &mut completion,
+            &mut spawn,
+        );
+
+        assert!(completion.stdout_failed);
+        assert!(completion.stderr_failed);
+        assert!(!run.stdout.eof && !run.stderr.eof);
+        assert!(
+            rx.try_recv().is_err(),
+            "no reader ran, so no message was sent"
+        );
+        assert!(
+            streams_done(&run, &completion, &limits),
+            "a stream without a reader must not hold the run open until the timeout"
+        );
+
+        // A reader that does start leaves completion to its own Eof or ReadError message.
+        let mut completion = ReaderCompletion::default();
+        let mut spawn = |work: Box<dyn FnOnce() + Send>| -> io::Result<()> {
+            work();
+            Ok(())
+        };
+        start_readers(
+            Some(io::empty()),
+            None::<io::Empty>,
+            &tx,
+            &sink,
+            &mut completion,
+            &mut spawn,
+        );
+        assert!(!completion.stdout_failed && !completion.stderr_failed);
+        assert!(matches!(rx.try_recv(), Ok(Message::Eof(Which::Stdout))));
     }
 
     #[test]

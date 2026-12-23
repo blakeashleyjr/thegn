@@ -139,6 +139,7 @@ fn rule(verb: Verb) -> DeviceRule {
         | Verb::AutomationsPause
         | Verb::AutomationsResume
         | Verb::ApprovalsRedeem
+        | Verb::ApprovalsAnswer
         | Verb::AutomationsHalt
         | Verb::McpProxyProfileEnv
         | Verb::ProducersStatus
@@ -211,6 +212,9 @@ pub const PHONE_CAPABILITIES: &[&str] = &[
     "sessions.input",
 ];
 
+/// Additional capability ids for phone approval access.
+pub const PHONE_APPROVAL_CAPABILITIES: &[&str] = &["approvals.list", "approvals.answer"];
+
 /// A device's explicit capability, worktree, and input policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -246,6 +250,14 @@ impl DevicePolicy {
     /// Return whether this policy includes the canonical capability for `verb`.
     pub fn allows(&self, verb: Verb) -> bool {
         for_verb(verb).is_some_and(|capability| self.capabilities.contains(capability.id.as_str()))
+    }
+
+    /// Add approval listing and device answering to this phone policy.
+    #[must_use]
+    pub fn with_approvals(mut self) -> Self {
+        self.capabilities
+            .extend(PHONE_APPROVAL_CAPABILITIES.iter().map(|id| (*id).to_owned()));
+        self
     }
 
     /// Serialize this policy as compact JSON.
@@ -661,6 +673,37 @@ mod tests {
             r#"{"capabilities":[],"worktrees":[],"max_input_bytes":0,"input_agent_panes_only":false,"extra":true}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn with_approvals_adds_list_and_answer_only() {
+        let policy = DevicePolicy::phone_default(["/work"]).with_approvals();
+        assert_eq!(policy.capabilities.len(), 8);
+        assert!(policy.capabilities.contains("approvals.list"));
+        assert!(policy.capabilities.contains("approvals.answer"));
+        assert!(!policy.capabilities.contains("approvals.redeem"));
+        assert!(!policy.capabilities.contains("approvals.resolve"));
+        for id in &policy.capabilities {
+            assert!(crate::capability::lookup(id).is_some(), "{id}");
+        }
+    }
+
+    #[test]
+    fn answer_outside_allowlist_is_refused_by_check_target() {
+        let policy = DevicePolicy::phone_default(["/work"]).with_approvals();
+        let facts = |worktree| TargetFacts {
+            verb: Verb::ApprovalsAnswer,
+            worktree,
+            is_agent_pane: false,
+            wait_uses_regex: false,
+        };
+        assert_eq!(
+            check_target(&policy, &facts(Some("/other"))),
+            Err(DeviceRefusal::WorktreeNotAllowed {
+                verb: Verb::ApprovalsAnswer
+            })
+        );
+        assert_eq!(check_target(&policy, &facts(Some("/work/"))), Ok(()));
     }
 
     #[test]

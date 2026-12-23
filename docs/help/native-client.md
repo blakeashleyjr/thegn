@@ -48,9 +48,22 @@ over SSH, then run `thegn --connect http://127.0.0.1:5380`. The origin may also
 come from `THEGN_CONNECT`. Supply a scoped bearer token through
 `THEGN_CONNECT_TOKEN` or `THEGN_CONNECT_TOKEN_FILE`; the token file is resolved
 through the protected secret-file reader. The command-line origin takes
-precedence over `THEGN_CONNECT`. A remote authentication or connection failure
-is shown in the status bar, and the UI does not start or attach to a local
-service as a fallback. Mint a token with the scopes needed by the UI, for
+precedence over `THEGN_CONNECT`, which takes precedence over the older
+`THEGN_CONTROL_ADDR` and `THEGN_CONTROL_TOKEN` pair (still accepted as an
+alias for a `host:port` origin). A malformed origin or a missing token stops
+thegn before the UI opens. A remote authentication or connection failure is
+shown in the status bar, and the UI does not start or attach to a local
+service as a fallback. Panes and the status bar both use the selected daemon.
+
+To connect to a direct Iroh peer saved with
+`thegn pair direct redeem NAME`, run `thegn --connect peer:NAME` (or set
+`THEGN_CONNECT=peer:NAME`). The peer's address and token come from the saved
+profile, not from `THEGN_CONNECT_TOKEN`. A profile whose token reference is an
+`env:` reference is refused; re-pair to store the token in the keyring or a
+protected file. `peer:` needs a build with the Iroh transport. If the remote
+service is too old to offer the views the UI needs (`views.v1`,
+`sidebar.v1`), the status bar names the missing feature and the thegn version
+the server needs. Mint a token with the scopes needed by the UI, for
 example `thegn pair new --scope read,write`, and revoke it with
 `thegn pair revoke ID` when it is no longer needed.
 
@@ -64,6 +77,19 @@ the resulting `gui/web/dist` directory in your config:
 [serve]
 browser_bundle_dir = "/absolute/path/to/thegn/gui/web/dist"
 ```
+
+The server container image already ships the bundle (`nix build .#thegn-web`)
+and serves it whenever `[serve].browser_bundle_dir` is empty, so no manual build
+is needed there. Set `browser_bundle_dir` (or `THEGN_SERVE_BROWSER_BUNDLE_DIR`,
+which wins over the file) to serve your own bundle instead, or set it to `off`
+to serve no browser assets at all. An invalid path refuses startup.
+
+When the bundle is served, the `/pair#t=CODE` link that `thegn pair new`
+prints opens the browser client directly: the redeem page forwards the unspent
+code to `/#pair=CODE` on the same origin, and the client redeems it there.
+Without a bundle (or with `browser_bundle_dir = "off"`) the redeem page stays
+and shows the access token for you to copy. Add `&manual=1` to the fragment to
+get the token page even when a bundle is served.
 
 Start `thegn serve` on the machine with the daemon and open
 `http://127.0.0.1:5380/#pair=CODE`, replacing `CODE` with the still-unredeemed

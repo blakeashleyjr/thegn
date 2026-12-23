@@ -262,14 +262,19 @@
         # crates are C-dep-free leaves, so `cargo check --target` typechecks the
         # per-OS code (sysinfo/battery; MPRIS/SMTC/mpv/AppleScript players) on
         # this Linux box without a cross C toolchain (check never links). The
-        # `windows` crate cross-checks fine on -gnu — no -msvc target needed.
+        # `windows` crate cross-checks fine on -gnu. MSVC rust-std is also for
+        # `just gui-ci`'s compile-only Windows check.
         # This is the cross-platform regression gate.
         # wasm32 is for `just check-wasm`: the crates shared with the graphical
         # client (thegn-proto, …) must typecheck for a browser.
+        # aarch64-linux-android is for `just check-android`: a check only, so
+        # no NDK is needed (the checked crates are C-free).
         targets = [
           "aarch64-apple-darwin"
           "x86_64-pc-windows-gnu"
+          "x86_64-pc-windows-msvc"
           "wasm32-unknown-unknown"
+          "aarch64-linux-android"
         ];
       };
       # Trimmed Linux-only toolchain for the `sprite-full` devShell. Same stable
@@ -297,8 +302,9 @@
       spriteRustToolchain = pkgs.rust-bin.stable.latest.minimal.override {
         extensions = ["clippy" "rustfmt" "llvm-tools-preview"];
       };
-      # Android targets for the dedicated mobile devShell. Keep this separate
-      # so the Android rust-std sets do not enlarge the default or CI shells.
+      # Android targets for the dedicated mobile devShell. Only the aarch64
+      # rust-std is also in the default shell (for `just check-android`);
+      # x86_64-android and the SDK/NDK stay here in `mobile`.
       mobileRustToolchain = pkgs.rust-bin.stable.latest.minimal.override {
         targets = [
           "aarch64-linux-android"
@@ -374,8 +380,23 @@
 
       # Host-neutral Linux server image. The server image is x86_64 because its
       # bundled static worker (`thegn-musl`) targets x86_64 Linux.
+      # The browser client bundle (wasm + page). Built from the host `pkgs` with
+      # the stable toolchain that already carries the wasm32 target; the
+      # wasm-bindgen CLI is pinned to the version in gui/Cargo.lock (0.2.130)
+      # (nixpkgs carries it as its own attribute at the locked revision), and
+      # nix/thegn-web.nix's build.sh refuses any other.
+      thegnWeb = pkgs.callPackage ./nix/thegn-web.nix {
+        inherit rustToolchain;
+        wasm-bindgen-cli = pkgs.wasm-bindgen-cli_0_2_130;
+        src = import ./nix/gui-source.nix {
+          inherit (pkgs) lib;
+          withWeb = true;
+        } ./.;
+        version = cargoVersion;
+      };
+
       thegnServerImage = import ./nix/thegn-server-image.nix {
-        inherit pkgs thegn thegnMusl;
+        inherit pkgs thegn thegnMusl thegnWeb;
         version = cargoVersion;
       };
 
@@ -781,6 +802,9 @@
           # -- --demo`). Linux only: nix/thegn-gui.nix wires the dlopened
           # Wayland/X11/Vulkan libraries and the NixOS driver path.
           thegn-gui = thegnGui;
+          # The browser client bundle (`nix build .#thegn-web`), also baked
+          # into the server image as its default `serve.browser_bundle_dir`.
+          thegn-web = thegnWeb;
           # The multi-arch base sandbox image (per-arch; `just image-build` loads
           # it locally, CI pushes both arches + a manifest list).
           sandbox-image = import ./nix/sandbox-image.nix {pkgs = imagePkgs;};

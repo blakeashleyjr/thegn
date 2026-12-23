@@ -293,8 +293,9 @@ impl CrashReport {
             s.push('\n');
         }
         s.push_str("\nbacktrace:\n");
-        s.push_str(&self.backtrace);
-        if !self.backtrace.ends_with('\n') {
+        let backtrace = crate::log_redact::redact_text(&self.backtrace);
+        s.push_str(&backtrace);
+        if !backtrace.ends_with('\n') {
             s.push('\n');
         }
         s.push_str("\nrecent warnings (ring tail):\n");
@@ -584,6 +585,17 @@ pub fn tracing_level_to_parser(level: &tracing::Level) -> LogLevel {
 mod tests {
     use super::*;
 
+    #[test]
+    fn crash_dir_follows_thegn_state_dir_over_xdg_state_home() {
+        let dev = tempfile::tempdir().unwrap();
+        let dev_str = dev.path().to_str().unwrap().to_owned();
+        let _state = crate::testenv::IsolatedState::with_env(&[(
+            crate::util::THEGN_STATE_DIR_ENV,
+            dev_str.as_str(),
+        )]);
+        assert_eq!(crash_dir(), dev.path().join("thegn/crash"));
+    }
+
     fn sample_identity() -> Identity {
         Identity {
             version: "9.9.9".into(),
@@ -667,6 +679,25 @@ mod tests {
         assert!(!out.contains("ring-secret"));
         assert!(out.contains("--token ***redacted*** safe"));
         assert!(out.contains("TOKEN=***redacted*** safe"));
+    }
+
+    #[test]
+    fn render_redacts_backtrace_text() {
+        let mut r = sample_report();
+        r.backtrace = concat!(
+            "0: frame TOKEN=backtrace-token-sentinel\n",
+            "1: https://user:backtrace-url-sentinel@build-host-1.example/path",
+        )
+        .into();
+
+        let out = r.render();
+        assert!(!out.contains("backtrace-token-sentinel"), "{out}");
+        assert!(!out.contains("backtrace-url-sentinel"), "{out}");
+        assert!(out.contains("TOKEN=***redacted***"), "{out}");
+        assert!(
+            out.contains("https://***redacted***@build-host-1.example/path"),
+            "{out}"
+        );
     }
 
     #[test]

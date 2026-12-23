@@ -7,6 +7,9 @@
 //! into the client's cache, `views.get` answers over HTTP, a topic the service
 //! refuses arrives as a gone frame, and closing the socket releases the
 //! subscription.
+//!
+//! Every test runs over the unix socket and, with `--features iroh`, over a
+//! direct Iroh endpoint as well (`via/mod.rs`).
 
 #![cfg(unix)]
 
@@ -16,23 +19,24 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use thegn_client::{
-    Client, ClientError, Endpoint, ReconnectPolicy, TopicId, ViewEvent, ViewStream,
-};
+use thegn_client::{Client, ClientError, ReconnectPolicy, TopicId, ViewEvent, ViewStream};
 #[path = "chaos/mod.rs"]
 mod chaos;
+#[macro_use]
+#[path = "via/mod.rs"]
+mod via;
 use chaos::{ChaosLink, Fault};
 use thegn_core::control_wire::EventFrame;
 use thegn_core::db::Db;
 use thegn_core::store::LeaseRow;
 use thegn_core::view::{FEATURE_VIEWS_V1, ViewReply};
-use thegn_svc::control::http::{ControlState, router};
+use thegn_svc::control::http::ControlState;
 use thegn_svc::control::{
     AttachKind, AttachReply, ControlApi, ControlError, ControlResult, GitFileStatus, OpenSpec,
     SessionInfo, ViewControl, ViewSubscription,
 };
-use thegn_svc::ipc::{BindOutcome, IpcConnectInfo, IpcEndpoint, IpcListener};
 use tokio::sync::mpsc;
+use via::{Served, Via, serve};
 
 /// Serves one topic, `status`, with a revision the test advances.
 #[derive(Default)]
@@ -300,20 +304,10 @@ impl ControlApi for MockApi {
 
 struct Daemon {
     api: Arc<MockApi>,
-    socket: std::path::PathBuf,
-    _dir: tempfile::TempDir,
-    server: tokio::task::JoinHandle<()>,
+    served: Served,
 }
 
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        self.server.abort();
-    }
-}
-
-async fn daemon() -> Daemon {
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("control.sock");
+async fn daemon(via: Via) -> Daemon {
     let api = Arc::new(MockApi::default());
     *api.me.lock().unwrap() = Some(api.clone());
     let state = ControlState {
@@ -332,24 +326,9 @@ async fn daemon() -> Daemon {
         shutdown: Default::default(),
         input_idempotency: Default::default(),
     };
-    let BindOutcome::Bound(listener) =
-        IpcListener::bind_exclusive(&IpcEndpoint::for_socket_path(&socket))
-            .await
-            .unwrap()
-    else {
-        panic!("a fresh temp socket cannot already be served");
-    };
-    let app = router(state).into_make_service_with_connect_info::<IpcConnectInfo>();
-    let server = tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
-            panic!("control server: {e}");
-        }
-    });
     Daemon {
         api,
-        socket,
-        _dir: dir,
-        server,
+        served: serve(via, state).await,
     }
 }
 
@@ -427,7 +406,7 @@ async fn open_status(
     fault: Fault,
     policy: ReconnectPolicy,
 ) -> (Arc<ChaosLink>, Client, ViewStream) {
-    let transport = thegn_client::default_transport(Endpoint::Unix(d.socket.clone())).unwrap();
+    let transport = d.served.transport();
     let link = ChaosLink::new(transport, fault);
     let client = thegn_client::Client::new(link.clone()).with_reconnect(policy);
     let mut stream = client.subscribe_views(&[TopicId::Status]).await.unwrap();
@@ -436,10 +415,9 @@ async fn open_status(
     (link, client, stream)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chaos_view_converges_after_lost_update_and_releases_slots() {
-    let d = daemon().await;
-    let transport = thegn_client::default_transport(Endpoint::Unix(d.socket.clone())).unwrap();
+async fn chaos_view_converges_after_lost_update_and_releases_slots(via: Via) {
+    let d = daemon(via).await;
+    let transport = d.served.transport();
     let link = ChaosLink::new(transport, Fault::Latency(Duration::from_millis(1)));
     let c = thegn_client::Client::new(link.clone()).with_reconnect(ReconnectPolicy::never());
 
@@ -498,11 +476,10 @@ async fn chaos_view_converges_after_lost_update_and_releases_slots() {
     all_released(&d).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn repeated_malformed_snapshot_does_not_resubscribe_in_a_loop() {
-    let d = daemon().await;
+async fn repeated_malformed_snapshot_does_not_resubscribe_in_a_loop(via: Via) {
+    let d = daemon(via).await;
     d.api.state.lock().unwrap().malformed = true;
-    let transport = thegn_client::default_transport(Endpoint::Unix(d.socket.clone())).unwrap();
+    let transport = d.served.transport();
     let c = thegn_client::Client::new(transport).with_reconnect(ReconnectPolicy::never());
     let mut s = c.subscribe_views(&[TopicId::Status]).await.unwrap();
     assert!(matches!(next(&mut s).await, ViewEvent::Hello(_)));
@@ -549,11 +526,10 @@ async fn repeated_malformed_snapshot_does_not_resubscribe_in_a_loop() {
 
 /// The malformed-topic backoff is paced INSIDE the idle wait: a good update
 /// for the same stream is delivered at once, not after the retry delay.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_pending_malformed_retry_does_not_hold_up_a_good_update() {
-    let d = daemon().await;
+async fn a_pending_malformed_retry_does_not_hold_up_a_good_update(via: Via) {
+    let d = daemon(via).await;
     d.api.state.lock().unwrap().malformed = true;
-    let transport = thegn_client::default_transport(Endpoint::Unix(d.socket.clone())).unwrap();
+    let transport = d.served.transport();
     let c = thegn_client::Client::new(transport).with_reconnect(ReconnectPolicy::never());
     let mut s = c.subscribe_views(&[TopicId::Status]).await.unwrap();
     assert!(matches!(next(&mut s).await, ViewEvent::Hello(_)));
@@ -579,9 +555,8 @@ async fn a_pending_malformed_retry_does_not_hold_up_a_good_update() {
     all_released(&d).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chaos_burst_under_latency_converges_to_the_latest_revision() {
-    let d = daemon().await;
+async fn chaos_burst_under_latency_converges_to_the_latest_revision(via: Via) {
+    let d = daemon(via).await;
     let (_link, _c, mut s) = open_status(
         &d,
         Fault::Latency(Duration::from_millis(5)),
@@ -604,9 +579,8 @@ async fn chaos_burst_under_latency_converges_to_the_latest_revision() {
     all_released(&d).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chaos_reordered_and_lost_updates_converge() {
-    let d = daemon().await;
+async fn chaos_reordered_and_lost_updates_converge(via: Via) {
+    let d = daemon(via).await;
     let (link, _c, mut s) = open_status(&d, Fault::HalfOpen, ReconnectPolicy::never()).await;
     // Armed after the greeting: a reordered greeting would never be released.
     link.reorder_next_frames();
@@ -627,10 +601,9 @@ async fn chaos_reordered_and_lost_updates_converge() {
     all_released(&d).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chaos_truncated_frame_is_a_typed_error_and_frees_the_subscription() {
-    let d = daemon().await;
-    let transport = thegn_client::default_transport(Endpoint::Unix(d.socket.clone())).unwrap();
+async fn chaos_truncated_frame_is_a_typed_error_and_frees_the_subscription(via: Via) {
+    let d = daemon(via).await;
+    let transport = d.served.transport();
     let link = ChaosLink::new(transport, Fault::HalfOpen);
     let c = thegn_client::Client::new(link.clone()).with_reconnect(ReconnectPolicy::never());
     let mut s = c.subscribe_views(&[TopicId::Status]).await.unwrap();
@@ -651,9 +624,8 @@ async fn chaos_truncated_frame_is_a_typed_error_and_frees_the_subscription() {
     all_released(&d).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chaos_half_open_view_catches_up_after_resume() {
-    let d = daemon().await;
+async fn chaos_half_open_view_catches_up_after_resume(via: Via) {
+    let d = daemon(via).await;
     let (link, _c, mut s) = open_status(&d, Fault::HalfOpen, ReconnectPolicy::never()).await;
     link.pause();
     for n in 1..=50 {
@@ -672,9 +644,8 @@ async fn chaos_half_open_view_catches_up_after_resume() {
     all_released(&d).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chaos_a_paused_client_cannot_make_the_daemon_queue_grow_without_bound() {
-    let d = daemon().await;
+async fn chaos_a_paused_client_cannot_make_the_daemon_queue_grow_without_bound(via: Via) {
+    let d = daemon(via).await;
     let (link, _c, mut s) = open_status(&d, Fault::HalfOpen, ReconnectPolicy::never()).await;
     link.pause();
     // Far more updates than any queue holds, while nobody reads.
@@ -699,9 +670,8 @@ async fn chaos_a_paused_client_cannot_make_the_daemon_queue_grow_without_bound()
     all_released(&d).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chaos_a_severed_link_reconnects_resubscribes_and_leaks_nothing() {
-    let d = daemon().await;
+async fn chaos_a_severed_link_reconnects_resubscribes_and_leaks_nothing(via: Via) {
+    let d = daemon(via).await;
     let (link, _c, mut s) = open_status(&d, Fault::HalfOpen, quick_reconnect()).await;
     link.sever();
     // The loss is announced, the cache is marked stale, and the new
@@ -731,4 +701,17 @@ async fn chaos_a_severed_link_reconnects_resubscribes_and_leaks_nothing() {
     // The dead connection's subscription was released as well as the new one.
     all_released(&d).await;
     assert!(d.api.opened.load(Ordering::SeqCst) >= 2);
+}
+
+over_each_transport! {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    chaos_view_converges_after_lost_update_and_releases_slots,
+    repeated_malformed_snapshot_does_not_resubscribe_in_a_loop,
+    a_pending_malformed_retry_does_not_hold_up_a_good_update,
+    chaos_burst_under_latency_converges_to_the_latest_revision,
+    chaos_reordered_and_lost_updates_converge,
+    chaos_truncated_frame_is_a_typed_error_and_frees_the_subscription,
+    chaos_half_open_view_catches_up_after_resume,
+    chaos_a_paused_client_cannot_make_the_daemon_queue_grow_without_bound,
+    chaos_a_severed_link_reconnects_resubscribes_and_leaks_nothing,
 }

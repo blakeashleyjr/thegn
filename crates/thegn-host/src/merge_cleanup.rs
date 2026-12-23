@@ -9,7 +9,7 @@ use thegn_core::util;
 const OCI_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const OCI_PROBE_OUTPUT_LIMIT: usize = 16 * 1024;
 const OCI_INSPECT_FORMAT: &str =
-    r#"{{range .Mounts}}{{printf "mount:%s\n" .Source}}{{end}}{{printf "end\n"}}"#;
+    r#"{{range .Mounts}}{{printf "mount:%x\n" .Source}}{{end}}{{printf "end\n"}}"#;
 
 /// Settled admission for the only automatic teardown currently supported:
 /// local worktrees with no observed resource attachment and no queried OCI
@@ -208,7 +208,7 @@ fn query_oci_runtime(binary: &Path, name: &str, target: &Path) -> Result<(), Str
     if !output.status.success() {
         return Err(oci_command_refusal(name, "inspect", &output));
     }
-    let sources = parse_mount_sources(&output.stdout).map_err(|reason| {
+    let sources = parse_mount_sources(&output.stdout, ids.len()).map_err(|reason| {
         format!("OCI runtime '{name}' could not be queried: malformed inspect output: {reason}")
     })?;
     for source in sources {
@@ -313,7 +313,10 @@ fn parse_container_ids(bytes: &[u8]) -> Result<Vec<String>, &'static str> {
 /// podman's native CLI prints no separator at all. A blank anywhere else is
 /// truncated or mangled output and must refuse, so this cannot become the
 /// fail-open "skip every blank" reading.
-fn parse_mount_sources(bytes: &[u8]) -> Result<Vec<PathBuf>, &'static str> {
+fn parse_mount_sources(
+    bytes: &[u8],
+    expected_containers: usize,
+) -> Result<Vec<PathBuf>, &'static str> {
     if !bytes.ends_with(b"\n") {
         return Err("output did not end with a newline");
     }
@@ -343,17 +346,37 @@ fn parse_mount_sources(bytes: &[u8]) -> Result<Vec<PathBuf>, &'static str> {
             // worktree. Recorded explicitly rather than silently skipped.
             continue;
         }
-        let source = std::str::from_utf8(source).map_err(|_| "mount source was not UTF-8")?;
+        if source.len() % 2 != 0 {
+            return Err("mount source was not valid hex");
+        }
+        let decoded = source
+            .chunks_exact(2)
+            .map(|pair| {
+                let high = hex_digit(pair[0]).ok_or("mount source was not valid hex")?;
+                let low = hex_digit(pair[1]).ok_or("mount source was not valid hex")?;
+                Ok((high << 4) | low)
+            })
+            .collect::<Result<Vec<_>, &str>>()?;
+        let source = std::str::from_utf8(&decoded).map_err(|_| "mount source was not UTF-8")?;
         sources.push(PathBuf::from(source));
     }
-    if containers == 0 {
-        return Err("missing end marker");
+    if containers != expected_containers {
+        return Err("container count did not match inspect request");
     }
     // Every container's records must be terminated, so the batch ends with one.
     if !after_end {
         return Err("data followed the final end marker");
     }
     Ok(sources)
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Refusal {

@@ -60,7 +60,7 @@ pub enum SyncOutcome {
     Synced { skipped: usize, preview: Vec<u8> },
     /// The marker has not arrived yet — feed more bytes and call again.
     NeedMore,
-    /// Scanned past `max_skip` bytes without the marker — treat as fatal.
+    /// No marker was found within the accepted `max_skip` bound — treat as fatal.
     Overflow,
 }
 
@@ -219,7 +219,7 @@ impl FrameDecoder {
     pub fn sync_to(&mut self, marker: &[u8], max_skip: usize) -> SyncOutcome {
         self.compact();
         match find_subslice(&self.buf, marker) {
-            Some(pos) => {
+            Some(pos) if pos <= max_skip => {
                 let preview: Vec<u8> = self.buf[..pos.min(PREVIEW_LEN)].to_vec();
                 self.buf.drain(..pos + marker.len());
                 SyncOutcome::Synced {
@@ -227,9 +227,13 @@ impl FrameDecoder {
                     preview,
                 }
             }
+            // The marker arrived past the accepted preamble bound: treat it
+            // the same as never syncing so a contaminated stream cannot
+            // exceed `max_skip` just by carrying a late marker.
+            Some(_) => SyncOutcome::Overflow,
             // Not yet — but if we've buffered well past the bound (and could still
             // hold a partial marker at the tail), give up.
-            None if self.buf.len() > max_skip + marker.len() => SyncOutcome::Overflow,
+            None if self.buf.len() > max_skip.saturating_add(marker.len()) => SyncOutcome::Overflow,
             None => SyncOutcome::NeedMore,
         }
     }
@@ -544,6 +548,32 @@ mod tests {
         let mut d = FrameDecoder::new();
         d.push(&[b'x'; 64]);
         assert_eq!(d.sync_to(SYNC_MAGIC, 32), SyncOutcome::Overflow);
+    }
+
+    #[test]
+    fn sync_to_rejects_a_marker_past_the_bound() {
+        // A late marker must not let the accepted preamble exceed max_skip.
+        let mut d = FrameDecoder::new();
+        d.push(&[b'x'; 64]);
+        d.push(SYNC_MAGIC);
+        assert_eq!(d.sync_to(SYNC_MAGIC, 32), SyncOutcome::Overflow);
+        // A marker starting exactly at the bound is still accepted.
+        let mut d = FrameDecoder::new();
+        d.push(&[b'x'; 32]);
+        d.push(SYNC_MAGIC);
+        assert!(matches!(
+            d.sync_to(SYNC_MAGIC, 32),
+            SyncOutcome::Synced { skipped: 32, .. }
+        ));
+    }
+
+    #[test]
+    fn sync_to_saturates_the_bound_without_overflowing() {
+        // `max_skip + marker.len()` overflowed for `usize::MAX`; the saturated
+        // bound must keep a marker-free partial buffer waiting for more bytes.
+        let mut d = FrameDecoder::new();
+        d.push(&[b'x'; 64]);
+        assert_eq!(d.sync_to(SYNC_MAGIC, usize::MAX), SyncOutcome::NeedMore);
     }
 
     #[test]

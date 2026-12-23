@@ -98,7 +98,12 @@ pub(crate) trait SessionHandle {
     ) -> bool;
 
     /// Swap or anchor panes in the active tab.
-    fn rearrange_panes(&mut self, dragged: u32, target: u32, anchor: Option<crate::center::Side>) -> bool;
+    fn rearrange_panes(
+        &mut self,
+        dragged: u32,
+        target: u32,
+        anchor: Option<crate::center::Side>,
+    ) -> bool;
 
     /// Read the active tab without allocating a semantic snapshot.
     fn active_tab_view(&self) -> Option<&crate::session::Tab>;
@@ -123,7 +128,14 @@ pub(crate) trait SessionHandle {
 
     /// Move a tab within the active group or between active tabs.
     fn move_active_tab(&mut self, right: bool) -> bool;
+
+    /// Move a pane out of its tab into a new tab of its own, refusing a tab's
+    /// only pane.
     fn break_pane_to_tab(&mut self, pane: u32) -> bool;
+
+    /// Move a pane from the active tab into the next or previous tab of the
+    /// active group, focusing it there and activating that tab.
+    fn move_pane_to_adjacent_tab(&mut self, pane: u32, next: bool) -> bool;
 
     /// Install a restored terminal group and activate it.
     fn restore_group(&mut self, group: crate::session::WorktreeGroup) -> usize;
@@ -193,7 +205,11 @@ impl SessionHandle for LocalSession {
         dir: Dir,
         new: u32,
     ) -> bool {
-        let Some(group_index) = self.session.worktrees.iter().position(|item| item.name == group)
+        let Some(group_index) = self
+            .session
+            .worktrees
+            .iter()
+            .position(|item| item.name == group)
         else {
             return false;
         };
@@ -209,10 +225,12 @@ impl SessionHandle for LocalSession {
         target: u32,
         anchor: Option<crate::center::Side>,
     ) -> bool {
-        self.session.active_tab_mut().is_some_and(|tab| match anchor {
-            Some(side) => tab.center.anchor(dragged, target, side),
-            None => tab.center.swap(dragged, target),
-        })
+        self.session
+            .active_tab_mut()
+            .is_some_and(|tab| match anchor {
+                Some(side) => tab.center.anchor(dragged, target, side),
+                None => tab.center.swap(dragged, target),
+            })
     }
 
     fn active_tab_view(&self) -> Option<&crate::session::Tab> {
@@ -262,6 +280,10 @@ impl SessionHandle for LocalSession {
 
     fn break_pane_to_tab(&mut self, pane: u32) -> bool {
         self.session.break_pane_to_tab(pane)
+    }
+
+    fn move_pane_to_adjacent_tab(&mut self, pane: u32, next: bool) -> bool {
+        self.session.move_pane_to_adjacent_tab(pane, next)
     }
 
     fn restore_group(&mut self, group: crate::session::WorktreeGroup) -> usize {
@@ -334,5 +356,42 @@ mod tests {
         handle.worktrees.push(group);
         handle.switch_to_group(1);
         assert_eq!(handle.snapshot().active_group, 1);
+    }
+
+    #[test]
+    fn move_pane_to_adjacent_tab_is_routed_through_the_handle() {
+        let mut handle = LocalSession::new(session());
+        assert!(handle.split(Dir::Row, 1));
+        assert_eq!(handle.add_tab(), Some(1));
+        assert!(handle.open_pane(2));
+        handle.switch_to_tab(0, 0);
+
+        assert!(handle.move_pane_to_adjacent_tab(1, true));
+        let snapshot = handle.snapshot();
+        let group = &snapshot.groups[0];
+        assert_eq!(group.tabs[0].center.pane_ids(), vec![0]);
+        let moved_into = group.tabs[1].center.pane_ids();
+        assert!(moved_into.contains(&1) && moved_into.contains(&2));
+        assert_eq!(group.active_tab, 1);
+        assert_eq!(group.tabs[1].focused_pane, 1);
+
+        assert!(
+            !handle.move_pane_to_adjacent_tab(1, true),
+            "no tab after the last"
+        );
+    }
+
+    #[test]
+    fn close_pane_detaches_like_promote() {
+        // PromotePin detaches the focused leaf through `close_pane`; the
+        // result must match the old remove + after_pane_closed pair.
+        let mut handle = LocalSession::new(session());
+        assert!(handle.split(Dir::Row, 1));
+        assert!(handle.focus_pane(1));
+        assert!(handle.close_pane(1));
+        let snapshot = handle.snapshot();
+        let tab = &snapshot.groups[0].tabs[0];
+        assert_eq!(tab.center.pane_ids(), vec![0]);
+        assert_eq!(tab.focused_pane, 0);
     }
 }

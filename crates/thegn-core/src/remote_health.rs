@@ -192,7 +192,12 @@ pub fn parse_probe(output: &str) -> Result<HealthSample, String> {
             "cg_mem_max" => s.cgroup_mem_max_bytes = rest.parse().ok(),
             "cg_mem_current" => s.cgroup_mem_current_bytes = rest.parse().ok(),
             "cg_oom_kill" => s.cgroup_oom_kills = rest.parse().ok(),
-            "psi_mem" => s.mem_psi_avg10 = rest.parse().ok().filter(|v: &f64| v.is_finite()),
+            "psi_mem" => {
+                s.mem_psi_avg10 = rest
+                    .parse()
+                    .ok()
+                    .filter(|v: &f64| v.is_finite() && *v >= 0.0)
+            }
             "df" => {
                 // `Filesystem 1024-blocks Used Available Capacity Mounted`
                 let cols: Vec<&str> = rest.split_whitespace().collect();
@@ -218,11 +223,11 @@ pub fn parse_probe(output: &str) -> Result<HealthSample, String> {
                 }
             }
             "net" => {
-                let v: Vec<u64> = rest
+                let values: Option<Vec<u64>> = rest
                     .split_whitespace()
-                    .filter_map(|x| x.parse().ok())
+                    .map(|x| x.parse().ok())
                     .collect();
-                if v.len() == 2 {
+                if let Some(v) = values.filter(|v| v.len() == 2) {
                     s.net_rx_bytes = Some(v[0]);
                     s.net_tx_bytes = Some(v[1]);
                 }
@@ -329,7 +334,8 @@ pub fn classify(prev: Option<&HealthSample>, cur: &HealthSample) -> Vec<HealthEv
         let pressured = prev
             .memory_percent()
             .is_some_and(|p| p >= MEM_PRESSURE_PERCENT)
-            || !prev.oom_kills.is_empty();
+            || !prev.oom_kills.is_empty()
+            || prev.cgroup_oom_kills.is_some_and(|n| n > 0);
         let cause = if pressured {
             let (used, limit) = prev
                 .memory()
@@ -505,7 +511,11 @@ pub fn level(sample: Option<&HealthSample>) -> HealthLevel {
         return HealthLevel::Unknown;
     };
     let hot = |p: Option<u64>| p.is_some_and(|p| p >= MEM_PRESSURE_PERCENT);
-    if hot(s.memory_percent()) || hot(s.disk_percent()) || !s.oom_kills.is_empty() {
+    if hot(s.memory_percent())
+        || hot(s.disk_percent())
+        || !s.oom_kills.is_empty()
+        || s.cgroup_oom_kills.is_some_and(|n| n > 0)
+    {
         HealthLevel::Warn
     } else {
         HealthLevel::Ok
@@ -585,7 +595,7 @@ impl HealthReading {
             .iter()
             .map(|s| match (s.load, s.cpus) {
                 (Some(l), Some(c)) if c > 0 => (l[0] / f64::from(c)).clamp(0.0, 1.0) as f32,
-                (Some(l), None) => l[0].clamp(0.0, 1.0) as f32,
+                (Some(l), _) => l[0].clamp(0.0, 1.0) as f32,
                 _ => 0.0,
             })
             .collect()
@@ -828,6 +838,57 @@ oom [  812.1] Out of memory: Killed process 4242 (rustc) total-vm:5000000kB, ano
         let bad = parse_probe("thegn-health v1\nmount overlay x\nnet 1\n").unwrap();
         assert!(bad.mounts.is_empty() && bad.net_rx_bytes.is_none());
         assert!(PROBE_SCRIPT.contains("/proc/net/dev"));
+    }
+
+    #[test]
+    fn malformed_numeric_facts_are_ignored() {
+        let s = parse_probe("thegn-health v1\nnet 5000 x 700\npsi_mem -1\n").unwrap();
+        assert_eq!((s.net_rx_bytes, s.net_tx_bytes), (None, None));
+        assert_eq!(s.mem_psi_avg10, None);
+    }
+
+    #[test]
+    fn cgroup_oom_counter_warns_without_kernel_log_lines() {
+        let s = parse_probe(
+            "thegn-health v1\nMemTotal: 1000 kB\nMemAvailable: 900 kB\ncg_oom_kill 2\n",
+        )
+        .unwrap();
+        assert!(s.oom_kills.is_empty());
+        assert_eq!(s.cgroup_oom_kills, Some(2));
+        assert_eq!(level(Some(&s)), HealthLevel::Warn);
+
+        let prev = HealthSample {
+            boot_id: Some("a".into()),
+            cgroup_oom_kills: Some(1),
+            ..Default::default()
+        };
+        let cur = HealthSample {
+            boot_id: Some("b".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify(Some(&prev), &cur),
+            vec![HealthEvent::Restarted {
+                cause: RestartCause::LikelyOutOfMemory {
+                    used_bytes: None,
+                    limit_bytes: None,
+                },
+                uptime_secs: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn cpu_series_treats_zero_cpus_as_unknown_core_count() {
+        let reading = HealthReading {
+            history: vec![HealthSample {
+                load: Some([1.0, 0.0, 0.0]),
+                cpus: Some(0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(reading.cpu_series(), vec![1.0_f32]);
     }
 
     #[test]

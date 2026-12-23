@@ -108,19 +108,37 @@ pub fn action_requirements(id: &str) -> Result<ActionRequirements, ActionAuthzEr
     if !scopes.contains(&mapped) {
         scopes.push(mapped);
     }
+    // `POST /v1/merge/drain` also requires `may_route_merge`: for an ordinary
+    // token that is `git` (or `admin`, which `ScopeSet::allows` lets satisfy
+    // it) on top of `merge_add`. The action must not be the narrower door.
+    if cap.verb == Verb::MergeDrain && !scopes.contains(&Scope::Git) {
+        scopes.push(Scope::Git);
+    }
     Ok(ActionRequirements {
         verb: cap.verb,
         scopes,
     })
 }
 
-/// The resource an invocation acts on, for the audit record: the worktree,
-/// else the path (a repo or project root), else the session. Empty when the
+/// The resource an invocation acts on, for the audit record. It follows the
+/// field precedence the dispatcher uses: `merge-drain` prefers `args.worktree`
+/// and `zone-assign` prefers `args.repo`, then the outer path; every other
+/// action takes the worktree, else the path, else the session. Empty when the
 /// request names none.
 pub fn invoke_resource(req: &ActionInvokeReq) -> &str {
-    [&req.worktree, &req.path, &req.session]
+    let arg = |key: &str| req.args.get(key).and_then(|v| v.as_str());
+    let preferred = match req.id.as_str() {
+        "merge-drain" => arg("worktree"),
+        "zone-assign" => arg("repo"),
+        _ => None,
+    };
+    let outer = match req.id.as_str() {
+        "zone-assign" => [&req.path, &req.worktree, &req.session],
+        _ => [&req.worktree, &req.path, &req.session],
+    };
+    preferred
         .into_iter()
-        .filter_map(|field| field.as_deref())
+        .chain(outer.into_iter().filter_map(|field| field.as_deref()))
         .find(|value| !value.is_empty())
         .unwrap_or("")
 }
@@ -235,6 +253,29 @@ mod tests {
     }
 
     #[test]
+    fn merge_drain_needs_git_on_top_of_merge_add_like_the_direct_route() {
+        let need = action_requirements("merge-drain").unwrap();
+        assert_eq!(need.verb, Verb::MergeDrain);
+        assert_eq!(need.scopes, vec![Scope::Write, Scope::MergeAdd, Scope::Git]);
+        assert_eq!(
+            need.first_missing(held(&[Scope::Write, Scope::MergeAdd])),
+            Some(Scope::Git)
+        );
+        assert_eq!(
+            need.first_missing(held(&[Scope::Write, Scope::MergeAdd, Scope::Git])),
+            None
+        );
+        assert_eq!(need.first_missing(held(&[Scope::Admin])), None);
+    }
+
+    #[test]
+    fn a_zone_assign_action_needs_write_and_git() {
+        let need = action_requirements("zone-assign").unwrap();
+        assert_eq!(need.verb, Verb::ZoneAssign);
+        assert_eq!(need.scopes, vec![Scope::Write, Scope::Git]);
+    }
+
+    #[test]
     fn local_unknown_and_session_actions_need_write_only() {
         for id in ["help", "zzz-nope", "new-terminal", "media-next"] {
             let need = action_requirements(id).unwrap();
@@ -340,5 +381,48 @@ mod tests {
             serde_json::json!(["read", "write", "git", "merge_add"])
         );
         assert_eq!(clamped["proto"], 1);
+    }
+
+    #[test]
+    fn merge_drain_and_zone_assign_audit_the_target_dispatch_acts_on() {
+        let req = |id: &str, worktree: Option<&str>, path: Option<&str>, args: serde_json::Value| {
+            ActionInvokeReq {
+                id: id.into(),
+                worktree: worktree.map(Into::into),
+                session: None,
+                path: path.map(Into::into),
+                args,
+            }
+        };
+        let drain_args = serde_json::json!({ "worktree": "/b" });
+        assert_eq!(
+            invoke_resource(&req("merge-drain", None, None, drain_args.clone())),
+            "/b"
+        );
+        assert_eq!(
+            invoke_resource(&req("merge-drain", Some("/a"), None, drain_args)),
+            "/b"
+        );
+        assert_eq!(
+            invoke_resource(&req("merge-drain", Some("/a"), None, serde_json::Value::Null)),
+            "/a"
+        );
+        let zone_args = serde_json::json!({ "repo": "/r" });
+        assert_eq!(
+            invoke_resource(&req("zone-assign", None, None, zone_args.clone())),
+            "/r"
+        );
+        assert_eq!(
+            invoke_resource(&req("zone-assign", Some("/w"), Some("/p"), zone_args)),
+            "/r"
+        );
+        assert_eq!(
+            invoke_resource(&req("zone-assign", Some("/w"), Some("/p"), serde_json::Value::Null)),
+            "/p"
+        );
+        assert_eq!(
+            invoke_resource(&req("zone-assign", Some("/w"), None, serde_json::Value::Null)),
+            "/w"
+        );
     }
 }

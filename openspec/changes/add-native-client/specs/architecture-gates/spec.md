@@ -8,8 +8,13 @@ The crates shared between the TUI and the graphical client (`thegn-proto`,
 `thegn-ui-core`, `thegn-term`, `thegn-client`) SHALL compile for
 `wasm32-unknown-unknown` and MUST NOT depend on a database, a native parser
 grammar, process spawning, or — outside the client's native transport — an
-async runtime. A boundary test SHALL enforce the forbidden dependency list and
-a cross-compile check SHALL run in the cross-target gate. Code moved into
+async runtime. `thegn-proto`, `thegn-term` and `thegn-client` SHALL also
+compile for `aarch64-linux-android` (`just check-android`, joined to
+`check-cross`, skipping loudly without the target), and their normal dependency
+graph, through every target table, MUST NOT reach `thegn-core`, `thegn-svc` or
+`thegn-host`. A boundary test SHALL enforce the forbidden dependency list and
+the Android graph exclusion, and cross-compile checks SHALL run in the
+cross-target gate. Code moved into
 `thegn-proto` or `thegn-ui-core` MUST stay under the 95% line-coverage gate.
 
 #### Scenario: A shared crate gains a non-portable dependency
@@ -41,6 +46,27 @@ shared by both workspaces SHALL be asserted equal by a test.
 
 - **WHEN** the two workspaces resolve a shared dependency to different versions
 - **THEN** the version-agreement test fails
+
+### Requirement: The GUI aggregate gate covers its supported build targets
+
+The GUI workspace SHALL have an aggregate `gui-ci` gate, separate from the root
+`just ci` gate. On Linux, `gui-ci` SHALL run GUI clippy, tests, golden checks,
+and offscreen GPU tests on lavapipe. GPU tests MUST require an adapter and
+compare GPU output with the CPU renderer. The gate SHALL type-check the wasm
+target without running the wasm size budget, check GUI dependency policy, and
+compile the GUI workspace for `x86_64-pc-windows-msvc`.
+
+#### Scenario: Lavapipe is unavailable
+
+- **WHEN** the GUI GPU tests run without a usable Vulkan adapter
+- **THEN** the required-adapter contract makes the gate fail instead of skip
+
+#### Scenario: The GUI gate runs on Linux
+
+- **WHEN** `just gui-ci` runs on the Linux VM
+- **THEN** it executes the GUI test, golden, GPU, wasm type-check, dependency,
+  and Windows MSVC compile gates
+- **AND** it does not include the wasm size budget
 
 ### Requirement: Un-routed actions are pinned and shrink-only
 

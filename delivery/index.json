@@ -861,6 +861,19 @@
       "summary": "Resident plugin app tabs: API 0.4 AppView contract, shared widget UI, and a host adapter on the resident runtime, dev-channel only."
     },
     {
+      "change": "add-policy-const-ratchet",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3963",
+          "project": "Spec & Tracker Reconciliation"
+        }
+      ],
+      "summary": "Add a shrink-only source ratchet for hardcoded policy constants and generate the documented floor list.",
+      "delivered_at": "2026-12-23"
+    },
+    {
       "change": "add-pr-review-viewed-stacked",
       "lifecycle": "active",
       "disposition": "strategic-unstarted",
@@ -1920,16 +1933,16 @@
       "summary": "Classify active Ethernet, Wi-Fi, and generic network fallback semantics truthfully."
     },
     {
-      "change": "device-session-target-fence",
+      "change": "device-approvals-answer",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
       "owners": [
         {
-          "issue": "THE-3146",
+          "issue": "THE-3194",
           "project": "Client API & Remote Access"
         }
       ],
-      "summary": "Device snapshot, wait and input targets are fenced to allowed worktrees, with agent-pane input and bounded waits; remote verification remains open."
+      "summary": "Allow paired devices to list pending approvals in their worktrees and answer them from the app."
     },
     {
       "change": "device-list-filter",
@@ -1954,6 +1967,18 @@
         }
       ],
       "summary": "Return the bound device policy summary from /v1/me while leaving ordinary replies unchanged; remote verification remains open."
+    },
+    {
+      "change": "device-session-target-fence",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3146",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Device snapshot, wait and input targets are fenced to allowed worktrees, with agent-pane input and bounded waits; remote verification remains open."
     },
     {
       "change": "device-token-peer-binding",
@@ -2493,6 +2518,22 @@
         }
       ],
       "summary": "Recognize and group harness-owned worktrees, protect work that needs attention, and add branch-preserving cleanup; sidebar and prune integration remain open."
+    },
+    {
+      "change": "gui-client-iroh-transport",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-3728",
+          "project": "Client API & Remote Access"
+        },
+        {
+          "issue": "THE-3970",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "The native GUI Iroh transport (caller-persisted peer identity, static stream classes, timed-out upgrade and deadline regressions) and the shared v1/v2 invitation parser are implemented; the direct and relay integration runs, RT-5 session integration and central verification remain pending."
     },
     {
       "change": "harden-git-control-pins",
@@ -3874,6 +3915,10 @@
       "owners": [
         {
           "issue": "THE-2977",
+          "project": "Agent & Workflow Platform"
+        },
+        {
+          "issue": "THE-4033",
           "project": "Agent & Workflow Platform"
         }
       ],
