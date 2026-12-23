@@ -857,7 +857,6 @@ jobs:
             | tar -xf -
       - uses: ./.github/actions/ci-setup
         with:
-          nix-token: ${{ secrets.NIX_GITHUB_TOKEN }}
           cache-lane: release-package
       - name: Resolve release tag
         env:
