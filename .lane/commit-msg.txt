@@ -1,8 +1,6 @@
-test(core): make the attention batch tests detect per-row commits
+fix(config): explain repository-specific config layers
 
-Seed live session hands for every worktree and assert only the targeted ones
-are cleared. Install a commit hook and assert one commit per batch. The
-notification batch test now dismisses two of three rows and checks the
-remaining unread id.
+Resolve workspace and repo values in core explanations and share config-origin
+redaction between CLI and MCP so both surfaces report the same effective value.
 
-Refs: THE-3816
+Refs: THE-3985

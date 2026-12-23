@@ -246,27 +246,24 @@ fn explain_text(
 ) -> Result<String> {
     use thegn_core::config::ProcessEnv;
     use thegn_core::config_resolve;
-    let mut origin = config_resolve::explain(&ProcessEnv, &[], Some(path), key)
-        .map_err(|error| anyhow::anyhow!("config explain: {error}"))?;
+    let repo_root = repo
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .and_then(|path| thegn_core::repo::main_worktree(&path));
+    let mut origin = config_resolve::explain(
+        &ProcessEnv,
+        &[],
+        Some(path),
+        key,
+        repo_root.as_deref(),
+    )
+    .map_err(|error| anyhow::anyhow!("config explain: {error}"))?;
     if cfg.value_at(&origin.key).is_none() {
         anyhow::bail!("unknown config key: {key}");
     }
     // Every value this verb prints (effective, each trace layer, the workspace
     // layer) is redacted by the same policy as `config get`.
-    redact_origin(&mut origin);
-    // The per-repo layers are NOT part of the preference cascade `explain`
-    // replays, so without this the trace confidently reported the global value
-    // for a key a `[workspace.<slug>]` block had already overridden — the probe
-    // lied. Default the repo to the cwd's, so running `config explain` inside a
-    // repo tells the truth without needing to remember `--repo`.
-    let repo_root = repo
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .and_then(|p| thegn_core::repo::main_worktree(&p));
-    let ws = repo_root
-        .as_ref()
-        .and_then(|root| workspace_layer(cfg, root, key))
-        .map(|(slug, v)| (slug, redact_at(&origin.key, v)));
+    thegn_core::redact::redact_config_origin(&mut origin);
     // THE-515: an ambiguous trusted overlay is refused, never silently
     // skipped — explain must say which block and why.
     let refused = repo_root
@@ -275,11 +272,8 @@ fn explain_text(
     if json {
         let mut obj = serde_json::json!({
             "key": origin.key,
-            "value": ws.as_ref().map_or(origin.value.clone(), |(_, v)| v.clone()),
-            "origin": ws.as_ref().map_or(origin.origin.as_str().to_string(), |(s, _)| {
-                format!("project [project.{s}]")
-            }),
-            "cascade_value": origin.value,
+            "value": origin.value,
+            "origin": origin.origin.as_str(),
         });
         if let Some(refusal) = &refused {
             obj["workspace_refused"] = serde_json::json!(refusal.to_string());
@@ -293,27 +287,13 @@ fn explain_text(
         return Ok(thegn_core::pipeline_report::json_terminal_safe(&pretty).into_owned());
     }
     let mut output = String::new();
-    match &ws {
-        Some((slug, v)) => {
-            output.push_str(&format!("{} = {v}\n", origin.key));
-            output.push_str(&format!("  set by: project `[project.{slug}]`\n"));
-        }
-        None => {
-            output.push_str(&format!("{} = {}\n", origin.key, origin.value));
-            output.push_str(&format!("  set by: {}\n", origin.origin.as_str()));
-        }
-    }
+    output.push_str(&format!("{} = {}\n", origin.key, origin.value));
+    output.push_str(&format!("  set by: {}\n", origin.origin.as_str()));
     for (layer, val) in &origin.trace {
         output.push_str(&format!("    {}: {val}\n", layer.as_str()));
     }
     if let Some(refusal) = &refused {
         output.push_str(&format!("  REFUSED {refusal}\n"));
-    }
-    if let (Some((slug, v)), Some(root)) = (&ws, &repo_root) {
-        output.push_str(&format!(
-            "    project `[project.{slug}]`: {v}   (for {})\n",
-            root.display()
-        ));
     }
     if let Some(repo) = &repo {
         let (events, pending) = repo_clamp(cfg, repo, key);
@@ -336,50 +316,6 @@ fn explain_text(
         }
     }
     Ok(output.trim_end().to_string())
-}
-
-/// The `[workspace.<slug>]` layer's value for `key` in this repo, when it
-/// differs from the plain cascade — plus the slug, so the trace can name the
-/// exact block the user has to edit.
-///
-/// Only the two queue families (`merge_queue.*` / `pr_queue.*`) are carried by
-/// that layer today; other keys return `None` and explain as before.
-fn workspace_layer(
-    cfg: &Config,
-    repo_root: &std::path::Path,
-    key: &str,
-) -> Option<(String, serde_json::Value)> {
-    let thegn_core::workspace_overlay::WorkspaceOverlay::Selected {
-        key: slug,
-        overlay: ws,
-    } = cfg.workspace_overlay(repo_root)
-    else {
-        return None;
-    };
-
-    // Each arm: the sub-key, whether this repo overlays that family at all, and
-    // the resolved-vs-global pair to diff.
-    let (sub, resolved, global) = if let Some(sub) = key.strip_prefix("merge_queue.") {
-        (!ws.merge_queue.is_empty()).then_some(())?;
-        (
-            sub,
-            serde_json::to_value(cfg.repo_merge_queue(repo_root)).ok()?,
-            serde_json::to_value(&cfg.merge_queue).ok()?,
-        )
-    } else {
-        // `?` rather than an `else { return None }` arm: a key in neither family
-        // simply isn't carried by this layer.
-        let sub = key.strip_prefix("pr_queue.")?;
-        (!ws.pr_queue.is_empty()).then_some(())?;
-        (
-            sub,
-            serde_json::to_value(cfg.repo_pr_queue(repo_root)).ok()?,
-            serde_json::to_value(&cfg.pr_queue).ok()?,
-        )
-    };
-
-    let v = resolved.get(sub)?;
-    (v != global.get(sub)?).then(|| (slug.to_string(), v.clone()))
 }
 
 /// Repo-overlay clamp events + pending summaries filtered to a key prefix, using
@@ -530,11 +466,7 @@ fn shown_value(key: &str, value: &str) -> String {
 }
 
 fn redact_origin(origin: &mut thegn_core::config_resolve::KeyOrigin) {
-    let key = origin.key.clone();
-    origin.value = redact_at(&key, origin.value.take());
-    for (_, v) in &mut origin.trace {
-        *v = redact_at(&key, v.take());
-    }
+    thegn_core::redact::redact_config_origin(origin);
 }
 
 fn get(cfg: &Config, key: &str, json: bool, path: &Path) -> Result<()> {
@@ -1216,57 +1148,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_layer_reports_both_queue_families() {
-        use thegn_core::config::{MergeQueueOverlay, PrMergeMode, PrQueueOverlay, WorkspaceConfig};
-        let dir = std::env::temp_dir().join(format!("thegn-wslayer-{}", std::process::id()));
-        let repo = dir.join("Widgets");
-        std::fs::create_dir_all(&repo).unwrap();
-        let slug = thegn_core::config::workspace_slug(&repo);
-
-        let mut cfg = Config::default();
-        cfg.workspace.insert(
-            slug.clone(),
-            WorkspaceConfig {
-                repo_path: Some(repo.to_string_lossy().into_owned()),
-                merge_queue: MergeQueueOverlay {
-                    gate_command: Some("pnpm test".into()),
-                    ..MergeQueueOverlay::default()
-                },
-                pr_queue: PrQueueOverlay {
-                    merge_mode: Some(PrMergeMode::Thegn),
-                    ..PrQueueOverlay::default()
-                },
-                ..WorkspaceConfig::default()
-            },
-        );
-
-        // Both families resolve through the per-repo layer, naming the block.
-        let (got_slug, v) = workspace_layer(&cfg, &repo, "merge_queue.gate_command").unwrap();
-        assert_eq!(got_slug, slug);
-        assert_eq!(v.as_str(), Some("pnpm test"));
-        let (_, v) = workspace_layer(&cfg, &repo, "pr_queue.merge_mode").unwrap();
-        assert_eq!(v.as_str(), Some("thegn"));
-
-        // A key the overlay leaves alone is not attributed to the layer...
-        assert!(workspace_layer(&cfg, &repo, "pr_queue.own_prs_only").is_none());
-        // ...and neither is a family outside the two carried here.
-        assert!(workspace_layer(&cfg, &repo, "theme.accent").is_none());
-
-        // THE-515: a second block spelled `Widgets` makes the choice
-        // ambiguous — explain attributes nothing to either block and the
-        // refusal is reported instead of a first-match winner.
-        cfg.workspace
-            .insert("Widgets".into(), WorkspaceConfig::default());
-        assert!(workspace_layer(&cfg, &repo, "merge_queue.gate_command").is_none());
-        let refusal = cfg.workspace_overlay_refusal(&repo).expect("refused");
-        assert!(refusal.to_string().contains("`Widgets`"), "{refusal}");
-        assert!(!cfg.repo_merge_queue(&repo).enabled);
-
-        let _ = std::fs::remove_dir_all(&dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
-    }
-
-    #[test]
-    fn ui_config_explain_includes_repository_override() {
+    fn config_explain_reports_workspace_override() {
         use thegn_core::config::{MergeQueueOverlay, WorkspaceConfig};
         let dir = tempfile::tempdir().expect("temp dir");
         let repo = dir.path().join("Widgets");
@@ -1278,8 +1160,6 @@ mod tests {
         let init = util::git_cmd(&repo).arg("init").output().expect("git init");
         assert!(init.status.success(), "git init failed: {init:?}");
         let path = dir.path().join("config.toml");
-        std::fs::write(&path, "").expect("empty config");
-
         let slug = thegn_core::config::workspace_slug(&repo);
         let mut cfg = Config::default();
         cfg.workspace.insert(
@@ -1294,13 +1174,23 @@ mod tests {
                 ..WorkspaceConfig::default()
             },
         );
-        let shown = explain_for_ui(&cfg, "merge_queue.gate_command", &repo, path);
+        std::fs::write(&path, toml::to_string(&cfg).expect("serialize config"))
+            .expect("write config");
+        let repo_arg = repo.to_string_lossy().into_owned();
+        let shown = explain_text(
+            &cfg,
+            "merge_queue.gate_command",
+            Some(&repo_arg),
+            false,
+            path,
+        )
+        .expect("config explain");
         assert!(
             shown.contains("merge_queue.gate_command = \"pnpm test\""),
             "{shown}"
         );
         assert!(
-            shown.contains(&format!("project `[project.{slug}]`")),
+            shown.contains("workspace:"),
             "{shown}"
         );
     }
@@ -1499,8 +1389,14 @@ binary_cache_key = "cache.example.test-1:PUBLICKEY"
             "model_proxy.providers.0.api_keys.0",
         ] {
             let mut origin =
-                thegn_core::config_resolve::explain(&ProcessEnv, &[], Some(path.clone()), key)
-                    .expect("explain");
+                thegn_core::config_resolve::explain(
+                    &ProcessEnv,
+                    &[],
+                    Some(path.clone()),
+                    key,
+                    None,
+                )
+                .expect("explain");
             // Precondition: the raw origin does carry the canary (so the test
             // would fail if redaction were removed).
             let raw = format!("{} {:?}", origin.value, origin.trace);
@@ -1679,8 +1575,14 @@ env = { KHAL_AUTH = "cal-env-sentinel-5e8" }
             "calendar",
         ] {
             let mut origin =
-                thegn_core::config_resolve::explain(&ProcessEnv, &[], Some(path.clone()), key)
-                    .expect("explain");
+                thegn_core::config_resolve::explain(
+                    &ProcessEnv,
+                    &[],
+                    Some(path.clone()),
+                    key,
+                    None,
+                )
+                .expect("explain");
             let raw = format!("{} {:?}", origin.value, origin.trace);
             assert!(
                 raw.contains(CALENDAR_SENTINELS[0]) || raw.contains(CALENDAR_SENTINELS[2]),

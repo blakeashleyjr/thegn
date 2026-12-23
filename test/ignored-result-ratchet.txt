@@ -141,7 +141,6 @@ crates/thegn-host/src/cli_help.rs
 crates/thegn-host/src/clipboard.rs
 crates/thegn-host/src/cmd/attach.rs
 crates/thegn-host/src/cmd/ci.rs
-crates/thegn-host/src/cmd/config.rs
 crates/thegn-host/src/cmd/diff.rs
 crates/thegn-host/src/cmd/disk.rs
 crates/thegn-host/src/cmd/doctor.rs

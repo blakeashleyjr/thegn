@@ -37,7 +37,7 @@ use crate::config::{
 use crate::hooks::{HookEvent, HookSpec};
 use serde_json::json;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 /// A layer in the trust ladder, most-trusted first. Constraint clamping engages
@@ -2440,6 +2440,7 @@ pub(crate) fn dotted_to_pointer(key: &str) -> String {
 /// The five layers `explain` replays, read, validated and serialized once.
 pub struct ExplainLayers {
     stages: [(TrustLevel, serde_json::Value); 5],
+    config: Config,
     /// The config file's raw table (after compat normalization), for "does the file name this key".
     file_raw: serde_json::Value,
 }
@@ -2477,6 +2478,61 @@ impl ExplainLayers {
             origin,
             trace: stages,
         }
+    }
+
+    /// Explain a key with its repository-specific workspace and repo overlays.
+    pub fn origin_for_repo(&self, key: &str, repo_root: Option<&Path>) -> KeyOrigin {
+        let mut origin = self.origin(key);
+        let Some(repo_root) = repo_root else {
+            return origin;
+        };
+        let workspace = self.config.workspace_overlay(repo_root);
+        let mut workspace_config = self.config.clone();
+        let selected_overlay = match workspace {
+            crate::workspace_overlay::WorkspaceOverlay::Selected { overlay, .. } => {
+                if !overlay.merge_queue.is_empty() {
+                    workspace_config.merge_queue = self.config.repo_merge_queue(repo_root);
+                }
+                if !overlay.pr_queue.is_empty() {
+                    workspace_config.pr_queue = self.config.repo_pr_queue(repo_root);
+                }
+                workspace_config
+                    .sandbox
+                    .mounts
+                    .extend(overlay.sandbox_mounts.iter().cloned());
+                true
+            }
+            _ => false,
+        };
+        let base = serde_json::to_value(&self.config).unwrap_or_default();
+        let mut workspace_value = serde_json::to_value(&workspace_config).unwrap_or_default();
+        let pointer = dotted_to_pointer(key);
+        let before = base.pointer(&pointer).cloned().unwrap_or(serde_json::Value::Null);
+        let after = workspace_value
+            .pointer(&pointer)
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        if selected_overlay && before != after {
+            origin.value = after.clone();
+            origin.origin = TrustLevel::Workspace;
+            origin.trace.push((TrustLevel::Workspace, after));
+        }
+        if key.starts_with("sandbox.") {
+            let repo_sandbox = self.config.repo_sandbox(repo_root);
+            if let Some(sandbox) = workspace_value.get_mut("sandbox") {
+                *sandbox = serde_json::to_value(repo_sandbox).unwrap_or_default();
+            }
+            let repo_value = workspace_value
+                .pointer(&pointer)
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            if repo_value != origin.value {
+                origin.value = repo_value.clone();
+                origin.origin = TrustLevel::Repo;
+                origin.trace.push((TrustLevel::Repo, repo_value));
+            }
+        }
+        origin
     }
 
     /// Whether the config file itself names `key` (a table path).
@@ -2572,17 +2628,18 @@ pub fn explain_layers(
             ),
             (
                 TrustLevel::Runtime,
-                serde_json::to_value(flag_cfg).unwrap_or_default(),
+                serde_json::to_value(&flag_cfg).unwrap_or_default(),
             ),
         ],
+        config: flag_cfg,
         file_raw: raw_json,
     })
 }
 
 /// Explain how `key` resolves through the config layers (defaults → file →
-/// profile → env → `--set`). The Zone/Workspace/Repo layers are constraint
-/// layers handled by the clamp trace (see [`resolve_repo_sandbox`]), not this
-/// preference cascade.
+/// profile → env → `--set`), followed by the workspace and repo layers when a
+/// repository root is supplied. Repo sandbox values follow the trust clamp in
+/// [`resolve_repo_sandbox`].
 ///
 /// The file and profile layers go through the same compatibility
 /// normalization as admission. An existing source that cannot be read,
@@ -2596,8 +2653,9 @@ pub fn explain(
     cli_overrides: &[String],
     path: Option<std::path::PathBuf>,
     key: &str,
+    repo_root: Option<&Path>,
 ) -> Result<KeyOrigin, String> {
-    Ok(explain_layers(env, cli_overrides, path)?.origin(key))
+    Ok(explain_layers(env, cli_overrides, path)?.origin_for_repo(key, repo_root))
 }
 
 impl TrustLevel {
@@ -4024,7 +4082,7 @@ mod tests {
     #[test]
     fn explain_default_key_origin_is_builtin() {
         let env = crate::config::MapEnv(Default::default());
-        let e = explain(&env, &[], Some("/no/such/file".into()), "picker").unwrap();
+        let e = explain(&env, &[], Some("/no/such/file".into()), "picker", None).unwrap();
         assert_eq!(e.origin, TrustLevel::Builtin);
         assert_eq!(e.value, serde_json::json!("auto"));
     }
@@ -4036,10 +4094,50 @@ mod tests {
         let file = dir.join("config.toml");
         std::fs::write(&file, "picker = \"fzf\"\n").unwrap();
         let env = crate::config::MapEnv(Default::default());
-        let e = explain(&env, &[], Some(file), "picker").unwrap();
+        let e = explain(&env, &[], Some(file), "picker", None).unwrap();
         assert_eq!(e.origin, TrustLevel::UserGlobal);
         assert_eq!(e.value, serde_json::json!("fzf"));
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    #[test]
+    fn explain_reports_workspace_override_in_value_and_trace() {
+        use crate::config::{MergeQueueOverlay, WorkspaceConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("example-repo");
+        std::fs::create_dir(&repo).unwrap();
+        let mut config = Config::default();
+        config.workspace.insert(
+            crate::config::workspace_slug(&repo),
+            WorkspaceConfig {
+                repo_path: Some(repo.to_string_lossy().into_owned()),
+                merge_queue: MergeQueueOverlay {
+                    gate_command: Some("just verify".into()),
+                    ..MergeQueueOverlay::default()
+                },
+                ..WorkspaceConfig::default()
+            },
+        );
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+        let env = crate::config::MapEnv(Default::default());
+        let origin = explain(
+            &env,
+            &[],
+            Some(path),
+            "merge_queue.gate_command",
+            Some(&repo),
+        )
+        .unwrap();
+
+        assert_eq!(origin.origin, TrustLevel::Workspace);
+        assert_eq!(origin.value, serde_json::json!("just verify"));
+        assert!(origin
+            .trace
+            .iter()
+            .any(|(layer, value)| *layer == TrustLevel::Workspace
+                && value == &serde_json::json!("just verify")));
     }
 
     #[test]
@@ -4049,13 +4147,13 @@ mod tests {
         // A truncated save: `picker` is configured but the file is broken.
         std::fs::write(&file, "picker = \"fz").unwrap();
         let env = crate::config::MapEnv(Default::default());
-        let Err(error) = explain(&env, &[], Some(file.clone()), "picker") else {
+        let Err(error) = explain(&env, &[], Some(file.clone()), "picker", None) else {
             panic!("a broken file must not be explained");
         };
         assert!(error.contains("not valid TOML"), "{error}");
         // A schema-invalid value is refused too, not defaulted.
         std::fs::write(&file, "picker = 7\n").unwrap();
-        assert!(explain(&env, &[], Some(file), "picker").is_err());
+        assert!(explain(&env, &[], Some(file), "picker", None).is_err());
     }
 
     #[test]
@@ -4069,7 +4167,13 @@ mod tests {
         let mut vars = std::collections::BTreeMap::new();
         vars.insert("THEGN_PROFILE".to_string(), "work".to_string());
         let env = crate::config::MapEnv(vars);
-        let Err(error) = explain(&env, &[], Some(dir.path().join("none.toml")), "picker") else {
+        let Err(error) = explain(
+            &env,
+            &[],
+            Some(dir.path().join("none.toml")),
+            "picker",
+            None,
+        ) else {
             panic!("a broken selected overlay must not be explained");
         };
         assert!(error.contains("profile overlay"), "{error}");
@@ -4083,6 +4187,7 @@ mod tests {
             &["picker=fzf".to_string()],
             Some("/no/such/file".into()),
             "picker",
+            None,
         )
         .unwrap();
         assert_eq!(e.origin, TrustLevel::Runtime);
@@ -4099,6 +4204,7 @@ mod tests {
             &["does.not.exist=true".to_string()],
             Some("/no/such/file".into()),
             "picker",
+            None,
         ) else {
             panic!("an unapplicable --set must not be explained");
         };
@@ -4109,6 +4215,7 @@ mod tests {
             &["picker".to_string()],
             Some("/no/such/file".into()),
             "picker",
+            None,
         ) else {
             panic!("a malformed --set must not be explained");
         };
@@ -4149,7 +4256,7 @@ mod tests {
             "agents",
             "sandbox.default_env",
         ] {
-            let expected = explain(&env, &[], Some(file.clone()), key).unwrap();
+            let expected = explain(&env, &[], Some(file.clone()), key, None).unwrap();
             let actual = layers.origin(key);
             assert_eq!(actual.key, expected.key, "{key}");
             assert_eq!(actual.value, expected.value, "{key}");

@@ -586,13 +586,24 @@ fn stdio_response(
 /// set it + the value at each layer) as plain text for the `explain_config`
 /// tool.
 fn explain_key(key: &str, path: PathBuf) -> String {
+    let repo_root = thegn_core::repo::main_worktree(&startup_worktree());
+    explain_key_for_repo(key, path, repo_root.as_deref())
+}
+
+fn explain_key_for_repo(key: &str, path: PathBuf, repo_root: Option<&Path>) -> String {
     use thegn_core::config::ProcessEnv;
     use thegn_core::config_resolve;
-    let mut origin = match config_resolve::explain(&ProcessEnv, &[], Some(path), key) {
+    let mut origin = match config_resolve::explain(
+        &ProcessEnv,
+        &[],
+        Some(path),
+        key,
+        repo_root,
+    ) {
         Ok(origin) => origin,
         Err(error) => return format!("{key}: unadmitted configuration: {error}\n"),
     };
-    redact_explain_origin(&mut origin);
+    thegn_core::redact::redact_config_origin(&mut origin);
     let mut s = format!(
         "{} = {}\n  set by: {}\n",
         origin.key,
@@ -603,36 +614,6 @@ fn explain_key(key: &str, path: PathBuf) -> String {
         writeln!(s, "    {}: {val}", layer.as_str()).expect("writing to String cannot fail");
     }
     s
-}
-
-fn redact_explain_origin(origin: &mut thegn_core::config_resolve::KeyOrigin) {
-    let key = origin.key.clone();
-    origin.value = redact_explain_value(&key, origin.value.take());
-    for (_, value) in &mut origin.trace {
-        *value = redact_explain_value(&key, value.take());
-    }
-}
-
-fn redact_explain_value(key: &str, value: serde_json::Value) -> serde_json::Value {
-    let segments: Vec<&str> = key.split('.').collect();
-    let leaf = segments.last().copied().unwrap_or(key);
-    let sensitive_key = segments
-        .iter()
-        .find(|segment| thegn_core::redact::is_sensitive(segment));
-    let wrapper_key = sensitive_key.copied().unwrap_or(leaf);
-    let mut wrapped = serde_json::json!({ wrapper_key: value });
-    if sensitive_key.is_some() {
-        thegn_core::redact::redact_json(&mut wrapped);
-    } else {
-        thegn_core::redact::redact_json_at(
-            &segments[..segments.len().saturating_sub(1)],
-            &mut wrapped,
-        );
-    }
-    wrapped
-        .get_mut(wrapper_key)
-        .map(serde_json::Value::take)
-        .unwrap_or(serde_json::Value::Null)
 }
 
 /// The one scope→caps mapping: a state capability is allowed iff the
@@ -3432,6 +3413,37 @@ api_key = "mcp-token-sentinel-9e0"
         assert!(calendar.contains("khal-thegn"), "{calendar}");
         assert!(calendar.contains("KHAL_AUTH"), "{calendar}");
         assert!(token.contains(thegn_core::redact::PLACEHOLDER), "{token}");
+    }
+
+    #[test]
+    fn mcp_explain_config_reports_workspace_override() {
+        use thegn_core::config::{MergeQueueOverlay, WorkspaceConfig};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = dir.path().join("example-repo");
+        std::fs::create_dir(&repo).expect("repo dir");
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.workspace.insert(
+            thegn_core::config::workspace_slug(&repo),
+            WorkspaceConfig {
+                repo_path: Some(repo.to_string_lossy().into_owned()),
+                merge_queue: MergeQueueOverlay {
+                    gate_command: Some("just verify".into()),
+                    ..MergeQueueOverlay::default()
+                },
+                ..WorkspaceConfig::default()
+            },
+        );
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, toml::to_string(&cfg).expect("serialize config"))
+            .expect("write config");
+
+        let output = explain_key_for_repo("merge_queue.gate_command", path, Some(&repo));
+        assert!(
+            output.contains("merge_queue.gate_command = \"just verify\""),
+            "{output}"
+        );
+        assert!(output.contains("workspace:"), "{output}");
     }
 
     #[test]

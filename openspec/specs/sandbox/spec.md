@@ -2861,6 +2861,9 @@ replace the trusted list.
 The system SHALL provide `thegn config explain <key>` reporting the effective
 value, the trust layer that set it, and — for `sandbox.*` keys with a repo path
 — the clamp trace (which requests were denied or are pending, and why).
+When a repository root is supplied, the explanation SHALL include the effective
+`[workspace.<slug>]` value and its `Workspace` trace entry, so CLI and MCP
+explanations report the same repository-specific value.
 The project/worktree Info popup and command palette SHALL expose the same
 read-only explanation for a supplied key in the active or explicitly selected
 repository. The display SHALL preserve the CLI's redaction for the effective
