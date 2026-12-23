@@ -38,3 +38,8 @@ port suffix. A repo overlay MUST NOT be able to set these keys.
   including through a new provider or after the session ID changes
 - **THEN** the configured policy is sent to that session before it is handed out
 - **AND** a later lookup of the same confirmed session ID sends no extra policy
+
+#### Scenario: Readback is the provider's view
+
+- **WHEN** the network policy PATCH succeeds but GET reports a different policy
+- **THEN** verification fails

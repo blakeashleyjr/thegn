@@ -55,6 +55,15 @@ pub struct SandboxView {
     pub cwd: Option<String>,
 }
 
+/// A network policy as the control plane reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObservedPolicy {
+    DenyAll,
+    AllowAll,
+    /// `None` means the API echoed the mode only.
+    Custom { allowed_domains: Option<Vec<String>> },
+}
+
 /// A session's status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionStatus {
@@ -189,6 +198,87 @@ pub fn parse_sandbox(v: &serde_json::Value) -> Result<SandboxView, ApiParseError
         tags,
         cwd: str_of(o, "cwd"),
     })
+}
+
+/// Parse the policy reported by a sandbox or its running session.
+///
+/// The session policy is preferred because it governs the running process.
+/// Different sandbox and session policies are rejected as a split state.
+pub fn parse_observed_policy(
+    v: &serde_json::Value,
+) -> Result<Option<ObservedPolicy>, ApiParseError> {
+    let sandbox = v.get("sandbox").filter(|s| s.is_object()).unwrap_or(v);
+    let session = sandbox
+        .get("session")
+        .or_else(|| v.get("session"))
+        .filter(|s| s.is_object());
+    let sandbox_policy = sandbox
+        .get("networkPolicy")
+        .or_else(|| v.get("networkPolicy"))
+        .map(parse_policy_value)
+        .transpose()?;
+    let session_policy = session
+        .and_then(|s| s.get("networkPolicy"))
+        .map(parse_policy_value)
+        .transpose()?;
+
+    if let (Some(sandbox_policy), Some(session_policy)) =
+        (sandbox_policy.as_ref(), session_policy.as_ref())
+        && !observed_policies_equal(sandbox_policy, session_policy)
+    {
+        return Err(bad("vercel: sandbox and session network policies differ"));
+    }
+    Ok(session_policy.or(sandbox_policy))
+}
+
+/// Parse one `networkPolicy` value from the Vercel control plane.
+pub fn parse_policy_value(p: &serde_json::Value) -> Result<ObservedPolicy, ApiParseError> {
+    match p.get("mode").and_then(serde_json::Value::as_str) {
+        Some("deny-all") => Ok(ObservedPolicy::DenyAll),
+        Some("allow-all") => Ok(ObservedPolicy::AllowAll),
+        Some("custom") => {
+            let allowed_domains = match p.get("allowedDomains") {
+                None => None,
+                Some(domains) => Some(
+                    domains
+                        .as_array()
+                        .ok_or_else(|| bad("vercel: network policy has invalid allowed domains"))?
+                        .iter()
+                        .map(|domain| {
+                            domain.as_str().map(str::to_string).ok_or_else(|| {
+                                bad("vercel: network policy has invalid allowed domains")
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                ),
+            };
+            Ok(ObservedPolicy::Custom { allowed_domains })
+        }
+        _ => Err(bad("vercel: network policy has an unknown mode")),
+    }
+}
+
+fn observed_policies_equal(left: &ObservedPolicy, right: &ObservedPolicy) -> bool {
+    match (left, right) {
+        (
+            ObservedPolicy::Custom {
+                allowed_domains: left,
+            },
+            ObservedPolicy::Custom {
+                allowed_domains: right,
+            },
+        ) => match (left, right) {
+            (Some(left), Some(right)) => {
+                let mut left = left.clone();
+                let mut right = right.clone();
+                left.sort();
+                right.sort();
+                left == right
+            }
+            _ => left == right,
+        },
+        _ => left == right,
+    }
 }
 
 /// Parse one list page: the sandboxes and the next cursor. An element without
@@ -681,6 +771,47 @@ mod tests {
             network_policy_body(&s(&["a.com", "b.com"])),
             json!({"mode": "custom", "allowedDomains": ["a.com", "b.com"]})
         );
+    }
+
+    #[test]
+    fn observed_policy_prefers_session_and_detects_split() {
+        assert_eq!(
+            parse_observed_policy(&json!({
+                "networkPolicy": {"mode": "custom", "allowedDomains": ["github.com"]}
+            }))
+            .unwrap(),
+            Some(ObservedPolicy::Custom {
+                allowed_domains: Some(s(&["github.com"])),
+            })
+        );
+        assert_eq!(
+            parse_observed_policy(&json!({
+                "sandbox": {"name": "demo"},
+                "session": {"networkPolicy": {"mode": "deny-all"}}
+            }))
+            .unwrap(),
+            Some(ObservedPolicy::DenyAll)
+        );
+        assert!(parse_observed_policy(&json!({
+            "sandbox": {"networkPolicy": {"mode": "deny-all"}},
+            "session": {"networkPolicy": {"mode": "allow-all"}}
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn observed_policy_mode_only_and_unknown_mode() {
+        assert_eq!(
+            parse_observed_policy(&json!({"networkPolicy": {"mode": "custom"}})).unwrap(),
+            Some(ObservedPolicy::Custom {
+                allowed_domains: None,
+            })
+        );
+        assert!(parse_observed_policy(&json!({
+            "networkPolicy": {"mode": "weird"}
+        }))
+        .is_err());
+        assert_eq!(parse_observed_policy(&json!({"name": "demo"})).unwrap(), None);
     }
 
     #[test]

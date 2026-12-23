@@ -23,12 +23,12 @@ use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use thegn_core::vercel::admit::{valid_project_id, valid_sandbox_name, valid_team_id};
 use thegn_core::vercel::api::{
-    LogLine, SandboxView, Scope, interactive_host_allowed, parse_list_page, parse_log_line,
-    parse_sandbox, parse_session_usage, parse_snapshots,
+    LogLine, ObservedPolicy, SandboxView, Scope, interactive_host_allowed, parse_list_page,
+    parse_log_line, parse_observed_policy, parse_sandbox, parse_session_usage, parse_snapshots,
 };
 use thegn_core::vercel::token::{TokenKind, classify, oidc_refusal};
 use thegn_core::vercel::usage::{SessionUsage, SnapshotUsage};
@@ -486,6 +486,20 @@ impl VercelClient {
             .map_err(|e| anyhow!("{PROVIDER}: {}: {e}", p.op))
     }
 
+    /// Read the network policy reported by a sandbox or its running session.
+    pub async fn network_policy(&self, name: &str) -> Result<Option<ObservedPolicy>> {
+        let p = retried("get network policy");
+        let name = checked_name(name)?;
+        let url = self.url(&["v2", "sandboxes", name], &[], true)?;
+        let resp = self.send(p, || Ok(self.http.get(url.clone()))).await?;
+        let Some(resp) = self.ok_or_404(resp, p.op).await? else {
+            return Err(anyhow!("{PROVIDER}: get network policy: sandbox {name} not found"));
+        };
+        let v = response_json(resp, PROVIDER, p.op).await?;
+        parse_observed_policy(&v)
+            .map_err(|e| anyhow!("{PROVIDER}: {}: {e}", p.op))
+    }
+
     pub async fn list_page(
         &self,
         cursor: Option<&str>,
@@ -588,7 +602,14 @@ impl VercelClient {
             let policy = body.get("networkPolicy").ok_or_else(|| {
                 anyhow!("{PROVIDER}: {}: request body has no networkPolicy", p.op)
             })?;
-            self.set_session_network_policy(session, policy).await?;
+            self.set_session_network_policy(session, policy)
+                .await
+                .with_context(|| {
+                    format!(
+                        "{PROVIDER}: sandbox {name} policy was updated but running session \
+                         {session} kept its previous policy"
+                    )
+                })?;
         }
         Ok(())
     }
