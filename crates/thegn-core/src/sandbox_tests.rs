@@ -9879,6 +9879,23 @@ fn symlinked_envrc_warns_but_keeps_worktree_writable_on_standard() {
 
 #[cfg(unix)]
 #[test]
+fn symlinked_claude_target_inside_worktree_is_ro_pinned_on_standard() {
+    let fx = git_fixture();
+    std::fs::create_dir_all(fx.wt.join("tools/claude")).unwrap();
+    std::os::unix::fs::symlink("tools/claude", fx.wt.join(".claude")).unwrap();
+    let mut mounts = vec![path_mount(&fx.wt, false)];
+    host_exec_mounts(&mut mounts, &fx.wt, SandboxProfile::Hardened);
+    let wt = fx.wt.display().to_string();
+    assert!(mounts.iter().any(|m| m.dest == wt && !m.ro), "{mounts:?}");
+    let target = std::fs::canonicalize(fx.wt.join("tools/claude")).unwrap();
+    let argv = argv_for(Backend::Bwrap, &fx, mounts);
+    let wt_at = triple_at(&argv, "--bind", &fx.wt).expect("worktree");
+    let at = triple_at(&argv, "--ro-bind", &target).expect("target ro-bind");
+    assert!(wt_at < at, "{argv:?}");
+}
+
+#[cfg(unix)]
+#[test]
 fn symlinked_claude_makes_worktree_ro_on_sealed() {
     let fx = git_fixture();
     std::fs::create_dir(fx.wt.join("tools")).unwrap();

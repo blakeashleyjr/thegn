@@ -312,9 +312,12 @@ worktree's `.claude/`, `.mcp.json`, `.envrc` and `.vscode/tasks.json`
 are read-only too, because the host later runs them. A missing `.claude/` is
 created empty and pinned. The `tasks.json` pin is
 included only when `.vscode` is a real directory; it is omitted when `.vscode`
-is a symlink, even if the target contains `tasks.json`. A symlinked entry is
-never pinned, and on `sealed` and `sealed-tunnel` it makes the whole worktree
-read-only. `standard` is an accident
+is a symlink, even if the target contains `tasks.json`. A symlinked entry whose
+target is inside the worktree has its target pinned read-only on `standard`; a
+target outside the worktree is only warned about. On `sealed` and `sealed-tunnel`
+any symlinked entry makes the whole worktree read-only. The empty `.claude/`
+placeholder is not removed afterwards; git ignores empty directories.
+`standard` is an accident
 guard, not a boundary against a hostile agent: fresh `.mcp.json`, `.envrc` and
 `tasks.json` files the sandbox creates are not pinned, and Landlock-only cannot pin.
 

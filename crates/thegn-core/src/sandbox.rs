@@ -2413,9 +2413,11 @@ fn remote_ensure_real_dir(
 /// `.mcp.json`, `.envrc`, `.vscode/tasks.json`), for profile `standard` and
 /// above. Entries that exist at launch are pinned, and a missing `.claude/`
 /// is created empty first so a sandbox cannot plant Claude hooks there. A
-/// symlinked entry cannot be pinned: it is warned about, and on `sealed` the
-/// worktree bind itself becomes read-only. Emit these AFTER the worktree bind
-/// so the sub-path override wins.
+/// symlinked entry whose target is inside the worktree has that target
+/// pinned; otherwise it is warned about. On `sealed` any symlinked entry makes
+/// the worktree bind itself read-only. The placeholder `.claude/` is never
+/// removed, so an empty one stays behind (git ignores empty directories). Emit
+/// these AFTER the worktree bind so the sub-path override wins.
 fn host_exec_mounts(
     mounts: &mut Vec<Mount>,
     worktree: &std::path::Path,
@@ -2463,12 +2465,19 @@ fn host_exec_mounts(
         }
     }
     let symlinked = crate::host_exec_paths::symlinked_host_exec_entries(worktree, facts);
+    let mut target_pins = Vec::new();
     for path in &symlinked {
-        tracing::warn!(
-            target: "thegn::sandbox",
-            path = %path.display(),
-            "host-executed worktree entry is a symlink and cannot be pinned"
-        );
+        // `standard` is an accident guard: pin the in-worktree target so writes
+        // through the link land on a read-only path. The link itself stays
+        // replaceable, which `sealed` closes by mounting the worktree read-only.
+        match symlink_target_pin(worktree, path) {
+            Some(target) if !fail_closed => target_pins.push(target),
+            _ => tracing::warn!(
+                target: "thegn::sandbox",
+                path = %path.display(),
+                "host-executed entry is a symlink and cannot be pinned"
+            ),
+        }
     }
     if !symlinked.is_empty() && fail_closed {
         worktree_ro = true;
@@ -2492,6 +2501,29 @@ fn host_exec_mounts(
             .iter()
             .map(|path| path_mount(path, true)),
     );
+    mounts.extend(target_pins.iter().map(|path| path_mount(path, true)));
+}
+
+/// The canonical target of a symlinked host-executed `entry` when it resolves
+/// strictly inside `worktree` and has the entry's type (directory for
+/// `.claude`, regular file otherwise); `None` when it cannot be pinned.
+fn symlink_target_pin(
+    worktree: &std::path::Path,
+    entry: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let root = std::fs::canonicalize(worktree).ok()?;
+    let target = std::fs::canonicalize(entry).ok()?;
+    if target == root || !target.starts_with(&root) {
+        return None;
+    }
+    let meta = std::fs::metadata(&target).ok()?;
+    let wants_dir = entry.file_name().is_some_and(|name| name == ".claude");
+    let right_type = if wants_dir {
+        meta.is_dir()
+    } else {
+        meta.is_file()
+    };
+    right_type.then_some(target)
 }
 
 /// Empty directory kept inside each writable `refs/heads/<parent>/` and
