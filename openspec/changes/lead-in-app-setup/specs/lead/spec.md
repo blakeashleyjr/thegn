@@ -18,7 +18,26 @@ the config writer, confirm before restarting the daemon, run the agent and MCP l
 #### Scenario: Resume
 
 - **WHEN** the setup is interrupted and the jump key is pressed again
-- **THEN** the step shown is derived from the config file and host state, not remembered state
+- **THEN** the step shown is derived from the effective config and host state, not remembered state
+
+#### Scenario: Login tab exits
+
+- **WHEN** the login tab the setup opened exits
+- **THEN** setup probes the login again and shows the next step without a key press
+- **AND** when no login was saved it says so and offers the login tab again
+
+#### Scenario: Config cannot be edited in place
+
+- **WHEN** the config step is reached and `config.toml` is a link or read-only, or the write is
+  refused as read-only
+- **THEN** setup shows the exact TOML to add where the file is generated and a "check again" row
+- **AND** it does not edit the file
+
+#### Scenario: Config comes from another layer
+
+- **WHEN** the effective config already names the agent and enables the daemon and the preview, but
+  the user config file does not state them
+- **THEN** the config step is skipped
 
 #### Scenario: Resume with a delimiter in the configured Claude agent name
 
@@ -65,6 +84,31 @@ the config writer, confirm before restarting the daemon, run the agent and MCP l
 - **WHEN** Lead MCP prepare mints a pairing and cannot publish its config file
 - **THEN** prepare revokes the pairing minted by that call
 - **AND** any newer pairing for the same label remains live
+
+### Requirement: Lead readiness is probed truthfully and off the event loop
+
+The Lead jump key SHALL perform no file, process or network I/O on the event loop. Hydration workers
+SHALL cache the readiness facts of a configured Lead, and only while `[lead]` is configured. The jump
+SHALL open a Lead that valid, recent cached facts call ready, and SHALL otherwise probe on a worker
+and decide on that answer. The listener SHALL count as up only when this state directory's daemon is
+running and the published address answers. A login SHALL count when the private home's credentials
+file holds one, or, on macOS with keychain access allowed, when the keychain holds the item for that
+home.
+
+#### Scenario: Stale listener address
+
+- **WHEN** the control address file exists and no daemon is running
+- **THEN** the listener reads as not up
+
+#### Scenario: Keychain login
+
+- **WHEN** the Lead's login exists only as the keychain item for its private home
+- **THEN** the Lead reads as logged in
+
+#### Scenario: Jump with nothing cached
+
+- **WHEN** the jump key is pressed before any readiness facts are cached
+- **THEN** a worker probes them and the jump is decided on its answer
 
 ### Requirement: Stable keeps an explicitly set-up Lead
 

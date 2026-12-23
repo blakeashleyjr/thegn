@@ -9618,6 +9618,7 @@ async fn event_loop<T: Terminal>(
     );
 
     let mut current_config = keymap.config().clone();
+    let mut lead_login = crate::lead::setup::LoginWait::default();
     let mut voice = crate::voice::VoiceController::new(current_config.voice.clone());
     let mut theme_builder: Option<crate::theme_builder::ThemeBuilder> = None;
     panel_ui
@@ -10140,52 +10141,69 @@ async fn event_loop<T: Terminal>(
         }};
     }
 
+    // Run a Lead-setup job off the loop; `RefreshKind::LeadSetup` answers.
+    macro_rules! lead_job {
+        ($job:expr) => {
+            crate::lead::setup::spawn_job($job, keymap.config(), &refresh_tx, &waker)
+        };
+    }
+
+    // The jump key and every Lead click. No file I/O here: the decision reads
+    // cached facts, and anything they cannot settle is probed off the loop and
+    // comes back as `jump_lead!(probed)`.
     macro_rules! jump_lead {
-        () => {
-            jump_lead!(false);
-        };
-        (after_restart) => {
-            jump_lead!(true);
-        };
-        ($after_restart:expr) => {{
-            let outcome = if $after_restart {
-                crate::lead::group::jump_after_restart(
-                    keymap.config(),
-                    &mut session,
-                    &mut panes,
-                    &pending_db_tx,
-                    &waker,
-                    &mut crate::handlers::tab_keys::GroupIndexedState {
-                        respawn_crash_count: &mut respawn_crash_count,
-                        shell_watchdog_fired: &mut shell_watchdog_fired,
-                        shell_watchdog_extended: &mut shell_watchdog_extended,
-                    },
-                )
-            } else {
-                crate::lead::group::jump(
+        () => {{
+            let cached = crate::lead::setup::FACTS.for_jump();
+            jump_lead!(@known crate::lead::group::Known::Cached(cached.as_ref()), false);
+        }};
+        ($probed:expr) => {{
+            let probed: crate::lead::setup::Jump = $probed;
+            jump_lead!(
+                @known crate::lead::group::Known::Fresh(&probed.facts),
+                probed.after_restart
+            );
+        }};
+        (@known $known:expr, $after_restart:expr) => {{
+            let known = $known;
+            let outcome = match &known {
+                crate::lead::group::Known::Fresh(facts) if $after_restart => {
+                    crate::lead::group::jump_after_restart(
+                        keymap.config(),
+                        facts,
+                        &mut session,
+                        &mut panes,
+                        &pending_db_tx,
+                        &waker,
+                        &mut crate::handlers::tab_keys::GroupIndexedState {
+                            respawn_crash_count: &mut respawn_crash_count,
+                            shell_watchdog_fired: &mut shell_watchdog_fired,
+                            shell_watchdog_extended: &mut shell_watchdog_extended,
+                        },
+                    )
+                }
+                known => crate::lead::group::jump(
                     keymap.config(),
                     &mut session,
                     &mut panes,
                     &model.sidebar_db_terminals,
-                    || {
-                        let host = crate::lead::setup::RealHost {
-                            cfg: keymap.config(),
-                        };
-                        crate::lead::setup::Host::facts(&host)
-                    },
+                    known,
                     |session, panes| {
                         let choice = crate::lead::group::lead_choice();
                         crate::handlers::terminal::persist(&choice, &pending_db_tx, &waker);
                         crate::handlers::terminal::push_terminal_group(session, panes, &choice);
                     },
-                )
+                ),
             };
             match outcome {
+                crate::lead::group::JumpOutcome::Probe => {
+                    model.status = crate::lead::setup::CHECKING.into();
+                    lead_job!(crate::lead::setup::Job::Probe(crate::lead::setup::Then::Jump));
+                }
                 crate::lead::group::JumpOutcome::Setup => {
                     // Not configured or not ready: the guided in-app setup.
-                    active_menu = Some(crate::lead::setup::begin(&crate::lead::setup::RealHost {
-                        cfg: keymap.config(),
-                    }));
+                    if let crate::lead::group::Known::Fresh(facts) = &known {
+                        active_menu = Some(crate::lead::setup::begin(facts));
+                    }
                     focus.zone = crate::focus::Zone::Center;
                 }
                 crate::lead::group::JumpOutcome::Activate(t) => {
@@ -12556,6 +12574,13 @@ async fn event_loop<T: Terminal>(
             &refresh_tx,
             &waker,
         );
+        // The Lead setup's login tab closed: probe again and show the next step.
+        if let Some(job) = lead_login.on_exit(&drain_summary.exited) {
+            crate::lead::setup::FACTS.invalidate();
+            model.status = crate::lead::setup::CHECKING.into();
+            lead_job!(job);
+            dirty = true;
+        }
         // A sole pane's exit left its dead leaf for the materialize pipeline —
         // but the lazy-materialize block runs BEFORE this drain in the loop
         // body, so without a pulse the respawn would wait for the next
@@ -17007,6 +17032,7 @@ async fn event_loop<T: Terminal>(
                     // Unconditional: the keymap carries the whole config
                     // (`keymap.config()`), so it must follow every reload.
                     keymap = rebuild_keymap(&new_cfg, &session);
+                    crate::lead::setup::FACTS.invalidate();
                     // Sidebar, bars/stats/usage/accent, weather, calendar,
                     // refresh cadences, notifications, panel, help, media and
                     // automation hooks (handlers/config_reload.rs), gated on
@@ -17723,37 +17749,18 @@ async fn event_loop<T: Terminal>(
                 }
                 // A Lead-setup background job finished: reopen the flow's menu.
                 RefreshKind::LeadSetup(done) => {
-                    match *done {
-                        crate::lead::setup::Async::Restarted { result, .. } => match result {
-                            Ok(()) => {
-                                let host = crate::lead::setup::RealHost {
-                                    cfg: keymap.config(),
-                                };
-                                if !crate::lead::setup::Host::facts(&host).logged_in {
-                                    active_menu = Some(crate::lead::setup::after_restart(&host));
-                                } else {
-                                    active_menu = None;
-                                    model.status = "daemon stopped; reopening the Lead".into();
-                                    jump_lead!(after_restart);
-                                }
-                            }
-                            Err(error) => {
-                                model.status = format!("daemon not restarted: {error}");
-                                active_menu = Some(crate::lead::setup::begin(
-                                    &crate::lead::setup::RealHost {
-                                        cfg: keymap.config(),
-                                    },
-                                ));
-                            }
-                        },
-                        done => {
-                            active_menu = Some(crate::lead::setup::async_menu(
-                                &crate::lead::setup::RealHost {
-                                    cfg: keymap.config(),
-                                },
-                                done,
-                            ));
-                        }
+                    if model.status == crate::lead::setup::CHECKING {
+                        model.status.clear();
+                    }
+                    let next = crate::lead::setup::deliver(*done);
+                    if let Some(status) = next.status {
+                        model.status = status;
+                    }
+                    if let Some(menu) = next.menu {
+                        active_menu = Some(menu);
+                    }
+                    if let Some(jump) = next.jump {
+                        jump_lead!(jump);
                     }
                     dirty = true;
                 }
@@ -23758,10 +23765,10 @@ async fn event_loop<T: Terminal>(
                         need_relayout = true;
                     }
                     if applied.open_lead_setup {
-                        active_menu =
-                            Some(crate::lead::setup::begin(&crate::lead::setup::RealHost {
-                                cfg: keymap.config(),
-                            }));
+                        model.status = crate::lead::setup::CHECKING.into();
+                        lead_job!(crate::lead::setup::Job::Probe(
+                            crate::lead::setup::Then::Begin
+                        ));
                     }
                     dirty = true;
                     continue;
@@ -24707,12 +24714,8 @@ async fn event_loop<T: Terminal>(
                             if let menu::MenuChoice::Confirm { tag, arg } = &choice
                                 && *tag == crate::lead::setup::TAG
                             {
-                                let applied = crate::lead::setup::apply(
-                                    &mut crate::lead::setup::RealHost {
-                                        cfg: keymap.config(),
-                                    },
-                                    arg,
-                                );
+                                let applied =
+                                    crate::lead::setup::apply(&crate::lead::setup::RealHost, arg);
                                 if let Some(status) = applied.status {
                                     model.status = status;
                                 }
@@ -24720,15 +24723,10 @@ async fn event_loop<T: Terminal>(
                                     active_menu = Some(next);
                                 }
                                 if let Some(job) = applied.job {
-                                    crate::lead::setup::spawn_job(
-                                        job,
-                                        keymap.config(),
-                                        &refresh_tx,
-                                        &waker,
-                                    );
+                                    lead_job!(job);
                                 }
                                 if let Some(argv) = applied.tab
-                                    && crate::actions::open_argv_tab(
+                                    && let Some(pane) = crate::actions::open_argv_tab_id(
                                         &mut session,
                                         &mut panes,
                                         &argv,
@@ -24736,6 +24734,9 @@ async fn event_loop<T: Terminal>(
                                         chrome.center,
                                     )
                                 {
+                                    if let Some(plan) = applied.login {
+                                        lead_login.arm(pane, plan);
+                                    }
                                     focus.zone = crate::focus::Zone::Center;
                                     refresh_tab_model(&mut model, &session, &mut sb);
                                     need_relayout = true;

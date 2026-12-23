@@ -13,7 +13,7 @@
 //! operator's own terminal (a Lead, a worker, a pipeline stage, a pipe).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use thegn_core::config::Config;
@@ -164,6 +164,130 @@ fn read_regular(from: &Path, name: &str) -> anyhow::Result<Option<Vec<u8>>> {
     file.read_to_end(&mut bytes)
         .with_context(|| format!("reading {}", path.display()))?;
     Ok(Some(bytes))
+}
+
+/// The keychain service Claude Code stores its login under on macOS when
+/// `CLAUDE_CONFIG_DIR` is set to `config_dir`: the login is per config dir, so
+/// the Lead's never collides with the operator's own.
+fn keychain_service(config_dir: &Path) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(config_dir.to_string_lossy().as_bytes());
+    let suffix: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+    format!("Claude Code-credentials-{suffix}")
+}
+
+/// Run macOS's `security` with a deadline (a locked keychain can prompt), and
+/// return its stdout when it succeeds. Blocking: never on the event loop.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs on a worker or the login CLI; each wait follows kill or an exited try_wait"
+)]
+fn security(args: &[&str], limit: std::time::Duration) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut child = std::process::Command::new("/usr/bin/security")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    // Drain on a thread, so a reply larger than the pipe cannot stall the exit.
+    let reader = thegn_core::thread_name::spawn_named("thegn-keychain", move || {
+        crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
+        let mut out = Vec::new();
+        stdout.read_to_end(&mut out).map(|_| out)
+    });
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                if let Err(error) = child.kill().and_then(|()| child.wait().map(|_| ())) {
+                    tracing::debug!(target: "thegn::lead", %error, "keychain probe: could not stop security");
+                }
+                return None;
+            }
+        }
+    };
+    let out = reader.join().ok()?.ok()?;
+    status.success().then_some(out)
+}
+
+/// Whether a keychain item exists. Attributes only: reading the secret could
+/// prompt the user from a background probe.
+fn keychain_has(service: &str) -> bool {
+    security(
+        &["find-generic-password", "-s", service],
+        std::time::Duration::from_secs(2),
+    )
+    .is_some()
+}
+
+/// The Lead agent's private home for `harness`, whether or not it exists.
+fn harness_home(harness: &str, state_home: &Path) -> PathBuf {
+    state_home
+        .join("thegn")
+        .join(thegn_core::lead_sandbox::HARNESS_HOME_DIR)
+        .join(harness)
+}
+
+/// Whether the Lead's agent has a login the sandboxed Lead can use. Blocking.
+/// `keychain_allowed` is `[lead] macos_keychain`.
+pub(crate) fn logged_in(harness: &str, state_home: &Path, keychain_allowed: bool) -> bool {
+    let keychain = (std::env::consts::OS == "macos" && keychain_allowed)
+        .then_some(&keychain_has as &dyn Fn(&str) -> bool);
+    logged_in_with(harness, &harness_home(harness, state_home), keychain)
+}
+
+/// [`logged_in`] over an injected keychain (`None`: no usable keychain). A
+/// credentials file counts only when it holds a login: Claude Code keeps MCP
+/// tokens in the same file, so its presence alone proves nothing.
+fn logged_in_with(harness: &str, home: &Path, keychain: Option<&dyn Fn(&str) -> bool>) -> bool {
+    let marker = thegn_core::harness::harness(harness)
+        .and_then(thegn_core::harness::Harness::home)
+        .map_or(".credentials.json", |h| h.auth_marker);
+    let file = home.join(marker);
+    if harness != "claude" {
+        return file.is_file();
+    }
+    let in_file = std::fs::read(file)
+        .ok()
+        .and_then(|bytes| thegn_core::usage::parse_claude_credentials(&bytes))
+        .is_some_and(|creds| !creds.token.trim().is_empty());
+    // The launch hands the agent the resolved path, so hash that one.
+    in_file
+        || keychain.is_some_and(|has| {
+            let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+            has(&keychain_service(&home))
+        })
+}
+
+/// On macOS Claude Code saves the login to the keychain, under this login's
+/// throwaway config dir, and writes no file. Move it into `from` as the file
+/// every other platform gets, so [`install_login_files`] can install it (the
+/// agent reads that file when its own keychain item is absent). `read` and
+/// `forget` are the keychain.
+fn keychain_login_to_file(
+    from: &Path,
+    read: impl FnOnce(&str) -> Option<Vec<u8>>,
+    forget: impl FnOnce(&str),
+) -> anyhow::Result<()> {
+    if read_regular(from, ".credentials.json")?.is_some() {
+        return Ok(());
+    }
+    let service = keychain_service(from);
+    let Some(secret) = read(&service) else {
+        return Ok(());
+    };
+    thegn_core::fsperm::write_owner_only_new(&from.join(".credentials.json"), secret.trim_ascii())
+        .context("saving the keychain login")?;
+    // Its config dir is about to be deleted, so nothing could use the item.
+    forget(&service);
+    Ok(())
 }
 
 /// Copy the login's `.credentials.json` (required) into the Lead's private
@@ -342,6 +466,19 @@ pub(crate) fn run(cfg: &Config, mcp: Option<&str>) -> anyhow::Result<()> {
             tracing::info!(target: "thegn::lead", "lead login: running the Lead agent on the host");
             thegn_core::outln!("log in with /login, then exit");
             let (_status, _interrupted) = wait_interactive(cmd)?;
+            if std::env::consts::OS == "macos" {
+                // The operator is at this terminal and may have to unlock.
+                let limit = std::time::Duration::from_secs(30);
+                keychain_login_to_file(
+                    login.tmp.path(),
+                    |service| security(&["find-generic-password", "-w", "-s", service], limit),
+                    |service| {
+                        if security(&["delete-generic-password", "-s", service], limit).is_none() {
+                            tracing::warn!(target: "thegn::lead", "lead login: the temporary keychain item was not removed");
+                        }
+                    },
+                )?;
+            }
             install_login_files(login.tmp.path(), &dest)
         }
         Some(server) => {
@@ -636,6 +773,70 @@ mod tests {
                 .join("thegn/lead-harness/mcp/mcp-auth/mcp-remote-0.1/server_tokens.json")
                 .exists()
         );
+    }
+
+    const LOGIN: &str = r#"{"claudeAiOauth":{"accessToken":"tok"}}"#;
+
+    #[test]
+    fn a_keychain_login_counts_and_is_looked_up_under_the_private_home() {
+        let root = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(root.path()).unwrap();
+        // No file at all, as on macOS after the agent moved its login.
+        assert!(!logged_in_with("claude", &home, None));
+        assert!(!logged_in_with("claude", &home, Some(&|_| false)));
+        let ours = keychain_service(&home);
+        assert!(logged_in_with("claude", &home, Some(&|s| s == ours)));
+        // The operator's own login is not the Lead's.
+        assert!(!logged_in_with(
+            "claude",
+            &home,
+            Some(&|s| s == "Claude Code-credentials")
+        ));
+    }
+
+    #[test]
+    fn a_credentials_file_counts_only_when_it_holds_a_login() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join(".credentials.json");
+        for (text, want) in [
+            (LOGIN, true),
+            (r#"{"mcpOAuth":{"x":{"accessToken":"t"}}}"#, false),
+            (r#"{"claudeAiOauth":{"accessToken":""}}"#, false),
+            ("", false),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(logged_in_with("claude", root.path(), None), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_keychain_only_login_is_installed_and_its_temporary_item_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("from");
+        std::fs::create_dir(&from).unwrap();
+        let to =
+            thegn_core::fsperm::ensure_private_dir_beneath(root.path(), Path::new("to")).unwrap();
+        let mut forgotten = None;
+        keychain_login_to_file(
+            &from,
+            |service| (service == keychain_service(&from)).then(|| format!("{LOGIN}\n").into()),
+            |service| forgotten = Some(service.to_owned()),
+        )
+        .unwrap();
+        install_login_files(&from, &to).unwrap();
+        assert!(logged_in_with("claude", to.path(), None));
+        assert_eq!(forgotten, Some(keychain_service(&from)));
+
+        // A file login never touches the keychain.
+        keychain_login_to_file(&from, |_| panic!("read"), |_| panic!("forget")).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keychain_service_is_stable_per_config_dir() {
+        // sha256("/tmp/x") starts with the four bytes shown.
+        let service = keychain_service(Path::new("/tmp/x"));
+        assert_eq!(service, "Claude Code-credentials-2e56aa36");
     }
 
     #[test]

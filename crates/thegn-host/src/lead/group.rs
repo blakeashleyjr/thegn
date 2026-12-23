@@ -66,10 +66,7 @@ fn plan_with_facts(
     db_terminals: &[TerminalRow],
     facts: &super::setup::Facts,
 ) -> JumpPlan {
-    if !super::enabled(cfg)
-        || (!facts.dev_channel && !facts.file_preview)
-        || !facts.sandbox_available
-    {
+    if !super::enabled(cfg) || (!facts.dev_channel && !facts.preview) || !facts.sandbox_available {
         return JumpPlan::Disabled;
     }
     // A registered or already-open Lead can outlive the daemon listener it
@@ -95,42 +92,41 @@ fn plan_with_facts(
     JumpPlan::Create
 }
 
-fn decision_for_jump<F>(
-    cfg: &thegn_core::config::Config,
-    session: &crate::session::Session,
-    db_terminals: &[TerminalRow],
-    facts: F,
-) -> JumpPlan
-where
-    F: FnOnce() -> super::setup::Facts,
-{
-    if !super::enabled(cfg) {
-        return JumpPlan::Disabled;
-    }
-    let facts = facts();
-    plan_with_facts(cfg, session, db_terminals, &facts)
+/// The readiness facts a jump decides on. The jump runs on the event loop, so
+/// it only ever sees facts a worker already gathered.
+pub(crate) enum Known<'a> {
+    /// The cache: good enough to open a ready Lead, never to call it unready.
+    Cached(Option<&'a super::setup::Facts>),
+    /// Probed for this very jump.
+    Fresh(&'a super::setup::Facts),
 }
 
-/// Decide a Lead jump from one injected host-facts snapshot, then activate a
-/// target through the caller's normal row door or run the supplied creation
-/// effect. The caller opens setup for a disabled or unready Lead and refreshes
-/// layout after a newly created group.
-pub(crate) fn jump<F, C>(
+/// Decide a Lead jump from facts already in memory, then activate a target
+/// through the caller's normal row door or run the supplied creation effect.
+/// Cached facts that are missing or say "not ready" ask the caller for a fresh
+/// probe; fresh ones that do open setup.
+pub(crate) fn jump<C>(
     cfg: &thegn_core::config::Config,
     session: &mut crate::session::Session,
     panes: &mut crate::panes::Panes,
     db_terminals: &[TerminalRow],
-    facts: F,
+    known: &Known<'_>,
     create: C,
 ) -> JumpOutcome
 where
-    F: FnOnce() -> super::setup::Facts,
     C: FnOnce(&mut crate::session::Session, &mut crate::panes::Panes),
 {
-    // Readiness applies to resident and registered groups too. Capture the
-    // blocking host facts once, then use that same snapshot for the decision.
-    match decision_for_jump(cfg, session, db_terminals, facts) {
-        JumpPlan::Disabled => JumpOutcome::Setup,
+    let (facts, fresh) = match known {
+        Known::Cached(facts) => (*facts, false),
+        Known::Fresh(facts) => (Some(*facts), true),
+    };
+    // Readiness applies to resident and registered groups too.
+    let plan = facts.map_or(JumpPlan::Disabled, |facts| {
+        plan_with_facts(cfg, session, db_terminals, facts)
+    });
+    match plan {
+        JumpPlan::Disabled if fresh => JumpOutcome::Setup,
+        JumpPlan::Disabled => JumpOutcome::Probe,
         JumpPlan::Activate(t) => JumpOutcome::Activate(t),
         JumpPlan::Create => {
             create(session, panes);
@@ -145,13 +141,14 @@ where
 /// restoring the terminal is what starts the daemon on its next attach.
 pub(crate) fn jump_after_restart(
     cfg: &thegn_core::config::Config,
+    facts: &super::setup::Facts,
     session: &mut crate::session::Session,
     panes: &mut crate::panes::Panes,
     tx: &tokio::sync::mpsc::UnboundedSender<crate::run::run_pending_db::PendingDbResult>,
     waker: &termwiz::terminal::TerminalWaker,
     group_indexed_state: &mut crate::handlers::tab_keys::GroupIndexedState<'_>,
 ) -> JumpOutcome {
-    if !super::enabled(cfg) || super::disabled_reason(cfg).is_some() {
+    if !super::enabled(cfg) || (!facts.dev_channel && !facts.preview) || !facts.sandbox_available {
         return JumpOutcome::Setup;
     }
     let choice = lead_choice();
@@ -213,6 +210,9 @@ pub(crate) fn is_setup_target(target: &RowTarget, cfg: &thegn_core::config::Conf
 pub(crate) enum JumpOutcome {
     /// The Lead is not set up (or not ready): open the in-app setup flow.
     Setup,
+    /// The cached facts do not show a ready Lead: probe off the event loop and
+    /// decide again on the answer.
+    Probe,
     /// Activate this row target.
     Activate(RowTarget),
     /// A new group was pushed: refresh the model, persist the layout, relayout.
@@ -224,7 +224,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ready_registered_lead_jump_reads_one_facts_snapshot() {
+    fn ready_registered_lead_jumps_from_cached_facts() {
         let cfg = thegn_core::config::Config {
             lead: Some(thegn_core::config_lead::LeadConfig::default()),
             ..Default::default()
@@ -236,7 +236,6 @@ mod tests {
         };
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let mut panes = crate::panes::Panes::new(tx);
-        let calls = std::cell::Cell::new(0);
         let registered = [row(LEAD_GROUP_NAME, LEAD_TERMINAL_KIND)];
 
         let outcome = jump(
@@ -244,18 +243,14 @@ mod tests {
             &mut session,
             &mut panes,
             &registered,
-            || {
-                calls.set(calls.get() + 1);
-                ready_facts()
-            },
+            &Known::Cached(Some(&ready_facts())),
             |_, _| panic!("registered Lead must not create a terminal"),
         );
 
-        assert_eq!(calls.get(), 1);
         assert_eq!(
             match outcome {
                 JumpOutcome::Activate(target) => target,
-                JumpOutcome::Setup => panic!("ready Lead should activate"),
+                JumpOutcome::Setup | JumpOutcome::Probe => panic!("ready Lead should activate"),
                 JumpOutcome::Created => panic!("registered Lead should not be created"),
             },
             RowTarget::Workspace {
@@ -263,6 +258,61 @@ mod tests {
                 group: Some(LEAD_GROUP_NAME.into()),
             },
         );
+    }
+
+    /// The jump path takes facts, never a probe: with nothing cached, or a
+    /// cached "not ready", it asks for one instead of doing I/O on the loop,
+    /// and only the fresh answer opens setup.
+    #[test]
+    fn a_jump_without_ready_cached_facts_asks_for_a_probe_off_the_loop() {
+        use super::super::setup::{Facts, FactsCache};
+        let cfg = thegn_core::config::Config {
+            lead: Some(thegn_core::config_lead::LeadConfig::default()),
+            ..Default::default()
+        };
+        let mut session = crate::session::Session {
+            id: "s".into(),
+            worktrees: vec![],
+            active: 0,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut panes = crate::panes::Panes::new(tx);
+        let probes = std::cell::Cell::new(0);
+        let cache = FactsCache::new();
+        let fake_fs = |facts: Facts| {
+            probes.set(probes.get() + 1);
+            facts
+        };
+        let mut press =
+            |known: &Known<'_>| jump(&cfg, &mut session, &mut panes, &[], known, |_, _| {});
+
+        let cached = cache.for_jump();
+        assert!(matches!(
+            press(&Known::Cached(cached.as_ref())),
+            JumpOutcome::Probe
+        ));
+        assert_eq!(probes.get(), 0, "the key press itself probes nothing");
+
+        // The worker answers; a ready Lead then opens from memory every time.
+        cache.refresh(|| fake_fs(ready_facts()));
+        for _ in 0..3 {
+            let cached = cache.for_jump();
+            assert!(matches!(
+                press(&Known::Cached(cached.as_ref())),
+                JumpOutcome::Created
+            ));
+        }
+        assert_eq!(probes.get(), 1);
+
+        let unready = Facts {
+            logged_in: false,
+            ..ready_facts()
+        };
+        assert!(matches!(
+            press(&Known::Cached(Some(&unready))),
+            JumpOutcome::Probe
+        ));
+        assert!(matches!(press(&Known::Fresh(&unready)), JumpOutcome::Setup));
     }
 
     fn ready_facts() -> super::super::setup::Facts {
@@ -384,16 +434,17 @@ mod tests {
         };
         let facts = crate::lead::setup::Facts {
             dev_channel: true,
-            file_preview: true,
+            preview: true,
             agents: vec![],
-            file_agent: Some("claude".into()),
-            file_host_network: false,
-            file_macos_keychain: None,
+            agent: Some("claude".into()),
+            host_network: false,
+            macos_keychain: None,
             daemon_enabled: true,
             sandbox_available: true,
             listener_up: false,
             logged_in: true,
             mcp_servers: vec![],
+            config_read_only: false,
         };
         assert_eq!(
             plan_with_facts(&cfg, &session, &[], &facts),
@@ -414,16 +465,17 @@ mod tests {
         };
         let facts = crate::lead::setup::Facts {
             dev_channel: true,
-            file_preview: true,
+            preview: true,
             agents: vec![],
-            file_agent: Some("claude".into()),
-            file_host_network: false,
-            file_macos_keychain: None,
+            agent: Some("claude".into()),
+            host_network: false,
+            macos_keychain: None,
             daemon_enabled: true,
             sandbox_available: true,
             listener_up: false,
             logged_in: true,
             mcp_servers: vec![],
+            config_read_only: false,
         };
         assert_eq!(
             plan_with_facts(&cfg, &session, &[], &facts),
