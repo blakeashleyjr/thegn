@@ -145,6 +145,10 @@ impl<R: std::io::Read + std::os::windows::io::AsRawHandle> super::GatePipe for R
 use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_OBJECT_0,
 };
+#[cfg(feature = "iroh")]
+use windows_sys::Win32::System::Console::{
+    CONSOLE_SCREEN_BUFFER_INFO, GetConsoleScreenBufferInfo, STD_OUTPUT_HANDLE,
+};
 use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, SetStdHandle};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -230,6 +234,69 @@ pub(super) fn redirect_stderr_to(file: std::fs::File) -> Option<StderrGuard> {
             return None;
         }
         Some(StderrGuard { saved, _file: file })
+    }
+}
+
+/// Visible console window width in columns, ignoring the wider scrollback
+/// buffer.
+#[cfg(feature = "iroh")]
+fn window_columns(info: &CONSOLE_SCREEN_BUFFER_INFO) -> Option<usize> {
+    let width = i32::from(info.srWindow.Right) - i32::from(info.srWindow.Left) + 1;
+    usize::try_from(width).ok().filter(|width| *width > 0)
+}
+
+/// Columns of the visible console window attached to stdout; `None` for
+/// redirected stdout so callers fall back to `COLUMNS` or 80.
+#[cfg(feature = "iroh")]
+pub(crate) fn stdout_columns() -> Option<usize> {
+    // SAFETY: GetStdHandle only reads this process's std-handle slot;
+    // GetConsoleScreenBufferInfo writes one zero-initialized out-param when
+    // stdout is a console and fails harmlessly when it is redirected.
+    unsafe {
+        let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut info: CONSOLE_SCREEN_BUFFER_INFO = std::mem::zeroed();
+        if GetConsoleScreenBufferInfo(handle, &mut info) == 0 {
+            return None;
+        }
+        window_columns(&info)
+    }
+}
+
+#[cfg(all(test, feature = "iroh"))]
+mod stdout_columns_tests {
+    use super::*;
+    use windows_sys::Win32::System::Console::{COORD, SMALL_RECT};
+
+    fn buffer_info(left: i16, right: i16) -> CONSOLE_SCREEN_BUFFER_INFO {
+        CONSOLE_SCREEN_BUFFER_INFO {
+            dwSize: COORD { X: 120, Y: 30 },
+            srWindow: SMALL_RECT {
+                Left: left,
+                Top: 0,
+                Right: right,
+                Bottom: 29,
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn viewport_width_uses_visible_window_and_refuses_wider_qr() {
+        let columns = window_columns(&buffer_info(10, 69)).unwrap();
+        assert_eq!(columns, 60);
+        let payload = "x".repeat(300);
+        let error = crate::qr::render_for_width(&payload, columns)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("60"), "{error}");
+    }
+
+    #[test]
+    fn empty_console_window_has_no_columns() {
+        assert_eq!(window_columns(&buffer_info(5, 4)), None);
     }
 }
 

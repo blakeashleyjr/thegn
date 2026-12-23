@@ -219,7 +219,7 @@ fn gather(
     // default TTL an approval the config keeps live reads expired (or the
     // reverse), and the overview disagrees with the list.
     let approvals_pending = section(&mut errors, "approvals", || {
-        super::approvals::pending_with_ttl(db, now_ms, approval_ttl_secs, limit)
+        super::approvals::pending_with_ttl(db, now_ms, approval_ttl_secs, limit, None)
     });
     let calendar_today = section(&mut errors, "calendar", || {
         calendar_today(db, calendar_cfg, now)

@@ -730,6 +730,9 @@ pub async fn run(
             NetCmd::BindingsSet { body, req } => {
                 spawn(Box::pin(bindings::set(ctx.clone(), body, req)))
             }
+            NetCmd::ConnectionAct { body, req } => {
+                spawn(Box::pin(bindings::act(ctx.clone(), body, req)))
+            }
             NetCmd::ReviewLogs {
                 worktree,
                 run,

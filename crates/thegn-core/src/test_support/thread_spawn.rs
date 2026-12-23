@@ -81,9 +81,13 @@ fn production_code_without_literals(code: &str) -> String {
     code
 }
 
+/// Byte offset of the first inline module whose attribute lines make it
+/// test-only. Each attribute line must hold only attributes (it ends in `]`):
+/// a line such as `#[cfg(test)] mod tests;` or `#[cfg(test)] use x;` is a
+/// complete item, so it must not lend its `cfg(test)` to the next `mod`.
 fn inline_test_module_start(code: &str) -> Option<usize> {
     let header = Regex::new(
-        r"(?m)((?:^[ \t]*#[^\n]*\n)+)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{",
+        r"(?m)((?:^[ \t]*#[^\n]*\][ \t]*\r?\n)+)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{",
     )
     .expect("inline module header regex is valid");
 
@@ -230,6 +234,14 @@ mod tests {
             ("#[cfg(not(test))] mod real { thread::spawn(|| {}); }", true),
             ("#[cfg(test)] mod tests;\nthread::spawn(|| {});", true),
             (
+                "#[cfg(test)] mod tests;\nmod real { thread::spawn(|| {}); }",
+                true,
+            ),
+            (
+                "#[cfg(test)] use super::*;\npub(crate) mod real { thread::spawn(|| {}); }",
+                true,
+            ),
+            (
                 "#[cfg(all(test, not(windows)))]\nmod tests { thread::spawn(|| {}); }",
                 false,
             ),
@@ -282,7 +294,7 @@ mod production {
 
     #[test]
     fn bad_thread_name_literals_cover_builder_and_spawn_named_shapes() {
-        let cases: [(&str, &[&str]); 15] = [
+        let cases: [(&str, &[&str]); 16] = [
             (
                 r#"std::thread::Builder::new().name("thegn-plugin-once".into()).spawn(f);"#,
                 &["thegn-plugin-once"],
@@ -331,6 +343,10 @@ mod tests { fn t() { std::thread::Builder::new().name("private-late-resource"); 
             (
                 "let s = \"\n#[cfg(test)]\nmod x {\";\nspawn_named(\"late-name\", f);",
                 &["late-name"],
+            ),
+            (
+                "#[cfg(test)] mod tests;\nmod real { fn f() { spawn_named(\"hidden-name\", f); } }",
+                &["hidden-name"],
             ),
         ];
 

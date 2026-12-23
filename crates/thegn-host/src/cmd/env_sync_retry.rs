@@ -112,7 +112,7 @@ fn escape_filename(value: &str) -> String {
     value
         .chars()
         .map(|character| {
-            if character.is_control() {
+            if thegn_core::terminal_text::is_terminal_sensitive(character) {
                 character.escape_default().to_string()
             } else {
                 character.to_string()
@@ -567,6 +567,20 @@ mod tests {
         let lines = unreadable_lines(&report.unreadable);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("0000000000000000000000000000000f.json"));
+    }
+
+    #[test]
+    fn unreadable_line_escapes_bidi_and_invisible_format_characters() {
+        let line = unreadable_line(std::path::Path::new(
+            "/journal/bad\u{202e}name\u{200b}.json",
+        ));
+
+        assert!(line.contains("bad\\u{202e}name\\u{200b}.json"));
+        assert!(
+            !line
+                .chars()
+                .any(thegn_core::terminal_text::is_terminal_sensitive)
+        );
     }
 
     #[test]

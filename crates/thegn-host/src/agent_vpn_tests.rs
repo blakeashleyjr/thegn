@@ -15,6 +15,7 @@ struct Calls {
 struct FakeProvider {
     calls: Calls,
     ready_fails: bool,
+    ready_context: bool,
     up_fails: bool,
     up_drift: bool,
 }
@@ -57,6 +58,9 @@ impl VpnProvider for FakeProvider {
             .unwrap()
             .push(container.to_string());
         if self.ready_fails {
+            if self.ready_context {
+                return Err(anyhow::anyhow!("readiness timeout").context("underlying probe failure"));
+            }
             anyhow::bail!("readiness timeout")
         }
         Ok(())
@@ -96,6 +100,7 @@ fn fake(ready_fails: bool) -> FakeProvider {
     FakeProvider {
         calls: Calls::default(),
         ready_fails,
+        ready_context: false,
         up_fails: false,
         up_drift: false,
     }
@@ -166,6 +171,26 @@ fn readiness_failure_tears_down_exact_sidecar_under_fail_policy() {
     let rt = OciRuntime::new(vec!["fake-runtime".into()]);
 
     assert!(attach_vpn_with(&mut spec, &provider, &rt, record_removal(&calls)).is_err());
+    assert_eq!(*calls.ups.lock().unwrap(), vec![sidecar.clone()]);
+    assert_eq!(*calls.readies.lock().unwrap(), vec![sidecar.clone()]);
+    assert_eq!(*calls.downs.lock().unwrap(), vec![sidecar.clone()]);
+    assert_eq!(*calls.removals.lock().unwrap(), vec![sidecar]);
+}
+
+#[test]
+fn readiness_failure_preserves_cause_and_tears_down_sidecar() {
+    let mut spec = vpn_spec(VpnOnError::Fail);
+    let mut provider = fake(true);
+    provider.ready_context = true;
+    let calls = provider.calls.clone();
+    let sidecar = thegn_core::sandbox::vpn_sidecar_name(&spec.name);
+    let rt = OciRuntime::new(vec!["fake-runtime".into()]);
+
+    let error = attach_vpn_with(&mut spec, &provider, &rt, record_removal(&calls))
+        .expect_err("readiness failure aborts launch under fail policy");
+
+    let message = format!("{error:#}");
+    assert!(message.contains("underlying probe failure"), "{message}");
     assert_eq!(*calls.ups.lock().unwrap(), vec![sidecar.clone()]);
     assert_eq!(*calls.readies.lock().unwrap(), vec![sidecar.clone()]);
     assert_eq!(*calls.downs.lock().unwrap(), vec![sidecar.clone()]);

@@ -115,13 +115,76 @@ pub fn direct_argv(command: &str, shell: &str) -> Option<Vec<String>> {
 
 /// Builtins and reserved words a direct spawn cannot run as a program. Words
 /// such as `echo` or `printf` also exist on `PATH`, so they stay direct here;
-/// only the `exec` prefix (see [`SHELL_WORDS`]) refuses them.
+/// only the `exec` prefix (see [`SHELL_WORDS`]) refuses them. Builtins with no
+/// `PATH` binary (`:`, `pushd`, `jobs`, …) must be listed: spawned directly
+/// they fail with "not found" where the shell would have run them.
 const DIRECT_SHELL_WORDS: &[&str] = &[
-    "exit", "cd", ".", "source", "export", "unset", "set", "eval", "exec", "command", "builtin",
-    "alias", "unalias", "trap", "return", "shift", "read", "wait", "ulimit", "umask", "type",
-    "hash", "local", "readonly", "declare", "typeset", "times", "break", "continue", "if", "then",
-    "else", "elif", "fi", "case", "esac", "for", "while", "until", "do", "done", "function",
-    "select", "time", "coproc", "in", "[[", "]]",
+    ":",
+    "exit",
+    "cd",
+    ".",
+    "source",
+    "export",
+    "unset",
+    "set",
+    "eval",
+    "exec",
+    "command",
+    "builtin",
+    "alias",
+    "unalias",
+    "trap",
+    "return",
+    "shift",
+    "read",
+    "wait",
+    "ulimit",
+    "umask",
+    "type",
+    "hash",
+    "local",
+    "readonly",
+    "declare",
+    "typeset",
+    "times",
+    "break",
+    "continue",
+    "if",
+    "then",
+    "else",
+    "elif",
+    "fi",
+    "case",
+    "esac",
+    "for",
+    "while",
+    "until",
+    "do",
+    "done",
+    "function",
+    "select",
+    "time",
+    "coproc",
+    "in",
+    "[[",
+    "]]",
+    "bg",
+    "fg",
+    "fc",
+    "getopts",
+    "jobs",
+    "dirs",
+    "pushd",
+    "popd",
+    "shopt",
+    "help",
+    "enable",
+    "mapfile",
+    "readarray",
+    "caller",
+    "disown",
+    "suspend",
+    "let",
 ];
 
 /// Builtins and reserved words that cannot follow `exec` (or that a direct
@@ -406,6 +469,25 @@ mod tests {
         ] {
             assert_eq!(direct_argv(command, "/bin/sh"), want, "command {command:?}");
         }
+    }
+
+    #[test]
+    fn direct_argv_leaves_builtins_without_a_path_binary_to_the_shell() {
+        // A direct spawn of `:` or `pushd` fails with ENOENT, while the shell
+        // runs them; a `:` gate (a no-op pass) must not fail to start.
+        for command in [
+            ":",
+            ": noop",
+            "pushd sub",
+            "popd",
+            "jobs",
+            "shopt -s globstar",
+            "let x=1",
+        ] {
+            assert_eq!(direct_argv(command, "/bin/sh"), None, "command {command:?}");
+        }
+        // PATH-backed utilities stay direct.
+        assert_eq!(direct_argv("true", "/bin/sh"), Some(vec!["true".into()]));
     }
 
     #[test]

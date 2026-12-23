@@ -17,7 +17,9 @@ family without HELP/TYPE lines.
   through to the next lane.
 - Record exactly one fall-through reason per stream attempt whose error body
   read fails, while the status still decides lane health.
-- Require the signed attribution key on `POST /usage`; missing or invalid keys
-  get HTTP 401 and leave the snapshot unchanged.
+- Original THE-3320 requirement: require the signed attribution key on
+  `POST /usage`; missing or invalid keys get HTTP 401 and leave the snapshot
+  unchanged. This requirement was superseded by THE-3890, which requires a
+  host-only usage-push token and refuses inference attribution keys.
 - Emit HELP/TYPE for `model_proxy_backend_next_probe_seconds` and keep each
   cooling-backend family's samples contiguous.

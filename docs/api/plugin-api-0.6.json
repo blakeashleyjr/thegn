@@ -2743,6 +2743,58 @@
       "owner": "THE-102"
     }
   ],
+  "x-thegn-adapter-dispositions": [
+    {
+      "extension_point": "Automation",
+      "decision": "defer",
+      "owner_issue": "THE-200",
+      "capability": "surface:automation",
+      "host_call_scopes": [],
+      "reason": "The native automation engine owns rule evaluation; a plugin trigger and authority model is not defined.",
+      "lifecycle_and_resources": "Any rejected contribution refuses the enabled plugin before startup; no adapter callback or adapter-specific resources are created.",
+      "trust_boundary": "No plugin grants or execution authority are inferred from the contribution."
+    },
+    {
+      "extension_point": "HarnessAdapter",
+      "decision": "defer",
+      "owner_issue": "THE-200",
+      "capability": "surface:harness",
+      "host_call_scopes": [],
+      "reason": "THE-117 established the harness seam, but the runtime registry remains closed to plugins.",
+      "lifecycle_and_resources": "Any rejected contribution refuses the enabled plugin before startup; no adapter callback or harness/session resources are created.",
+      "trust_boundary": "Plugin scope checks do not contain native subprocesses; future adapters need an explicit trust policy."
+    },
+    {
+      "extension_point": "ProgramAdapter",
+      "decision": "defer",
+      "owner_issue": "THE-200",
+      "capability": "surface:program",
+      "host_call_scopes": [],
+      "reason": "No plugin-facing program selection or lifecycle contract is defined.",
+      "lifecycle_and_resources": "Any rejected contribution refuses the enabled plugin before startup; no adapter callback or program process resources are created.",
+      "trust_boundary": "`surface:program` grants no process-launch authority."
+    },
+    {
+      "extension_point": "CiProvider",
+      "decision": "defer",
+      "owner_issue": "THE-200",
+      "capability": "surface:provider",
+      "host_call_scopes": [],
+      "reason": "The current CI selector is closed and cannot select dynamic plugin providers; the CI adapter has no production construction path.",
+      "lifecycle_and_resources": "Any rejected contribution refuses the enabled plugin before startup; no provider callback or CI resources are created.",
+      "trust_boundary": "`surface:provider` grants no network access and does not contain plugin code."
+    },
+    {
+      "extension_point": "ForgeProvider",
+      "decision": "defer",
+      "owner_issue": "THE-200",
+      "capability": "surface:provider",
+      "host_call_scopes": [],
+      "reason": "The current forge selector is closed and cannot select dynamic plugin providers.",
+      "lifecycle_and_resources": "Any rejected contribution refuses the enabled plugin before startup; no provider callback or forge resources are created.",
+      "trust_boundary": "`surface:provider` grants no network access and does not contain plugin code."
+    }
+  ],
   "x-thegn-host-verb-support": [
     {
       "verb": "register",

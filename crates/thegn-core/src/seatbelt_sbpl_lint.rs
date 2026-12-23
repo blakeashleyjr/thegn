@@ -114,11 +114,16 @@ fn validate_filter(items: &[Expr]) -> Result<(), String> {
         return Ok(());
     }
     if matches!(head, "remote" | "local") && atom(items.get(1)) == Some("unix-socket") {
-        return items
+        // Same shape the writer emits: exactly one nested path filter.
+        let nested = items
             .get(2)
             .and_then(list)
-            .ok_or_else(|| "invalid unix-socket filter".to_owned())
-            .and_then(validate_filter);
+            .filter(|nested| {
+                items.len() == 3
+                    && matches!(atom(nested.first()), Some("literal" | "subpath" | "param"))
+            })
+            .ok_or_else(|| "invalid unix-socket filter".to_owned())?;
+        return validate_filter(nested);
     }
     if matches!(head, "remote" | "local") {
         return Err(format!("malformed {head} filter"));
@@ -402,6 +407,33 @@ mod tests {
             assert!(lint(&format!("(version 1)\n{rule}")).is_err(), "{rule}");
         }
         assert!(lint("(version 1)\n(deny default (with message \"x\"))").is_ok());
+    }
+
+    #[test]
+    fn lint_unix_socket_filter_matches_the_writer_shape() {
+        use crate::seatbelt_sbpl::{Action, Filter, Op, Profile, Rule, render};
+        let profile = Profile {
+            rules: vec![Rule {
+                action: Action::Allow,
+                ops: vec![Op::NetworkOutbound],
+                filters: vec![Filter::RemoteUnixSocket(Box::new(Filter::Subpath(
+                    "/tmp/agent.sock".to_owned(),
+                )))],
+                tagged: false,
+            }],
+            ..Profile::default()
+        };
+        assert!(lint(&render(&profile).unwrap()).is_ok());
+        for rule in [
+            // The writer refuses a non-path filter inside unix-socket.
+            "(allow network-outbound (remote unix-socket (remote ip \"*:*\")))",
+            "(allow network-outbound (remote unix-socket (socket-domain AF_INET)))",
+            // Trailing items are malformed, not ignored.
+            "(allow network-outbound (remote unix-socket (subpath \"/a\") (bogus)))",
+            "(allow network-outbound (remote unix-socket (subpath \"/a\") \"x\"))",
+        ] {
+            assert!(lint(&format!("(version 1)\n{rule}")).is_err(), "{rule}");
+        }
     }
 
     #[test]

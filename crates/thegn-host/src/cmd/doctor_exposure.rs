@@ -23,31 +23,46 @@ fn covers_login_runtime_dir(path: &Path) -> bool {
     Path::new("/run/user").starts_with(path) || path.starts_with("/run/user")
 }
 
+fn real_path(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok()
+}
+
 /// The sandbox binds the host path as the kernel resolves it, so a symlinked
 /// host (`/var/run` → `/run`) exposes whatever it points at: check the
-/// resolved path too.
-fn covers_mounts<'a>(input: &ExposureInput<'a>) -> Vec<(&'a str, &'a str)> {
-    input
-        .mounts
-        .iter()
-        .filter_map(|(table, spec)| {
-            let host = mount_host(spec, input.home);
-            // The sandbox parser rejects relative hosts, so they expose nothing.
-            if !host.is_absolute() {
-                return None;
-            }
-            let covers = covers_login_runtime_dir(&host)
-                || std::fs::canonicalize(&host).is_ok_and(|real| covers_login_runtime_dir(&real));
-            covers.then_some((table.as_str(), spec.as_str()))
-        })
-        .collect()
+/// resolved path too. Lazy: a mount is only resolved on disk when the
+/// iterator reaches it.
+fn covers_mounts<'a>(
+    input: &ExposureInput<'a>,
+    mut resolve: impl FnMut(&Path) -> Option<PathBuf>,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
+    let (mounts, home) = (input.mounts, input.home);
+    mounts.iter().filter_map(move |(table, spec)| {
+        let host = mount_host(spec, home);
+        // The sandbox parser rejects relative hosts, so they expose nothing.
+        if !host.is_absolute() {
+            return None;
+        }
+        let covers = covers_login_runtime_dir(&host)
+            || resolve(&host).is_some_and(|real| covers_login_runtime_dir(&real));
+        covers.then_some((table.as_str(), spec.as_str()))
+    })
 }
 
 pub(crate) fn warnings(input: &ExposureInput<'_>) -> Vec<String> {
+    // Only the first covering mount is named: stop resolving there.
+    warnings_given(input, || covers_mounts(input, real_path).next())
+}
+
+/// [`warnings`] over an already known first covering mount. `cover` is only
+/// called when the runtime dir is overridden.
+fn warnings_given<'a>(
+    input: &ExposureInput<'a>,
+    cover: impl FnOnce() -> Option<(&'a str, &'a str)>,
+) -> Vec<String> {
     let mut warnings = Vec::new();
     if let Some(runtime_dir) = input.runtime_dir
         && !runtime_dir.starts_with("/run/user/")
-        && let Some((table, spec)) = covers_mounts(input).into_iter().next()
+        && let Some((table, spec)) = cover()
     {
         warnings.push(format!(
             "sandboxes mask the bus, systemd, podman and thegn control sockets only under XDG_RUNTIME_DIR={}; mount {}:{} exposes the login runtime dir unmasked (start this instance without overriding XDG_RUNTIME_DIR)",
@@ -105,6 +120,25 @@ fn config_input(cfg: &Config) -> (Option<PathBuf>, PathBuf, Vec<(String, String)
     (runtime_dir, home, mounts)
 }
 
+fn json_for<'a>(
+    input: &ExposureInput<'a>,
+    resolve: impl FnMut(&Path) -> Option<PathBuf>,
+) -> serde_json::Value {
+    let runtime_dir_text = input.runtime_dir.map(|path| path.display().to_string());
+    // Resolved once: the warning names the first of these same mounts.
+    let covering = covers_mounts(input, resolve).collect::<Vec<_>>();
+    let warnings = warnings_given(input, || covering.first().copied());
+    let run_user_mounts = covering
+        .iter()
+        .map(|(table, mount)| serde_json::json!({ "table": table, "mount": mount }))
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "runtime_dir": runtime_dir_text,
+        "run_user_mounts": run_user_mounts,
+        "warnings": warnings,
+    })
+}
+
 pub(crate) fn json(cfg: &Config) -> serde_json::Value {
     let (runtime_dir, home, mounts) = config_input(cfg);
     let input = ExposureInput {
@@ -112,16 +146,7 @@ pub(crate) fn json(cfg: &Config) -> serde_json::Value {
         home: &home,
         mounts: &mounts,
     };
-    let runtime_dir_text = runtime_dir.as_ref().map(|path| path.display().to_string());
-    let run_user_mounts = covers_mounts(&input)
-        .into_iter()
-        .map(|(table, mount)| serde_json::json!({ "table": table, "mount": mount }))
-        .collect::<Vec<_>>();
-    serde_json::json!({
-        "runtime_dir": runtime_dir_text,
-        "run_user_mounts": run_user_mounts,
-        "warnings": warnings(&input),
-    })
+    json_for(&input, real_path)
 }
 
 pub(crate) fn report(cfg: &Config) {
@@ -177,6 +202,81 @@ mod tests {
     fn exposure_is_quiet_on_the_login_runtime_dir() {
         let mounts = vec![("sandbox".into(), "/run:/run".into())];
         assert!(warnings(&input(Some("/run/user/1000"), "/home/me", &mounts)).is_empty());
+    }
+
+    #[test]
+    fn exposure_json_scans_each_eligible_mount_once_and_lists_covering_in_order() {
+        let mounts = vec![
+            ("sandbox".to_string(), "/data/a:/x".to_string()),
+            ("env.one".to_string(), "/data/b:/x".to_string()),
+            ("sandbox".to_string(), "/data/c:/x".to_string()),
+            ("env.two".to_string(), "/data/d:/x".to_string()),
+            ("sandbox".to_string(), ".:/x".to_string()),
+        ];
+        let resolved = std::cell::RefCell::new(Vec::<PathBuf>::new());
+        // `/data/b` and `/data/d` are symlinks to `/`.
+        let resolve = |path: &Path| {
+            resolved.borrow_mut().push(path.to_path_buf());
+            Some(if path.ends_with("b") || path.ends_with("d") {
+                PathBuf::from("/")
+            } else {
+                path.to_path_buf()
+            })
+        };
+        let input = input(Some("/tmp/rt"), "/home/me", &mounts);
+        let value = json_for(&input, resolve);
+        assert_eq!(
+            *resolved.borrow(),
+            [
+                PathBuf::from("/data/a"),
+                PathBuf::from("/data/b"),
+                PathBuf::from("/data/c"),
+                PathBuf::from("/data/d"),
+            ]
+        );
+        assert_eq!(
+            value["run_user_mounts"],
+            serde_json::json!([
+                { "table": "env.one", "mount": "/data/b:/x" },
+                { "table": "env.two", "mount": "/data/d:/x" },
+            ])
+        );
+        let warnings = value["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0]
+                .as_str()
+                .unwrap()
+                .contains("mount env.one:/data/b:/x")
+        );
+    }
+
+    #[test]
+    fn exposure_resolves_mounts_only_up_to_the_first_covering_one() {
+        let mounts: Vec<(String, String)> = ["/data/a", "/data/b", "/data/c", "/data/d"]
+            .iter()
+            .map(|host| ("sandbox".to_string(), format!("{host}:/x")))
+            .collect();
+        let resolved = std::cell::RefCell::new(Vec::<PathBuf>::new());
+        // `/data/b` and `/data/d` are symlinks to `/`.
+        let resolve = |path: &Path| {
+            resolved.borrow_mut().push(path.to_path_buf());
+            Some(if path.ends_with("b") || path.ends_with("d") {
+                PathBuf::from("/")
+            } else {
+                path.to_path_buf()
+            })
+        };
+        let input = input(Some("/tmp/rt"), "/home/me", &mounts);
+        let first = covers_mounts(&input, resolve).next();
+        assert_eq!(first, Some(("sandbox", "/data/b:/x")));
+        assert_eq!(
+            *resolved.borrow(),
+            [PathBuf::from("/data/a"), PathBuf::from("/data/b")]
+        );
+        // The login runtime dir needs no mount scan at all.
+        let login = self::input(Some("/run/user/1000"), "/home/me", &mounts);
+        assert!(warnings_given(&login, || panic!("mounts must not be resolved")).is_empty());
     }
 
     #[test]

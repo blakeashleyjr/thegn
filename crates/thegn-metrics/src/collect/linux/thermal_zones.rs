@@ -233,25 +233,31 @@ impl<F: ThermalFs> ThermalZoneCollector<F> {
         }
         self.seen_entries = Some(fingerprint);
         let mut new_zones: Vec<_> = zones.into_iter().map(|(_, zone)| zone).collect();
-        for new_zone in &mut new_zones {
-            let identity = new_zone
+        let mut old_identities = std::collections::HashMap::new();
+        for (index, old_zone) in old_zones.iter().enumerate() {
+            if let Some(identity) = old_zone
                 .temp_path
                 .parent()
-                .and_then(|path| self.fs.entry_identity(path).ok());
-            let Some(identity) = identity else {
+                .and_then(|path| self.fs.entry_identity(path).ok())
+            {
+                old_identities.entry(identity).or_insert(index);
+            }
+        }
+        for new_zone in &mut new_zones {
+            let Some(identity) = new_zone
+                .temp_path
+                .parent()
+                .and_then(|path| self.fs.entry_identity(path).ok())
+            else {
                 continue;
             };
-            if let Some(old_zone) = old_zones.iter().find(|old_zone| {
-                old_zone
-                    .temp_path
-                    .parent()
-                    .and_then(|path| self.fs.entry_identity(path).ok())
-                    == Some(identity)
-            }) {
-                new_zone.plausibility = old_zone.plausibility;
-                new_zone.alarms.clone_from(&old_zone.alarms);
-                new_zone.zone.alarm_events = old_zone.zone.alarm_events;
-            }
+            let Some(&old_index) = old_identities.get(&identity) else {
+                continue;
+            };
+            let old_zone = &old_zones[old_index];
+            new_zone.plausibility = old_zone.plausibility;
+            new_zone.alarms.clone_from(&old_zone.alarms);
+            new_zone.zone.alarm_events = old_zone.zone.alarm_events;
         }
         self.zones = new_zones;
         self.cooling_kinds = cooling.iter().map(|slot| slot.kind.clone()).collect();

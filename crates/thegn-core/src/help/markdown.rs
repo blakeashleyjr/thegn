@@ -5,6 +5,8 @@
 //! Blocks: `#`/`##`/`###` headings, fenced code, `-`/`*`/`1.` lists (one
 //! nesting level via 2-space indent, indented continuation lines flow into
 //! the item), `>` quotes, `---` rules, pipe tables, paragraphs.
+//! A line that starts with `<!--` opens a reviewer comment that runs to the
+//! first line containing `-->`; it is dropped, never rendered or searched.
 //! Inlines: `**bold**`, `*italic*` / `_italic_` (underscores only at word
 //! boundaries, so `snake_case` identifiers stay literal — prettier rewrites
 //! emphasis to underscores, so both spellings must parse), `` `code` ``,
@@ -68,7 +70,21 @@ pub enum Block {
 fn table_cells(line: &str) -> Vec<String> {
     let t = line.trim();
     let t = t.strip_prefix('|').unwrap_or(t);
-    let t = t.strip_suffix('|').unwrap_or(t);
+    let t = match t.strip_suffix('|') {
+        Some(without) => {
+            let backslashes = without
+                .bytes()
+                .rev()
+                .take_while(|&b| b == b'\\')
+                .count();
+            if backslashes.is_multiple_of(2) {
+                without
+            } else {
+                t
+            }
+        }
+        None => t,
+    };
     let mut cells = vec![String::new()];
     let mut escaped = false;
     for c in t.chars() {
@@ -84,6 +100,9 @@ fn table_cells(line: &str) -> Vec<String> {
                 cells.last_mut().expect("non-empty").push(c);
             }
         }
+    }
+    if escaped {
+        cells.last_mut().expect("non-empty").push('\\');
     }
     cells.into_iter().map(|c| c.trim().to_string()).collect()
 }
@@ -143,6 +162,7 @@ fn is_rule(t: &str) -> bool {
 fn starts_block(t: &str, next: Option<&str>) -> bool {
     t.starts_with("```")
         || t.starts_with('>')
+        || t.starts_with("<!--")
         || is_rule(t)
         || list_item(t).is_some()
         || heading_level(t).is_some()
@@ -170,6 +190,18 @@ pub fn parse(body: &str) -> Vec<Block> {
         let t = line.trim_start();
         if t.is_empty() {
             i += 1;
+            continue;
+        }
+        // Reviewer comment (e.g. a page's proof notes) — dropped through the
+        // first line that closes it, or to EOF if it never closes.
+        if t.starts_with("<!--") {
+            while i < lines.len() {
+                let closes = lines[i].contains("-->");
+                i += 1;
+                if closes {
+                    break;
+                }
+            }
             continue;
         }
         // Fenced code — everything verbatim until the closing fence (or EOF).
@@ -232,7 +264,7 @@ pub fn parse(body: &str) -> Vec<Block> {
             let mut rows: Vec<Vec<Vec<Inline>>> = Vec::new();
             while i < lines.len() {
                 let rt = lines[i].trim();
-                if rt.is_empty() || !rt.contains('|') {
+                if rt.is_empty() || !rt.contains('|') || starts_block(rt, None) {
                     break;
                 }
                 let mut cells: Vec<Vec<Inline>> =
@@ -251,6 +283,9 @@ pub fn parse(body: &str) -> Vec<Block> {
             let mut items: Vec<(u8, bool, String)> = Vec::new();
             while i < lines.len() {
                 let raw = lines[i].trim_end();
+                if raw.trim_start().starts_with("<!--") {
+                    break;
+                }
                 if let Some((depth, ordered, rest)) = list_item(raw) {
                     items.push((depth, ordered, rest.to_string()));
                     i += 1;
@@ -643,6 +678,33 @@ mod tests {
         assert_eq!(rows[0][1], vec![text("z")]);
     }
 
+    #[test]
+    fn escaped_final_pipe_and_trailing_backslash_stay_in_the_cell() {
+        assert_eq!(
+            table_cells("a | b \\"),
+            vec!["a".to_string(), "b \\".to_string()]
+        );
+        assert_eq!(
+            table_cells("a | b \\|"),
+            vec!["a".to_string(), "b |".to_string()]
+        );
+        assert_eq!(
+            table_cells("| a | b \\|"),
+            vec!["a".to_string(), "b |".to_string()]
+        );
+    }
+
+    #[test]
+    fn table_stops_before_another_block_with_a_pipe() {
+        let blocks = parse("| a | b |\n| - | - |\n| 1 | 2 |\n> quote | text\n");
+        let Block::Table { rows, .. } = &blocks[0] else {
+            panic!("expected a table, got {blocks:?}");
+        };
+        assert_eq!(rows.len(), 1, "{blocks:?}");
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        assert!(matches!(&blocks[1], Block::Quote(spans) if plain(spans) == "quote | text"));
+    }
+
     /// Links in cells are reachable by the registry's validator, so they must
     /// be walked by `links()`.
     #[test]
@@ -813,6 +875,49 @@ mod tests {
             })
             .collect();
         assert_eq!(ids, vec!["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn html_comments_are_dropped() {
+        let body = "Intro line.\n<!-- proof: a::b -->\n\n<!--\n  proof: c::d\n-->\n- item\n<!-- unclosed\nnever shown";
+        assert_eq!(
+            parse(body),
+            vec![
+                Block::Para(vec![text("Intro line.")]),
+                Block::List(vec![ListItem {
+                    depth: 0,
+                    ordered: false,
+                    spans: vec![text("item")],
+                }]),
+            ]
+        );
+        // A comment immediately after a table is not a table body row, even
+        // though it contains a pipe.
+        assert_eq!(
+            parse("| a | b |\n| - | - |\n| 1 | 2 |\n<!-- proof: a | b -->"),
+            vec![Block::Table {
+                header: vec![vec![text("a")], vec![text("b")]],
+                rows: vec![vec![vec![text("1")], vec![text("2")]]],
+            }]
+        );
+        // An indented comment immediately after a list item is not list
+        // continuation text.
+        assert_eq!(
+            parse("- item\n  <!-- proof: c -->"),
+            vec![Block::List(vec![ListItem {
+                depth: 0,
+                ordered: false,
+                spans: vec![text("item")],
+            }])]
+        );
+        // Inside a fence a comment is code, kept verbatim.
+        assert_eq!(
+            parse("```\n<!-- kept -->\n```"),
+            vec![Block::Code {
+                lang: String::new(),
+                text: "<!-- kept -->".into(),
+            }]
+        );
     }
 
     #[test]

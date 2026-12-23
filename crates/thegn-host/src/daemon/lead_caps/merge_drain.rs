@@ -10,7 +10,8 @@
 //!
 //! Single-flight per repo: an in-process set of repos with a drain this daemon
 //! started, plus a probe of the queue's own merge claims so a drain started
-//! elsewhere (the CLI, another daemon) is refused too.
+//! elsewhere (the CLI, another daemon) is refused too. The service's in-process
+//! queue workers (`daemon::queue_workers`) take the same slot.
 //!
 //! The stage executor's unattended land (b155) starts the same drain through
 //! [`start_for_repo`]; both it and `merge.drain` use [`DrainEnv::Scrubbed`]
@@ -49,7 +50,7 @@ struct DrainRequest {
 /// RAII membership in [`DRAINS`]: removed on drop, so every return path and a
 /// panicking owner thread release the repo.
 #[derive(Debug)]
-struct DrainGuard {
+pub(crate) struct DrainGuard {
     set: &'static Mutex<HashSet<PathBuf>>,
     repo: PathBuf,
 }
@@ -75,6 +76,14 @@ impl Drop for DrainGuard {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.repo);
     }
+}
+
+/// Take `repo`'s target-ref slot for a worker the service runs in-process
+/// (the queue driver or the fold actor): the same single-flight `merge.drain`
+/// holds for its child, so the two never move one target ref at once. `Err`
+/// is the refusal to report.
+pub(crate) fn claim_repo(repo: &Path) -> Result<DrainGuard, String> {
+    DrainGuard::claim(&DRAINS, repo)
 }
 
 fn already_running(repo: &Path) -> String {

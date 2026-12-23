@@ -22,6 +22,7 @@ use clap::Subcommand;
 use thegn_core::config::Config;
 use thegn_core::keymap::{self, Collision};
 use thegn_core::outln;
+use thegn_core::pipeline_report::{is_format_control, json_terminal_safe};
 
 #[derive(Subcommand, Clone)]
 pub enum Action {
@@ -106,7 +107,7 @@ fn display_chords(chords: &[String]) -> String {
                 chord
                     .chars()
                     .map(|c| {
-                        if c.is_control() {
+                        if c.is_control() || is_format_control(c) {
                             c.escape_default().to_string()
                         } else {
                             c.to_string()
@@ -117,6 +118,33 @@ fn display_chords(chords: &[String]) -> String {
             .collect::<Vec<_>>()
             .join(" / ")
     }
+}
+
+fn rows_json(rows: &[Row]) -> serde_json::Result<String> {
+    let arr: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "chord": r.chord,
+                "id": r.id,
+                "label": r.label,
+                "zone": r.zone,
+                "source": r.source,
+            })
+        })
+        .collect();
+    let pretty = serde_json::to_string_pretty(&arr)?;
+    Ok(json_terminal_safe(&pretty).into_owned())
+}
+
+fn list_row_line(row: &Row, chord_w: usize, id_w: usize) -> String {
+    format!(
+        "  {:<chord_w$}  {:<id_w$}  {}  [{}]",
+        safe(&row.chord),
+        safe(&row.id),
+        safe(&row.label),
+        row.source
+    )
 }
 
 fn list(
@@ -131,19 +159,7 @@ fn list(
         .collect();
 
     if json {
-        let arr: Vec<serde_json::Value> = rows
-            .iter()
-            .map(|r| {
-                serde_json::json!({
-                    "chord": r.chord,
-                    "id": r.id,
-                    "label": r.label,
-                    "zone": r.zone,
-                    "source": r.source,
-                })
-            })
-            .collect();
-        outln!("{}", serde_json::to_string_pretty(&arr)?);
+        outln!("{}", rows_json(&rows)?);
         return Ok(());
     }
 
@@ -161,16 +177,10 @@ fn list(
     for r in &rows {
         if r.zone != current {
             outln!("");
-            outln!("── {} ──", r.zone);
+            outln!("── {} ──", safe(&r.zone));
             current = r.zone.clone();
         }
-        outln!(
-            "  {:<chord_w$}  {:<id_w$}  {}  [{}]",
-            r.chord,
-            r.id,
-            r.label,
-            r.source
-        );
+        outln!("{}", list_row_line(r, chord_w, id_w));
     }
     outln!("");
     outln!("{} binding(s). Rebind by id in [keybinds].", rows.len());
@@ -202,12 +212,41 @@ fn super_chords(actions: &[thegn_core::keymap::Resolved]) -> Vec<(String, String
         .collect()
 }
 
+/// A chord or action id made inert for the terminal. A chord's key may be any
+/// single character, and a repo's `.thegn.*` overlay (untrusted) can bind one:
+/// an ESC, a C1 control or a bidi override must not reach the tty raw.
+fn safe(value: &str) -> String {
+    thegn_core::msg::terminal_safe(value).into_owned()
+}
+
+/// The lines `validate` prints for each collision.
+fn collision_lines(collisions: &[Collision]) -> Vec<String> {
+    collisions
+        .iter()
+        .map(|c| match c {
+            Collision::Duplicate { chord, ids } => format!(
+                "✗ {} is bound to {} actions: {}",
+                safe(chord),
+                ids.len(),
+                safe(&ids.join(", "))
+            ),
+            Collision::Reserved { chord, id } => format!(
+                "✗ {} is bound to {}, which starts with a terminal-reserved key",
+                safe(id),
+                safe(chord)
+            ),
+        })
+        .collect()
+}
+
 fn validate(cfg: &Config, layers: &[thegn_core::config::KeybindConfig]) -> Result<()> {
     let actions = keymap::effective_with_keybind_layers(cfg, layers);
     for (chord, id) in super_chords(&actions) {
         outln!(
-            "! {chord} ({id}) uses Super/Cmd, which macOS terminals do not \
-             forward — this binding will never fire"
+            "! {} ({}) uses Super/Cmd, which macOS terminals do not \
+             forward — this binding will never fire",
+            safe(&chord),
+            safe(&id)
         );
     }
     let collisions = keymap::detect_collisions(&actions);
@@ -215,24 +254,25 @@ fn validate(cfg: &Config, layers: &[thegn_core::config::KeybindConfig]) -> Resul
         outln!("✓ no keybind conflicts");
         return Ok(());
     }
-    for c in &collisions {
-        match c {
-            Collision::Duplicate { chord, ids } => {
-                outln!(
-                    "✗ {chord} is bound to {} actions: {}",
-                    ids.len(),
-                    ids.join(", ")
-                );
-            }
-            Collision::Reserved { chord, id } => {
-                outln!("✗ {id} is bound to {chord}, which is reserved for the terminal");
-            }
-        }
+    for line in collision_lines(&collisions) {
+        outln!("{line}");
     }
     outln!("");
     outln!("{} conflict(s) — fix them in [keybinds].", collisions.len());
     // Non-zero exit so this is usable as a check in a hook or CI.
     anyhow::bail!("keybind validation failed");
+}
+
+fn hint_lines(pairs: &[(String, String)]) -> Vec<String> {
+    let w = pairs
+        .iter()
+        .map(|(c, _)| c.chars().count())
+        .max()
+        .unwrap_or(0);
+    pairs
+        .iter()
+        .map(|(chord, label)| format!("  {:<w$}  {}", safe(chord), safe(label)))
+        .collect()
 }
 
 fn hints(cfg: &Config, layers: &[thegn_core::config::KeybindConfig], zone: &str) -> Result<()> {
@@ -256,13 +296,8 @@ fn hints(cfg: &Config, layers: &[thegn_core::config::KeybindConfig], zone: &str)
         outln!("(no hints)");
         return Ok(());
     }
-    let w = pairs
-        .iter()
-        .map(|(c, _)| c.chars().count())
-        .max()
-        .unwrap_or(0);
-    for (chord, label) in &pairs {
-        outln!("  {chord:<w$}  {label}");
+    for line in hint_lines(&pairs) {
+        outln!("{line}");
     }
     Ok(())
 }
@@ -360,6 +395,130 @@ mod tests {
         let rendered = display_chords(&["scroll\u{1b}[31m".to_string()]);
         assert_eq!(rendered, "scroll\\u{1b}[31m");
         assert!(!rendered.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn list_and_json_make_hostile_bidi_chords_inert() {
+        let mut cfg = Config::default();
+        cfg.keybinds
+            .insert("toggle-sidebar".into(), "Alt \u{202e}".into());
+        let layers = cfg.effective_keybinds(None, None);
+        let rows = collect_with_layers(&cfg, &layers);
+        let row = rows
+            .iter()
+            .find(|r| r.id == "toggle-sidebar")
+            .expect("toggle-sidebar listed");
+        assert!(!row.chord.contains('\u{202e}'), "{:?}", row.chord);
+        assert!(row.chord.contains("\\u{"), "{:?}", row.chord);
+        let line = list_row_line(row, row.chord.chars().count(), row.id.chars().count());
+        assert!(
+            !line.contains('\u{202e}')
+                && !line.chars().any(|c| c.is_control() || is_format_control(c)),
+            "{line:?}"
+        );
+        let json = rows_json(&rows).unwrap();
+        assert!(
+            !json.contains('\u{202e}')
+                && json
+                    .chars()
+                    .all(|c| c == '\n' || (!c.is_control() && !is_format_control(c))),
+            "{json}"
+        );
+        let hostile = Row {
+            chord: "Alt-\\u{202e}".into(),
+            id: "id\u{202e}".into(),
+            label: "label\u{1b}\u{202e}".into(),
+            zone: "global".into(),
+            source: "config",
+        };
+        let rendered = rows_json(std::slice::from_ref(&hostile)).unwrap();
+        assert!(
+            !rendered.contains('\u{202e}')
+                && rendered
+                    .chars()
+                    .all(|c| c == '\n' || (!c.is_control() && !is_format_control(c))),
+            "{rendered}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(parsed[0]["id"], "id\u{202e}");
+        assert_eq!(parsed[0]["label"], "label\u{1b}\u{202e}");
+        let line = list_row_line(&hostile, 10, 10);
+        assert!(
+            !line.contains('\u{202e}')
+                && !line.chars().any(|c| c.is_control() || is_format_control(c)),
+            "{line:?}"
+        );
+    }
+
+    #[test]
+    fn hints_sink_makes_hostile_bidi_chords_inert() {
+        let mut cfg = Config::default();
+        cfg.keybinds
+            .insert("summon-worktree-1".into(), "Alt \u{202e}".into());
+        let layers = cfg.effective_keybinds(None, None);
+        let pairs = crate::sidebar_keytable::footer_hints_with_layers(
+            &layers,
+            None,
+            crate::sidebar::SortMode::default(),
+        );
+        assert!(
+            pairs.iter().any(|(chord, _)| chord.contains('\u{202e}')),
+            "fixture must surface the hostile chord: {pairs:?}"
+        );
+        let lines = hint_lines(&pairs);
+        assert!(!lines.is_empty());
+        for line in &lines {
+            assert!(
+                !line.contains('\u{202e}')
+                    && !line.chars().any(|c| c.is_control() || is_format_control(c)),
+                "{line:?}"
+            );
+        }
+        assert!(
+            run_with_context(
+                &cfg,
+                &Action::Hints {
+                    zone: "sidebar".into(),
+                },
+                None,
+                None,
+            )
+            .is_ok()
+        );
+    }
+
+    /// A repo overlay can bind any single character as a key, so two actions
+    /// on `Alt <ESC>` reach `validate`'s collision report. Before the fix the
+    /// chord was printed raw.
+    #[test]
+    fn validate_report_makes_hostile_chords_inert() {
+        let mut cfg = Config::default();
+        for id in ["toggle-sidebar", "palette"] {
+            cfg.keybinds.insert(id.into(), "Alt \u{1b}".into());
+        }
+        let layers = cfg.effective_keybinds(None, None);
+        let actions = keymap::effective_with_keybind_layers(&cfg, &layers);
+        let collisions = keymap::detect_collisions(&actions);
+        assert!(
+            collisions.iter().any(|c| matches!(
+                c,
+                Collision::Duplicate { chord, .. } if chord.contains('\u{1b}')
+            )),
+            "the fixture must produce a collision on the hostile chord"
+        );
+        let lines = collision_lines(&collisions);
+        assert!(!lines.is_empty());
+        for line in &lines {
+            assert!(!line.chars().any(char::is_control), "{line:?}");
+        }
+        let reserved = collision_lines(&[Collision::Reserved {
+            chord: "Ctrl \u{9b}".into(),
+            id: "x\u{202e}".into(),
+        }]);
+        assert!(
+            !reserved[0].contains('\u{9b}') && !reserved[0].contains('\u{202e}'),
+            "{reserved:?}"
+        );
     }
 
     #[test]

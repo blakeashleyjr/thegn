@@ -94,33 +94,21 @@ pub fn run(
                     })
                     .map(|d| d.message.clone())
                     .collect();
-                let prior_errs: std::collections::HashSet<String> =
-                    thegn_core::config::validate_str(prior)
-                        .into_iter()
-                        .map(|message| {
-                            thegn_core::config_validate::diagnostic_identity(&message).to_string()
-                        })
-                        .collect();
-                let new_enum_errs: Vec<&String> = enum_errs
-                    .iter()
-                    .filter(|error| {
-                        !prior_errs
-                            .contains(thegn_core::config_validate::diagnostic_identity(error))
-                    })
-                    .collect();
+                let new_enum_errs =
+                    errors_not_in_prior(&enum_errs, || thegn_core::config::validate_str(prior));
                 if parse_err.is_some() || !new_enum_errs.is_empty() {
-                    if let Some(error) = parse_err {
-                        anyhow::bail!(
-                            "{key} = {:?} would make the config unparseable ({error}); not written",
-                            shown_value(&key, &value)
-                        );
+                    if parse_err.is_some() {
+                        // A parser message quotes the proposed document, including
+                        // any credentials in a composite proposal or an existing
+                        // malformed credential. Keep the refusal value-free; the
+                        // caller prefixes the config path.
+                        anyhow::bail!("{key} would make the config unparseable; not written");
                     }
                     for error in &new_enum_errs {
                         msg::error(&format!("{}: {error}", path.display()));
                     }
                     anyhow::bail!(
-                        "{key} = {:?} is invalid ({} problem(s)); not written",
-                        shown_value(&key, &value),
+                        "{key} is invalid ({} problem(s)); not written",
                         new_enum_errs.len(),
                     );
                 }
@@ -169,6 +157,29 @@ pub fn run(
         Action::Explain { key, repo, json } => explain(cfg, &key, repo, json, path)?,
     }
     Ok(())
+}
+
+/// The errors in `errors` that the prior file did not already have, compared
+/// by diagnostic identity (so a shifted line number is not a new error).
+///
+/// `prior_errors` re-validates the whole prior file, so it runs only when the
+/// written generation has an error to compare; a clean write skips it.
+fn errors_not_in_prior(
+    errors: &[String],
+    prior_errors: impl FnOnce() -> Vec<String>,
+) -> Vec<&String> {
+    if errors.is_empty() {
+        return Vec::new();
+    }
+    let prior = prior_errors();
+    let prior: std::collections::HashSet<&str> = prior
+        .iter()
+        .map(|message| thegn_core::config_validate::diagnostic_identity(message))
+        .collect();
+    errors
+        .iter()
+        .filter(|error| !prior.contains(thegn_core::config_validate::diagnostic_identity(error)))
+        .collect()
 }
 
 /// The value `key` holds in the written config text, rendered as TOML.
@@ -278,7 +289,8 @@ fn explain_text(
             obj["clamped"] = serde_json::json!(events);
             obj["pending"] = serde_json::json!(pending);
         }
-        return Ok(serde_json::to_string_pretty(&obj)?);
+        let pretty = serde_json::to_string_pretty(&obj)?;
+        return Ok(thegn_core::pipeline_report::json_terminal_safe(&pretty).into_owned());
     }
     let mut output = String::new();
     match &ws {
@@ -306,12 +318,18 @@ fn explain_text(
     if let Some(repo) = &repo {
         let (events, pending) = repo_clamp(cfg, repo, key);
         if !events.is_empty() || !pending.is_empty() {
-            output.push_str(&format!("  repo `.thegn.*` clamp ({repo}):\n"));
+            // The clamp trace quotes the repo overlay, which is untrusted input:
+            // keep each entry on its own line and its controls inert.
+            use thegn_core::terminal_text::display_text;
+            output.push_str(&format!(
+                "  repo `.thegn.*` clamp ({}):\n",
+                display_text(repo)
+            ));
             for line in events {
-                output.push_str(&format!("    {line}\n"));
+                output.push_str(&format!("    {}\n", display_text(&line)));
             }
             for p in pending {
-                output.push_str(&format!("    pending: {p}\n"));
+                output.push_str(&format!("    pending: {}\n", display_text(&p)));
             }
         } else if key.starts_with("sandbox.") {
             output.push_str("  repo `.thegn.*` clamp: no matching denial or pending request\n");
@@ -683,19 +701,24 @@ fn validate(path: &Path, repo_context: Option<PathBuf>) -> Result<()> {
 fn validate_summary(path: &Path, health: &super::config_health::ConfigHealth) -> Vec<String> {
     let mut lines = Vec::new();
     if health.main_present && health.main_problems == 0 {
-        lines.push(format!("{} ok", path.display()));
+        lines.push(format!("{} ok", validate_status_path(path)));
     }
     if let Some(profile) = &health.profile_path
         && health.profile_problems == 0
     {
-        lines.push(format!("{} ok", profile.display()));
+        lines.push(format!("{} ok", validate_status_path(profile)));
     }
     if let Some(repo) = &health.repo_path
         && health.repo_problems == 0
     {
-        lines.push(format!("{} ok", repo.display()));
+        lines.push(format!("{} ok", validate_status_path(repo)));
     }
     lines
+}
+
+fn validate_status_path(path: &Path) -> String {
+    let shown = path.display().to_string();
+    thegn_core::terminal_text::display_text(&shown).into_owned()
 }
 
 #[cfg(test)]
@@ -724,6 +747,35 @@ mod tests {
             Some("[\"/a\", \"/b\"]")
         );
         assert_eq!(written_value_at("[a]\n", "a.name"), None);
+    }
+
+    #[test]
+    fn set_validates_the_prior_file_only_when_the_written_one_has_errors() {
+        let mut prior_validations = 0;
+        assert!(
+            errors_not_in_prior(&[], || {
+                prior_validations += 1;
+                vec!["picker: bad value (line 1)".to_string()]
+            })
+            .is_empty()
+        );
+        assert_eq!(
+            prior_validations, 0,
+            "a clean write must not re-validate the prior file"
+        );
+
+        // With errors to compare, the prior file is validated once and a
+        // pre-existing error is matched despite its shifted line number.
+        let errors = vec![
+            "picker: bad value (line 3)".to_string(),
+            "sandbox.backend: unknown (line 5)".to_string(),
+        ];
+        let new_errors = errors_not_in_prior(&errors, || {
+            prior_validations += 1;
+            vec!["picker: bad value (line 1)".to_string()]
+        });
+        assert_eq!(prior_validations, 1);
+        assert_eq!(new_errors, vec![&errors[1]]);
     }
 
     #[test]
@@ -1637,5 +1689,159 @@ env = { KHAL_AUTH = "cal-env-sentinel-5e8" }
             redact_origin(&mut origin);
             assert_calendar_output_clean(key, &format!("{} {:?}", origin.value, origin.trace));
         }
+    }
+
+    #[test]
+    fn config_explain_neutralizes_terminal_controls_from_a_repo_overlay() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "").expect("empty config");
+        let _state = crate::testenv::IsolatedState::new();
+        // The repo overlay is untrusted: a mount string may carry a line break
+        // and escape/format controls aimed at the terminal showing the trace.
+        std::fs::write(
+            dir.path().join(".thegn.toml"),
+            "[sandbox]\nmounts = [\"/srv/data:/data\\n  set by: forged\\u001b[2J\\u202e\\u009b\"]\n",
+        )
+        .expect("write overlay");
+        let repo = dir.path().to_str().expect("utf-8 temp dir");
+        let shown = explain_text(
+            &Config::default(),
+            "sandbox.mounts",
+            Some(repo),
+            false,
+            path.clone(),
+        )
+        .expect("explain");
+        assert!(shown.contains("/srv/data:/data"), "{shown}");
+        assert!(
+            !shown
+                .chars()
+                .any(thegn_core::terminal_text::is_terminal_sensitive),
+            "{shown:?}"
+        );
+        assert!(
+            !shown
+                .lines()
+                .any(|line| line.trim().starts_with("set by: forged")),
+            "{shown:?}"
+        );
+
+        let json = explain_text(&Config::default(), "sandbox.mounts", Some(repo), true, path)
+            .expect("json explain");
+        assert!(
+            !json
+                .chars()
+                .any(thegn_core::terminal_text::is_terminal_sensitive),
+            "raw terminal-sensitive scalar in JSON: {json:?}"
+        );
+        let decoded: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        let pending = decoded["pending"]
+            .as_array()
+            .expect("pending array")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            pending.contains("/srv/data:/data\n  set by: forged\u{1b}[2J\u{202e}\u{9b}"),
+            "decoded pending request lost the original value: {pending:?}"
+        );
+    }
+
+    #[test]
+    fn config_set_refusal_never_echoes_a_secret_from_the_parse_error() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "").expect("empty config");
+        let error = run(
+            &Config::default(),
+            Action::Set {
+                key: "host.api_key".into(),
+                value: "SET-REFUSAL-CANARY-41c".into(),
+            },
+            path.clone(),
+            None,
+        )
+        .expect_err("`[host]` holds named host tables, not strings");
+        let shown = format!("{error:#}");
+        assert!(shown.contains("not written"), "{shown}");
+        assert!(!shown.contains("SET-REFUSAL-CANARY-41c"), "{shown}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn config_set_refusal_never_echoes_a_credential_in_a_composite_value() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "").expect("empty config");
+        let error = run(
+            &Config::default(),
+            Action::Set {
+                key: "calendar.accounts".into(),
+                value: r#"[{name="work",provider="ics_url",url="https://example.test/feed?sig=CANARY",enabled="wrong"}]"#.into(),
+            },
+            path.clone(),
+            None,
+        )
+        .expect_err("the string enabled field is not a boolean");
+        let shown = format!("{error:#}");
+        assert!(shown.contains("calendar.accounts"), "{shown}");
+        assert!(shown.contains(&path.display().to_string()), "{shown}");
+        assert!(shown.contains("not written"), "{shown}");
+        assert!(!shown.contains("CANARY"), "{shown}");
+        assert!(!shown.contains("example.test"), "{shown}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn config_set_does_not_disclose_an_existing_malformed_credential() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        let original = "[issues.linear]\napi_key = [\"CANARY-EXISTING-TOKEN\"]\n";
+        std::fs::write(&path, original).expect("write malformed config");
+        let error = run(
+            &Config::default(),
+            Action::Set {
+                key: "picker".into(),
+                value: "fzf".into(),
+            },
+            path.clone(),
+            None,
+        )
+        .expect_err("an existing wrong-typed credential breaks typed deserialization");
+        let shown = format!("{error:#}");
+        assert!(shown.contains("picker"), "{shown}");
+        assert!(shown.contains(&path.display().to_string()), "{shown}");
+        assert!(shown.contains("not written"), "{shown}");
+        assert!(!shown.contains("CANARY-EXISTING-TOKEN"), "{shown}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn validate_summary_sanitizes_hostile_paths() {
+        let path = PathBuf::from("/tmp/config\nforged\u{1b}[2J.toml");
+        let health = super::super::config_health::ConfigHealth {
+            main_path: path.clone(),
+            profile_path: None,
+            repo_path: None,
+            main_present: true,
+            findings: Vec::new(),
+            main_problems: 0,
+            profile_problems: 0,
+            repo_problems: 0,
+            warnings: 0,
+        };
+        let lines = validate_summary(&path, &health);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].lines().count(), 1, "{:?}", lines[0]);
+        assert!(
+            !lines[0]
+                .chars()
+                .any(thegn_core::terminal_text::is_terminal_sensitive),
+            "{:?}",
+            lines[0]
+        );
+        assert!(!lines[0].lines().any(|line| line.starts_with("forged")));
     }
 }

@@ -204,6 +204,16 @@ pub fn scan(bytes: &[u8]) -> Result<(), BudgetError> {
         }
 
         if let Some((kind, string_bytes)) = string {
+            if byte == b'\n' && !kind.multiline() {
+                // TOML forbids a raw newline in a single-line string, so this
+                // one is missing its closing quote. End it here and keep
+                // budgeting the following lines as structure; the TOML parser
+                // reports the syntax error with its location.
+                string = None;
+                escaped = false;
+                index += 1;
+                continue;
+            }
             work = work.checked_add(1).ok_or(BudgetError::Work)?;
             if work > MAX_WORK {
                 return Err(BudgetError::Work);
@@ -509,9 +519,10 @@ pub fn scan(bytes: &[u8]) -> Result<(), BudgetError> {
         }
     }
 
-    if string.is_some() {
-        return Err(BudgetError::StringBytes);
-    }
+    // A string still open at end of input stayed within the string budget
+    // while it was scanned: it is malformed TOML, not an oversized source.
+    // Let TOML parsing report the missing terminator, as for an unmatched
+    // closer above.
     Ok(())
 }
 
@@ -617,5 +628,36 @@ mod tests {
             check_physical_bounds(over_terminated.as_bytes()),
             Err(BudgetError::Lines)
         );
+    }
+
+    #[test]
+    fn unterminated_strings_are_left_to_the_toml_parser() {
+        // A missing closing quote is a syntax error, not a budget failure:
+        // the scanner must admit the source so the parser can locate it.
+        for source in [
+            "a = \"abc\nb = 1\n",
+            "a = 'abc\nb = 1\n",
+            "a = \"abc",
+            "a = \"abc\\\nb = 1\n",
+            "a = \"abc\nb = \"def\"\n",
+            "a = \"\"\"abc\nb = 1\n",
+            "a = '''abc\nb = 1\n",
+        ] {
+            assert!(toml::from_str::<toml::Value>(source).is_err(), "{source:?}");
+            assert_eq!(scan(source.as_bytes()), Ok(()), "{source:?}");
+        }
+
+        // The line after an unterminated single-line string is structure
+        // again, so it is still charged against the structural budgets.
+        let deep = format!("a = \"abc\nb = {}\n", "[".repeat(MAX_DEPTH + 1));
+        assert_eq!(scan(deep.as_bytes()), Err(BudgetError::Depth));
+
+        // An unterminated multiline string is still bounded while scanned.
+        let mut long = String::from("a = \"\"\"\n");
+        for _ in 0..(MAX_STRING_BYTES / 128 + 1) {
+            long.push_str(&"x".repeat(128));
+            long.push('\n');
+        }
+        assert_eq!(scan(long.as_bytes()), Err(BudgetError::StringBytes));
     }
 }

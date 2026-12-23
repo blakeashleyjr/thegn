@@ -194,7 +194,10 @@ fn split_full_groups(groups: &[KeyGroup]) -> (Vec<KeyGroup>, Vec<KeyGroup>) {
     let mut left_len = 0;
     for group in groups {
         let group_len = group.rows.len() + 2;
-        if left_len + group_len <= total.div_ceil(2) || left.is_empty() {
+        // The left column is a prefix of the group order: once one group
+        // spills right, every later group follows it, so the two columns
+        // read top-to-bottom, left-then-right in the cheatsheet's order.
+        if right.is_empty() && (left_len + group_len <= total.div_ceil(2) || left.is_empty()) {
             left_len += group_len;
             left.push(group.clone());
         } else {
@@ -328,17 +331,26 @@ fn full_line_rows(ui: &PanelUi, groups: &[KeyGroup]) -> Vec<Option<KeyRow>> {
         return rows;
     }
     let (left_groups, right_groups) = split_full_groups(groups);
-    let mut left: Vec<Option<KeyRow>> = left_groups
-        .iter()
-        .flat_map(|group| {
-            std::iter::once(None)
-                .chain(group.rows.iter().cloned().map(Some))
-                .chain(std::iter::once(None))
-        })
-        .collect();
-    let right_len: usize = right_groups.iter().map(|group| group.rows.len() + 2).sum();
-    left.resize(left.len().max(right_len), None);
-    rows.extend(left);
+    let column = |groups: &[KeyGroup]| -> Vec<Option<KeyRow>> {
+        groups
+            .iter()
+            .flat_map(|group| {
+                std::iter::once(None)
+                    .chain(group.rows.iter().cloned().map(Some))
+                    .chain(std::iter::once(None))
+            })
+            .collect()
+    };
+    let left = column(&left_groups);
+    let right = column(&right_groups);
+    // One entry per visual line: the left column's key, else the right
+    // column's, so a line showing only right-column keys still resolves.
+    rows.extend((0..left.len().max(right.len())).map(|i| {
+        left.get(i)
+            .cloned()
+            .flatten()
+            .or_else(|| right.get(i).cloned().flatten())
+    }));
     rows
 }
 
@@ -596,6 +608,51 @@ mod tests {
                 "{width:?}"
             );
         }
+    }
+
+    fn group_of(title: &str, rows: usize) -> KeyGroup {
+        KeyGroup {
+            title: title.into(),
+            rows: (0..rows)
+                .map(|i| KeyRow {
+                    chord: format!("{title}{i}"),
+                    label: format!("{title} row {i}"),
+                    origin: KeyOrigin::Cheatsheet,
+                })
+                .collect(),
+        }
+    }
+
+    /// A small group after an oversized one used to jump back into the left
+    /// column, so the full cheatsheet read `a, c` then `b`: out of order.
+    #[test]
+    fn full_split_keeps_group_order_across_columns() {
+        let groups = vec![group_of("a", 1), group_of("b", 10), group_of("c", 1)];
+        let (left, right) = split_full_groups(&groups);
+        let titles = |groups: &[KeyGroup]| {
+            groups
+                .iter()
+                .map(|group| group.title.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(titles(&left), vec!["a"]);
+        assert_eq!(titles(&right), vec!["b", "c"]);
+    }
+
+    /// Lines below the end of the left column show only right-column keys;
+    /// `↵ where bound` must still resolve them instead of finding nothing.
+    #[test]
+    fn full_line_rows_resolve_right_column_keys_past_the_left_column() {
+        let ui = PanelUi {
+            width: PanelWidth::Full,
+            ..PanelUi::default()
+        };
+        let groups = vec![group_of("a", 1), group_of("b", 10), group_of("c", 1)];
+        let rows = full_line_rows(&ui, &groups);
+        assert_eq!(rows.len(), 15);
+        assert_eq!(rows[1].as_ref().map(|row| row.chord.as_str()), Some("a0"));
+        assert_eq!(rows[2].as_ref().map(|row| row.chord.as_str()), Some("b1"));
+        assert_eq!(rows[13].as_ref().map(|row| row.chord.as_str()), Some("c0"));
     }
 
     /// The chord chip is a keycap (readable text on the raised surface), not

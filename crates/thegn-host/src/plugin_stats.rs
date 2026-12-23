@@ -254,6 +254,35 @@ pub(crate) fn publish(rows: Vec<PluginCounters>) -> bool {
     }
 }
 
+/// The status-bar segments last published, for the snapshot file.
+static SEGMENTS: LazyLock<Mutex<Arc<Vec<thegn_core::plugin_status::PluginStatusSegment>>>> =
+    LazyLock::new(|| Mutex::new(Arc::new(Vec::new())));
+
+/// Publish the plugin status-bar segments. Returns whether they changed; an
+/// unchanged set writes nothing. The writer thread picks the new set up with
+/// the counters it already holds.
+pub(crate) fn publish_segments(
+    segments: Vec<thegn_core::plugin_status::PluginStatusSegment>,
+) -> bool {
+    {
+        let mut published = SEGMENTS.lock().unwrap_or_else(|error| error.into_inner());
+        if **published == segments {
+            return false;
+        }
+        *published = Arc::new(segments);
+    }
+    if let Some(tx) = WRITER.get()
+        && let Err(error) = tx.send(snapshot())
+    {
+        tracing::debug!(target: "thegn::plugin", %error, "plugin status snapshot send failed");
+    }
+    true
+}
+
+fn segments_snapshot() -> Arc<Vec<thegn_core::plugin_status::PluginStatusSegment>> {
+    Arc::clone(&SEGMENTS.lock().unwrap_or_else(|error| error.into_inner()))
+}
+
 pub(crate) fn snapshot() -> Arc<Vec<PluginCounters>> {
     Arc::clone(&ROWS.lock().unwrap_or_else(|error| error.into_inner()))
 }
@@ -288,9 +317,10 @@ fn spawn_status_writer(state_dir: PathBuf) -> (Sender<Arc<Vec<PluginCounters>>>,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
-            if let Err(error) = write_status_file(
+            if let Err(error) = write_status_file_with(
                 &state_dir,
                 &rows,
+                &segments_snapshot(),
                 std::process::id(),
                 thegn_core::util::now_ms(),
             ) {
@@ -301,9 +331,20 @@ fn spawn_status_writer(state_dir: PathBuf) -> (Sender<Arc<Vec<PluginCounters>>>,
     (tx, handle)
 }
 
+#[cfg(test)]
 fn write_status_file(
     state_dir: &Path,
     rows: &[PluginCounters],
+    pid: u32,
+    now_ms: i64,
+) -> std::io::Result<()> {
+    write_status_file_with(state_dir, rows, &[], pid, now_ms)
+}
+
+fn write_status_file_with(
+    state_dir: &Path,
+    rows: &[PluginCounters],
+    segments: &[thegn_core::plugin_status::PluginStatusSegment],
     pid: u32,
     now_ms: i64,
 ) -> std::io::Result<()> {
@@ -314,6 +355,7 @@ fn write_status_file(
         pid_boot_id: crate::platform::process_boot_id(),
         published_at_ms: now_ms,
         rows: rows.iter().map(Into::into).collect(),
+        segments: segments.to_vec(),
     };
     let bytes = thegn_core::plugin_status::encode(&snapshot)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;

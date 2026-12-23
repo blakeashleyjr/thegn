@@ -684,11 +684,25 @@ impl ShareSupervisor {
             .map(|i| i.generation)
     }
 
+    /// Whether the supervisor holds no share at all (in any state).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.instances.is_empty()
+    }
+
     /// Render-facing snapshot of all shares for `worktree` (badge + panel).
     pub fn views(&self, worktree: &str) -> Vec<ShareView> {
+        self.views_where(|i| i.worktree == worktree)
+    }
+
+    /// Snapshot of every share on every worktree (the service's `shares` topic).
+    pub(crate) fn all_views(&self) -> Vec<ShareView> {
+        self.views_where(|_| true)
+    }
+
+    fn views_where(&self, keep: impl Fn(&ShareInstance) -> bool) -> Vec<ShareView> {
         self.instances
             .iter()
-            .filter(|i| i.worktree == worktree)
+            .filter(|i| keep(i))
             .map(|i| ShareView {
                 worktree: i.worktree.clone(),
                 port: i.port,
@@ -722,6 +736,31 @@ impl ShareSupervisor {
         reach: Option<thegn_core::config::ShareReach>,
         tx: &UnboundedSender<ShareEvent>,
         waker: &TerminalWaker,
+    ) -> Result<(), String> {
+        self.start_with(cfg, worktree, port, reach, tx, Some(waker))
+    }
+
+    /// [`Self::start`] for an owner with no terminal: the service drains `tx`
+    /// on a runtime task, and the channel send is its only wake.
+    pub(crate) fn start_headless(
+        &mut self,
+        cfg: &ShareConfig,
+        worktree: &str,
+        port: u16,
+        reach: Option<thegn_core::config::ShareReach>,
+        tx: &UnboundedSender<ShareEvent>,
+    ) -> Result<(), String> {
+        self.start_with(cfg, worktree, port, reach, tx, None)
+    }
+
+    fn start_with(
+        &mut self,
+        cfg: &ShareConfig,
+        worktree: &str,
+        port: u16,
+        reach: Option<thegn_core::config::ShareReach>,
+        tx: &UnboundedSender<ShareEvent>,
+        waker: Option<&TerminalWaker>,
     ) -> Result<(), String> {
         // A FAILED instance without an unconfirmed process stop must not block
         // a retry: its supervisor thread is gone (it never emits `Down`).
@@ -779,7 +818,7 @@ impl ShareSupervisor {
         let shared = Shared::new();
         let t_shared = shared.clone();
         let t_tx = tx.clone();
-        let t_waker = waker.clone();
+        let t_waker = waker.cloned();
         let wt = worktree.to_string();
         thegn_core::thread_name::try_spawn_named("thegn-share", move || {
             // Utility: the user started this share and is watching for its URL.
@@ -796,7 +835,7 @@ impl ShareSupervisor {
             state: ShareState::Starting,
             shared,
             event_tx: Some(tx.clone()),
-            event_waker: Some(waker.clone()),
+            event_waker: waker.cloned(),
         });
         Ok(())
     }
@@ -1023,7 +1062,7 @@ fn supervise(
     port: u16,
     generation: u64,
     tx: UnboundedSender<ShareEvent>,
-    waker: TerminalWaker,
+    waker: Option<TerminalWaker>,
     shared: Arc<Shared>,
 ) {
     use thegn_svc::share::{self, ShareLaunch};
@@ -1033,7 +1072,7 @@ fn supervise(
         if let Err(error) = tx.send(ev) {
             tracing::debug!(%error, "share event receiver is gone");
         }
-        if let Err(error) = waker.wake() {
+        if let Some(Err(error)) = waker.as_ref().map(TerminalWaker::wake) {
             tracing::debug!(%error, "share waker is unavailable");
         }
     };
@@ -1046,7 +1085,7 @@ fn supervise(
             }) {
                 tracing::debug!(%error, "share shutdown acknowledgement receiver is gone");
             }
-            if let Err(error) = waker.wake() {
+            if let Some(Err(error)) = waker.as_ref().map(TerminalWaker::wake) {
                 tracing::debug!(%error, "share shutdown waker is unavailable");
             }
             return;
@@ -1061,7 +1100,7 @@ fn supervise(
         }) {
             tracing::debug!(%error, "share failure receiver is gone");
         }
-        if let Err(error) = waker.wake() {
+        if let Some(Err(error)) = waker.as_ref().map(TerminalWaker::wake) {
             tracing::debug!(%error, "share failure waker is unavailable");
         }
     };
@@ -1291,6 +1330,28 @@ fn serve_up_failure_event(
             teardown_unverified: false,
         }
     }
+}
+
+/// A `Starting` instance with no supervisor thread, as `start` leaves one the
+/// moment before its tunnel reports.
+#[cfg(test)]
+pub(crate) fn seed_starting_instance_for_test(
+    supervisor: &mut ShareSupervisor,
+    worktree: &str,
+    port: u16,
+    generation: u64,
+) {
+    supervisor.instances.push(ShareInstance {
+        worktree: worktree.into(),
+        port,
+        generation,
+        provider: "bore",
+        public: true,
+        state: ShareState::Starting,
+        shared: Shared::new(),
+        event_tx: None,
+        event_waker: None,
+    });
 }
 
 #[cfg(test)]

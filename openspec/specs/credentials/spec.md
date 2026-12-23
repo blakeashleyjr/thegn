@@ -316,7 +316,12 @@ covers direct-SSH providers (VPS, Fly, machine0) and Sprites SSH-over-WSS. A
 Sprites record SHALL retain its value-free originating worktree, prove the
 staged identity through `sprite-proxy`, bind that proxy resolution to the exact
 provider/account/instance tuple, and disable ControlMaster reuse; legacy records
-missing that context SHALL refuse before mutation. Provider destroy SHALL
+missing that context SHALL refuse before mutation. Rotation SHALL resolve each
+custody record to exactly one configured provider credential identity; when a
+record (for example a `shared`-scope row) matches several distinct configured
+accounts of its provider, rotation SHALL refuse rather than pick one by config
+order. Remote command output quoted in a rotation error SHALL have terminal
+controls neutralized. Provider destroy SHALL
 retire the exact provider/account/instance custody record only after remote
 deletion succeeds or is confirmed already absent. A VPS destroy SHALL refuse
 before any remote request when the ledger record and the configured

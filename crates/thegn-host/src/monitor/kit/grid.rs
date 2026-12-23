@@ -1,6 +1,6 @@
 use crate::compositor::Rect;
 use crate::seg::StyleTok;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 pub const BOLD: u8 = 1;
 pub const DIM: u8 = 2;
@@ -156,8 +156,11 @@ impl<'a> GridView<'a> {
     }
 }
 
+/// Cells `s` occupies when written one char per cell, as `GridView::put_str`
+/// lays it out. This differs from `UnicodeWidthStr::width` for joined emoji
+/// and variation selectors, whose combined glyph the grid cannot hold.
 pub fn display_width(s: &str) -> usize {
-    UnicodeWidthStr::width(s)
+    s.chars().map(|ch| ch.width().unwrap_or(0)).sum()
 }
 
 fn clear_wide_pair(cells: &mut [CellStyle], cols: usize, x: usize, y: usize) {
@@ -188,6 +191,10 @@ pub fn put_clipped(
     let mut used = 0;
     for ch in text.chars() {
         let cw = ch.width().unwrap_or(0);
+        if cw == 0 {
+            // Matches `put_str`: a zero-width char has no cell of its own.
+            continue;
+        }
         if used + cw > text_width {
             break;
         }

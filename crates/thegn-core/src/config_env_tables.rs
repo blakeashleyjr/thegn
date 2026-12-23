@@ -227,8 +227,9 @@ pub struct EnvK8sConfig {
     pub context: String,
     /// `--namespace` (empty ⇒ default namespace).
     pub namespace: String,
-    /// Target pod name or selector (e.g. `dev-blake`). Required to exec; the
-    /// pod-template spawn lifecycle resolves it when `pod_template` is set.
+    /// Target pod name (e.g. `dev-blake`), optionally written as `pod/<name>`
+    /// or `pods/<name>`. Required to exec; the pod-template spawn lifecycle
+    /// resolves it when `pod_template` is set.
     pub pod: String,
     /// `-c <container>` within the pod (empty ⇒ default container).
     pub container: String,
@@ -241,6 +242,23 @@ pub struct EnvK8sConfig {
 }
 
 impl EnvK8sConfig {
+    pub(crate) fn validate(&self, prefix: &str) -> Vec<String> {
+        let pod = self.pod.trim();
+        if pod.is_empty() {
+            return Vec::new();
+        }
+        let name = pod
+            .strip_prefix("pods/")
+            .or_else(|| pod.strip_prefix("pod/"))
+            .unwrap_or(pod);
+        if !crate::placement::K8sPlacement::valid_pod_name(name) {
+            return vec![format!(
+                "{prefix}.pod must be a valid Kubernetes pod name (optionally as pod/<name> or pods/<name>)"
+            )];
+        }
+        Vec::new()
+    }
+
     pub(crate) fn is_default(&self) -> bool {
         self.kubectl.is_empty()
             && self.context.is_empty()
@@ -629,7 +647,7 @@ impl EnvProviderConfig {
             let exe = crate::util::self_exe_str();
             return vec![exe, "vps-ssh".into(), "{id}".into(), "--".into()];
         }
-        if self.provider.trim() == "machine0" {
+        if kind == EnvProviderKind::Machine0 {
             // machine0 reaches its VM over ssh (MCP control plane, ssh data
             // plane) — the same self-bridge role `vps-ssh` plays, but IP + ssh
             // user are resolved via the machine0 provider (`vm_get`), not the VPS
@@ -1545,6 +1563,17 @@ mod tests {
         .control_command_template();
         assert_eq!(tpl.get(1).map(String::as_str), Some("machine0-ssh"));
         assert_eq!(tpl.last().map(String::as_str), Some("--"));
+        // Provider spellings parse case-insensitively, so the bridge selection
+        // must use the parsed kind rather than matching the raw string.
+        let uppercase = EnvProviderConfig {
+            api_version: None,
+            provider: "MACHINE0".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            uppercase.control_command_template().get(1).map(String::as_str),
+            Some("machine0-ssh")
+        );
         // The NixOS provision_flake + a non-mosh transport participate in is_default().
         let e = EnvProviderConfig {
             api_version: None,

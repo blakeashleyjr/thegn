@@ -221,6 +221,8 @@ pub(super) async fn drive_stream<O: StreamOps>(
 
 /// SIGTERM, wait up to `KILL_GRACE` for a confirmed command exit (forwarding its
 /// last output and exit), then SIGKILL if the log stream is lost or times out.
+/// A log stream that ends cleanly with a confirmed `StreamOps::wait_exit` code
+/// needs no SIGKILL; an unconfirmed wait (`Ok(None)` or an error) still gets one.
 async fn terminate<O: StreamOps>(
     ops: &O,
     logs: &mut tokio::sync::mpsc::Receiver<LogLine>,
@@ -244,7 +246,17 @@ async fn terminate<O: StreamOps>(
                 LogStep::Ignore => {}
             }
         }
-        false
+        // The log stream ended cleanly. Only a confirmed code proves the command
+        // exited; otherwise report the sentinel and still SIGKILL an orphan.
+        let confirmed = match ops.wait_exit().await {
+            Ok(code) => code,
+            Err(e) => {
+                tracing::debug!(target: "thegn::provider", error = %e, "vercel stream exit wait failed");
+                None
+            }
+        };
+        send_exit(frames_tx, confirmed.unwrap_or(EXEC_EXIT_STATUS_UNKNOWN)).await;
+        confirmed.is_some()
     })
     .await;
     if !matches!(exited, Ok(true))
@@ -270,6 +282,7 @@ mod tests {
     struct Fake {
         calls: Arc<Mutex<Vec<Call>>>,
         exit: Option<i32>,
+        wait_fails: bool,
     }
 
     impl Fake {
@@ -292,6 +305,9 @@ mod tests {
         }
         async fn wait_exit(&self) -> Result<Option<i32>> {
             self.push(Call::Wait);
+            if self.wait_fails {
+                return Err(anyhow::anyhow!("wait failed"));
+            }
             Ok(self.exit)
         }
     }
@@ -510,6 +526,75 @@ mod tests {
         drop(log_tx);
         assert_eq!(drain(&mut sess).await, (Vec::new(), None));
         assert_eq!(fake.calls(), vec![Call::Kill(15), Call::Kill(9)]);
+    }
+
+    /// After a close, a log stream that ends cleanly (the command exited with
+    /// no `Command` line) forwards the exit from `wait_exit` and sends no
+    /// SIGKILL, as a clean end does outside a close.
+    #[tokio::test(start_paused = true)]
+    async fn close_forwards_the_exit_when_the_logs_end_cleanly_in_the_grace() {
+        let fake = Fake {
+            exit: Some(143),
+            ..Fake::default()
+        };
+        let (log_tx, log_rx) = tokio::sync::mpsc::channel(8);
+        let mut sess = spawn_stream(fake.clone(), LogStream::from_receiver(log_rx), "s".into());
+        sess.control.send(ExecControl::Close).await.expect("close");
+        for _ in 0..10_000 {
+            if fake.calls() == vec![Call::Kill(15)] {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            fake.calls(),
+            vec![Call::Kill(15)],
+            "SIGTERM before the logs end"
+        );
+        log_tx
+            .send(LogLine::Stdout(b"bye".to_vec()))
+            .await
+            .expect("log");
+        drop(log_tx);
+        assert_eq!(drain(&mut sess).await, (b"bye".to_vec(), Some(143)));
+        assert_eq!(fake.calls(), vec![Call::Kill(15), Call::Wait]);
+    }
+
+    /// After a close, a clean log end whose exit wait fails or is unconfirmed
+    /// reports the sentinel and still SIGKILLs the possibly running command.
+    async fn close_then_clean_eof_with_unconfirmed_wait(wait_fails: bool) {
+        let fake = Fake {
+            wait_fails,
+            ..Fake::default()
+        };
+        let (log_tx, log_rx) = tokio::sync::mpsc::channel(8);
+        let mut sess = spawn_stream(fake.clone(), LogStream::from_receiver(log_rx), "s".into());
+        sess.control.send(ExecControl::Close).await.expect("close");
+        for _ in 0..10_000 {
+            if fake.calls() == vec![Call::Kill(15)] {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        drop(log_tx);
+        assert_eq!(
+            drain(&mut sess).await,
+            (Vec::new(), Some(EXEC_EXIT_STATUS_UNKNOWN))
+        );
+        assert_eq!(
+            fake.calls(),
+            vec![Call::Kill(15), Call::Wait, Call::Kill(9)]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_kills_when_the_exit_wait_errors_after_a_clean_eof() {
+        close_then_clean_eof_with_unconfirmed_wait(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_kills_when_the_exit_wait_is_unconfirmed_after_a_clean_eof() {
+        close_then_clean_eof_with_unconfirmed_wait(false).await;
     }
 
     #[tokio::test(start_paused = true)]

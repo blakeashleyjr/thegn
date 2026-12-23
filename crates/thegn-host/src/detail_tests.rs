@@ -1761,6 +1761,91 @@ fn sections_click_uses_the_scrolled_cursor_table_row() {
 }
 
 #[test]
+fn wheel_scroll_keeps_sections_cursor_on_the_painted_row() {
+    // The wheel used to copy the stacked scroll offset straight into `sel`
+    // without mirroring it into the table, so the highlighted row and the row
+    // Enter / `x` acted on diverged (a fleet `d` could tear down the wrong VM).
+    let short = Rect::full(80, 13); // box height 10
+    let mut ov = sections_detail("Rows", 30, cursor_stack(), Placement::Center, short);
+    for _ in 0..20 {
+        assert_eq!(ov.handle_wheel(1, short), DetailOutcome::Pending);
+    }
+    let painted = cursor_table_sel(&ov).expect("cursor painted");
+    assert_eq!(ov.sel, painted, "acted-on row must be the painted row");
+    let off = cursor_row_offset(ov.sel);
+    assert!(
+        ov.scroll <= off && off < ov.scroll + ov.rows,
+        "cursor row scrolled out of view: scroll {} sel {}",
+        ov.scroll,
+        ov.sel
+    );
+    assert_eq!(
+        ov.handle_key(&KeyCode::Char('x'), Modifiers::NONE),
+        DetailOutcome::Act(DetailAction::CopyLine(format!("c{painted}")))
+    );
+}
+
+#[test]
+fn wheel_past_the_cursor_table_suppresses_row_actions_until_it_is_back() {
+    let mut detail = cursor_stack();
+    detail.sections.push(Section::KeyVal(
+        (0..10)
+            .map(|i| (format!("t{i}"), format!("v{i}"), Tok::Slot(S::Text)))
+            .collect(),
+    ));
+    let short = Rect::full(80, 13);
+    let mut ov = sections_detail("Rows", 30, detail, Placement::Center, short);
+    for _ in 0..200 {
+        ov.handle_wheel(1, short);
+    }
+    assert_eq!(ov.scroll, ov.scroll_max());
+    assert!(cursor_row_offset(ov.sel) < ov.scroll, "table is off screen");
+    assert_eq!(
+        ov.handle_key(&KeyCode::Char('x'), Modifiers::NONE),
+        DetailOutcome::Pending,
+        "a row action fired on a row nobody can see"
+    );
+    assert_eq!(
+        ov.handle_key(&KeyCode::Enter, Modifiers::NONE),
+        DetailOutcome::Pending
+    );
+    // 52 - 30 = 22: the window starts on the table's first row again.
+    for _ in 0..30 {
+        ov.handle_wheel(-1, short);
+    }
+    assert!(matches!(
+        ov.handle_key(&KeyCode::Char('x'), Modifiers::NONE),
+        DetailOutcome::Act(DetailAction::CopyLine(_))
+    ));
+}
+
+#[test]
+fn wheel_scroll_never_parks_list_cursor_on_a_group_header() {
+    let mut rows = Vec::new();
+    for g in 0..4 {
+        rows.push(DetailRow::header(format!("group {g}")));
+        for i in 0..6 {
+            rows.push(
+                DetailRow::new(Tok::Slot(S::Text), "·", format!("g{g}-{i}"))
+                    .on_enter(DetailAction::OpenUrl(format!("u{g}-{i}"))),
+            );
+        }
+    }
+    let mut ov = list("Grouped", rows, "", 60, 8);
+    let screen = screen();
+    // 7 notches puts the window's first row on the `group 1` header.
+    for _ in 0..7 {
+        ov.handle_wheel(1, screen);
+    }
+    assert_eq!(ov.scroll, 7);
+    let DetailContent::List(l) = &ov.content else {
+        panic!("list");
+    };
+    assert!(!l.rows[ov.sel].header, "cursor parked on a header row");
+    assert_eq!(ov.sel, 8);
+}
+
+#[test]
 fn sections_cursor_enter_and_keys_fire_the_selected_row() {
     let mut ov = sections_detail(
         "Rows",

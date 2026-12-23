@@ -170,6 +170,20 @@ fn strip_terminal_controls(text: &str) -> String {
                         }
                     }
                 }
+                // nF sequences (`ESC ( B` from `tput sgr0`): intermediates,
+                // then one final byte, all of which are invisible.
+                '\u{20}'..='\u{2f}' => {
+                    while let Some(&item) = chars.get(index) {
+                        if ('\u{20}'..='\u{2f}').contains(&item) {
+                            index += 1;
+                            continue;
+                        }
+                        if ('\u{30}'..='\u{7e}').contains(&item) {
+                            index += 1;
+                        }
+                        break;
+                    }
+                }
                 _ => {}
             }
             continue;
@@ -179,6 +193,11 @@ fn strip_terminal_controls(text: &str) -> String {
                 let item = chars[index];
                 index += 1;
                 if item == '\u{7}' || item == '\u{009c}' {
+                    break;
+                }
+                // The 7-bit string terminator ends a C1-introduced string too.
+                if item == '\u{1b}' && chars.get(index) == Some(&'\\') {
+                    index += 1;
                     break;
                 }
             }

@@ -1239,3 +1239,70 @@ fn fleet_and_pr_slots_follow_a_live_reconfigure() {
     ticker.shutdown();
     completion.recv_timeout(LIMIT).unwrap();
 }
+
+#[test]
+fn a_same_period_reload_does_not_swallow_a_crossed_clock_boundary() {
+    // The fixture clock advances one second every two slots, so with a
+    // one-second period the display boundary falls on every even slot.
+    let schedule = ScheduleConfig {
+        clock_period_secs: 1,
+        ..ScheduleConfig::from_config(&configured())
+    };
+    let (permits, clock) = mpsc::sync_channel(1);
+    let (ack, receipts) = mpsc::sync_channel(1);
+    let (finished, completion) = mpsc::sync_channel(1);
+    let (tx, mut refresh) = tokio_mpsc::unbounded_channel();
+    let commands = Arc::new(Mutex::new(None));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker = spawn_worker_with_commands(
+        Cadences::from_schedule(&schedule),
+        Arc::new(AtomicU64::new(1)),
+        commands.clone(),
+        stop.clone(),
+        tx,
+        FixtureIo {
+            permits: clock,
+            ack,
+            finished,
+            observed: Arc::new(Mutex::new(Observations::default())),
+            demand: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            stats_demand: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            base_stats_demand: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sampler_started: false,
+            slow_enabled: true,
+            force_slow: false,
+            container_changed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            tick: 0,
+        },
+        || {},
+    )
+    .expect("test ticker spawned");
+    let mut ticker = RefreshTicker {
+        command: commands,
+        stop,
+        worker: Some(worker),
+    };
+    let mut clock_ticks = Vec::new();
+    for tick in 1..=4 {
+        if tick == 2 {
+            // A reload that leaves the clock period alone (for example a
+            // Usage scope change) lands just as the second rolls over.
+            ticker.reconfigure(schedule.clone(), 2);
+        }
+        permits.send(()).unwrap();
+        assert_eq!(receipts.recv_timeout(LIMIT).unwrap(), tick);
+        while let Ok(event) = refresh.try_recv() {
+            let kind = match event {
+                RefreshKind::Scheduled { kind, .. } => *kind,
+                other => other,
+            };
+            if matches!(kind, RefreshKind::ClockTick) {
+                clock_ticks.push(tick);
+            }
+        }
+    }
+    assert_eq!(clock_ticks, [2, 4], "the reload swallowed a clock boundary");
+    drop(permits);
+    ticker.shutdown();
+    completion.recv_timeout(LIMIT).unwrap();
+}

@@ -118,7 +118,7 @@ pub(crate) enum EscapeKind {
 }
 
 /// One bwrap mask, already translated into the sandbox's path space.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum EscapeMask {
     Tmpfs(PathBuf),
     NullBind(PathBuf),
@@ -276,7 +276,11 @@ pub(crate) fn oci_mask_args(masks: &[EscapeMask]) -> Vec<String> {
 /// `config validate` warnings for mounts that expose `$XDG_RUNTIME_DIR` or make
 /// `~/.claude-profiles` writable. `mounts` pairs a config path label with the raw
 /// spec. Unparseable specs are skipped (the parser warning already covers them).
-/// With no runtime dir, any `/run/user/<n>` covered by the mount counts.
+/// With no runtime dir, configured `/run/user` paths and the resolved `/run/user`
+/// fallback root are checked (including a symlinked `/run` or UID directory).
+/// Mount sources, the runtime dir, home and `~/.claude-profiles` are resolved
+/// through symlinks (as `config validate` and the sandbox masks do), so a
+/// `/var/run` alias of `/run` is still recognised as an exposure.
 pub fn exposure_warnings(
     mounts: &[(String, String)],
     runtime_dir: Option<&Path>,
@@ -288,12 +292,14 @@ pub fn exposure_warnings(
             crate::sandbox_mounts::parse_mount_checked(spec)
                 .ok()
                 .map(|mount| {
-                    let host = PathBuf::from(&mount.host);
+                    let host = canonical_or_normalized(Path::new(&mount.host));
                     (label.as_str(), spec.as_str(), mount, host)
                 })
         })
         .collect();
-    exposure_warnings_for_parsed(&parsed, runtime_dir, home)
+    let runtime_dir = runtime_dir.map(canonical_or_normalized);
+    let home = canonical_or_normalized(home);
+    exposure_warnings_for_parsed(&parsed, runtime_dir.as_deref(), &home)
 }
 
 pub(crate) fn exposure_warnings_for_parsed(
@@ -301,19 +307,34 @@ pub(crate) fn exposure_warnings_for_parsed(
     runtime_dir: Option<&Path>,
     home: &Path,
 ) -> Vec<String> {
-    let profiles = home.join(".claude-profiles");
+    exposure_warnings_for_parsed_with_fallback(mounts, runtime_dir, home, Path::new("/run/user"))
+}
+
+fn exposure_warnings_for_parsed_with_fallback(
+    mounts: &[(&str, &str, crate::sandbox::Mount, PathBuf)],
+    runtime_dir: Option<&Path>,
+    home: &Path,
+    runtime_fallback: &Path,
+) -> Vec<String> {
+    let profiles = canonical_or_normalized(&home.join(".claude-profiles"));
+    let lexical_profiles = home.join(".claude-profiles");
+    let resolved_fallback = canonical_or_normalized(runtime_fallback);
     let mut warnings = Vec::new();
     for (label, spec, mount, host) in mounts {
         let exposes_runtime = match runtime_dir {
             Some(runtime_dir) => runtime_dir.starts_with(host),
-            None => covers_a_uid_runtime_dir(host),
+            None => {
+                let configured = Path::new(&mount.host);
+                covers_a_uid_runtime_dir(configured, runtime_fallback)
+                    || covers_a_uid_runtime_dir(host, &resolved_fallback)
+            }
         };
         if exposes_runtime {
             warnings.push(format!(
                 "`{label}` `{spec}` exposes $XDG_RUNTIME_DIR (user bus, podman and systemd sockets): sandbox escape on container/remote backends; bwrap masks bus/podman/systemd/docker. Mount only what a pane needs, e.g. `/run/user/<uid>/gnupg` or the ssh-agent socket."
             ));
         }
-        if !mount.ro && profiles.starts_with(host) {
+        if !mount.ro && (profiles.starts_with(host) || lexical_profiles.starts_with(host)) {
             warnings.push(format!(
                 "`{label}` `{spec}`: a writable mount of ~/.claude-profiles lets a worker rewrite every profile's settings and hooks; mount only the one profile directory"
             ));
@@ -322,9 +343,8 @@ pub(crate) fn exposure_warnings_for_parsed(
     warnings
 }
 
-/// `host` is `/run/user`, `/run`, `/` or a `/run/user/<n>` directory itself.
-fn covers_a_uid_runtime_dir(host: &Path) -> bool {
-    let run_user = Path::new("/run/user");
+/// `host` is `run_user`, an ancestor of it, or a `run_user/<n>` directory itself.
+fn covers_a_uid_runtime_dir(host: &Path, run_user: &Path) -> bool {
     if run_user.starts_with(host) {
         return true;
     }
@@ -673,6 +693,137 @@ mod tests {
         assert_eq!(warn("/h:rw", None).len(), 1);
         assert!(warn("/h/.claude-profiles/x:rw", None).is_empty());
         assert!(warn("/h/.claude-profiles:ro", None).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_mount_source_and_home_are_resolved_like_config_validate() {
+        // Regression: `exposure_warnings` (behind `thegn env show`) compared the
+        // raw mount source, so a symlinked alias of the runtime dir's parent
+        // (`/var/run` -> `/run`) or of home went unwarned while `config
+        // validate`, which canonicalizes, warned on the same mount.
+        let fixture = crate::testenv::symlinked_tempdir();
+        let runtime = fixture.real_path().join("user/1000");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let alias = fixture.path().display().to_string();
+        let warnings = exposure_warnings(
+            &[("sandbox.mounts[0]".to_string(), alias)],
+            Some(&runtime),
+            Path::new("/nonexistent-home"),
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("exposes $XDG_RUNTIME_DIR"));
+
+        let home = fixture.real_path().join("home");
+        std::fs::create_dir_all(home.join(".claude-profiles")).unwrap();
+        let profiles_alias = fixture.path().join("home/.claude-profiles:rw");
+        let warnings = exposure_warnings(
+            &[(
+                "sandbox.mounts[0]".to_string(),
+                profiles_alias.display().to_string(),
+            )],
+            Some(Path::new("/nonexistent-runtime")),
+            &home,
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("~/.claude-profiles"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_claude_profiles_leaf_is_still_warned_when_writable() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = crate::testenv::symlinked_tempdir();
+        let home = fixture.real_path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let target = fixture.real_path().join("data/profiles");
+        std::fs::create_dir_all(&target).unwrap();
+        symlink(&target, home.join(".claude-profiles")).unwrap();
+
+        let profile_alias = fixture.path().join("home/.claude-profiles");
+        let writable = format!("{}:rw", profile_alias.display());
+        let warnings = exposure_warnings(
+            &[("sandbox.mounts[0]".to_string(), writable)],
+            Some(Path::new("/nonexistent-runtime")),
+            &home,
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("~/.claude-profiles"));
+
+        let read_only = format!("{}:ro", profile_alias.display());
+        let warnings = exposure_warnings(
+            &[("sandbox.mounts[0]".to_string(), read_only)],
+            Some(Path::new("/nonexistent-runtime")),
+            &home,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // An existing ancestor warning (mounting home itself) is preserved.
+        let home_mount = format!("{}:rw", fixture.path().join("home").display());
+        let warnings = exposure_warnings(
+            &[("sandbox.mounts[0]".to_string(), home_mount)],
+            Some(Path::new("/nonexistent-runtime")),
+            &home,
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("~/.claude-profiles"));
+    }
+
+    #[cfg(unix)]
+    fn exposure_with_fallback(spec: &str, fallback: &Path) -> Vec<String> {
+        let mount = crate::sandbox_mounts::parse_mount_checked(spec).unwrap();
+        let host = canonical_or_normalized(Path::new(&mount.host));
+        let parsed = [("sandbox.mounts[0]", spec, mount, host)];
+        super::exposure_warnings_for_parsed_with_fallback(
+            &parsed,
+            None,
+            Path::new("/nonexistent-home"),
+            fallback,
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unknown_runtime_dir_fallback_resolves_symlinked_run_user() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = crate::testenv::symlinked_tempdir();
+        let run_user = fixture.real_path().join("run/user");
+        std::fs::create_dir_all(run_user.join("1000")).unwrap();
+        let fallback = fixture.path().join("run/user");
+
+        // A canonical mount path still meets the resolved fallback root.
+        let canonical_uid = run_user.join("1000");
+        let warnings = exposure_with_fallback(&canonical_uid.display().to_string(), &fallback);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("exposes $XDG_RUNTIME_DIR"));
+
+        // A symlinked UID directory is still matched from the configured
+        // `/run/user` spelling even though it resolves outside the root.
+        let target = fixture.real_path().join("data/1000");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::remove_dir(&canonical_uid).unwrap();
+        symlink(&target, &canonical_uid).unwrap();
+        let lexical_uid = fixture.path().join("run/user/1000");
+        let warnings = exposure_with_fallback(&lexical_uid.display().to_string(), &fallback);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("exposes $XDG_RUNTIME_DIR"));
+
+        assert!(
+            exposure_with_fallback(
+                &fixture.path().join("run/user/1000/gnupg").display().to_string(),
+                &fallback,
+            )
+            .is_empty()
+        );
+        assert!(
+            exposure_with_fallback(
+                &fixture.path().join("run/user/abc").display().to_string(),
+                &fallback,
+            )
+            .is_empty()
+        );
     }
 
     #[test]

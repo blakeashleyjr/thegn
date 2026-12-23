@@ -41,25 +41,24 @@ fn claim_reminder(db: &Db, source_ref: &str, now_ms: i64) -> ReminderClaim {
     }
 }
 
-/// Raise one due reminder.
+/// Raise one due reminder on the caller's open connection.
 ///
 /// Idempotence comes from the durable claim ledger, independent of inbox
 /// lifecycle. Delivery is at-most-once: a crash after claiming but before
 /// delivery drops that one reminder rather than risking a duplicate alert.
-pub(crate) fn raise_reminder(r: &DueReminder, waker: &TerminalWaker) {
-    // Already on the background lane (see
-    // `hydrate_calendar::spawn_reminder_check`), so this runs inline — nesting
-    // another `spawn_bg` would take a second permit from the eight-permit lane
-    // for no gain.
-    let db = match Db::open() {
-        Ok(db) => db,
-        Err(error) => {
-            tracing::warn!(target: "thegn::calendar", %error, "calendar reminder database open failed; not delivering");
-            return;
-        }
-    };
+///
+/// Takes the connection the reminder check already holds (see
+/// `hydrate_calendar::spawn_reminder_check`) rather than opening one per
+/// reminder: each `Db::open` is a fresh SQLite connection through the
+/// process-wide four-slot connection gate, and the caller's own connection
+/// already holds one slot, so a burst of due reminders would wait on the gate
+/// (up to its bounded timeout each) and park file descriptors for nothing.
+pub(crate) fn raise_reminder(db: &Db, r: &DueReminder, waker: &TerminalWaker) {
+    // Already on the background lane, so this runs inline — nesting another
+    // `spawn_bg` would take a second permit from the eight-permit lane for no
+    // gain.
     let now_ms = chrono::Utc::now().timestamp_millis();
-    raise_reminder_on(&db, r, now_ms, |db, source_ref, message| {
+    raise_reminder_on(db, r, now_ms, |db, source_ref, message| {
         deliver_reminder(
             db,
             crate::notify::global().as_deref(),
@@ -282,6 +281,26 @@ mod tests {
         assert_eq!(
             claim_reminder(&db, &source_ref, 5_002),
             ReminderClaim::AlreadyClaimed
+        );
+    }
+
+    /// Regression: `raise_reminder` opened a fresh `Db::open` connection per
+    /// due reminder while the reminder check already held one, so a burst of
+    /// reminders contended on the four-slot connection gate. It now claims on
+    /// the connection it is handed.
+    #[test]
+    fn raise_reminder_claims_on_the_callers_connection() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let db = Db::open_memory().unwrap();
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let reminder = rem("handed-connection", 10, "", "");
+        raise_reminder(&db, &reminder, &waker);
+        assert_eq!(
+            claim_reminder(&db, &reminder.source_ref(), 5_001),
+            ReminderClaim::AlreadyClaimed,
+            "the claim must land in the connection the caller handed in"
         );
     }
 

@@ -29,17 +29,213 @@ pub enum FailKind {
 /// OpenAI-compatible gateways) is taken as the message itself, so its text
 /// still reaches the availability keyword match.
 pub fn error_body_message(body: &[u8]) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let err = v.get("error")?;
-    if err.is_null() {
-        return None;
-    }
+    error_member(body).map(|err| error_message(&err))
+}
+
+/// The non-null top-level `error` member of a JSON object body, if any.
+///
+/// Only that one member is materialized: every other member is validated and
+/// discarded without being built into a `serde_json::Value`, so classifying a
+/// large served completion does not allocate a DOM of the whole body.
+fn error_member(body: &[u8]) -> Option<serde_json::Value> {
+    serde_json::from_slice::<ErrorProbe>(body)
+        .ok()?
+        .0
+        .filter(|err| !err.is_null())
+}
+
+/// Lowercased, trimmed keyword-matching text for an `error` member: a bare
+/// string is the message itself; an object joins `message`, `code`, `type`.
+fn error_message(err: &serde_json::Value) -> String {
     if let Some(message) = err.as_str() {
-        return Some(message.trim().to_lowercase());
+        return message.trim().to_lowercase();
     }
     let field = |k: &str| err.get(k).and_then(|x| x.as_str()).unwrap_or("");
     let joined = format!("{} {} {}", field("message"), field("code"), field("type"));
-    Some(joined.trim().to_lowercase())
+    joined.trim().to_lowercase()
+}
+
+/// Deserializes a JSON object, keeping only its last top-level `error` member.
+/// Non-object JSON fails to deserialize, like a `Value` lookup finding nothing.
+struct ErrorProbe(Option<serde_json::Value>);
+
+impl<'de> serde::Deserialize<'de> for ErrorProbe {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ProbeVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ProbeVisitor {
+            type Value = ErrorProbe;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<ErrorProbe, A::Error> {
+                let mut error = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "error" {
+                        error = Some(map.next_value::<serde_json::Value>()?);
+                    } else {
+                        map.next_value::<Discard>()?;
+                    }
+                }
+                Ok(ErrorProbe(error))
+            }
+        }
+
+        deserializer.deserialize_map(ProbeVisitor)
+    }
+}
+
+/// A skipped member value: parsed and validated, then dropped.
+///
+/// `serde::de::IgnoredAny` uses serde_json's `ignore_value`, which skips UTF-8
+/// validation, surrogate pairing, numeric range checks and the nesting limit,
+/// accepting bodies a full `Value` parse rejects. Walking the JSON grammar via
+/// `deserialize_any` keeps those checks without materializing a DOM.
+struct Discard;
+
+impl<'de> serde::Deserialize<'de> for Discard {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DiscardVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for DiscardVisitor {
+            type Value = Discard;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any valid JSON value")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _v: bool) -> Result<Discard, E> {
+                Ok(Discard)
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _v: i64) -> Result<Discard, E> {
+                Ok(Discard)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _v: u64) -> Result<Discard, E> {
+                Ok(Discard)
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _v: f64) -> Result<Discard, E> {
+                Ok(Discard)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, _v: &str) -> Result<Discard, E> {
+                Ok(Discard)
+            }
+
+            fn visit_borrowed_str<E: serde::de::Error>(self, _v: &'de str) -> Result<Discard, E> {
+                Ok(Discard)
+            }
+
+            fn visit_string<E: serde::de::Error>(self, _v: String) -> Result<Discard, E> {
+                Ok(Discard)
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Discard, E> {
+                Ok(Discard)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Discard, A::Error> {
+                while seq.next_element::<Discard>()?.is_some() {}
+                Ok(Discard)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Discard, A::Error> {
+                while map.next_key::<DiscardKey>()?.is_some() {
+                    map.next_value::<Discard>()?;
+                }
+                Ok(Discard)
+            }
+        }
+
+        deserializer.deserialize_any(DiscardVisitor)
+    }
+}
+
+/// A skipped object key: parsed and validated, without allocating a `String`.
+struct DiscardKey;
+
+impl<'de> serde::Deserialize<'de> for DiscardKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeyVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for KeyVisitor {
+            type Value = DiscardKey;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object key")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, _v: &str) -> Result<DiscardKey, E> {
+                Ok(DiscardKey)
+            }
+
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                _v: &'de str,
+            ) -> Result<DiscardKey, E> {
+                Ok(DiscardKey)
+            }
+
+            fn visit_string<E: serde::de::Error>(self, _v: String) -> Result<DiscardKey, E> {
+                Ok(DiscardKey)
+            }
+        }
+
+        deserializer.deserialize_any(KeyVisitor)
+    }
+}
+
+/// Whether a structured error `code` or `type` is a known availability signal.
+/// These values use underscores, so the prose keyword boundary check must not
+/// decide them; a generic message alongside such a code is still an outage.
+fn structured_availability_error(body: &[u8]) -> bool {
+    const STRUCTURED_AVAILABILITY_CODES: &[&str] = &[
+        "authentication_error",
+        "permission_error",
+        "invalid_api_key",
+        "token_expired",
+        "billing_error",
+        "budget_reached",
+        "budget_reached_error",
+        "rate_limit_error",
+        "rate_limit_exceeded",
+        "insufficient_quota",
+        "quota_exceeded",
+        "model_not_found",
+        "model_unavailable",
+        "overloaded_error",
+        "api_connection_error",
+    ];
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let Some(error) = value.get("error").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    ["code", "type"].iter().any(|field| {
+        error
+            .get(*field)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| {
+                let value = value.trim();
+                STRUCTURED_AVAILABILITY_CODES
+                    .iter()
+                    .any(|code| code.eq_ignore_ascii_case(value))
+            })
+    })
 }
 
 /// Renders a short single-line excerpt of an upstream error body (whitespace
@@ -64,8 +260,6 @@ fn truncate_log_message(s: &str, max: usize) -> String {
 /// `classifyResponse`. Empty completions are classified [`FailKind::Soft`] by the
 /// caller (detection needs the streaming flag and lives in the I/O layer).
 pub fn classify_response(status_code: u16, body: &[u8]) -> (FailKind, String) {
-    let msg = error_body_message(body);
-
     match status_code {
         429 => return (FailKind::Exhausted, "HTTP 429 (rate limit)".into()),
         402 => return (FailKind::Exhausted, "HTTP 402 (payment)".into()),
@@ -73,7 +267,9 @@ pub fn classify_response(status_code: u16, body: &[u8]) -> (FailKind, String) {
         _ => {}
     }
 
-    if let Some(m) = &msg {
+    // Parse the body once; only its `error` member is materialized.
+    if let Some(err) = error_member(body) {
+        let m = error_message(&err);
         const AVAILABILITY_KEYWORDS: &[&str] = &[
             "insufficient_quota",
             "out of credits",
@@ -90,9 +286,7 @@ pub fn classify_response(status_code: u16, body: &[u8]) -> (FailKind, String) {
             "model is not supported",
             "not supported when using",
         ];
-        let bare_string_error = serde_json::from_slice::<serde_json::Value>(body)
-            .ok()
-            .is_some_and(|value| value.get("error").is_some_and(serde_json::Value::is_string));
+        let bare_string_error = err.is_string();
         let clear_bare_string_signals: &[&str] = &[
             "insufficient credit",
             "insufficient_quota",
@@ -112,11 +306,19 @@ pub fn classify_response(status_code: u16, body: &[u8]) -> (FailKind, String) {
             "unauthorized",
             "forbidden",
         ];
-        let availability = if bare_string_error {
-            clear_bare_string_signals.iter().any(|kw| m.contains(kw))
+        let keyword_availability = if bare_string_error {
+            clear_bare_string_signals
+                .iter()
+                .copied()
+                .any(|keyword| contains_availability_keyword(&m, keyword))
         } else {
-            AVAILABILITY_KEYWORDS.iter().any(|kw| m.contains(kw))
+            AVAILABILITY_KEYWORDS
+                .iter()
+                .copied()
+                .chain(clear_bare_string_signals.iter().copied())
+                .any(|keyword| contains_availability_keyword(&m, keyword))
         };
+        let availability = keyword_availability || structured_availability_error(body);
         if availability {
             return (
                 FailKind::Exhausted,
@@ -126,7 +328,7 @@ pub fn classify_response(status_code: u16, body: &[u8]) -> (FailKind, String) {
         // An error body on a 2xx that isn't account/availability related is
         // request-specific — fall through without a cooldown.
         if (200..300).contains(&status_code) {
-            return (FailKind::Soft, m.clone());
+            return (FailKind::Soft, m);
         }
     }
 
@@ -162,6 +364,29 @@ pub fn is_auth_exhaustion_reason(reason: &str) -> bool {
         || r.contains("unauthorized")
         || r.contains("forbidden")
         || r.contains("invalid api key")
+}
+
+/// Whether `keyword` appears as a word/phrase rather than inside a longer
+/// identifier such as `credit_card_number` or `quota_limit`. A plural `s` is
+/// accepted so `insufficient credit` still matches `insufficient credits`.
+fn contains_availability_keyword(haystack: &str, keyword: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let is_identifier = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    haystack.match_indices(keyword).any(|(start, _)| {
+        let before_ok = start == 0 || !is_identifier(bytes[start - 1]);
+        if !before_ok {
+            return false;
+        }
+        let end = start + keyword.len();
+        match bytes.get(end) {
+            None => true,
+            Some(&byte) if !is_identifier(byte) => true,
+            Some(&b's') => bytes
+                .get(end + 1)
+                .is_none_or(|&next| !is_identifier(next)),
+            Some(_) => false,
+        }
+    })
 }
 
 /// Whether `code` appears in `haystack` as a standalone number, not as part of
@@ -217,6 +442,47 @@ mod tests {
         assert_eq!(kind, FailKind::Exhausted);
         assert_eq!(reason, "HTTP 401 (auth)");
         assert!(!reason.contains("private-fixture"));
+    }
+
+    #[test]
+    fn structured_field_mentions_are_soft_but_availability_signals_exhaust() {
+        let (kind, _) = classify_response(
+            400,
+            br#"{"error":{"message":"field credit_card_number must be a string","type":"invalid_request_error"}}"#,
+        );
+        assert_eq!(kind, FailKind::Soft);
+        let (kind, _) = classify_response(
+            400,
+            br#"{"error":{"message":"quota_limit must be a number"}}"#,
+        );
+        assert_eq!(kind, FailKind::Soft);
+        let (kind, _) = classify_response(
+            400,
+            br#"{"error":{"message":"You exceeded your current quota","code":"insufficient_quota"}}"#,
+        );
+        assert_eq!(kind, FailKind::Exhausted);
+        let (kind, _) = classify_response(
+            400,
+            br#"{"error":{"message":"Rate limit exceeded","code":"rate_limit_exceeded"}}"#,
+        );
+        assert_eq!(kind, FailKind::Exhausted);
+        let (kind, _) = classify_response(
+            400,
+            br#"{"error":{"message":"pay up","code":"billing_error"}}"#,
+        );
+        assert_eq!(kind, FailKind::Exhausted);
+        let (kind, _) = classify_response(
+            400,
+            br#"{"error":{"message":"slow down","type":"rate_limit_error"}}"#,
+        );
+        assert_eq!(kind, FailKind::Exhausted);
+        let (kind, _) = classify_response(
+            400,
+            br#"{"error":{"message":"try again later","code":"quota_exceeded"}}"#,
+        );
+        assert_eq!(kind, FailKind::Exhausted);
+        let (kind, _) = classify_response(400, br#"{"error":{"code":"billing_error"}}"#);
+        assert_eq!(kind, FailKind::Exhausted);
     }
 
     #[test]
@@ -337,6 +603,40 @@ mod tests {
         assert_eq!(r, "HTTP 302");
         let (k, _) = classify_response(304, b"");
         assert_eq!(k, FailKind::Soft);
+    }
+
+    #[test]
+    fn classification_keeps_value_semantics_for_duplicate_and_nonobject_bodies() {
+        // Duplicate keys keep the last value, as a `Value` object does; a
+        // non-object body and a null error carry no message.
+        let dup = br#"{"error":"insufficient credits","error":null}"#;
+        assert!(error_body_message(dup).is_none());
+        assert!(error_body_message(br#"[{"error":"quota"}]"#).is_none());
+        assert!(error_body_message(br#""error""#).is_none());
+        assert_eq!(classify_response(200, br#"[1]"#).0, FailKind::Serve);
+    }
+
+    #[test]
+    fn classification_rejects_invalid_skipped_values_like_full_value_parse() {
+        // A member skipped to avoid building the DOM must still be validated:
+        // invalid UTF-8, a lone surrogate, an out-of-range number and nesting
+        // past serde_json's 128-level limit reject the whole body, exactly as
+        // the old full-`Value` parse did. Otherwise the following `error` is
+        // consumed and a request-specific 400 cools the lane down.
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        let deep_body = format!(r#"{{"pad":{deep},"error":"insufficient credits"}}"#);
+        let bodies: [(&str, &[u8]); 4] = [
+            ("invalid utf-8", &b"{\"pad\":\"\xff\",\"error\":\"insufficient credits\"}"[..]),
+            ("lone surrogate", &br#"{"pad":"\uD800","error":"insufficient credits"}"#[..]),
+            ("number out of range", &br#"{"pad":1e400,"error":"insufficient credits"}"#[..]),
+            ("excessive nesting", deep_body.as_bytes()),
+        ];
+        for (name, body) in bodies {
+            assert!(error_body_message(body).is_none(), "{name}");
+            let (kind, reason) = classify_response(400, body);
+            assert_eq!(kind, FailKind::Soft, "{name}: {reason}");
+            assert!(reason.starts_with("HTTP 400"), "{name}: {reason}");
+        }
     }
 
     #[test]

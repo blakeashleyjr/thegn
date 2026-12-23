@@ -70,9 +70,14 @@ fn zone_heading(zone: &str) -> String {
 
 /// Escape a label for safe embedding in the help markdown subset: backticks
 /// would open code spans, `[[` would open links, and a bare `|` would split
-/// the table cell it sits in.
+/// the table cell it sits in. A line break or other control character (a
+/// custom `[[actions]]` name is free text) would end the table row and spill
+/// the rest of the label into the page as markdown, so each becomes a space.
 fn escape(label: &str) -> String {
     label
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
         .replace('`', "'")
         .replace("[[", "[ [")
         .replace('|', "\\|")
@@ -257,6 +262,37 @@ mod tests {
         assert_eq!(escape("run `rm -rf`"), "run 'rm -rf'");
         assert_eq!(escape("open [[x]]"), "open [ [x]]");
         assert_eq!(escape("a | b"), "a \\| b", "a pipe can't split a cell");
+        assert_eq!(
+            escape("a\nb\r\tc"),
+            "a b  c",
+            "a line break can't end a row"
+        );
+    }
+
+    /// A custom action named with a line break must stay one table row, not
+    /// spill its tail into the page as a heading.
+    #[test]
+    fn multiline_custom_action_name_keeps_its_row_intact() {
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.actions.push(thegn_core::config::CustomAction {
+            name: "deploy\n# Injected".into(),
+            key: "Ctrl Alt r".into(),
+            run: Some("true".into()),
+            action: None,
+            params: Default::default(),
+            menu: true,
+            hint: None,
+        });
+        let src = keybindings_page(&cfg);
+        let r = parsed_row(&src, "deploy # Injected");
+        assert_eq!(r.len(), 2);
+        let (_, body) = thegn_core::help::frontmatter::parse(&src).unwrap();
+        assert!(
+            !body
+                .lines()
+                .any(|line| line == "# Injected" || line.starts_with("# Injected ")),
+            "{body}"
+        );
     }
 
     /// The page's tables must survive the markdown subset as tables, not

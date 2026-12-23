@@ -463,8 +463,8 @@ decision or touches the first-frame budget).
 - **Where**: `share.rs`, `forward.rs`, `revtunnel.rs`; run.rs: share and forward persistence (about 9 `db_task` writes).
 - **Lines**: 8 (DB 1, provider 6, process 1).
 - **Reads or does**: UI-owned `ShareSupervisor` and forward supervisor, public ingress.
-- **Covered today**: none.
-- **Needs**: `shares.{list,start,stop}`, `forwards.{list,add,remove}`; the supervisors move to the service and so outlive the UI.
+- **Covered today**: `shares.start`, `shares.stop`, `forwards.add`, `forwards.remove` on supervisors the service owns (`daemon::share_service`, THE-3715), and the `shares` topic for the list (stored rows plus what the service supervises, with `state`, `provider`, `service_owned`). A service share outlives every client and holds the daemon from idle-exit.
+- **Needs**: the terminal UI to start and stop its shares through those verbs when a daemon is present (it still drives its own `ShareSupervisor` and its auto-forward detector); restoring service shares when the daemon starts (today the rows that were `up` are adopted by the next terminal UI's restore).
 - **Difficulty**: M: a lifetime decision, not only a move.
 
 #### Notifications and attention

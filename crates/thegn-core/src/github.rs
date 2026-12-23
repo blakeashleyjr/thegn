@@ -311,16 +311,24 @@ fn gh_bounded(
                     && run.stdout.eof
                     && run.stderr.eof =>
             {
-                Ok(String::from_utf8_lossy(&run.stdout.bytes)
-                    .trim()
-                    .to_string())
+                Ok(trimmed_stdout(run.stdout.bytes))
             }
             thegn_proc::Leader::Reaped(status) if status.success() => Err(GhError::Other(
                 "gh exited but a child process kept running or held its output open".into(),
             )),
-            thegn_proc::Leader::Reaped(_) => Err(classify(
-                &String::from_utf8_lossy(&run.stderr.bytes).to_lowercase(),
-            )),
+            thegn_proc::Leader::Reaped(status) => {
+                let stderr = String::from_utf8_lossy(&run.stderr.bytes).to_lowercase();
+                if stderr.trim().is_empty() {
+                    // A silent failure (killed, or an exit with no message)
+                    // must still say what failed rather than an empty error.
+                    Err(GhError::Other(format!(
+                        "gh {} failed with no error output ({status})",
+                        args.first().copied().unwrap_or("command")
+                    )))
+                } else {
+                    Err(classify(&stderr))
+                }
+            }
             leader => Err(GhError::Other(format!(
                 "gh exited but its leader was not reaped: {leader:?}"
             ))),
@@ -334,6 +342,60 @@ fn gh_bounded(
             "gh {} could not be supervised: {error}",
             args.first().copied().unwrap_or("command")
         ))),
+    }
+}
+
+/// `gh` stdout as trimmed text, reusing the captured buffer. A read may
+/// return up to `GH_DIFF_OUTPUT_CAP` bytes (a large `gh pr diff`), so the
+/// valid-UTF-8 case trims in place instead of copying the whole capture again.
+fn trimmed_stdout(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(mut text) => {
+            let end = text.trim_end().len();
+            text.truncate(end);
+            let start = text.len() - text.trim_start().len();
+            text.drain(..start);
+            text
+        }
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).trim().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod trimmed_stdout_tests {
+    use super::trimmed_stdout;
+
+    #[test]
+    fn trimmed_stdout_matches_lossy_trim_for_every_shape() {
+        let cases: [&[u8]; 7] = [
+            b"",
+            b"  \n\t ",
+            b"plain",
+            b"\n  diff --git a/x b/x\n+line\n\n",
+            "\u{a0}caf\u{e9}\u{2003}\n".as_bytes(),
+            b"\xffbad utf8\n",
+            b"  ok \xc3\n",
+        ];
+        for bytes in cases {
+            assert_eq!(
+                trimmed_stdout(bytes.to_vec()),
+                String::from_utf8_lossy(bytes).trim(),
+                "{bytes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trimmed_stdout_reuses_the_capture_buffer_for_valid_utf8() {
+        // A 64 MiB diff capture must not be copied a second time: the
+        // returned text owns the very allocation gh's stdout was read into.
+        let mut bytes = Vec::with_capacity(4096);
+        bytes.extend_from_slice(b"\n  diff --git a/x b/x\n+line\n\n");
+        let buffer = bytes.as_ptr();
+        let text = trimmed_stdout(bytes);
+        assert_eq!(text, "diff --git a/x b/x\n+line");
+        assert_eq!(text.as_ptr(), buffer);
+        assert_eq!(text.capacity(), 4096);
     }
 }
 
@@ -398,7 +460,91 @@ pub(crate) fn spawn_err(e: std::io::Error) -> GhError {
     }
 }
 
+/// `stderr` with same-line quoted spans (`'org/repo'`, `"branch"`,
+/// `"https://…"`) emptied, so words inside a repository, branch or URL name
+/// cannot select an error class. A quote right after a letter or digit is an
+/// apostrophe (`can't`), not a span opener, and an unclosed quote is kept.
+/// Backslashes escape the next character inside a double-quoted span.
+fn without_quoted_spans(stderr: &str) -> String {
+    let mut out = String::with_capacity(stderr.len());
+    let mut rest = stderr;
+    let mut prev: Option<char> = None;
+    let mut unclosed_single = false;
+    let mut unclosed_double = false;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        if c == '\n' {
+            out.push(c);
+            prev = Some(c);
+            unclosed_single = false;
+            unclosed_double = false;
+            rest = after;
+            continue;
+        }
+        if matches!(c, '\'' | '"') && !prev.is_some_and(char::is_alphanumeric) {
+            let already_unclosed = if c == '"' {
+                unclosed_double
+            } else {
+                unclosed_single
+            };
+            if !already_unclosed {
+                if let Some(end) = quoted_span_end(after, c) {
+                    out.push(c);
+                    out.push(c);
+                    prev = Some(c);
+                    rest = &after[end..];
+                    continue;
+                }
+                if c == '"' {
+                    unclosed_double = true;
+                } else {
+                    unclosed_single = true;
+                }
+            }
+        }
+        out.push(c);
+        prev = Some(c);
+        rest = after;
+    }
+    out
+}
+
+/// Byte offset just past the closing `quote` in `after`, or `None` when the
+/// span is unclosed on its line. A backslash escapes the next character inside
+/// a double-quoted span.
+fn quoted_span_end(after: &str, quote: char) -> Option<usize> {
+    let mut chars = after.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        if ch == '\n' {
+            return None;
+        }
+        if ch == '\\' && quote == '"' {
+            match chars.next() {
+                Some((_, '\n')) | None => return None,
+                Some(_) => continue,
+            }
+        }
+        if ch == quote {
+            return Some(index + ch.len_utf8());
+        }
+    }
+    None
+}
+
+/// Whether `stderr` contains an explicit HTTP 5xx server-error status.
+fn has_http_5xx(stderr: &str) -> bool {
+    stderr.match_indices("http 5").any(|(index, _)| {
+        stderr
+            .as_bytes()
+            .get(index + 6..index + 8)
+            .is_some_and(|digits| digits.iter().all(u8::is_ascii_digit))
+    })
+}
+
 pub(crate) fn classify(stderr: &str) -> GhError {
+    let original = stderr;
+    let unquoted = without_quoted_spans(stderr);
+    let stderr = unquoted.as_str();
     // Shell-shaped "not found" only — a bare "not found" also matches gh's REST
     // `Not Found (HTTP 404)`, so the NotInstalled patterns must be specific.
     // A remote `cd <worktree> && gh …` whose `cd` failed (bash: "cd: <path>: no
@@ -409,7 +555,7 @@ pub(crate) fn classify(stderr: &str) -> GhError {
         (line.starts_with("bash:") || line.starts_with("sh:") || line.starts_with("dash:"))
             && line.contains(": cd: ")
     }) {
-        GhError::Other(stderr.trim().to_string())
+        GhError::Other(original.trim().to_string())
     } else if stderr.contains("command not found")
         || stderr.contains("no such file or directory")
         // A shell's "gh: not found" means the binary is missing — but gh's own
@@ -436,6 +582,11 @@ pub(crate) fn classify(stderr: &str) -> GhError {
         GhError::NotAuthenticated
     } else if stderr.contains("rate limit") || stderr.contains("api rate") {
         GhError::RateLimited
+    } else if has_http_5xx(stderr) {
+        // An explicit HTTP server error is an answer from GitHub, not a
+        // transport failure; keep it Other even when the body mentions a
+        // timeout or reset.
+        GhError::Other(original.trim().to_string())
     } else if stderr.contains("error connecting to")
         || stderr.contains("could not resolve host")
         || stderr.contains("no such host")
@@ -444,12 +595,17 @@ pub(crate) fn classify(stderr: &str) -> GhError {
         || stderr.contains("i/o timeout")
         || stderr.contains("check your internet connection")
         || stderr.contains("tls handshake")
+        || stderr.contains("no route to host")
+        || stderr.contains("host is down")
+        || stderr.contains("connection timed out")
+        || stderr.contains("operation timed out")
+        || stderr.contains("connection reset by peer")
     {
         // Transient network failure — distinct from Other so the UI can show
         // "GitHub unreachable" and callers can circuit-break.
         GhError::Offline
     } else {
-        GhError::Other(stderr.trim().to_string())
+        GhError::Other(original.trim().to_string())
     }
 }
 
@@ -1225,6 +1381,112 @@ mod bounded_probe_tests {
             super::classify("ssh: could not resolve hostname buildcd: name or service not known"),
             GhError::Offline
         );
+    }
+
+    #[test]
+    fn names_inside_quotes_do_not_select_an_error_class() {
+        // A repository or branch whose name holds a class keyword does not
+        // turn a plain GitHub answer into an authentication failure.
+        for stderr in [
+            "graphql: could not resolve to a repository with the name 'acme/sso-authentication'. (repository)",
+            "a pull request for branch \"authentication\" into branch \"main\" already exists",
+            "a pull request for branch \"fix\\\"authentication\" into branch \"main\" already exists",
+        ] {
+            assert_eq!(
+                super::classify(stderr),
+                GhError::Other(stderr.into()),
+                "{stderr}"
+            );
+        }
+        // Text outside quotes still classifies; apostrophes open no span.
+        assert_eq!(
+            super::classify("no pull requests found for branch \"feature\""),
+            GhError::NoPr
+        );
+        assert_eq!(
+            super::classify(
+                "get \"https://api.github.com/graphql\": dial tcp: lookup api.github.com: no such host"
+            ),
+            GhError::Offline
+        );
+        assert_eq!(
+            super::classify("can't continue: requires authentication (http 401)"),
+            GhError::NotAuthenticated
+        );
+    }
+
+    #[test]
+    fn unreachable_or_timed_out_connections_classify_as_offline() {
+        for stderr in [
+            "post \"https://api.github.com/graphql\": dial tcp 140.82.112.6:443: connect: no route to host",
+            "ssh: connect to host build-host-1 port 22: no route to host",
+            "ssh: connect to host build-host-1 port 22: connection timed out",
+            "ssh: connect to host build-host-1 port 22: operation timed out",
+            "kex_exchange_identification: read: connection reset by peer",
+            "dial tcp 10.0.0.1:443: connect: host is down",
+        ] {
+            assert_eq!(super::classify(stderr), GhError::Offline, "{stderr}");
+        }
+    }
+
+    #[test]
+    fn http_server_errors_are_not_offline_even_with_timeout_text() {
+        for stderr in [
+            "gh: http 504: operation timed out (https://api.github.com/graphql)",
+            "gh: http 503: connection reset by peer",
+        ] {
+            assert_eq!(
+                super::classify(stderr),
+                GhError::Other(stderr.into()),
+                "{stderr}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_quoted_line_classifies_in_linear_time() {
+        let stderr = "\"x\" ".repeat(1_000_000);
+        let started = Instant::now();
+        let error = super::classify(&stderr);
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(&error, GhError::Other(_)),
+            "unexpected class: {error:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "classify took {elapsed:?} on a long quoted line"
+        );
+    }
+
+    #[test]
+    fn silent_gh_failure_reports_what_failed() {
+        if !crate::testenv::require_or_skip("Unix shell process fixture", !cfg!(windows)) {
+            return;
+        }
+        let bin = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let gh = bin.path().join("gh");
+        std::fs::write(&gh, "#!/bin/sh\nexit 3\n").unwrap();
+        if crate::fsperm::make_executable_for_test(&gh).is_err() {
+            return;
+        }
+        let _env = crate::testenv::EnvGuard::prepend_path_and_set(bin.path(), &[]);
+        let error = gh_bounded(
+            &GitLoc::Local(worktree.path().to_path_buf()),
+            &["pr", "view"],
+            Duration::from_secs(10),
+            4096,
+        )
+        .unwrap_err();
+        let GhError::Other(message) = error else {
+            panic!("expected Other, got {error:?}");
+        };
+        assert!(
+            message.starts_with("gh pr failed with no error output"),
+            "{message}"
+        );
+        assert!(message.contains('3'), "{message}");
     }
 
     #[test]

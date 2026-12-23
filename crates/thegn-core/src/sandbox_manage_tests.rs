@@ -300,6 +300,11 @@ fn health_from_status() {
     assert_eq!(container_health("Exited (137) 1 hour ago"), Health::Stopped);
     assert_eq!(container_health("Up 2 hours (Paused)"), Health::Paused);
     assert_eq!(container_health("Up 2 hours (pAuSeD)"), Health::Paused);
+    // podman and Apple report a paused container by its bare state; it must
+    // not roll up to `Stopped`, which would put it in a prune plan.
+    assert!(!container_running("Paused"));
+    assert_eq!(container_health("Paused"), Health::Paused);
+    assert_eq!(container_health(" paused "), Health::Paused);
     assert_eq!(Health::Paused.label(), "paused");
     assert_eq!(Health::Healthy.label(), "healthy");
     assert_eq!(Health::Stopped.label(), "stopped");
@@ -461,6 +466,25 @@ fn image_reference_from_podman_names_array() {
     assert_eq!(owned[0].reference, "localhost/thegn/base:abc");
     assert_eq!(owned[0].remove_ref(), "localhost/thegn/base:abc");
     assert_eq!(owned[0].size_bytes, Some(120_000_000));
+}
+
+#[test]
+fn podman_image_with_several_names_yields_every_owned_tag_once_sized() {
+    // podman lists ONE row per image with every tag in `Names`. A managed tag
+    // after a foreign one, or a second managed tag, must still reach prune;
+    // the foreign tag must not; the size is counted once.
+    let podman = r#"[
+        {"Id":"deadbeef","Names":["docker.io/me/fork:1","localhost/thegn/base:abc","localhost/thegn/base:def"],"Size":120000000}
+    ]"#;
+    let owned = parse_owned_images(podman);
+    let refs: Vec<&str> = owned.iter().map(OwnedImage::remove_ref).collect();
+    assert_eq!(
+        refs,
+        vec!["localhost/thegn/base:abc", "localhost/thegn/base:def"]
+    );
+    assert_eq!(owned[0].size_bytes, Some(120_000_000));
+    assert_eq!(owned[1].size_bytes, None);
+    assert_eq!(owned_image_count(&owned), 1);
 }
 
 #[test]

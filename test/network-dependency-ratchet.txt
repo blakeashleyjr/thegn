@@ -542,6 +542,7 @@ prost-types
 protox
 protox-parse
 pxfm
+qrcode
 quick-xml
 quinn
 quinn-proto

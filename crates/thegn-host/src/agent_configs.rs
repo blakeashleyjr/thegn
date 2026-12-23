@@ -28,6 +28,55 @@
 
 use crate::agent::{block_on_provider, provision_step_timeout};
 use std::path::Path;
+use thegn_core::seam::BoxFuture;
+
+/// Narrow provider seam for the agent-config upload path, so account-upload
+/// orchestration can be driven by a mock in tests.
+trait UploadTransport: Send + Sync {
+    fn run_exec<'a>(&'a self, argv: &'a [String]) -> BoxFuture<'a, anyhow::Result<(i32, String)>>;
+    fn write<'a>(&'a self, path: &'a str, data: &'a [u8]) -> BoxFuture<'a, anyhow::Result<()>>;
+    fn write_exec<'a>(
+        &'a self,
+        path: &'a str,
+        data: &'a [u8],
+    ) -> BoxFuture<'a, anyhow::Result<()>>;
+    fn write_private<'a>(
+        &'a self,
+        path: &'a str,
+        data: &'a [u8],
+    ) -> BoxFuture<'a, anyhow::Result<()>>;
+}
+
+struct ProviderTransport<'a> {
+    provider: &'a thegn_svc::provider::Provider,
+    id: &'a str,
+}
+
+impl<'p> UploadTransport for ProviderTransport<'p> {
+    fn run_exec<'a>(&'a self, argv: &'a [String]) -> BoxFuture<'a, anyhow::Result<(i32, String)>> {
+        Box::pin(async move { self.provider.run_exec(self.id, argv, None, &[]).await })
+    }
+
+    fn write<'a>(&'a self, path: &'a str, data: &'a [u8]) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move { self.provider.write(self.id, path, data).await })
+    }
+
+    fn write_exec<'a>(
+        &'a self,
+        path: &'a str,
+        data: &'a [u8],
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move { self.provider.write_exec(self.id, path, data).await })
+    }
+
+    fn write_private<'a>(
+        &'a self,
+        path: &'a str,
+        data: &'a [u8],
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move { self.provider.write_private(self.id, path, data).await })
+    }
+}
 
 /// Whether a resolved file is executable for anyone (unix mode `& 0o111`). The
 /// agent-login sync must preserve this: `~/.claude/hooks/*.sh` are executable
@@ -87,15 +136,14 @@ async fn write_agent_file(
 }
 
 async fn write_account_file(
-    provider: &thegn_svc::provider::Provider,
-    id: &str,
+    transport: &dyn UploadTransport,
     dest: &str,
     data: &[u8],
     exec: bool,
 ) -> anyhow::Result<()> {
     match SandboxFileMode::for_source(exec) {
-        SandboxFileMode::Exec => provider.write_exec(id, dest, data).await,
-        SandboxFileMode::Private => provider.write_private(id, dest, data).await,
+        SandboxFileMode::Exec => transport.write_exec(dest, data).await,
+        SandboxFileMode::Private => transport.write_private(dest, data).await,
     }
 }
 
@@ -185,12 +233,99 @@ where
     T: Send,
     Fut: std::future::Future<Output = anyhow::Result<T>>,
 {
-    block_on_provider(|| async move {
-        match tokio::time::timeout(to, f()).await {
-            Ok(r) => r,
-            Err(_) => Err(anyhow::anyhow!("{label} timed out after {}s", to.as_secs())),
+    block_on_provider(|| async move { bounded(label, to, f()).await })
+}
+
+/// The timeout half of `with_provision_timeout`, for callers that batch several
+/// provider awaits inside one `block_on_provider` runtime.
+async fn bounded<T>(
+    label: &str,
+    to: std::time::Duration,
+    fut: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    match tokio::time::timeout(to, fut).await {
+        Ok(r) => r,
+        Err(_) => Err(anyhow::anyhow!("{label} timed out after {}s", to.as_secs())),
+    }
+}
+
+/// One small provisioning upload: `(dest, data)`, `dest` an absolute sandbox path.
+type ProvisionWrite = (String, Vec<u8>);
+
+/// Send `writes` sequentially, each under its own `to` ceiling, stopping at the
+/// first error. Runs on whatever runtime awaits it, so a caller performs a whole
+/// batch inside one `block_on_provider` thread/runtime instead of one per file.
+async fn write_all_bounded<'a, F, Fut>(
+    label: &str,
+    to: std::time::Duration,
+    writes: &'a [ProvisionWrite],
+    write: F,
+) -> anyhow::Result<()>
+where
+    F: Fn(&'a str, &'a [u8]) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    for (dest, data) in writes {
+        bounded(label, to, write(dest, data)).await?;
+    }
+    Ok(())
+}
+
+/// `write_all_bounded` driven to completion on a single provider runtime.
+/// No thread or runtime is spun up for an empty batch.
+fn provision_writes<'a, F, Fut>(
+    label: &str,
+    to: std::time::Duration,
+    writes: &'a [ProvisionWrite],
+    write: F,
+) -> anyhow::Result<()>
+where
+    F: Fn(&'a str, &'a [u8]) -> Fut + Send,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    if writes.is_empty() {
+        return Ok(());
+    }
+    block_on_provider(|| write_all_bounded(label, to, writes, write))
+}
+
+/// Run the carried Atuin credentials and optional sync exec on one provider
+/// runtime: every write is individually bounded and stops the batch on error,
+/// the sync runs only when a token was carried, and a sync failure is warned
+/// and swallowed (best-effort) instead of failing the provisioning step.
+fn provision_atuin_creds<'a, W, WFut, E, EFut>(
+    writes: &'a [ProvisionWrite],
+    token_carried: bool,
+    argv: &'a [String],
+    exec_env: &'a [(String, String)],
+    write: W,
+    exec: E,
+) -> anyhow::Result<()>
+where
+    W: Fn(&'a str, &'a [u8]) -> WFut + Send,
+    WFut: std::future::Future<Output = anyhow::Result<()>>,
+    E: FnOnce(&'a [String], &'a [(String, String)]) -> EFut + Send,
+    EFut: std::future::Future<Output = anyhow::Result<(i32, String)>>,
+{
+    let sync = block_on_provider(move || async move {
+        write_all_bounded("atuin cred write", PROVISION_WRITE_TIMEOUT, writes, write).await?;
+        if !token_carried {
+            return Ok(Ok(()));
         }
-    })
+        Ok(bounded(
+            "atuin sync",
+            provision_step_timeout("atuin"),
+            exec(argv, exec_env),
+        )
+        .await
+        .map(drop))
+    })?;
+    if let Err(e) = sync {
+        thegn_core::msg::warn(&format!(
+            "atuin sync: priming history failed ({e}); it will fill in on auto_sync."
+        ));
+    }
+    Ok(())
 }
 
 /// Whole-step wall-clock budget for Phase 2 (the full tree walk). Phase 1
@@ -494,7 +629,21 @@ impl ArchiveBuilder {
 /// each (a single member larger than `cap` still gets its own archive). Entries
 /// the tar writer refuses (over-long or unconfined paths) are returned by index
 /// as leftovers for the per-file path. Pure — unit-tested with a small `cap`.
+#[cfg(test)]
 fn pack_batches(entries: &[PackEntry], cap: usize) -> (Vec<PackedArchive>, Vec<usize>) {
+    let (archives, leftover, _) = pack_batches_until(entries, cap, None);
+    (archives, leftover)
+}
+
+/// `pack_batches` bounded by `deadline`. On expiry it stops before the next
+/// entry, returns the not-yet-packed remaining indices in `leftover`, and
+/// reports `true` as incomplete so the caller neither uploads a partial set nor
+/// publishes a complete-set marker.
+fn pack_batches_until(
+    entries: &[PackEntry],
+    cap: usize,
+    deadline: Option<std::time::Instant>,
+) -> (Vec<PackedArchive>, Vec<usize>, bool) {
     fn close(b: ArchiveBuilder, archives: &mut Vec<PackedArchive>, leftover: &mut Vec<usize>) {
         if b.members.is_empty() {
             return;
@@ -504,10 +653,19 @@ fn pack_batches(entries: &[PackEntry], cap: usize) -> (Vec<PackedArchive>, Vec<u
             Err(members) => leftover.extend(members),
         }
     }
+    let expired = |deadline: Option<std::time::Instant>| {
+        deadline.is_some_and(|d| std::time::Instant::now() >= d)
+    };
     let mut archives = Vec::new();
     let mut leftover = Vec::new();
     let mut cur = ArchiveBuilder::new();
     for (i, (rel, data, exec)) in entries.iter().enumerate() {
+        if deadline.is_some_and(|d| remaining(d).is_none()) {
+            // Preserve every unprocessed index for the caller, which must
+            // discard the partial archive set when `incomplete` is true.
+            leftover.extend(i..entries.len());
+            break;
+        }
         let Ok(header) = ustar_header(rel, data.len(), *exec) else {
             leftover.push(i);
             continue;
@@ -530,14 +688,41 @@ fn pack_batches(entries: &[PackEntry], cap: usize) -> (Vec<PackedArchive>, Vec<u
             leftover.push(i);
         }
     }
+    let incomplete = expired(deadline);
+    if incomplete {
+        // Nothing packed before expiry is a complete set. Do not let either
+        // caller ship a partial archive or fall back to a partial file list.
+        return (Vec::new(), (0..entries.len()).collect(), true);
+    }
     close(cur, &mut archives, &mut leftover);
     leftover.sort_unstable();
-    (archives, leftover)
+    (archives, leftover, incomplete)
+}
+
+/// THE-3826 caller name retained for account-home preparation.
+fn pack_batches_with_deadline(
+    entries: &[PackEntry],
+    cap: usize,
+    deadline: Option<std::time::Instant>,
+) -> (Vec<PackedArchive>, Vec<usize>, bool) {
+    pack_batches_until(entries, cap, deadline)
 }
 
 /// Stable hex sha256 over the Phase 2 set: sorted `(rel, exec, bytes)`, each
 /// field length-prefixed, under a format tag so a scheme change re-syncs.
+#[cfg(test)]
 fn content_hash(entries: &[PackEntry]) -> String {
+    // No deadline means `None` is unreachable; keep the return total.
+    content_hash_until(entries, None).unwrap_or_default()
+}
+
+/// `content_hash` bounded by `deadline`: `None` when the deadline expires while
+/// hashing, meaning the set is incomplete and must not be published as a
+/// complete-set marker.
+fn content_hash_until(
+    entries: &[PackEntry],
+    deadline: Option<std::time::Instant>,
+) -> Option<String> {
     use sha2::{Digest, Sha256};
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut order: Vec<&PackEntry> = entries.iter().collect();
@@ -547,21 +732,26 @@ fn content_hash(entries: &[PackEntry]) -> String {
     // 0644 copies, so its marker must not short-circuit the re-sync.
     h.update(b"thegn-agent-configs-v2\0");
     for (rel, data, exec) in order {
+        if deadline.is_some_and(|d| remaining(d).is_none()) {
+            return None;
+        }
         h.update((rel.len() as u64).to_le_bytes());
         h.update(rel.as_bytes());
         h.update([u8::from(*exec)]);
         h.update((data.len() as u64).to_le_bytes());
         h.update(data);
     }
-    h.finalize()
-        .iter()
-        .flat_map(|b| {
-            [
-                HEX[usize::from(b >> 4)] as char,
-                HEX[usize::from(b & 0x0f)] as char,
-            ]
-        })
-        .collect()
+    Some(
+        h.finalize()
+            .iter()
+            .flat_map(|b| {
+                [
+                    HEX[usize::from(b >> 4)] as char,
+                    HEX[usize::from(b & 0x0f)] as char,
+                ]
+            })
+            .collect(),
+    )
 }
 
 /// The remote script that extracts `archive` into `base` and always removes
@@ -583,12 +773,44 @@ fn remaining(deadline: std::time::Instant) -> Option<std::time::Duration> {
         .filter(|d| !d.is_zero())
 }
 
+/// Best-effort cleanup timeout for a temporary archive stage, even after the
+/// upload step budget has expired.
+const ARCHIVE_STAGE_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Bound a best-effort removal of a known temporary archive stage. Used when
+/// the extraction exec cannot connect, times out, or exits non-zero before its
+/// own cleanup script runs.
+async fn cleanup_archive_stage(transport: &dyn UploadTransport, stage: &str) {
+    let script = format!("rm -rf -- {}", thegn_core::util::sh_quote(stage));
+    let argv = ["/bin/sh".to_string(), "-c".to_string(), script];
+    match tokio::time::timeout(ARCHIVE_STAGE_CLEANUP_TIMEOUT, transport.run_exec(&argv)).await {
+        Ok(Ok((0, _))) => {}
+        Ok(Ok((code, output))) => tracing::warn!(
+            target: "thegn::startup",
+            stage = %stage,
+            code,
+            output = %output.trim(),
+            "archive stage cleanup exited non-zero"
+        ),
+        Ok(Err(error)) => tracing::warn!(
+            target: "thegn::startup",
+            stage = %stage,
+            error = %error,
+            "archive stage cleanup failed"
+        ),
+        Err(_) => tracing::warn!(
+            target: "thegn::startup",
+            stage = %stage,
+            "archive stage cleanup timed out"
+        ),
+    }
+}
+
 /// Ship one archive: `mktemp -d` a private stage, write the archive there,
 /// extract it into `base` (the script removes the stage). Bounded by
 /// `deadline`. `Err` ⇒ the caller falls back to per-file uploads.
 async fn ship_archive(
-    provider: &thegn_svc::provider::Provider,
-    id: &str,
+    transport: &dyn UploadTransport,
     base: &str,
     bytes: &[u8],
     deadline: std::time::Instant,
@@ -600,7 +822,7 @@ async fn ship_archive(
         "-c".to_string(),
         "umask 077; mktemp -d \"${TMPDIR:-/tmp}/tg-agent-configs.XXXXXX\"".to_string(),
     ];
-    let (code, out) = tokio::time::timeout(budget()?, provider.run_exec(id, &mk, None, &[]))
+    let (code, out) = tokio::time::timeout(budget()?, transport.run_exec(&mk))
         .await
         .map_err(|_| anyhow::anyhow!("mktemp timed out"))??;
     let stage = out.trim().to_string();
@@ -610,7 +832,7 @@ async fn ship_archive(
     );
     let archive = format!("{stage}/agent-configs.tgz");
     let wrote = match remaining(deadline) {
-        Some(to) => tokio::time::timeout(to, provider.write(id, &archive, bytes))
+        Some(to) => tokio::time::timeout(to, transport.write(&archive, bytes))
             .await
             .map_err(|_| anyhow::anyhow!("archive upload timed out"))
             .and_then(|r| r),
@@ -625,25 +847,39 @@ async fn ship_archive(
     // best-effort: when the write failed this run is stage cleanup only; its
     // result is checked below only on the extract path. The cleanup-only
     // script still gets a short slot past an exhausted budget.
-    let to = remaining(deadline).unwrap_or(std::time::Duration::from_secs(5));
-    let ran = tokio::time::timeout(to, provider.run_exec(id, &argv, None, &[]))
-        .await
-        .map_err(|_| anyhow::anyhow!("archive extract timed out"))
-        .and_then(|r| r);
-    wrote?;
-    let (code, out) = ran?;
-    if code != 0 {
-        let tail: String = out
-            .chars()
-            .rev()
-            .take(512)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        anyhow::bail!("archive extract exited {code}: {}", tail.trim());
+    let to = remaining(deadline).unwrap_or(ARCHIVE_STAGE_CLEANUP_TIMEOUT);
+    let ran = tokio::time::timeout(to, transport.run_exec(&argv)).await;
+    match wrote {
+        Ok(()) => match ran {
+            Ok(Ok((0, _))) => Ok(()),
+            Ok(Ok((code, out))) => {
+                cleanup_archive_stage(transport, &stage).await;
+                let tail: String = out
+                    .chars()
+                    .rev()
+                    .take(512)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                anyhow::bail!("archive extract exited {code}: {}", tail.trim());
+            }
+            Ok(Err(error)) => {
+                cleanup_archive_stage(transport, &stage).await;
+                Err(error)
+            }
+            Err(_) => {
+                cleanup_archive_stage(transport, &stage).await;
+                Err(anyhow::anyhow!("archive extract timed out"))
+            }
+        },
+        Err(error) => {
+            if !matches!(ran, Ok(Ok((0, _)))) {
+                cleanup_archive_stage(transport, &stage).await;
+            }
+            Err(error)
+        }
     }
-    Ok(())
 }
 
 /// Add `path`'s canonical form to `roots` when it exists.
@@ -730,6 +966,35 @@ fn read_confined_config_file(
     read_confined_regular(path, roots).map(|(data, _)| data)
 }
 
+fn open_confined_regular_for_bounded_read(
+    path: &Path,
+    roots: &[std::path::PathBuf],
+) -> std::io::Result<std::fs::File> {
+    let resolved = std::fs::canonicalize(path)?;
+    let Some(root) = roots.iter().find(|root| resolved.starts_with(root)) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "source resolves outside allowed roots",
+        ));
+    };
+    let relative = resolved.strip_prefix(root).map_err(std::io::Error::other)?;
+    #[cfg(target_os = "linux")]
+    {
+        crate::platform::open_beneath::open_regular_beneath(root, relative)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let metadata = std::fs::metadata(&resolved)?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        std::fs::File::open(resolved)
+    }
+}
+
 /// Collect `(absolute, relative)` files under an agent config `dir`, skipping the
 /// bulky-state subdirs in `AGENT_STATE_SKIP_DIRS` and any file over
 /// `AGENT_CONFIG_MAX_BYTES`. Iterative.
@@ -742,26 +1007,45 @@ fn read_confined_config_file(
 /// link itself (neither file nor dir), so we resolve the target via
 /// `fs::metadata`; a `seen` set of canonical dirs guards against symlink cycles.
 /// A link resolving outside the config directory and `/nix/store` is skipped.
+#[allow(dead_code)]
 fn collect_agent_config_files_for(
     dir: &Path,
     allow_plugins: bool,
 ) -> Vec<(std::path::PathBuf, String, bool)> {
-    collect_agent_config_files_with_roots(dir, allow_plugins, &[])
+    let (out, _failure) = walk_agent_config_files(dir, allow_plugins, None, usize::MAX);
+    out
 }
 
-fn collect_agent_config_files_with_roots(
+/// Cooperative, bounded walk backing the account-home preparation: stops with a
+/// budget failure once `deadline` passes, and refuses a tree past `max_files`
+/// before retaining another path/member.
+fn walk_agent_config_files(
     dir: &Path,
     allow_plugins: bool,
-    extra_roots: &[&Path],
-) -> Vec<(std::path::PathBuf, String, bool)> {
-    let roots = agent_config_roots(dir, extra_roots);
+    deadline: Option<std::time::Instant>,
+    max_files: usize,
+) -> (Vec<(std::path::PathBuf, String, bool)>, Option<String>) {
+    let roots = agent_config_roots(dir, &[]);
+    walk_agent_config_files_with_roots(dir, allow_plugins, deadline, max_files, &roots)
+}
+
+fn walk_agent_config_files_with_roots(
+    dir: &Path,
+    allow_plugins: bool,
+    deadline: Option<std::time::Instant>,
+    max_files: usize,
+    roots: &[std::path::PathBuf],
+) -> (Vec<(std::path::PathBuf, String, bool)>, Option<String>) {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     let mut seen: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
     while let Some(cur) = stack.pop() {
+        if deadline.is_some_and(|d| remaining(d).is_none()) {
+            return (out, Some("account upload step budget exhausted".to_string()));
+        }
         // Cycle guard for followed symlinked dirs: skip a dir we've already walked
         // (by resolved identity), and never walk a directory outside the roots.
-        let Some(canon) = resolved_within_roots(&cur, &roots) else {
+        let Some(canon) = resolved_within_roots(&cur, roots) else {
             continue;
         };
         if !seen.insert(canon) {
@@ -771,6 +1055,9 @@ fn collect_agent_config_files_with_roots(
             continue;
         };
         for entry in entries.flatten() {
+            if deadline.is_some_and(|d| remaining(d).is_none()) {
+                return (out, Some("account upload step budget exhausted".to_string()));
+            }
             let path = entry.path();
             // Resolve THROUGH symlinks (unlike `entry.file_type()`), so a config
             // file/dir symlinked into the nix store is classified by its target.
@@ -785,15 +1072,23 @@ fn collect_agent_config_files_with_roots(
                 {
                     continue;
                 }
-                if resolved_within_roots(&path, &roots).is_some() {
+                if resolved_within_roots(&path, roots).is_some() {
                     stack.push(path);
                 }
             } else if md.is_file() {
                 if md.len() > AGENT_CONFIG_MAX_BYTES {
                     continue;
                 }
-                if resolved_within_roots(&path, &roots).is_none() {
+                if resolved_within_roots(&path, roots).is_none() {
                     continue;
+                }
+                if out.len() >= max_files {
+                    return (
+                        out,
+                        Some(format!(
+                            "account home exceeds the {max_files}-file upload cap"
+                        )),
+                    );
                 }
                 if let Ok(rel) = path.strip_prefix(dir) {
                     let rel = slash_rel(rel);
@@ -802,7 +1097,27 @@ fn collect_agent_config_files_with_roots(
             }
         }
     }
-    out
+    (out, None)
+}
+
+/// Bounded, root-confined form used by the Phase 2 allowlist path. It keeps
+/// the incomplete flag expected by that caller while sharing the bounded walk.
+fn collect_agent_config_files_until(
+    dir: &Path,
+    allow_plugins: bool,
+    deadline: Option<std::time::Instant>,
+    extra_roots: &[&Path],
+) -> (Vec<(std::path::PathBuf, String, bool)>, bool) {
+    let roots = agent_config_roots(dir, extra_roots);
+    let (out, failure) = walk_agent_config_files_with_roots(
+        dir,
+        allow_plugins,
+        deadline,
+        usize::MAX,
+        &roots,
+    );
+    let incomplete = failure.is_some();
+    (out, incomplete)
 }
 
 /// `rel` as a `/`-separated sandbox path. Only a `\`-separator host (Windows)
@@ -817,23 +1132,51 @@ fn slash_rel(rel: &Path) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn collect_agent_config_files(dir: &Path) -> Vec<(std::path::PathBuf, String, bool)> {
     collect_agent_config_files_for(dir, false)
 }
 
 /// `collect_agent_config_files` filtered through `phase2_allowed`; returns
 /// `(allowed, total_walked)`.
+#[cfg(test)]
 fn collect_allowed_agent_files(
     agent: &str,
     dir: &Path,
 ) -> (Vec<(std::path::PathBuf, String, bool)>, usize) {
-    let all = collect_agent_config_files_for(dir, agent.trim() == "hermes");
+    let (kept, total, _) = collect_allowed_agent_files_until(agent, dir, None);
+    (kept, total)
+}
+
+/// `collect_allowed_agent_files` bounded by `deadline`, returning `(kept,
+/// walked, incomplete)`.
+#[cfg(test)]
+fn collect_allowed_agent_files_until(
+    agent: &str,
+    dir: &Path,
+    deadline: Option<std::time::Instant>,
+) -> (Vec<(std::path::PathBuf, String, bool)>, usize, bool) {
+    collect_allowed_agent_files_until_with_roots(agent, dir, deadline, &[])
+}
+
+fn collect_allowed_agent_files_until_with_roots(
+    agent: &str,
+    dir: &Path,
+    deadline: Option<std::time::Instant>,
+    extra_roots: &[&Path],
+) -> (Vec<(std::path::PathBuf, String, bool)>, usize, bool) {
+    let (all, incomplete) = collect_agent_config_files_until(
+        dir,
+        agent.trim() == "hermes",
+        deadline,
+        extra_roots,
+    );
     let total = all.len();
     let kept = all
         .into_iter()
         .filter(|(_, rel, _)| phase2_allowed(agent, rel))
         .collect();
-    (kept, total)
+    (kept, total, incomplete)
 }
 
 /// Whether `phase2_allowed` has an explicit arm for this agent.
@@ -1047,7 +1390,15 @@ pub(crate) fn configured_claude_profile(
 ) -> Option<std::path::PathBuf> {
     let effective =
         thegn_core::agent_task::effective_agent_with(cfg, agent, None, &[], false).ok()?;
-    if effective.harness != "claude" && effective.harness != "claude-code" {
+    claude_profile_dir(&effective)
+}
+
+/// The absolute host `CLAUDE_CONFIG_DIR` an already-resolved Claude agent
+/// declares, or `None` for a non-Claude harness or an unset/relative dir.
+fn claude_profile_dir(
+    effective: &thegn_core::agent_task::EffectiveAgent,
+) -> Option<std::path::PathBuf> {
+    if !is_claude_harness(&effective.harness) {
         return None;
     }
     let value = effective
@@ -1058,6 +1409,69 @@ pub(crate) fn configured_claude_profile(
     std::path::Path::new(&expanded)
         .is_absolute()
         .then(|| expanded.into())
+}
+
+fn is_claude_harness(harness: &str) -> bool {
+    harness == "claude" || harness == "claude-code"
+}
+
+/// One configured Claude profile to upload: the host profile dir holding
+/// `.credentials.json` and the sprite dir the agent's panes point at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClaudeProfileUpload {
+    local: std::path::PathBuf,
+    remote: String,
+}
+
+/// Plan the configured Claude profile uploads: each `[[agents]]`/`[[tools]]`
+/// entry is resolved exactly once, and entries mapping to the same sprite
+/// profile dir from the same host profile dir (a name repeated across
+/// `[[agents]]` and `[[tools]]`, or names that sanitize alike) collapse into a
+/// single upload. Entries that map one sprite dir to different host profile
+/// dirs are reported as conflicts and left out of the plan rather than
+/// silently uploading one source for both panes.
+fn configured_claude_profile_uploads(
+    cfg: &thegn_core::config::Config,
+    agents: &[String],
+    sprite_home: &str,
+) -> (Vec<ClaudeProfileUpload>, Vec<String>) {
+    let mut local_for_remote: std::collections::BTreeMap<String, std::path::PathBuf> =
+        std::collections::BTreeMap::new();
+    let mut conflicted = std::collections::BTreeSet::new();
+    let mut uploads = Vec::new();
+    let mut failures = Vec::new();
+    for entry in cfg.agents.iter().chain(cfg.tools.iter()) {
+        let Ok(effective) =
+            thegn_core::agent_task::effective_agent_with(cfg, &entry.name, None, &[], false)
+        else {
+            continue;
+        };
+        if !agents.iter().any(|agent| agent == &effective.harness) {
+            continue;
+        }
+        let Some(local) = claude_profile_dir(&effective) else {
+            continue;
+        };
+        let remote = claude_profile_remote_home(sprite_home, &entry.name);
+        match local_for_remote.entry(remote.clone()) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(local.clone());
+                uploads.push(ClaudeProfileUpload { local, remote });
+            }
+            std::collections::btree_map::Entry::Occupied(slot) => {
+                let existing = slot.get();
+                if existing != &local && conflicted.insert(remote.clone()) {
+                    failures.push(format!(
+                        "{remote}: conflicting Claude profile directories {} and {}",
+                        existing.display(),
+                        local.display()
+                    ));
+                }
+            }
+        }
+    }
+    uploads.retain(|upload| !conflicted.contains(&upload.remote));
+    (uploads, failures)
 }
 
 pub(crate) fn claude_profile_remote_home(sprite_home: &str, agent: &str) -> String {
@@ -1084,36 +1498,34 @@ fn upload_configured_claude_profiles(
     cfg: &thegn_core::config::Config,
     agents: &[String],
 ) -> Vec<String> {
-    let mut failures = Vec::new();
-    for entry in cfg.agents.iter().chain(cfg.tools.iter()) {
-        let is_selected_claude =
-            thegn_core::agent_task::effective_agent_with(cfg, &entry.name, None, &[], false)
-                .is_ok_and(|effective| {
-                    (effective.harness == "claude" || effective.harness == "claude-code")
-                        && agents.iter().any(|agent| agent == &effective.harness)
-                });
-        if !is_selected_claude {
-            continue;
-        }
-        let Some(profile) = configured_claude_profile(cfg, &entry.name) else {
-            continue;
-        };
-        let credential_path = profile.join(".credentials.json");
-        let bytes = match std::fs::read(&credential_path) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                failures.push(format!(
-                    "{}: credential file is missing or unreadable ({error})",
-                    credential_path.display()
-                ));
-                continue;
+    let (uploads, mut failures) = configured_claude_profile_uploads(cfg, agents, sprite_home);
+    // Entries sharing one host profile read and validate its credentials once;
+    // a bad file is reported once rather than per entry.
+    let mut credentials: std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>> =
+        std::collections::BTreeMap::new();
+    for ClaudeProfileUpload { local, remote } in uploads {
+        let bytes = credentials.entry(local.clone()).or_insert_with(|| {
+            let credential_path = local.join(".credentials.json");
+            match std::fs::read(&credential_path) {
+                Ok(bytes) => match claude_credentials_problem(Some(&bytes)) {
+                    Some(reason) => {
+                        failures.push(format!("{}: {reason}", credential_path.display()));
+                        None
+                    }
+                    None => Some(bytes),
+                },
+                Err(error) => {
+                    failures.push(format!(
+                        "{}: credential file is missing or unreadable ({error})",
+                        credential_path.display()
+                    ));
+                    None
+                }
             }
-        };
-        if let Some(reason) = claude_credentials_problem(Some(&bytes)) {
-            failures.push(format!("{}: {reason}", credential_path.display()));
+        });
+        let Some(bytes) = bytes.as_deref() else {
             continue;
-        }
-        let remote = claude_profile_remote_home(sprite_home, &entry.name);
+        };
         let remote_credentials = format!("{remote}/.credentials.json");
         let credential_result = block_on_provider(|| async {
             tokio::time::timeout(AGENT_CONFIG_UPLOAD_TIMEOUT, async {
@@ -1121,9 +1533,7 @@ fn upload_configured_claude_profiles(
                 let argv = vec!["/bin/sh".to_string(), "-lc".to_string(), script];
                 let (code, _) = provider.run_exec(id, &argv, None, &[]).await?;
                 anyhow::ensure!(code == 0, "Claude profile directory setup exited {code}");
-                provider
-                    .write_private(id, &remote_credentials, &bytes)
-                    .await
+                provider.write_private(id, &remote_credentials, bytes).await
             })
             .await
             .map_err(|_| anyhow::anyhow!("Claude credential upload timed out"))?
@@ -1523,6 +1933,128 @@ pub(crate) fn resync_agent_auth(
     Ok(())
 }
 
+/// Phase 2 host preparation: read the selected files and hash the set, every
+/// step bounded by `deadline`. Returns `(uploads, hash, expired)`; on expiry the
+/// set is partial, `hash` is empty and the caller must not publish a marker.
+fn prepare_phase2(
+    sources: &[(String, LoginSource)],
+    host_home: &str,
+    already_uploaded: &std::collections::HashSet<String>,
+    deadline: std::time::Instant,
+    warn: &mut dyn FnMut(&str),
+) -> (Vec<PackEntry>, String, bool) {
+    let expired = || remaining(deadline).is_none();
+    // `rel` is relative to the sandbox `$HOME` (`base`): packing and the
+    // per-file fallback both join it to `base` themselves.
+    let mut all_uploads: Vec<PackEntry> = Vec::new();
+    let mut unknown_cap_warnings = std::collections::HashSet::new();
+    for (agent, source) in sources {
+        let (files, dirs) = thegn_core::envplan::agent_config_paths(agent);
+        let mut agent_uploads = Vec::new();
+        for f in files {
+            if already_uploaded.contains(&f) {
+                continue;
+            }
+            let Some(src) = agent_source_path(host_home, &f, source) else {
+                continue;
+            };
+            if expired() {
+                return (all_uploads, String::new(), true);
+            }
+            let Some((data, exec)) = read_host_file(&src) else {
+                continue;
+            };
+            let data = strip_sandbox_hooks(&f, data);
+            agent_uploads.push((f, data, exec));
+        }
+        for d in dirs {
+            let Some(src) = agent_source_path(host_home, &d, source) else {
+                continue;
+            };
+            if !src.is_dir() {
+                continue;
+            }
+            let (mut collected, walked, walk_expired) =
+                collect_allowed_agent_files_until_with_roots(agent, &src, Some(deadline), &[]);
+            if walk_expired {
+                return (all_uploads, String::new(), true);
+            }
+            let warning_key = agent.trim().to_owned();
+            cap_unknown_agent_files(agent, &mut collected, &mut |message| {
+                if unknown_cap_warnings.insert(warning_key.clone()) {
+                    warn(message);
+                }
+            });
+            tracing::info!(
+                target: "thegn::startup",
+                agent = %agent,
+                dir = %d,
+                allowlisted = collected.len(),
+                total = walked,
+                "agent-config phase 2: allowlisted vs total files"
+            );
+            let confine_roots = agent_config_roots(&src, &[]);
+            for (abs, rel, exec) in collected {
+                let host_rel = format!("{d}/{rel}");
+                if already_uploaded.contains(&host_rel) {
+                    continue;
+                }
+                if expired() {
+                    return (all_uploads, String::new(), true);
+                }
+                let Ok(data) = read_confined_config_file(&abs, &confine_roots) else {
+                    continue;
+                };
+                let data = strip_sandbox_hooks(&host_rel, data);
+                agent_uploads.push((host_rel, data, exec));
+            }
+        }
+        all_uploads.extend(agent_uploads);
+    }
+
+    match content_hash_until(&all_uploads, Some(deadline)) {
+        Some(hash) => (all_uploads, hash, false),
+        None => (all_uploads, String::new(), true),
+    }
+}
+
+/// `prepare_phase2` on a worker thread, waited on until `deadline`, so a stalled
+/// filesystem call (hung mount, slow symlink target) cannot hold provisioning
+/// past the budget. On timeout the worker is abandoned (it stops at its next
+/// deadline check) and preparation reports expiry.
+fn prepare_phase2_bounded(
+    sources: &[(String, LoginSource)],
+    host_home: &str,
+    already_uploaded: &std::collections::HashSet<String>,
+    deadline: std::time::Instant,
+) -> (Vec<PackEntry>, String, bool) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sources = sources.to_vec();
+    let host_home = host_home.to_owned();
+    let already_uploaded = already_uploaded.clone();
+    let spawned = std::thread::Builder::new()
+        .name("agent-config-prep".into())
+        .spawn(move || {
+            let out = prepare_phase2(
+                &sources,
+                &host_home,
+                &already_uploaded,
+                deadline,
+                &mut |message| thegn_core::msg::warn(message),
+            );
+            // The receiver is gone only after the budget expired.
+            if tx.send(out).is_err() {
+                tracing::debug!(target: "thegn::startup", "agent-config prep result dropped");
+            }
+        });
+    if spawned.is_err() {
+        return (Vec::new(), String::new(), true);
+    }
+    let wait = deadline.saturating_duration_since(std::time::Instant::now());
+    rx.recv_timeout(wait)
+        .unwrap_or_else(|_| (Vec::new(), String::new(), true))
+}
+
 /// Upload coding agents' host config/credential dirs into the sandbox `$HOME`
 /// (`/root`) so the agent (claude code, codex, custom) is logged-in there.
 ///
@@ -1589,74 +2121,29 @@ pub(crate) fn upload_agent_configs(
         }
     }
 
-    // `rel` is relative to the sandbox `$HOME` (`base`): packing and the
-    // per-file fallback both join it to `base` themselves.
-    let mut all_uploads: Vec<PackEntry> = Vec::new();
-    let mut unknown_cap_warnings = std::collections::HashSet::new();
-    for (agent, source) in &sources {
-        let (files, dirs) = thegn_core::envplan::agent_config_paths(agent);
-        let mut agent_uploads = Vec::new();
-        for f in files {
-            if already_uploaded.contains(&f) {
-                continue;
-            }
-            let Some(src) = agent_source_path(&host_home, &f, source) else {
-                continue;
-            };
-            let Some((data, exec)) = read_host_file(&src) else {
-                continue;
-            };
-            let data = strip_sandbox_hooks(&f, data);
-            agent_uploads.push((f, data, exec));
-        }
-        for d in dirs {
-            let Some(src) = agent_source_path(&host_home, &d, source) else {
-                continue;
-            };
-            if !src.is_dir() {
-                continue;
-            }
-            let (mut collected, walked) = collect_allowed_agent_files(agent, &src);
-            let warning_key = agent.trim().to_owned();
-            cap_unknown_agent_files(agent, &mut collected, &mut |message| {
-                if unknown_cap_warnings.insert(warning_key.clone()) {
-                    thegn_core::msg::warn(message);
-                }
-            });
-            tracing::info!(
-                target: "thegn::startup",
-                agent = %agent,
-                dir = %d,
-                allowlisted = collected.len(),
-                total = walked,
-                "agent-config phase 2: allowlisted vs total files"
-            );
-            let confine_roots = agent_config_roots(&src, &[]);
-            for (abs, rel, exec) in collected {
-                let host_rel = format!("{d}/{rel}");
-                if already_uploaded.contains(&host_rel) {
-                    continue;
-                }
-                let Ok(data) = read_confined_config_file(&abs, &confine_roots) else {
-                    continue;
-                };
-                let data = strip_sandbox_hooks(&host_rel, data);
-                agent_uploads.push((host_rel, data, exec));
-            }
-        }
-        all_uploads.extend(agent_uploads);
-    }
-
-    let total_phase2 = all_uploads.len();
+    // The Phase 2 budget starts before host preparation (walk, read, hash) so a
+    // huge or slow config tree cannot delay the first upload past the cap.
     let started = std::time::Instant::now();
     let deadline = started + AGENT_CONFIG_STEP_BUDGET;
-    let hash = content_hash(&all_uploads);
+    let (all_uploads, hash, prep_expired) =
+        prepare_phase2_bounded(&sources, &host_home, &already_uploaded, deadline);
+    let total_phase2 = all_uploads.len();
     let marker = format!("{base}/{AGENT_CONFIGS_MARKER}");
 
     // One tokio runtime for the whole phase: the marker probe, the archive
     // shipments and the per-file fallback all share it.
     let (p2_ok, p2_failed, p2_skipped) = block_on_provider(|| async {
         use futures::future::join_all;
+        if prep_expired {
+            // Preparation outran the budget: nothing was shipped and no
+            // complete-set marker is written, so the next run re-syncs.
+            tracing::warn!(
+                target: "thegn::startup",
+                files = total_phase2,
+                "agent-config phase 2 preparation hit its budget; not synced"
+            );
+            return Ok((0, 0, total_phase2.max(1)));
+        }
         if total_phase2 == 0 {
             return Ok((0, 0, 0));
         }
@@ -1681,13 +2168,15 @@ pub(crate) fn upload_agent_configs(
         // and extract each in one exec (THE-2056: ~800 per-file round-trips
         // took minutes). Entries the packer refuses, plus every member of an
         // archive that fails to ship, go through the per-file fallback.
-        let (archives, mut per_file) = pack_batches(&all_uploads, AGENT_CONFIG_ARCHIVE_CAP);
+        let (archives, mut per_file, pack_expired) =
+            pack_batches_until(&all_uploads, AGENT_CONFIG_ARCHIVE_CAP, Some(deadline));
         let packed_bytes: usize = archives.iter().map(|a| a.bytes.len()).sum();
         let mut ok = 0usize;
         let mut failed = 0usize;
         let mut skipped = 0usize;
         for a in &archives {
-            match ship_archive(provider, id, base, &a.bytes, deadline).await {
+            let transport = ProviderTransport { provider, id };
+            match ship_archive(&transport, base, &a.bytes, deadline).await {
                 Ok(()) => ok += a.members.len(),
                 Err(e) => {
                     tracing::warn!(
@@ -1762,7 +2251,7 @@ pub(crate) fn upload_agent_configs(
             }
         }
 
-        if failed == 0 && skipped == 0 {
+        if failed == 0 && skipped == 0 && !pack_expired {
             // best-effort: the marker only lets the next `env up` skip an
             // identical sync; a missing marker just re-syncs.
             let _ = tokio::time::timeout(
@@ -1829,8 +2318,182 @@ struct AccountUpload {
     provider_id: String,
     dest_root: String,
     stage_root: String,
-    files: Vec<(String, Vec<u8>, bool)>,
-    read_failure: Option<String>,
+    source_dir: std::path::PathBuf,
+    is_claude: bool,
+}
+
+/// Uncompressed-byte ceiling for one account home (THE-3826). Accounts are read
+/// and shipped one at a time, so this bounds the host memory the account-home
+/// upload holds at once; an account over it is refused (its previous sandbox
+/// generation is kept) rather than partially published.
+const ACCOUNT_HOME_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum number of walked/read files for one account home (THE-3826). Bounds
+/// path/entry allocations and uncompressed tar headers even for empty or tiny
+/// files, which add no payload bytes.
+const ACCOUNT_HOME_MAX_FILES: usize = 8 * 1024;
+
+/// Read the walked files of one account home into upload entries, stripping
+/// host-only Claude hooks. Each file is read at most to the remaining byte
+/// allowance plus one sentinel, checked cooperatively against `deadline`; a
+/// file that vanished since the walk is skipped. Any other read error, a tree
+/// past `max_files`, a budget expiry, or retained bytes past `cap` (after hook
+/// stripping, which can expand compact settings JSON) is an `Err` — the whole
+/// account is refused rather than partially buffered/published.
+#[allow(dead_code)]
+fn read_account_files(
+    walked: Vec<(std::path::PathBuf, String, bool)>,
+    is_claude: bool,
+    cap: u64,
+    max_files: usize,
+    deadline: Option<std::time::Instant>,
+) -> Result<Vec<PackEntry>, String> {
+    let roots = walked
+        .first()
+        .and_then(|(path, _, _)| path.parent())
+        .map(|root| agent_config_roots(root, &[]))
+        .unwrap_or_default();
+    read_account_files_confined(walked, is_claude, cap, max_files, deadline, &roots)
+}
+
+fn read_account_files_confined(
+    walked: Vec<(std::path::PathBuf, String, bool)>,
+    is_claude: bool,
+    cap: u64,
+    max_files: usize,
+    deadline: Option<std::time::Instant>,
+    roots: &[std::path::PathBuf],
+) -> Result<Vec<PackEntry>, String> {
+    use std::io::Read as _;
+
+    let mut files = Vec::new();
+    let mut total: u64 = 0;
+    for (index, (abs, rel, exec)) in walked.into_iter().enumerate() {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err("account upload step budget exhausted".to_string());
+        }
+        if index >= max_files {
+            return Err(format!(
+                "account home exceeds the {max_files}-file upload cap"
+            ));
+        }
+        let mut file = match open_confined_regular_for_bounded_read(&abs, roots) {
+            Ok(file) => file,
+            Err(error) if account_file_vanished(&error) => continue,
+            Err(error) => return Err(format!("read {}: {error}", abs.display())),
+        };
+        let allowance = cap.saturating_sub(total);
+        let mut reader = (&mut file).take(allowance.saturating_add(1));
+        let mut data = Vec::new();
+        let mut buf = vec![0_u8; 64 * 1024];
+        let mut vanished = false;
+        loop {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err("account upload step budget exhausted".to_string());
+            }
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    data.extend_from_slice(&buf[..n]);
+                    if data.len() as u64 > allowance {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) if account_file_vanished(&error) => {
+                    vanished = true;
+                    break;
+                }
+                Err(error) => return Err(format!("read {}: {error}", abs.display())),
+            }
+        }
+        if vanished {
+            continue;
+        }
+        if data.len() as u64 > allowance {
+            return Err(format!(
+                "account home exceeds the {} MiB upload cap",
+                cap / (1024 * 1024)
+            ));
+        }
+        // Account settings have a bare rel; normalize before stripping
+        // host-only hooks, as in the prior account upload path.
+        let data = if is_claude {
+            strip_sandbox_hooks(&format!(".claude/{rel}"), data)
+        } else {
+            data
+        };
+        total = total.saturating_add(data.len() as u64);
+        if total > cap {
+            return Err(format!(
+                "account home exceeds the {} MiB upload cap",
+                cap / (1024 * 1024)
+            ));
+        }
+        files.push((rel, data, exec));
+    }
+    Ok(files)
+}
+
+/// Write `indices` of `files` under `stage_root` one by one, `UPLOAD_CONCURRENCY`
+/// at a time, under `deadline`. Returns `(attempted, written, failure)`; stops
+/// after the first chunk with a failure or once the budget is spent.
+async fn write_account_files_bounded(
+    transport: &dyn UploadTransport,
+    stage_root: &str,
+    files: &[PackEntry],
+    indices: &[usize],
+    deadline: std::time::Instant,
+) -> (usize, usize, Option<String>) {
+    let mut attempted = 0;
+    let mut written = 0;
+    for chunk in indices.chunks(UPLOAD_CONCURRENCY) {
+        let Some(remaining) = remaining(deadline) else {
+            return (
+                attempted,
+                written,
+                Some("account upload step budget exhausted".to_string()),
+            );
+        };
+        let write_timeout = AGENT_CONFIG_UPLOAD_TIMEOUT.min(remaining);
+        let mut futs = Vec::with_capacity(chunk.len());
+        for &idx in chunk {
+            let (rel, data, exec) = &files[idx];
+            if !rel_is_confined(rel) {
+                return (
+                    attempted,
+                    written,
+                    Some(format!("refusing an unconfined path {rel:?}")),
+                );
+            }
+            futs.push(async move {
+                let dest = format!("{stage_root}/{rel}");
+                let r = tokio::time::timeout(
+                    write_timeout,
+                    write_account_file(transport, &dest, data, *exec),
+                )
+                .await;
+                (rel, r)
+            });
+        }
+        attempted += futs.len();
+        let mut failure = None;
+        for (rel, result) in futures::future::join_all(futs).await {
+            match result {
+                Ok(Ok(())) => written += 1,
+                Ok(Err(error)) => {
+                    failure.get_or_insert_with(|| format!("write {rel}: {error}"));
+                }
+                Err(_) => {
+                    failure.get_or_insert_with(|| format!("write {rel} timed out"));
+                }
+            }
+        }
+        if failure.is_some() {
+            return (attempted, written, failure);
+        }
+    }
+    (attempted, written, None)
 }
 
 fn account_stage_root(parent: &str, identity: &str, nonce: &str) -> String {
@@ -1916,6 +2579,161 @@ fn account_file_vanished(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::NotFound
 }
 
+async fn upload_account_homes(
+    transport: &dyn UploadTransport,
+    uploads: &[AccountUpload],
+    written_by_upload: &mut [usize],
+    deadline: std::time::Instant,
+) -> Vec<String> {
+    let mut publish_failures = Vec::new();
+    for (upload_index, upload) in uploads.iter().enumerate() {
+        let identity = upload.dest_root.rsplit('/').next().unwrap_or("unknown");
+        let (walked, walk_failure) = if remaining(deadline).is_none() {
+            (
+                Vec::new(),
+                Some("account upload step budget exhausted".to_string()),
+            )
+        } else {
+            walk_agent_config_files(
+                &upload.source_dir,
+                false,
+                Some(deadline),
+                ACCOUNT_HOME_MAX_FILES,
+            )
+        };
+        let (files, mut failure) = if let Some(error) = walk_failure {
+            (Vec::new(), Some(error))
+        } else {
+            match read_account_files_confined(
+                walked,
+                upload.is_claude,
+                ACCOUNT_HOME_MAX_BYTES,
+                ACCOUNT_HOME_MAX_FILES,
+                Some(deadline),
+                &agent_config_roots(&upload.source_dir, &[]),
+            ) {
+                // Nothing to ship: no stage, no publish, no failure.
+                Ok(files) if files.is_empty() => continue,
+                Ok(files) => (files, None),
+                Err(error) => (Vec::new(), Some(error)),
+            }
+        };
+        let mut written = 0;
+        let mut attempted = 0;
+        if failure.is_none() && remaining(deadline).is_none() {
+            failure = Some("account upload step budget exhausted".to_string());
+        }
+        if failure.is_none() {
+            // Pack the account into as few archives as the cap allows and
+            // extract each into the stage in one exec, like Phase 2.
+            let (archives, mut per_file, cancelled) =
+                pack_batches_with_deadline(&files, AGENT_CONFIG_ARCHIVE_CAP, Some(deadline));
+            if cancelled {
+                failure = Some("account upload step budget exhausted".to_string());
+            } else {
+                for archive in &archives {
+                    if remaining(deadline).is_none() {
+                        failure = Some("account upload step budget exhausted".to_string());
+                        break;
+                    }
+                    attempted += archive.members.len();
+                    written_by_upload[upload_index] = attempted;
+                    match ship_archive(transport, &upload.stage_root, &archive.bytes, deadline)
+                        .await
+                    {
+                        Ok(()) => written += archive.members.len(),
+                        Err(error) => {
+                            tracing::warn!(
+                                target: "thegn::startup",
+                                provider = %upload.provider_id,
+                                account = %identity,
+                                files = archive.members.len(),
+                                error = %error,
+                                "account home archive failed; falling back to per-file uploads"
+                            );
+                            per_file.extend_from_slice(&archive.members);
+                        }
+                    }
+                }
+                if failure.is_none() && !per_file.is_empty() {
+                    per_file.sort_unstable();
+                    let (tried, wrote, write_failure) = write_account_files_bounded(
+                        transport,
+                        &upload.stage_root,
+                        &files,
+                        &per_file,
+                        deadline,
+                    )
+                    .await;
+                    attempted += tried;
+                    written_by_upload[upload_index] = attempted;
+                    // Archive members that fell back were counted once, as
+                    // unwritten; the per-file pass is what writes them.
+                    written += wrote;
+                    failure = write_failure;
+                }
+            }
+        }
+        if account_upload_ready(
+            files.len(),
+            written,
+            failure.is_some(),
+            std::time::Instant::now() < deadline,
+        ) {
+            let script = account_publish_script(&upload.dest_root, &upload.stage_root);
+            let argv = vec!["/bin/sh".to_string(), "-c".to_string(), script];
+            let publish_timeout = account_publish_timeout(deadline);
+            match tokio::time::timeout(publish_timeout, transport.run_exec(&argv)).await {
+                Ok(Ok((0, _))) => continue,
+                Ok(Ok((code, output))) => {
+                    let tail = output
+                        .chars()
+                        .rev()
+                        .take(512)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect::<String>();
+                    failure = Some(format!("publish exited {code}: {tail}"));
+                }
+                Ok(Err(error)) => failure = Some(format!("publish failed: {error}")),
+                Err(_) => failure = Some("publish outcome unknown: timed out".to_string()),
+            }
+        } else if failure.is_none() {
+            failure = Some("account upload incomplete or step budget exhausted".to_string());
+        }
+        let reason = failure.unwrap_or_else(|| "account upload failed".to_string());
+        let Some(cleanup_timeout) = account_cleanup_timeout(deadline, attempted > 0) else {
+            tracing::warn!(target: "thegn::startup", provider = %upload.provider_id, account = %identity, reason = %reason, "account home publish failed or outcome unknown");
+            publish_failures.push(account_failure_line(&upload.provider_id, identity, &reason));
+            continue;
+        };
+        if !account_stage_needs_discard(attempted) {
+            tracing::warn!(target: "thegn::startup", provider = %upload.provider_id, account = %identity, reason = %reason, "account home publish failed or outcome unknown");
+            publish_failures.push(account_failure_line(&upload.provider_id, identity, &reason));
+            continue;
+        }
+        let discard_argv = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            account_discard_script(&upload.stage_root),
+        ];
+        let reason = match tokio::time::timeout(cleanup_timeout, transport.run_exec(&discard_argv))
+            .await
+        {
+            Ok(Ok((0, _))) => reason,
+            Ok(Ok((code, output))) => {
+                format!("{reason}; stage cleanup exited {code}: {output}")
+            }
+            Ok(Err(error)) => format!("{reason}; stage cleanup failed: {error}"),
+            Err(_) => format!("{reason}; stage cleanup timed out"),
+        };
+        tracing::warn!(target: "thegn::startup", provider = %upload.provider_id, account = %identity, reason = %reason, "account home publish failed or outcome unknown");
+        publish_failures.push(account_failure_line(&upload.provider_id, identity, &reason));
+    }
+    publish_failures
+}
+
 fn account_failure_line(provider_id: &str, identity: &str, reason: &str) -> String {
     format!("{provider_id}/{identity}: {reason}")
 }
@@ -1974,8 +2792,11 @@ pub(crate) fn agent_configs_step_result(
 /// path-preserving bind-mounting the host dir (what the local path does) can't
 /// cross to a sprite, so we upload the dir's contents instead. Each account is
 /// staged separately and its remote home is published all-or-nothing only after
-/// every file succeeds within the step budget. Only *authed* accounts are
-/// shipped. Best-effort + budget-bounded; a missing/unreadable dir is skipped.
+/// every file succeeds within the step budget. Accounts are read and shipped one
+/// at a time (at most `ACCOUNT_HOME_MAX_BYTES` buffered), each packed into
+/// gzip'd tar archives like Phase 2, with a bounded-concurrency per-file
+/// fallback; the step budget covers the host reads too. Only *authed* accounts
+/// are shipped. Best-effort + budget-bounded; a missing/unreadable dir is skipped.
 /// No-op when no `[[accounts]]`/managed accounts exist — the default
 /// `~/.claude` upload in [`upload_agent_configs`] still covers the single-home case.
 pub(crate) fn upload_agent_accounts(
@@ -1993,6 +2814,8 @@ pub(crate) fn upload_agent_accounts(
         }
     };
     let base = sprite_home.trim_end_matches('/');
+    // The budget covers reading each account home as well as shipping it.
+    let deadline = std::time::Instant::now() + AGENT_CONFIG_STEP_BUDGET;
     let mut uploads: Vec<AccountUpload> = Vec::new();
     let mut failures = Vec::new();
     for p in thegn_core::account::providers() {
@@ -2041,151 +2864,33 @@ pub(crate) fn upload_agent_accounts(
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>();
             let stage_root = account_stage_root(&parent, &identity, &nonce);
-            let is_claude = p.id == "claude";
-            let mut files = Vec::new();
-            let mut read_failure = None;
-            let confine_roots = agent_config_roots(&source_dir, &[]);
-            for (abs, rel, exec) in collect_agent_config_files(&source_dir) {
-                match read_confined_config_file(&abs, &confine_roots) {
-                    Ok(data) => {
-                        // Account settings have a bare rel; normalize before stripping
-                        // host-only hooks, as in the prior account upload path.
-                        let data = if is_claude {
-                            strip_sandbox_hooks(&format!(".claude/{rel}"), data)
-                        } else {
-                            data
-                        };
-                        files.push((rel, data, exec));
-                    }
-                    Err(error) if account_file_vanished(&error) => {}
-                    Err(error) => {
-                        read_failure = Some(format!("read {}: {error}", abs.display()));
-                        break;
-                    }
-                }
-            }
-            if !files.is_empty() || read_failure.is_some() {
-                uploads.push(AccountUpload {
-                    provider_id: p.id.to_string(),
-                    dest_root,
-                    stage_root,
-                    files,
-                    read_failure,
-                });
-            }
+            // Defer walking and reading until this account is uploaded so only
+            // one bounded account home is buffered at a time. The walk and
+            // final open both enforce config-dir/Nix-store confinement.
+            uploads.push(AccountUpload {
+                provider_id: p.id.to_string(),
+                dest_root,
+                stage_root,
+                source_dir,
+                is_claude: p.id == "claude",
+            });
         }
     }
     if uploads.is_empty() {
         return failures;
     }
-    let deadline = std::time::Instant::now() + AGENT_CONFIG_STEP_BUDGET;
+    // Per account: writes that may have touched its stage (for cleanup if the
+    // provider runtime itself fails).
     let mut written_by_upload = vec![0; uploads.len()];
+    let transport = ProviderTransport { provider, id };
     let result = block_on_provider(|| async {
-        let mut publish_failures = Vec::new();
-        for (upload_index, upload) in uploads.iter().enumerate() {
-            let identity = upload.dest_root.rsplit('/').next().unwrap_or("unknown");
-            let mut failure = upload.read_failure.clone();
-            let mut written = 0;
-            let mut attempted = 0;
-            if failure.is_none() {
-                for (rel, data, exec) in &upload.files {
-                    let now = std::time::Instant::now();
-                    if now >= deadline {
-                        failure = Some("account upload step budget exhausted".to_string());
-                        break;
-                    }
-                    attempted += 1;
-                    let remaining = deadline.saturating_duration_since(now);
-                    let write_timeout = AGENT_CONFIG_UPLOAD_TIMEOUT.min(remaining);
-                    match tokio::time::timeout(
-                        write_timeout,
-                        write_account_file(
-                            provider,
-                            id,
-                            &format!("{}/{rel}", upload.stage_root),
-                            data,
-                            *exec,
-                        ),
-                    )
-                    .await
-                    {
-                        Ok(Ok(())) => {
-                            written += 1;
-                            written_by_upload[upload_index] = written;
-                        }
-                        Ok(Err(error)) => {
-                            failure = Some(format!("write {rel}: {error}"));
-                            break;
-                        }
-                        Err(_) => {
-                            failure = Some(format!("write {rel} timed out"));
-                            break;
-                        }
-                    }
-                }
-            }
-            if account_upload_ready(
-                upload.files.len(),
-                written,
-                failure.is_some(),
-                std::time::Instant::now() < deadline,
-            ) {
-                let script = account_publish_script(&upload.dest_root, &upload.stage_root);
-                let argv = vec!["/bin/sh".to_string(), "-c".to_string(), script];
-                let publish_timeout = account_publish_timeout(deadline);
-                match tokio::time::timeout(publish_timeout, provider.run_exec(id, &argv, None, &[]))
-                    .await
-                {
-                    Ok(Ok((0, _))) => continue,
-                    Ok(Ok((code, output))) => {
-                        let tail = output
-                            .chars()
-                            .rev()
-                            .take(512)
-                            .collect::<String>()
-                            .chars()
-                            .rev()
-                            .collect::<String>();
-                        failure = Some(format!("publish exited {code}: {tail}"));
-                    }
-                    Ok(Err(error)) => failure = Some(format!("publish failed: {error}")),
-                    Err(_) => failure = Some("publish outcome unknown: timed out".to_string()),
-                }
-            } else if failure.is_none() {
-                failure = Some("account upload incomplete or step budget exhausted".to_string());
-            }
-            let reason = failure.unwrap_or_else(|| "account upload failed".to_string());
-            let Some(cleanup_timeout) = account_cleanup_timeout(deadline, attempted > 0) else {
-                tracing::warn!(target: "thegn::startup", provider = %upload.provider_id, account = %identity, reason = %reason, "account home publish failed or outcome unknown");
-                publish_failures.push(account_failure_line(&upload.provider_id, identity, &reason));
-                continue;
-            };
-            if !account_stage_needs_discard(attempted) {
-                tracing::warn!(target: "thegn::startup", provider = %upload.provider_id, account = %identity, reason = %reason, "account home publish failed or outcome unknown");
-                publish_failures.push(account_failure_line(&upload.provider_id, identity, &reason));
-                continue;
-            }
-            let discard_argv = vec![
-                "/bin/sh".to_string(),
-                "-c".to_string(),
-                account_discard_script(&upload.stage_root),
-            ];
-            let reason = match tokio::time::timeout(
-                cleanup_timeout,
-                provider.run_exec(id, &discard_argv, None, &[]),
-            )
-            .await
-            {
-                Ok(Ok((0, _))) => reason,
-                Ok(Ok((code, output))) => {
-                    format!("{reason}; stage cleanup exited {code}: {output}")
-                }
-                Ok(Err(error)) => format!("{reason}; stage cleanup failed: {error}"),
-                Err(_) => format!("{reason}; stage cleanup timed out"),
-            };
-            tracing::warn!(target: "thegn::startup", provider = %upload.provider_id, account = %identity, reason = %reason, "account home publish failed or outcome unknown");
-            publish_failures.push(account_failure_line(&upload.provider_id, identity, &reason));
-        }
+        let publish_failures = upload_account_homes(
+            &transport,
+            &uploads,
+            &mut written_by_upload,
+            deadline,
+        )
+        .await;
         Ok::<Vec<String>, anyhow::Error>(publish_failures)
     });
     match result {
@@ -2273,11 +2978,12 @@ fn account_exports_for(
         .or_else(|| thegn_core::repo::main_worktree(Path::new(worktree)))
         .unwrap_or_else(|| Path::new(worktree).to_path_buf());
     let slug = crate::agent::repo_slug_checked(db, &repo_root)?;
+    // THE-3804: one scope per pane spawn resolves the workspace overlay once
+    // for every provider instead of re-reading the slug registry per provider.
+    let scope = thegn_core::account::ActiveAccountScope::new(cfg, db, worktree, slug.as_deref());
     let mut out = String::new();
     for p in thegn_core::account::providers() {
-        let Some(name) =
-            thegn_core::account::active_name_checked(cfg, db, worktree, slug.as_deref(), p.id)?
-        else {
+        let Some(name) = scope.active_name_checked(p.id)? else {
             continue;
         };
         anyhow::ensure!(
@@ -2318,6 +3024,9 @@ pub(crate) fn upload_dotfiles(
 ) -> anyhow::Result<()> {
     let host_home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
     let base = sandbox_home.trim_end_matches('/');
+    // Read every source first, then send the whole batch on one provider runtime
+    // (each write still individually bounded) rather than a thread + runtime per file.
+    let mut writes: Vec<ProvisionWrite> = Vec::with_capacity(files.len());
     for name in files {
         let data = match crate::agent_home::load_dotfile(Path::new(&host_home), name) {
             Ok(Some(data)) => data,
@@ -2327,12 +3036,14 @@ pub(crate) fn upload_dotfiles(
                 continue;
             }
         };
-        let dest = format!("{base}/{name}");
-        with_provision_timeout("dotfile write", PROVISION_WRITE_TIMEOUT, || {
-            provider.write(id, &dest, &data)
-        })?;
+        writes.push((format!("{base}/{name}"), data));
     }
-    Ok(())
+    provision_writes(
+        "dotfile write",
+        PROVISION_WRITE_TIMEOUT,
+        &writes,
+        |dest, data| provider.write(id, dest, data),
+    )
 }
 
 /// Carry the host's atuin credentials + config into the sandbox so its shell
@@ -2369,24 +3080,20 @@ pub(crate) fn upload_atuin_creds(
         ".local/share/atuin/session",
         ".local/share/atuin/meta.db",
     ];
-    let mut carried = 0usize;
+    let mut writes: Vec<ProvisionWrite> = Vec::with_capacity(rels.len());
     let mut token_carried = false;
     for rel in rels {
         let src = Path::new(&host_home).join(rel);
         // `read` dereferences the symlink → the real bytes (the HM config.toml is a
         // `/nix/store` symlink that would dangle in the sandbox).
         if let Ok(data) = std::fs::read(&src) {
-            let dest = format!("{base}/{rel}");
-            with_provision_timeout("atuin cred write", PROVISION_WRITE_TIMEOUT, || {
-                provider.write(id, &dest, &data)
-            })?;
-            carried += 1;
+            writes.push((format!("{base}/{rel}"), data));
             if rel.ends_with("meta.db") || rel.ends_with("session") {
                 token_carried = true;
             }
         }
     }
-    if carried == 0 {
+    if writes.is_empty() {
         thegn_core::msg::warn(
             "atuin sync: no host atuin config/credentials found (~/.config/atuin, \
              ~/.local/share/atuin) — nothing to carry.",
@@ -2400,25 +3107,23 @@ pub(crate) fn upload_atuin_creds(
     // store. Best-effort: a sync failure (offline, server hiccup) just means history
     // fills in on the next auto_sync. Skipped when no auth token was carried. The
     // exec is bounded so a lost exit frame can't wedge the loading screen.
-    if token_carried {
-        let argv = vec![
-            "/bin/sh".to_string(),
-            "-lc".to_string(),
-            "export PATH=\"$HOME/.local/bin:$HOME/.nix-profile/bin:$PATH\"; \
-             command -v atuin >/dev/null 2>&1 && atuin sync -f 2>&1 || true"
-                .to_string(),
-        ];
-        if let Err(e) =
-            with_provision_timeout("atuin sync", provision_step_timeout("atuin"), || {
-                provider.run_exec(id, &argv, None, exec_env)
-            })
-        {
-            thegn_core::msg::warn(&format!(
-                "atuin sync: priming history failed ({e}); it will fill in on auto_sync."
-            ));
-        }
-    }
-    Ok(())
+    let argv = vec![
+        "/bin/sh".to_string(),
+        "-lc".to_string(),
+        "export PATH=\"$HOME/.local/bin:$HOME/.nix-profile/bin:$PATH\"; \
+         command -v atuin >/dev/null 2>&1 && atuin sync -f 2>&1 || true"
+            .to_string(),
+    ];
+    // The cred writes and the sync exec share one provider thread/runtime. A write
+    // error aborts the step (before the sync); a sync error only warns.
+    provision_atuin_creds(
+        &writes,
+        token_carried,
+        &argv,
+        exec_env,
+        |dest, data| provider.write(id, dest, data),
+        |argv, env| provider.run_exec(id, argv, None, env),
+    )
 }
 
 #[cfg(test)]
@@ -2770,6 +3475,237 @@ mod tests {
         let ok: anyhow::Result<u32> =
             with_provision_timeout("quick", Duration::from_secs(5), || async { Ok(7) });
         assert_eq!(ok.unwrap(), 7);
+    }
+
+    /// THE-3828: a multi-file provisioning batch (dotfiles, atuin creds) must run
+    /// every write on ONE provider thread/runtime, not spawn a fresh OS thread +
+    /// tokio runtime per file. Thread ids are never reused, so one id per batch
+    /// proves one `block_on_provider` call; the old per-file loop gave one per write.
+    #[test]
+    fn provision_writes_share_one_runtime_thread() {
+        use std::sync::Mutex;
+        use std::time::Duration;
+        let writes: Vec<ProvisionWrite> = (0..6)
+            .map(|i| (format!("/root/.file{i}"), vec![b'x'; i]))
+            .collect();
+        let seen = Mutex::new(Vec::new());
+        provision_writes(
+            "dotfile write",
+            Duration::from_secs(5),
+            &writes,
+            |dest, data| {
+                let rec = (
+                    std::thread::current().id(),
+                    tokio::runtime::Handle::try_current().is_ok(),
+                    dest.to_string(),
+                    data.len(),
+                );
+                seen.lock().unwrap().push(rec);
+                async { Ok(()) }
+            },
+        )
+        .unwrap();
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen.len(), writes.len(), "every file written");
+        let caller = std::thread::current().id();
+        let thread = seen[0].0;
+        assert_ne!(thread, caller, "writes run off the caller thread");
+        assert!(
+            seen.iter().all(|(t, rt, _, _)| *t == thread && *rt),
+            "all writes share one provider runtime thread: {seen:?}"
+        );
+        let order: Vec<(String, usize)> = seen.iter().map(|(_, _, d, n)| (d.clone(), *n)).collect();
+        let want: Vec<(String, usize)> = writes.iter().map(|(d, b)| (d.clone(), b.len())).collect();
+        assert_eq!(order, want, "sequential, in order");
+    }
+
+    /// Each write in a batch keeps its own ceiling: a wedged write fails the batch
+    /// with the labelled timeout and later writes are not attempted. An empty
+    /// batch never calls the writer.
+    #[test]
+    fn provision_writes_bound_each_write_and_stop_on_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        let writes: Vec<ProvisionWrite> = (0..3).map(|i| (format!("/f{i}"), vec![])).collect();
+        let calls = AtomicUsize::new(0);
+        let r = provision_writes(
+            "dotfile write",
+            Duration::from_millis(50),
+            &writes,
+            |dest, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let stall = dest == "/f1";
+                async move {
+                    if stall {
+                        futures::future::pending::<()>().await;
+                    }
+                    Ok(())
+                }
+            },
+        );
+        let e = r.expect_err("the stalled write must time out");
+        assert!(
+            e.to_string().contains("dotfile write timed out"),
+            "got: {e}"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "stops at the stalled write"
+        );
+
+        provision_writes("dotfile write", Duration::from_secs(1), &[], |_, _| {
+            calls.fetch_add(100, Ordering::SeqCst);
+            async { Ok(()) }
+        })
+        .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "empty batch writes nothing"
+        );
+    }
+
+    /// THE-3828: Atuin's whole orchestration — every carried cred write and the
+    /// subsequent `atuin sync -f` exec — shares one off-caller provider
+    /// thread/runtime, not a fresh runtime per write plus another for the sync.
+    #[test]
+    fn provision_atuin_creds_writes_and_sync_share_one_runtime_thread() {
+        use std::sync::Mutex;
+        let writes: Vec<ProvisionWrite> = (0..4)
+            .map(|i| (format!("/root/.atuin/file{i}"), vec![b'x'; i]))
+            .collect();
+        let argv: Vec<String> = vec!["/bin/sh".into(), "-lc".into(), "atuin sync -f".into()];
+        let seen = Mutex::new(Vec::new());
+        provision_atuin_creds(
+            &writes,
+            true,
+            &argv,
+            &[],
+            |dest, _| {
+                seen.lock().unwrap().push((
+                    dest.to_string(),
+                    std::thread::current().id(),
+                    tokio::runtime::Handle::try_current().is_ok(),
+                ));
+                async { Ok(()) }
+            },
+            |argv, _| {
+                seen.lock().unwrap().push((
+                    argv.join(" "),
+                    std::thread::current().id(),
+                    tokio::runtime::Handle::try_current().is_ok(),
+                ));
+                async { Ok::<_, anyhow::Error>((0, String::new())) }
+            },
+        )
+        .expect("writes + sync should succeed");
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen.len(), writes.len() + 1, "writes then one sync exec");
+        let caller = std::thread::current().id();
+        let thread = seen[0].1;
+        assert_ne!(thread, caller, "runs off the caller thread");
+        assert!(
+            seen.iter().all(|(_, t, rt)| *t == thread && *rt),
+            "writes and sync share one provider runtime thread: {seen:?}"
+        );
+        let events: Vec<String> = seen.into_iter().map(|(label, _, _)| label).collect();
+        let mut want: Vec<String> = writes.iter().map(|(dest, _)| dest.clone()).collect();
+        want.push(argv.join(" "));
+        assert_eq!(events, want, "writes in order, then the sync exec");
+    }
+
+    /// THE-3828: Atuin skips the sync exec when no token was carried or a cred
+    /// write fails, and a sync failure stays best-effort (does not fail the step).
+    #[test]
+    fn provision_atuin_creds_sync_is_gated_and_best_effort() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let writes: Vec<ProvisionWrite> = vec![
+            (
+                "/root/.config/atuin/config.toml".to_string(),
+                b"cfg".to_vec(),
+            ),
+            ("/root/.local/share/atuin/key".to_string(), b"key".to_vec()),
+        ];
+        let argv: Vec<String> = vec!["/bin/sh".into(), "-lc".into(), "true".into()];
+
+        // No token carried (only config/key): every write runs, sync does not.
+        let written = AtomicUsize::new(0);
+        let synced = AtomicUsize::new(0);
+        provision_atuin_creds(
+            &writes,
+            false,
+            &argv,
+            &[],
+            |_, _| {
+                written.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+            |_, _| {
+                synced.fetch_add(1, Ordering::SeqCst);
+                async { Ok((0, String::new())) }
+            },
+        )
+        .expect("token-absent batch is clean");
+        assert_eq!(written.load(Ordering::SeqCst), writes.len());
+        assert_eq!(
+            synced.load(Ordering::SeqCst),
+            0,
+            "sync skipped without token"
+        );
+
+        // A write error fails the batch before the (token-carrying) sync runs.
+        let write_calls = AtomicUsize::new(0);
+        let synced = AtomicUsize::new(0);
+        let e = provision_atuin_creds(
+            &writes,
+            true,
+            &argv,
+            &[],
+            |dest, _| {
+                write_calls.fetch_add(1, Ordering::SeqCst);
+                let fail = dest.ends_with("config.toml");
+                async move {
+                    if fail {
+                        anyhow::bail!("fs write refused");
+                    }
+                    Ok(())
+                }
+            },
+            |_, _| {
+                synced.fetch_add(1, Ordering::SeqCst);
+                async { Ok((0, String::new())) }
+            },
+        )
+        .expect_err("write error propagates");
+        assert!(e.to_string().contains("fs write refused"), "got: {e}");
+        assert_eq!(
+            write_calls.load(Ordering::SeqCst),
+            1,
+            "stops at failed write"
+        );
+        assert_eq!(
+            synced.load(Ordering::SeqCst),
+            0,
+            "sync skipped after write error"
+        );
+
+        // A sync failure is best-effort: the writes landed, the sync was tried,
+        // and the orchestration still returns Ok so the step does not fail.
+        let synced = AtomicUsize::new(0);
+        provision_atuin_creds(
+            &writes,
+            true,
+            &argv,
+            &[],
+            |_, _| async { Ok(()) },
+            |_, _| {
+                synced.fetch_add(1, Ordering::SeqCst);
+                async { Err::<(i32, String), _>(anyhow::anyhow!("sync server offline")) }
+            },
+        )
+        .expect("sync failure stays best-effort");
+        assert_eq!(synced.load(Ordering::SeqCst), 1, "sync attempted");
     }
 
     #[test]
@@ -3220,6 +4156,153 @@ mod tests {
         );
     }
 
+    fn host_profile_dir(name: &str) -> String {
+        if cfg!(windows) {
+            format!("C:/profiles/{name}")
+        } else {
+            format!("/profiles/{name}")
+        }
+    }
+
+    /// THE-3830: an entry repeated across `[[agents]]` and `[[tools]]` (or two
+    /// names that sanitize to one sprite dir) used to run a mkdir exec and a
+    /// credential write per entry for the identical profile.
+    #[test]
+    fn configured_claude_profile_uploads_dedupe_shared_sprite_profiles() {
+        let sonnet = host_profile_dir("sonnet");
+        let opus = host_profile_dir("opus");
+        let codex = host_profile_dir("codex");
+        let cfg = toml::from_str::<thegn_core::config::Config>(&format!(
+            r#"
+[[agents]]
+name = "pipeline-sonnet"
+command = "claude"
+env = {{ CLAUDE_CONFIG_DIR = "{sonnet}" }}
+
+[[agents]]
+name = "pipeline opus"
+command = "claude"
+env = {{ CLAUDE_CONFIG_DIR = "{opus}" }}
+
+[[agents]]
+name = "pipeline_opus"
+command = "claude"
+env = {{ CLAUDE_CONFIG_DIR = "{opus}" }}
+
+[[agents]]
+name = "pipeline-codex"
+command = "codex"
+env = {{ CLAUDE_CONFIG_DIR = "{codex}" }}
+
+[[agents]]
+name = "pipeline-relative"
+command = "claude"
+env = {{ CLAUDE_CONFIG_DIR = "relative/dir" }}
+
+[[tools]]
+name = "pipeline-sonnet"
+command = "claude"
+env = {{ CLAUDE_CONFIG_DIR = "{sonnet}" }}
+"#
+        ))
+        .unwrap();
+        let selected = vec!["claude".to_string(), "codex".to_string()];
+
+        let (uploads, failures) = configured_claude_profile_uploads(&cfg, &selected, "/home/nix");
+
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(
+            uploads,
+            vec![
+                ClaudeProfileUpload {
+                    local: sonnet.into(),
+                    remote: "/home/nix/.claude-profiles/pipeline-sonnet".into(),
+                },
+                ClaudeProfileUpload {
+                    local: opus.into(),
+                    remote: "/home/nix/.claude-profiles/pipeline_opus".into(),
+                },
+            ]
+        );
+    }
+
+    /// Distinct agent names sharing one host profile keep distinct sprite dirs:
+    /// each pane's `CLAUDE_CONFIG_DIR` is derived from its own agent name.
+    #[test]
+    fn configured_claude_profile_uploads_keep_each_named_sprite_dir() {
+        let shared = host_profile_dir("shared");
+        let cfg = toml::from_str::<thegn_core::config::Config>(&format!(
+            r#"
+[[agents]]
+name = "pipeline-a"
+command = "claude"
+env = {{ CLAUDE_CONFIG_DIR = "{shared}" }}
+
+[[agents]]
+name = "pipeline-b"
+command = "claude"
+env = {{ CLAUDE_CONFIG_DIR = "{shared}" }}
+"#
+        ))
+        .unwrap();
+
+        let (uploads, failures) =
+            configured_claude_profile_uploads(&cfg, &["claude".to_string()], "/home/nix");
+        assert!(failures.is_empty(), "{failures:?}");
+        let remotes: Vec<_> = uploads.iter().map(|u| u.remote.as_str()).collect();
+        assert_eq!(
+            remotes,
+            [
+                "/home/nix/.claude-profiles/pipeline-a",
+                "/home/nix/.claude-profiles/pipeline-b"
+            ]
+        );
+        assert!(
+            uploads
+                .iter()
+                .all(|u| u.local == std::path::Path::new(&shared))
+        );
+        let (uploads, failures) =
+            configured_claude_profile_uploads(&cfg, &["codex".to_string()], "/home/nix");
+        assert!(uploads.is_empty());
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    /// THE-3830: names that sanitize to one sprite dir but name different host
+    /// profiles cannot share one remote directory; the conflict must be
+    /// reported instead of silently dropping the second source.
+    #[test]
+    fn configured_claude_profile_uploads_report_conflicting_sources() {
+        let work = host_profile_dir("work");
+        let personal = host_profile_dir("personal");
+        let cfg = toml::from_str::<thegn_core::config::Config>(&format!(
+            r#"
+[[agents]]
+name = "pipeline opus"
+command = "claude"
+env = {{ CLAUDE_CONFIG_DIR = "{work}" }}
+
+[[agents]]
+name = "pipeline_opus"
+command = "claude"
+env = {{ CLAUDE_CONFIG_DIR = "{personal}" }}
+"#
+        ))
+        .unwrap();
+
+        let (uploads, failures) =
+            configured_claude_profile_uploads(&cfg, &["claude".to_string()], "/home/nix");
+        assert!(
+            uploads.is_empty(),
+            "conflicting upload must not pick a source: {uploads:?}"
+        );
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        let failure = &failures[0];
+        assert!(failure.contains("/home/nix/.claude-profiles/pipeline_opus"));
+        assert!(failure.contains(work.as_str()));
+        assert!(failure.contains(personal.as_str()));
+    }
+
     #[test]
     fn agent_configs_step_fails_naming_each_unpublished_account() {
         let failures = [
@@ -3264,22 +4347,22 @@ mod tests {
                 provider_id: "claude".to_string(),
                 dest_root: "/home/.thegn/accounts/claude/acct1".to_string(),
                 stage_root: "/stage/acct1".to_string(),
-                files: Vec::new(),
-                read_failure: None,
+                source_dir: std::path::PathBuf::new(),
+                is_claude: false,
             },
             AccountUpload {
                 provider_id: "codex".to_string(),
                 dest_root: "/home/.thegn/accounts/codex/work".to_string(),
                 stage_root: "/stage/work".to_string(),
-                files: Vec::new(),
-                read_failure: None,
+                source_dir: std::path::PathBuf::new(),
+                is_claude: false,
             },
             AccountUpload {
                 provider_id: "pi".to_string(),
                 dest_root: "/home/.thegn/accounts/pi/partial".to_string(),
                 stage_root: "/stage/partial".to_string(),
-                files: Vec::new(),
-                read_failure: None,
+                source_dir: std::path::PathBuf::new(),
+                is_claude: false,
             },
         ];
         let failures =
@@ -3295,6 +4378,500 @@ mod tests {
         assert!(step_error.to_string().contains("claude/acct1"));
         assert!(step_error.to_string().contains("codex/work"));
     }
+
+    #[test]
+    fn account_home_read_refuses_past_the_byte_cap() {
+        // THE-3826: an oversized account tree must be refused instead of
+        // buffered whole before any write.
+        let dir = tempfile::tempdir().unwrap();
+        let mut walked = Vec::new();
+        for i in 0..4 {
+            let path = dir.path().join(format!("f{i}"));
+            std::fs::write(&path, vec![b'x'; 1000]).unwrap();
+            walked.push((path, format!("f{i}"), false));
+        }
+        let error = read_account_files(
+            walked.clone(),
+            false,
+            2500,
+            ACCOUNT_HOME_MAX_FILES,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("upload cap"), "{error}");
+        let files = read_account_files(
+            walked,
+            false,
+            4000,
+            ACCOUNT_HOME_MAX_FILES,
+            None,
+        )
+        .unwrap();
+        assert_eq!(files.len(), 4);
+        assert_eq!(files.iter().map(|f| f.1.len()).sum::<usize>(), 4000);
+    }
+
+    #[test]
+    fn account_home_read_skips_vanished_files_and_strips_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        std::fs::write(&settings, br#"{"hooks":{"Stop":[]},"model":"x"}"#).unwrap();
+        let walked = vec![
+            (dir.path().join("gone"), "gone".to_string(), false),
+            (settings, "settings.json".to_string(), false),
+        ];
+        let files = read_account_files(
+            walked,
+            true,
+            ACCOUNT_HOME_MAX_BYTES,
+            ACCOUNT_HOME_MAX_FILES,
+            None,
+        )
+        .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, "settings.json");
+        let v: serde_json::Value = serde_json::from_slice(&files[0].1).unwrap();
+        assert!(v.get("hooks").is_none(), "{v}");
+    }
+
+    #[test]
+    fn account_home_packs_into_one_archive_for_a_large_tree() {
+        // THE-3826: thousands of small account files ship as one archive
+        // (one write + one exec), not one round-trip per file.
+        let files: Vec<PackEntry> = (0..3000)
+            .map(|i| {
+                (
+                    format!("projects/p{i}/settings.json"),
+                    b"{}".to_vec(),
+                    false,
+                )
+            })
+            .collect();
+        let (archives, leftover) = pack_batches(&files, AGENT_CONFIG_ARCHIVE_CAP);
+        assert!(leftover.is_empty());
+        assert_eq!(archives.len(), 1);
+        assert_eq!(archives[0].members.len(), 3000);
+    }
+
+    #[test]
+    fn account_home_read_refuses_a_file_over_the_remaining_allowance() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("small");
+        let big = dir.path().join("big");
+        let after = dir.path().join("after");
+        std::fs::write(&small, vec![b'a'; 40]).unwrap();
+        std::fs::write(&big, vec![b'b'; 4096]).unwrap();
+        std::fs::write(&after, b"z").unwrap();
+        let walked = vec![
+            (small, "small".to_string(), false),
+            (big, "big".to_string(), false),
+            (after, "after".to_string(), false),
+        ];
+        let error = read_account_files(walked, false, 100, ACCOUNT_HOME_MAX_FILES, None)
+            .unwrap_err();
+        assert!(error.contains("upload cap"), "{error}");
+    }
+
+    #[test]
+    fn account_home_read_caps_retained_bytes_after_hook_stripping() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        let mut compact = String::from(r#"{"hooks":{"Stop":[]}"#);
+        for i in 0..20 {
+            compact.push_str(&format!(r#","k{i}":{i}"#));
+        }
+        compact.push('}');
+        std::fs::write(&settings, compact.as_bytes()).unwrap();
+        let stripped = strip_sandbox_hooks(".claude/settings.json", compact.as_bytes().to_vec());
+        assert!(
+            stripped.len() > compact.len(),
+            "pretty output expands compact JSON"
+        );
+        let cap = compact.len() as u64 + (stripped.len() - compact.len()) as u64 / 2;
+        assert!(cap >= compact.len() as u64 && cap < stripped.len() as u64);
+        let walked = vec![(settings, "settings.json".to_string(), false)];
+        let error = read_account_files(walked, true, cap, ACCOUNT_HOME_MAX_FILES, None)
+            .unwrap_err();
+        assert!(error.contains("upload cap"), "{error}");
+    }
+
+    #[test]
+    fn account_home_preparation_refuses_too_many_empty_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..9 {
+            std::fs::write(dir.path().join(format!("empty{i}")), b"").unwrap();
+        }
+        let limit = 8;
+        let (walked, failure) = walk_agent_config_files(dir.path(), false, None, limit);
+        assert_eq!(walked.len(), limit);
+        assert!(failure.unwrap().contains("file upload cap"));
+        let walked: Vec<_> = (0..9)
+            .map(|i| {
+                (
+                    dir.path().join(format!("empty{i}")),
+                    format!("empty{i}"),
+                    false,
+                )
+            })
+            .collect();
+        let error = read_account_files(
+            walked,
+            false,
+            ACCOUNT_HOME_MAX_BYTES,
+            limit,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("file upload cap"), "{error}");
+    }
+
+    #[test]
+    fn account_walk_and_read_stop_when_the_budget_expires() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("settings.json"), b"{}").unwrap();
+        let expired = Some(std::time::Instant::now());
+        let (walked, failure) =
+            walk_agent_config_files(dir.path(), false, expired, ACCOUNT_HOME_MAX_FILES);
+        assert!(walked.is_empty());
+        assert!(failure.unwrap().contains("budget"));
+        let walked = vec![(
+            dir.path().join("settings.json"),
+            "settings.json".to_string(),
+            false,
+        )];
+        let error = read_account_files(
+            walked,
+            false,
+            ACCOUNT_HOME_MAX_BYTES,
+            ACCOUNT_HOME_MAX_FILES,
+            expired,
+        )
+        .unwrap_err();
+        assert!(error.contains("budget"), "{error}");
+        let files = vec![("settings.json".to_string(), b"{}".to_vec(), false)];
+        let (archives, _leftover, cancelled) =
+            pack_batches_with_deadline(&files, AGENT_CONFIG_ARCHIVE_CAP, expired);
+        assert!(cancelled);
+        assert!(archives.is_empty());
+    }
+
+    struct MockState {
+        events: Vec<String>,
+        archive_writes: usize,
+        file_writes: usize,
+        publish_count: usize,
+        cleanup_scripts: Vec<String>,
+        active_file_writes: usize,
+        max_active_file_writes: usize,
+        fail_extract: bool,
+        fail_file_write_at: Option<usize>,
+        minted_stages: usize,
+    }
+
+    struct MockTransport {
+        state: std::sync::Mutex<MockState>,
+    }
+
+    impl MockTransport {
+        fn new() -> Self {
+            Self {
+                state: std::sync::Mutex::new(MockState {
+                    events: Vec::new(),
+                    archive_writes: 0,
+                    file_writes: 0,
+                    publish_count: 0,
+                    cleanup_scripts: Vec::new(),
+                    active_file_writes: 0,
+                    max_active_file_writes: 0,
+                    fail_extract: false,
+                    fail_file_write_at: None,
+                    minted_stages: 0,
+                }),
+            }
+        }
+
+        fn write_file<'a>(
+            &'a self,
+            path: &'a str,
+            _data: &'a [u8],
+        ) -> BoxFuture<'a, anyhow::Result<()>> {
+            Box::pin(async move {
+                let should_fail = {
+                    let mut st = self.state.lock().unwrap();
+                    st.file_writes += 1;
+                    let ordinal = st.file_writes;
+                    st.active_file_writes += 1;
+                    st.max_active_file_writes =
+                        st.max_active_file_writes.max(st.active_file_writes);
+                    st.events.push(format!("file:{path}"));
+                    st.fail_file_write_at == Some(ordinal)
+                };
+                tokio::task::yield_now().await;
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.active_file_writes -= 1;
+                }
+                if should_fail {
+                    return Err(anyhow::anyhow!("refusing mock file write {path}"));
+                }
+                Ok(())
+            })
+        }
+    }
+
+    impl UploadTransport for MockTransport {
+        fn run_exec<'a>(
+            &'a self,
+            argv: &'a [String],
+        ) -> BoxFuture<'a, anyhow::Result<(i32, String)>> {
+            Box::pin(async move {
+                let script = argv.get(2).map(String::as_str).unwrap_or("");
+                let mut st = self.state.lock().unwrap();
+                if script.contains("mktemp -d") {
+                    st.minted_stages += 1;
+                    let stage = format!("/tmp/tg-agent-configs.mock-{}", st.minted_stages);
+                    st.events.push(format!("mktemp:{stage}"));
+                    return Ok((0, format!("{stage}\n")));
+                }
+                if script.contains("tar -xzf") {
+                    if st.fail_extract {
+                        st.events.push("extract-failed".to_string());
+                        return Err(anyhow::anyhow!("extract connection refused"));
+                    }
+                    st.events.push("extract".to_string());
+                    return Ok((0, String::new()));
+                }
+                if script.contains("restore()") {
+                    st.publish_count += 1;
+                    st.events.push("publish".to_string());
+                    return Ok((0, String::new()));
+                }
+                if script.starts_with("exec 2>&1; rm -rf --") || script.starts_with("rm -rf --") {
+                    st.cleanup_scripts.push(script.to_string());
+                    return Ok((0, String::new()));
+                }
+                st.events.push(format!("exec:{script}"));
+                Ok((0, String::new()))
+            })
+        }
+
+        fn write<'a>(
+            &'a self,
+            path: &'a str,
+            data: &'a [u8],
+        ) -> BoxFuture<'a, anyhow::Result<()>> {
+            Box::pin(async move {
+                let mut st = self.state.lock().unwrap();
+                st.archive_writes += 1;
+                st.events.push(format!("archive:{path}:{}", data.len()));
+                Ok(())
+            })
+        }
+
+        fn write_exec<'a>(
+            &'a self,
+            path: &'a str,
+            data: &'a [u8],
+        ) -> BoxFuture<'a, anyhow::Result<()>> {
+            self.write_file(path, data)
+        }
+
+        fn write_private<'a>(
+            &'a self,
+            path: &'a str,
+            data: &'a [u8],
+        ) -> BoxFuture<'a, anyhow::Result<()>> {
+            self.write_file(path, data)
+        }
+    }
+
+    fn upload_fixture(provider: &str, account: &str, source: &Path) -> AccountUpload {
+        AccountUpload {
+            provider_id: provider.to_string(),
+            dest_root: format!("/sandbox/.thegn/accounts/{provider}/{account}"),
+            stage_root: format!("/sandbox/.thegn/accounts/{provider}/.{account}.thegn-stage-test"),
+            source_dir: source.to_path_buf(),
+            is_claude: false,
+        }
+    }
+
+    #[test]
+    fn account_upload_archives_large_tree_per_account_before_publishing() {
+        let first = tempfile::tempdir().unwrap();
+        for i in 0..1200 {
+            std::fs::write(first.path().join(format!("f{i}.json")), b"{}").unwrap();
+        }
+        let second = tempfile::tempdir().unwrap();
+        std::fs::write(second.path().join("settings.json"), b"{}").unwrap();
+        let uploads = vec![
+            upload_fixture("claude", "acct1", first.path()),
+            upload_fixture("codex", "work", second.path()),
+        ];
+        let transport = MockTransport::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut written = vec![0; uploads.len()];
+        let failures = block_on_provider(|| async {
+            Ok::<Vec<String>, anyhow::Error>(
+                upload_account_homes(&transport, &uploads, &mut written, deadline).await,
+            )
+        })
+        .unwrap();
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(written, vec![1200, 1]);
+        let st = transport.state.lock().unwrap();
+        assert_eq!(st.archive_writes, 2, "one archive upload per account");
+        assert_eq!(st.file_writes, 0, "archive success writes no per-file");
+        assert_eq!(st.publish_count, 2);
+        let archives: Vec<usize> = st
+            .events
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| event.starts_with("archive:"))
+            .map(|(index, _)| index)
+            .collect();
+        let publishes: Vec<usize> = st
+            .events
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| event.as_str() == "publish")
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(archives.len(), 2);
+        assert_eq!(publishes.len(), 2);
+        assert!(archives[0] < publishes[0], "prepare before publish (first)");
+        assert!(publishes[0] < archives[1], "one account at a time");
+        assert!(archives[1] < publishes[1], "prepare before publish (second)");
+    }
+
+    #[test]
+    fn account_upload_falls_back_in_bounded_chunks_then_publishes() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..10 {
+            std::fs::write(dir.path().join(format!("f{i}")), b"x").unwrap();
+        }
+        let uploads = vec![upload_fixture("claude", "acct1", dir.path())];
+        let transport = MockTransport::new();
+        transport.state.lock().unwrap().fail_extract = true;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut written = vec![0];
+        let failures = block_on_provider(|| async {
+            Ok::<Vec<String>, anyhow::Error>(
+                upload_account_homes(&transport, &uploads, &mut written, deadline).await,
+            )
+        })
+        .unwrap();
+        assert!(failures.is_empty(), "{failures:?}");
+        let st = transport.state.lock().unwrap();
+        assert_eq!(st.archive_writes, 1);
+        assert_eq!(st.file_writes, 10);
+        assert_eq!(
+            st.max_active_file_writes,
+            UPLOAD_CONCURRENCY.min(10),
+            "fallback writes run concurrently but bounded"
+        );
+        assert_eq!(st.publish_count, 1);
+        let last_file = st
+            .events
+            .iter()
+            .rposition(|event| event.starts_with("file:"))
+            .unwrap();
+        let publish = st
+            .events
+            .iter()
+            .position(|event| event.as_str() == "publish")
+            .unwrap();
+        assert!(last_file < publish, "publish only after every member succeeds");
+    }
+
+    #[test]
+    fn account_upload_failed_fallback_discards_stage_without_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..10 {
+            std::fs::write(dir.path().join(format!("f{i}")), b"x").unwrap();
+        }
+        let uploads = vec![upload_fixture("claude", "acct1", dir.path())];
+        let transport = MockTransport::new();
+        {
+            let mut st = transport.state.lock().unwrap();
+            st.fail_extract = true;
+            st.fail_file_write_at = Some(3);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut written = vec![0];
+        let failures = block_on_provider(|| async {
+            Ok::<Vec<String>, anyhow::Error>(
+                upload_account_homes(&transport, &uploads, &mut written, deadline).await,
+            )
+        })
+        .unwrap();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].contains("claude/acct1"), "{failures:?}");
+        assert!(failures[0].contains("write"), "{failures:?}");
+        let st = transport.state.lock().unwrap();
+        assert_eq!(st.publish_count, 0, "prior sandbox generation preserved");
+        assert_eq!(st.archive_writes, 1);
+        assert_eq!(
+            st.file_writes, UPLOAD_CONCURRENCY,
+            "stops after the failed first chunk"
+        );
+        assert!(
+            st.cleanup_scripts
+                .iter()
+                .any(|script| script.contains(uploads[0].stage_root.as_str())),
+            "stage discard script ran: {:?}",
+            st.cleanup_scripts
+        );
+    }
+
+    #[test]
+    fn expired_deadline_skips_account_preparation_and_walks() {
+        let first = tempfile::tempdir().unwrap();
+        std::fs::write(first.path().join("settings.json"), b"{}").unwrap();
+        let missing = first.path().join("does-not-exist");
+        let uploads = vec![
+            upload_fixture("claude", "acct1", first.path()),
+            upload_fixture("codex", "work", &missing),
+        ];
+        let transport = MockTransport::new();
+        let deadline = std::time::Instant::now();
+        let mut written = vec![0; uploads.len()];
+        let failures = block_on_provider(|| async {
+            Ok::<Vec<String>, anyhow::Error>(
+                upload_account_homes(&transport, &uploads, &mut written, deadline).await,
+            )
+        })
+        .unwrap();
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        assert!(
+            failures.iter().all(|failure| failure.contains("budget")),
+            "{failures:?}"
+        );
+        let st = transport.state.lock().unwrap();
+        assert!(st.events.is_empty(), "{:?}", st.events);
+        assert_eq!(st.archive_writes, 0);
+        assert_eq!(st.publish_count, 0);
+    }
+
+    #[test]
+    fn ship_archive_cleans_its_stage_after_extraction_transport_failure() {
+        let transport = MockTransport::new();
+        transport.state.lock().unwrap().fail_extract = true;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let result = block_on_provider(|| async {
+            ship_archive(&transport, "/sandbox/home/.claude", b"archive", deadline).await
+        });
+        assert!(result.is_err());
+        let st = transport.state.lock().unwrap();
+        assert_eq!(st.archive_writes, 1);
+        assert!(
+            st.cleanup_scripts
+                .iter()
+                .any(|script| script.contains("/tmp/tg-agent-configs.mock-1")),
+            "temporary archive stage cleaned: {:?}",
+            st.cleanup_scripts
+        );
+    }
+
 
     #[test]
     fn account_file_vanished_only_ignores_not_found() {
@@ -3710,6 +5287,57 @@ mod tests {
         }
         assert!(rel_is_confined(".claude/..hidden/x"));
         assert_eq!(tar.finish().len(), 2 * TAR_BLOCK);
+    }
+
+    #[test]
+    fn phase2_preparation_stops_when_budget_is_expired() {
+        let home = tempfile::tempdir().unwrap();
+        for i in 0..5 {
+            touch(home.path(), &format!(".claude/skills/s{i}/SKILL.md"));
+        }
+        let sources = vec![("claude".to_string(), LoginSource::Live)];
+        let none = std::collections::HashSet::new();
+        let host_home = home.path().to_string_lossy().into_owned();
+
+        // A budget that has already run out: nothing is read, no hash exists
+        // to publish as a complete-set marker.
+        let expired = std::time::Instant::now();
+        let (uploads, hash, incomplete) =
+            prepare_phase2(&sources, &host_home, &none, expired, &mut |_| {});
+        assert!(incomplete);
+        assert!(uploads.is_empty(), "stopped before the tree");
+        assert!(hash.is_empty());
+        let (uploads, hash, incomplete) =
+            prepare_phase2_bounded(&sources, &host_home, &none, expired);
+        assert!(incomplete && uploads.is_empty() && hash.is_empty());
+
+        // A live budget prepares the whole tree and hashes it.
+        let live = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let (uploads, hash, incomplete) =
+            prepare_phase2(&sources, &host_home, &none, live, &mut |_| {});
+        assert!(!incomplete);
+        assert_eq!(uploads.len(), 5);
+        assert_eq!(hash.len(), 64);
+    }
+
+    #[test]
+    fn expired_budget_stops_collect_hash_and_pack() {
+        let root = tempfile::tempdir().unwrap();
+        touch(root.path(), "skills/x/SKILL.md");
+        let expired = std::time::Instant::now();
+        let (files, _, incomplete) =
+            collect_allowed_agent_files_until("claude", root.path(), Some(expired));
+        assert!(incomplete && files.is_empty());
+
+        let entries: Vec<PackEntry> = vec![
+            (".claude/a".into(), b"1".to_vec(), false),
+            (".claude/b".into(), b"2".to_vec(), false),
+        ];
+        assert!(content_hash_until(&entries, Some(expired)).is_none());
+        let (archives, leftover, incomplete) =
+            pack_batches_until(&entries, AGENT_CONFIG_ARCHIVE_CAP, Some(expired));
+        assert!(incomplete && archives.is_empty());
+        assert_eq!(leftover, vec![0, 1]);
     }
 
     #[test]

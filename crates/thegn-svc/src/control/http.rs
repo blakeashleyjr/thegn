@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use thegn_core::control::{
     Scope, ScopeSet, TokenKind, Verb, required_attach_scope, required_scope,
 };
-use thegn_core::control_audit::{AuditOutcome, AuditRecord, is_audited};
+use thegn_core::control_audit::{AuditOutcome, AuditRecord, bounded_target, is_audited};
 use thegn_core::control_wire::{EventFrame, FeedFilter, Hello, PROTO_VERSION, PairingState};
 use thegn_core::lead_confine::RequestShape;
 use thegn_core::store::ControlStore;
@@ -44,14 +44,8 @@ use super::{
 };
 use crate::ipc::{IpcConnectInfo, PeerIdentity};
 
-pub(super) const MAX_AUDIT_RESOURCE_BYTES: usize = 256;
-
 fn audit_resource(target: &str) -> &str {
-    let mut end = target.len().min(MAX_AUDIT_RESOURCE_BYTES);
-    while !target.is_char_boundary(end) {
-        end -= 1;
-    }
-    &target[..end]
+    bounded_target(target)
 }
 
 #[cfg(test)]
@@ -859,6 +853,33 @@ pub(super) async fn authed_shaped(
     .await
 }
 
+/// `authed_shaped` for a verb whose handler demands one scope more than its
+/// `required_scope` row (`workers.approve`: a write capability only an
+/// admin may use). The catalog scope and the device-policy and Lead gates
+/// keep their original order; `also` is enforced after them and before the
+/// `ok` audit, so an operator-scope refusal is audited as `no_scope` without
+/// replacing a policy or confinement refusal.
+#[allow(clippy::result_large_err)]
+pub(super) async fn authed_shaped_also(
+    state: &ControlState,
+    headers: &HeaderMap,
+    verb: Verb,
+    also: Scope,
+    target: &str,
+    shape: &RequestShape<'_>,
+) -> Result<AuthCtx, Response> {
+    authed_with(
+        state,
+        headers,
+        verb,
+        &[required_scope(verb), also],
+        target,
+        false,
+        shape,
+    )
+    .await
+}
+
 /// [`authed_target`] for a WebSocket upgrade: additionally accepts a
 /// single-use ticket (`auth.ws_ticket`) offered in `Sec-WebSocket-Protocol`
 /// when no bearer header is present — the only credential a browser can attach
@@ -950,31 +971,39 @@ async fn close_revoked(socket: &mut WebSocket) {
 /// ticket was offered; `Some(Err)` when one was offered and refused (unknown,
 /// already used, expired, or its minting token has since been revoked). The
 /// ticket is consumed by this call whatever happens next.
-fn ws_ticket_auth(state: &ControlState, headers: &HeaderMap) -> Option<Result<AuthCtx, ()>> {
+///
+/// Ticket-table and control-store work runs on the blocking pool: redemption
+/// takes a std mutex and token-backed tickets query SQLite, neither of which
+/// may stall an async worker.
+async fn ws_ticket_auth(state: &ControlState, headers: &HeaderMap) -> Option<Result<AuthCtx, ()>> {
     let offered = headers
         .headers
         .get_all(header::SEC_WEBSOCKET_PROTOCOL)
         .iter()
         .filter_map(|v| v.to_str().ok());
-    let ticket = super::ws_ticket::ticket_from_subprotocols(offered)?;
+    let ticket = super::ws_ticket::ticket_from_subprotocols(offered)?.to_string();
     let now = now_ms();
-    let Some(grant) = state
-        .api
-        .ws_tickets()
-        .and_then(|tickets| tickets.redeem(ticket, now).ok())
-    else {
-        return Some(Err(()));
-    };
-    if grant.token_backed {
-        let store = state.store.lock().expect("control store lock");
-        if !matches!(
-            store.pairing_for_auth(&grant.ctx.pairing_id, now),
-            Ok(Some(_))
-        ) {
-            return Some(Err(()));
+    let api = Arc::clone(&state.api);
+    let store = Arc::clone(&state.store);
+    let redeemed = tokio::task::spawn_blocking(move || {
+        let tickets = api.ws_tickets()?;
+        let grant = tickets.redeem(&ticket, now).ok()?;
+        if grant.token_backed {
+            let store = store.lock().expect("control store lock");
+            if !matches!(
+                store.pairing_for_auth(&grant.ctx.pairing_id, now),
+                Ok(Some(_))
+            ) {
+                return None;
+            }
         }
-    }
-    Some(Ok(grant.ctx))
+        Some(grant.ctx)
+    })
+    .await;
+    Some(match redeemed {
+        Ok(Some(ctx)) => Ok(ctx),
+        Ok(None) | Err(_) => Err(()),
+    })
 }
 
 /// Authenticate the caller of `verb` without deciding its scope: the
@@ -992,7 +1021,7 @@ pub(super) async fn authenticate(
     let audit_target = audit_resource(target);
     let token = bearer(headers);
     let ticket_ctx = if allow_ticket && token.is_none() {
-        ws_ticket_auth(state, headers)
+        ws_ticket_auth(state, headers).await
     } else {
         None
     };
@@ -1052,39 +1081,50 @@ pub(super) async fn authenticate(
             move || -> Result<Result<AuthCtx, auth::AuthFailure>, ()> {
                 let store = store.lock().map_err(|_| ())?;
                 let now = now_ms();
-                Ok(auth::verify_detailed(&*store, &token, now).and_then(|ctx| {
-                    let ctx = ctx.on_listener(lead_listener);
-                    if ctx.lead_confined && lead_token_ttl_secs > 0 {
-                        auth::slide_lead_expiry(&*store, &ctx, now, lead_token_ttl_secs);
-                    }
-                    if ctx.device.is_some()
-                        && !auth::device_token_within_hard_cap(
-                            &*store,
-                            &ctx,
-                            now,
-                            device_token_max_secs,
-                        )
-                    {
-                        return Err(auth::AuthFailure::Invalid);
-                    }
-                    // A peer-mismatched device request is refused below; it
-                    // must not move the expiry first (a copied bearer would
-                    // otherwise keep the phone's token alive).
-                    if let Some(device) = &ctx.device
-                        && device_token_idle_secs > 0
-                        && device_token_max_secs > 0
-                        && device_peer_matches(device, peer.as_ref())
-                    {
-                        auth::slide_device_expiry(
-                            &*store,
-                            &ctx,
-                            now,
-                            device_token_idle_secs,
-                            device_token_max_secs,
-                        );
-                    }
-                    Ok(ctx)
-                }))
+                // One row read serves verification, the hard cap and both
+                // slides: the store stays locked for this whole closure.
+                Ok(
+                    auth::verify_detailed_with_lifetime(&*store, &token, now).and_then(
+                        |(ctx, lifetime)| {
+                            let ctx = ctx.on_listener(lead_listener);
+                            if ctx.lead_confined && lead_token_ttl_secs > 0 {
+                                auth::slide_lead_expiry_from(
+                                    &*store,
+                                    &ctx,
+                                    lifetime,
+                                    now,
+                                    lead_token_ttl_secs,
+                                );
+                            }
+                            if !auth::within_device_hard_cap(
+                                ctx.device.is_some(),
+                                lifetime.created_at,
+                                now,
+                                device_token_max_secs,
+                            ) {
+                                return Err(auth::AuthFailure::Invalid);
+                            }
+                            // A peer-mismatched device request is refused below; it
+                            // must not move the expiry first (a copied bearer would
+                            // otherwise keep the phone's token alive).
+                            if let Some(device) = &ctx.device
+                                && device_token_idle_secs > 0
+                                && device_token_max_secs > 0
+                                && device_peer_matches(device, peer.as_ref())
+                            {
+                                auth::slide_device_expiry_from(
+                                    &*store,
+                                    &ctx,
+                                    lifetime,
+                                    now,
+                                    device_token_idle_secs,
+                                    device_token_max_secs,
+                                );
+                            }
+                            Ok(ctx)
+                        },
+                    ),
+                )
             },
         )
         .await;
@@ -1162,11 +1202,15 @@ async fn authed_with(
 ) -> Result<AuthCtx, Response> {
     let audit_target = audit_resource(target);
     let ctx = authenticate(state, headers, verb, target, allow_ticket).await?;
-    for need in needs {
-        if let Err(error) = ctx.require(*need) {
-            audit(&ctx, verb, audit_target, AuditOutcome::NoScope);
-            return Err(error.into_response());
-        }
+    // `needs` is positional: the first entry is the verb's catalog (or
+    // caller-decided) scope, enforced here; any later entries are additional
+    // operator scopes enforced after the device-policy and Lead gates below,
+    // so those refusals keep precedence.
+    if let Some((first, _)) = needs.split_first()
+        && let Err(error) = ctx.require(*first)
+    {
+        audit(&ctx, verb, audit_target, AuditOutcome::NoScope);
+        return Err(error.into_response());
     }
     // THE-111: the semantic session model carries pane content, so it needs a
     // real read (or write/admin) grant; the read that git and exec scopes
@@ -1208,6 +1252,14 @@ async fn authed_with(
         ));
     }
     lead_gate(&ctx, verb, audit_target, shape)?;
+    if let Some((_, extra)) = needs.split_first() {
+        for need in extra {
+            if let Err(error) = ctx.require(*need) {
+                audit(&ctx, verb, audit_target, AuditOutcome::NoScope);
+                return Err(error.into_response());
+            }
+        }
+    }
     // A mutating call that authorized: record its attribution. (The action's
     // own errors surface in the handler's response; this record proves who was
     // allowed to invoke what, against which resource.)
@@ -1220,7 +1272,7 @@ async fn authed_with(
 }
 
 fn device_target_verb(verb: Verb) -> bool {
-    matches!(verb, Verb::Snapshot | Verb::Wait | Verb::SendInput)
+    matches!(verb, Verb::Snapshot | Verb::Wait | Verb::SendInput | Verb::ApprovalsAnswer)
 }
 
 fn device_refusal(
@@ -1351,7 +1403,7 @@ pub(super) fn bad_request(message: &str) -> Response {
 }
 
 /// Emit one audit record for an authenticated caller.
-fn audit(ctx: &AuthCtx, verb: Verb, target: &str, outcome: AuditOutcome) {
+pub(super) fn audit(ctx: &AuthCtx, verb: Verb, target: &str, outcome: AuditOutcome) {
     emit_audit(&ctx.pairing_id, &ctx.label, verb, target, outcome);
 }
 
@@ -1361,6 +1413,11 @@ fn audit(ctx: &AuthCtx, verb: Verb, target: &str, outcome: AuditOutcome) {
 /// the transports use.
 pub fn audit_lead_refusal(pairing_id: &str, label: &str, verb: Verb, target: &str) {
     emit_audit(pairing_id, label, verb, target, AuditOutcome::LeadConfined);
+}
+
+/// Audit a device-policy refusal decided by a handler after authentication.
+pub fn audit_device_refusal(pairing_id: &str, label: &str, verb: Verb, target: &str) {
+    emit_audit(pairing_id, label, verb, target, AuditOutcome::DevicePolicy);
 }
 
 /// Audit a Lead-confined call the daemon allowed after its own check (a
@@ -1494,6 +1551,17 @@ The code is read from this page's URL and is never sent anywhere but the pairing
   var code = frag("t");
   var go = document.getElementById("go");
   if (!code) { document.getElementById("nocode").hidden = false; go.disabled = true; return; }
+  // When this server also serves the browser client, hand the unspent code to
+  // it (same origin, fragment only) instead of redeeming here. No bundle (or
+  // `&manual=1`) leaves the manual token page below.
+  if (!frag("manual")) {
+    fetch("/", { method: "HEAD", cache: "no-store" }).then(function (r) {
+      var type = r.headers.get("content-type") || "";
+      if (r.ok && type.indexOf("text/html") === 0) {
+        location.replace("/#pair=" + encodeURIComponent(code));
+      }
+    }).catch(function () {});
+  }
   go.addEventListener("click", function () {
     go.disabled = true;
     document.getElementById("failed").hidden = true;
@@ -1677,6 +1745,25 @@ fn expiry_ms(now: i64, ttl_secs: Option<i64>) -> i64 {
     now.saturating_add(ttl_ms)
 }
 
+/// Run one control-store operation on the blocking pool. Pairing handlers
+/// share the std mutex and SQLite store with bearer auth; the lock and query
+/// must not stall an async worker.
+async fn with_store<T, F>(
+    store: &Arc<Mutex<dyn ControlStore + Send>>,
+    f: F,
+) -> Result<T, tokio::task::JoinError>
+where
+    T: Send + 'static,
+    F: FnOnce(&dyn ControlStore) -> T + Send + 'static,
+{
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || {
+        let store = store.lock().expect("control store lock");
+        f(&*store)
+    })
+    .await
+}
+
 pub(super) async fn issue_pairing(
     State(state): State<ControlState>,
     headers: HeaderMap,
@@ -1694,9 +1781,13 @@ pub(super) async fn issue_pairing(
         Some(expiry_ms(now, body.ttl_secs)),
         now,
     );
-    let put = {
-        let store = state.store.lock().expect("control store lock");
-        store.put_pairing(&minted.row)
+    let row = minted.row.clone();
+    let put = match with_store(&state.store, move |store| store.put_pairing(&row)).await {
+        Ok(put) => put,
+        Err(join) => {
+            return ControlError::Internal(anyhow::anyhow!("pairing issue task failed: {join}"))
+                .into_response();
+        }
     };
     match put {
         Ok(()) => axum::Json(json!({
@@ -1717,9 +1808,12 @@ pub(super) async fn list_pairings(
     if let Err(r) = authed(&state, &headers, Verb::ListPairings).await {
         return r;
     }
-    let rows = {
-        let store = state.store.lock().expect("control store lock");
-        store.pairings()
+    let rows = match with_store(&state.store, |store| store.pairings()).await {
+        Ok(rows) => rows,
+        Err(join) => {
+            return ControlError::Internal(anyhow::anyhow!("pairing list task failed: {join}"))
+                .into_response();
+        }
     };
     match rows {
         Ok(rows) => {
@@ -1747,14 +1841,13 @@ pub(super) async fn list_pairings(
 
 /// Broadcast a pairing lifecycle frame for `pairing_id`, best-effort filling
 /// label/scope from the store (the approve/revoke handlers only carry the id).
-fn publish_pairing_state(state: &ControlState, pairing_id: &str, ps: PairingState) {
-    let row = {
-        let store = state.store.lock().expect("control store lock");
-        store
-            .pairings()
-            .ok()
-            .and_then(|rows| rows.into_iter().find(|p| p.pairing_id == pairing_id))
-    };
+async fn publish_pairing_state(state: &ControlState, pairing_id: &str, ps: PairingState) {
+    let pid = pairing_id.to_string();
+    let row = with_store(&state.store, move |store| store.pairing_by_id(&pid))
+        .await
+        .ok()
+        .and_then(|result| result.ok())
+        .flatten();
     let (label, scope) = row.map(|r| (r.label, r.scope)).unwrap_or_default();
     state.api.publish_pairing(pairing_id, &label, &scope, ps);
 }
@@ -1860,12 +1953,21 @@ fn is_pairing_revocation(frame: &EventFrame, ctx: &AuthCtx) -> bool {
 /// Error for an approve/revoke whose UPDATE matched no row: 404 when the id
 /// does not exist at all, 409 when it exists but is not in a state the verb
 /// can move (`why` says which). No lifecycle frame is published either way.
-fn unchanged_pairing_error(state: &ControlState, pairing_id: &str, why: &str) -> ControlError {
-    let exists = {
-        let store = state.store.lock().expect("control store lock");
-        match store.pairings() {
-            Ok(rows) => rows.into_iter().any(|p| p.pairing_id == pairing_id),
-            Err(e) => return ControlError::Internal(e),
+async fn unchanged_pairing_error(
+    state: &ControlState,
+    pairing_id: &str,
+    why: &str,
+) -> ControlError {
+    let pid = pairing_id.to_string();
+    let exists = match with_store(&state.store, move |store| {
+        store.pairing_by_id(&pid).map(|row| row.is_some())
+    })
+    .await
+    {
+        Ok(Ok(exists)) => exists,
+        Ok(Err(e)) => return ControlError::Internal(e),
+        Err(join) => {
+            return ControlError::Internal(anyhow::anyhow!("pairing lookup task failed: {join}"));
         }
     };
     if exists {
@@ -1883,37 +1985,44 @@ pub(super) async fn revoke_pairing(
     if let Err(r) = authed_target(&state, &headers, Verb::RevokePairing, &id).await {
         return r;
     }
-    let res = {
-        let store = state.store.lock().expect("control store lock");
-        let rows = match store.pairings() {
-            Ok(rows) => rows,
-            Err(error) => return ControlError::Internal(error).into_response(),
-        };
-        let mut revoked = vec![id.clone()];
+    let pid = id.clone();
+    let res = match with_store(&state.store, move |store| -> anyhow::Result<Option<Vec<String>>> {
+        let rows = store.pairings()?;
+        let mut revoked = vec![pid.clone()];
         if rows
             .iter()
-            .any(|row| row.pairing_id == id && row.kind == "code")
+            .any(|row| row.pairing_id == pid && row.kind == "code")
         {
             revoked.extend(
                 rows.iter()
-                    .filter(|row| row.parent_id.as_deref() == Some(id.as_str()))
+                    .filter(|row| row.parent_id.as_deref() == Some(pid.as_str()))
                     .map(|row| row.pairing_id.clone()),
             );
         }
         // `Some(cascade)` when the row changed: the pairing and, for a code,
         // the tokens redeemed from it, each announced on the feed.
         store
-            .revoke_pairing(&id, now_ms())
+            .revoke_pairing(&pid, now_ms())
             .map(|changed| changed.then_some(revoked))
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(join) => {
+            return ControlError::Internal(anyhow::anyhow!("pairing revoke task failed: {join}"))
+                .into_response();
+        }
     };
     match res {
         Ok(Some(revoked)) => {
             for pairing_id in revoked {
-                publish_pairing_state(&state, &pairing_id, PairingState::Revoked);
+                publish_pairing_state(&state, &pairing_id, PairingState::Revoked).await;
             }
             axum::Json(json!({ "revoked": id })).into_response()
         }
-        Ok(None) => unchanged_pairing_error(&state, &id, "is already revoked").into_response(),
+        Ok(None) => unchanged_pairing_error(&state, &id, "is already revoked")
+            .await
+            .into_response(),
         Err(e) => ControlError::Internal(e).into_response(),
     }
 }
@@ -1932,16 +2041,26 @@ async fn revoke_pairing_local(
             "local daemon management requires a matching Unix peer",
         );
     }
-    let res = {
-        let store = state.store.lock().expect("control store lock");
-        store.revoke_pairing(&id, now_ms())
+    let pid = id.clone();
+    let res = match with_store(&state.store, move |store| {
+        store.revoke_pairing(&pid, now_ms())
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(join) => {
+            return ControlError::Internal(anyhow::anyhow!("pairing revoke task failed: {join}"))
+                .into_response();
+        }
     };
     match res {
         Ok(true) => {
-            publish_pairing_state(&state, &id, PairingState::Revoked);
+            publish_pairing_state(&state, &id, PairingState::Revoked).await;
             axum::Json(json!({ "revoked": id })).into_response()
         }
-        Ok(false) => unchanged_pairing_error(&state, &id, "is already revoked").into_response(),
+        Ok(false) => unchanged_pairing_error(&state, &id, "is already revoked")
+            .await
+            .into_response(),
         Err(error) => ControlError::Internal(error).into_response(),
     }
 }
@@ -1954,13 +2073,21 @@ pub(super) async fn approve_pairing(
     if let Err(r) = authed_target(&state, &headers, Verb::ApprovePairing, &id).await {
         return r;
     }
-    let res = {
-        let store = state.store.lock().expect("control store lock");
-        store.approve_pairing(&id, now_ms())
+    let pid = id.clone();
+    let res = match with_store(&state.store, move |store| {
+        store.approve_pairing(&pid, now_ms())
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(join) => {
+            return ControlError::Internal(anyhow::anyhow!("pairing approve task failed: {join}"))
+                .into_response();
+        }
     };
     match res {
         Ok(true) => {
-            publish_pairing_state(&state, &id, PairingState::Approved);
+            publish_pairing_state(&state, &id, PairingState::Approved).await;
             axum::Json(json!({ "approved": id })).into_response()
         }
         Ok(false) => unchanged_pairing_error(
@@ -1968,6 +2095,7 @@ pub(super) async fn approve_pairing(
             &id,
             "is not an approvable pending token (already approved, revoked, expired, or a pairing code)",
         )
+        .await
         .into_response(),
         Err(e) => ControlError::Internal(e).into_response(),
     }
@@ -2036,54 +2164,67 @@ pub(super) async fn mint_ws_ticket(
 
 // ── identity & listing ──────────────────────────────────────────────────────
 
+/// `GET /v1/me` (`me`): the caller's pairing id, label and scopes. A device
+/// token also gets its expiry timestamps and `device` policy summary
+/// `{kind, capabilities, worktrees, max_input_bytes, input_agent_panes_only}`.
+/// Read scope.
 pub(super) async fn me(State(state): State<ControlState>, headers: HeaderMap) -> Response {
     match authed(&state, &headers, Verb::Me).await {
-        Ok(ctx) if ctx.device.is_some() => {
-            let store = Arc::clone(&state.store);
-            let pairing_id = ctx.pairing_id.clone();
-            let row = tokio::task::spawn_blocking(move || {
-                let store = store.lock().map_err(|_| ())?;
-                store.pairing_by_id(&pairing_id).map_err(|_| ())
-            })
-            .await;
-            let row = match row {
-                Ok(Ok(Some(row))) => row,
-                Ok(Ok(None)) | Ok(Err(())) => {
-                    return correlated_internal_response(
-                        anyhow::anyhow!("device pairing row unavailable after authentication"),
-                        "control store is unavailable",
-                    );
-                }
-                Err(join) => {
-                    return correlated_internal_response(
-                        anyhow::Error::new(join).context("device pairing lookup task failed"),
-                        "control store is unavailable",
-                    );
-                }
-            };
-            let hard_expires_at = if state.device_token_max_secs == 0 {
-                None
-            } else {
-                i64::try_from(state.device_token_max_secs)
-                    .ok()
-                    .and_then(|secs| secs.checked_mul(1000))
-                    .map(|max_ms| row.created_at.saturating_add(max_ms))
-            };
-            axum::Json(json!({
+        Ok(ctx) => match ctx.device.as_ref() {
+            Some(device) => {
+                let store = Arc::clone(&state.store);
+                let pairing_id = ctx.pairing_id.clone();
+                let row = tokio::task::spawn_blocking(move || {
+                    let store = store.lock().map_err(|_| ())?;
+                    store.pairing_by_id(&pairing_id).map_err(|_| ())
+                })
+                .await;
+                let row = match row {
+                    Ok(Ok(Some(row))) => row,
+                    Ok(Ok(None)) | Ok(Err(())) => {
+                        return correlated_internal_response(
+                            anyhow::anyhow!("device pairing row unavailable after authentication"),
+                            "control store is unavailable",
+                        );
+                    }
+                    Err(join) => {
+                        return correlated_internal_response(
+                            anyhow::Error::new(join).context("device pairing lookup task failed"),
+                            "control store is unavailable",
+                        );
+                    }
+                };
+                let hard_expires_at = if state.device_token_max_secs == 0 {
+                    None
+                } else {
+                    i64::try_from(state.device_token_max_secs)
+                        .ok()
+                        .and_then(|secs| secs.checked_mul(1000))
+                        .map(|max_ms| row.created_at.saturating_add(max_ms))
+                };
+                axum::Json(json!({
+                    "pairing_id": ctx.pairing_id,
+                    "label": ctx.label,
+                    "scopes": ctx.scopes.to_csv(),
+                    "expires_at": row.expires_at,
+                    "hard_expires_at": hard_expires_at,
+                    "device": {
+                        "kind": row.device_kind,
+                        "capabilities": &device.policy.capabilities,
+                        "worktrees": &device.policy.worktrees,
+                        "max_input_bytes": device.policy.max_input_bytes,
+                        "input_agent_panes_only": device.policy.input_agent_panes_only,
+                    },
+                }))
+                .into_response()
+            }
+            None => axum::Json(json!({
                 "pairing_id": ctx.pairing_id,
                 "label": ctx.label,
                 "scopes": ctx.scopes.to_csv(),
-                "expires_at": row.expires_at,
-                "hard_expires_at": hard_expires_at,
             }))
-            .into_response()
-        }
-        Ok(ctx) => axum::Json(json!({
-            "pairing_id": ctx.pairing_id,
-            "label": ctx.label,
-            "scopes": ctx.scopes.to_csv(),
-        }))
-        .into_response(),
+            .into_response(),
+        },
         Err(r) => r,
     }
 }
@@ -2223,9 +2364,10 @@ pub(super) async fn search_sessions(
     headers: HeaderMap,
     Query(query): Query<SessionSearchQuery>,
 ) -> Response {
-    if let Err(response) = authed(&state, &headers, Verb::SearchSessions).await {
-        return response;
-    }
+    let ctx = match authed(&state, &headers, Verb::SearchSessions).await {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
     let worktree = match query.scope.as_str() {
         "workspace" if query.worktree.is_none() => None,
         "worktree"
@@ -2257,7 +2399,7 @@ pub(super) async fn search_sessions(
         .search_sessions(&query.query, worktree, query.regex)
         .await
     {
-        Ok(reply) => axum::Json(reply).into_response(),
+        Ok(reply) => axum::Json(redact_search_for(&ctx, reply)).into_response(),
         Err(error) => error.into_response(),
     }
 }
@@ -3438,6 +3580,21 @@ pub(super) async fn bindings_set(
     }
 }
 
+/// `connections.act` (admin scope).
+pub(super) async fn connections_act(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::ConnectionActionReq>,
+) -> Response {
+    if let Err(r) = authed_target(&state, &headers, Verb::ConnectionsAct, &body.0.worktree).await {
+        return r;
+    }
+    match state.api.connections_act(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
 /// `workspaces.list` (read scope).
 pub(super) async fn workspaces_list(
     State(state): State<ControlState>,
@@ -3839,6 +3996,27 @@ fn redact_for(ctx: &AuthCtx, bytes: Vec<u8>) -> Vec<u8> {
             std::borrow::Cow::Borrowed(_) => None,
         };
     redacted.map_or(bytes, String::into_bytes)
+}
+
+/// A Lead-confined `sessions.search` reply has complete credential shapes
+/// replaced in every hit line, as a Lead-confined snapshot does: the hits are
+/// lines of the same pane history, so an unredacted hit line could read back
+/// a credential the snapshot hides. A credential split across retained
+/// history entries is not covered here.
+pub(super) fn redact_search_for(
+    ctx: &AuthCtx,
+    mut reply: super::SessionSearchReply,
+) -> super::SessionSearchReply {
+    if ctx.lead_confined {
+        for hit in &mut reply.hits {
+            if let std::borrow::Cow::Owned(redacted) =
+                thegn_core::lead_confine::redact_credentials(&hit.line)
+            {
+                hit.line = redacted;
+            }
+        }
+    }
+    reply
 }
 
 /// The issues verbs' Lead shape: the daemon's `issues_*_confined` path
@@ -4275,6 +4453,67 @@ pub(super) async fn pr_queue_refresh(
         return r;
     }
     match state.api.pr_queue_refresh(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `shares.start` (admin scope): start an ingress share the service supervises.
+/// The audit record names the worktree.
+pub(super) async fn shares_start(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::ShareStartReq>,
+) -> Response {
+    if let Err(r) = authed_target(&state, &headers, Verb::SharesStart, &body.0.worktree).await {
+        return r;
+    }
+    match state.api.shares_start(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `shares.stop` (write scope): stop service-supervised shares on a worktree.
+pub(super) async fn shares_stop(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::ShareStopReq>,
+) -> Response {
+    if let Err(r) = authed_target(&state, &headers, Verb::SharesStop, &body.0.worktree).await {
+        return r;
+    }
+    match state.api.shares_stop(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `forwards.add` (admin scope): forward a sandbox port from the service.
+pub(super) async fn forwards_add(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::ForwardAddReq>,
+) -> Response {
+    if let Err(r) = authed_target(&state, &headers, Verb::ForwardsAdd, &body.0.worktree).await {
+        return r;
+    }
+    match state.api.forwards_add(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `forwards.remove` (write scope): remove a service-supervised forward.
+pub(super) async fn forwards_remove(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::ForwardRemoveReq>,
+) -> Response {
+    if let Err(r) = authed_target(&state, &headers, Verb::ForwardsRemove, &body.0.worktree).await {
+        return r;
+    }
+    match state.api.forwards_remove(body.0).await {
         Ok(reply) => axum::Json(reply).into_response(),
         Err(e) => e.into_response(),
     }

@@ -824,6 +824,33 @@ pub(crate) fn statusbar_views(state: &PluginsState) -> Vec<(String, View)> {
     out
 }
 
+/// The same segments as [`statusbar_views`], as plain text keyed by plugin, for
+/// the published status snapshot the service's `plugins` topic is built from.
+pub(crate) fn statusbar_segments(
+    state: &PluginsState,
+) -> Vec<thegn_core::plugin_status::PluginStatusSegment> {
+    let mut out = Vec::new();
+    for (plugin, entry) in &state.plugins {
+        if entry.disabled {
+            continue;
+        }
+        for c in &entry.contributions {
+            if c.extension_point != ExtensionPoint::StatusBarSegment {
+                continue;
+            }
+            let Some(surface) = &c.surface else { continue };
+            if let Some(view) = entry.runtime.view(surface) {
+                out.push(thegn_core::plugin_status::PluginStatusSegment {
+                    plugin: plugin.clone(),
+                    label: c.label.clone(),
+                    text: view.text_content(),
+                });
+            }
+        }
+    }
+    out
+}
+
 /// Palette rows contributed by plugins: one per accepted `PaletteAction`
 /// contribution, keyed `plugin:<plugin>:<contribution>` — a namespaced,
 /// contract-negotiated class the dispatch arm handles before `Action`
@@ -1051,6 +1078,7 @@ fn flush_alerts_with(state: &mut PluginsState, submit: impl FnOnce(Vec<(String, 
     crate::plugin_stats::publish(crate::plugin_stats::merge_sched(
         crate::plugin_stats::merge_bridge(state.counters.rows(&in_flight), &bridge),
     ));
+    crate::plugin_stats::publish_segments(statusbar_segments(state));
     let alerts = std::mem::take(&mut state.pending_alerts);
     state.pending_alert_bytes = 0;
     for (plugin, dropped) in std::mem::take(&mut state.pending_alert_byte_drops) {
@@ -3285,7 +3313,11 @@ mod tests {
         );
         let bridge =
             thegn_svc::plugin::ProviderBridge::new(writer, std::time::Duration::from_millis(50));
-        assert!(!bridge.resolve(RpcResponse::ok(424242, serde_json::Value::Null)));
+        assert!(
+            bridge
+                .resolve(RpcResponse::ok(424242, serde_json::Value::Null))
+                .is_some()
+        );
         state.plugins.get_mut("cnt-d").unwrap().bridge = Some(bridge);
 
         flush_alerts_with(&mut state, |_| {});
@@ -4544,6 +4576,7 @@ mod tests {
             thegn_svc::plugin::loader::SpecProblem {
                 plugin: "p".into(),
                 problem: "old".into(),
+                rejection_kind: None,
             },
         ]))
         .unwrap();
@@ -6469,6 +6502,26 @@ mod tests {
         let views = statusbar_views(&state);
         let labels: Vec<String> = views.iter().map(|(l, _)| l.clone()).collect();
         assert_eq!(labels, ["a-plug label", "b-plug label", "b second"]);
+        // The published form names each segment's plugin and carries its text,
+        // in the same order the status bar draws them.
+        let published: Vec<(String, String, String)> = statusbar_segments(&state)
+            .into_iter()
+            .map(|segment| (segment.plugin, segment.label, segment.text))
+            .collect();
+        assert_eq!(
+            published,
+            [
+                ("a-plug".into(), "a-plug label".into(), "a-plug/seg".into()),
+                ("b-plug".into(), "b-plug label".into(), "b-plug/seg".into()),
+                ("b-plug".into(), "b second".into(), "b-plug/second".into()),
+            ]
+        );
+        state.plugins.get_mut("b-plug").unwrap().disabled = true;
+        assert_eq!(
+            statusbar_segments(&state).len(),
+            1,
+            "a disabled plugin publishes no segment"
+        );
     }
 
     #[test]
@@ -6628,10 +6681,12 @@ mod tests {
                     plugin: "untrusted-plugin".into(),
                     problem: "refused: declares network:example.com; add trusted_native = true"
                         .into(),
+                    rejection_kind: None,
                 },
                 thegn_svc::plugin::loader::SpecProblem {
                     plugin: "second-plugin".into(),
                     problem: "refused: declares run:git; add trusted_native = true".into(),
+                    rejection_kind: None,
                 },
             ]),
         );

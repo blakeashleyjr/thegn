@@ -156,30 +156,36 @@ impl Db {
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
+        if keys.is_empty() {
+            return Ok((0, 0));
+        }
         let registered = registered_roots(conn)?;
         let removed: Vec<String> = keys
             .into_iter()
             .filter(|key| is_removed_root(&registered, key))
             .take(max_keys.min(ORPHAN_CACHE_SWEEP_MAX_KEYS))
             .collect();
+        if removed.is_empty() {
+            return Ok((0, 0));
+        }
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let registered = registered_roots(&tx)?;
         let mut notifications = 0;
         let mut issue_links = 0;
-        for key in removed {
-            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            let registered = registered_roots(&tx)?;
-            if !is_removed_root(&registered, &key) {
-                continue;
+        {
+            let mut delete_notifications =
+                tx.prepare("DELETE FROM notifications WHERE worktree_path=?1 AND read=1")?;
+            let mut delete_issue_links =
+                tx.prepare("DELETE FROM issue_links WHERE worktree_path=?1")?;
+            for key in &removed {
+                if !is_removed_root(&registered, key) {
+                    continue;
+                }
+                notifications += delete_notifications.execute(params![key.as_str()])?;
+                issue_links += delete_issue_links.execute(params![key.as_str()])?;
             }
-            notifications += tx.execute(
-                "DELETE FROM notifications WHERE worktree_path=?1 AND read=1",
-                params![key],
-            )?;
-            issue_links += tx.execute(
-                "DELETE FROM issue_links WHERE worktree_path=?1",
-                params![key],
-            )?;
-            tx.commit()?;
         }
+        tx.commit()?;
         Ok((notifications, issue_links))
     }
 
@@ -199,40 +205,51 @@ impl Db {
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
+        if keys.is_empty() {
+            return Ok(0);
+        }
         let registered = registered_roots(conn)?;
         let removed: Vec<String> = keys
             .into_iter()
             .filter(|key| is_removed_root(&registered, key))
             .take(max_keys.min(ORPHAN_CACHE_SWEEP_MAX_KEYS))
             .collect();
+        if removed.is_empty() {
+            return Ok(0);
+        }
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let registered = registered_roots(&tx)?;
         let mut pruned = 0;
-        for key in removed {
-            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            let registered = registered_roots(&tx)?;
-            if !is_removed_root(&registered, &key) {
-                continue;
-            }
-            pruned += tx.execute(
+        {
+            let mut delete_events = tx.prepare(
                 "DELETE FROM merge_queue_events WHERE worktree=?1 \
                  AND NOT EXISTS (SELECT 1 FROM merge_queue WHERE worktree=?1)",
-                params![key],
             )?;
-            tx.commit()?;
+            for key in &removed {
+                if !is_removed_root(&registered, key) {
+                    continue;
+                }
+                pruned += delete_events.execute(params![key.as_str()])?;
+            }
         }
+        tx.commit()?;
         Ok(pruned)
     }
 
     /// Prune old terminal dispatch history while preserving rows still used by admission or supervision.
     pub(crate) fn prune_terminal_dispatches(&self, now_ms: i64) -> Result<usize> {
+        // `Keep` pins its worktree against pruning and cleanup, so it never
+        // expires through dispatch retention.
         let statuses = TERMINAL_DISPATCH_STATUSES
             .into_iter()
+            .filter(|status| *status != AgentDispatchStatus::Keep)
             .map(|status| format!("'{}'", status.as_str()))
             .collect::<Vec<_>>()
             .join(",");
         let cutoff = now_ms.saturating_sub(DISPATCH_TERMINAL_RETENTION_SECS.saturating_mul(1000));
         let conn = self.conn();
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-        let (ids, children) = {
+        let ids = {
             let query = format!(
                 "SELECT d.id FROM agent_dispatches d
                    WHERE d.status IN ({statuses}) AND d.task_kind IS NULL
@@ -243,62 +260,63 @@ impl Db {
             );
             let mut stmt = tx.prepare(&query)?;
             let rows = stmt.query_map(params![cutoff], |row| row.get::<_, i64>(0))?;
-            let ids = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut stmt = tx.prepare(
-                "SELECT parent_id, id FROM agent_dispatches WHERE parent_id IS NOT NULL",
-            )?;
-            let rows =
-                stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
-            let children = rows
-                .collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .fold(
-                    HashMap::<i64, Vec<i64>>::new(),
-                    |mut children, (parent, child)| {
-                        children.entry(parent).or_default().push(child);
-                        children
-                    },
-                );
-            (ids, children)
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let mut candidates: HashSet<i64> = ids.into_iter().collect();
-        loop {
-            let retained: HashSet<i64> = candidates
-                .iter()
-                .copied()
-                .filter(|id| {
-                    children.get(id).is_none_or(|children| {
-                        children.iter().all(|child| candidates.contains(child))
+        if !candidates.is_empty() {
+            let children = {
+                let mut stmt = tx.prepare(
+                    "SELECT parent_id, id FROM agent_dispatches WHERE parent_id IS NOT NULL",
+                )?;
+                let rows =
+                    stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+                    .into_iter()
+                    .fold(
+                        HashMap::<i64, Vec<i64>>::new(),
+                        |mut children, (parent, child)| {
+                            children.entry(parent).or_default().push(child);
+                            children
+                        },
+                    )
+            };
+            loop {
+                let retained: HashSet<i64> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        children.get(id).is_none_or(|children| {
+                            children.iter().all(|child| candidates.contains(child))
+                        })
                     })
-                })
-                .collect();
-            if retained.len() == candidates.len() {
-                break;
+                    .collect();
+                if retained.len() == candidates.len() {
+                    break;
+                }
+                candidates = retained;
             }
-            candidates = retained;
         }
         let mut ids: Vec<i64> = candidates.into_iter().collect();
         ids.sort_unstable();
-        for id in &ids {
-            tx.execute(
-                "DELETE FROM agent_dispatch_notes WHERE dispatch_id=?1",
-                params![id],
-            )?;
-            tx.execute(
-                "DELETE FROM pipeline_validations WHERE dispatch_id=?1",
-                params![id],
-            )?;
-            tx.execute(
-                "DELETE FROM pipeline_gate_attestations WHERE dispatch_id=?1",
-                params![id],
-            )?;
+        if !ids.is_empty() {
+            let mut delete_notes =
+                tx.prepare("DELETE FROM agent_dispatch_notes WHERE dispatch_id=?1")?;
+            let mut delete_validations =
+                tx.prepare("DELETE FROM pipeline_validations WHERE dispatch_id=?1")?;
+            let mut delete_attestations =
+                tx.prepare("DELETE FROM pipeline_gate_attestations WHERE dispatch_id=?1")?;
             // Nothing else deletes capability rows, so they would outlive
             // their dispatch forever.
-            tx.execute(
-                "DELETE FROM dispatch_capabilities WHERE dispatch_id=?1",
-                params![id],
-            )?;
-            tx.execute("DELETE FROM agent_dispatches WHERE id=?1", params![id])?;
+            let mut delete_capabilities =
+                tx.prepare("DELETE FROM dispatch_capabilities WHERE dispatch_id=?1")?;
+            let mut delete_dispatch = tx.prepare("DELETE FROM agent_dispatches WHERE id=?1")?;
+            for id in &ids {
+                delete_notes.execute(params![*id])?;
+                delete_validations.execute(params![*id])?;
+                delete_attestations.execute(params![*id])?;
+                delete_capabilities.execute(params![*id])?;
+                delete_dispatch.execute(params![*id])?;
+            }
         }
         // Older builds and session-migration cleanup can leave capabilities
         // whose dispatch no longer exists. Reclaim a bounded number per pass.
@@ -383,7 +401,8 @@ impl Db {
         Ok(freed)
     }
 
-    /// Convert a legacy DB. The normal five-second timeout is restored on all paths.
+    /// Convert a legacy DB. The connection's previous busy timeout is restored on
+    /// all paths.
     ///
     /// The in-place `VACUUM` runs under `busy` as its busy timeout. A failure to
     /// truncate the WAL afterwards is logged and does not fail the conversion.
@@ -397,6 +416,7 @@ impl Db {
     /// left unconverted, and the caller should not assume it was.
     pub fn convert_to_incremental(&self, busy: Duration) -> Result<ConvertOutcome> {
         let before = self.space()?;
+        let previous_timeout = connection_busy_timeout_ms(self.conn());
         let conversion = match self.conn().busy_timeout(busy) {
             Err(error) => Err(map_busy(error)),
             Ok(()) => (|| -> Result<DbSpace> {
@@ -411,7 +431,7 @@ impl Db {
                 Ok(after)
             })(),
         };
-        restore_busy_timeout(self.conn());
+        restore_busy_timeout(self.conn(), previous_timeout);
         conversion.map(|after| ConvertOutcome { before, after })
     }
 
@@ -438,7 +458,8 @@ impl Db {
         Ok(usize::try_from(count)?)
     }
 
-    /// Prune expired read notifications first, then perform the selected step.
+    /// Expire old unread failure notifications, prune expired read notifications
+    /// and removed-root rows, then perform the selected step.
     ///
     /// # Errors
     ///
@@ -449,6 +470,9 @@ impl Db {
     /// of `incremental_vacuum` or `convert_to_incremental` when the step fails.
     /// Prunes that already ran are committed and are not rolled back.
     pub fn maintain(&self, now_secs: i64, step: MaintenanceStep) -> Result<MaintenanceReport> {
+        let failure_cutoff = now_secs.saturating_sub(crate::attention::FAILURE_ATTENTION_TTL_SECS);
+        crate::store::NotificationStore::expire_failures(self, failure_cutoff)
+            .map_err(map_busy_any)?;
         let cutoff = now_secs.saturating_sub(NOTIFICATION_READ_RETENTION_SECS);
         let pruned_notifications = self
             .conn()
@@ -504,6 +528,7 @@ impl Db {
     /// `PASSIVE` fallback hits a busy or locked database.
     pub fn checkpoint_truncate(&self) -> Result<bool> {
         let conn = self.conn();
+        let previous_timeout = connection_busy_timeout_ms(conn);
         if let Err(error) = conn.busy_timeout(CHECKPOINT_BUSY) {
             tracing::debug!(%error, "could not shorten the checkpoint busy timeout");
         }
@@ -535,14 +560,27 @@ impl Db {
             }
             Ok(truncated)
         })();
-        restore_busy_timeout(conn);
+        restore_busy_timeout(conn, previous_timeout);
         outcome
     }
 }
 
-fn restore_busy_timeout(conn: &rusqlite::Connection) {
-    if let Err(error) = conn.busy_timeout(Duration::from_millis(5000)) {
-        tracing::debug!(%error, "could not restore the normal database busy timeout");
+fn connection_busy_timeout_ms(conn: &rusqlite::Connection) -> Option<i64> {
+    match conn.query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0)) {
+        Ok(timeout) => Some(timeout),
+        Err(error) => {
+            tracing::debug!(%error, "could not read the database busy timeout");
+            None
+        }
+    }
+}
+
+fn restore_busy_timeout(conn: &rusqlite::Connection, previous_ms: Option<i64>) {
+    let millis = previous_ms
+        .and_then(|timeout| u64::try_from(timeout).ok())
+        .unwrap_or(5000);
+    if let Err(error) = conn.busy_timeout(Duration::from_millis(millis)) {
+        tracing::debug!(%error, "could not restore the database busy timeout");
     }
 }
 
@@ -1054,7 +1092,27 @@ mod tests {
             .unwrap();
         assert!(!db.checkpoint_truncate().unwrap());
         reader.execute_batch("COMMIT").unwrap();
-        restore_busy_timeout(db.conn());
+        restore_busy_timeout(db.conn(), Some(5000));
+    }
+
+    #[test]
+    fn vacuum_helpers_preserve_the_connections_busy_timeout() {
+        let dir = tempfile::Builder::new().tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let db = Db::open_at_with_busy_timeout(&path, Duration::from_millis(1234)).unwrap();
+        db.convert_to_incremental(Duration::from_millis(250))
+            .unwrap();
+        let after_convert: i64 = db
+            .conn()
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(after_convert, 1234);
+        db.checkpoint_truncate().unwrap();
+        let after_checkpoint: i64 = db
+            .conn()
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(after_checkpoint, 1234);
     }
 
     #[test]
@@ -1075,6 +1133,85 @@ mod tests {
     }
 
     #[test]
+    fn maintain_expires_week_old_unread_failures_and_prunes_expired_ones() {
+        let (_dir, db) = temp_db();
+        let now = 2_000_000_000;
+        let expired = now - NOTIFICATION_READ_RETENTION_SECS - 1;
+        let stale = now - crate::attention::FAILURE_ATTENTION_TTL_SECS - 1;
+        let recent = now - 60;
+        db.conn()
+            .execute(
+                "INSERT INTO notifications(kind,issue_id,message,created_at_ms,read,worktree_path) \
+                 VALUES('process_failed','expired','m',?1,0,''), \
+                       ('agent_failed','stale','m',?2,0,''), \
+                       ('test_failed','recent','m',?3,0,''), \
+                       ('fixture','other','m',?1,0,'')",
+                params![expired, stale, recent],
+            )
+            .unwrap();
+        let report = db.maintain(now, MaintenanceStep::Nothing).unwrap();
+        assert_eq!(report.pruned_notifications, 1);
+        let mut stmt = db
+            .conn()
+            .prepare("SELECT issue_id, read FROM notifications ORDER BY issue_id")
+            .unwrap();
+        let rows: Vec<(String, i64)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("other".to_owned(), 0),
+                ("recent".to_owned(), 0),
+                ("stale".to_owned(), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn maintain_expires_unread_failures_before_pruning_read_rows() {
+        let (_dir, db) = temp_db();
+        let now = 2_000_000_000;
+        let old = now - NOTIFICATION_READ_RETENTION_SECS - 1;
+        let recent = now - crate::attention::FAILURE_ATTENTION_TTL_SECS - 1;
+        for (kind, created) in [
+            ("process_failed", old),
+            ("process_failed", recent),
+            ("unread", old),
+        ] {
+            db.conn()
+                .execute(
+                    "INSERT INTO notifications(kind,issue_id,message,created_at_ms,read,worktree_path) \
+                     VALUES(?1,'1','m',?2,0,'')",
+                    params![kind, created],
+                )
+                .unwrap();
+        }
+        assert_eq!(db.expired_read_notification_count(now).unwrap(), 1);
+        let report = db.maintain(now, MaintenanceStep::Nothing).unwrap();
+        assert_eq!(report.pruned_notifications, 1);
+        let remaining: Vec<(String, i64)> = db
+            .conn()
+            .prepare("SELECT kind, read FROM notifications ORDER BY id")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            remaining,
+            vec![
+                ("process_failed".to_string(), 1),
+                ("unread".to_string(), 0),
+            ]
+        );
+    }
+
+    #[test]
     fn expired_count_includes_unread_failures_the_startup_prune_deletes() {
         let (_dir, db) = temp_db();
         let now = crate::util::now();
@@ -1088,7 +1225,7 @@ mod tests {
             db.conn().execute("INSERT INTO notifications(kind,issue_id,message,created_at_ms,read,worktree_path) VALUES(?1,'1','m',?2,?3,'')", params![kind, old, read]).unwrap();
         }
         let counted = db.expired_read_notification_count(now).unwrap();
-        // The startup prune `thegn db vacuum` pre-counts for.
+        // The startup prune deletes the same rows.
         let pruned = db
             .prune_notifications(NOTIFICATION_READ_RETENTION_SECS)
             .unwrap();
@@ -1293,6 +1430,106 @@ mod tests {
                 .iter()
                 .all(|path| db.merge_queue_events(path, 10).unwrap().is_empty())
         );
+    }
+
+    #[test]
+    fn removed_root_sweeps_recheck_registry_once_in_one_transaction() {
+        use rusqlite::hooks::{AuthAction, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (dir, mut db) = temp_db();
+        for index in 0..3 {
+            let gone = dir
+                .path()
+                .join(format!("gone-{index}"))
+                .to_string_lossy()
+                .into_owned();
+            notification(&db, &format!("read-{index}"), &gone, 1, 1);
+            merge_events(&db, &gone, false);
+        }
+        let registry_reads = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::clone(&registry_reads);
+        db.conn_mut()
+            .authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
+                if let AuthAction::Read { table_name, .. } = context.action
+                    && (table_name == "worktrees" || table_name == "workspaces")
+                {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        let commits = Arc::new(AtomicUsize::new(0));
+        let commit_count = Arc::clone(&commits);
+        db.conn_mut()
+            .commit_hook(Some(move || {
+                commit_count.fetch_add(1, Ordering::SeqCst);
+                false
+            }))
+            .unwrap();
+        drop(registered_roots(db.conn()).unwrap());
+        let baseline_reads = registry_reads.swap(0, Ordering::SeqCst);
+        assert!(baseline_reads > 0);
+        commits.swap(0, Ordering::SeqCst);
+
+        assert_eq!(
+            db.prune_removed_worktree_rows(ORPHAN_CACHE_SWEEP_MAX_KEYS)
+                .unwrap(),
+            (3, 0)
+        );
+        assert_eq!(commits.swap(0, Ordering::SeqCst), 1);
+        let sweep_reads = registry_reads.swap(0, Ordering::SeqCst);
+        assert!(
+            sweep_reads <= baseline_reads * 2,
+            "row sweep read the worktree registry {sweep_reads} vs baseline {baseline_reads}"
+        );
+
+        assert_eq!(
+            db.prune_removed_merge_events(ORPHAN_CACHE_SWEEP_MAX_KEYS)
+                .unwrap(),
+            6
+        );
+        assert_eq!(commits.swap(0, Ordering::SeqCst), 1);
+        let merge_reads = registry_reads.swap(0, Ordering::SeqCst);
+        assert!(
+            merge_reads <= baseline_reads * 2,
+            "merge sweep read the worktree registry {merge_reads} vs baseline {baseline_reads}"
+        );
+    }
+
+    #[test]
+    fn removed_root_sweeps_skip_registry_reads_without_candidates() {
+        use rusqlite::hooks::{AuthAction, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_dir, mut db) = temp_db();
+        let registry_reads = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::clone(&registry_reads);
+        db.conn_mut()
+            .authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
+                if let AuthAction::Read { table_name, .. } = context.action
+                    && (table_name == "worktrees" || table_name == "workspaces")
+                {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+
+        assert_eq!(
+            db.prune_removed_worktree_rows(ORPHAN_CACHE_SWEEP_MAX_KEYS)
+                .unwrap(),
+            (0, 0)
+        );
+        assert_eq!(registry_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            db.prune_removed_merge_events(ORPHAN_CACHE_SWEEP_MAX_KEYS)
+                .unwrap(),
+            0
+        );
+        assert_eq!(registry_reads.load(Ordering::SeqCst), 0);
     }
 
     fn dispatch(
@@ -1500,6 +1737,18 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_retention_preserves_keep_rows() {
+        let (_dir, db) = temp_db();
+        let now = 2_000_000_000_000_i64;
+        let old = now - 91 * 24 * 60 * 60 * 1000;
+        let kept = dispatch(&db, "/gone/kept", "keep", old, None, None, None);
+        let done = dispatch(&db, "/gone/done", "done", old, None, None, None);
+        assert_eq!(db.prune_terminal_dispatches(now).unwrap(), 1);
+        assert!(db.get_dispatch(kept).unwrap().is_some());
+        assert!(db.get_dispatch(done).unwrap().is_none());
+    }
+
+    #[test]
     fn terminal_dispatch_status_coverage_is_exhaustive() {
         let statuses = TERMINAL_DISPATCH_STATUSES.map(AgentDispatchStatus::as_str);
         assert_eq!(
@@ -1578,13 +1827,87 @@ mod tests {
     }
 
     #[test]
+    fn terminal_dispatch_sweep_skips_child_scan_when_nothing_expired() {
+        use rusqlite::hooks::{AuthAction, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_dir, mut db) = temp_db();
+        let now = 2_000_000_000_000_i64;
+        let parent = dispatch(&db, "/gone/recent-parent", "done", now, None, None, None);
+        dispatch(
+            &db,
+            "/gone/recent-child",
+            "done",
+            now,
+            None,
+            None,
+            Some(parent),
+        );
+        let parent_reads = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::clone(&parent_reads);
+        db.conn_mut()
+            .authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
+                if let AuthAction::Read {
+                    table_name,
+                    column_name,
+                } = context.action
+                    && table_name == "agent_dispatches"
+                    && column_name == "parent_id"
+                {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        assert_eq!(db.prune_terminal_dispatches(now).unwrap(), 0);
+        assert_eq!(parent_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn terminal_dispatch_sweep_prepares_row_deletes_once() {
+        use rusqlite::hooks::{AuthAction, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_dir, mut db) = temp_db();
+        let now = 2_000_000_000_000_i64;
+        let old = now - 91 * 24 * 60 * 60 * 1000;
+        for index in 0..4 {
+            dispatch(
+                &db,
+                &format!("/gone/expired-{index}"),
+                "done",
+                old,
+                None,
+                None,
+                None,
+            );
+        }
+        let note_deletes = Arc::new(AtomicUsize::new(0));
+        let deletes = Arc::clone(&note_deletes);
+        db.conn_mut()
+            .authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
+                if let AuthAction::Delete { table_name } = context.action
+                    && table_name == "agent_dispatch_notes"
+                {
+                    deletes.fetch_add(1, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        assert_eq!(db.prune_terminal_dispatches(now).unwrap(), 4);
+        assert!(note_deletes.load(Ordering::SeqCst) < 4);
+    }
+
+    #[test]
     fn maintain_classifies_busy_as_vacuum_busy_smoke() {
         let (dir, db) = temp_db();
         db.conn().busy_timeout(Duration::from_millis(10)).unwrap();
         let locker = Connection::open(dir.path().join("state.db")).unwrap();
         locker.execute_batch("BEGIN IMMEDIATE").unwrap();
-        // The initial notification DELETE needs the write lock, so this is a
-        // general busy-classification smoke test. The helper regression below
+        // The initial notification retention write needs the write lock, so this
+        // is a general busy-classification smoke test. The helper regression below
         // specifically exercises the anyhow-wrapped transaction error.
         let result = db.maintain(2_000_000_000, MaintenanceStep::Nothing);
         assert!(matches!(

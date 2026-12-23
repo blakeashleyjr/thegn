@@ -117,14 +117,20 @@ pub(crate) async fn run(
         // document from this one.
         super::emit_json(&info)?;
     } else {
-        let lineage = info
-            .forked_from
-            .as_deref()
-            .map(|source| format!(" (forked from {source})"))
-            .unwrap_or_default();
-        outln!("{}{}", info.id, lineage);
+        outln!("{}", fork_summary(&info.id, info.forked_from.as_deref()));
     }
     Ok(())
+}
+
+fn fork_summary(id: &str, forked_from: Option<&str>) -> String {
+    let id = thegn_core::pipeline_report::display_cell(id);
+    match forked_from {
+        Some(source) => format!(
+            "{id} (forked from {})",
+            thegn_core::pipeline_report::display_cell(source)
+        ),
+        None => id,
+    }
 }
 
 /// A failed fork after `--fork-worktree` created a worktree must tell the user
@@ -182,7 +188,10 @@ fn remap_cwd(old_root: &Path, new_root: &Path, cwd: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ForkControlRequest, fork_failure, refuse_relative_cwd, remap_cwd, remap_fork_cwd};
+    use super::{
+        ForkControlRequest, fork_failure, fork_summary, refuse_relative_cwd, remap_cwd,
+        remap_fork_cwd,
+    };
     use std::path::Path;
 
     #[test]
@@ -304,6 +313,19 @@ mod tests {
         let error = anyhow::anyhow!(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
             .context(ForkControlRequest);
         assert!(error.downcast_ref::<ForkControlRequest>().is_some());
+    }
+
+    #[test]
+    fn fork_summary_sanitizes_hostile_identity_and_lineage() {
+        let line = fork_summary(
+            "s1\u{1b}[2J\nforged\u{202e}",
+            Some("source\u{1b}[31m\nforged\u{202e}"),
+        );
+        assert!(line.contains("forged"), "{line}");
+        assert!(line.contains("forked from"), "{line}");
+        assert!(!line.contains('\n'));
+        assert!(!line.contains('\u{1b}'));
+        assert!(!line.contains('\u{202e}'));
     }
 
     #[test]

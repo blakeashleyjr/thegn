@@ -214,8 +214,7 @@ impl CacheStore for Db {
         self.conn().execute(
             r#"INSERT INTO pr_branch_cache(repo_root,json,fetched_at)
                VALUES(?1,?2,?3)
-               ON CONFLICT(repo_root) DO UPDATE SET json=?2, fetched_at=?3
-               WHERE pr_branch_cache.json IS NOT excluded.json"#,
+               ON CONFLICT(repo_root) DO UPDATE SET json=?2, fetched_at=?3"#,
             params![repo_root, json, util::now()],
         )?;
         Ok(())
@@ -660,6 +659,83 @@ mod tests {
     }
 
     #[test]
+    fn review_cache_clears_legacy_anchors_after_overflowing_hunks() {
+        use crate::forge::model::{DiffFile, DiffHunk, DiffLine, DiffLineKind};
+
+        let db = Db::open_memory().unwrap();
+        let max = u64::MAX;
+        let snapshot = crate::review::PrReviewSnapshot {
+            worktree_key: "/wt/review".into(),
+            branch: "feature".into(),
+            pr_number: 27,
+            head_oid: "abc".into(),
+            diff: crate::forge::model::PrDiff {
+                files: vec![DiffFile {
+                    path: "src/lib.rs".into(),
+                    old_path: None,
+                    is_submodule: false,
+                    hunks: vec![
+                        DiffHunk {
+                            header: format!("@@ -1 +{max} @@"),
+                            lines: vec![
+                                DiffLine {
+                                    kind: DiffLineKind::Add,
+                                    text: "one".into(),
+                                    new_lineno: Some(max),
+                                    old_lineno: None,
+                                },
+                                DiffLine {
+                                    kind: DiffLineKind::Add,
+                                    text: "two".into(),
+                                    new_lineno: Some(0),
+                                    old_lineno: None,
+                                },
+                                DiffLine {
+                                    kind: DiffLineKind::Add,
+                                    text: "three".into(),
+                                    new_lineno: Some(1),
+                                    old_lineno: None,
+                                },
+                            ],
+                        },
+                        DiffHunk {
+                            header: "@@ -2 +2 @@".into(),
+                            lines: vec![DiffLine {
+                                kind: DiffLineKind::Add,
+                                text: "later".into(),
+                                new_lineno: Some(2),
+                                old_lineno: None,
+                            }],
+                        },
+                    ],
+                }],
+            },
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&snapshot).unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO pr_review_cache(worktree,branch,pr_number,head_oid,json,fetched_at)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                params!["/wt/review", "feature", 27_i64, "abc", json, 123_i64],
+            )
+            .unwrap();
+
+        let loaded = db.get_pr_review_cache("/wt/review").unwrap().unwrap();
+        let hunks = &loaded.diff.files[0].hunks;
+        assert_eq!(hunks[0].lines[0].new_lineno, Some(max));
+        assert_eq!(hunks[0].lines[1].old_lineno, None);
+        assert_eq!(hunks[0].lines[1].new_lineno, None);
+        assert_eq!(hunks[0].lines[2].old_lineno, None);
+        assert_eq!(hunks[0].lines[2].new_lineno, None);
+        assert_eq!(hunks[0].lines[2].text, "three");
+        assert_eq!(hunks[1].lines[0].old_lineno, None);
+        assert_eq!(hunks[1].lines[0].new_lineno, Some(2));
+        assert_eq!(hunks[1].lines[0].text, "later");
+        assert_eq!(loaded.fetched_at, 123);
+    }
+
+    #[test]
     fn unchanged_review_snapshot_keeps_its_write_stamp() {
         let db = Db::open_memory().unwrap();
         let snapshot = crate::review::PrReviewSnapshot {
@@ -715,6 +791,26 @@ mod tests {
                 params![at, worktree],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn put_pr_branch_cache_restamps_an_unchanged_payload() {
+        // `fetched_at` is the feed's age: the TTL gate and the panel's
+        // "(N ago)" tag both read it. A successful re-fetch that returned the
+        // same open-PR list must count as fresh, not keep the first stamp.
+        let db = Db::open_memory().unwrap();
+        db.put_pr_branch_cache("/repo", "[]").unwrap();
+        db.conn()
+            .execute(
+                "UPDATE pr_branch_cache SET fetched_at=100 WHERE repo_root='/repo'",
+                [],
+            )
+            .unwrap();
+
+        db.put_pr_branch_cache("/repo", "[]").unwrap();
+        let (json, at) = db.get_pr_branch_cache("/repo").unwrap().unwrap();
+        assert_eq!(json, "[]");
+        assert!(at > 100, "an unchanged re-fetch must restamp fetched_at");
     }
 
     #[test]
@@ -919,7 +1015,9 @@ mod tests {
             ("pr_cache", "worktree", "/wt/pr"),
             // ci_runs_cache is excluded: THE-3095 advances its stamp on an
             // identical revalidation (identical_ci_run_revalidation_advances_fetched_at).
-            ("pr_branch_cache", "repo_root", "/repo/pr"),
+            // pr_branch_cache is excluded for the same reason: its stamp is the
+            // feed's TTL and displayed age
+            // (put_pr_branch_cache_restamps_an_unchanged_payload).
             ("issue_cache", "repo_root", "/repo/issues"),
             ("my_work_cache", "scope", "scope-a"),
             ("diff_cache", "worktree", "/wt/diff"),
@@ -930,7 +1028,6 @@ mod tests {
 
         db.put_pr_cache("/wt/pr", "main", "[]").unwrap();
         db.put_ci_cache("/wt/ci", "main", "[]").unwrap();
-        db.put_pr_branch_cache("/repo/pr", "[]").unwrap();
         db.put_issue_cache("/repo/issues", "linear", "default", "{}")
             .unwrap();
         db.put_my_work_cache("scope-a", "{}").unwrap();
@@ -950,7 +1047,6 @@ mod tests {
 
         db.put_pr_cache("/wt/pr", "main", "[]").unwrap();
         db.put_ci_cache("/wt/ci", "main", "[]").unwrap();
-        db.put_pr_branch_cache("/repo/pr", "[]").unwrap();
         db.put_issue_cache("/repo/issues", "linear", "default", "{}")
             .unwrap();
         db.put_my_work_cache("scope-a", "{}").unwrap();

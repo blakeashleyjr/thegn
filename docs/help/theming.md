@@ -131,6 +131,9 @@ claiming file before saving again. Built-in preset identities are reserved.
 
 The shipped Gogh importer accepts `name`, optional `variant`,
 `background`, `foreground`, `cursor`, and `color_01` through `color_16`.
+The metadata fields published Gogh files carry (`author`, `author_name`,
+`author_url`, `hash`, `hash_bg`) must be strings and are ignored; any other
+field is rejected. A leading UTF-8 byte-order mark is skipped.
 Foreground maps to text, background to `bg0`, and cursor to focus; the ANSI
 colors seed semantic hues and are resolved into the same palette roles used by
 the rest of the UI.

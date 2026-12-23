@@ -73,7 +73,8 @@ fn print_preview(name: &str, pal: &theme::Palette) {
 
 fn set(name: &str, config_path: &Path) -> Result<()> {
     let dir = util::thegn_config_dir().join("themes");
-    let (users, warnings) = crate::theme_store::scan_dir(&dir, Some(name));
+    let (users, warnings, conflicts) =
+        crate::theme_store::scan_dir_with_conflicts(&dir, Some(name));
     for warning in &warnings {
         msg::warn(warning);
     }
@@ -81,9 +82,10 @@ fn set(name: &str, config_path: &Path) -> Result<()> {
         name.to_owned()
     } else {
         let selection =
-            selection_from_catalog(name, &users, &warnings).map_err(anyhow::Error::msg)?;
-        let (id_users, id_warnings) = crate::theme_store::scan_dir(&dir, Some(&selection));
-        selection_from_catalog(&selection, &id_users, &id_warnings).map_err(anyhow::Error::msg)?
+            selection_from_catalog(name, &users, &conflicts).map_err(anyhow::Error::msg)?;
+        let (id_users, _, id_conflicts) =
+            crate::theme_store::scan_dir_with_conflicts(&dir, Some(&selection));
+        selection_from_catalog(&selection, &id_users, &id_conflicts).map_err(anyhow::Error::msg)?
     };
     write_selection(config_path, &selection)?;
     msg::info(&format!(
@@ -96,21 +98,14 @@ fn set(name: &str, config_path: &Path) -> Result<()> {
 fn selection_from_catalog(
     name: &str,
     users: &[UserTheme],
-    warnings: &[String],
+    conflicts: &crate::theme_store::ThemeScanConflicts,
 ) -> Result<String, String> {
-    let ambiguous_in_scan = if thegn_core::theme_identity::ThemeId::parse(name).is_some() {
-        warnings
-            .iter()
-            .any(|warning| warning.contains("ambiguous user theme ID") && warning.contains(name))
+    let ambiguous_in_scan = if let Some(id) = thegn_core::theme_identity::ThemeId::parse(name) {
+        conflicts.ids.contains(id.as_str())
     } else {
         let identity = thegn_core::theme_identity::identity(name);
         let filename = format!("{identity}.toml");
-        warnings.iter().any(|warning| {
-            warning.starts_with("ambiguous")
-                && (warning.contains(name)
-                    || warning.contains(&identity)
-                    || (warning.contains("ambiguous user theme ID") && warning.contains(&filename)))
-        })
+        conflicts.identities.contains(&identity) || conflicts.id_files.contains(&filename)
     };
     if ambiguous_in_scan {
         return Err(format!(
@@ -203,10 +198,56 @@ mod tests {
         std::fs::write(dir.path().join("first.toml"), first.to_toml().unwrap()).unwrap();
         std::fs::write(dir.path().join("second.toml"), second.to_toml().unwrap()).unwrap();
 
-        let (users, warnings) = crate::theme_store::scan_dir(dir.path(), None);
+        let (users, warnings, conflicts) =
+            crate::theme_store::scan_dir_with_conflicts(dir.path(), None);
         assert!(users.is_empty());
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.starts_with("ambiguous user theme ID")),
+            "expected the duplicate ID to be reported: {warnings:?}"
+        );
         let id = first.id().to_string();
-        let error = selection_from_catalog(&id, &users, &warnings).unwrap_err();
+        let error = selection_from_catalog(&id, &users, &conflicts).unwrap_err();
         assert!(error.contains("ambiguous"));
+    }
+
+    #[test]
+    fn cli_selection_ignores_an_unrelated_ambiguous_id_warning() {
+        for dir_name in ["user.toml-cache", "user.toml"] {
+            let dir = tempfile::tempdir().unwrap();
+            let themes = dir.path().join(dir_name);
+            std::fs::create_dir_all(&themes).unwrap();
+            let palette = thegn_core::theme::Palette::default();
+            let user = UserTheme::from_palette("user", &palette);
+            let first = UserTheme::from_palette("First", &palette);
+            let mut second = UserTheme::from_palette("Second", &palette);
+            second.meta.id = first.meta.id.clone();
+            std::fs::write(themes.join("user.toml"), user.to_toml().unwrap()).unwrap();
+            std::fs::write(themes.join("first.toml"), first.to_toml().unwrap()).unwrap();
+            std::fs::write(themes.join("second.toml"), second.to_toml().unwrap()).unwrap();
+
+            let (users, warnings, conflicts) =
+                crate::theme_store::scan_dir_with_conflicts(&themes, Some("user"));
+            assert_eq!(users.len(), 1, "{dir_name}");
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.starts_with("ambiguous user theme ID")),
+                "{dir_name}: expected the duplicate ID to be reported: {warnings:?}"
+            );
+            assert_eq!(
+                selection_from_catalog("user", &users, &conflicts).unwrap(),
+                user.id().to_string(),
+                "{dir_name}"
+            );
+            let id = first.id().to_string();
+            assert!(
+                selection_from_catalog(&id, &users, &conflicts)
+                    .unwrap_err()
+                    .contains("ambiguous"),
+                "{dir_name}: selecting the duplicated ID itself must be refused"
+            );
+        }
     }
 }

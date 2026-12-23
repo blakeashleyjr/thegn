@@ -1,7 +1,6 @@
 //! Durable append-only records for trusted pipeline gate runs.
 use crate::db::Db;
 use crate::pipeline_gate_attest::{GateAttestation, GateOutcome, GateRunner};
-use crate::store::NotificationStore;
 use anyhow::Result;
 use rusqlite::OptionalExtension as _;
 use serde::Serialize;
@@ -116,13 +115,18 @@ impl Db {
         if outcome == GateOutcome::Passed && att.exit != Some(0) {
             return Err(GateAttestationRefusal::PassWithoutZeroExit.into());
         }
-        if self.get_dispatch(att.dispatch_row)?.is_none() {
+        let conn = self.conn();
+        let dispatch_exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_dispatches WHERE id=?1)",
+            [att.dispatch_row],
+            |row| row.get(0),
+        )?;
+        if !dispatch_exists {
             return Err(GateAttestationRefusal::MissingDispatch {
                 id: att.dispatch_row,
             }
             .into());
         }
-        let conn = self.conn();
         conn.execute(
             "INSERT INTO pipeline_gate_attestations
              (dispatch_id,repo,worktree,branch_ref,commit_oid,tree_oid,command,started_ms,ended_ms,exit_code,outcome,reason,log_path,runner)
@@ -322,6 +326,18 @@ mod tests {
         att.dispatch_row = i64::MAX;
         assert!(
             matches!(db.record_gate_attestation(&att, GateOutcome::Passed, ""), Err(error) if matches!(error.downcast_ref::<GateAttestationRefusal>(), Some(GateAttestationRefusal::MissingDispatch { id }) if *id == i64::MAX))
+        );
+    }
+
+    #[test]
+    fn existing_dispatch_check_does_not_decode_the_full_row() {
+        let (db, row, att) = fixture();
+        db.conn()
+            .execute("UPDATE agent_dispatches SET note = X'FF' WHERE id = ?1", [row])
+            .unwrap();
+        assert!(
+            db.record_gate_attestation(&att, GateOutcome::Passed, "")
+                .is_ok()
         );
     }
 

@@ -142,9 +142,13 @@
         {
           "issue": "THE-2571",
           "project": "Client API & Remote Access"
+        },
+        {
+          "issue": "THE-3895",
+          "project": "Runtime Security & Host Architecture"
         }
       ],
-      "summary": "Register authenticated bridge owners against exact Git worktree generations; the parent issue still owns end-to-end remote mutation execution."
+      "summary": "Register authenticated bridge owners against exact Git worktree generations; THE-3895 updates crates/thegn-core/src/util.rs and crates/thegn-svc/src/bridge/git_owner.rs so lock selection uses the captured common directory, with regression evidence in acquisition_locks_the_captured_common_dir_during_gitfile_redirection. Implementation commit is pending the primary commit step. The parent issue still owns end-to-end remote mutation execution."
     },
     {
       "change": "add-builder-status-panels",
@@ -916,6 +920,10 @@
         {
           "issue": "THE-3133",
           "project": "Client API & Remote Access"
+        },
+        {
+          "issue": "THE-3139",
+          "project": "Client API & Remote Access"
         }
       ],
       "summary": "Relay-capable Iroh control listener and opt-in client dialing with direct mode preserved and address lookup cleared; daemon invitation wiring remains follow-up work."
@@ -1351,6 +1359,18 @@
         }
       ],
       "summary": "Zone policy and config shipped; sidebar, palette, and detail discoverability remain."
+    },
+    {
+      "change": "add-worktree-resource-reader",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2427",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "Serve revision-consistent original bytes for one selected local resource; browser transport integration remains open."
     },
     {
       "change": "admit-set-only-pane-clipboard",
@@ -1888,16 +1908,16 @@
       "summary": "Classify active Ethernet, Wi-Fi, and generic network fallback semantics truthfully."
     },
     {
-      "change": "device-session-target-fence",
+      "change": "device-approvals-answer",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
       "owners": [
         {
-          "issue": "THE-3146",
+          "issue": "THE-3194",
           "project": "Client API & Remote Access"
         }
       ],
-      "summary": "Device snapshot, wait and input targets are fenced to allowed worktrees, with agent-pane input and bounded waits; remote verification remains open."
+      "summary": "Allow paired devices to list pending approvals in their worktrees and answer them from the app."
     },
     {
       "change": "device-list-filter",
@@ -1910,6 +1930,30 @@
         }
       ],
       "summary": "Filter device session and overview list replies to the paired worktree allowlist; remote verification remains open."
+    },
+    {
+      "change": "device-me-policy-summary",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3152",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Return the bound device policy summary from /v1/me while leaving ordinary replies unchanged; remote verification remains open."
+    },
+    {
+      "change": "device-session-target-fence",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3146",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Device snapshot, wait and input targets are fenced to allowed worktrees, with agent-pane input and bounded waits; remote verification remains open."
     },
     {
       "change": "device-token-peer-binding",
@@ -2449,6 +2493,22 @@
         }
       ],
       "summary": "Recognize and group harness-owned worktrees, protect work that needs attention, and add branch-preserving cleanup; sidebar and prune integration remain open."
+    },
+    {
+      "change": "gui-client-iroh-transport",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-3728",
+          "project": "Client API & Remote Access"
+        },
+        {
+          "issue": "THE-3970",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "The native GUI Iroh transport (caller-persisted peer identity, static stream classes, timed-out upgrade and deadline regressions) and the shared v1/v2 invitation parser are implemented; the direct and relay integration runs, RT-5 session integration and central verification remain pending."
     },
     {
       "change": "harden-git-control-pins",
@@ -3912,7 +3972,7 @@
       "disposition": "alpha-delivery",
       "owners": [],
       "untracked_rationale": "Public launch of 30 November 2026 (Linear project 'Public launch'); tracked by launch-project issues.",
-      "summary": "Make Sprites and Vercel environments and selected-runner jobs available on the stable channel; other providers stay dev-only."
+      "summary": "Make Sprites and Vercel environments and selected-runner jobs available on the stable channel; other providers stay dev-only. The paid Sprites and Vercel live run on a stable binary remains pending, so remote offload is pitched as a preview."
     },
     {
       "change": "ship-ssh-clientserver-on-stable",
@@ -4154,6 +4214,18 @@
       "summary": "Terminal history overlay searches rendered emulator text so cursor movement and overwrites do not create false hits."
     },
     {
+      "change": "the-2437-private-forwards",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2437",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Generation-bound SSH private forward lifecycle and loopback stream ownership; browser open/copy integration remains a later THE-2437 lane."
+    },
+    {
       "change": "the-2425-worktree-preview-identity",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -4176,6 +4248,18 @@
         }
       ],
       "summary": "Compose-backed sandboxes are attested by exact container ID before hardened policy is trusted."
+    },
+    {
+      "change": "the-2524-connections-view",
+      "lifecycle": "active",
+      "disposition": "residual-split",
+      "owners": [
+        {
+          "issue": "THE-2524",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Shared credential-free account inventory and verification status are specified and modeled; provider population, owner actions, and UI wiring remain open."
     },
     {
       "change": "the-2596-connection-owner-actions",
@@ -4458,6 +4542,19 @@
       "summary": "Unsafe reused-gate directory refusals retain the path, owner UID and octal mode in the fallback diagnostic; ARM VM cause verification remains open."
     },
     {
+      "change": "the-3137-pair-direct-qr",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3137",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Direct Iroh invitations can be printed as a terminal QR code; the shared invitation QR text uses compact JSON and fits an 80-column terminal.",
+      "delivered_at": "2026-12-21"
+    },
+    {
       "change": "the-3316-metrics-hunt-followups",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",
@@ -4506,6 +4603,18 @@
         }
       ],
       "summary": "Build a versioned host-neutral server OCI image with supervised startup and a host-selected registry publication target."
+    },
+    {
+      "change": "the-3721-server-operations",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3721",
+          "project": "Distribution & Release Readiness"
+        }
+      ],
+      "summary": "Add the isolated serve health probe, host-neutral server operating contract and runbook, and the validated Fly server recipe."
     },
     {
       "change": "the-3730-mac-host-recipe",

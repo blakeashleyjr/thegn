@@ -279,7 +279,15 @@ pub(crate) fn key_bytes_pane(
         let KeyCode::Char(c) = key else {
             return None;
         };
-        legacy_pane_ctrl_byte(*c).map(|byte| vec![byte])
+        // ALT keeps its legacy meta prefix here exactly as it does for the
+        // letter chords in `key_bytes_mode` (Ctrl+Alt+c is ESC 0x03).
+        legacy_pane_ctrl_byte(*c).map(|byte| {
+            if mods.contains(Modifiers::ALT) {
+                vec![0x1b, byte]
+            } else {
+                vec![byte]
+            }
+        })
     } else {
         key_bytes_mode(key, mods, app_cursor)
     }
@@ -423,6 +431,40 @@ mod tests {
                 "extended Ctrl+{c}"
             );
         }
+    }
+
+    /// Ctrl+Alt over a legacy pane alias must keep the ALT meta prefix, the
+    /// same as Ctrl+Alt over a letter (ESC 0x03). Dropping it sent Ctrl+Alt+2
+    /// as a bare NUL, indistinguishable from Ctrl+2.
+    #[test]
+    fn ctrl_alt_vt220_aliases_keep_the_meta_prefix_for_legacy_panes() {
+        let ctrl_alt = Modifiers::CTRL | Modifiers::ALT;
+        for (c, legacy) in [
+            ('/', 0x1f_u8),
+            ('2', 0x00),
+            ('3', 0x1b),
+            ('4', 0x1c),
+            ('5', 0x1d),
+            ('6', 0x1e),
+            ('7', 0x1f),
+            ('8', 0x7f),
+        ] {
+            assert_eq!(
+                key_bytes_pane(&KeyCode::Char(c), ctrl_alt, false, false).as_deref(),
+                Some(&[0x1b, legacy][..]),
+                "legacy Ctrl+Alt+{c}"
+            );
+        }
+        // The letter chords already behaved this way; both paths agree.
+        assert_eq!(
+            key_bytes_pane(&KeyCode::Char('c'), ctrl_alt, false, false).as_deref(),
+            Some(&[0x1b, 0x03][..])
+        );
+        // Extended panes carry ALT in the CSI-u modifier (1 + 2 + 4 = 7).
+        assert_eq!(
+            key_bytes_pane(&KeyCode::Char('2'), ctrl_alt, false, true).as_deref(),
+            Some(&b"\x1b[50;7u"[..])
+        );
     }
 
     #[test]

@@ -347,6 +347,32 @@ impl SshPlacement {
         v
     }
 
+    /// Build an SSH stdio bridge to a service bound to the remote host's
+    /// loopback. The client-side listener owns the local endpoint; this argv
+    /// only opens the selected remote TCP destination.
+    pub fn tcp_forward_argv(&self, remote_port: u16) -> Vec<String> {
+        // Private preview starts can run on the host event loop. Avoid
+        // `ssh_base`, whose ControlMaster setup may create the run directory.
+        let mut argv = crate::remote::ssh_base(self.port, self.forward_agent, true);
+        if let Some(cfg) = &self.ssh_config {
+            argv.push("-F".into());
+            argv.push(cfg.clone());
+        }
+        if let Some(jump_host) = &self.jump_host {
+            argv.push("-J".into());
+            argv.push(jump_host.clone());
+        }
+        if let Some(identity) = &self.identity {
+            argv.push("-i".into());
+            argv.push(identity.clone());
+        }
+        argv.extend(self.extra_args.iter().cloned());
+        argv.push("-W".into());
+        argv.push(format!("127.0.0.1:{remote_port}"));
+        argv.push(self.host.clone());
+        argv
+    }
+
     /// Wrap a backend argv for the interactive pane (mosh or ssh -t).
     fn interactive_wrap(&self, backend_argv: &[String]) -> Vec<String> {
         // dtach wrappers to preserve network persistence without multiplexer
@@ -530,7 +556,7 @@ pub struct K8sPlacement {
     pub kubectl: String,
     pub context: Option<String>,
     pub namespace: Option<String>,
-    /// Resolved pod name (or `name=…`/`pod/…` selector accepted by kubectl).
+    /// Resolved pod name, optionally written as `pod/<name>` or `pods/<name>`.
     pub pod: String,
     /// Optional container within the pod (`-c`).
     pub container: Option<String>,
@@ -541,6 +567,43 @@ pub struct K8sPlacement {
 }
 
 impl K8sPlacement {
+    /// The bare pod name. `pod` may be written in kubectl's `pod/<name>` (or
+    /// `pods/<name>`) resource form, which `kubectl exec` accepts as-is but
+    /// `run`, `delete pod` and the `pod/…` operands built below do not: they
+    /// would see `pod/pod/<name>`.
+    fn pod_name(&self) -> &str {
+        self.pod
+            .strip_prefix("pods/")
+            .or_else(|| self.pod.strip_prefix("pod/"))
+            .unwrap_or(&self.pod)
+    }
+
+    /// Whether `name` is a valid Kubernetes pod name (a DNS-1123 subdomain).
+    /// Used before passing a name bare to `kubectl run` and before splitting a
+    /// pod target into separate argv operands; a flag-like or otherwise
+    /// invalid name must never turn into an option.
+    pub(crate) fn valid_pod_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 253
+            && name.split('.').all(|label| {
+                let bytes = label.as_bytes();
+                !bytes.is_empty()
+                    && bytes.len() <= 63
+                    && bytes[0].is_ascii_alphanumeric()
+                    && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+                    && bytes.iter().all(|byte| {
+                        byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-'
+                    })
+            })
+    }
+
+    /// A single `pod/<name>` resource operand safe from option interpretation.
+    /// Keeping the resource in one argv token means even a value like `--all`
+    /// cannot be parsed as a flag.
+    fn pod_resource(&self) -> String {
+        format!("pod/{}", self.pod_name())
+    }
+
     fn base(&self) -> Vec<String> {
         let mut v = vec![self.kubectl.clone()];
         if let Some(c) = &self.context {
@@ -564,9 +627,14 @@ impl K8sPlacement {
             v.extend(["apply".into(), "-f".into(), tpl.clone()]);
             Some(v)
         } else if let Some(img) = &self.image {
+            let name = self.pod_name();
+            if !Self::valid_pod_name(name) {
+                // Never pass a flag-like or invalid name bare to `kubectl run`.
+                return None;
+            }
             v.extend([
                 "run".into(),
-                self.pod.clone(),
+                name.to_string(),
                 format!("--image={img}"),
                 "--restart=Never".into(),
                 "--command".into(),
@@ -586,7 +654,7 @@ impl K8sPlacement {
         v.extend([
             "wait".into(),
             "--for=condition=Ready".into(),
-            format!("pod/{}", self.pod),
+            format!("pod/{}", self.pod_name()),
             "--timeout=120s".into(),
         ]);
         v
@@ -602,12 +670,27 @@ impl K8sPlacement {
                 tpl.clone(),
                 "--ignore-not-found".into(),
             ]),
-            None => v.extend([
-                "delete".into(),
-                "pod".into(),
-                self.pod.clone(),
-                "--ignore-not-found".into(),
-            ]),
+            None => {
+                if !self.pod.starts_with("pod/")
+                    && !self.pod.starts_with("pods/")
+                    && Self::valid_pod_name(&self.pod)
+                {
+                    v.extend([
+                        "delete".into(),
+                        "pod".into(),
+                        self.pod.clone(),
+                        "--ignore-not-found".into(),
+                    ]);
+                } else {
+                    // Keep one resource operand (`pod/--all`, `pods/tg`, …) so
+                    // kubectl cannot parse the pod target as an option.
+                    v.extend([
+                        "delete".into(),
+                        self.pod_resource(),
+                        "--ignore-not-found".into(),
+                    ]);
+                }
+            }
         }
         v
     }
@@ -618,7 +701,7 @@ impl K8sPlacement {
         let mut v = self.base();
         v.extend([
             "port-forward".into(),
-            format!("pod/{}", self.pod),
+            format!("pod/{}", self.pod_name()),
             spec.to_string(),
         ]);
         v
@@ -632,7 +715,12 @@ impl K8sPlacement {
         } else {
             "-i".into()
         });
-        v.push(self.pod.clone());
+        let pod = if self.pod.starts_with('-') {
+            self.pod_resource()
+        } else {
+            self.pod.clone()
+        };
+        v.push(pod);
         if let Some(c) = &self.container {
             v.push("-c".into());
             v.push(c.clone());
@@ -716,6 +804,24 @@ pub enum Placement {
         environment: String,
     },
 }
+
+/// A placement family without a client-side TCP forwarding adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardUnsupported {
+    pub placement: String,
+}
+
+impl std::fmt::Display for ForwardUnsupported {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} placement does not support private TCP forwarding",
+            self.placement
+        )
+    }
+}
+
+impl std::error::Error for ForwardUnsupported {}
 
 impl Placement {
     /// Local placement runs argv directly with no wrapping.
@@ -810,6 +916,17 @@ impl Placement {
         }
     }
 
+    /// Build a byte-stream bridge to a service on the selected placement's
+    /// loopback, when that placement has an adapter.
+    pub fn tcp_forward_argv(&self, remote_port: u16) -> Result<Vec<String>, ForwardUnsupported> {
+        match self {
+            Placement::Ssh(ssh) => Ok(ssh.tcp_forward_argv(remote_port)),
+            _ => Err(ForwardUnsupported {
+                placement: self.kind(),
+            }),
+        }
+    }
+
     /// The control-plane argv that probes for `bin` on a remote placement.
     /// Probes through a *login* shell (`sh -lc`), matching the login-shell
     /// semantics of every real remote exec (OciRunner::control_shell_argv,
@@ -820,7 +937,11 @@ impl Placement {
     /// definite absent answer (`command -v` failed, exit still 0 via `||`) is
     /// distinguishable from ssh never reaching the remote (no sentinel) — see
     /// [`classify_probe`].
+    ///
+    /// `bin` is shell-quoted: it is a parameter of a public probe, and an
+    /// unquoted name would run as script text on the remote host.
     fn probe_argv(&self, bin: &str) -> Vec<String> {
+        let bin = util::sh_quote(bin);
         let probe = vec![
             "/bin/sh".to_string(),
             "-lc".to_string(),
@@ -903,6 +1024,12 @@ impl Placement {
                 |refusal| refusal.to_string(),
             )),
             Placement::K8s(k) => {
+                if k.pod_template.is_none()
+                    && k.image.is_some()
+                    && !K8sPlacement::valid_pod_name(k.pod_name())
+                {
+                    return Err(format!("invalid Kubernetes pod name `{}`", k.pod));
+                }
                 if let Some(argv) = k.ensure_argv() {
                     // `run` errors if the pod already exists — tolerate that, the
                     // subsequent wait confirms readiness either way.
@@ -990,28 +1117,46 @@ fn run_argv_bounded(argv: &[String], timeout: std::time::Duration) -> Result<(),
             stderr: Some(64 * 1024),
         },
     );
+    // The error reaches `thegn env up/down`, the sandbox-halt surface and
+    // logs. A provider `up_command`/`down_command` can carry a credential
+    // flag, and the command's stderr is remote-controlled text (an API
+    // server's reply), so neither is echoed raw.
+    let shown = lifecycle_command_display(argv);
     match outcome {
-        proc::ProcOutcome::Timeout(_) => Err(format!(
-            "`{}` timed out after {}s",
-            argv.join(" "),
-            timeout.as_secs()
-        )),
-        proc::ProcOutcome::Spawn(_) => Err(format!("`{}` could not run", argv.join(" "))),
+        proc::ProcOutcome::Timeout(_) => {
+            Err(format!("`{shown}` timed out after {}s", timeout.as_secs()))
+        }
+        proc::ProcOutcome::Spawn(_) => Err(format!("`{shown}` could not run")),
         other => {
             let success = other.exit_success();
             match other.into_stderr() {
                 Some((true, _)) => Ok(()),
-                Some((false, stderr)) => {
-                    Err(format!("`{}` failed: {}", argv.join(" "), stderr.trim()))
-                }
+                Some((false, stderr)) => Err(format!(
+                    "`{shown}` failed: {}",
+                    lifecycle_stderr_display(&stderr)
+                )),
                 None if success == Some(true) => Ok(()),
                 None => Err(format!(
-                    "`{}` failed (its exit could not be read cleanly)",
-                    argv.join(" ")
+                    "`{shown}` failed (its exit could not be read cleanly)"
                 )),
             }
         }
     }
+}
+
+/// A lifecycle argv as shown in an error: secret-bearing flag values and
+/// known credential shapes are redacted and terminal controls made inert.
+fn lifecycle_command_display(argv: &[String]) -> String {
+    let joined = crate::ci_log::redact(&crate::log_redact::redact_argv(argv).join(" "));
+    crate::terminal_text::display_text(&joined).into_owned()
+}
+
+/// A lifecycle command's captured stderr as shown in an error: known
+/// credential shapes and separate flag/value pairs redacted, terminal controls
+/// made inert.
+fn lifecycle_stderr_display(stderr: &str) -> String {
+    let redacted = crate::ci_log::redact(&crate::log_redact::redact_text(stderr.trim()));
+    crate::ci_log::inert_controls(&redacted).into_owned()
 }
 
 fn is_already_exists(error: &str) -> bool {
@@ -1116,6 +1261,50 @@ mod tests {
         assert_eq!(
             run_argv_bounded(&[], LIFECYCLE_TIMEOUT),
             Err("empty command".to_string())
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn lifecycle_errors_redact_credentials_and_neutralize_terminal_controls() {
+        // A provider `up_command` may carry an API token flag, and a failing
+        // command's stderr is remote-controlled text. Neither may reach the
+        // `env up` / sandbox-halt error verbatim.
+        let token = format!("ghp_{}", "a".repeat(36));
+        let script = format!(
+            "printf '%s\\033]52;c;cHduZWQ=\\007\\n' 'bad credential {token}' >&2; \
+             printf '%s %s\\n' \"$1\" \"$2\" >&2; exit 1"
+        );
+        let err = run_argv_bounded(
+            &argv(&["sh", "-c", &script, "--api-token", "flag-secret-value"]),
+            LIFECYCLE_TIMEOUT,
+        )
+        .expect_err("non-zero exit is an error");
+        assert!(err.contains("failed:"), "{err}");
+        assert!(err.contains("bad credential"), "stderr lost: {err}");
+        assert!(!err.contains(&token), "stderr token leaked: {err}");
+        assert!(
+            !err.contains("flag-secret-value"),
+            "separate flag value leaked in argv or stderr: {err}"
+        );
+        assert!(!err.contains('\u{1b}'), "raw ESC reached the error: {err}");
+        assert!(!err.contains('\u{7}'), "raw BEL reached the error: {err}");
+
+        let err = run_argv_bounded(
+            &argv(&[
+                "sh",
+                "-c",
+                "sleep 30",
+                "thegn-up",
+                "--token=flag-secret-value",
+            ]),
+            std::time::Duration::from_millis(200),
+        )
+        .expect_err("timeout is an error");
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            !err.contains("flag-secret-value"),
+            "argv token leaked on timeout: {err}"
         );
     }
 
@@ -1393,6 +1582,28 @@ mod tests {
         assert!(decoded.contains("-lc"), "probes via login shell: {decoded}");
         assert!(decoded.contains(PROBE_HIT) && decoded.contains(PROBE_MISS));
         assert!(decoded.contains("command -v podman"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn probe_argv_quotes_the_binary_name_so_it_cannot_run_as_script() {
+        // `probe_runtime` is public; a name carrying shell syntax must be
+        // looked up as one word, never executed on the placement.
+        let argv = Placement::Local.probe_argv("thegn-no-such-bin || printf INJECTED; false");
+        assert_eq!(argv[..2], ["/bin/sh".to_string(), "-lc".to_string()]);
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&argv[2])
+            .output()
+            .expect("run probe script");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains("INJECTED"),
+            "probe ran injected text: {stdout}"
+        );
+        assert_eq!(classify_probe(Some(0), &stdout), RuntimeProbe::Absent);
+        // An ordinary name is unchanged.
+        assert!(Placement::Local.probe_argv("podman")[2].contains("command -v podman "));
     }
 
     #[test]
@@ -2047,6 +2258,26 @@ mod tests {
     }
 
     #[test]
+    fn ssh_tcp_forward_uses_remote_loopback_and_other_placements_are_typed_unsupported() {
+        let ssh = Placement::Ssh(SshPlacement::plain(
+            "build-host-1".into(),
+            22,
+            false,
+            TransportKind::Ssh,
+        ));
+        let argv = ssh.tcp_forward_argv(5173).expect("SSH has a TCP adapter");
+        assert_eq!(argv[0], "ssh");
+        assert!(argv.windows(2).any(|pair| pair == ["-W", "127.0.0.1:5173"]));
+        assert_eq!(argv.last().map(String::as_str), Some("build-host-1"));
+
+        let refusal = Placement::Local
+            .tcp_forward_argv(5173)
+            .expect_err("local loopback needs no remote adapter");
+        assert_eq!(refusal.placement, "local");
+        assert!(refusal.to_string().contains("does not support"));
+    }
+
+    #[test]
     fn control_stdin_forwarding_is_explicit_by_placement() {
         let k8s = Placement::K8s(K8sPlacement {
             kubectl: "kubectl".into(),
@@ -2188,6 +2419,104 @@ mod tests {
         assert!(Placement::Local.ensure().is_ok());
         assert!(Placement::Local.teardown().is_ok());
         assert!(Placement::Local.port_forward_argv("80").is_none());
+    }
+
+    #[test]
+    fn k8s_lifecycle_argv_accepts_a_pod_resource_form() {
+        // `[env.k8s] pod` may be written as `pod/tg` or `pods/tg`; exec,
+        // lifecycle and forwarding must all target the same pod name.
+        for spelling in ["pod/tg", "pods/tg"] {
+            let k = K8sPlacement {
+                kubectl: "kubectl".into(),
+                context: None,
+                namespace: None,
+                pod: spelling.into(),
+                container: None,
+                pod_template: None,
+                image: Some("debian:stable".into()),
+            };
+            let ensure = k.ensure_argv().expect("image spawns a pod");
+            assert!(
+                ensure.windows(2).any(|w| w == ["run", "tg"]),
+                "{spelling}: {ensure:?}"
+            );
+            assert!(
+                k.wait_argv().contains(&"pod/tg".to_string()),
+                "{spelling}: {:?}",
+                k.wait_argv()
+            );
+            assert!(
+                k.teardown_argv().contains(&"pod/tg".to_string()),
+                "{spelling}: {:?}",
+                k.teardown_argv()
+            );
+            assert!(
+                !k.teardown_argv().windows(2).any(|w| w == ["pod", "tg"]),
+                "{spelling}: {:?}",
+                k.teardown_argv()
+            );
+            assert!(
+                k.port_forward_argv("8080").contains(&"pod/tg".to_string()),
+                "{spelling}: {:?}",
+                k.port_forward_argv("8080")
+            );
+        }
+        // A bare valid name keeps the historical split `delete pod tg` argv.
+        let bare = K8sPlacement {
+            kubectl: "kubectl".into(),
+            context: None,
+            namespace: None,
+            pod: "tg".into(),
+            container: None,
+            pod_template: None,
+            image: None,
+        };
+        assert!(bare.teardown_argv().windows(2).any(|w| w == ["pod", "tg"]));
+    }
+
+    #[test]
+    fn k8s_flag_like_pod_names_cannot_inject_lifecycle_options() {
+        for spelling in ["pod/--all", "pods/--all"] {
+            let k = K8sPlacement {
+                kubectl: "kubectl".into(),
+                context: None,
+                namespace: None,
+                pod: spelling.into(),
+                container: None,
+                pod_template: None,
+                image: Some("debian:stable".into()),
+            };
+            // `kubectl run` takes a bare NAME, so an invalid name is refused
+            // before any argv is built.
+            assert!(k.ensure_argv().is_none(), "{spelling}");
+            assert!(Placement::K8s(k.clone()).ensure().is_err(), "{spelling}");
+
+            let delete = k.teardown_argv();
+            assert!(
+                delete.contains(&"pod/--all".to_string()),
+                "{spelling}: {delete:?}"
+            );
+            assert!(
+                !delete.iter().any(|arg| arg == "--all"),
+                "{spelling} injected a flag: {delete:?}"
+            );
+            assert!(
+                !delete.windows(2).any(|w| w == ["pod", "--all"]),
+                "{spelling}: {delete:?}"
+            );
+
+            assert!(
+                k.wait_argv().contains(&"pod/--all".to_string()),
+                "{spelling}: {:?}",
+                k.wait_argv()
+            );
+            assert!(
+                k.port_forward_argv("8080")
+                    .contains(&"pod/--all".to_string()),
+                "{spelling}: {:?}",
+                k.port_forward_argv("8080")
+            );
+        }
     }
 
     #[test]

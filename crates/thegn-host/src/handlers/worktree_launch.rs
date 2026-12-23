@@ -397,6 +397,14 @@ fn resume_command_override(
     )
     .into_iter()
     .next()?;
+    // The id is a transcript FILE NAME from the harness's session store, which
+    // anything able to write there (an agent included) controls. Shell quoting
+    // does not stop the harness parsing a `-`-led id as another flag after
+    // `--resume` (e.g. `--dangerously-skip-permissions`), so refuse it as the
+    // native fork path does and launch cold instead.
+    if !thegn_core::harness::fork_session_id_ok(&newest.id) {
+        return None;
+    }
     // Re-checks the opt-in, the harness's RESUME cap, and the id shape.
     let id = thegn_core::agent_task::auto_resume_id(cfg, name, Some(&newest.id))?;
     // The same composer the daemon's `sessions.open` agent path uses:
@@ -856,6 +864,34 @@ mod tests {
     }
 
     #[test]
+    fn option_shaped_transcript_id_is_never_resumed() {
+        with_state("resume-dash-id", |state| {
+            let mut cfg = cfg_with(&[("claude", true)]);
+            let home = state.join("claude-home");
+            with_usage(&mut cfg, &home);
+            let wt = worktree_path("resume-dash-id");
+            register(&wt, "claude");
+            // A transcript whose file name is a harness flag: quoting keeps it
+            // one word, but `claude --resume '--dangerously-skip-permissions'`
+            // still parses it as the flag.
+            seed_session(&home, &wt, "--dangerously-skip-permissions");
+
+            let (_, spec) = remembered_agent_relaunch(&cfg, &wt, 3)
+                .unwrap()
+                .expect("relaunches");
+            let argv = spec.argv.join(" ");
+            assert!(
+                !argv.contains("dangerously-skip-permissions"),
+                "a `-`-led transcript id must never reach the argv: {argv}"
+            );
+            assert!(
+                !argv.contains("--resume"),
+                "an option-shaped id launches cold: {argv}"
+            );
+        });
+    }
+
+    #[test]
     fn the_record_is_never_written_by_a_relaunch() {
         with_state("record-untouched", |_| {
             let cfg = cfg_with(&[("claude", false)]);
@@ -1054,7 +1090,7 @@ mod tests {
                     specs.as_ref().unwrap(),
                     center,
                     &[],
-                    None,
+                    crate::provider_route::ProviderPaneRoutes::default(),
                 )
                 .unwrap();
 

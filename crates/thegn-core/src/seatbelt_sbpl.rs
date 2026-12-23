@@ -254,13 +254,19 @@ impl std::fmt::Display for SbplError {
             Self::PathOverlap(value) => {
                 write!(f, "Seatbelt path grant overlaps a protected path: {value}")
             }
+            // Plugin admission allowlists the manifest's `fs:` target, but a
+            // valid grant such as `fs:/tmp/grant` can canonicalize to an
+            // attacker-controlled filename holding ESC, newline or non-UTF-8
+            // bytes on filesystems that permit them. Quote both spellings so
+            // the message cannot drive the terminal or forge log lines when
+            // it reaches the UI.
             Self::NotUtf8(path) => {
-                write!(f, "SBPL path is not valid UTF-8: {path}")
+                write!(f, "SBPL path is not valid UTF-8: {path:?}")
             }
             Self::ControlCharacter(path) => {
                 write!(
                     f,
-                    "plugin sandbox path contains a control character: {path}"
+                    "plugin sandbox path contains a control character: {path:?}"
                 )
             }
             Self::UnfilteredOutbound => f.write_str("unfiltered network-outbound is never emitted"),
@@ -735,6 +741,31 @@ mod tests {
             render_path_block("unknown-op", &[PathBuf::from("/tmp/a")]),
             Err(SbplError::BadLiteral(_))
         ));
+    }
+
+    #[test]
+    fn errors_quote_untrusted_paths_instead_of_echoing_control_bytes() {
+        // A plugin manifest controls the path: an ESC sequence or newline in
+        // it must not reach the terminal or a log line verbatim.
+        let hostile = "/tmp/\u{1b}]52;c;cHduZWQ=\u{7}\nERROR forged";
+        let rule = Rule {
+            action: Action::Allow,
+            ops: vec![Op::FileReadAll],
+            filters: vec![Filter::Subpath(hostile.to_owned())],
+            tagged: false,
+        };
+        let error = render_rule(&rule).unwrap_err();
+        assert!(matches!(error, SbplError::ControlCharacter(_)));
+        for message in [
+            error.to_string(),
+            SbplError::NotUtf8(hostile.to_owned()).to_string(),
+        ] {
+            assert!(
+                !message.chars().any(char::is_control),
+                "control byte echoed: {message:?}"
+            );
+            assert!(message.contains("\\u{1b}]52"), "{message}");
+        }
     }
 
     #[cfg(unix)]

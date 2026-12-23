@@ -115,20 +115,51 @@ pub fn collect_with_layers(
     layers: &[thegn_core::config::KeybindConfig],
 ) -> Vec<Binding> {
     let mut out = Vec::new();
+    let mut used_ids: BTreeSet<String> = BTreeSet::new();
 
     // 1. The core registry: builtins + [keybinds] overrides + [[actions]].
     for a in keymap::effective_with_keybind_layers(cfg, layers) {
+        // A builtin still spelled with a legacy host id (`new-workspace`,
+        // `switch-workspace`) is the same action as the canonical host spec
+        // (`new-project`, …). List it once, under the canonical id, with the
+        // host's chord resolution: it honours a `[keybinds]` rebind under
+        // either spelling, while the registry only sees its own spelling.
+        // Host actions are installed across every mode and zone, so their
+        // row belongs in `global` rather than the legacy registry context.
+        let canonical = (!a.custom)
+            .then(|| crate::keymap::action_spec(&a.id))
+            .flatten()
+            .filter(|spec| spec.id != a.id);
+        let (mut id, chords, zone) = match canonical {
+            Some(spec) => (
+                spec.id.to_string(),
+                crate::keymap::chord_hints_for_mode_with_layers(
+                    spec.id,
+                    crate::keymap::Mode::Normal,
+                    layers,
+                ),
+                "global".to_string(),
+            ),
+            None => (
+                a.id.clone(),
+                a.chords.iter().map(|c| c.to_hint()).collect(),
+                a.contexts
+                    .first()
+                    .copied()
+                    .map(context_name)
+                    .unwrap_or("global")
+                    .to_string(),
+            ),
+        };
+        if a.custom && used_ids.contains(&id) {
+            id = unique_custom_id(&id, &used_ids);
+        }
+        used_ids.insert(id.clone());
         out.push(Binding {
-            chords: a.chords.iter().map(|c| c.to_hint()).collect(),
-            id: a.id.clone(),
+            chords,
+            id,
             label: a.menu_label.clone(),
-            zone: a
-                .contexts
-                .first()
-                .copied()
-                .map(context_name)
-                .unwrap_or("global")
-                .to_string(),
+            zone,
             source: if a.custom {
                 Source::Config
             } else {
@@ -206,6 +237,24 @@ pub fn collect_with_layers(
     out
 }
 
+/// A displayed id for a custom `[[actions]]` row whose configured name clashes
+/// with an earlier row (for example a folded legacy builtin). The configured
+/// name still drives dispatch; only the listing gets a distinct label.
+fn unique_custom_id(base: &str, used: &BTreeSet<String>) -> String {
+    let mut n = 1u32;
+    loop {
+        let candidate = if n == 1 {
+            format!("{base} (custom)")
+        } else {
+            format!("{base} (custom {n})")
+        };
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+        n = n.saturating_add(1);
+    }
+}
+
 /// The distinct zones present in `bindings`, in [`collect`]'s sort order.
 pub fn zones(bindings: &[Binding]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -280,6 +329,149 @@ mod tests {
         let b = collect(&cfg);
         let row = b.iter().find(|x| x.id == "toggle-sidebar").unwrap();
         assert_eq!(row.chords, vec!["Ctrl-Alt-d".to_string()]);
+    }
+
+    /// The registry still spells two builtins with the legacy host ids
+    /// (`new-workspace`, `switch-workspace`). They used to be listed twice —
+    /// once under each spelling — and a rebind under the canonical id left
+    /// the registry row advertising the stale default.
+    #[test]
+    fn legacy_registry_ids_fold_into_the_canonical_host_id() {
+        let b = collect(&Config::default());
+        for (legacy, canonical, default_chord) in [
+            ("new-workspace", "new-project", "Alt-W"),
+            ("switch-workspace", "switch-project", "Alt-O"),
+        ] {
+            assert!(!b.iter().any(|x| x.id == legacy), "`{legacy}` not listed");
+            let rows: Vec<&Binding> = b.iter().filter(|x| x.id == canonical).collect();
+            assert_eq!(rows.len(), 1, "`{canonical}` listed exactly once");
+            assert_eq!(rows[0].zone, "global", "`{canonical}` is a global host action");
+            assert_eq!(rows[0].source, Source::Registry);
+            assert_eq!(rows[0].chords, vec![default_chord.to_string()]);
+        }
+
+        for spelling in ["new-project", "new-workspace"] {
+            let mut cfg = Config::default();
+            cfg.keybinds.insert(spelling.into(), "Ctrl Alt n".into());
+            let b = collect(&cfg);
+            let rows: Vec<&Binding> = b.iter().filter(|x| x.id == "new-project").collect();
+            assert_eq!(rows.len(), 1, "one row after rebinding `{spelling}`");
+            assert_eq!(rows[0].zone, "global");
+            assert_eq!(rows[0].chords, vec!["Ctrl-Alt-n".to_string()], "{spelling}");
+            assert!(
+                !b.iter().any(|x| x.chords.iter().any(|c| c == "Alt-W")),
+                "stale default no longer advertised after rebinding `{spelling}`"
+            );
+        }
+    }
+
+    #[test]
+    fn whitespace_separated_legacy_overrides_match_dispatch() {
+        use crate::keymap::{Action, Mode, default_keymap_for, parse_chord};
+        use crate::sequence::MatchResult;
+
+        for (spelling, canonical, action) in [
+            ("new-workspace", "new-project", Action::NewWorkspace),
+            ("switch-workspace", "switch-project", Action::SwitchWorkspace),
+        ] {
+            for raw in ["Ctrl\tAlt F12", "Ctrl  Alt F12", "Ctrl\nAlt F12"] {
+                let mut cfg = Config::default();
+                cfg.keybinds.insert(spelling.into(), raw.into());
+                let b = collect(&cfg);
+                let rows: Vec<&Binding> = b.iter().filter(|x| x.id == canonical).collect();
+                assert_eq!(rows.len(), 1, "{spelling} {raw:?}");
+                assert_eq!(rows[0].zone, "global", "{spelling} {raw:?}");
+                assert_eq!(
+                    rows[0].chords,
+                    vec!["Ctrl-Alt-F12".to_string()],
+                    "{spelling} {raw:?}"
+                );
+                let effective = parse_chord(&rows[0].chords[0]).expect("display chord parses");
+                assert_eq!(
+                    effective,
+                    parse_chord(raw).expect("configured chord parses"),
+                    "{spelling} {raw:?} must dispatch like the listed row"
+                );
+                let mut map = default_keymap_for(&cfg, None, None);
+                let mut matched = MatchResult::None;
+                for key in effective {
+                    matched = map.dispatch(Mode::Normal, key);
+                }
+                assert_eq!(
+                    matched,
+                    MatchResult::Matched(action.clone()),
+                    "{spelling} {raw:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn custom_action_named_like_canonical_builtin_keeps_distinct_ids() {
+        use crate::keymap::{Action, Mode, default_keymap_for, parse_chord};
+        use crate::sequence::MatchResult;
+
+        for (canonical, legacy, default_chord, action) in [
+            (
+                "new-project",
+                "new-workspace",
+                "Alt-W",
+                Action::NewWorkspace,
+            ),
+            (
+                "switch-project",
+                "switch-workspace",
+                "Alt-O",
+                Action::SwitchWorkspace,
+            ),
+        ] {
+            let mut cfg = Config::default();
+            cfg.actions.push(thegn_core::config::CustomAction {
+                name: canonical.into(),
+                key: "Ctrl Alt F12".into(),
+                run: Some("true".into()),
+                action: None,
+                params: Default::default(),
+                menu: false,
+                hint: None,
+            });
+            let b = collect(&cfg);
+            assert!(!b.iter().any(|x| x.id == legacy), "legacy id folded");
+            let builtin = b
+                .iter()
+                .find(|x| x.id == canonical)
+                .expect("canonical builtin row kept");
+            assert_eq!(builtin.source, Source::Registry);
+            assert_eq!(builtin.chords, vec![default_chord.to_string()]);
+            let custom = b
+                .iter()
+                .find(|x| x.source == Source::Config)
+                .expect("custom action row kept");
+            assert_ne!(custom.id, canonical, "displayed ids stay distinct");
+            assert!(custom.id.starts_with(canonical));
+            assert_eq!(custom.chords, vec!["Ctrl-Alt-F12".to_string()]);
+            let mut ids: Vec<&str> = b.iter().map(|x| x.id.as_str()).collect();
+            ids.sort_unstable();
+            let before = ids.len();
+            ids.dedup();
+            assert_eq!(before, ids.len(), "displayed ids are unique");
+
+            let mut map = default_keymap_for(&cfg, None, None);
+            let keys = parse_chord("Ctrl Alt F12").expect("custom chord parses");
+            let mut matched = MatchResult::None;
+            for key in keys {
+                matched = map.dispatch(Mode::Normal, key);
+            }
+            assert_eq!(matched, MatchResult::Matched(Action::Custom(0)));
+
+            let mut map = default_keymap_for(&cfg, None, None);
+            let keys = parse_chord(&builtin.chords[0]).expect("builtin chord parses");
+            let mut matched = MatchResult::None;
+            for key in keys {
+                matched = map.dispatch(Mode::Normal, key);
+            }
+            assert_eq!(matched, MatchResult::Matched(action));
+        }
     }
 
     #[test]

@@ -253,7 +253,13 @@ pub enum DiskKind {
 pub fn disk_space(path: &std::path::Path) -> Option<(u64, u64, u8)> {
     let mut p = path;
     while !p.exists() {
-        p = p.parent()?;
+        let parent = p.parent()?;
+        // A relative path's last ancestor is the empty path, which never
+        // "exists"; its filesystem is the working directory's.
+        if parent.as_os_str().is_empty() {
+            return statvfs_space(std::path::Path::new("."));
+        }
+        p = parent;
     }
     statvfs_space(p)
 }
@@ -304,10 +310,28 @@ pub fn disk_free_pct(path: &std::path::Path) -> Option<u8> {
 /// Fixed-width (6 char) bytes/sec for the NET widget — stable width so the
 /// right-aligned stats block never shifts as numbers grow.
 pub fn fmt_rate(bps: u64) -> String {
+    // One decimal fits six columns only below 999.95; from there the rounded
+    // value gains a fourth integer digit, so drop the decimal instead.
+    let scaled = |value: f64, unit: char| {
+        if value < 999.95 {
+            format!("{value:.1}{unit}")
+        } else {
+            format!("{value:.0}{unit}")
+        }
+    };
+    const KIB: u64 = 1024;
+    const MIB: u64 = KIB * 1024;
+    const GIB: u64 = MIB * 1024;
+    const TIB: u64 = GIB * 1024;
+    const PIB: u64 = TIB * 1024;
+    const EIB: u64 = PIB * 1024;
     let s = match bps {
-        b if b >= 1024 * 1024 * 1024 => format!("{:.1}G", b as f64 / (1u64 << 30) as f64),
-        b if b >= 1024 * 1024 => format!("{:.1}M", b as f64 / (1 << 20) as f64),
-        b if b >= 1024 => format!("{:.0}K", b as f64 / 1024.0),
+        b if b >= EIB => scaled(b as f64 / EIB as f64, 'E'),
+        b if b >= PIB => scaled(b as f64 / PIB as f64, 'P'),
+        b if b >= TIB => scaled(b as f64 / TIB as f64, 'T'),
+        b if b >= GIB => scaled(b as f64 / GIB as f64, 'G'),
+        b if b >= MIB => scaled(b as f64 / MIB as f64, 'M'),
+        b if b >= KIB => format!("{:.0}K", b as f64 / KIB as f64),
         b => format!("{b}B"),
     };
     format!("{s:>6}")
@@ -420,6 +444,59 @@ mod tests {
         for v in [0, 999, 10_240, 5 << 20, 3 << 30] {
             assert_eq!(fmt_rate(v).chars().count(), 6, "{v}");
         }
+    }
+
+    /// Just under 1 GiB/s (reachable on 10GbE) the one-decimal MiB form
+    /// rounds to `1000.0M`, which overflowed the fixed six columns.
+    #[test]
+    fn rate_formatting_stays_fixed_width_just_below_the_next_unit() {
+        assert_eq!(fmt_rate(999 << 20), "999.0M");
+        assert_eq!(fmt_rate(1000 << 20), " 1000M");
+        assert_eq!(fmt_rate((1 << 30) - 1), " 1024M");
+        assert_eq!(fmt_rate(999 << 30), "999.0G");
+        assert_eq!(fmt_rate((1u64 << 30) * 99_995 / 100), "999.9G");
+        assert_eq!(fmt_rate((1u64 << 30) * 99_995 / 100 + 1), " 1000G");
+        assert_eq!(fmt_rate(1000 << 30), " 1000G");
+        assert_eq!(fmt_rate((1u64 << 40) - 1), " 1024G");
+        assert_eq!(fmt_rate(1u64 << 40), "  1.0T");
+        assert_eq!(fmt_rate(u64::MAX), " 16.0E");
+        for v in [
+            (1u64 << 20) * 99_995 / 100,
+            1000 << 20,
+            1023 << 20,
+            (1 << 30) - 1,
+            1000 << 30,
+            1023 << 30,
+            (1u64 << 30) * 99_995 / 100,
+            (1u64 << 40) - 1,
+            1u64 << 40,
+            1u64 << 50,
+            100_000u64 << 30,
+            u64::MAX,
+        ] {
+            assert_eq!(fmt_rate(v).chars().count(), 6, "{v}");
+        }
+    }
+
+    /// A relative, not-yet-created disk path (for example a relative
+    /// `[stats] disk_path`) walks up to the working directory's filesystem
+    /// instead of reporting nothing.
+    #[cfg(unix)]
+    #[test]
+    fn disk_space_of_missing_relative_path_uses_working_directory() {
+        let missing = std::path::PathBuf::from(format!(
+            "thegn-disk-space-missing-{}-{}/nested",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        assert!(!missing.exists());
+        assert_eq!(
+            disk_space(missing.as_path()).map(|(total, _, _)| total),
+            statvfs_space(std::path::Path::new(".")).map(|(total, _, _)| total)
+        );
+        assert!(disk_space(missing.as_path()).is_some());
     }
 
     /// Cross-platform contract: whatever backend compiled in, two samples

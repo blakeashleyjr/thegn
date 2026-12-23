@@ -293,9 +293,17 @@ pub(crate) fn collect_attention_with_ci(
     session: &crate::session::Session,
     db: &thegn_core::db::Db,
     status: &mut crate::sidebar::SidebarStatus,
+    activity: &BTreeMap<String, thegn_core::activity::ActivityEntry>,
     ci: &CiReader<'_>,
 ) {
-    collect_attention_inner(session, db, status, Some(ci), thegn_core::util::now());
+    collect_attention_inner(
+        session,
+        db,
+        status,
+        activity,
+        Some(ci),
+        thegn_core::util::now(),
+    );
 }
 
 #[cfg(test)]
@@ -304,13 +312,15 @@ pub(crate) fn collect_attention(
     db: &thegn_core::db::Db,
     status: &mut crate::sidebar::SidebarStatus,
 ) {
-    collect_attention_inner(session, db, status, None, thegn_core::util::now());
+    let activity = thegn_core::activity::read_entries();
+    collect_attention_inner(session, db, status, &activity, None, thegn_core::util::now());
 }
 
 fn collect_attention_inner(
     session: &crate::session::Session,
     db: &thegn_core::db::Db,
     status: &mut crate::sidebar::SidebarStatus,
+    activity: &BTreeMap<String, thegn_core::activity::ActivityEntry>,
     ci: Option<&CiReader<'_>>,
     now: i64,
 ) {
@@ -409,9 +419,8 @@ fn collect_attention_inner(
             })
     };
 
-    // Activity FSM snapshot, path-keyed with real state timestamps.
-    let activity = thegn_core::activity::read_entries();
-
+    // Activity FSM snapshot, path-keyed with real state timestamps, supplied by
+    // the caller so one hydration reads `activity.json` once.
     // Recency for the sidebar's `Live` sort: the last time each worktree was
     // busy (CPU or fresh output). Bucketed to 2s so sub-second poll jitter
     // between two co-active worktrees doesn't reorder them every hydration —
@@ -821,7 +830,14 @@ mod tests {
         let mut status = crate::sidebar::SidebarStatus::default();
         let now = thegn_core::util::now() + 8 * 24 * 3600;
 
-        collect_attention_inner(&session, &db, &mut status, None, now);
+        collect_attention_inner(
+            &session,
+            &db,
+            &mut status,
+            &thegn_core::activity::read_entries(),
+            None,
+            now,
+        );
 
         assert_ne!(
             status.attention["/wt/fail"].tier,
@@ -870,7 +886,13 @@ mod tests {
         let session = session_with(&[("app/c", path)]);
         let mut status = crate::sidebar::SidebarStatus::default();
 
-        collect_attention_with_ci(&session, &db, &mut status, &ci);
+        collect_attention_with_ci(
+            &session,
+            &db,
+            &mut status,
+            &thegn_core::activity::read_entries(),
+            &ci,
+        );
 
         assert_ne!(
             status.attention[path].reason,
@@ -905,7 +927,13 @@ mod tests {
         let session = session_with(&[("app/c", path)]);
         let mut status = crate::sidebar::SidebarStatus::default();
 
-        collect_attention_with_ci(&session, &db, &mut status, &ci);
+        collect_attention_with_ci(
+            &session,
+            &db,
+            &mut status,
+            &thegn_core::activity::read_entries(),
+            &ci,
+        );
 
         assert_eq!(
             status.attention[path].reason,
@@ -932,7 +960,13 @@ mod tests {
         let session = session_with(&[("app/c", path)]);
         let mut status = crate::sidebar::SidebarStatus::default();
 
-        collect_attention_with_ci(&session, &db, &mut status, &ci);
+        collect_attention_with_ci(
+            &session,
+            &db,
+            &mut status,
+            &thegn_core::activity::read_entries(),
+            &ci,
+        );
 
         // An unknown current provider context cannot vouch for cached rows.
         assert_ne!(
@@ -972,7 +1006,13 @@ mod tests {
         let session = session_with(&[("app/c", path)]);
         let mut status = crate::sidebar::SidebarStatus::default();
 
-        collect_attention_with_ci(&session, &db, &mut status, &ci);
+        collect_attention_with_ci(
+            &session,
+            &db,
+            &mut status,
+            &thegn_core::activity::read_entries(),
+            &ci,
+        );
 
         assert_eq!(
             status.attention[path].reason,
@@ -1003,7 +1043,13 @@ mod tests {
         let session = session_with(&[("app/c", path)]);
         let mut status = crate::sidebar::SidebarStatus::default();
 
-        collect_attention_with_ci(&session, &db, &mut status, &ci);
+        collect_attention_with_ci(
+            &session,
+            &db,
+            &mut status,
+            &thegn_core::activity::read_entries(),
+            &ci,
+        );
 
         assert_ne!(
             status.attention[path].reason,
@@ -1033,7 +1079,13 @@ mod tests {
         let session = session_with(&[("app/c", path)]);
         let mut status = crate::sidebar::SidebarStatus::default();
 
-        collect_attention_with_ci(&session, &db, &mut status, &ci);
+        collect_attention_with_ci(
+            &session,
+            &db,
+            &mut status,
+            &thegn_core::activity::read_entries(),
+            &ci,
+        );
 
         assert_ne!(
             status.attention[path].reason,
@@ -1072,7 +1124,13 @@ mod tests {
         let session = session_with(&[("app/c", path)]);
         let mut status = crate::sidebar::SidebarStatus::default();
 
-        collect_attention_with_ci(&session, &db, &mut status, &ci);
+        collect_attention_with_ci(
+            &session,
+            &db,
+            &mut status,
+            &thegn_core::activity::read_entries(),
+            &ci,
+        );
 
         assert_eq!(
             status.attention[path].reason,
@@ -1917,7 +1975,14 @@ mod tests {
             .ci_states
             .insert("/wt/stale".into(), crate::sidebar::CiBadge::Pass);
 
-        collect_attention_inner(&session, &db, &mut status, None, thegn_core::util::now());
+        collect_attention_inner(
+            &session,
+            &db,
+            &mut status,
+            &thegn_core::activity::read_entries(),
+            None,
+            thegn_core::util::now(),
+        );
 
         assert_eq!(
             status.ci_states.get("/wt/ci-badge-red"),
@@ -1973,7 +2038,14 @@ mod tests {
             .linked_issues
             .insert("/wt/stale".into(), ("OLD-1".into(), 1));
 
-        collect_attention_inner(&session, &db, &mut status, None, thegn_core::util::now());
+        collect_attention_inner(
+            &session,
+            &db,
+            &mut status,
+            &thegn_core::activity::read_entries(),
+            None,
+            thegn_core::util::now(),
+        );
 
         assert_eq!(
             status.linked_issues.get("/wt/issue-two"),
@@ -1998,7 +2070,14 @@ mod tests {
             .linked_issues
             .insert("/wt/stale".into(), ("OLD-1".into(), 1));
 
-        collect_attention_inner(&session, &db, &mut status, None, thegn_core::util::now());
+        collect_attention_inner(
+            &session,
+            &db,
+            &mut status,
+            &thegn_core::activity::read_entries(),
+            None,
+            thegn_core::util::now(),
+        );
 
         assert!(status.linked_issues.is_empty());
     }

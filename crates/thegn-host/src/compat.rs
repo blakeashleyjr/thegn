@@ -17,7 +17,7 @@ fn legacy_alias(args: &[String]) -> Option<LegacyAlias> {
         let arg = args[i].as_str();
         if command.is_none() {
             match arg {
-                "--config" | "--instance" | "--log-level" | "--profile" | "--set" => {
+                "--config" | "--connect" | "--instance" | "--log-level" | "--profile" | "--set" => {
                     i += 2;
                     continue;
                 }
@@ -119,6 +119,39 @@ mod tests {
         assert_eq!(
             legacy_alias(&argv(&["thegn", "--set", "foo=project", "program", "list"])),
             None
+        );
+    }
+
+    #[test]
+    fn connect_origin_value_is_not_mistaken_for_the_command() {
+        // `--connect` is a global option that takes a value; its origin must
+        // be skipped like `--profile`'s, or it is read as the command word.
+        assert_eq!(
+            legacy_alias(&argv(&["thegn", "--connect", "project", "program", "list"])),
+            None
+        );
+        assert_eq!(
+            legacy_alias(&argv(&[
+                "thegn",
+                "--connect",
+                "build-host-1",
+                "project",
+                "list"
+            ])),
+            Some(LegacyAlias::ProjectCommand)
+        );
+        assert_eq!(
+            legacy_alias(&argv(&[
+                "thegn",
+                "--connect",
+                "build-host-1",
+                "wt",
+                "new",
+                "x",
+                "--project",
+                "p"
+            ])),
+            Some(LegacyAlias::ProjectFlag)
         );
     }
 

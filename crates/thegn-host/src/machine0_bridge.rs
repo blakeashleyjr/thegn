@@ -134,7 +134,32 @@ fn lock_cache_file(file: &File) -> std::io::Result<CacheLockGuard<'_>> {
 
 fn read_cache_unlocked(name: &str) -> Option<(String, String)> {
     let ep: Endpoint = serde_json::from_slice(&std::fs::read(cache_path(name)).ok()?).ok()?;
-    (!ep.ip.is_empty()).then_some((ep.ip, ep.user))
+    // A malformed entry is a miss: it re-resolves instead of reaching ssh.
+    checked_endpoint(&ep.ip, &ep.user)
+        .is_ok()
+        .then_some((ep.ip, ep.user))
+}
+
+/// Refuse an endpoint that is not plain address and login-name text. Both
+/// halves come from outside this process (the machine0 API's `address` and
+/// `defaultSSHUsername`, or the on-disk cache) and become the `user@ip`
+/// argument of ssh/mosh, which follows the options with no `--`: a user such
+/// as `-oProxyCommand=…` would be parsed as an ssh option and run locally.
+/// The refusal names neither value, so remote text never reaches the pane.
+fn checked_endpoint(ip: &str, user: &str) -> Result<()> {
+    use thegn_core::config_validate::validate_ssh_host_setting;
+    let host_ok = ip.parse::<std::net::IpAddr>().is_ok()
+        || (!ip.contains('@') && validate_ssh_host_setting("address", ip).is_ok());
+    let user_ok = !user.is_empty()
+        && !user.contains('@')
+        && validate_ssh_host_setting("user", &format!("{user}@localhost")).is_ok();
+    if host_ok && user_ok {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "machine0-ssh: provider returned an invalid ssh address or user"
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -323,7 +348,7 @@ fn resolve_providers<'a>(
         let Some(res) = lookup(pc)? else {
             continue;
         };
-        match res {
+        match res.and_then(|(ip, user)| checked_endpoint(&ip, &user).map(|()| (ip, user))) {
             Ok((ip, user)) => {
                 let _ = with_cache_lock(|| {
                     write_cache_unlocked(name, &ip, &user);
@@ -413,15 +438,28 @@ fn mosh_argv(shim: &ssh_shim::SshShim, cmd: &[String]) -> Result<Vec<String>> {
 /// Build the plain-ssh interactive/exec argv (the non-mosh branch): `ssh [-tt]
 /// <opts…> user@ip [-- cmd]`. Interactive panes force PTY allocation (`-tt`);
 /// captured control reads stay non-tty. Pure over the shim's argv.
+///
+/// ssh joins its remote-command words with spaces and the remote login shell
+/// re-parses the result, so a multi-word argv (the provider wrap
+/// `/bin/sh -lc <script>`) is sent as one shell-quoted word. A single word is
+/// already one remote command line (the resident-bridge caller pre-quotes it)
+/// and passes through verbatim.
 fn ssh_argv(shim: &ssh_shim::SshShim, cmd: &[String], interactive: bool) -> Result<Vec<String>> {
     let mut argv = shim.base_argv()?;
     if interactive {
         // We own a PTY ⇒ force allocation; captured control reads stay non-tty.
         argv.insert(1, "-tt".into());
     }
-    if !cmd.is_empty() {
-        argv.push("--".into());
-        argv.extend(cmd.iter().cloned());
+    match cmd {
+        [] => {}
+        [line] => {
+            argv.push("--".into());
+            argv.push(line.clone());
+        }
+        words => {
+            argv.push("--".into());
+            argv.push(thegn_core::util::sh_join(words));
+        }
     }
     Ok(argv)
 }
@@ -637,7 +675,7 @@ mod tests {
             !argv.iter().any(|a| a == "-tt"),
             "no -tt when non-tty: {argv:?}"
         );
-        // A command is appended after `--`.
+        // A command is appended after `--`, as one remote command line.
         let argv = ssh_argv(
             &shim,
             &["/bin/sh".into(), "-lc".into(), "echo hi".into()],
@@ -645,7 +683,46 @@ mod tests {
         )
         .unwrap();
         let dd = argv.iter().position(|a| a == "--").expect("-- present");
-        assert_eq!(&argv[dd + 1..], &["/bin/sh", "-lc", "echo hi"]);
+        assert_eq!(&argv[dd + 1..], &["/bin/sh -lc 'echo hi'"]);
+    }
+
+    /// ssh hands `argv[after --].join(" ")` to the remote login shell. The
+    /// provider wrap (`/bin/sh -lc <script>`) must survive that re-parse with
+    /// the script intact, or `cd <dir> && gh …` runs `sh -lc cd` and then `gh`
+    /// in the remote home directory.
+    #[test]
+    #[cfg(unix)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: run a local sh to model the remote shell's re-parse"
+    )]
+    fn ssh_argv_keeps_a_provider_script_one_word_through_the_remote_shell() {
+        let shim = ssh_shim::SshShim {
+            name: "m0-dev".into(),
+            ip: "203.0.113.9".into(),
+            user: "root".into(),
+            key_path: "/state/ssh/id".into(),
+            scope: None,
+        };
+        let script = "printf '%s|' \"$0\" in-script".to_string();
+        let argv = ssh_argv(&shim, &["/bin/sh".into(), "-c".into(), script], false).unwrap();
+        let dd = argv.iter().position(|a| a == "--").expect("-- present");
+        // What OpenSSH sends as the remote command line.
+        let remote_line = argv[dd + 1..].join(" ");
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &remote_line])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "/bin/sh|in-script|",
+            "the script must reach the inner sh as one -c argument: {remote_line}"
+        );
+
+        // A single pre-quoted remote command line passes through verbatim.
+        let argv = ssh_argv(&shim, &["'thegn' 'bridge'".into()], false).unwrap();
+        let dd = argv.iter().position(|a| a == "--").expect("-- present");
+        assert_eq!(&argv[dd + 1..], &["'thegn' 'bridge'"]);
     }
 
     #[test]
@@ -775,6 +852,65 @@ mod tests {
             Some(("203.0.113.10".into(), "root".into()))
         );
         assert!(!down_path("m0-dev").exists());
+    }
+
+    #[test]
+    fn checked_endpoint_accepts_addresses_and_refuses_option_text() {
+        assert!(checked_endpoint("203.0.113.9", "root").is_ok());
+        assert!(checked_endpoint("2001:db8::9", "ubuntu").is_ok());
+        assert!(checked_endpoint("build-host-1.example.com", "dev_user.1").is_ok());
+        for (ip, user) in [
+            ("203.0.113.9", "-oProxyCommand=touch /tmp/pwned"),
+            ("203.0.113.9", "root@evil"),
+            ("203.0.113.9", ""),
+            ("-oProxyCommand=sh", "root"),
+            ("203.0.113.9 -v", "root"),
+            ("evil@203.0.113.9", "root"),
+            ("", "root"),
+            ("203.0.113.9\n", "root"),
+        ] {
+            assert!(checked_endpoint(ip, user).is_err(), "{ip:?} / {user:?}");
+        }
+    }
+
+    #[test]
+    fn a_provider_endpoint_that_would_inject_ssh_options_is_refused_and_not_cached() {
+        let _state = crate::testenv::IsolatedState::new();
+        let provider = thegn_core::config::EnvProviderConfig {
+            api_version: None,
+            provider: "machine0".into(),
+            ..Default::default()
+        };
+        let err = resolve_providers([&provider], "m0-dev", |_| {
+            Ok(Some(Ok((
+                "203.0.113.9".into(),
+                "-oProxyCommand=touch /tmp/pwned".into(),
+            ))))
+        })
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("invalid ssh address or user"), "{text}");
+        assert!(!text.contains("ProxyCommand"), "remote text echoed: {text}");
+        assert!(!cache_path("m0-dev").exists(), "refused endpoint cached");
+    }
+
+    #[test]
+    fn a_planted_cache_entry_with_option_text_is_a_miss() {
+        let _state = crate::testenv::IsolatedState::new();
+        std::fs::create_dir_all(cache_dir()).unwrap();
+        std::fs::write(
+            cache_path("m0-dev"),
+            br#"{"ip":"203.0.113.9","user":"-oProxyCommand=touch /tmp/pwned"}"#,
+        )
+        .unwrap();
+        assert_eq!(read_cache_unlocked("m0-dev"), None);
+        // The control read falls through to the provider (none configured)
+        // rather than handing the planted user to ssh.
+        let err = resolve(&Config::default(), "m0-dev", false).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("could not resolve"),
+            "planted entry must not resolve: {err:#}"
+        );
     }
 
     #[test]

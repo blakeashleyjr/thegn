@@ -2,7 +2,7 @@
 //!
 //! list / view / create / comment over `thegn_core::forge`.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use sha2::Digest as _;
 use thegn_core::forge::{CreateIssueOpts, ForgeIssue as Issue};
 use thegn_core::remote::GitLoc;
@@ -99,9 +99,10 @@ pub fn run(
             // `--status`/`--limit` select the tracker path; otherwise the
             // historical forge (`gh`) listing.
             if status.is_some() || limit.is_some() {
+                let scope_dir = tracker_scope_dir(target.worktree)?;
                 list_tracker_issues(
                     cfg,
-                    std::env::current_dir().ok().as_deref(),
+                    scope_dir.as_deref(),
                     config_path.parent().unwrap_or(std::path::Path::new("")),
                     status,
                     limit.unwrap_or(0),
@@ -360,6 +361,22 @@ fn append_tracker_listing(
             Err((true, format!("partial listing: {reason}")))
         }
         Err(error) => Err((false, error.to_string())),
+    }
+}
+
+/// The directory whose repository overlay scopes tracker-mode `issue list`:
+/// an explicit `--worktree` target when given, otherwise the current directory.
+/// An explicit target must resolve to a git repository; the implicit cwd may
+/// fall back to the global config when it is outside one.
+fn tracker_scope_dir(worktree: Option<String>) -> Result<Option<std::path::PathBuf>> {
+    match worktree {
+        Some(worktree) => {
+            let dir = resolve_worktree(Some(worktree));
+            let root = thegn_core::repo::main_worktree(&dir)
+                .with_context(|| format!("{} is not inside a git repository", dir.display()))?;
+            Ok(Some(root))
+        }
+        None => Ok(std::env::current_dir().ok()),
     }
 }
 
@@ -708,6 +725,28 @@ mod repo_scope_tests {
                 .len(),
             global
         );
+    }
+
+    #[test]
+    fn tracker_list_scope_honours_an_explicit_worktree_flag() {
+        let repo = overlay_repo();
+        let cfg = two_account_config();
+        let dir = tracker_scope_dir(Some(repo.path().to_string_lossy().into_owned())).unwrap();
+        assert_eq!(
+            tracker_router(&cfg, dir.as_deref()).provider_ids().len(),
+            1,
+            "an explicit --worktree must select that repo's issue overlay"
+        );
+    }
+
+    #[test]
+    fn tracker_list_scope_refuses_an_unresolved_explicit_worktree() {
+        let outside = tempfile::tempdir().unwrap();
+        let missing = outside.path().join("missing-checkout");
+        let error = tracker_scope_dir(Some(missing.to_string_lossy().into_owned()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not inside a git repository"), "{error}");
     }
 
     #[test]

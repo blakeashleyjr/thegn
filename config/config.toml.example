@@ -1609,12 +1609,14 @@ command = "aider --model sonnet"
 #
 # `[mcp.serve] scopes` is the GLOBAL ceiling on what those state tools may do,
 # resolved clamp-only: this ceiling, narrowed by the active profile overlay
-# (`[profiles.<p>.mcp_serve] scopes`), narrowed by the project overlay
-# (`[project.<slug>.mcp_serve] scopes`), with the `--scopes` flag intersecting
-# last. An inner level may only NARROW the outer one — a repo-local overlay can
-# never widen what you granted globally. Omit the key for no clamp (the `--scopes`
-# flag, defaulting to `read`, decides); an unknown/empty list serves docs only.
-# `thegn doctor` prints the effective ceiling and which level clamped it.
+# (`[profiles.<p>.mcp_serve] scopes`), narrowed by the startup worktree's trusted
+# workspace overlay (`[workspace.<slug>.mcp_serve] scopes`), with the `--scopes`
+# flag intersecting last. An inner level may only NARROW the outer one — a
+# workspace overlay can never widen what you granted globally. Omit a level's
+# key for no clamp at that level; when all configuration levels and the flag are
+# absent the built-in default is `read`, and when all configuration levels are
+# absent `--scopes` supplies the set directly. An unknown/empty list serves docs
+# only. `thegn doctor` prints the effective ceiling and which level clamped it.
 # [mcp.serve]
 # scopes = ["read"]     # read | write | git | exec | admin (read = listing/observing
 #                       #   tools; write adds session open/kill)
@@ -2133,7 +2135,7 @@ command = "git diff"
 # [[workflows.project.steps]]
 # name = "land"
 # kind = "land"
-
+#
 # Headless transport-error retry (THE-86): the daemon parks nonzero exits for
 # human review unless a future trusted typed exit signal is available. Final
 # terminal screen is ignored as exit evidence and never authorizes a relaunch.
@@ -2603,7 +2605,8 @@ active_mode = ""
 #   min_priority       — only fire at/above "info"|"notice"|"alert"
 #   modes / profile    — only under this active routing mode / profile
 # Actions: set_priority ("info"|"notice"|"alert"), route (a subset of
-# "inbox"/"desktop"/"toast"/"sound"), mute (drop ephemeral channels, keep inbox),
+# "inbox"/"desktop"/"toast"/"sound"), mute (drop ephemeral channels, keep inbox;
+# a later rule's route cannot re-enable them),
 # drop (drop entirely), sound ("bell"|"off"|<command>), stop (halt evaluation).
 # [[notifications.rules]]
 # name = "mute scratch worktrees"
@@ -3416,7 +3419,8 @@ on_dormant = "ask"
 #            injected as `--url`, or a configured connection name as `--connection`.
 #   docker — a host ("ssh://user@host") injected as `docker -H`.
 # Applies to create/inspect/exec/teardown alike. (Local backend detection still
-# probes the local host; set this only when you know the remote daemon is up.)
+# probes the local host; set this only when you know the remote daemon is up.
+# Other backends ignore it.)
 oci_host = ""
 
 # OCI runtime to run worktree containers under (`podman/docker --runtime <value>`).
@@ -3662,7 +3666,7 @@ on_floor_miss = "fail"
 # keepalive_interval_secs = 15   # ssh ServerAliveInterval (0 = off)
 # keepalive_count_max = 4        # ssh ServerAliveCountMax (~60s to declare dead)
 # connect_timeout_secs = 10      # ssh ConnectTimeout
-# control_persist_secs = 300     # idle ControlMaster lifetime
+# control_persist_secs = 300     # idle ControlMaster lifetime (0 = 1s; ssh treats 0 as indefinite)
 # tcp_keepalive = true           # kernel-level probes alongside ServerAlive
 # retry_attempts = 4             # transient retries per bring-up step
 # retry_base_delay_ms = 1000     # first backoff; doubles per attempt…
@@ -4814,6 +4818,8 @@ stream_gap_window_secs = 600
 # events, an [autopilot] repo, or [pr_queue] enabled. Only one poller of each
 # kind runs at a time; an open UI reads the daemon's results instead of
 # polling. Read when the daemon starts: restart the daemon after changing it.
+# `thegn serve` drives an enabled PR queue even with this off: a server has no
+# UI that could.
 headless_producers = false
 # Hold injected messages while a user draft is open until this many seconds of
 # quiet have passed. Set to 0 to release immediately.
@@ -4831,6 +4837,12 @@ input_hold_cap_secs = 60
 # Backend TCP bind (override per-run with `thegn serve --bind`). A bind override
 # alone can never authorize plaintext non-loopback exposure.
 bind = "127.0.0.1:5380"
+# Optional isolated health probe bind. Empty disables it. When set, this second
+# listener is unauthenticated and serves only `GET /health` and `GET /ready`
+# (state database, daemon admission, and configured Iroh relay readiness); it
+# never exposes the control API, browser bundle, or pairing routes. Bind it
+# only on a private network such as a Fly 6PN address (`[::]:8080`).
+health_bind = ""
 # `direct`: plaintext and loopback-only. `tls-terminated`: a TLS reverse proxy
 # on this same machine owns certificates and forwards HTTP, WebSocket, and gRPC
 # to the loopback backend. `tunnel`: an SSH/other encrypted tunnel exposes a
@@ -4864,10 +4876,12 @@ local_admin = true
 # client (a `tgc1_` token, the same scopes); `GET /pair` serves the pairing
 # redeem page the `thegn serve` startup URL points at.
 cors_origins = []
-# Optional static browser client bundle directory. Empty disables asset
-# serving. Set to the built GUI bundle directory; an invalid configured path
-# makes `thegn serve` fail before it opens the TCP listener. Override with
-# THEGN_SERVE_BROWSER_BUNDLE_DIR when packaging the GUI separately.
+# Optional static browser client bundle directory. Empty serves nothing,
+# except in the server image, which falls back to its packaged bundle; "off"
+# disables asset serving even there. Set to the built GUI bundle directory; an
+# invalid configured path makes `thegn serve` fail before it opens the TCP
+# listener. Override with THEGN_SERVE_BROWSER_BUNDLE_DIR when packaging the GUI
+# separately.
 browser_bundle_dir = ""
 # Sliding idle expiry for paired-device tokens, in days.
 device_token_idle_days = 30
@@ -5366,7 +5380,10 @@ persist = false                 # mirror rings to $XDG_STATE_HOME/thegn/replay/<
 # files are written 0600 under an 0700 directory, the control API returns only
 # the path (never the contents), and the verb is not exposed on MCP/plugins.
 [recording]
-# Where .cast files go. Empty ⇒ $XDG_STATE_HOME/thegn/recordings (per profile).
+# Where .cast files go. Empty (or whitespace only) ⇒
+# $XDG_STATE_HOME/thegn/recordings (per profile). A nonblank value is trimmed;
+# a leading `~` or `~/` expands to $HOME and everything after it stays under
+# that home (`~//casts` is $HOME/casts, not /casts).
 dir = ""
 # Size cap per recording (bytes). At the cap the writer finalizes a valid file
 # rather than filling the disk; the session is unaffected. 0 ⇒ no cap. (256 MiB)

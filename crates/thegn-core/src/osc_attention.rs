@@ -197,6 +197,13 @@ impl OscAttentionScanner {
                     0x07 => self.finish(out),
                     // Possibly `ESC \` (ST).
                     0x1b => self.state = State::BodyEsc,
+                    // CAN / SUB cancel the sequence (the emulator leaves the
+                    // OSC on them too). Without this the payload would keep
+                    // swallowing ordinary output until some later BEL.
+                    0x18 | 0x1a => self.reset(),
+                    // The emulator drops the other C0 controls inside an OSC
+                    // string; do the same so the body matches what it saw.
+                    0x00..=0x06 | 0x08..=0x17 | 0x19 | 0x1c..=0x1f => {}
                     _ => self.push(b),
                 },
                 State::BodyEsc => match b {
@@ -440,6 +447,32 @@ mod tests {
         // Split right between the abandoning ESC and the `]`.
         let out = scan(&[b"\x1b]0;title\x1b", b"]9;hi\x07"]);
         assert_eq!(out.first().map(|s| s.body.as_str()), Some("hi"));
+    }
+
+    /// CAN / SUB cancel an OSC. A cancelled payload must not keep absorbing
+    /// ordinary output and fire on a later, unrelated BEL.
+    #[test]
+    fn can_or_sub_cancels_the_payload() {
+        for cancel in [0x18_u8, 0x1a] {
+            let mut bytes = b"\x1b]9;stale".to_vec();
+            bytes.push(cancel);
+            bytes.extend_from_slice(b"build output\n\x07");
+            assert!(scan(&[&bytes]).is_empty(), "cancel byte {cancel:#x}");
+            // The scanner recovers for the next real sequence.
+            bytes.extend_from_slice(b"\x1b]9;fresh\x07");
+            let out = scan(&[&bytes]);
+            let bodies: Vec<&str> = out.iter().map(|s| s.body.as_str()).collect();
+            assert_eq!(bodies, vec!["fresh"], "cancel byte {cancel:#x}");
+        }
+    }
+
+    /// Other C0 controls inside the payload are dropped, as the emulator
+    /// drops them, so no newline or backspace reaches the stored body.
+    #[test]
+    fn c0_controls_inside_the_payload_are_dropped() {
+        let sig = one(b"\x1b]9;need\r\n\x08 input\x07").expect("should find");
+        assert_eq!(sig.body, "need input");
+        assert!(!sig.body.chars().any(char::is_control));
     }
 
     #[test]

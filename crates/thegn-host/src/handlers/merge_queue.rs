@@ -135,12 +135,18 @@ pub(crate) fn spawn_fold(fold_tx: &FoldTx, waker: &TerminalWaker, cfg: Config, a
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
         crate::fold_cancel::run_app_worker(|| {
-            let r = integrate::fold_active_repo(&cfg, &any_path);
+            let r = fold_blocking(&cfg, &any_path);
             if tx.send(r).is_ok() {
                 let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
             }
         });
     });
+}
+
+/// The blocking body of [`spawn_fold`]: run the shared fold, which enforces the
+/// actual repository's effective queue policy before any DB access or fold.
+fn fold_blocking(cfg: &Config, any_path: &Path) -> anyhow::Result<FoldReport> {
+    integrate::fold_active_repo(cfg, any_path)
 }
 
 /// Kick the agent-driven queue drain (`merge drain`) off the loop: collect the
@@ -179,86 +185,95 @@ fn with_drive_terminal(
     drive(&mut guarded_send);
 }
 
+/// What a queue drain will work on once its entry gates have passed.
+pub(crate) struct DrivePlan {
+    /// The repository's main checkout.
+    pub root: PathBuf,
+    /// The repo-resolved `[merge_queue]` policy.
+    pub mq: thegn_core::config::MergeQueueConfig,
+    /// The handle the driver writes its status transitions through.
+    pub db: Db,
+    /// The pending rows, in queue order. Empty when there is nothing to drain.
+    pub items: Vec<QueueItem>,
+}
+
+/// The entry gates of a queue drain, shared by the UI's off-loop drain and the
+/// daemon's service worker: resolve the main checkout, apply the THE-515
+/// overlay refusal and the repo's own `enabled` switch, the remote-target
+/// guard, and collect the rows still to drain. `Err` is the refusal to report.
+/// **Blocking** (git and the database).
+pub(crate) fn plan_drive(cfg: &Config, any_path: &std::path::Path) -> Result<DrivePlan, String> {
+    let Some(root) = integrate::main_checkout(any_path) else {
+        return Err("not inside a git repository".into());
+    };
+    // THE-515: the dispatch is armed on the GLOBAL `enabled` flag; the
+    // repo's resolved policy decides here. A refused (ambiguous) trusted
+    // overlay, or a queue the repo's own overlay turned off, drains
+    // nothing — no gates, no conflict agents.
+    if let Some(refusal) = cfg.workspace_overlay_refusal(&root) {
+        return Err(format!("{}: {refusal}", root.display()));
+    }
+    // Repo-resolved, inside the blocking task: the loop must not pay for the
+    // git call that derives the workspace slug.
+    let mq = cfg.repo_merge_queue(&root);
+    if !mq.enabled {
+        return Err(format!(
+            "Merge queue disabled for {} by its [project.*.merge_queue] block",
+            root.display()
+        ));
+    }
+    let db = Db::open().map_err(|e| format!("db: {e}"))?;
+    // The fold runs in the target repo's object store; a remote target must
+    // be drained on its own host (see the guidance).
+    let push_mode = mq.remote_mode == thegn_core::config::MergeRemoteMode::Push;
+    match crate::merge_ops::target_guard_for_mode(&db, &root, push_mode) {
+        Ok(Some(msg)) => return Err(msg),
+        Err(error) => return Err(format!("remote-target guard: {error}")),
+        Ok(None) => {}
+    }
+    let rows = merge_driver::rows_for_repo(&db, &root)
+        .map_err(|error| format!("merge queue unavailable: {error}"))?;
+    let items: Vec<QueueItem> = rows
+        .into_iter()
+        .filter(|r| r.status != "landed" && r.status != "ready")
+        .map(|r| QueueItem {
+            worktree: r.worktree,
+            branch: r.branch,
+            location: r.location,
+        })
+        .collect();
+    Ok(DrivePlan {
+        root,
+        mq,
+        db,
+        items,
+    })
+}
+
 /// The blocking body of [`spawn_drive`], separated so the entry gates are
 /// testable without a runtime.
 fn drive_blocking(cfg: &Config, any_path: &std::path::Path, mut send: impl FnMut(DriveMsg)) {
-    {
-        let Some(root) = integrate::main_checkout(any_path) else {
-            send(DriveMsg::Failed("not inside a git repository".into()));
-            return;
-        };
-        // THE-515: the dispatch is armed on the GLOBAL `enabled` flag; the
-        // repo's resolved policy decides here. A refused (ambiguous) trusted
-        // overlay, or a queue the repo's own overlay turned off, drains
-        // nothing — no gates, no conflict agents.
-        if let Some(refusal) = cfg.workspace_overlay_refusal(&root) {
-            send(DriveMsg::Failed(format!("{}: {refusal}", root.display())));
+    let plan = match plan_drive(cfg, any_path) {
+        Ok(plan) => plan,
+        Err(refusal) => {
+            send(DriveMsg::Failed(refusal));
             return;
         }
-        // Repo-resolved, inside the blocking task: the loop must not pay for the
-        // git call that derives the workspace slug.
-        let mq = cfg.repo_merge_queue(&root);
-        if !mq.enabled {
-            send(DriveMsg::Failed(format!(
-                "Merge queue disabled for {} by its [project.*.merge_queue] block",
-                root.display()
-            )));
-            return;
-        }
-        let db = match Db::open() {
-            Ok(d) => d,
-            Err(e) => {
-                send(DriveMsg::Failed(format!("db: {e}")));
-                return;
-            }
-        };
-        // The fold runs in the target repo's object store; a remote target must
-        // be drained on its own host (see the guidance).
-        let push_mode = mq.remote_mode == thegn_core::config::MergeRemoteMode::Push;
-        match crate::merge_ops::target_guard_for_mode(&db, &root, push_mode) {
-            Ok(Some(msg)) => {
-                send(DriveMsg::Failed(msg));
-                return;
-            }
-            Err(error) => {
-                send(DriveMsg::Failed(format!("remote-target guard: {error}")));
-                return;
-            }
-            Ok(None) => {}
-        }
-        let rows = match merge_driver::rows_for_repo(&db, &root) {
-            Ok(rows) => rows,
-            Err(error) => {
-                send(DriveMsg::Failed(format!(
-                    "merge queue unavailable: {error}"
-                )));
-                return;
-            }
-        };
-        let items: Vec<QueueItem> = rows
-            .into_iter()
-            .filter(|r| r.status != "landed" && r.status != "ready")
-            .map(|r| QueueItem {
-                worktree: r.worktree,
-                branch: r.branch,
-                location: r.location,
-            })
-            .collect();
-        if items.is_empty() {
-            send(DriveMsg::Done(DriveOutcome::default()));
-            return;
-        }
-        let out = merge_driver::drive_queue(&mq, cfg, &root, &db, items, |s| {
-            send(DriveMsg::Step {
-                worktree: s.worktree.to_string(),
-                branch: s.branch.to_string(),
-                status: s.status.to_string(),
-                detail: s.detail.to_string(),
-                fields: s.fields.clone(),
-            });
-        });
-        send(DriveMsg::Done(out));
+    };
+    if plan.items.is_empty() {
+        send(DriveMsg::Done(DriveOutcome::default()));
+        return;
     }
+    let out = merge_driver::drive_queue(&plan.mq, cfg, &plan.root, &plan.db, plan.items, |s| {
+        send(DriveMsg::Step {
+            worktree: s.worktree.to_string(),
+            branch: s.branch.to_string(),
+            status: s.status.to_string(),
+            detail: s.detail.to_string(),
+            fields: s.fields.clone(),
+        });
+    });
+    send(DriveMsg::Done(out));
 }
 
 // ---------------------------------------------------------------------------
@@ -355,7 +370,7 @@ pub(crate) fn dispatch_drain(
 // Loop-side channel drains
 // ---------------------------------------------------------------------------
 
-fn fold_summary(landed: usize, deferred: usize, complete: bool) -> String {
+pub(crate) fn fold_summary(landed: usize, deferred: usize, complete: bool) -> String {
     let prefix = if complete {
         "Integrated"
     } else {
@@ -725,7 +740,10 @@ fn notify_queue(ctx: &mut DrainCtx, kind: NotificationKind, worktree: &str, mess
             worktree_path: worktree.to_string(),
         };
         ctx.event_bus.publish_with_notification(
-            &thegn_core::event_bus::Event::NotificationReceived { notification: n },
+            &thegn_core::event_bus::Event::NotificationReceived {
+                notification: n,
+                priority: dec.effective_priority,
+            },
         );
     }
     let (kind, wt, msg) = (kind.as_str(), worktree.to_string(), message);
@@ -931,6 +949,7 @@ fn deliver_persistence_transient(
         };
         event_bus.publish_with_notification(&thegn_core::event_bus::Event::NotificationReceived {
             notification,
+            priority: decision.effective_priority,
         });
     }
 }
@@ -1038,7 +1057,11 @@ fn clear_gate(
 /// on `spawn_blocking`, reports its outcome as a [`DriveMsg::Note`] (or
 /// `Done`/`Failed` for a land), and kicks a model refresh.
 pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
-    let row = ctx.model.panel.merge_queue.get(cursor);
+    // The cursor indexes the section's VISIBLE list, which a selected pipeline
+    // lane narrows; indexing the unfiltered queue acted on another branch.
+    let lane = crate::panel::scope::pipeline_lane();
+    let row =
+        crate::panel::sections::merge_queue::row_at_cursor(ctx.model, lane.as_deref(), cursor);
     let action = match row_action_for(key, row.map(|r| r.status.as_str())) {
         Ok(a) => a,
         Err(hint) => {
@@ -1056,8 +1079,10 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
     // Only the cheap global `enabled` flag is read on the loop; the repo-scoped
     // resolution happens inside the spawn_blocking closures below, because
     // deriving the workspace slug shells out to git (see `repo::repo_name`) and
-    // the loop must never block on I/O.
-    let mq = ctx.cfg.clone();
+    // the loop must never block on I/O. Only the arms that hand the config to
+    // a worker clone it once: a refused Land, Retry, and the empty or
+    // first-press ClearLanded path no longer copy the whole `Config`. Drain
+    // still clones before `dispatch_drain` rejects an already-running fold.
     let note = NoteWire {
         drive_tx: ctx.drive_tx.clone(),
         refresh_tx: ctx.refresh_tx.clone(),
@@ -1065,11 +1090,13 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
     };
     match action {
         MqAction::AddCurrent => {
+            let mq = ctx.cfg.clone();
             let wt = ctx.active_wt.clone();
             ctx.model.status = "Merge queue: queueing current worktree…".into();
             tokio::task::spawn_blocking(move || note.send(add_worktree(&mq, &wt)));
         }
         MqAction::AddAll => {
+            let mq = ctx.cfg.clone();
             let wt = ctx.active_wt.clone();
             ctx.model.status = "Merge queue: queueing all eligible branches…".into();
             tokio::task::spawn_blocking(move || note.send(add_all(&mq, &wt)));
@@ -1080,12 +1107,12 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
             };
             // Optimistic: drop the row now; the refresh confirms.
             ctx.model.panel.merge_queue.retain(|r| r.worktree != wt);
-            let mq = mq.clone();
+            let mq = ctx.cfg.clone();
             tokio::task::spawn_blocking(move || {
                 // Dequeue + un-file, so removing from the queue also pulls the
                 // worktree out of its "Merging"/"Needs attention" folder.
                 note.send(match Db::open() {
-                    Ok(db) => match crate::merge_ops::dequeue_worktree(&mq, &db, Path::new(&wt)) {
+                    Ok(db) => match crate::merge_ops::dequeue_stored_row(&mq, &db, &wt) {
                         Ok(()) => "Removed from queue".to_string(),
                         Err(e) => format!("Remove failed: {e}"),
                     },
@@ -1207,24 +1234,7 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
                     note.send("Merge queue: nothing landed to clear in this project".into());
                     return;
                 }
-                let expire = sweep_cfg.repo_merge_queue(&root).on_landed
-                    == thegn_core::config::OnLanded::Expire;
-                let swept = if expire {
-                    crate::merge_sweep::sweep(&sweep_cfg, &root, true)
-                } else {
-                    crate::merge_sweep::SweepReport::default()
-                };
-                let ok = if expire {
-                    // Only successful collector writes are ours to report;
-                    // a concurrently revoked/missing row is not a deletion.
-                    Ok(swept
-                        .cleared_rows
-                        .iter()
-                        .filter(|path| repo_landed.iter().any(|row| &row.worktree == *path))
-                        .count())
-                } else {
-                    clear_landed_in_repo(&db, &root, &repo_landed)
-                };
+                let (ok, swept) = clear_landed_by_repo_policy(&sweep_cfg, &db, &root, &repo_landed);
                 let removed = swept.collected.len() + swept.collected_partial.len();
                 let tail = if removed == 0 {
                     String::new()
@@ -1265,7 +1275,7 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
                 ctx.toasts,
                 ctx.drive_tx,
                 ctx.waker,
-                mq,
+                ctx.cfg.clone(),
                 ctx.active_wt.clone(),
             );
         }
@@ -1310,8 +1320,9 @@ pub(crate) fn sidebar_action(action: SidebarMq, ctx: MqKeyCtx) {
     // Only the cheap global `enabled` flag is read on the loop; the repo-scoped
     // resolution happens inside the spawn_blocking closures below, because
     // deriving the workspace slug shells out to git (see `repo::repo_name`) and
-    // the loop must never block on I/O.
-    let mq = ctx.cfg.clone();
+    // the loop must never block on I/O. Each arm that hands the config to a
+    // worker clones it once; a refused Land clones none. Drain still clones
+    // before `dispatch_drain` rejects an already-running fold.
     let note = NoteWire {
         drive_tx: ctx.drive_tx.clone(),
         refresh_tx: ctx.refresh_tx.clone(),
@@ -1320,16 +1331,19 @@ pub(crate) fn sidebar_action(action: SidebarMq, ctx: MqKeyCtx) {
     let wt = ctx.active_wt.clone();
     match action {
         SidebarMq::Add => {
+            let mq = ctx.cfg.clone();
             ctx.model.status = "Merge queue: queueing worktree…".into();
             tokio::task::spawn_blocking(move || note.send(add_worktree(&mq, &wt)));
         }
         SidebarMq::AddAll => {
+            let mq = ctx.cfg.clone();
             ctx.model.status = "Merge queue: queueing all eligible branches…".into();
             tokio::task::spawn_blocking(move || note.send(add_all(&mq, &wt)));
         }
         SidebarMq::Retry => {
             // enqueue is an upsert that resets the row to `queued`, so requeuing a
             // present row is exactly the add path.
+            let mq = ctx.cfg.clone();
             ctx.model.status = "Merge queue: requeueing…".into();
             tokio::task::spawn_blocking(move || note.send(add_worktree(&mq, &wt)));
         }
@@ -1337,7 +1351,7 @@ pub(crate) fn sidebar_action(action: SidebarMq, ctx: MqKeyCtx) {
             let wt_s = wt.to_string_lossy().to_string();
             // Optimistic: drop the row now; the refresh confirms.
             ctx.model.panel.merge_queue.retain(|r| r.worktree != wt_s);
-            let mq = mq.clone();
+            let mq = ctx.cfg.clone();
             tokio::task::spawn_blocking(move || {
                 // Dequeue + un-file: leaving the queue also leaves the folder.
                 note.send(match Db::open() {
@@ -1372,7 +1386,7 @@ pub(crate) fn sidebar_action(action: SidebarMq, ctx: MqKeyCtx) {
         }
         SidebarMq::Clear => {
             ctx.model.status = "Merge queue: clearing…".into();
-            let mq = mq.clone();
+            let mq = ctx.cfg.clone();
             tokio::task::spawn_blocking(move || note.send(clear_repo_note(&wt, &mq)));
         }
         SidebarMq::Drain => {
@@ -1382,7 +1396,7 @@ pub(crate) fn sidebar_action(action: SidebarMq, ctx: MqKeyCtx) {
                 ctx.toasts,
                 ctx.drive_tx,
                 ctx.waker,
-                mq,
+                ctx.cfg.clone(),
                 wt,
             );
         }
@@ -1446,6 +1460,12 @@ fn add_worktree(cfg: &Config, wt: &Path) -> String {
     // Resolved HERE, off the event loop: the per-repo layer needs the repo root,
     // and deriving the workspace slug shells out to git.
     let mq = &cfg.repo_merge_queue(&root);
+    if !mq.enabled {
+        return format!(
+            "Add refused: merge queue disabled for {} by its [project.*.merge_queue] block",
+            root.display()
+        );
+    }
     let target = integrate::resolve_target(mq, &root);
     let branch = match crate::merge_ops::branch_of(wt) {
         Ok(Some(branch)) => branch,
@@ -1479,6 +1499,12 @@ fn add_all(cfg: &Config, any_path: &Path) -> String {
         return format!("Add refused: {refusal}");
     }
     let mq = &cfg.repo_merge_queue(&root);
+    if !mq.enabled {
+        return format!(
+            "Add refused: merge queue disabled for {} by its [project.*.merge_queue] block",
+            root.display()
+        );
+    }
     let target = integrate::resolve_target(mq, &root);
     let cands = match integrate::candidate_branches(mq, &root, &target) {
         Ok(c) => c,
@@ -1589,6 +1615,17 @@ fn conflict_row_status(driver_refusal: Option<&str>) -> MqStatus {
 /// fold/gate/CAS core as `thegn merge land`, recording the outcome on the queue
 /// row. Returns the terminal `DriveMsg` (a `Done` clears the inflight flag).
 fn land_ready(cfg: &thegn_core::config::Config, wt: &str) -> DriveMsg {
+    // CLI parity with `thegn merge land`: a repo whose own queue policy is off
+    // (or whose overlay is refused) never runs its gate or advances its target
+    // from the panel/sidebar, even though the keypress is armed globally. Require
+    // a resolved checkout before admitting the operation; never skip the check
+    // on a transient lookup failure.
+    let Some(root) = integrate::main_checkout(Path::new(wt)) else {
+        return DriveMsg::Failed("land: repository root unavailable".into());
+    };
+    if let Some(refusal) = integrate::repo_queue_refusal(cfg, &root) {
+        return DriveMsg::Failed(format!("land: {refusal}"));
+    }
     let db = Db::open().map_err(|error| error.to_string());
     let db_ref = match &db {
         Ok(db) => db,
@@ -1602,6 +1639,9 @@ fn land_ready(cfg: &thegn_core::config::Config, wt: &str) -> DriveMsg {
         Some(root) => root,
         None => return DriveMsg::Failed("land: repository root unavailable".into()),
     };
+    if let Some(refusal) = integrate::repo_queue_refusal(cfg, &root) {
+        return DriveMsg::Failed(format!("land: {refusal}"));
+    }
     let push_mode =
         cfg.repo_merge_queue(&root).remote_mode == thegn_core::config::MergeRemoteMode::Push;
     match crate::merge_ops::target_guard_for_mode(db_ref, &root, push_mode) {
@@ -1901,10 +1941,223 @@ fn clear_landed_in_repo(
     crate::merge_sweep::clear_selected_landed(db, &scoped)
 }
 
+fn clear_landed_by_repo_policy(
+    cfg: &Config,
+    db: &Db,
+    repo_root: &Path,
+    selected: &[MergeQueueRow],
+) -> (anyhow::Result<usize>, crate::merge_sweep::SweepReport) {
+    let repo_mq = cfg.repo_merge_queue(repo_root);
+    let expire = repo_mq.on_landed == thegn_core::config::OnLanded::Expire
+        && repo_mq.merged_ttl_secs != 0;
+    if expire {
+        let swept = crate::merge_sweep::sweep(cfg, repo_root, true);
+        // Only successful collector writes are ours to report; a concurrently
+        // revoked or missing row is not a deletion.
+        let cleared = swept
+            .cleared_rows
+            .iter()
+            .filter(|path| selected.iter().any(|row| &row.worktree == *path))
+            .count();
+        (Ok(cleared), swept)
+    } else {
+        (
+            clear_landed_in_repo(db, repo_root, selected),
+            crate::merge_sweep::SweepReport::default(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use thegn_core::store::WorkspaceStore;
+    use thegn_core::store::{CacheStore, WorkspaceStore};
+
+    #[test]
+    fn clear_landed_with_zero_ttl_removes_row_and_preserves_worktree_and_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let db = Db::open_memory().unwrap();
+        let root = parent.join("zero-ttl-panel-clear");
+        let worktree = root.join("feature");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&worktree).unwrap();
+        let root_path = root.to_str().unwrap();
+        let worktree_path = worktree.to_str().unwrap();
+        db.put_worktree("feature", root_path, worktree_path, "feature", None, None)
+            .unwrap();
+        db.enqueue_merge(worktree_path, "feature", "main").unwrap();
+        db.update_merge_status(worktree_path, "landed", Some("oid"), None, None)
+            .unwrap();
+        let mut cfg = Config::default();
+        cfg.merge_queue.on_landed = thegn_core::config::OnLanded::Expire;
+        cfg.merge_queue.merged_ttl_secs = 0;
+        db.put_pr_cache(worktree_path, "feature", "{\"cached\":true}")
+            .unwrap();
+        let selected = db.list_merge_queue().unwrap();
+
+        let (cleared, swept) = clear_landed_by_repo_policy(&cfg, &db, &root, &selected);
+
+        assert_eq!(cleared.unwrap(), 1);
+        assert!(swept.is_empty());
+        assert!(worktree.exists());
+        assert!(db.list_merge_queue().unwrap().is_empty());
+        assert!(db.worktree_record(worktree_path).unwrap().is_some());
+        assert_eq!(
+            db.get_pr_cache(worktree_path)
+                .unwrap()
+                .map(|(json, _)| json),
+            Some("{\"cached\":true}".into())
+        );
+    }
+
+    fn source_arm<'a>(source: &'a str, marker: &str, next_prefix: &str) -> &'a str {
+        let start = source.find(marker).expect("source arm start");
+        let rest = &source[start + marker.len()..];
+        let end = rest.find(next_prefix).unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    #[test]
+    fn key_actions_clone_config_only_on_worker_handoff_paths() {
+        let source = include_str!("merge_queue.rs");
+        let section_start = source
+            .find("pub(crate) fn section_key(")
+            .expect("section_key");
+        let section_rest = &source[section_start..];
+        let section_end = section_rest
+            .find("pub enum SidebarMq")
+            .expect("section_key end");
+        let section = &section_rest[..section_end];
+        let (section_prefix, _) = section
+            .split_once("match action {")
+            .expect("section_key action match");
+        assert!(
+            !section_prefix.contains("ctx.cfg.clone()"),
+            "section_key must not clone Config before selecting an action arm"
+        );
+
+        let section_retry = source_arm(
+            section,
+            "        MqAction::Retry => {",
+            "\n        MqAction::",
+        );
+        assert!(
+            !section_retry.contains("ctx.cfg.clone()"),
+            "panel Retry must not copy Config"
+        );
+
+        let section_land = source_arm(
+            section,
+            "        MqAction::Land => {",
+            "\n        MqAction::",
+        );
+        let land_armed = section_land
+            .find("*ctx.fold_inflight = true;")
+            .expect("Land arms the fold after checking it");
+        let land_clone = section_land
+            .find("ctx.cfg.clone()")
+            .expect("Land clones Config for its worker");
+        assert!(
+            land_clone > land_armed,
+            "Land must clone Config only after the fold gate accepts"
+        );
+        assert_eq!(section_land.matches("ctx.cfg.clone()").count(), 1);
+
+        let clear_landed = source_arm(
+            section,
+            "        MqAction::ClearLanded => {",
+            "\n        MqAction::",
+        );
+        let clear_gate = clear_landed
+            .find("if let Err(prompt) = clear_gate(")
+            .expect("ClearLanded two-press gate");
+        let clear_clone = clear_landed
+            .find("ctx.cfg.clone()")
+            .expect("ClearLanded clones Config for its worker");
+        assert!(
+            clear_clone > clear_gate,
+            "ClearLanded must clone Config only after clear_gate accepts"
+        );
+        assert_eq!(clear_landed.matches("ctx.cfg.clone()").count(), 1);
+
+        let section_remove = source_arm(
+            section,
+            "        MqAction::Remove => {",
+            "\n        MqAction::",
+        );
+        assert_eq!(
+            section_remove.matches("ctx.cfg.clone()").count(),
+            1,
+            "accepted panel Remove copies Config once"
+        );
+
+        let sidebar_start = source
+            .find("pub(crate) fn sidebar_action(")
+            .expect("sidebar_action");
+        let sidebar_rest = &source[sidebar_start..];
+        let sidebar_end = sidebar_rest
+            .find("fn clear_repo_note(")
+            .expect("sidebar_action end");
+        let sidebar = &sidebar_rest[..sidebar_end];
+        let (sidebar_prefix, _) = sidebar
+            .split_once("match action {")
+            .expect("sidebar_action action match");
+        assert!(
+            !sidebar_prefix.contains("ctx.cfg.clone()"),
+            "sidebar_action must not clone Config before selecting an action arm"
+        );
+
+        let sidebar_land = source_arm(
+            sidebar,
+            "        SidebarMq::Land => {",
+            "\n        SidebarMq::",
+        );
+        let sidebar_armed = sidebar_land
+            .find("*ctx.fold_inflight = true;")
+            .expect("sidebar Land arms the fold after checking it");
+        let sidebar_clone = sidebar_land
+            .find("ctx.cfg.clone()")
+            .expect("sidebar Land clones Config for its worker");
+        assert!(
+            sidebar_clone > sidebar_armed,
+            "sidebar Land must clone Config only after the fold gate accepts"
+        );
+        assert_eq!(sidebar_land.matches("ctx.cfg.clone()").count(), 1);
+
+        let sidebar_retry = source_arm(
+            sidebar,
+            "        SidebarMq::Retry => {",
+            "\n        SidebarMq::",
+        );
+        assert_eq!(
+            sidebar_retry.matches("ctx.cfg.clone()").count(),
+            1,
+            "accepted sidebar Retry copies Config once"
+        );
+
+        let sidebar_remove = source_arm(
+            sidebar,
+            "        SidebarMq::Remove => {",
+            "\n        SidebarMq::",
+        );
+        assert_eq!(
+            sidebar_remove.matches("ctx.cfg.clone()").count(),
+            1,
+            "accepted sidebar Remove copies Config once"
+        );
+
+        let sidebar_clear = source_arm(
+            sidebar,
+            "        SidebarMq::Clear => {",
+            "\n        SidebarMq::",
+        );
+        assert_eq!(
+            sidebar_clear.matches("ctx.cfg.clone()").count(),
+            1,
+            "accepted sidebar Clear copies Config once"
+        );
+    }
 
     #[test]
     fn clear_landed_in_repo_preserves_other_repositories() {
@@ -2295,6 +2548,56 @@ mod tests {
         assert!(matches!(&sent[0], DriveMsg::Failed(m) if m.contains("disabled")));
     }
 
+    /// The panel/sidebar land, add, add-all and integrate are armed on the
+    /// GLOBAL flag; each must still refuse a repo whose own
+    /// `[workspace.<slug>] merge_queue.enabled = false` turned the queue off,
+    /// as the CLI verbs and the drain do, before any gate or ref write.
+    #[test]
+    fn panel_land_add_and_integrate_honour_the_repo_resolved_enabled_flag() {
+        let (_state, repo) = refused_acme();
+        let mut cfg = Config::default();
+        cfg.merge_queue.enabled = true;
+        let mut ws = thegn_core::config::WorkspaceConfig {
+            repo_path: Some(repo.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        ws.merge_queue.enabled = Some(false);
+        cfg.workspace.insert("acme".into(), ws);
+        assert!(!cfg.repo_merge_queue(&repo).enabled);
+
+        let wt = repo.to_string_lossy().into_owned();
+        assert!(
+            matches!(land_ready(&cfg, &wt), DriveMsg::Failed(m) if m.contains("disabled")),
+            "land must refuse a repo-disabled queue"
+        );
+        let added = add_worktree(&cfg, &repo);
+        assert!(
+            added.starts_with("Add refused") && added.contains("disabled"),
+            "{added}"
+        );
+        let added_all = add_all(&cfg, &repo);
+        assert!(
+            added_all.starts_with("Add refused") && added_all.contains("disabled"),
+            "{added_all}"
+        );
+        let folded = fold_blocking(&cfg, &repo).expect_err("integrate must refuse");
+        assert!(folded.to_string().contains("disabled"), "{folded:#}");
+        let shared_fold = integrate::fold_active_repo(&cfg, &repo)
+            .expect_err("the shared fold entry must refuse without the handler lookup");
+        assert!(
+            shared_fold.to_string().contains("disabled"),
+            "{shared_fold:#}"
+        );
+        let shared_land = match crate::cmd::land::land_branch_pinned_pulled(&cfg, &repo, None) {
+            Ok(_) => panic!("the queue-aware land entry must refuse without the handler lookup"),
+            Err(error) => error,
+        };
+        assert!(
+            shared_land.to_string().contains("disabled"),
+            "{shared_land:#}"
+        );
+    }
+
     #[test]
     fn failed_fold_summary_never_claims_integration_completed() {
         assert_eq!(
@@ -2323,6 +2626,68 @@ mod tests {
             agent_attempts: 0,
             isolated: false,
         }
+    }
+
+    /// `l` at visible cursor 0 under a pipeline lane acts on the lane's row
+    /// (queued, refused), not the unfiltered first row (ready, would land).
+    #[test]
+    fn section_key_uses_the_lane_scoped_row() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let mut model = crate::chrome::FrameModel::default();
+        model.panel.merge_queue = vec![row("/wt/a", "ready"), row("/wt/b", "queued")];
+        model.dispatches.rows = vec![thegn_core::issue::AgentDispatch {
+            id: 1,
+            issue_id: "THE-ISO-1".to_string(),
+            worktree_path: "/wt/b".to_string(),
+            agent_name: "worker".to_string(),
+            dispatched_at_ms: 1_000,
+            status: thegn_core::issue::AgentDispatchStatus::Running,
+            stage: Some("code".to_string()),
+            parent_id: None,
+            session_id: None,
+            artifact_path: None,
+            note: None,
+            chunk_path: None,
+            report: None,
+            exit_code: None,
+            exited_at_ms: None,
+        }];
+        model.dispatches.lanes = crate::sidebar_pipeline::lanes(&model.dispatches.rows);
+        let keys: Vec<String> = model.dispatches.lanes.iter().map(|l| l.key.clone()).collect();
+        assert!(crate::panel::scope::set_pipeline_lane(Some("THE-ISO-1"), &keys));
+
+        let mut cfg = Config::default();
+        cfg.merge_queue.enabled = true;
+        let (refresh_tx, _refresh_rx) = tokio_mpsc::unbounded_channel();
+        let (drive_tx, _drive_rx) = tokio_mpsc::unbounded_channel();
+        let mut fold_inflight = true;
+        let mut toasts = Toasts::default();
+        let mut guard = crate::panel::confirm::TwoPress::default();
+        let handled = section_key(
+            'l',
+            0,
+            MqKeyCtx {
+                model: &mut model,
+                cfg: &cfg,
+                active_wt: PathBuf::from("/wt/b"),
+                refresh_tx: &refresh_tx,
+                waker: &waker,
+                drive_tx: &drive_tx,
+                fold_inflight: &mut fold_inflight,
+                toasts: &mut toasts,
+                guard: &mut guard,
+                now: Instant::now(),
+            },
+        );
+        crate::panel::scope::set_pipeline_lane(None, &[]);
+        assert!(handled);
+        assert_eq!(
+            model.status,
+            "Merge queue: only a ready (gated green) branch can be landed"
+        );
     }
 
     #[test]

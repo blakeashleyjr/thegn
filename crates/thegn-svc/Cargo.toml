@@ -95,14 +95,15 @@ iroh = { workspace = true, optional = true }
 # Control plane (src/control/): the daemon's HTTP+WS surface (axum) + the CLI
 # client (hyper one-shot requests over unix/TCP). sha2 hashes token secrets;
 # getrandom is the mint-time CSPRNG. hyper/hyper-util/http-body-util are
-# already in the tree transitively via axum — pinned here for the client side.
+# already in the tree transitively via axum — pinned here for the client side
+# and for the Iroh control listener's hyper server (header-read timeout).
 axum = { workspace = true, features = ["ws"] }
 # CORS layer for browser-hosted thin clients (`[serve] cors_origins`); already
 # in the tree transitively, pinned here for the `cors` feature only.
 tower-http = { workspace = true, features = ["cors"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
-hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 sha2 = "0.11"
 unicode-normalization = "0.1"

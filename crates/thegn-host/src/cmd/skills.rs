@@ -4,6 +4,7 @@ use anyhow::Result;
 use clap::Subcommand;
 use serde::Serialize;
 use thegn_core::config::Config;
+use thegn_core::pipeline_report::display_cell;
 use thegn_core::skills::{SeedPhase, SkillSource, validate_name};
 
 #[derive(Subcommand, Clone)]
@@ -70,22 +71,41 @@ fn list(cfg: &Config, json: bool) -> Result<()> {
         "SOURCE"
     );
     for skill in &output.skills {
-        let source = match skill.source {
-            SkillSource::Embedded { .. } => "embedded",
-            SkillSource::User { .. } => "user",
-        };
-        thegn_core::outln!(
-            "{:<18} {:<12} {:<20} {:<24} {:<9} {}",
-            skill.name,
-            skill.gate,
-            skill.harnesses.join(","),
-            skill.when.join(","),
-            source,
-            skill.description
-        );
+        thegn_core::outln!("{}", list_line(skill));
     }
     print_diagnostics(&output.diagnostics);
     Ok(())
+}
+
+fn list_line(skill: &thegn_svc::control::SkillInfo) -> String {
+    let source = match skill.source {
+        SkillSource::Embedded { .. } => "embedded",
+        SkillSource::User { .. } => "user",
+    };
+    format!(
+        "{:<18} {:<12} {:<20} {:<24} {:<9} {}",
+        display_cell(&skill.name),
+        display_cell(&skill.gate),
+        display_cell(&skill.harnesses.join(",")),
+        display_cell(&skill.when.join(",")),
+        source,
+        display_cell(&skill.description)
+    )
+}
+
+fn stdout_is_terminal() -> bool {
+    std::io::IsTerminal::is_terminal(&std::io::stdout())
+}
+
+/// Sanitize a skill document only for an interactive terminal. Redirected
+/// output (for example `thegn skills show demo > SKILL.md`) stays byte-identical
+/// to the canonical document that `document_hash` hashes.
+fn document_text(document: &str, terminal: bool) -> std::borrow::Cow<'_, str> {
+    if terminal {
+        thegn_core::terminal_text::log_text(document)
+    } else {
+        std::borrow::Cow::Borrowed(document)
+    }
 }
 
 fn show(cfg: &Config, name: &str, json: bool) -> Result<()> {
@@ -103,7 +123,8 @@ fn show(cfg: &Config, name: &str, json: bool) -> Result<()> {
     if json {
         return super::emit_json(&output);
     }
-    thegn_core::out!("{}", output.document);
+    let shown = document_text(&output.document, stdout_is_terminal());
+    thegn_core::out!("{}", shown);
     print_diagnostics(&output.diagnostics);
     Ok(())
 }
@@ -164,5 +185,56 @@ mod tests {
         let names: Vec<&str> = loaded.registry.iter().map(|(name, _)| name).collect();
         assert_eq!(names, ["lead", "mq", "pipeline", "supervise", "thegn"]);
         assert!(loaded.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn list_output_neutralizes_terminal_controls() {
+        let skill = thegn_svc::control::SkillInfo {
+            name: "demo".into(),
+            description: "safe\u{202e}\x1b[2J".into(),
+            harnesses: vec!["claude".into()],
+            gate: "always".into(),
+            when: vec!["explicit".into()],
+            source: SkillSource::user("/tmp/demo/SKILL.md"),
+        };
+        let row = list_line(&skill);
+        assert!(!row.contains('\x1b'), "{row:?}");
+        assert!(!row.contains('\u{202e}'), "{row:?}");
+        assert!(row.contains('\u{fffd}'), "{row:?}");
+    }
+
+    #[test]
+    fn show_preserves_canonical_bytes_when_redirected_and_sanitizes_a_terminal() {
+        let user = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(user.path().join("demo")).unwrap();
+        let body = "body\u{200b}\x1b]52;c;ZXZpbA==\x07\u{202e}\n";
+        std::fs::write(
+            user.path().join("demo/SKILL.md"),
+            format!(
+                "---\nname: demo\ndescription: demo skill\nharnesses: codex\ngate: always\nwhen: explicit\n---\n{body}"
+            ),
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.skills.user_dirs = vec![user.path().display().to_string()];
+        let loaded = crate::skill_seed::load_registry(&cfg);
+        assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+        let skill = loaded.registry.get("demo").unwrap();
+        let canonical = crate::skill_seed::shown_document(skill);
+        assert_eq!(canonical, thegn_core::skills::render_document(skill));
+        assert!(canonical.contains('\u{200b}'), "{canonical:?}");
+        assert!(canonical.contains('\x1b'), "{canonical:?}");
+
+        let redirected = document_text(&canonical, false);
+        assert_eq!(&*redirected, canonical.as_str());
+        assert!(redirected.contains('\u{200b}'), "{redirected:?}");
+        assert!(redirected.contains('\x1b'), "{redirected:?}");
+
+        let terminal = document_text(&canonical, true);
+        assert!(!terminal.contains('\x1b'), "{terminal:?}");
+        assert!(!terminal.contains('\x07'), "{terminal:?}");
+        assert!(!terminal.contains('\u{202e}'), "{terminal:?}");
+        assert!(!terminal.contains('\u{200b}'), "{terminal:?}");
+        assert!(terminal.contains("body"), "{terminal:?}");
     }
 }

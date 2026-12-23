@@ -11,7 +11,11 @@
 //! stripped, raw bytes matching the index blob are reported clean even when a
 //! non-idempotent clean filter would change them, unlike Git. A hung routed
 //! filter can block `is_dirty` for about 30 seconds across request, respawn,
-//! and retry budgets; the read deadline cannot interrupt that wait.
+//! and retry budgets; the read deadline cannot interrupt that wait. A candidate
+//! too large to buffer is hashed by a `git hash-object` child when its `filter`
+//! attribute selects one of those drivers, or when its length exceeds `u32::MAX`
+//! so gix's full-width size shortcut can disagree with Git's truncated-size
+//! rule; any other candidate is kept as gix reported it.
 
 use anyhow::{Context, Result};
 use gix::bstr::ByteSlice;
@@ -92,6 +96,16 @@ impl StatusRoute {
                 .options
                 .large_file_threshold_bytes,
         ) {
+            // Only a path routed to a required process driver, or a length
+            // above `u32::MAX` where gix's full-width size shortcut can disagree
+            // with Git's truncated-size rule, needs its clean result verified.
+            // For any other path gix's own comparison already decided the
+            // candidate is modified, so hashing the whole file again in a
+            // `git hash-object` child would change nothing.
+            let routed = drivers.routes(&self.repo, rela_path.as_ref(), cache.platform_mut())?;
+            if !needs_streaming_verification(routed, metadata.len()) {
+                return Ok(true);
+            }
             return clean_hash_streaming(&self.workdir, path)
                 .map(|hash| hash != entry.id);
         }
@@ -155,4 +169,15 @@ pub(super) fn size_differs(entry_size: u32, empty_blob: bool, len: u64) -> bool 
 pub(super) fn may_clean_whole(len: u64, large_file_threshold: u64) -> bool {
     len <= STATUS_CLEAN_WHOLE_BUFFER_LIMIT
         && (large_file_threshold == 0 || len <= large_file_threshold)
+}
+
+/// Whether a candidate beyond the whole-buffer limit must be verified by
+/// hashing instead of being kept as gix reported it. Routed process drivers
+/// need their clean result checked. Lengths above `u32::MAX` also need
+/// verification because gix compares the full worktree length against the
+/// index's 32-bit size and reports a modification without hashing, while Git
+/// truncates the length to 32 bits; `size_differs` has already ruled out a real
+/// truncated-size difference.
+pub(super) fn needs_streaming_verification(routed: bool, len: u64) -> bool {
+    routed || len > u64::from(u32::MAX)
 }

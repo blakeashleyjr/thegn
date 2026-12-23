@@ -325,6 +325,18 @@ fn push_event(inbox: &mut Inbox, event: Incoming) {
     }
 }
 
+/// Queue newly arrived host-call ids behind denials already waiting for writer
+/// capacity. Returns true when the total would exceed the bounded request
+/// budget, so the caller closes the session instead of letting a flooding
+/// plugin grow memory without limit across pumps.
+fn enqueue_denials(pending: &mut VecDeque<u64>, requests: VecDeque<u64>) -> bool {
+    if pending.len().saturating_add(requests.len()) > MAX_PENDING_EVENTS {
+        return true;
+    }
+    pending.extend(requests);
+    false
+}
+
 fn admit_denials(
     pending: &mut VecDeque<u64>,
     mut respond: impl FnMut(&RpcResponse) -> Result<(), thegn_svc::plugin::session::SessionFailure>,
@@ -390,9 +402,8 @@ impl AppTile for LiveTile {
             changed = true;
         }
         let had_requests = !requests.is_empty();
-        for id in requests {
-            self.pending_denials.push_back(id);
-        }
+        let request_overflow =
+            request_overflow || enqueue_denials(&mut self.pending_denials, requests);
         if request_overflow {
             self.writer.close();
             self.pending_denials.clear();
@@ -1263,6 +1274,40 @@ raise SystemExit(3)
         assert_eq!(inbox.requests.len(), MAX_PENDING_EVENTS);
         assert!(inbox.request_overflow);
         assert_eq!(inbox.dropped, 1);
+    }
+
+    #[test]
+    fn live_tile_pending_denials_are_bounded_across_pumps() {
+        let mut pending = VecDeque::new();
+        assert!(!enqueue_denials(
+            &mut pending,
+            (0..MAX_PENDING_EVENTS as u64).collect()
+        ));
+        assert_eq!(pending.len(), MAX_PENDING_EVENTS);
+        assert!(enqueue_denials(&mut pending, VecDeque::from_iter([9_999])));
+        assert_eq!(pending.len(), MAX_PENDING_EVENTS);
+    }
+
+    #[test]
+    fn live_tile_closes_the_session_when_pending_denials_exhaust_the_queue() {
+        if !python_available() {
+            return;
+        }
+        let mut harness = Harness::new("no-read");
+        harness.tile.pending_denials = (0..MAX_PENDING_EVENTS as u64).collect();
+        {
+            let mut inbox = harness.tile.inbox.lock().unwrap();
+            push_event(&mut inbox, Incoming::Request { id: 9_999 });
+        }
+        harness.tile.pump();
+        assert!(harness.writer.is_closed());
+        assert!(harness.tile.pending_denials.is_empty());
+        assert!(harness
+            .tile
+            .status_line()
+            .unwrap()
+            .contains("queue exhausted; session closed"));
+        harness.close();
     }
 
     #[test]

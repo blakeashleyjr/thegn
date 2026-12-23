@@ -53,9 +53,11 @@ impl Drop for Guard {
         if !self.active {
             return;
         }
-        if self.generation_bound && !owner_identity_is_pinned(self) {
+        if self.generation_bound && self.reaped.is_none() && !owner_identity_is_pinned(self) {
             // The owner cannot prove this PID still pins its original PGID.
             // Suppress both the group signal and waitpid when identity is lost.
+            // A reaped leader never pins it; that case takes the confirmed
+            // post-reap path below instead (THE-3793).
             return;
         }
         if self.reaped.is_some() {
@@ -92,11 +94,7 @@ impl TreeOwnerInner {
         owner_group_empty(&self.guard, liveness)
     }
 
-    fn wait_group_empty(
-        &mut self,
-        deadline: Instant,
-        liveness: &mut LivenessScan,
-    ) -> Option<bool> {
+    fn wait_group_empty(&mut self, deadline: Instant, liveness: &mut LivenessScan) -> Option<bool> {
         let mut backoff = POLL_INTERVAL;
         loop {
             match self.group_empty(liveness) {
@@ -130,8 +128,7 @@ impl TreeOwnerInner {
                 TreeStopState::Terminated
             } else {
                 owner_signal_group(&self.guard, Signal::SIGKILL);
-                if self.wait_group_empty(owner_deadline(kill_settle), &mut liveness) == Some(true)
-                {
+                if self.wait_group_empty(owner_deadline(kill_settle), &mut liveness) == Some(true) {
                     TreeStopState::Terminated
                 } else {
                     TreeStopState::Unverified
@@ -341,7 +338,9 @@ impl Accumulator {
                             // buffer instead of growing to the full chunk size
                             // and shifting the old bytes out again.
                             self.capture.bytes.clear();
-                            self.capture.bytes.extend_from_slice(&bytes[bytes.len() - cap..]);
+                            self.capture
+                                .bytes
+                                .extend_from_slice(&bytes[bytes.len() - cap..]);
                         } else {
                             self.capture.bytes.extend_from_slice(bytes);
                             // Let the buffer grow to 2x cap before trimming so a
@@ -507,6 +506,12 @@ thread_local! {
     static POLL_FAILURES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Fault injection: interrupt this many upcoming `poll_pipes` calls.
     static POLL_INTERRUPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Fault injection: the post-setup-failure group check never observes the
+    /// group empty (a member that outlives SIGKILL).
+    static SETUP_FORCE_GROUP_LIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Fault injection: drop this many upcoming forced group signals sent
+    /// through `signal_group`.
+    static MISS_GROUP_SIGKILL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Fault injection: interrupt this many upcoming waitid probes.
     static LEADER_EXITED_INTERRUPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Fault injection: interrupt this many upcoming waitpid calls.
@@ -515,12 +520,39 @@ thread_local! {
     static FAIL_REAPER_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct LivenessScan {
     #[cfg(target_os = "linux")]
     global: Option<(PathBuf, libc::pid_t, Instant, bool)>,
     #[cfg(target_os = "linux")]
     owner: Option<(PathBuf, libc::pid_t, Instant, Option<bool>)>,
+}
+
+/// Reusable state for process-group liveness observations.
+///
+/// On Linux, repeated observations of the same group reuse a `/proc` scan for
+/// up to 50 ms. A direct observation of a live group leader or a vanished
+/// process group is still returned immediately.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+pub struct GroupLiveness {
+    scan: LivenessScan,
+}
+
+#[cfg(target_os = "linux")]
+impl GroupLiveness {
+    /// Return whether `pgid` currently has a live member.
+    ///
+    /// On Linux, the fallback `/proc` scan may be reused for up to 50 ms when
+    /// the group leader has exited or is a zombie. The group-existence check
+    /// remains immediate.
+    pub fn group_has_live_members(&mut self, pgid: u32) -> bool {
+        self.group_has_live_members_in(Path::new("/proc"), pgid as libc::pid_t)
+    }
+
+    fn group_has_live_members_in(&mut self, proc_root: &Path, pid: libc::pid_t) -> bool {
+        group_live_with_scan(proc_root, pid, &mut self.scan)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -535,6 +567,47 @@ fn proc_read(path: &Path) -> io::Result<Vec<u8>> {
     #[cfg(test)]
     PROC_READS.with(|reads| reads.set(reads.get().saturating_add(1)));
     std::fs::read(path)
+}
+
+/// Scratch space for one `/proc` walk: a single path buffer and a single stat
+/// buffer shared by every `<pid>/stat` read of the scan, so a walk over
+/// thousands of processes does not allocate two paths and a `Vec` per process.
+#[cfg(target_os = "linux")]
+struct ProcStatReader {
+    path: PathBuf,
+    stat: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+impl ProcStatReader {
+    /// Room for `/<pid>/stat` after the root without regrowing the path.
+    const PATH_SLACK: usize = 24;
+    /// A stat line is a few hundred bytes; `comm` is capped at 16.
+    const STAT_CAPACITY: usize = 512;
+
+    fn new(proc_root: &Path) -> Self {
+        let mut path = PathBuf::with_capacity(proc_root.as_os_str().len() + Self::PATH_SLACK);
+        path.push(proc_root);
+        Self {
+            path,
+            stat: Vec::with_capacity(Self::STAT_CAPACITY),
+        }
+    }
+
+    /// Read `<proc_root>/<name>/stat` into the shared buffer. The returned
+    /// bytes are valid until the next call.
+    fn read(&mut self, name: &std::ffi::OsStr) -> io::Result<&[u8]> {
+        #[cfg(test)]
+        PROC_READS.with(|reads| reads.set(reads.get().saturating_add(1)));
+        self.path.push(name);
+        self.path.push("stat");
+        self.stat.clear();
+        let read = File::open(&self.path)
+            .and_then(|mut file| io::Read::read_to_end(&mut file, &mut self.stat));
+        self.path.pop();
+        self.path.pop();
+        read.map(|_| self.stat.as_slice())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -552,7 +625,7 @@ fn proc_stat_state_pgrp(stat: &[u8]) -> Option<(u8, libc::pid_t)> {
 #[cfg(target_os = "linux")]
 fn proc_stat_is_live(stat: &[u8]) -> Option<bool> {
     let (state, _) = proc_stat_state_pgrp(stat)?;
-    Some(state != b'Z' && state != b'X')
+    Some(state != b'Z' && state != b'X' && state != b'x')
 }
 
 #[cfg(target_os = "linux")]
@@ -562,26 +635,27 @@ fn global_group_scan(proc_root: &Path, pid: libc::pid_t) -> bool {
     let Ok(entries) = proc_read_dir(proc_root) else {
         return true;
     };
+    let mut reader = ProcStatReader::new(proc_root);
     for entry in entries {
         let Ok(entry) = entry else {
             return true;
         };
-        let Some(member) = entry
-            .file_name()
+        let name = entry.file_name();
+        let Some(member) = name
             .to_str()
             .and_then(|name| name.parse::<libc::pid_t>().ok())
         else {
             continue;
         };
-        let stat = match proc_read(&entry.path().join("stat")) {
+        let stat = match reader.read(&name) {
             Ok(stat) => stat,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(_) => return true,
         };
-        let Some((state, pgrp)) = proc_stat_state_pgrp(&stat) else {
+        let Some((state, pgrp)) = proc_stat_state_pgrp(stat) else {
             return true;
         };
-        let live = state != b'Z' && state != b'X';
+        let live = state != b'Z' && state != b'X' && state != b'x';
         if live && ((member == pid) || pgrp == pid) {
             return true;
         }
@@ -594,24 +668,24 @@ fn owner_group_scan(proc_root: &Path, pid: libc::pid_t) -> Option<bool> {
     #[cfg(test)]
     GLOBAL_PROC_SCANS.with(|scans| scans.set(scans.get().saturating_add(1)));
     let entries = proc_read_dir(proc_root).ok()?;
+    let mut reader = ProcStatReader::new(proc_root);
     for entry in entries {
         let entry = entry.ok()?;
-        let Some(_member) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<libc::pid_t>().ok())
-        else {
+        let name = entry.file_name();
+        if name
+            .to_str().is_none_or(|name| name.parse::<libc::pid_t>().is_err())
+        {
             continue;
-        };
-        let stat = match proc_read(&entry.path().join("stat")) {
+        }
+        let stat = match reader.read(&name) {
             Ok(stat) => stat,
             // A process can exit between readdir and stat. Treat ENOENT as a
             // vanished member; any other failure makes the observation incomplete.
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(_) => return None,
         };
-        let (state, pgrp) = proc_stat_state_pgrp(&stat)?;
-        if state != b'Z' && state != b'X' && pgrp == pid {
+        let (state, pgrp) = proc_stat_state_pgrp(stat)?;
+        if state != b'Z' && state != b'X' && state != b'x' && pgrp == pid {
             return Some(true);
         }
     }
@@ -635,8 +709,9 @@ fn owner_group_empty(guard: &Guard, liveness: &mut LivenessScan) -> Option<bool>
     match leader_exited(guard.pid) {
         Ok(false) => Some(false),
         Err(_) => None,
-        Ok(true) => cached_owner_group_scan(Path::new("/proc"), guard.pid, liveness)
-            .map(|live| !live),
+        Ok(true) => {
+            cached_owner_group_scan(Path::new("/proc"), guard.pid, liveness).map(|live| !live)
+        }
     }
 }
 
@@ -725,7 +800,13 @@ fn proc_stat_live_in_session_group(
     let _ppid = fields.next()?;
     let pgrp: libc::pid_t = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
     let member_session: libc::pid_t = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
-    Some(state != b'Z' && state != b'X' && pgrp == pid && member_session == session)
+    Some(
+        state != b'Z'
+            && state != b'X'
+            && state != b'x'
+            && pgrp == pid
+            && member_session == session,
+    )
 }
 
 /// Fresh (uncached) `/proc` walk for a live process in group `pid` and session
@@ -737,15 +818,16 @@ fn group_confirmed_in(proc_root: &Path, pid: libc::pid_t, session: libc::pid_t) 
     let Ok(entries) = proc_read_dir(proc_root) else {
         return false;
     };
+    let mut reader = ProcStatReader::new(proc_root);
     entries.flatten().any(|entry| {
-        let numeric = entry
-            .file_name()
+        let name = entry.file_name();
+        let numeric = name
             .to_str()
             .is_some_and(|name| name.parse::<libc::pid_t>().is_ok());
         numeric
-            && proc_read(&entry.path().join("stat")).is_ok_and(|stat| {
-                proc_stat_live_in_session_group(&stat, pid, session) == Some(true)
-            })
+            && reader
+                .read(&name)
+                .is_ok_and(|stat| proc_stat_live_in_session_group(stat, pid, session) == Some(true))
     })
 }
 
@@ -775,22 +857,21 @@ fn group_confirmed_after_reap(_pid: libc::pid_t) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-/// Return whether the process group has a live member using the cached `/proc`
-/// liveness scan used by the supervisor.
+/// Return whether the process group has a live member.
 ///
 /// This handles groups whose leader the caller cannot reap (it is not the
 /// caller's child, e.g. a detached survivor group) and run-owned groups after
 /// their leader is reaped. A zombie can keep `killpg(pgid, 0)` succeeding, so
-/// emptiness needs the global `/proc` walk.
+/// emptiness needs the global `/proc` walk. This convenience function creates
+/// a fresh cache; callers polling repeatedly should retain a [`GroupLiveness`]
+/// handle, which reuses fallback scans for up to 50 ms.
 pub fn group_has_live_members(pgid: u32) -> bool {
-    let mut scan = LivenessScan::default();
-    group_live_with_scan(Path::new("/proc"), pgid as libc::pid_t, &mut scan)
+    GroupLiveness::default().group_has_live_members(pgid)
 }
 
 #[cfg(all(test, target_os = "linux"))]
 fn group_has_live_members_in(proc_root: &Path, pid: libc::pid_t) -> bool {
-    let mut scan = LivenessScan::default();
-    group_live_with_scan(proc_root, pid, &mut scan)
+    GroupLiveness::default().group_has_live_members_in(proc_root, pid)
 }
 
 #[cfg(any(
@@ -934,18 +1015,22 @@ fn wait_leader(child: &mut Child) -> Leader {
 /// Whether the run's own process group still has a live member.
 ///
 /// - Leader alive: the group is live; no `/proc` read.
-/// - Linux leader exited: reap it now (its status is kept in `guard.reaped` and
-///   returned by `reap_after` unchanged), then probe at once with
-///   `killpg(pgid, 0)`: `ESRCH` proves the group empty, success means members
-///   remain. An unreaped zombie leader would keep that probe succeeding,
-///   which is what forced the old global `/proc` walk.
+/// - Linux leader exited: reap it now (its status, or a reap error, is kept in
+///   `guard.reaped` and returned by `reap_after` unchanged), then probe at once
+///   with `killpg(pgid, 0)`: `ESRCH` proves the group empty and skips the
+///   `/proc` walk. Success proves nothing, because zombie-only members (and a
+///   leader whose reap failed, which stays pinned as a zombie) keep the probe
+///   succeeding, so it falls through to the cached global `/proc` scan, which
+///   ignores zombies. Even after a failed reap this path deliberately skips a
+///   separate leader-stat check, since the leader has already exited.
 /// - Accepted risk: once the group drains, its pgid could in principle be
 ///   recycled before the next probe. A post-reap probe therefore only answers
 ///   "keep waiting?"; destructive signals go through `signal_group`, which
 ///   re-confirms the group first.
-/// - Reaping impossible (`waitid`/`waitpid` fails, i.e. the leader is not our
-///   waitable child): the cached global `/proc` scan answers instead, as it
-///   does for `group_has_live_members`.
+/// - Exit probe impossible (`waitid` fails, i.e. the leader is not our waitable
+///   child): the same `ESRCH`-then-cached-scan answer applies, with a leader
+///   `/proc/<pid>/stat` check first since the leader may still be alive, as for
+///   `group_has_live_members`.
 ///
 /// macOS keeps the leader pinned and uses libproc to ignore zombie-only
 /// membership; other non-Linux Unix targets keep the leader pinned and use
@@ -1149,6 +1234,7 @@ fn wait_empty(
     err: &mut Accumulator,
     backoff: &mut Duration,
     liveness: &mut LivenessScan,
+    retry_sigkill: bool,
 ) -> io::Result<WaitEmpty> {
     let mut output_limit = None;
     loop {
@@ -1164,6 +1250,9 @@ fn wait_empty(
                 output_limit,
             });
         }
+        if retry_sigkill {
+            signal_group(guard, Signal::SIGKILL);
+        }
         let before = out.capture.total.saturating_add(err.capture.total);
         if let Some(which) = drain(pipes, out, err)? {
             output_limit.get_or_insert(which);
@@ -1174,6 +1263,33 @@ fn wait_empty(
         let remaining = deadline.remaining();
         nap(pipes, (*backoff).min(remaining))?;
         *backoff = crate::next_backoff(*backoff, remaining);
+    }
+}
+
+/// Poll the run's group until it is observed empty or `deadline` expires,
+/// without draining pipes (used when pipe setup failed, so the pipes may still
+/// be blocking). Returns whether the group was observed empty.
+fn wait_empty_after_kill(
+    guard: &mut Guard,
+    child: &mut Child,
+    deadline: PhaseDeadline,
+    liveness: &mut LivenessScan,
+) -> bool {
+    let mut backoff = POLL_INTERVAL;
+    loop {
+        #[cfg(test)]
+        let forced_live = SETUP_FORCE_GROUP_LIVE.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let forced_live = false;
+        if !forced_live && !own_group_live(guard, child, liveness) {
+            return true;
+        }
+        if deadline.expired() {
+            return false;
+        }
+        let remaining = deadline.remaining();
+        std::thread::sleep(backoff.min(remaining));
+        backoff = crate::next_backoff(backoff, remaining);
     }
 }
 
@@ -1190,6 +1306,16 @@ fn send_group_signal(pid: libc::pid_t, signal: Signal) {
 /// `group_confirmed_after_reap` re-confirms the group, never on the strength
 /// of a post-reap `killpg(pgid, 0)` alone.
 fn signal_group(guard: &Guard, signal: Signal) {
+    #[cfg(test)]
+    if matches!(signal, Signal::SIGKILL)
+        && MISS_GROUP_SIGKILL.with(|remaining| {
+            let left = remaining.get();
+            remaining.set(left.saturating_sub(1));
+            left > 0
+        })
+    {
+        return;
+    }
     if guard.reaped.is_some() && !group_confirmed_after_reap(guard.pid) {
         return;
     }
@@ -1443,22 +1569,38 @@ fn run_inner(
             pipes.feed.state.error = Some(error.kind());
         }
         pipes.feed.close();
+        // The leader is unreaped here, so its pid still pins the pgid.
         send_group_signal(pid, Signal::SIGKILL);
+        // `process_group(0)` creates a group in the existing session, so the
+        // child can move to another group before pipe setup (a caller's
+        // `pre_exec` hook calling setpgid). The group signal can then miss the
+        // leader; kill the owned, still-unreaped child directly as well.
         if let Err(_kill_error) = child.kill() {
-            // The group signal above is the primary cleanup; wait still reaps
-            // the leader.
+            // The group signal above is the primary cleanup; the bounded
+            // observation and reap below handle the leader.
         }
-        let leader = match child.wait() {
-            Ok(status) => Leader::Reaped(status),
-            Err(wait_error) => Leader::ReapFailed(wait_error),
+        // THE-3794: `Terminated` means "observed empty". Observe the group for
+        // kill_settle before claiming it (a member in uninterruptible sleep, or
+        // one forked during the signal, can outlive the SIGKILL).
+        let mut liveness = LivenessScan::default();
+        let group = if wait_empty_after_kill(
+            &mut guard,
+            &mut child,
+            PhaseDeadline::from_now(limits.kill_settle),
+            &mut liveness,
+        ) {
+            GroupState::Terminated
+        } else {
+            GroupState::Survivors
         };
+        let leader = reap_after(&mut child, &mut guard, limits.kill_settle, true);
         guard.disarm();
         // The run never started supervising: report the setup failure itself,
         // not a timeout that never happened.
         return (
             Run {
                 end: End::Supervise(error),
-                group: GroupState::Terminated,
+                group,
                 leader,
                 leader_exited_first: false,
                 stdout: Capture::default(),
@@ -1585,6 +1727,7 @@ fn run_inner(
                 &mut err,
                 &mut backoff,
                 &mut liveness,
+                false,
             ) {
                 Ok(wait) => {
                     if let Some(which) = wait.output_limit {
@@ -1608,6 +1751,7 @@ fn run_inner(
                 &mut err,
                 &mut backoff,
                 &mut liveness,
+                true,
             );
             group = match wait {
                 Ok(wait) => {
@@ -1644,6 +1788,7 @@ fn run_inner(
                     &mut err,
                     &mut backoff,
                     &mut liveness,
+                    false,
                 ) {
                     Ok(wait) => {
                         if let Some(which) = wait.output_limit {
@@ -1663,6 +1808,7 @@ fn run_inner(
                 &mut err,
                 &mut backoff,
                 &mut liveness,
+                true,
             ) {
                 Ok(wait) => {
                     if let Some(which) = wait.output_limit {
@@ -1864,6 +2010,62 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn proc_stat_reader_reuses_one_path_and_one_stat_buffer_across_a_scan() {
+        let root = tempfile::tempdir().unwrap();
+        let long = fake_proc_stat(4_000_000, 'S', 4_000_000);
+        let short = fake_proc_stat(7, 'Z', 7);
+        fake_proc_process(root.path(), 4_000_000, &long, "");
+        fake_proc_process(root.path(), 7, &short, "");
+
+        let mut reader = ProcStatReader::new(root.path());
+        let path_capacity = reader.path.capacity();
+        let stat_buffer = (reader.stat.as_ptr(), reader.stat.capacity());
+
+        let name = std::ffi::OsStr::new("4000000");
+        assert_eq!(reader.read(name).unwrap(), long.as_bytes());
+        assert_eq!(reader.path, root.path(), "path restored after a read");
+        // A shorter stat after a longer one must not keep stale trailing bytes.
+        assert_eq!(
+            reader.read(std::ffi::OsStr::new("7")).unwrap(),
+            short.as_bytes()
+        );
+        // A vanished process still reports ENOENT and leaves the path reusable.
+        let gone = reader.read(std::ffi::OsStr::new("999")).unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::NotFound);
+        assert_eq!(reader.path, root.path(), "path restored after an error");
+        assert_eq!(reader.read(name).unwrap(), long.as_bytes());
+
+        assert_eq!(reader.path.capacity(), path_capacity, "path regrew");
+        assert_eq!(
+            (reader.stat.as_ptr(), reader.stat.capacity()),
+            stat_buffer,
+            "stat buffer was reallocated"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn public_group_liveness_reuses_scan_until_cache_expiry() {
+        let root = tempfile::tempdir().unwrap();
+        let pid = fixture_group_pid();
+        fake_proc_process(root.path(), pid, &fake_proc_stat(pid, 'Z', pid), "");
+        fake_proc_process(root.path(), 301, &fake_proc_stat(301, 'S', pid), "");
+        let mut liveness = GroupLiveness::default();
+        GLOBAL_PROC_SCANS.with(|scans| scans.set(0));
+
+        assert!(liveness.group_has_live_members_in(root.path(), pid));
+        assert!(liveness.group_has_live_members_in(root.path(), pid));
+        GLOBAL_PROC_SCANS.with(|scans| assert_eq!(scans.get(), 1));
+
+        thread::sleep(GLOBAL_SCAN_CACHE + Duration::from_millis(10));
+        let zombie_stat = fake_proc_stat(301, 'Z', pid);
+        fs::write(root.path().join("301/stat"), zombie_stat.as_bytes()).unwrap();
+        assert!(!liveness.group_has_live_members_in(root.path(), pid));
+        GLOBAL_PROC_SCANS.with(|scans| assert_eq!(scans.get(), 2));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn reaped_group_live_skips_the_redundant_leader_stat_read() {
         let root = tempfile::tempdir().unwrap();
         let pid = fixture_group_pid();
@@ -1907,7 +2109,10 @@ mod tests {
             consume: false,
         };
         let mut consume = |_which: Which, _bytes: &[u8]| {};
-        assert_eq!(out.read(read.as_raw_fd(), &mut consume).unwrap(), (false, false));
+        assert_eq!(
+            out.read(read.as_raw_fd(), &mut consume).unwrap(),
+            (false, false)
+        );
         assert_eq!(out.capture.bytes, vec![7_u8; 64]);
         assert!(out.capture.truncated);
         assert!(
@@ -2179,6 +2384,63 @@ mod tests {
         guard.disarm();
     }
 
+    /// THE-3793: a generation-bound guard whose leader was already reaped must
+    /// still kill confirmed survivors on drop instead of returning early.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn generation_bound_guard_with_reaped_leader_kills_confirmed_survivors_on_drop() {
+        let dir = Scripts::new();
+        let pid_file = dir.path().join("member.pid");
+        let script = dir.write(
+            "survivor.sh",
+            &format!(
+                "sleep 30 >/dev/null 2>&1 &\necho $! > '{}'\nexit 0\n",
+                pid_file.display()
+            ),
+        );
+        let mut cmd = command(&script);
+        cmd.process_group(0);
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut guard = Guard {
+            pid,
+            active: true,
+            generation_bound: false,
+            reaped: None,
+        };
+        let mut liveness = LivenessScan::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while guard.reaped.is_none() {
+            assert!(
+                own_group_live(&mut guard, &mut child, &mut liveness),
+                "the background member keeps the group live across the reap"
+            );
+            assert!(Instant::now() < deadline, "the leader was never reaped");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            own_group_live(&mut guard, &mut child, &mut liveness),
+            "post-reap probe must still see the background member"
+        );
+        let member = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        assert!(!proc_state_gone_or_zombie(member).unwrap());
+        guard.generation_bound = true;
+        drop(guard);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(proc_state_gone_or_zombie(member), Ok(false)) && Instant::now() < deadline {
+            thread::sleep(POLL_INTERVAL);
+        }
+        let killed = proc_state_gone_or_zombie(member).unwrap();
+        if !killed {
+            send_group_signal(pid, Signal::SIGKILL);
+        }
+        assert!(killed, "drop must SIGKILL the confirmed post-reap group");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn leader_is_reaped_while_its_group_drains_and_keeps_its_exit_code() {
@@ -2290,16 +2552,30 @@ mod tests {
         // member is not our child.
         child.wait().unwrap();
         GLOBAL_PROC_SCANS.with(|scans| scans.set(0));
-        let live = group_has_live_members(pgid);
+        let mut liveness = GroupLiveness::default();
+        let live = liveness.group_has_live_members(pgid);
         GLOBAL_PROC_SCANS
             .with(|scans| assert!(scans.get() >= 1, "the fallback did not scan /proc"));
         fs::write(&release, "").unwrap();
         assert!(live, "the lingering member must be found by the scan");
         let deadline = Instant::now() + Duration::from_secs(10);
-        while group_has_live_members(pgid) {
+        while liveness.group_has_live_members(pgid) {
             assert!(Instant::now() < deadline, "the group never drained");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lowercase_x_state_is_dead_in_all_linux_liveness_scans() {
+        let root = tempfile::tempdir().unwrap();
+        let pid = 400;
+        let stat = fake_proc_stat(pid, 'x', pid);
+        assert_eq!(proc_stat_is_live(stat.as_bytes()), Some(false));
+        fake_proc_process(root.path(), pid, &stat, "");
+        assert!(!global_group_scan(root.path(), pid));
+        assert_eq!(owner_group_scan(root.path(), pid), Some(false));
+        assert!(!group_confirmed_in(root.path(), pid, 0), "dead x member");
     }
 
     #[cfg(target_os = "linux")]
@@ -2585,6 +2861,84 @@ mod tests {
             &AtomicBool::new(false),
         );
         assert_eq!(result.group, GroupState::Terminated);
+        let pid: u32 = fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(proc_state_gone_or_zombie(pid).unwrap());
+    }
+
+    #[test]
+    fn missed_first_sigkill_is_retried_after_timeout() {
+        if !Path::new("/proc/self/stat").exists() {
+            return;
+        }
+        let dir = Scripts::new();
+        let pid_file = dir.path().join("missed-timeout.pid");
+        let script = dir.write(
+            "missed-timeout.sh",
+            &format!(
+                "trap '' TERM; sleep 5 & child=$!; echo $child > '{}'; wait\n",
+                pid_file.display()
+            ),
+        );
+        let configured = Limits {
+            term_grace: Duration::from_millis(50),
+            kill_settle: Duration::from_millis(500),
+            ..limits(Duration::from_millis(150))
+        };
+        MISS_GROUP_SIGKILL.with(|miss| miss.set(1));
+        let started = Instant::now();
+        let result = run(&mut command(&script), &configured, &AtomicBool::new(false));
+        let elapsed = started.elapsed();
+        MISS_GROUP_SIGKILL.with(|miss| miss.set(0));
+        assert!(matches!(&result.end, End::TimedOut), "{:?}", result.end);
+        assert_eq!(result.group, GroupState::Terminated);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "kept retrying past the settle deadline: {elapsed:?}"
+        );
+        let pid: u32 = fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(proc_state_gone_or_zombie(pid).unwrap());
+    }
+
+    #[test]
+    fn missed_first_sigkill_is_retried_after_leader_exit() {
+        if !Path::new("/proc/self/stat").exists() {
+            return;
+        }
+        let dir = Scripts::new();
+        let pid_file = dir.path().join("missed-leader.pid");
+        let script = dir.write(
+            "missed-leader.sh",
+            &format!(
+                "trap '' TERM; sleep 5 & child=$!; echo $child > '{}'; exit 0\n",
+                pid_file.display()
+            ),
+        );
+        let configured = Limits {
+            quiesce_after_leader: Some(Duration::from_millis(50)),
+            term_grace: Duration::from_millis(50),
+            kill_settle: Duration::from_millis(500),
+            ..limits(Duration::from_secs(2))
+        };
+        MISS_GROUP_SIGKILL.with(|miss| miss.set(1));
+        let started = Instant::now();
+        let result = run(&mut command(&script), &configured, &AtomicBool::new(false));
+        let elapsed = started.elapsed();
+        MISS_GROUP_SIGKILL.with(|miss| miss.set(0));
+        assert!(matches!(&result.end, End::LeaderExited), "{:?}", result.end);
+        assert!(result.leader_exited_first);
+        assert_eq!(result.group, GroupState::Terminated);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "kept retrying past the settle deadline: {elapsed:?}"
+        );
         let pid: u32 = fs::read_to_string(pid_file)
             .unwrap()
             .trim()
@@ -3743,6 +4097,151 @@ mod tests {
             Some(crate::ProcError::Supervise { .. })
         ));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// THE-3794: the setup-failure path observes the whole group empty (a
+    /// background descendant included) before reporting `Terminated`.
+    #[test]
+    fn pipe_setup_failure_observes_descendants_before_reporting_terminated() {
+        let scripts = Scripts::new();
+        let script = scripts.write(
+            "setup-descendant.sh",
+            "sleep 30 &\nprintf '%s\\n' \"$!\" > \"$1\"\nread line\n",
+        );
+        let pid_file = scripts.path().join("descendant.pid");
+        let mut command = command(&script);
+        command.arg(&pid_file);
+        let mut held_stdin = None;
+        FAIL_PIPE_SETUP.with(|fail| fail.set(true));
+        let started = Instant::now();
+
+        let outcome = crate::run_consuming_streams_with_stdin(
+            &mut command,
+            &limits(Duration::from_secs(60)),
+            &AtomicBool::new(false),
+            &mut |stdin: ChildStdin| {
+                // Keep stdin open so the shell stays alive as the leader until
+                // the setup failure kills the group.
+                held_stdin = Some(stdin);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !fs::read_to_string(&pid_file)
+                    .map(|pid| pid.contains('\n'))
+                    .unwrap_or(false)
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the descendant was not created before the setup failure"
+                    );
+                    thread::sleep(POLL_INTERVAL);
+                }
+            },
+            &mut |_which: Which, _bytes: &[u8]| {},
+        );
+
+        FAIL_PIPE_SETUP.with(|fail| fail.set(false));
+        assert!(
+            matches!(&outcome.end, End::Supervise(_)),
+            "{:?}",
+            outcome.end
+        );
+        assert_eq!(outcome.group, GroupState::Terminated);
+        assert!(matches!(outcome.leader, Leader::Reaped(_)));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let descendant = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while matches!(proc_state_gone_or_zombie(descendant), Ok(false))
+            && Instant::now() < deadline
+        {
+            thread::sleep(POLL_INTERVAL);
+        }
+        assert!(proc_state_gone_or_zombie(descendant).unwrap());
+        drop(held_stdin);
+    }
+
+    /// THE-3794: the group SIGKILL can miss a leader that moved to another
+    /// group in the same session (a caller's `pre_exec` can `setpgid`), so the
+    /// setup-failure path still has to kill the owned leader directly.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pipe_setup_failure_kills_a_leader_that_left_the_original_group() {
+        let mut anchor_command = Command::new("sleep");
+        anchor_command.arg("30");
+        anchor_command.process_group(0);
+        let mut anchor = anchor_command.spawn().unwrap();
+        let anchor_group = anchor.id() as libc::pid_t;
+
+        let mut command = Command::new("sleep");
+        command.arg("5");
+        // SAFETY: setpgid runs in the forked child before exec and only moves
+        // that child into the test's anchor group.
+        unsafe {
+            command.pre_exec(move || {
+                // SAFETY: setpgid only changes the forked child's own group.
+                if libc::setpgid(0, anchor_group) == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            });
+        }
+        let limits = Limits {
+            kill_settle: Duration::from_millis(200),
+            ..limits(Duration::from_secs(10))
+        };
+        FAIL_PIPE_SETUP.with(|fail| fail.set(true));
+
+        let outcome = run(&mut command, &limits, &AtomicBool::new(false));
+
+        FAIL_PIPE_SETUP.with(|fail| fail.set(false));
+        send_group_signal(anchor_group, Signal::SIGKILL);
+        if let Err(_error) = anchor.wait() {
+            // Reaping the killed anchor is best effort.
+        }
+        assert!(
+            matches!(&outcome.end, End::Supervise(_)),
+            "{:?}",
+            outcome.end
+        );
+        assert_eq!(outcome.group, GroupState::Terminated);
+        assert!(
+            matches!(outcome.leader, Leader::Reaped(_)),
+            "{:?}",
+            outcome.leader
+        );
+    }
+
+    /// THE-3794: a group not observed empty within kill_settle after a pipe
+    /// setup failure is reported as `Survivors`, not `Terminated`.
+    #[test]
+    fn pipe_setup_failure_with_unobserved_group_reports_survivors() {
+        let mut command = Command::new("sleep");
+        command.arg("5");
+        let limits = Limits {
+            kill_settle: Duration::from_millis(200),
+            ..limits(Duration::from_secs(10))
+        };
+        FAIL_PIPE_SETUP.with(|fail| fail.set(true));
+        SETUP_FORCE_GROUP_LIVE.with(|live| live.set(true));
+        let started = Instant::now();
+
+        let outcome = run(&mut command, &limits, &AtomicBool::new(false));
+
+        SETUP_FORCE_GROUP_LIVE.with(|live| live.set(false));
+        FAIL_PIPE_SETUP.with(|fail| fail.set(false));
+        assert!(
+            matches!(&outcome.end, End::Supervise(_)),
+            "{:?}",
+            outcome.end
+        );
+        assert_eq!(outcome.group, GroupState::Survivors);
+        assert!(matches!(outcome.leader, Leader::Reaped(_)));
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
     }
 
     /// THE-3319: one non-EINTR poll error used to close both pipes and drop

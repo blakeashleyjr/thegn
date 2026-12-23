@@ -28,9 +28,10 @@ requirement before spawning a runtime command.
 ### Requirement: Devcontainer CLI discovery is bounded and stable
 
 CLI discovery and the demand-only diagnostic cache SHALL use the same PATH
-candidate ordering. Relative PATH entries SHALL be anchored to the discovery
-working directory, Windows candidates SHALL follow PATHEXT, and oversized
-candidate lists SHALL be rejected before filesystem probing.
+candidate ordering and skip non-executable PATH entries. Relative PATH entries
+SHALL be anchored to the discovery working directory, Windows candidates SHALL
+follow PATHEXT, and oversized candidate lists SHALL be rejected before
+filesystem probing.
 
 #### Scenario: Relative PATH discovery is independent of pane cwd
 
@@ -38,6 +39,12 @@ candidate lists SHALL be rejected before filesystem probing.
   working directory different from the pane's worktree
 - **THEN** discovery and the cache select the executable under the discovery
   working directory, regardless of the pane cwd
+
+#### Scenario: Non-executable earlier PATH entry is skipped
+
+- **WHEN** an earlier PATH directory contains a non-executable file named for
+  the devcontainer CLI and a later PATH entry is executable
+- **THEN** discovery and cached probing select the later executable
 
 #### Scenario: Oversized Windows candidate lists are refused
 
@@ -80,8 +87,9 @@ Version probes SHALL have a fixed two-second deadline and a 16 KiB bound per out
 ### Requirement: Provider digest and startup paths are representable
 
 The provider SHALL read digest inputs through a read-capable regular-file opener
-and refuse nonregular inputs promptly. It SHALL refuse executable, workspace,
-and snapshot paths that cannot be represented as UTF-8 before starting `up`.
+and refuse nonregular inputs promptly. It SHALL refuse executable, selected OCI
+engine (`--docker-path`), workspace, and snapshot paths that cannot be
+represented as UTF-8 before starting `up` or constructing an `exec` command.
 
 #### Scenario: Digest input becomes a special file
 
@@ -92,6 +100,12 @@ and snapshot paths that cannot be represented as UTF-8 before starting `up`.
 
 - **WHEN** the executable, workspace, or provider snapshot path is not valid UTF-8
 - **THEN** preparation refuses startup before the `up` child can start.
+
+#### Scenario: Selected OCI engine path cannot be represented as UTF-8
+
+- **WHEN** the selected OCI executable (`--docker-path`) is not valid UTF-8
+- **THEN** preparation refuses startup before the `up` child can start and
+  `exec` refuses to construct an argv with a lossy engine path.
 
 ### Requirement: Startup capture preserves bounded operation custody
 
@@ -143,8 +157,10 @@ thegn SHALL give `.devcontainer/devcontainer.json` precedence over
 `.devcontainer/<name>/devcontainer.json` variants only when neither primary
 file exists. It SHALL parse the selected file as JSONC, including line and
 block comments and trailing commas, without executing code, starting a
-container, or performing network I/O. Lifecycle command, forwarded-port, and
-mount polymorphic forms SHALL be normalized for later phases. For shorthand
+container, or performing network I/O. Block comments separate adjacent tokens,
+and an unterminated block comment is a parse failure. Lifecycle command,
+forwarded-port, and mount polymorphic forms SHALL be normalized for later
+phases. For shorthand
 mounts, bare `readonly`/`ro` and values `true`/`1` SHALL mean read-only, while
 explicit values `false`/`0` SHALL mean writable. A read or parse
 failure MUST apply no partial overlay and MUST be surfaced without preventing
@@ -163,7 +179,9 @@ thegn SHALL refuse absolute paths, parent traversal, and symlink components in
 repo-authored Dockerfile, build-context, Compose-file, and Compose-relative file
 references before lowering them to provider paths. A reference that would
 remain inside the worktree after resolving `..` is still refused; external
-resource access requires a separate canonical capability.
+resource access requires a separate canonical capability. A resolved reference
+path that is not valid UTF-8 SHALL be refused before it is lowered to a
+provider path.
 
 #### Scenario: A contained parent traversal is refused
 
@@ -171,6 +189,13 @@ resource access requires a separate canonical capability.
   `../compose.yml`
 - **THEN** the reference is skipped with a bounded path-policy warning and no
   provider path is produced
+
+#### Scenario: A non-UTF-8 resolved reference is refused
+
+- **WHEN** a repo-authored Dockerfile, build-context, Compose-file, or
+  Compose-relative reference resolves to a path that is not valid UTF-8
+- **THEN** the reference is refused or skipped with a path-policy diagnostic
+  and no provider path is produced
 
 #### Scenario: Malformed JSONC is visible and applies nothing
 
@@ -182,9 +207,12 @@ resource access requires a separate canonical capability.
 
 thegn SHALL allow a top-level repo setting `devcontainer = "<name>"` to select
 a `.devcontainer/<name>/devcontainer.json` variant. The selector SHALL grant no
-trust to the selected content. When multiple variants exist without a
-selector, or a selector matches no candidate, thegn MUST apply none and MUST
-surface the selection failure rather than guessing.
+trust to the selected content. Selector matching SHALL compare the selector
+directly against the relative path and variant directory name rather than a
+lossy Unicode conversion, so a non-UTF-8 variant name MUST NOT match. When
+multiple variants exist without a selector, or a selector matches no candidate,
+thegn MUST apply none and MUST surface the selection failure rather than
+guessing.
 
 #### Scenario: Ambiguous variants apply nothing
 
@@ -198,6 +226,12 @@ surface the selection failure rather than guessing.
 - **WHEN** the repo sets `devcontainer = "b"` and variant `b` requests an image
 - **THEN** variant `b` is selected and its `devcontainer.image` request remains
   pending until separately approved
+
+#### Scenario: A non-UTF-8 variant name cannot match by replacement
+
+- **WHEN** a `.devcontainer/<name>/devcontainer.json` variant directory name is
+  not valid UTF-8 and the selector is the Unicode replacement character
+- **THEN** the variant is not selected and the selection failure is reported
 
 ### Requirement: Host-affecting categories use canonical trust-on-first-use approvals
 
@@ -279,7 +313,10 @@ additive. A non-OCI backend MUST NOT claim to honor an image/build/compose
 source, and its backend honorability MUST be visible. Docker build-argument keys
 that are empty or contain `=` MUST be skipped with a warning. The image-build
 progress phase MUST close with a failure event when the runtime command cannot
-spawn or exits unsuccessfully.
+spawn or exits unsuccessfully. On an unsuccessful build it SHALL report the
+last non-blank line of stderr, retaining at most a fixed byte bound and marking
+a truncated line, or a generic failure message when no non-blank line is
+available.
 
 #### Scenario: A trusted user image wins
 
@@ -306,6 +343,13 @@ spawn or exits unsuccessfully.
 - **WHEN** the image build phase opens but the runtime command cannot spawn
 - **THEN** the progress stream emits a failure event before returning the error
 
+#### Scenario: Build failure reports a bounded last non-blank stderr line
+
+- **WHEN** the image build command exits unsuccessfully and writes stderr
+- **THEN** the progress failure event and returned error name its last non-blank
+  line, truncated with a marker when the line exceeds the fixed byte bound, or
+  a generic failure message when stderr has no non-blank line
+
 ### Requirement: Lifecycle frequency uses existing one-time and per-pane hooks
 
 With lifecycle approval, thegn SHALL map `initializeCommand` to the host-side
@@ -327,7 +371,10 @@ the multiplexer has no distinct attach event.
 With `devcontainer.features` approved, thegn SHALL plan enabled feature OCI
 artifacts after toolchain provisioning and before one-time lifecycle commands,
 map scalar feature options to the install environment, fetch in-container with
-`oras` or the curl fallback, and invoke `install.sh`.
+`oras` or the curl fallback, and invoke `install.sh`. A feature ref with an
+explicit `localhost/` registry SHALL preserve that registry instead of
+defaulting to `ghcr.io`, and a digest-selected feature ref SHALL retain its
+`@` digest selector when rendered for `oras`.
 `overrideFeatureInstallOrder` SHALL take priority over the planner's
 deterministic fallback order. Fetched `installsAfter`/`dependsOn` metadata,
 dependency topological sorting, cycle handling, and generated-Dockerfile
