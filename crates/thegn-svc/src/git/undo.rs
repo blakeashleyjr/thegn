@@ -66,10 +66,14 @@ fn undo_apply_within<B: GitBackend + ?Sized>(
             // Tag the reflog entry so the planners see this checkout as ours
             // (an undo/redo mark) rather than a fresh user action.
             let action = checkout_reflog_action(branch, *redo);
+            // The trailing `--` pins `branch` as a revision. Without it git
+            // falls back to treating a name that is no longer a ref as a
+            // pathspec and silently restores that file from the index,
+            // discarding the user's uncommitted edits to it.
             run_w(
                 loc,
                 &[("GIT_REFLOG_ACTION", action.as_str())],
-                &["checkout", branch],
+                &["checkout", branch, "--"],
             )?;
             Ok(None)
         }
@@ -186,6 +190,27 @@ mod tests {
             redo: false,
         };
         assert!(CliGit.undo_apply(&loc, &co, false).is_err());
+    }
+
+    /// The reflog can name a branch that has since been deleted. A tracked
+    /// file with that name must not be restored (its edits discarded) in
+    /// place of the checkout.
+    #[test]
+    fn checkout_undo_of_a_missing_branch_never_restores_a_same_named_file() {
+        let repo = TestRepo::new("un-checkout-pathspec");
+        ident(&repo.dir);
+        repo.commit_file("gone", "committed\n", "c0");
+        std::fs::write(repo.dir.join("gone"), "uncommitted edit\n").unwrap();
+        let plan = UndoPlan::Checkout {
+            branch: "gone".into(),
+            undoing: "checkout: moving from gone to main".into(),
+            redo: false,
+        };
+        assert!(CliGit.undo_apply(&repo.loc(), &plan, false).is_err());
+        assert_eq!(
+            std::fs::read_to_string(repo.dir.join("gone")).unwrap(),
+            "uncommitted edit\n"
+        );
     }
 
     #[test]

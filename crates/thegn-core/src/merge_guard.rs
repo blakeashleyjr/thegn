@@ -82,7 +82,9 @@
 //! because the installer only logs its plan at `debug` and this failure is
 //! otherwise invisible until someone merges.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Marker embedded in the hook so we only ever refresh **our** script and never
 /// clobber a user's hand-written `pre-merge-commit`.
@@ -309,24 +311,30 @@ pub fn install(hooks_dir: &Path) -> std::io::Result<Plan> {
     let legacy = hooks_dir.join(LEGACY_NAME);
     let chained = hooks_dir.join(CHAINED_NAME);
 
+    let slot = read_hook(&hook)?;
+    let legacy_hook = read_hook(&legacy)?;
+    let chained_hook = read_hook(&chained)?;
     let p = plan(
-        read_hook(&hook)?.as_deref(),
-        read_hook(&legacy)?.as_deref(),
-        read_hook(&chained)?.as_deref(),
+        slot.as_deref(),
+        legacy_hook.as_deref(),
+        chained_hook.as_deref(),
     );
 
     // Restore first: it frees `.thegn-orig` for any displacement below.
     if p.restore_shim {
-        std::fs::rename(&chained, &hook)?;
-        set_executable(&hook)?;
+        let Some(shim) = chained_hook.as_deref() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("{} vanished before it could be restored", chained.display()),
+            ));
+        };
+        publish_executable(&hook, shim)?;
+        remove_if_present(&chained)?;
     }
     // Likewise clear an orphaned shim before anything writes there. Tolerate a
     // concurrent unlink: the point is that the path ends up gone.
-    if p.drop_chained
-        && let Err(e) = std::fs::remove_file(&chained)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(e);
+    if p.drop_chained {
+        remove_if_present(&chained)?;
     }
 
     let target: PathBuf = match p.placement {
@@ -337,13 +345,19 @@ pub fn install(hooks_dir: &Path) -> std::io::Result<Plan> {
         InstallAction::AlreadyCurrent => {}
         InstallAction::Wrote => write_hook(&target)?,
         InstallAction::Chained => {
+            let Some(displaced) = read_hook(&target)? else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("{} vanished before it could be preserved", target.display()),
+                ));
+            };
             // `.thegn-orig` may already preserve an earlier user hook (e.g. the
             // user later replaced our hook in the slot with a new one of their
-            // own). Copying over it would silently delete that hook, so refuse
+            // own). Replacing it would silently delete that hook, so refuse
             // and leave every file as it is; callers treat an error as skipped.
             if let Some(existing) = read_hook(&chained)?
                 && classify(&existing) == HookKind::Foreign
-                && read_hook(&target)?.as_deref() != Some(existing.as_slice())
+                && displaced != existing
             {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::AlreadyExists,
@@ -353,19 +367,100 @@ pub fn install(hooks_dir: &Path) -> std::io::Result<Plan> {
                     ),
                 ));
             }
-            // Preserve the displaced hook (executable) before we take the path,
-            // so the allow path can delegate to it.
-            std::fs::copy(&target, &chained)?;
-            set_executable(&chained)?;
+            // Preserve the displaced bytes as a regular executable hook without
+            // writing through any symlink: the slot may link to a repo script
+            // or to `.thegn-orig` itself, and `.thegn-orig` may be a dangling or
+            // stale symlink. Publication replaces those links atomically.
+            publish_executable(&chained, &displaced)?;
             write_hook(&target)?;
         }
     }
     Ok(p)
 }
 
+/// Atomically publish `bytes` as a regular executable at `path`, staging inside
+/// the same directory and applying executable permissions before replacement.
+/// Any symlink at `path` is replaced rather than followed, so an external link
+/// target is never created, overwritten, or chmodded.
+fn publish_executable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "hook path has no parent directory",
+        )
+    })?;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..8 {
+        let name = format!(
+            ".thegn-hook-{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let temporary = parent.join(&name);
+        let mut file = match create_staged(parent, &name) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let staged = file.write_all(bytes).and_then(|()| set_executable_file(&file));
+        drop(file);
+        if let Err(error) = staged {
+            return Err(remove_staged(&temporary, error));
+        }
+        if let Err(error) = crate::fsperm::rename_replace(&temporary, path) {
+            return Err(remove_staged(&temporary, error));
+        }
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not stage a unique hook temporary",
+    ))
+}
+
+fn create_staged(parent: &Path, name: &str) -> std::io::Result<std::fs::File> {
+    let path = parent.join(name);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+    }
+}
+
+fn remove_staged(path: &Path, error: std::io::Error) -> std::io::Error {
+    match std::fs::remove_file(path) {
+        Ok(()) => error,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => error,
+        Err(e) => std::io::Error::new(
+            error.kind(),
+            format!("{error}; staging cleanup failed: {e}"),
+        ),
+    }
+}
+
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Write our script as a regular executable at `path`. Any symlink there is
+/// atomically replaced, never written through.
 fn write_hook(path: &Path) -> std::io::Result<()> {
-    std::fs::write(path, HOOK_SCRIPT)?;
-    set_executable(path)
+    publish_executable(path, HOOK_SCRIPT.as_bytes())
 }
 
 /// What is wrong with the arrangement on disk, worst first.
@@ -375,7 +470,8 @@ pub enum Fault {
     /// execs it — and a shim invoked outside its own slot fails migration mode.
     /// Every `git merge` in this checkout fails on hook plumbing until it goes.
     ShimChained,
-    /// Both the hook slot and `.thegn-orig` contain different foreign hooks.
+    /// The hook installation would displace (the slot's, or `.legacy`'s under
+    /// a framework shim) and `.thegn-orig` are different foreign hooks.
     /// Installation preserves both and skips rather than discarding either.
     ChainedConflict,
     /// The guard is not anywhere it will be invoked, so a sandbox merge against
@@ -391,7 +487,8 @@ impl Fault {
                 "delete <hooks>/pre-merge-commit.thegn-orig (thegn removes it on next start)"
             }
             Fault::ChainedConflict => {
-                "combine both hooks into one executable at <hooks>/pre-merge-commit, preserving \
+                "combine both hooks into one executable at <hooks>/pre-merge-commit (or \
+                 pre-merge-commit.legacy when a pre-commit framework owns the slot), preserving \
                  both hooks' behavior; then move the old .thegn-orig aside and restart thegn"
             }
             Fault::NotInstalled => {
@@ -410,7 +507,8 @@ pub struct Audit {
     pub slot: Option<HookKind>,
     pub legacy: Option<HookKind>,
     pub chained: Option<HookKind>,
-    /// Distinct foreign hooks occupy both the slot and `.thegn-orig`.
+    /// Distinct foreign hooks occupy `.thegn-orig` and the path installation
+    /// would displace into it (the slot, or `.legacy` under a framework shim).
     pub chained_conflict: bool,
 }
 
@@ -421,10 +519,19 @@ impl Audit {
             slot: slot.map(classify),
             legacy: legacy.map(classify),
             chained: chained.map(classify),
-            chained_conflict: matches!((slot, chained), (Some(slot), Some(chained))
-                if classify(slot) == HookKind::Foreign
-                    && classify(chained) == HookKind::Foreign
-                    && slot != chained),
+            chained_conflict: {
+                // The hook [`install`] would displace into `.thegn-orig`: the
+                // slot's, or `.legacy`'s when a framework shim owns the slot.
+                let displaced = if slot.map(classify) == Some(HookKind::Shim) {
+                    legacy
+                } else {
+                    slot
+                };
+                matches!((displaced, chained), (Some(displaced), Some(chained))
+                    if classify(displaced) == HookKind::Foreign
+                        && classify(chained) == HookKind::Foreign
+                        && displaced != chained)
+            },
         }
     }
 
@@ -520,15 +627,13 @@ pub fn ours_present(hooks_dir: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn set_executable(path: &Path) -> std::io::Result<()> {
+fn set_executable_file(file: &std::fs::File) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let mut perms = std::fs::metadata(path)?.permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(path, perms)
+    file.set_permissions(std::fs::Permissions::from_mode(0o755))
 }
 
 #[cfg(not(unix))]
-fn set_executable(_path: &Path) -> std::io::Result<()> {
+fn set_executable_file(_file: &std::fs::File) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -896,6 +1001,128 @@ exec "$INSTALL_PYTHON" -mpre_commit "${ARGS[@]}"
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn install_never_writes_through_a_symlinked_hook() {
+        // Regression: a slot symlinked to a hook script tracked in the repo was
+        // chained by copying its bytes, then `fs::write` followed the link and
+        // replaced the user's tracked script with ours. The displaced bytes
+        // must instead become a regular executable backup, leaving the target
+        // untouched and still delegating to the user's hook.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = dir.path().join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let tracked = dir.path().join("tracked-hook.sh");
+        std::fs::write(&tracked, USER_HOOK).unwrap();
+        std::fs::set_permissions(&tracked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&tracked, hooks.join(HOOK_NAME)).unwrap();
+
+        assert_eq!(install(&hooks).unwrap().action, InstallAction::Chained);
+        assert_eq!(read(&tracked), USER_HOOK, "the link target is untouched");
+        assert_eq!(
+            std::fs::metadata(&tracked).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "the link target's mode is untouched"
+        );
+        let slot = hooks.join(HOOK_NAME);
+        assert!(!std::fs::symlink_metadata(&slot).unwrap().is_symlink());
+        assert_eq!(read(&slot), HOOK_SCRIPT);
+        let chained = hooks.join(CHAINED_NAME);
+        assert!(!std::fs::symlink_metadata(&chained).unwrap().is_symlink());
+        assert_eq!(read(&chained), USER_HOOK);
+        assert!(
+            is_executable(&chained),
+            "the displaced hook must be an executable regular file"
+        );
+        let out = std::process::Command::new(&chained).output().unwrap();
+        assert!(out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("my own check"),
+            "the preserved hook must still run"
+        );
+
+        // A symlinked stale guard is replaced, not written through.
+        let stale_target = dir.path().join("stale-guard.sh");
+        let stale = format!("#!/bin/sh\n# {MARKER}\nexit 0\n");
+        std::fs::write(&stale_target, &stale).unwrap();
+        std::fs::set_permissions(&stale_target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_file(&slot).unwrap();
+        std::os::unix::fs::symlink(&stale_target, &slot).unwrap();
+        assert_eq!(install(&hooks).unwrap().action, InstallAction::Wrote);
+        assert_eq!(read(&stale_target), stale);
+        assert_eq!(
+            std::fs::metadata(&stale_target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert!(!std::fs::symlink_metadata(&slot).unwrap().is_symlink());
+        assert_eq!(read(&slot), HOOK_SCRIPT);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_preserves_a_slot_symlinked_to_the_existing_backup() {
+        // A slot link pointing at `.thegn-orig` must not be renamed over the
+        // backup (which would make it a self-referential symlink); the backup
+        // stays a regular executable hook.
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = dir.path().join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let chained = hooks.join(CHAINED_NAME);
+        std::fs::write(&chained, USER_HOOK).unwrap();
+        std::os::unix::fs::symlink(&chained, hooks.join(HOOK_NAME)).unwrap();
+
+        assert_eq!(install(&hooks).unwrap().action, InstallAction::Chained);
+        let slot = hooks.join(HOOK_NAME);
+        assert!(!std::fs::symlink_metadata(&slot).unwrap().is_symlink());
+        assert_eq!(read(&slot), HOOK_SCRIPT);
+        assert!(!std::fs::symlink_metadata(&chained).unwrap().is_symlink());
+        assert_eq!(read(&chained), USER_HOOK);
+        assert!(is_executable(&chained));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_replaces_backup_symlinks_without_touching_their_targets() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+
+        // A dangling `.thegn-orig` pointing outside must not be created or
+        // chmodded; the displaced hook is published at the link's place.
+        let hooks = dir.path().join("hooks-dangling");
+        std::fs::create_dir(&hooks).unwrap();
+        std::fs::write(hooks.join(HOOK_NAME), USER_HOOK).unwrap();
+        let outside = dir.path().join("must-not-be-created.sh");
+        symlink(&outside, hooks.join(CHAINED_NAME)).unwrap();
+        assert_eq!(install(&hooks).unwrap().action, InstallAction::Chained);
+        assert!(!outside.exists(), "install created the link target");
+        let chained = hooks.join(CHAINED_NAME);
+        assert!(!std::fs::symlink_metadata(&chained).unwrap().is_symlink());
+        assert_eq!(read(&chained), USER_HOOK);
+        assert!(is_executable(&chained));
+
+        // An existing link to a stale guard is replaced, preserving the
+        // external file's bytes and non-executable mode.
+        let hooks = dir.path().join("hooks-stale-link");
+        std::fs::create_dir(&hooks).unwrap();
+        std::fs::write(hooks.join(HOOK_NAME), USER_HOOK).unwrap();
+        let stale_target = dir.path().join("stale-guard-outside.sh");
+        let stale = format!("#!/bin/sh\n# {MARKER}\nexit 0\n");
+        std::fs::write(&stale_target, &stale).unwrap();
+        std::fs::set_permissions(&stale_target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&stale_target, hooks.join(CHAINED_NAME)).unwrap();
+        assert_eq!(install(&hooks).unwrap().action, InstallAction::Chained);
+        assert_eq!(read(&stale_target), stale);
+        assert_eq!(
+            std::fs::metadata(&stale_target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        let chained = hooks.join(CHAINED_NAME);
+        assert!(!std::fs::symlink_metadata(&chained).unwrap().is_symlink());
+        assert_eq!(read(&chained), USER_HOOK);
+        assert!(is_executable(&chained));
+    }
+
     #[test]
     fn install_never_overwrites_a_different_hook_already_preserved_at_chained() {
         // Regression: our hook chained USER_HOOK into `.thegn-orig`; the user
@@ -943,6 +1170,32 @@ exec "$INSTALL_PYTHON" -mpre_commit "${ARGS[@]}"
         );
         assert!(remedy.contains(".thegn-orig"), "{remedy}");
         assert!(remedy.contains("restart thegn"), "{remedy}");
+    }
+
+    #[test]
+    fn audit_reports_a_collision_at_legacy_under_a_framework_shim() {
+        // Regression: with a shim owning the slot, `install` displaces the
+        // hook at `.legacy`, and refuses when `.thegn-orig` already preserves a
+        // different one. The audit compared only the slot, so `thegn doctor`
+        // reported `NotInstalled` and its consent remedy, which cannot help.
+        let dir = scratch("legacy-collision");
+        let second = "#!/bin/sh\necho a second check\n";
+        std::fs::write(dir.join(HOOK_NAME), PREK_SHIM).unwrap();
+        std::fs::write(dir.join(LEGACY_NAME), second).unwrap();
+        std::fs::write(dir.join(CHAINED_NAME), USER_HOOK).unwrap();
+
+        assert!(install(&dir).is_err(), "must refuse rather than discard");
+        assert_eq!(audit(&dir).unwrap().fault(), Some(Fault::ChainedConflict));
+
+        // The same hook in both places is no collision: install proceeds.
+        let same = Audit::of(Some(b(PREK_SHIM)), Some(b(USER_HOOK)), Some(b(USER_HOOK)));
+        assert!(!same.chained_conflict);
+        assert_eq!(same.fault(), Some(Fault::NotInstalled));
+        // A foreign hook at `.legacy` with no shim above it is never displaced.
+        let unshimmed = Audit::of(None, Some(b(second)), Some(b(USER_HOOK)));
+        assert!(!unshimmed.chained_conflict);
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

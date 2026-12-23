@@ -34,6 +34,14 @@ issues.list` with dev overrides in its environment
 - **THEN** the CLI exits with status 3 and reports known instance names or an
   installation hint
 
+#### Scenario: Non-absolute PATH entries never select an installation
+
+- **WHEN** `PATH` contains a relative or drive-rooted (non-absolute) entry that
+  holds a `thegn` executable
+- **THEN** discovery ignores that entry, falling back to the managed stable
+  binary when no absolute PATH installation exists, and selects an absolute
+  PATH installation when one is present
+
 #### Scenario: Schema mismatch
 
 - **WHEN** a selected instance's database schema does not match the selected

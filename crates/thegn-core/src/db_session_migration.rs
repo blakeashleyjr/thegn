@@ -518,11 +518,11 @@ fn insert_worktree(db: &Db, worktree: &MigrationWorktree) -> Result<usize> {
 
 fn notes_for_dispatches(db: &Db, dispatch_ids: &[i64]) -> Result<Vec<MigrationNote>> {
     let mut out = Vec::new();
+    let mut stmt = db.conn().prepare(
+        "SELECT id,dispatch_id,created_at_ms,text FROM agent_dispatch_notes
+           WHERE dispatch_id=?1 ORDER BY created_at_ms,id",
+    )?;
     for dispatch_id in dispatch_ids {
-        let mut stmt = db.conn().prepare(
-            "SELECT id,dispatch_id,created_at_ms,text FROM agent_dispatch_notes
-               WHERE dispatch_id=?1 ORDER BY created_at_ms,id",
-        )?;
         let rows = stmt.query_map(params![dispatch_id], |row| {
             Ok(MigrationNote::from(DispatchNote {
                 id: row.get(0)?,
@@ -1665,5 +1665,55 @@ mod tests {
     fn import_plain_row_gets_plain_dispatch_kind() {
         let kind = imported_dispatch_kind("", "");
         assert_eq!(kind.as_deref(), Some("plain"));
+    }
+
+    #[test]
+    fn notes_for_dispatches_prepares_query_once() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut db = Db::open_memory().unwrap();
+        let mut ids = Vec::new();
+        for index in 0..3 {
+            db.conn()
+                .execute(
+                    "INSERT INTO agent_dispatches(issue_id,worktree_path,agent_name,dispatched_at_ms,status)
+                     VALUES(?1,'/wt','agent',1,'running')",
+                    params![format!("THE-{index}")],
+                )
+                .unwrap();
+            let id = db.conn().last_insert_rowid();
+            db.conn()
+                .execute(
+                    "INSERT INTO agent_dispatch_notes(dispatch_id,created_at_ms,text)
+                     VALUES(?1,2,'n')",
+                    params![id],
+                )
+                .unwrap();
+            ids.push(id);
+        }
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&reads);
+        db.conn_mut()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if let AuthAction::Read {
+                    table_name: "agent_dispatch_notes",
+                    column_name: "text",
+                } = ctx.action
+                {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+
+        let notes = notes_for_dispatches(&db, &ids).unwrap();
+        assert_eq!(notes.len(), 3);
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "notes query should be prepared once for all dispatches"
+        );
     }
 }

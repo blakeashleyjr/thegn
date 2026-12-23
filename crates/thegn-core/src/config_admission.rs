@@ -450,6 +450,7 @@ pub struct AdmittedLayers {
     env_digest: [u8; 32],
     overrides_digest: [u8; 32],
     path_context_digest: [u8; 32],
+    paths: PathExpansionContext,
     first_run_default: bool,
 }
 
@@ -621,14 +622,14 @@ pub fn admit_layers(inputs: LayerInputs<'_>) -> Result<AdmittedLayers, ConfigAdm
     // a schema-range violation into the typed candidate, so the full-candidate
     // walk runs only when one of them contributed.
     let supplied_runtime_values = !env_values.is_empty() || !inputs.overrides.is_empty();
-    check_final_config(&cfg, supplied_runtime_values)?;
+    check_final_config(&cfg, supplied_runtime_values, inputs.paths)?;
     check_path_expansion_budget(&cfg, inputs.paths)?;
     cfg.post_process_pure(inputs.paths);
     // The EFFECTIVE candidate — tilde expansion, injected default
     // agents/tools/actions, clamped values, dropped metrics targets — is what
     // the runtime uses and what `config validate` judges, so it is validated
     // too (semantics and durations; the typed shape cannot change here).
-    check_final_config(&cfg, false)?;
+    check_final_config(&cfg, false, inputs.paths)?;
     let normalized_bytes = check_normalized_candidate(&cfg)?;
     Ok(AdmittedLayers {
         config: cfg,
@@ -638,6 +639,7 @@ pub fn admit_layers(inputs: LayerInputs<'_>) -> Result<AdmittedLayers, ConfigAdm
         env_digest: env_identity.content_digest,
         overrides_digest: override_identity.content_digest,
         path_context_digest,
+        paths: inputs.paths.clone(),
         first_run_default,
     })
 }
@@ -720,34 +722,43 @@ pub fn rejection_detail(inputs: &LayerInputs<'_>) -> Option<String> {
         let Some((key, value)) = override_value.split_once('=') else {
             return Some("--set: an override is not key=value".into());
         };
+        if key.is_empty() {
+            return Some("--set: an override has an empty key".into());
+        }
         let key_name = crate::config_compat::canonical_key(key);
-        if key_name.len() > config_budget::MAX_CONTEXT_BYTES
-            || validate_cli_override_shape(&cli_candidate, key, value).is_err()
-        {
+        if key_name.len() > config_budget::MAX_CONTEXT_BYTES {
             return Some(safe_message(&format!(
                 "--set {key_name}: invalid value or key"
             )));
         }
-        let (result, _, _) = crate::config_diagnostics::capture_quiet(|| {
-            Config::apply_override_str(&mut cli_candidate, key, value)
+        let applied = with_parked_non_finite_display_values(&mut cli_candidate, key, |cfg| {
+            validate_cli_override_shape(cfg, key, value)?;
+            let (result, _, _) = crate::config_diagnostics::capture_quiet(|| {
+                Config::apply_override_str(cfg, key, value)
+            });
+            result.map_err(|_| ConfigAdmissionError::CliInvalid)
         });
-        if result.is_err() {
+        if applied.is_err() {
             return Some(safe_message(&format!(
                 "--set {key_name}: invalid value or key"
             )));
         }
     }
-    if let Some(error) = config_validate::typed_semantic_errors(
+    if let Some(error) = config_validate::typed_semantic_errors_with_paths(
         &cli_candidate,
         config_validate::SemanticMode::StopOnError,
+        inputs.paths,
     )
     .first()
     {
-        let error_key = error.split_once(':').map(|(key, _)| key.trim());
-        if let Some(key_name) = inputs.overrides.iter().rev().find_map(|override_value| {
-            let (key, _) = override_value.split_once('=')?;
-            let candidate_key = crate::config_compat::canonical_key(key);
-            (Some(candidate_key.as_str()) == error_key).then_some(candidate_key)
+        let error_key = config_validate::split_diagnostic_path(error).map(|(key, _)| key.trim());
+        if let Some(key_name) = error_key.and_then(|error_key| {
+            inputs.overrides.iter().rev().find_map(|override_value| {
+                let (key, _) = override_value.split_once('=')?;
+                let candidate_key = crate::config_compat::canonical_key(key);
+                config_validate::same_diagnostic_path(error_key, &candidate_key)
+                    .then_some(candidate_key)
+            })
         }) {
             return Some(safe_message(&format!(
                 "--set {key_name}: invalid value or key"
@@ -828,6 +839,7 @@ impl AdmittedLayers {
             env_digest,
             overrides_digest,
             path_context_digest,
+            paths,
             first_run_default,
         } = self;
         // Host composition revalidates schema + semantics after its bounded
@@ -836,12 +848,15 @@ impl AdmittedLayers {
             (config, normalized_bytes)
         } else {
             let composed =
-                crate::host_config_checked::compose_host_definitions_checked(&config, hosts)
-                    .map_err(|_| ConfigAdmissionError::HostInvalid)?;
+                crate::host_config_checked::compose_host_definitions_checked_with_paths(
+                    &config, hosts, &paths,
+                )
+                .map_err(|_| ConfigAdmissionError::HostInvalid)?;
             let cfg = composed.config().clone();
             // compose_host_definitions_checked already schema-walked and
             // semantically validated the merged candidate.
-            check_final_config(&cfg, false).map_err(|_| ConfigAdmissionError::HostInvalid)?;
+            check_final_config(&cfg, false, &paths)
+                .map_err(|_| ConfigAdmissionError::HostInvalid)?;
             let bytes = bounded_serialized_config(&cfg)?;
             (cfg, bytes)
         };
@@ -1402,8 +1417,10 @@ fn validate_and_apply_overrides(
         {
             return Err(ConfigAdmissionError::CliInvalid);
         }
-        if key.is_empty()
-            || key.len() > config_budget::MAX_CONTEXT_BYTES
+        if key.is_empty() {
+            return Err(ConfigAdmissionError::CliInvalid);
+        }
+        if key.len() > config_budget::MAX_CONTEXT_BYTES
             || key.split('.').count() > config_budget::MAX_DEPTH
         {
             return Err(ConfigAdmissionError::Oversized);
@@ -1432,20 +1449,67 @@ fn validate_and_apply_overrides(
         let (key, value) = override_value
             .split_once('=')
             .ok_or(ConfigAdmissionError::CliInvalid)?;
-        validate_cli_override_shape(cfg, key, value)?;
-        check_config_bounds(cfg)?;
-        let (result, _warnings, _) = crate::config_diagnostics::capture_quiet(|| {
-            Config::apply_override_str(cfg, key, value)
-        });
-        if result.is_err() {
-            return Err(ConfigAdmissionError::CliInvalid);
-        }
+        with_parked_non_finite_display_values(cfg, key, |cfg| {
+            validate_cli_override_shape(cfg, key, value)?;
+            check_config_bounds(cfg)?;
+            let (result, _warnings, _) = crate::config_diagnostics::capture_quiet(|| {
+                Config::apply_override_str(cfg, key, value)
+            });
+            result.map_err(|_| ConfigAdmissionError::CliInvalid)
+        })?;
         if key == "workflows" && cfg.workflows.contains_key("pipeline") {
             return Err(ConfigAdmissionError::CliInvalid);
         }
         check_config_bounds(cfg)?;
     }
     Ok(synthetic_identity_from_strings("cli", overrides))
+}
+
+/// Run one `--set` step with the candidate's non-finite display values
+/// parked. Both the shape check and the assignment round-trip the candidate
+/// through JSON, which has no NaN/Infinity, so a value a file layer kept
+/// (`activity.cpu_percent = nan` loads with a warning) would otherwise refuse
+/// every override. The parked values are put back afterwards, except the ones
+/// `key` itself assigns.
+fn with_parked_non_finite_display_values<T>(
+    cfg: &mut Config,
+    key: &str,
+    step: impl FnOnce(&mut Config) -> T,
+) -> T {
+    let assigned = cli_assigned_display_values(key);
+    let parked = take_inherited_non_finite_display_values(cfg, &assigned);
+    let outcome = step(cfg);
+    restore_non_finite_display_values(cfg, &parked);
+    outcome
+}
+
+/// The display values a `--set` key assigns, in the TOML shape the parking
+/// helpers read: the named field for `section.field`, and every field for a
+/// whole-section assignment (which replaces the section).
+fn cli_assigned_display_values(key: &str) -> toml::Value {
+    let key = crate::config_compat::canonical_key(key);
+    let mut parts = key.split('.');
+    let section = parts.next().unwrap_or_default();
+    let field = parts.next();
+    let mut root = toml::map::Map::new();
+    for (name, fields) in [
+        ("media", &["volume_step"][..]),
+        ("usage", &["warn_percent", "crit_percent"][..]),
+        ("activity", &["cpu_percent", "runaway_core_fraction"][..]),
+        ("stats", &["refresh_rates"][..]),
+    ] {
+        if name != section {
+            continue;
+        }
+        let mut table = toml::map::Map::new();
+        for candidate in fields {
+            if field.is_none_or(|field| field == *candidate) {
+                table.insert((*candidate).to_string(), toml::Value::Boolean(true));
+            }
+        }
+        root.insert(name.to_string(), toml::Value::Table(table));
+    }
+    toml::Value::Table(root)
 }
 
 /// Validate a raw CLI assignment against the same generated schema used for
@@ -1618,7 +1682,11 @@ fn json_string_content_len(value: &str) -> Result<usize, ConfigAdmissionError> {
     })
 }
 
-fn check_final_config(cfg: &Config, schema_walk: bool) -> Result<(), ConfigAdmissionError> {
+fn check_final_config(
+    cfg: &Config,
+    schema_walk: bool,
+    paths: &PathExpansionContext,
+) -> Result<(), ConfigAdmissionError> {
     if schema_walk {
         // `bounded_json_value` bounds the serialization itself; the strict
         // host structure limits are enforced by `check_normalized_candidate`.
@@ -1633,7 +1701,13 @@ fn check_final_config(cfg: &Config, schema_walk: bool) -> Result<(), ConfigAdmis
     if !crate::config_duration::errors_for_config(cfg).is_empty() {
         return Err(ConfigAdmissionError::SchemaInvalid);
     }
-    if !config_validate::typed_semantic_errors(cfg, SemanticMode::StopOnError).is_empty() {
+    if !config_validate::typed_semantic_errors_with_paths(
+        cfg,
+        SemanticMode::StopOnError,
+        paths,
+    )
+    .is_empty()
+    {
         return Err(ConfigAdmissionError::SemanticInvalid);
     }
     Ok(())

@@ -188,10 +188,52 @@ fn is_shell_command(command: &str) -> bool {
 }
 
 fn shell_command_body(args: &[String]) -> Option<&str> {
-    for (index, arg) in args.iter().enumerate() {
-        if arg == "--command" || (arg.starts_with('-') && arg[1..].contains('c')) {
-            return args.get(index + 1).map(String::as_str);
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        // End-of-options (`--`) or a script operand: no command string follows.
+        if arg == "--" || arg == "-" || (!arg.starts_with('-') && !arg.starts_with('+')) {
+            return None;
         }
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, inline_value) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (long, None),
+            };
+            match name {
+                "command" => {
+                    return match inline_value {
+                        Some(value) => Some(value),
+                        None => args.get(index + 1).map(String::as_str),
+                    };
+                }
+                // These long options consume the next word when not `=value`.
+                "rcfile" | "init-file"
+                    if inline_value.is_none() => {
+                        index += 1;
+                    }
+                _ => {}
+            }
+            index += 1;
+            continue;
+        }
+        if let Some(cluster) = arg.strip_prefix('-') {
+            for (offset, ch) in cluster.char_indices() {
+                match ch {
+                    // `-c` may sit in a short-option cluster (`-lc`).
+                    'c' => return args.get(index + 1).map(String::as_str),
+                    // `-o`/`-O` take an option name, attached or as the next word.
+                    'o' | 'O' => {
+                        if offset + ch.len_utf8() == cluster.len() {
+                            index += 1;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        index += 1;
     }
     None
 }

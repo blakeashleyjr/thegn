@@ -1745,7 +1745,7 @@ impl RemoteProvider for SpritesProvider {
                                     .and_then(serde_json::Value::as_str)
                                     != Some("sprites_2")
                             {
-                                self.forget_record(&dir, &self.name).await;
+                                self.forget_reservation(&dir, &guard, &scope).await;
                                 return Err(anyhow!(
                                     "sprites: create did not confirm backend sprites_2; refusing a Sprites 1 result"
                                 ));
@@ -1781,7 +1781,7 @@ impl RemoteProvider for SpritesProvider {
                         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                             let rate_limit = sprites_rate_limit(&resp, "create");
                             if !ambiguous {
-                                self.forget_record(&dir, &self.name).await;
+                                self.forget_reservation(&dir, &guard, &scope).await;
                             }
                             return Err(anyhow::Error::new(rate_limit));
                         }
@@ -2310,11 +2310,16 @@ impl ProviderEgress for SpritesProvider {
                 .map_err(|error| {
                     redacted_transport_error("sprites", "POST /policy/network", &error)
                 })?;
-            if resp.status().is_success() {
+            let status = resp.status();
+            if self.api_version == 2 && status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(anyhow::Error::new(
+                    sprites_rate_limit(&resp, "set network policy"),
+                ));
+            }
+            if status.is_success() {
                 Ok(())
             } else {
-                let st = resp.status();
-                Err(anyhow!("sprites set network policy failed ({st})"))
+                Err(anyhow!("sprites set network policy failed ({status})"))
             }
         })
     }
@@ -2334,6 +2339,11 @@ impl ProviderEgress for SpritesProvider {
                     redacted_transport_error("sprites", "GET /policy/network", &error)
                 })?;
             let status = resp.status();
+            if self.api_version == 2 && status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(anyhow::Error::new(
+                    sprites_rate_limit(&resp, "get network policy"),
+                ));
+            }
             if !status.is_success() {
                 return Err(anyhow!("sprites GET /policy/network failed ({status})"));
             }
@@ -2506,6 +2516,11 @@ impl ProviderCheckpoints for SpritesProvider {
                 .await
                 .map_err(|error| redacted_transport_error("sprites", "POST /checkpoint", &error))?;
             let status = resp.status();
+            if self.api_version == 2 && status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(anyhow::Error::new(
+                    sprites_rate_limit(&resp, "checkpoint"),
+                ));
+            }
             if !status.is_success() {
                 return Err(anyhow!("sprites checkpoint failed ({status})"));
             }
@@ -2597,6 +2612,13 @@ impl ProviderCheckpoints for SpritesProvider {
                     redacted_transport_error("sprites", "GET /checkpoints/{id}", &error)
                 })?;
             let checkpoint_status = checkpoint_resp.status();
+            if self.api_version == 2
+                && checkpoint_status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            {
+                return Err(anyhow::Error::new(
+                    sprites_rate_limit(&checkpoint_resp, "restore"),
+                ));
+            }
             if checkpoint_status == reqwest::StatusCode::NOT_FOUND {
                 return Err(anyhow!(
                     "sprites: no checkpoint {checkpoint} on {id}; not restoring"
@@ -2637,7 +2659,11 @@ impl ProviderCheckpoints for SpritesProvider {
                 .map_err(|error| {
                     redacted_transport_error("sprites", "POST /checkpoints/{id}/restore", &error)
                 })?;
-            if resp.status().is_success() {
+            let status = resp.status();
+            if self.api_version == 2 && status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(anyhow::Error::new(sprites_rate_limit(&resp, "restore")));
+            }
+            if status.is_success() {
                 let text = response_text(resp, "sprites", "POST /checkpoints/{id}/restore").await?;
                 match Self::stream_outcome(&text) {
                     Err(error) => Err(anyhow!("sprites restore failed: {error}")),
@@ -2647,7 +2673,7 @@ impl ProviderCheckpoints for SpritesProvider {
                     Ok(true) => Ok(()),
                 }
             } else {
-                Err(anyhow!("sprites restore failed ({})", resp.status()))
+                Err(anyhow!("sprites restore failed ({status})"))
             }
         })
     }
@@ -2778,12 +2804,16 @@ fn remote_component_collision_key(name: &str) -> String {
 
 /// Join a remote base dir and a relative path into a clean remote path.
 pub(crate) fn join_remote(base: &str, rel: &str) -> String {
-    let base = base.trim_end_matches('/');
+    let trimmed = base.trim_end_matches('/');
     let rel = rel.trim_start_matches('/');
     if rel.is_empty() {
-        base.to_string()
+        if trimmed.is_empty() && base.starts_with('/') {
+            "/".to_string()
+        } else {
+            trimmed.to_string()
+        }
     } else {
-        format!("{base}/{rel}")
+        format!("{trimmed}/{rel}")
     }
 }
 
@@ -3018,7 +3048,13 @@ pub trait ProviderFiles: Send + Sync {
                             file_count <= DOWNLOAD_MAX_FILES,
                             "provider listing exceeded maximum file count"
                         );
-                        let data = self.read(id, &join_remote(remote, &child)).await?;
+                        let data = self
+                            .read_limited(
+                                id,
+                                &join_remote(remote, &child),
+                                usize::try_from(DOWNLOAD_MAX_FILE_BYTES).unwrap_or(usize::MAX),
+                            )
+                            .await?;
                         let actual_size = data.len() as u64;
                         anyhow::ensure!(
                             actual_size <= DOWNLOAD_MAX_FILE_BYTES,
@@ -3223,7 +3259,13 @@ pub(crate) async fn download_reconciled<F: ProviderFiles + ?Sized>(
                 file_count <= DOWNLOAD_MAX_FILES,
                 "provider listing exceeded maximum file count"
             );
-            let data = files.read(id, &join_remote(remote, &child)).await?;
+            let data = files
+                .read_limited(
+                    id,
+                    &join_remote(remote, &child),
+                    usize::try_from(DOWNLOAD_MAX_FILE_BYTES).unwrap_or(usize::MAX),
+                )
+                .await?;
             let actual_size = data.len() as u64;
             anyhow::ensure!(
                 actual_size <= DOWNLOAD_MAX_FILE_BYTES,
@@ -4104,7 +4146,7 @@ where
     CFut: std::future::Future<Output = Result<()>>,
 {
     let want = sha256_hex(data);
-    if let Ok(remote) = files.read(id, path).await
+    if let Ok(remote) = files.read_limited(id, path, data.len()).await
         && remote.len() == data.len()
         && sha256_hex(&remote) == want
     {
@@ -4128,7 +4170,7 @@ where
         return Err(InstallError::StageWrite(error).into());
     }
 
-    match files.read(id, &stage).await {
+    match files.read_limited(id, &stage, data.len()).await {
         Ok(bytes) if bytes.len() == data.len() && sha256_hex(&bytes) == want => {}
         Ok(bytes) => {
             delete_install_stage(files, id, &stage).await;
@@ -4163,7 +4205,7 @@ where
         return Err(InstallError::Publish(error).into());
     }
 
-    match files.read(id, path).await {
+    match files.read_limited(id, path, data.len()).await {
         Ok(bytes) if bytes.len() == data.len() && sha256_hex(&bytes) == want => {}
         Ok(bytes) => {
             if let Err(error) = rollback().await {
@@ -6954,6 +6996,168 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn sprites_create_rate_limit_preserves_inherited_ownership_record() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let ledger = tempfile::tempdir().unwrap();
+        let (base, server) =
+            http_sequence_server(vec![("429 Too Many Requests".into(), String::new())], None)
+                .await;
+        let provider = ledgered_sprites(&base, ledger.path(), "sprite");
+        let error = provider
+            .create()
+            .await
+            .expect_err("a rate-limited create must fail");
+        assert!(error.downcast_ref::<SpritesRateLimitError>().is_some());
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let record = crate::sprites::ledger::scoped_record_at(
+            ledger.path(),
+            &crate::sprites::ledger::OwnerScope {
+                owner: "test-owner".into(),
+                account: "test-account".into(),
+            },
+            "sprite",
+        )
+        .unwrap()
+        .expect("a rate-limited retry must preserve the existing ownership record");
+        assert_eq!(record.state, "creating");
+    }
+
+    #[tokio::test]
+    async fn sprites2_create_backend_mismatch_preserves_inherited_ownership_record() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let ledger = tempfile::tempdir().unwrap();
+        let (base, server) = http_sequence_server(
+            vec![(
+                "200 OK".into(),
+                r#"{"name":"sprite","backend":"sprites_1"}"#.into(),
+            )],
+            None,
+        )
+        .await;
+        let provider = ledgered_sprites(&base, ledger.path(), "sprite").with_api_version(2);
+        let error = provider
+            .create()
+            .await
+            .expect_err("a sprites_1 backend result must be refused");
+        assert!(error.to_string().contains("sprites_2"), "{error:#}");
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let record = crate::sprites::ledger::scoped_record_at(
+            ledger.path(),
+            &crate::sprites::ledger::OwnerScope {
+                owner: "test-owner".into(),
+                account: "test-account".into(),
+            },
+            "sprite",
+        )
+        .unwrap()
+        .expect("a refused backend result must preserve the existing ownership record");
+        assert_eq!(record.state, "creating");
+    }
+
+    #[tokio::test]
+    async fn sprites2_rate_limit_preserves_delay_on_policy_and_checkpoint_ops() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+
+        let (base, server) = http_sequence_server(
+            vec![(
+                "429 Too Many Requests\r\nRetry-After: 9".into(),
+                String::new(),
+            )],
+            None,
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        let error = ProviderEgress::set_network_policy(&provider, "sprite", &[], &[])
+            .await
+            .expect_err("a rate-limited policy write must fail");
+        let rate = error
+            .downcast_ref::<SpritesRateLimitError>()
+            .expect("set_network_policy must keep the typed rate-limit delay");
+        assert_eq!(rate.retry_after, Duration::from_secs(9));
+        server.await.unwrap();
+
+        let (base, server) = http_sequence_server(
+            vec![(
+                "429 Too Many Requests\r\nRetry-After: 7".into(),
+                String::new(),
+            )],
+            None,
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        let error = ProviderEgress::get_network_policy(&provider, "sprite")
+            .await
+            .expect_err("a rate-limited policy read must fail");
+        let rate = error
+            .downcast_ref::<SpritesRateLimitError>()
+            .expect("get_network_policy must keep the typed rate-limit delay");
+        assert_eq!(rate.retry_after, Duration::from_secs(7));
+        server.await.unwrap();
+
+        let ledger = tempfile::tempdir().unwrap();
+        let (base, server) = http_sequence_server(
+            vec![(
+                "429 Too Many Requests\r\nRetry-After: 5".into(),
+                String::new(),
+            )],
+            None,
+        )
+        .await;
+        let provider = ledgered_sprites(&base, ledger.path(), "sprite").with_api_version(2);
+        let error = ProviderCheckpoints::checkpoint(&provider, "sprite", None)
+            .await
+            .expect_err("a rate-limited checkpoint must fail");
+        let rate = error
+            .downcast_ref::<SpritesRateLimitError>()
+            .expect("checkpoint must keep the typed rate-limit delay");
+        assert_eq!(rate.retry_after, Duration::from_secs(5));
+        server.await.unwrap();
+
+        let ledger = tempfile::tempdir().unwrap();
+        let (base, server) = http_sequence_server(
+            vec![(
+                "429 Too Many Requests\r\nRetry-After: 3".into(),
+                String::new(),
+            )],
+            None,
+        )
+        .await;
+        let provider = ledgered_sprites(&base, ledger.path(), "sprite").with_api_version(2);
+        let error = ProviderCheckpoints::restore(&provider, "sprite", "cp1")
+            .await
+            .expect_err("a rate-limited restore check must fail");
+        let rate = error
+            .downcast_ref::<SpritesRateLimitError>()
+            .expect("restore check must keep the typed rate-limit delay");
+        assert_eq!(rate.retry_after, Duration::from_secs(3));
+        server.await.unwrap();
+
+        let ledger = tempfile::tempdir().unwrap();
+        let (base, server) = http_sequence_server(
+            vec![
+                ("200 OK".into(), r#"{"hash":"abc"}"#.into()),
+                (
+                    "429 Too Many Requests\r\nRetry-After: 2".into(),
+                    String::new(),
+                ),
+            ],
+            None,
+        )
+        .await;
+        let provider = ledgered_sprites(&base, ledger.path(), "sprite").with_api_version(2);
+        let error = ProviderCheckpoints::restore(&provider, "sprite", "cp1")
+            .await
+            .expect_err("a rate-limited restore must fail");
+        let rate = error
+            .downcast_ref::<SpritesRateLimitError>()
+            .expect("restore must keep the typed rate-limit delay");
+        assert_eq!(rate.retry_after, Duration::from_secs(2));
+        server.await.unwrap();
+    }
+
     fn sprites() -> SpritesProvider {
         SpritesProvider::new("https://api.sprites.dev/v1/", "tok", "my-sprite")
     }
@@ -7338,6 +7542,8 @@ mod tests {
         files: std::sync::Mutex<HashMap<String, Vec<u8>>>,
         corrupt_stage: bool,
         fail_remove_previous: bool,
+        limited_reads: std::sync::atomic::AtomicUsize,
+        limited_read_limits: std::sync::Mutex<Vec<(String, usize)>>,
     }
 
     impl MemFiles {
@@ -7354,6 +7560,8 @@ mod tests {
                 files: std::sync::Mutex::new(files),
                 corrupt_stage,
                 fail_remove_previous,
+                limited_reads: std::sync::atomic::AtomicUsize::new(0),
+                limited_read_limits: std::sync::Mutex::new(Vec::new()),
             }
         }
 
@@ -7544,6 +7752,28 @@ mod tests {
             })
         }
 
+        fn read_limited<'a>(
+            &'a self,
+            id: &'a str,
+            path: &'a str,
+            max: usize,
+        ) -> BoxFuture<'a, Result<Vec<u8>>> {
+            Box::pin(async move {
+                self.limited_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.limited_read_limits
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((path.to_string(), max));
+                let data = self.read(id, path).await?;
+                anyhow::ensure!(
+                    data.len() <= max,
+                    "read {path}: the file exceeds the {max}-byte limit"
+                );
+                Ok(data)
+            })
+        }
+
         fn write<'a>(
             &'a self,
             _id: &'a str,
@@ -7651,6 +7881,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exec_install_checks_remote_bytes_through_limited_reads() {
+        let path = "/w/.tg/thegn";
+        let files = MemFiles::new(HashMap::from([(path.into(), b"same".to_vec())]), false);
+        let result = test_install(
+            &files,
+            "id",
+            path,
+            b"same",
+            TestLease::new(),
+            |_, _| async move { Ok::<(), anyhow::Error>(()) },
+        )
+        .await
+        .unwrap();
+        assert!(!result);
+        assert!(
+            files
+                .limited_reads
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= 1
+        );
+    }
+
+    #[tokio::test]
     async fn exec_install_missing_remote_uploads() {
         let path = "/w/.tg/thegn";
         let files = MemFiles::new(HashMap::new(), false);
@@ -7675,6 +7928,24 @@ mod tests {
                 .map(Vec::as_slice),
             Some(&b"new binary"[..])
         );
+        let limits = files
+            .limited_read_limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let expected_len = b"new binary".len();
+        assert_eq!(
+            limits.len(),
+            3,
+            "install should bound current, staged, and published executable reads"
+        );
+        assert_eq!(limits[0], (path.to_string(), expected_len));
+        assert!(
+            limits[1].0.starts_with(&format!("{path}.tg-stage-")),
+            "second bounded read should verify the staged executable, got {:?}",
+            limits[1].0
+        );
+        assert_eq!(limits[1].1, expected_len);
+        assert_eq!(limits[2], (path.to_string(), expected_len));
     }
 
     #[tokio::test]
@@ -10678,6 +10949,9 @@ mod tests {
         );
         assert_eq!(join_remote("/workspace", "/a/b"), "/workspace/a/b");
         assert_eq!(join_remote("/workspace", ""), "/workspace");
+        assert_eq!(join_remote("/", ""), "/");
+        assert_eq!(join_remote("///", ""), "/");
+        assert_eq!(join_remote("", ""), "");
     }
 
     #[test]
@@ -12358,6 +12632,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn download_paths_read_files_through_the_limited_api() {
+        struct BoundedReadProbe {
+            entries: Vec<FileEntry>,
+            limited_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl ProviderFiles for BoundedReadProbe {
+            fn read<'a>(
+                &'a self,
+                _id: &'a str,
+                _path: &'a str,
+            ) -> BoxFuture<'a, Result<Vec<u8>>> {
+                Box::pin(async {
+                    Err::<Vec<u8>, anyhow::Error>(anyhow!(
+                        "download must use the bounded file read"
+                    ))
+                })
+            }
+
+            fn read_limited<'a>(
+                &'a self,
+                _id: &'a str,
+                _path: &'a str,
+                max: usize,
+            ) -> BoxFuture<'a, Result<Vec<u8>>> {
+                self.limited_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let limit_ok =
+                    max == usize::try_from(DOWNLOAD_MAX_FILE_BYTES).unwrap_or(usize::MAX);
+                Box::pin(async move {
+                    anyhow::ensure!(limit_ok, "unexpected read limit {max}");
+                    Ok(b"data".to_vec())
+                })
+            }
+
+            fn write<'a>(
+                &'a self,
+                _id: &'a str,
+                _path: &'a str,
+                _data: &'a [u8],
+            ) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn list_dir<'a>(
+                &'a self,
+                _id: &'a str,
+                _path: &'a str,
+            ) -> BoxFuture<'a, Result<Vec<FileEntry>>> {
+                let entries = self.entries.clone();
+                Box::pin(async move { Ok(entries) })
+            }
+
+            fn delete<'a>(&'a self, _id: &'a str, _path: &'a str) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let limited_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let files = BoundedReadProbe {
+            entries: vec![FileEntry {
+                name: "file".into(),
+                is_dir: false,
+                size: 4,
+            }],
+            limited_reads: std::sync::Arc::clone(&limited_reads),
+        };
+        let direct = tempfile::tempdir().unwrap();
+        files.download_dir("id", "/", direct.path()).await.unwrap();
+        assert_eq!(
+            limited_reads.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            std::fs::read(direct.path().join("file")).unwrap(),
+            b"data"
+        );
+
+        let reconciled = tempfile::tempdir().unwrap();
+        download_reconciled(&files, "id", "/", reconciled.path(), &SyncBaseline::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            limited_reads.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        assert_eq!(
+            std::fs::read(reconciled.path().join("file")).unwrap(),
+            b"data"
+        );
+    }
+
+    #[tokio::test]
     async fn collect_exec_output_keeps_the_tail_and_counts_dropped_bytes() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let sender = tokio::spawn(async move {
@@ -12459,7 +12826,7 @@ mod tests {
             _id: &'a str,
             path: &'a str,
         ) -> BoxFuture<'a, Result<Vec<FileEntry>>> {
-            let entries = if path.is_empty() {
+            let entries = if path.is_empty() || path == "/" {
                 (0..300)
                     .map(|index| FileEntry {
                         name: format!("directory-{index}"),
@@ -12620,7 +12987,7 @@ mod tests {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 *high_water = (*high_water).max(count);
             }
-            let entries = if path.is_empty() {
+            let entries = if path.is_empty() || path == "/" {
                 (0..300)
                     .map(|index| FileEntry {
                         name: format!("directory-{index}"),
@@ -12659,6 +13026,9 @@ mod tests {
 
         provider.download_dir("id", "/", &root).await.unwrap();
 
+        for index in 0..300 {
+            assert!(root.join(format!("directory-{index}")).is_dir());
+        }
         let high_water = *provider
             .high_water
             .lock()

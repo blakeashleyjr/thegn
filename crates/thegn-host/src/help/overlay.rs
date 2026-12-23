@@ -216,6 +216,11 @@ impl HelpOverlay {
         &self.page
     }
 
+    #[cfg(test)]
+    pub(crate) fn registry_for_test(&self) -> &Arc<HelpRegistry> {
+        &self.reg
+    }
+
     pub fn anchor(&mut self) -> Option<HelpAnchor> {
         if let Some(OverlayTarget::Anchor(anchor)) = self.pending_target.as_ref() {
             return Some(*anchor);
@@ -284,19 +289,10 @@ impl HelpOverlay {
         };
         match &link.target {
             LinkTarget::Page(id) => self.goto(id.clone(), 0),
-            // Open externally, falling back to the bounded clipboard worker
-            // when the platform opener rejects the URL.
+            // Open externally on the blocking pool, falling back to the
+            // bounded clipboard worker when the platform opener rejects it.
             LinkTarget::Url(url) => {
-                if let Err(error) = crate::actions::open_url_detached(url) {
-                    tracing::debug!(
-                        target: "thegn::help",
-                        error = error.label(),
-                        "opening help URL failed; copying it instead"
-                    );
-                    if let Err(error) = crate::clipboard::copy(url) {
-                        tracing::debug!(target: "thegn::clipboard", %error, "clipboard request rejected");
-                    }
-                }
+                crate::actions::spawn_help_url(url.clone());
             }
         }
     }
@@ -352,14 +348,18 @@ impl HelpOverlay {
     }
 
     /// Open a search hit: jump to its page, scrolled to the matched section.
+    /// With no hit under the cursor (no matches yet) search stays open, so
+    /// `↵` never silently discards the typed query.
     fn open_hit(&mut self) {
-        let Some(s) = self.search.take() else { return };
-        let Some(hit) = s.hits.get(s.sel) else { return };
+        let Some(hit) = self.search.as_ref().and_then(|s| s.hits.get(s.sel)) else {
+            return;
+        };
         let target = hit.page.clone();
         let section_ordinal = hit
             .snippet
             .as_ref()
             .and_then(|snippet| snippet.section_ordinal);
+        self.search = None;
         self.goto(target, 0);
         if let Some(section_ordinal) = section_ordinal {
             let rendered = self.rendered();
@@ -1118,6 +1118,22 @@ mod tests {
         assert!(hits.iter().any(|h| h.page == "merge-queue"));
         key(&mut ov, KeyCode::Enter);
         assert!(ov.search.is_none());
+    }
+
+    /// `↵` with no matches used to close search and throw the query away.
+    #[test]
+    fn enter_without_matches_keeps_the_query() {
+        let mut ov = overlay();
+        key(&mut ov, KeyCode::Char('/'));
+        for c in "zqxjzqxjzqxj".chars() {
+            key(&mut ov, KeyCode::Char(c));
+        }
+        assert!(ov.search.as_ref().unwrap().hits.is_empty());
+        key(&mut ov, KeyCode::Enter);
+        let search = ov.search.as_ref().expect("search stays open");
+        assert_eq!(search.query, "zqxjzqxjzqxj");
+        assert_eq!(ov.page_id(), "index");
+        assert!(ov.back.is_empty());
     }
 
     /// The bug: `sel` clamped to `hits.len()`, but only `body_h` rows were
