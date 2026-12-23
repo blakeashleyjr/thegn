@@ -1839,12 +1839,15 @@ endpoint selects the provider default and SHALL be accepted.
 #### Scenario: A failed create deletes an app that never gained a Machine
 
 - **WHEN** IPv4 allocation or Machine creation fails after the Fly app exists
-  and the app lists no live Machine
-- **THEN** rollback, or a later destroy of the still-pending row, deletes the
-  app on the scoped reservation alone and retires the intent and custody
-  records
-- **AND** any live Machine, managed or not, still requires the controller and
-  account metadata proof before the app is deleted
+  and a successful Machine inventory lookup returns an empty list
+- **THEN** rollback, or a later destroy of the still-pending row, may delete
+  the app only when its scoped reservation records that this create successfully
+  created the app, and then retires the intent and custody records
+- **AND** any Machine entry, including one in a deletion transition, requires
+  the controller and account metadata proof before the app is deleted
+- **AND** an existing empty app that failed the initial ownership check is
+  preserved
+- **AND** a failed Machine inventory lookup does not authorize app deletion
 
 ### Requirement: Fly envs are scale-to-zero, not destroy-on-idle
 
