@@ -457,6 +457,7 @@ no-daemon error. There is no new config key.
 
 `thegn serve --iroh-direct --no-pair-url` opts into a separate Iroh control
 listener and prints only its stable peer ID and concrete direct IP addresses.
+Set `[serve.iroh] listen = "direct"` to select the same mode without the flag.
 Direct mode requires a reachable IP path and does not use relays, address
 lookup, Tailscale, or the sandbox `ExecReq` protocol. Run
 `thegn pair direct new --endpoint-id <id> [--address <ip:port>]... [--relay-url <https-url>]... --out invite.json`
@@ -497,6 +498,7 @@ connection metadata, not content), and `off` refuses to start and names
 `serve.iroh.relay`. Startup prints the peer ID, any direct addresses and the
 relay URL. This mode cannot be combined with `--iroh-direct` and is available
 on the dev channel only. Supply at least one `--address` or `--relay-url`.
+Set `[serve.iroh] listen = "relay"` to select the same mode without the flag.
 The repeatable `--relay-url` option puts relay URLs in the invitation; redeem
 may use only those relays, plus any direct IP addresses supplied in the
 invitation, and saves the relay URLs in the profile. Invitations are versioned
