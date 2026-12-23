@@ -891,6 +891,14 @@ fn oci_prefix_injects_remote_daemon_connection() {
     let mut b = spec(Backend::Bwrap);
     b.oci_host = Some("workbox".into());
     assert_eq!(oci_prefix(&b), vec!["bwrap"]);
+
+    // Engines with no podman/docker connection flag ignore oci_host rather
+    // than emitting an unknown option on every command.
+    for backend in [Backend::Apple, Backend::Wsl, Backend::Smol] {
+        let mut s = spec(backend);
+        s.oci_host = Some("workbox".into());
+        assert_eq!(oci_prefix(&s), vec![backend.binary().to_string()]);
+    }
 }
 
 #[test]
@@ -4826,6 +4834,48 @@ fn systemd_local_secrets_go_to_environment_file_not_argv() {
     let _ = std::fs::remove_dir_all(&state); // best-effort test cleanup
 }
 
+#[test]
+fn systemd_environment_file_path_with_spaces_is_quoted() {
+    let state = tempfile::tempdir().unwrap();
+    let spaced = state.path().join("state with space");
+    std::fs::create_dir(&spaced).unwrap();
+    let state_home = spaced.to_string_lossy().into_owned();
+    let _env = crate::testenv::EnvGuard::mutate_pairs(&[
+        ("API_KEY", Some("sk_secret")),
+        ("THEGN_SANDBOX", None),
+        ("XDG_STATE_HOME", Some(&state_home)),
+    ]);
+    let mut s = spec(Backend::Systemd);
+    s.image = None;
+    s.name = "thegn-test-envfile-space".into();
+    s.env = vec![("API_KEY".into(), "sk_secret".into())];
+
+    let entered = backend_enter_argv_guarded(&s, "exec true").unwrap();
+    let property = entered
+        .argv()
+        .iter()
+        .find_map(|arg| arg.strip_prefix("EnvironmentFile="))
+        .expect("EnvironmentFile property");
+    assert!(
+        property.starts_with('"') && property.ends_with('"'),
+        "path with whitespace must be quoted: {property}"
+    );
+    let path = std::path::PathBuf::from(property.trim_matches('"'));
+    let env_dir = spaced.join("thegn/sandbox-env");
+    assert_eq!(path.parent(), Some(env_dir.as_path()));
+    assert!(path.is_file(), "env file at {}", path.display());
+    let rm = crate::util::which_path("rm").expect("rm on PATH");
+    let cleanup = format!("ExecStopPost=-+{rm} -f -- \"{}\"", path.display());
+    assert!(
+        entered
+            .argv()
+            .windows(2)
+            .any(|pair| pair[0] == "-p" && pair[1] == cleanup),
+        "cleanup property must quote the same path: {:?}",
+        entered.argv()
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn systemd_env_file_failure_reports_omitted_secret_keys() {
@@ -5950,6 +6000,35 @@ fn secret_env_file_never_splits_a_line_broken_value_into_extra_records() {
         split_env_file_unsafe_secrets("launch", vec![(&pem_key, &pem), (&key, &value)]);
     assert_eq!(safe, vec![(&key, &value)]);
     assert_eq!(omitted, vec!["PEM".to_string()]);
+}
+
+#[test]
+fn private_env_file_rejects_record_breaking_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let bad = String::from("A\nEVIL");
+    let good = String::from("GH_TOKEN");
+    let value = String::from("canary");
+    for syntax in [EnvFileSyntax::Oci, EnvFileSyntax::Systemd] {
+        assert!(env_file_record(syntax, &bad, &value).is_none());
+        assert!(env_file_record(syntax, "A=B", &value).is_none());
+        assert!(env_file_record(syntax, " A", &value).is_none());
+        let path = write_secret_env_file_as(
+            temp.path(),
+            std::path::Path::new("sandbox-env"),
+            "launch",
+            &[(&bad, &value), (&good, &value)],
+            true,
+            syntax,
+        )
+        .expect("env-file");
+        let body = std::fs::read_to_string(path).unwrap();
+        assert!(!body.contains("EVIL"), "forged record written: {body}");
+        assert!(body.contains("GH_TOKEN"), "safe secret missing: {body}");
+    }
+    let (safe, omitted) =
+        split_env_file_unsafe_secrets("launch", vec![(&bad, &value), (&good, &value)]);
+    assert_eq!(safe, vec![(&good, &value)]);
+    assert_eq!(omitted, vec!["A\nEVIL".to_string()]);
 }
 
 #[test]
@@ -8960,6 +9039,15 @@ fn bwrap_bind_dest_table() {
     // Symlinked dest under a visible root: dropped, never followed.
     assert_eq!(
         bwrap_bind_dest(p("/home/u/link"), &roots, &resolve),
+        DestFix::Drop
+    );
+    // Another mount at the same destination is not a visible root for it.
+    assert_eq!(
+        bwrap_bind_dest(
+            p("/home/u/link"),
+            &[PathBuf::from("/home/u"), PathBuf::from("/home/u/link")],
+            &resolve
+        ),
         DestFix::Drop
     );
     // Symlinked ancestor below the root: dropped too.
