@@ -769,6 +769,8 @@ self: {
     preview.max_body_bytes = cfg.previewMaxBodyBytes;
     usage.enabled = cfg.usageEnabled;
     usage.statusbar = cfg.usageStatusbar;
+    usage.statusbar_window = cfg.usageStatusbarWindow;
+    usage.statusbar_account = cfg.usageStatusbarAccount;
     usage.discover_profiles = cfg.usageDiscoverProfiles;
     usage.token_rollups = cfg.usageTokenRollups;
     usage.history_days = cfg.usageHistoryDays;
@@ -2286,6 +2288,20 @@ in {
       type = lib.types.nullOr (lib.types.bool);
       default = null;
       description = "Show the usage badge in the statusbar. Unset (null) = the binary's default.";
+    };
+
+    usageStatusbarWindow = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "general";
+      description = "Window label used by the usage statusbar gauge (general, worst, or an exact provider label). Unset (null) = the binary's default.";
+    };
+
+    usageStatusbarAccount = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "work";
+      description = "Account label pinned to the usage statusbar gauge. Unset (null) = the first Claude account.";
     };
 
     usageDiscoverProfiles = lib.mkOption {

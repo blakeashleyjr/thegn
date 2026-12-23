@@ -123,6 +123,9 @@
       androidSdk = androidComposition.androidsdk;
       androidSdkRoot = "${androidSdk}/libexec/android-sdk";
       androidAapt2 = "${androidSdkRoot}/build-tools/${androidBuildToolsVersion}/aapt2";
+      # One Rust version for Nix and rustup (release.yml): rust-toolchain.toml's channel.
+      rustChannel = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain.channel;
+      rustStable = pkgs.rust-bin.stable.${rustChannel};
       # Formatter binaries that treefmt.toml references. Bundled together so the
       # `formatter` wrapper, `checks.formatting` AND the treefmt git hook
       # (`preCommit` below) all use identical versions. This list is the single
@@ -238,7 +241,7 @@
         inherit system;
         overlays = [(import rust-overlay)];
       };
-      guiCraneLib = (crane.mkLib guiPkgs).overrideToolchain guiPkgs.rust-bin.stable.latest.minimal;
+      guiCraneLib = (crane.mkLib guiPkgs).overrideToolchain guiPkgs.rust-bin.stable.${rustChannel}.minimal;
       thegnGui = guiPkgs.callPackage ./nix/thegn-gui.nix {
         craneLib = guiCraneLib;
         src = import ./nix/gui-source.nix {inherit (pkgs) lib;} ./.;
@@ -251,7 +254,7 @@
       openspec = pkgs.callPackage ./nix/openspec.nix {};
 
       # One rust-overlay toolchain (clippy/rustfmt/rust-analyzer included).
-      rustToolchain = pkgs.rust-bin.stable.latest.default.override {
+      rustToolchain = rustStable.default.override {
         # llvm-tools for `cargo llvm-cov` (just coverage). rust-src is NOT in the
         # `default` profile, and without it rust-analyzer has no stdlib sources
         # (no std go-to-definition, no completions inside core/alloc) — devenv's
@@ -267,11 +270,14 @@
         # This is the cross-platform regression gate.
         # wasm32 is for `just check-wasm`: the crates shared with the graphical
         # client (thegn-proto, …) must typecheck for a browser.
+        # aarch64-linux-android is for `just check-android`: a check only, so
+        # no NDK is needed (the checked crates are C-free).
         targets = [
           "aarch64-apple-darwin"
           "x86_64-pc-windows-gnu"
           "x86_64-pc-windows-msvc"
           "wasm32-unknown-unknown"
+          "aarch64-linux-android"
         ];
       };
       # Trimmed Linux-only toolchain for the `sprite-full` devShell. Same stable
@@ -296,12 +302,13 @@
       voiceNativeInputs =
         [pkgs.cmake pkgs.pkg-config]
         ++ pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.alsa-lib];
-      spriteRustToolchain = pkgs.rust-bin.stable.latest.minimal.override {
+      spriteRustToolchain = rustStable.minimal.override {
         extensions = ["clippy" "rustfmt" "llvm-tools-preview"];
       };
-      # Android targets for the dedicated mobile devShell. Keep this separate
-      # so the Android rust-std sets do not enlarge the default or CI shells.
-      mobileRustToolchain = pkgs.rust-bin.stable.latest.minimal.override {
+      # Android targets for the dedicated mobile devShell. Only the aarch64
+      # rust-std is also in the default shell (for `just check-android`);
+      # x86_64-android and the SDK/NDK stay here in `mobile`.
+      mobileRustToolchain = rustStable.minimal.override {
         targets = [
           "aarch64-linux-android"
           "x86_64-linux-android"
@@ -331,7 +338,7 @@
       # PATH wrapping — the bridge only speaks the stdio protocol on stdin/stdout).
       muslTarget = "x86_64-unknown-linux-musl";
       muslCross = pkgs.pkgsCross.musl64;
-      rustMusl = pkgs.rust-bin.stable.latest.default.override {
+      rustMusl = rustStable.default.override {
         targets = [muslTarget];
       };
       muslRustPlatform = pkgs.makeRustPlatform {

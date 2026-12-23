@@ -8,7 +8,7 @@
 //! chips that say something is *on* (key lock) never go.
 
 use super::toast::Level;
-use crate::net::facts::{Health, MetricsFacts, UsageFacts, WeatherFacts};
+use crate::net::facts::{Health, MetricsFacts, PluginsFacts, UsageFacts, WeatherFacts};
 
 /// Which widget a chip is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -21,6 +21,8 @@ pub enum Kind {
     Weather,
     /// The next calendar event. No topic yet.
     Calendar,
+    /// One plugin-contributed segment (the `plugins` topic).
+    Plugin,
     /// The agent fleet. No topic yet.
     Fleet,
     /// The AI usage gauge.
@@ -45,6 +47,7 @@ impl Kind {
             Self::Weather => 1,
             Self::Metrics => 2,
             Self::Calendar => 3,
+            Self::Plugin => 4,
             Self::Fleet => 6,
             Self::Usage => 14,
             Self::Inbox => 20,
@@ -118,6 +121,15 @@ pub fn metrics_chip(m: &MetricsFacts) -> Option<Chip> {
         format!("metrics {up}/{}", m.targets.len()),
         tone,
     ))
+}
+
+/// One chip per plugin segment, in the daemon's order. Their text is plain on
+/// the wire, so they draw as ambient chips; when the bar is narrow they shed
+/// whole (the rightmost first), never cut mid-segment, as in the TUI.
+pub fn plugin_chips(p: &PluginsFacts) -> impl Iterator<Item = Chip> + '_ {
+    p.segments
+        .iter()
+        .map(|s| chip(Kind::Plugin, s.text.clone(), Tone::Dim))
 }
 
 /// Usage at which the gauge turns amber / red.
@@ -427,11 +439,44 @@ mod tests {
             Kind::Weather,
             Kind::Metrics,
             Kind::Calendar,
+            Kind::Plugin,
             Kind::Fleet,
             Kind::Usage,
             Kind::Inbox,
         ];
         assert!(order.windows(2).all(|p| p[0].priority() < p[1].priority()));
         assert_eq!(Kind::Lock.priority(), KEEP);
+    }
+
+    #[test]
+    fn plugin_segments_shed_whole_rightmost_first_before_the_usage_gauge() {
+        use crate::net::facts::PluginSegment;
+        let seg = |t: &str| PluginSegment {
+            plugin: "p".into(),
+            label: "l".into(),
+            text: t.into(),
+        };
+        let facts = PluginsFacts {
+            segments: vec![seg("aaaa"), seg("bbbb")],
+        };
+        let mut chips: Vec<Chip> = plugin_chips(&facts).collect();
+        assert!(
+            chips
+                .iter()
+                .all(|c| c.kind == Kind::Plugin && c.tone == Tone::Dim)
+        );
+        chips.push(chip(Kind::Usage, "usage".into(), Tone::Dim));
+        // Room for everything but one segment: the right one goes, whole.
+        let kept = shed(chips.clone(), 40.0 + 50.0 + 8.0, 8.0, &mut |c| width(c));
+        assert_eq!(
+            kept.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            ["aaaa", "usage"],
+            "the rightmost segment drops whole; the gauge outranks it"
+        );
+        let kept = shed(chips, 50.0, 8.0, &mut |c| width(c));
+        assert_eq!(
+            kept.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            ["usage"]
+        );
     }
 }

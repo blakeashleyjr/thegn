@@ -8,7 +8,7 @@
 use std::fmt::Write as _;
 use thegn_core::capability::{SURFACE_GAPS, lookup, scope_of};
 
-use super::route_types::route_types_for;
+use super::route_types::{PUBLIC_ROUTES, route_types_for};
 use super::routes::{API_CALLS, ROUTES};
 
 /// Marker opening the generated block in the doc.
@@ -22,14 +22,13 @@ const SEPARATOR: &str = "| --- | --- | --- | --- | --- | --- | --- | --- |";
 const RESERVED_ROW: &str = "| `POST /v1/push/register` | `—` | `—` | `—` | — | — | — | **reserved** for push notifications; absent in v1 |";
 
 /// Notes for the unauthenticated routes (they have no catalog row).
-const OPEN_NOTES: &[(&str, &str, &str, &str, &str)] = &[
-    ("GET", "/health", "—", "—", "liveness"),
-    ("GET", "/pair", "—", "—", "static pairing redeem page"),
+/// The request and response cells come from `PUBLIC_ROUTES`.
+const OPEN_NOTES: &[(&str, &str, &str)] = &[
+    ("GET", "/health", "liveness"),
+    ("GET", "/pair", "static pairing redeem page"),
     (
         "POST",
         "/v1/pair",
-        "PairBody",
-        "PairReply",
         "redeem a pairing code (unauthenticated; device replies also include kind and policy summary)",
     ),
 ];
@@ -103,11 +102,17 @@ fn rows() -> Vec<(String, String, String)> {
         }
     }
     for route in ROUTES.iter().filter(|route| route.caps.is_empty()) {
-        let (method, _, request, response, notes) = OPEN_NOTES
+        let (method, _, notes) = OPEN_NOTES
             .iter()
-            .find(|(_, path, _, _, _)| *path == route.path)
+            .find(|(_, path, _)| *path == route.path)
             .unwrap_or_else(|| {
                 panic!("unauthenticated route {} has no OPEN_NOTES row", route.path)
+            });
+        let (_, _, request, response) = PUBLIC_ROUTES
+            .iter()
+            .find(|(m, path, _, _)| m == method && *path == route.path)
+            .unwrap_or_else(|| {
+                panic!("unauthenticated route {} is not in PUBLIC_ROUTES", route.path)
             });
         let row = format!(
             "| `{method} {}` | `—` | `—` | — | — | {} | {} | {} |",

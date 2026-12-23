@@ -546,7 +546,7 @@ fn shows_badge(snap: Option<&MediaSnapshot>) -> bool {
 
 /// Read a snapshot and push it to the loop, suppressing a *transient*
 /// disappearance. `was_showing` is whether a badge is currently displayed: when
-/// it is and the fresh read has no badge, we re-read once after [`CONFIRM_DELAY`]
+/// it is and the fresh read has no badge, we re-read once after `CONFIRM_DELAY`
 /// and only propagate the empty state if it persists — so a one-off empty read no
 /// longer flashes the badge off until the next safety poll. Returns `Some(active)`
 /// (whether a track is now displayed) on success, or `None` when the receiver is

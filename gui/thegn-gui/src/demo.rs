@@ -834,6 +834,7 @@ impl Demo {
     fn publish_widget(&self, topic: &Topic) {
         let body = match topic {
             Topic::Weather => ViewBody::Weather(Some(widgets::weather())),
+            Topic::Plugins => ViewBody::Plugins(widgets::plugins()),
             Topic::Metrics => ViewBody::Metrics(widgets::metrics()),
             Topic::Usage => ViewBody::Usage(widgets::usage()),
             Topic::Pipeline => {
@@ -1008,6 +1009,7 @@ pub async fn run(mut cmds: mpsc::UnboundedReceiver<NetCmd>, sink: NetSink) {
         calendar_v1: true,
         pipeline_v1: true,
         shares_v1: true,
+        plugins_v1: true,
     }));
     sink.send(NetEvent::LaunchFeature(true));
     sink.send(NetEvent::Hello {
@@ -1038,7 +1040,7 @@ pub async fn run(mut cmds: mpsc::UnboundedReceiver<NetCmd>, sink: NetSink) {
                     Topic::Panel { worktree, .. } => demo.publish_panel(worktree),
                     Topic::Sessions | Topic::Status => demo.publish_roster(),
                     Topic::Worktrees | Topic::Sidebar => demo.publish_sidebar(),
-                    Topic::Weather | Topic::Metrics | Topic::Usage | Topic::Notifications | Topic::Config | Topic::Calendar { .. } | Topic::Pipeline | Topic::Shares => demo.publish_widget(&topic),
+                    Topic::Weather | Topic::Metrics | Topic::Usage | Topic::Notifications | Topic::Config | Topic::Calendar { .. } | Topic::Pipeline | Topic::Shares | Topic::Plugins => demo.publish_widget(&topic),
                     Topic::Other(_) => {}
                 }
             }

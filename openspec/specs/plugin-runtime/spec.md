@@ -276,6 +276,31 @@ refused with the typed `unsupported` RPC error before dispatch.
 - **WHEN** an accepted `StatusBarSegment` contribution's plugin sends `update` with a view for its surface
 - **THEN** the statusbar renders that view via `draw_plugin_view` in the segment's slot on the next frame
 
+#### Scenario: The graphical client draws statusbar segments
+
+- **WHEN** a daemon that advertises `plugins.v1` publishes `plugins` topic segments from a live plugin runtime
+- **THEN** the graphical client subscribes to `plugins` and draws each segment's plain text as a status-bar chip, in the topic's order
+- **AND** when the bar is too narrow it drops whole segments, the rightmost first and before the usage, inbox and key-lock chips, never cutting a segment mid-text
+- **AND** a runtime that is no longer live, or a topic that ends, leaves no segment on the bar
+- **AND** a daemon that stops advertising `plugins.v1` or `views.v1` takes its segments with it: the client unfollows `plugins`, drops the last body, and follows again when the feature returns
+- **AND** the `plugins` topic carries plain text only, so a segment is drawn in one ambient style; mapping a segment's span slots to the client's colour roles is deferred until the topic carries spans (`PluginSegmentView` in `thegn-proto`)
+
+#### Scenario: The graphical client renders app views
+
+- **WHEN** the graphical client renders an app view
+- **THEN** it draws `split`, `weighted_split`, `list`, `text`, `form`, `table`, `tree`, `actions`, `confirm` and `progress` widgets with keyboard focus (Tab order, arrow cursors, Space to select or flip, Enter to activate or submit) and pointer targets
+- **AND** any other widget kind, including one a newer plugin adds, a node without a kind, or a node nested past the depth limit, draws as a labelled fallback naming its kind and id while the rest of the view still renders, and no input or size panics the renderer
+- **AND** a control is bounded to the widget it is drawn in, and only controls that were actually drawn are focus stops or click targets, so a confirmation whose prompt or button did not fit cannot be accepted
+- **AND** a key or click acts only on the view that was last drawn: after a new revision arrives and before it is drawn, input is ignored rather than aimed at a stale control
+- **AND** local state (focus, cursors, selection, expansion and form edits) is kept across revisions of one `state_scope` and is dropped when the scope changes, form edits are further keyed by the form's `instance`, and a selection keeps rows hidden by a collapsed branch while dropping rows that no longer exist
+- **AND** Backspace removes a whole user-perceived character (an emoji sequence is not left dangling), and an integer field accepts a minus sign only as its first character
+
+#### Scenario: The graphical client opens a plugin app gallery
+
+- **WHEN** the user runs the `gui-plugin-gallery` action (command palette: "Plugin app gallery")
+- **THEN** the client opens an overlay that renders the widget gallery fixture through the normal frame, keyboard and pointer path
+- **AND** the key and pointer events it produces are shown in the overlay, since the gallery has no plugin to send them to
+
 ### Requirement: host.call is scope-checked and dispatched
 
 A `host.call` request SHALL be checked against the plugin's declared `scopes`

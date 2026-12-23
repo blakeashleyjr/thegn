@@ -314,8 +314,10 @@ untouched. `sessions.layout_update` remains available for one release after
 `session.apply` lands and is removed in D6. The daemon serves the web bundle
 same-origin; this is new work in G9 because parity has no `/` route. The GUI
 ships on the dev channel first. Mobile is deferred, and Windows follows the
-first Linux and macOS release. The GUI workspace keeps its own lockfile; the
-root `Cargo.lock` is not copied from parity. `docs/api/control-v1.json` remains
+first Linux and macOS release. The GUI workspace keeps its own lockfile,
+checked by `just gui-lock-check` in `just lint`; its version tracks the root
+workspace version. The root `Cargo.lock` is not copied from parity.
+`docs/api/control-v1.json` remains
 the client-neutral contract. `THE-2593` and `THE-2594` are already on main and
 are not part of this landing ledger.
 

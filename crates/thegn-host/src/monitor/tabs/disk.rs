@@ -137,7 +137,7 @@ fn worktrees_heading(rows: &[DiskWtRow]) -> Section {
             Some("no cached sizes yet (or [disk] show_sizes = false)".into()),
         );
     }
-    let reclaimable: u64 = rows.iter().map(|w| w.target_bytes).sum();
+    let reclaimable = worktrees_reclaimable(rows);
     heading(
         "worktrees",
         Some(format!(
@@ -146,6 +146,11 @@ fn worktrees_heading(rows: &[DiskWtRow]) -> Section {
             Unit::Bytes.fmt(reclaimable as f32)
         )),
     )
+}
+
+pub(super) fn worktrees_reclaimable(rows: &[DiskWtRow]) -> u64 {
+    rows.iter()
+        .fold(0_u64, |total, row| total.saturating_add(row.target_bytes))
 }
 
 /// "full in ~2d" / "full in ~5h" for the fill projection. The `~` is honest: it

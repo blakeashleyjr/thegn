@@ -198,6 +198,7 @@ fn probe_project(state_home: &Path, spec: &SandboxSpec, target: &ComposeTarget) 
             },
         )
         .into_stdout()
+        .ok()
     })
 }
 
@@ -389,6 +390,7 @@ pub(crate) enum ComposeError {
     },
     Spawn,
     Supervise(thegn_proc::ProcError),
+    Cancelled(thegn_proc::ProcError),
     Wait(thegn_proc::ProcError),
     Read(thegn_proc::ProcError),
     Timeout,
@@ -409,6 +411,7 @@ impl fmt::Display for ComposeError {
             }
             Self::Spawn => write!(f, "unable to run Compose command"),
             Self::Supervise(error) => write!(f, "unable to supervise Compose command: {error}"),
+            Self::Cancelled(error) => write!(f, "Compose command was cancelled: {error}"),
             Self::Wait(error) => write!(f, "unable to wait for Compose command: {error}"),
             Self::Read(error) => write!(f, "unable to read Compose output: {error}"),
             Self::Timeout => write!(f, "Compose command timed out"),
@@ -438,6 +441,7 @@ impl std::error::Error for ComposeError {}
 fn compose_capture_failure(error: thegn_proc::ProcError) -> ComposeError {
     match error {
         thegn_proc::ProcError::OutputLimit(_) => ComposeError::OutputLimit,
+        error @ thegn_proc::ProcError::Cancelled => ComposeError::Cancelled(error),
         error @ thegn_proc::ProcError::Read { .. } => ComposeError::Read(error),
         error => ComposeError::Wait(error),
     }
@@ -1172,8 +1176,8 @@ fn enumerate_services(target: &ComposeTarget, argv: &[String]) -> Option<String>
         },
     );
     match outcome.into_stdout() {
-        Some((true, stdout)) => Some(stdout),
-        Some((false, _)) | None => {
+        Ok((true, stdout)) => Some(stdout),
+        Ok((false, _)) | Err(_) => {
             tracing::info!(target: "thegn::sandbox", "unable to enumerate Compose services for owner labels");
             None
         }
@@ -1971,7 +1975,7 @@ fn inspect_project(
     );
     let ps = if ps_success {
         match ps.into_stdout() {
-            Some((true, stdout)) => Some(stdout),
+            Ok((true, stdout)) => Some(stdout),
             _ => None,
         }
     } else {
@@ -2003,7 +2007,7 @@ fn inspect_project(
         );
         if success {
             match outcome.into_stdout() {
-                Some((true, stdout)) => Some(stdout),
+                Ok((true, stdout)) => Some(stdout),
                 _ => None,
             }
         } else {
@@ -2316,6 +2320,7 @@ fn resolve_docker_target(target: &mut ComposeTarget, spec: &SandboxSpec) -> anyh
                 },
             )
             .into_stdout()
+            .ok()
         },
     )
 }
@@ -2533,6 +2538,7 @@ pub(crate) fn run_up_checked(
             (status.success(), status.code())
         }
         ProcOutcome::Timeout(_) => return Err(ComposeError::Timeout),
+        ProcOutcome::Cancelled(error) => return Err(ComposeError::Cancelled(error.clone())),
         ProcOutcome::OutputLimit(_) => return Err(ComposeError::OutputLimit),
         ProcOutcome::Spawn(_) => return Err(ComposeError::Spawn),
         ProcOutcome::Supervise(error) => return Err(ComposeError::Supervise(error.clone())),
@@ -2566,6 +2572,7 @@ pub(crate) fn run_up_checked(
             (status.success(), status.code())
         }
         ProcOutcome::Timeout(_) => return Err(ComposeError::Timeout),
+        ProcOutcome::Cancelled(error) => return Err(ComposeError::Cancelled(error.clone())),
         ProcOutcome::OutputLimit(_) => return Err(ComposeError::OutputLimit),
         ProcOutcome::Spawn(_) => return Err(ComposeError::Spawn),
         ProcOutcome::Supervise(error) => return Err(ComposeError::Supervise(error.clone())),
@@ -2616,6 +2623,7 @@ fn up_attested(
         ProcOutcome::Exited { status, .. } => Some((status.success(), status.code())),
         ProcOutcome::Read { status, .. } => Some((status.success(), status.code())),
         ProcOutcome::Timeout(_)
+        | ProcOutcome::Cancelled(_)
         | ProcOutcome::OutputLimit(_)
         | ProcOutcome::Spawn(_)
         | ProcOutcome::Supervise(_)
@@ -2753,6 +2761,7 @@ fn inspection_failure(outcome: &crate::sandbox::proc::ProcOutcome) -> String {
     match outcome {
         ProcOutcome::Spawn(error)
         | ProcOutcome::Timeout(error)
+        | ProcOutcome::Cancelled(error)
         | ProcOutcome::OutputLimit(error)
         | ProcOutcome::Supervise(error)
         | ProcOutcome::Wait(error) => error.to_string(),
@@ -3060,8 +3069,8 @@ mod tests {
             "unable to supervise Compose command: could not observe the process: waitid failed"
         );
         assert_eq!(
-            ComposeError::Wait(thegn_proc::ProcError::Cancelled).to_string(),
-            "unable to wait for Compose command: cancelled"
+            ComposeError::Cancelled(thegn_proc::ProcError::Cancelled).to_string(),
+            "Compose command was cancelled: cancelled"
         );
         assert_eq!(
             ComposeError::Read(thegn_proc::ProcError::Read {

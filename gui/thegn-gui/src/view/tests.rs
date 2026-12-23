@@ -1739,6 +1739,49 @@ fn the_commands_chip_advertises_a_chord_that_works_in_the_current_context() {
     );
 }
 
+/// THE-3991: plugin segments draw in the status bar, as the demo publishes
+/// them, and shed whole when the bar is narrow.
+#[test]
+fn demo_plugin_segments_draw_in_the_status_bar_and_shed_whole_when_narrow() {
+    let publish = |r: &mut Rig| {
+        r.app.update(UiEvent::Net(NetEvent::View {
+            topic: crate::net::Topic::Plugins,
+            epoch: 1,
+            rev: 1,
+            stale: Some(false),
+            stale_since_ms: None,
+            body: crate::net::ViewBody::Plugins(demo::widgets::plugins()),
+        }));
+        r.frame();
+        r.view
+            .trace(ids::STATUS)
+            .iter()
+            .map(|t| t.text.clone())
+            .collect::<Vec<_>>()
+    };
+    let wide = publish(&mut Rig::new());
+    for seg in demo::widgets::plugins().segments {
+        assert!(
+            wide.contains(&seg.text),
+            "{:?} is drawn in the status bar: {wide:?}",
+            seg.text
+        );
+    }
+    let narrow = publish(&mut Rig::sized(300, 600, 1.0));
+    for seg in demo::widgets::plugins().segments {
+        let cut = narrow.iter().any(|t| {
+            *t != seg.text
+                && t.ends_with('\u{2026}')
+                && seg.text.starts_with(t.trim_end_matches('\u{2026}'))
+        });
+        assert!(!cut, "{:?} is never cut mid-text: {narrow:?}", seg.text);
+    }
+    assert!(
+        !narrow.contains(&"builds 3/3 green".to_string()),
+        "the rightmost segment sheds first on a narrow bar: {narrow:?}"
+    );
+}
+
 /// Browser round: the frame telemetry was hidden behind an environment
 /// variable the browser does not have. It is a palette action now.
 #[test]

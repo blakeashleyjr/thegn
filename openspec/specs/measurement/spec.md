@@ -35,6 +35,33 @@ roots containing non-UTF-8 components.
 - **THEN** the exact submodule directory and its descendants remain excluded
   while other source remains measurable
 
+### Requirement: Measurement scheduling does not starve lifecycle rounds
+
+A queued LOC watch whose worktree was counted inside its debounce window SHALL
+stay queued for that same worktree and MUST NOT be consumed by, or replace, an
+outstanding lifecycle kick or a due periodic pump. The submission that finds
+the watch debounced SHALL fall through to the kick or pump, and the watch
+SHALL become eligible on a later submission once its window has passed.
+
+#### Scenario: A debounced watch does not hide a kick
+
+- **WHEN** a watch for worktree `a` is queued inside its debounce window and a
+  lifecycle kick is outstanding
+- **THEN** the next submission runs the kick, and the watch for `a` remains
+  queued
+
+### Requirement: A dead measurement worker is replaced
+
+When a measurement lane's worker thread has exited, the lane SHALL drop the dead
+handle, report the submission as unavailable so the caller restores its refused
+trigger, and start a fresh worker on the next submission.
+
+#### Scenario: Worker exit does not wedge the lane
+
+- **WHEN** a lane's worker has exited and a job is submitted
+- **THEN** that submission is unavailable, and the following submission starts
+  a new worker and is admitted
+
 ### Requirement: Scan lanes bound rows examined per round without overriding the walk budget
 
 thegn SHALL size each scan lane's per-round examine cap from the registry

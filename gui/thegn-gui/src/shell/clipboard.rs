@@ -76,6 +76,24 @@ impl ClipboardGate {
     }
 }
 
+/// The error notice for a write that never reached a live clipboard worker
+/// (`written` is whether the worker accepted it); `None` when it was queued
+/// and the worker will post the outcome itself.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub fn write_dispatch_notice(written: bool) -> Option<String> {
+    (!written).then(|| write_notice(Err("clipboard unavailable".into()), 0))
+}
+
+/// The notice for a finished clipboard write: success is only reported once
+/// the write has happened.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub fn write_notice(result: Result<(), String>, chars: usize) -> String {
+    match result {
+        Ok(()) => format!("copied {chars} characters"),
+        Err(e) => format!("copy failed: {e}"),
+    }
+}
+
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub use native::ClipThread;
 
@@ -116,7 +134,9 @@ mod native {
                                     id,
                                     result: Err(why),
                                 },
-                                Cmd::Write(_) => UserEvent::Notice(format!("copy: {why}")),
+                                Cmd::Write(_) => {
+                                    UserEvent::Notice(super::write_notice(Err(why), 0))
+                                }
                             };
                             // best-effort: the loop is gone only while exiting.
                             let _ = proxy.send_event(ev);
@@ -127,10 +147,13 @@ mod native {
                                 id,
                                 result: cb.get_text().map_err(|e| e.to_string()),
                             },
-                            Cmd::Write(text) => match cb.set_text(text) {
-                                Ok(()) => continue,
-                                Err(e) => UserEvent::Notice(format!("copy: {e}")),
-                            },
+                            Cmd::Write(text) => {
+                                let chars = text.chars().count();
+                                UserEvent::Notice(super::write_notice(
+                                    cb.set_text(text).map_err(|e| e.to_string()),
+                                    chars,
+                                ))
+                            }
                         };
                         // best-effort: the loop is gone only while exiting.
                         let _ = proxy.send_event(ev);
@@ -146,11 +169,14 @@ mod native {
             }
         }
 
-        /// Set the clipboard's text.
-        pub fn write(&self, text: String) {
-            if self.tx.send(Cmd::Write(text)).is_err() {
+        /// Set the clipboard's text. `false` when the worker is gone and the
+        /// write was dropped; otherwise the worker posts the outcome notice.
+        pub fn write(&self, text: String) -> bool {
+            let sent = self.tx.send(Cmd::Write(text)).is_ok();
+            if !sent {
                 log::warn!("the clipboard worker is gone; write dropped");
             }
+            sent
         }
     }
 }
@@ -158,6 +184,24 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_or_dead_worker_is_an_error_notice() {
+        assert_eq!(write_dispatch_notice(true), None);
+        assert_eq!(
+            write_dispatch_notice(false).as_deref(),
+            Some("copy failed: clipboard unavailable")
+        );
+    }
+
+    #[test]
+    fn write_notice_reports_failure_as_an_error() {
+        assert_eq!(write_notice(Ok(()), 3), "copied 3 characters");
+        assert_eq!(
+            write_notice(Err("clipboard unavailable".into()), 0),
+            "copy failed: clipboard unavailable"
+        );
+    }
 
     #[test]
     fn one_read_at_a_time_and_a_stuck_one_is_abandoned_by_its_deadline() {

@@ -16,7 +16,7 @@
 //!    session acted on, exactly as the direct route would have recorded it.
 
 use thegn_core::action_authz::{ActionAuthzError, action_requirements, invoke_resource};
-use thegn_core::control::Verb;
+use thegn_core::control::{RouteToHostTokenBinding, Verb};
 use thegn_core::control_audit::{AuditOutcome, is_audited};
 
 use super::auth::AuthCtx;
@@ -41,6 +41,13 @@ pub fn authorize_invoke(
     if let Some(need) = needs.first_missing(ctx.scopes) {
         audit(Verb::ActionsInvoke, &req.id, AuditOutcome::NoScope);
         return Err(ControlError::NoScope { need });
+    }
+    // `POST /v1/merge/drain` refuses a route-to-host token outright: its
+    // binding narrows `merge.add` to one worktree and grants no drain.
+    if needs.verb == Verb::MergeDrain && RouteToHostTokenBinding::parse_label(&ctx.label).is_some()
+    {
+        audit(Verb::ActionsInvoke, &req.id, AuditOutcome::NoScope);
+        return Err(ControlError::FailedPrecondition("confined token".into()));
     }
     audit(Verb::ActionsInvoke, &req.id, AuditOutcome::Ok);
     if needs.verb != Verb::ActionsInvoke && is_audited(needs.verb) {
@@ -146,5 +153,28 @@ mod tests {
         assert_eq!(seen[0].0, Verb::ActionsInvoke);
         assert_eq!(seen[1].0, Verb::NotifyMarkAllRead);
         assert_eq!(seen.len(), 2);
+    }
+
+    #[test]
+    fn merge_drain_refuses_a_route_to_host_token() {
+        let mut confined = ctx(&[Scope::Write, Scope::MergeAdd, Scope::Git]);
+        confined.label = RouteToHostTokenBinding {
+            owner: "provider/account/sandbox".into(),
+            worktree: "/w".into(),
+        }
+        .label();
+        let (result, seen) = run(&confined, &req("merge-drain", Some("/w")));
+        assert!(matches!(result, Err(ControlError::FailedPrecondition(_))));
+        assert_eq!(
+            seen,
+            vec![(
+                Verb::ActionsInvoke,
+                "merge-drain".to_owned(),
+                AuditOutcome::NoScope
+            )]
+        );
+        let ordinary = ctx(&[Scope::Write, Scope::MergeAdd, Scope::Git]);
+        let (result, _) = run(&ordinary, &req("merge-drain", Some("/w")));
+        result.unwrap();
     }
 }

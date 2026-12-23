@@ -118,7 +118,7 @@ ship only `thegn` (build `tgproxy` from source; see
 `docs/help/ai-usage.md`).
 The host supervises it off the UI loop (`model_proxy_daemon.rs`, `core::backoff`
 restarts) and projects control through four CLI-only capability rows (local
-`thegn proxy …`; no control-API, gRPC, MCP or plugin door)
+`thegn proxy …`; no control-API, MCP or plugin door)
 (`model_proxy.status/stats/start/stop`). The pure routing logic lives in
 `thegn_core::proxy` (95%-gated); the resurrection boundary is firm —
 ACP/bouncer/tool-interception, token compression, remote-sandbox tunnels, and
@@ -245,7 +245,7 @@ shape, reserved reporting, account-factory coverage, determinism),
 
 ## 6. External doors: one capability catalog
 
-The control API (HTTP/WS/SSE + gRPC), the `thegn` CLI control verbs, the MCP
+The control API (HTTP/WS/SSE), the `thegn` CLI control verbs, the MCP
 server and plugin `host.call`s are projections of
 `thegn_core::capability::CATALOG` — one row per control `Verb`, each with a
 stable id, the scope `required_scope(verb)` demands, and the surfaces it is
@@ -262,7 +262,7 @@ shrinks — pinned shrink-only by `test/surface-gaps-ratchet.txt`
 grows a line, and the terminal state (empty table) is pinned empty. A surface a
 capability is _deliberately never_ exposed on (pairing management + shutdown are
 HTTP + CLI only) is expressed by narrowing the row's surface set, never by an
-excuse. Each surface's implemented set is one table (`API_CALLS`, `GRPC_CAPS`,
+excuse. Each surface's implemented set is one table (`API_CALLS`,
 `cli_control_caps()`, `MCP_STATE_CAPS`, `plugin_host_call_caps()` — derived from
 the catalog) that `coverage_problems` arbitrates; `thegn api coverage` prints
 the per-surface ledger (implemented / **stub** / excused / declared — a
@@ -311,7 +311,7 @@ loop. Receipts separate leader reaping and pipe settlement from the currently
 unproven guarantee of complete descendant containment (THE-154 remains open).
 
 **Gate:** catalog tests (`every_verb_has_exactly_one_row`, admin never on
-MCP/plugin), per-surface `coverage_problems` tests (HTTP, gRPC, CLI, MCP,
+MCP/plugin), per-surface `coverage_problems` tests (HTTP, CLI, MCP,
 plugin), `api_calls_mirror_routes`, `tests/plugin_api_wire.rs` +
 `tests/control_schema.rs` snapshots, the `examples/plugins/hello.sh` golden
 test, and `thegn plugin check` / `thegn plugin list` in `test/smoke.sh`.
@@ -325,8 +325,10 @@ cheap-to-clone handle with typed methods (`sessions`, `open`, `attach`,
 `views`, …) and no knowledge of which transport it holds.
 
 - **Two transports, one interface.** _Socket_ wraps `ControlClient` (the local
-  daemon's unix socket, or a remote TCP/HTTP origin with a token, chosen by the
-  pure `select_transport`: `--connect`/`THEGN_CONNECT`, else `[daemon] enabled`).
+  daemon's unix socket, or a remote TCP/HTTP origin or Iroh peer with a token,
+  chosen by the pure `select_transport` over one parsed remote selection —
+  `--connect`/`THEGN_CONNECT` (`origin` or `peer:NAME`), else the
+  `THEGN_CONTROL_ADDR` alias — else `[daemon] enabled`).
   _In-process_ is `[daemon] enabled = false`: the same `DaemonService`, built by
   `DaemonService::new_in_process` (`daemon/in_process.rs`) and called directly
   through `ControlApi` as `AuthCtx::local_admin()`. Every in-process call is

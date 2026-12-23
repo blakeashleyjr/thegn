@@ -1,5 +1,14 @@
 use super::*;
 
+fn encoded_mount(path: &Path) -> String {
+    path.to_str()
+        .unwrap()
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 struct Fixture {
     _dir: tempfile::TempDir,
     root: PathBuf,
@@ -85,17 +94,21 @@ fn oci_output_parsers_reject_truncation_and_garbage() {
     assert!(parse_container_ids(b"garbage\n").is_err());
     assert!(parse_container_ids(b"0123").is_err());
     assert_eq!(
-        parse_mount_sources(b"mount:/tmp/unrelated\nend\n").unwrap(),
+        parse_mount_sources(b"mount:2f746d702f756e72656c61746564\nend\n", 1).unwrap(),
         vec![PathBuf::from("/tmp/unrelated")]
     );
-    assert!(parse_mount_sources(b"garbage\n").is_err());
-    assert!(parse_mount_sources(b"mount:/tmp/unrelated\n").is_err());
+    assert!(parse_mount_sources(b"garbage\n", 1).is_err());
+    assert!(parse_mount_sources(b"mount:2f746d702f756e72656c61746564\n", 1).is_err());
 }
 
 #[test]
 fn oci_inspect_parser_accepts_one_record_per_batched_container() {
     assert_eq!(
-        parse_mount_sources(b"mount:/tmp/first\nend\nmount:/tmp/second\nend\n").unwrap(),
+        parse_mount_sources(
+            b"mount:2f746d702f6669727374\nend\nmount:2f746d702f7365636f6e64\nend\n",
+            2,
+        )
+        .unwrap(),
         vec![PathBuf::from("/tmp/first"), PathBuf::from("/tmp/second")]
     );
 }
@@ -109,26 +122,48 @@ fn oci_inspect_parser_accepts_one_record_per_batched_container() {
 /// A blank is accepted ONLY directly after `end`.
 #[test]
 fn oci_inspect_parser_accepts_the_docker_compat_blank_separator() {
-    let podman = b"mount:/a\nmount:/b\nend\nmount:/c\nend\n".as_slice();
-    let docker = b"mount:/a\nmount:/b\nend\n\nmount:/c\nend\n\n".as_slice();
+    let podman = b"mount:2f61\nmount:2f62\nend\nmount:2f63\nend\n".as_slice();
+    let docker = b"mount:2f61\nmount:2f62\nend\n\nmount:2f63\nend\n\n".as_slice();
     let expected = vec![
         PathBuf::from("/a"),
         PathBuf::from("/b"),
         PathBuf::from("/c"),
     ];
-    assert_eq!(parse_mount_sources(podman).unwrap(), expected);
-    assert_eq!(parse_mount_sources(docker).unwrap(), expected);
+    assert_eq!(parse_mount_sources(podman, 2).unwrap(), expected);
+    assert_eq!(parse_mount_sources(docker, 2).unwrap(), expected);
     // A separator is not a licence to skip blanks anywhere else.
-    assert!(parse_mount_sources(b"mount:/a\n\nend\n").is_err());
-    assert!(parse_mount_sources(b"\nmount:/a\nend\n").is_err());
+    assert!(parse_mount_sources(b"mount:2f61\n\nend\n", 1).is_err());
+    assert!(parse_mount_sources(b"\nmount:/a\nend\n", 1).is_err());
+}
+
+#[test]
+fn oci_inspect_parser_rejects_container_count_mismatches() {
+    // One requested container is missing its inspect record in the first case;
+    // the second case has a surplus record. Neither batch is complete evidence.
+    assert!(parse_mount_sources(b"end\n", 2).is_err());
+    assert!(parse_mount_sources(b"end\nend\n", 1).is_err());
 }
 
 #[test]
 fn oci_parsers_reject_blank_records_as_malformed() {
     assert!(parse_container_ids(b"\n").is_err());
     assert!(parse_container_ids(b"0123456789abcdef\n\n").is_err());
-    assert!(parse_mount_sources(b"\nend\n").is_err());
-    assert!(parse_mount_sources(b"mount:/tmp/source\n\nend\n").is_err());
+    assert!(parse_mount_sources(b"\nend\n", 1).is_err());
+    assert!(parse_mount_sources(b"mount:2f746d702f736f75726365\n\nend\n", 1).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn oci_inspect_parser_preserves_carriage_return_in_mount_source() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("worktree")).unwrap();
+    let target = root.path().join("worktree\r");
+    std::fs::create_dir(&target).unwrap();
+    let output = format!("mount:{}\nend\n", encoded_mount(&target));
+
+    let sources = parse_mount_sources(output.as_bytes(), 1).unwrap();
+    assert_eq!(sources, vec![target.clone()]);
+    assert!(mount_source_may_own(&sources[0], &target));
 }
 
 #[test]
@@ -188,7 +223,7 @@ fn oci_probe_queries_docker_and_podman_once_and_fails_closed() {
     runtime(
         unrelated_bin.path(),
         "docker",
-        &format!("mount:{}\nend\n", unrelated.display()),
+        &format!("mount:{}\nend\n", encoded_mount(&unrelated)),
     );
     assert!(oci_resources_absent(Some(unrelated_bin.path().as_os_str()), &target).is_ok());
 
@@ -197,7 +232,7 @@ fn oci_probe_queries_docker_and_podman_once_and_fails_closed() {
     runtime(
         owned_bin.path(),
         "docker",
-        &format!("mount:{}\nend\n", target.join("nested").display()),
+        &format!("mount:{}\nend\n", encoded_mount(&target.join("nested"))),
     );
     assert!(
         oci_resources_absent(Some(owned_bin.path().as_os_str()), &target)

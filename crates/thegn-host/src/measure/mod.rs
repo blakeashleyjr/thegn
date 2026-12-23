@@ -122,7 +122,13 @@ impl Lane {
         match handle.tx.try_send(job) {
             Ok(()) => crate::sched::Admission::Admitted,
             Err(mpsc::TrySendError::Full(_)) => crate::sched::Admission::Saturated,
-            Err(mpsc::TrySendError::Disconnected(_)) => crate::sched::Admission::Unavailable,
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                // The worker thread is gone. Drop its dead handle so the next
+                // submission starts a fresh one instead of refusing forever.
+                tracing::warn!(target: LOG, lane = name, "measurement lane worker exited; restarting on the next submission");
+                *slot = None;
+                crate::sched::Admission::Unavailable
+            }
         }
     }
 }
@@ -698,6 +704,46 @@ mod lane_tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("eligible submission runs its job");
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    /// Regression: a worker that exited left its dead handle in the slot, so
+    /// every later submission was refused as `Unavailable` and the lane (and
+    /// its scan) stayed dead for the rest of the process.
+    #[test]
+    fn lane_restarts_after_its_worker_exits() {
+        let lane = Lane::new("thegn-msr-dead");
+        let dead = lane.submit_with(Box::new(|| {}), 10, |_| {
+            let (tx, rx) = mpsc::sync_channel::<Job>(1);
+            drop(rx);
+            let thread = std::thread::Builder::new()
+                .name("thegn-msr-dead".into())
+                .spawn(|| {})?;
+            Ok(LaneHandle {
+                tx,
+                _thread: thread,
+            })
+        });
+        assert_eq!(dead, crate::sched::Admission::Unavailable);
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let restarted = lane.submit_with(Box::new(move || done_tx.send(()).unwrap()), 10, |_| {
+            let (tx, rx) = mpsc::sync_channel::<Job>(1);
+            let thread = std::thread::Builder::new()
+                .name("thegn-msr-dead".into())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        job();
+                    }
+                })?;
+            Ok(LaneHandle {
+                tx,
+                _thread: thread,
+            })
+        });
+        assert_eq!(restarted, crate::sched::Admission::Admitted);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the restarted worker runs the job");
     }
 
     #[test]

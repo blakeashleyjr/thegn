@@ -8,10 +8,13 @@ busy laptop:
 target/tools/bx sync                                   # ship the tree
 target/tools/bx run 'cd gui && CARGO_BUILD_JOBS=8 cargo test'     # the lot
 target/tools/bx run 'just gui-test'                    # same, as a recipe
+just gui-lock-check                                    # fails if manifests/path crates changed without a lock update
+cd gui && cargo update --workspace                    # refresh the GUI lock after a dependency change
 ```
 
-The GUI is its own cargo workspace (`gui/`), outside `just ci`. The recipes
-below are additive and do not change the root gates.
+The GUI is its own Cargo workspace (`gui/`). Root `just lint` and `just ci`
+check GUI lock freshness with `just gui-lock-check`; renderer compilation and
+test execution remain separate in `just gui-test`.
 
 ## One gate: `just gui-ci`
 

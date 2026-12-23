@@ -68,10 +68,15 @@ pub(crate) enum TickOutcome {
 /// The handles `install` stores; absent unless `headless_producers` is on.
 struct Installed {
     svc: Arc<DaemonService>,
-    cfg: Arc<Config>,
     handle: Handle,
     /// This daemon is a server (`thegn serve`).
     serve: bool,
+}
+
+/// The configuration the producers read right now: the service's, which a
+/// reload replaces (THE-4109).
+fn config(inst: &Installed) -> Arc<Config> {
+    crate::daemon::view_config::current(&inst.svc)
 }
 
 /// One armed kind's task.
@@ -126,7 +131,6 @@ pub(crate) fn install(svc: Arc<DaemonService>, cfg: Arc<Config>, serve: bool) {
     if INSTALLED
         .set(Installed {
             svc,
-            cfg,
             handle,
             serve,
         })
@@ -150,7 +154,7 @@ pub(crate) fn rearm() {
 
 async fn rearm_now(inst: &'static Installed) {
     let _serial = REARM.lock().await;
-    let cfg = inst.cfg.clone();
+    let cfg = config(inst);
     let serve = inst.serve;
     let wanted: BTreeSet<ProducerKind> = tokio::task::spawn_blocking(move || wanted_kinds(&cfg, serve))
         .await
@@ -175,7 +179,7 @@ async fn rearm_now(inst: &'static Installed) {
         let stop = inst.svc.shutdown.child_token();
         let task = inst
             .handle
-            .spawn(run_kind(kind, generation, inst.cfg.clone(), stop.clone()));
+            .spawn(run_kind(kind, generation, inst, stop.clone()));
         tasks.insert(
             kind,
             Armed {
@@ -365,7 +369,7 @@ pub(crate) fn status_reply() -> thegn_core::producer_status::ProducersStatusRepl
         .collect();
     ProducersStatusReply {
         installed: installed.is_some(),
-        headless: installed.is_some_and(|inst| inst.cfg.daemon.headless_producers),
+        headless: installed.is_some_and(|inst| config(inst).daemon.headless_producers),
         kinds,
         inbox,
     }
@@ -597,14 +601,20 @@ fn release_if_owner(kind: ProducerKind, generation: u64, pid: i64) {
 
 /// One armed kind's loop. Exits on disarm or daemon shutdown (both cancel
 /// `stop`) and then releases its lease.
-async fn run_kind(kind: ProducerKind, generation: u64, cfg: Arc<Config>, stop: CancellationToken) {
+async fn run_kind(
+    kind: ProducerKind,
+    generation: u64,
+    inst: &'static Installed,
+    stop: CancellationToken,
+) {
     let pid = i64::from(std::process::id());
-    let cadence_secs = cadence_secs(kind, &cfg);
-    let cadence = Duration::from_secs(cadence_secs);
     let mut warned_not_held = false;
     while !stop.is_cancelled() {
         let started = Instant::now();
-        let pass_cfg = cfg.clone();
+        // Read per pass so a running kind follows a config reload (THE-4109).
+        let pass_cfg = config(inst);
+        let cadence_secs = cadence_secs(kind, &pass_cfg);
+        let cadence = Duration::from_secs(cadence_secs);
         let pass_stop = stop.clone();
         let result = tokio::task::spawn_blocking(move || {
             pass(

@@ -8,7 +8,6 @@
 # cmd/repo_forget.rs (as main has them) connect to the daemon directly and are
 # pinned at their current state; route them through open_for_cli to pay down.
 
-crates/thegn-host/src/cmd/agent_spawn.rs
 crates/thegn-host/src/cmd/attach.rs
 crates/thegn-host/src/cmd/dispatch.rs
 crates/thegn-host/src/cmd/doctor.rs

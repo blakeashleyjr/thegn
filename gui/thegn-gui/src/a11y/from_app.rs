@@ -475,6 +475,7 @@ impl Tree {
             Overlay::SetupWizard(_) => None,
             Overlay::Media(_) => None,
             Overlay::Replay(_) => None,
+            Overlay::Gallery(_) => None,
             Overlay::PullRequest(_)
             | Overlay::Queues(_)
             | Overlay::Usage(_)
@@ -609,6 +610,12 @@ impl Tree {
                 lines.push(state.status());
                 if let Some(note) = &state.note {
                     lines.push(note.clone());
+                }
+            }
+            Overlay::Gallery(state) => {
+                lines.push("Plugin app widgets: Tab moves focus, Space selects".into());
+                if let Some(last) = state.last_event() {
+                    lines.push(format!("Last event: {last}"));
                 }
             }
             Overlay::Media(state) => {
@@ -851,6 +858,7 @@ fn overlay_label(overlay: &Overlay) -> &'static str {
         Overlay::SetupWizard(_) => "Setup wizard",
         Overlay::Media(_) => "Now Playing",
         Overlay::Replay(_) => "Replay of a GUI recording",
+        Overlay::Gallery(_) => "Plugin app gallery",
     }
 }
 
@@ -1384,7 +1392,10 @@ fn overlay_selected_row(app: &App) -> Option<usize> {
         Overlay::Pipeline(state) => Some(state.selected),
         Overlay::Shares(state) => Some(state.selected),
         Overlay::Calendar(state) => Some(calendar_slot(app, state)),
-        Overlay::SetupWizard(_) | Overlay::Media(_) | Overlay::Replay(_) => None,
+        Overlay::SetupWizard(_)
+        | Overlay::Media(_)
+        | Overlay::Replay(_)
+        | Overlay::Gallery(_) => None,
         Overlay::PullRequest(_) | Overlay::Queues(_) | Overlay::Usage(_) | Overlay::Monitor(_) => {
             None
         }
@@ -1445,7 +1456,7 @@ fn focus_for(app: &App) -> FocusTarget {
             Overlay::SetupWizard(state) => {
                 Some(Hit::Surface(SurfaceHit::Action(state.focused_action())))
             }
-            Overlay::Media(_) | Overlay::Replay(_) => None,
+            Overlay::Media(_) | Overlay::Replay(_) | Overlay::Gallery(_) => None,
         };
     } else if app.focus == Focus::Sidebar && app.menu.is_none() && app.pair.is_none() {
         focus.hit = app

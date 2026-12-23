@@ -36,6 +36,13 @@ Every `unsafe { ... }` block and `unsafe impl` in the scanned Rust source trees 
 
 A test over every workspace member's manifest SHALL assert that `tokio`, `termwiz`, `portable-pty`, `reqwest`, `axum`, `alacritty_terminal` and `gix` are direct dependencies only of their declared owner crates, that `thegn-core` carries none of them, and `cargo deny` SHALL ban `vt100` and `russh` outright.
 
+The dependency-boundary test SHALL inspect members of both the root and GUI
+workspaces. It SHALL reserve `wgpu` for `thegn-gfx` and `thegn-gui`, `winit`
+for `thegn-gui`, `cosmic-text` for `thegn-gfx`, and `web-sys` for the wasm
+`thegn-client`.
+Resolved `serde`, `serde_json` and `tokio` versions SHALL agree across the two
+workspace lockfiles.
+
 #### Scenario: Core gains a runtime dependency
 
 - **WHEN** `tokio` is added to `crates/thegn-core/Cargo.toml`

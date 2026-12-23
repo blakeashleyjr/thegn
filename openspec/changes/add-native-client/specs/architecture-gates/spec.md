@@ -8,8 +8,13 @@ The crates shared between the TUI and the graphical client (`thegn-proto`,
 `thegn-ui-core`, `thegn-term`, `thegn-client`) SHALL compile for
 `wasm32-unknown-unknown` and MUST NOT depend on a database, a native parser
 grammar, process spawning, or — outside the client's native transport — an
-async runtime. A boundary test SHALL enforce the forbidden dependency list and
-a cross-compile check SHALL run in the cross-target gate. Code moved into
+async runtime. `thegn-proto`, `thegn-term` and `thegn-client` SHALL also
+compile for `aarch64-linux-android` (`just check-android`, joined to
+`check-cross`, skipping loudly without the target), and their normal dependency
+graph, through every target table, MUST NOT reach `thegn-core`, `thegn-svc` or
+`thegn-host`. A boundary test SHALL enforce the forbidden dependency list and
+the Android graph exclusion, and cross-compile checks SHALL run in the
+cross-target gate. Code moved into
 `thegn-proto` or `thegn-ui-core` MUST stay under the 95% line-coverage gate.
 
 #### Scenario: A shared crate gains a non-portable dependency

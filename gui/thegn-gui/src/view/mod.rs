@@ -68,6 +68,7 @@ mod toasts;
 mod tooltip;
 mod tui_banner;
 mod usage;
+pub mod app_view;
 
 /// Terminal font size (logical px).
 pub const MONO_PX: f32 = tokens::TERMINAL_PX;

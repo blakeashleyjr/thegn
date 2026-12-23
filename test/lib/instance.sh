@@ -99,7 +99,12 @@ inst_stop_gen() {
 # Reads NUL-split env lines on stdin; true if XDG_STATE_HOME is exactly $1.
 # (awk consumes all input, so the writer never takes SIGPIPE mid-read.)
 inst_has_state() {
-  awk -v want="XDG_STATE_HOME=$1" '$0 == want { f = 1 } END { exit !f }'
+  # An instance-owned THEGN_STATE_DIR outranks XDG_STATE_HOME (THE-4034).
+  awk -v want="XDG_STATE_HOME=$1" -v owned="THEGN_STATE_DIR=$1" '
+    $0 == want { x = 1 }
+    $0 == owned { o = 1 }
+    /^THEGN_STATE_DIR=./ { has = 1 }
+    END { exit !(has ? o : x) }'
 }
 
 # True when PID is a thegn of state root STATE (Linux /proc only; elsewhere it

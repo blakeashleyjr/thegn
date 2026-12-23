@@ -978,8 +978,10 @@ async fn a_handle_from_a_selection_runs_calls_for_every_choice_that_needs_no_dae
     let remote = ControlHandle::from_choice(
         select_transport(&SelectInputs {
             daemon_enabled: true,
-            connect_flag: Some("http://127.0.0.1:9".into()),
-            token: Some("tgc1_unused".into()),
+            remote: Some(ControlAddr::HttpOrigin {
+                origin: "http://127.0.0.1:9".into(),
+                token: "tgc1_unused".into(),
+            }),
             ..Default::default()
         })
         .unwrap(),
@@ -1101,7 +1103,7 @@ async fn production_tui_startup_uses_local_default_and_scoped_loopback_remote() 
     // No origin follows the ordinary local in-process TUI path.
     let mut cfg = thegn_core::config::Config::default();
     cfg.daemon.enabled = false;
-    let local = open_for_tui_with_inputs(&cfg, waker.clone(), None, None, None)
+    let local = open_for_tui_with_inputs(&cfg, waker.clone(), None)
         .await
         .unwrap();
     assert_eq!(local.transport_kind(), TransportKind::InProcess);
@@ -1141,28 +1143,131 @@ async fn production_tui_startup_uses_local_default_and_scoped_loopback_remote() 
     // The production selector refuses missing credentials before it can pick
     // either local transport, and the remote handle reaches the service only
     // with the fixture-issued scoped token.
-    let Err(missing) =
-        open_for_tui_with_inputs(&cfg, waker.clone(), Some(&origin), None, None).await
-    else {
+    let select = |token: Option<String>| {
+        resolve_connect(
+            &ConnectInputs {
+                connect_flag: Some(origin.clone()),
+                ..ConnectInputs::default()
+            },
+            move || token,
+            |_| unreachable!("an origin is not a peer"),
+        )
+    };
+    let Err(missing) = select(None) else {
         panic!("remote startup without a token must fail");
     };
     assert!(missing.to_string().contains("needs a token"), "{missing}");
     let invalid = open_for_tui_with_inputs(
         &cfg,
         waker.clone(),
-        Some(&origin),
-        None,
-        Some("invalid-fixture-token".into()),
+        select(Some("invalid-fixture-token".into())).unwrap(),
     )
     .await
     .unwrap();
     assert!(invalid.sessions().await.is_err());
 
-    let remote = open_for_tui_with_inputs(&cfg, waker, Some(&origin), None, Some(minted.token))
+    let remote = open_for_tui_with_inputs(&cfg, waker, select(Some(minted.token)).unwrap())
         .await
         .unwrap();
     assert_eq!(remote.transport_kind(), TransportKind::Remote);
     assert!(remote.sessions().await.unwrap().is_empty());
+
+    server.abort();
+    service.shutdown().await;
+}
+
+/// The `THEGN_CONTROL_ADDR` alias and `--connect host:port` parse to the same
+/// TCP selection, the TUI opens it as a remote handle, and the handshake
+/// feature check passes against a current service (it advertises `views.v1`
+/// and `sidebar.v1`) while the same check names the server version when the
+/// features are absent.
+#[tokio::test]
+async fn a_tcp_selection_opens_a_remote_handle_and_passes_the_feature_check() {
+    use thegn_core::store::ControlStore;
+
+    let state = IsolatedState::new();
+    let waker: Arc<dyn Waker> = Arc::new(NoWake);
+    let (service, _) = hosted(&state, "remote-tcp");
+    let Transport::InProcess(host) = &*service.transport else {
+        unreachable!("the hosted fixture starts in process");
+    };
+    let mut server_state = host.control_state();
+    server_state.local_admin = false;
+    let minted = thegn_svc::control::auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        "isolated TCP selection fixture",
+        None,
+        None,
+        0,
+    );
+    server_state
+        .store
+        .lock()
+        .unwrap()
+        .put_pairing(&minted.row)
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socket = listener.local_addr().unwrap().to_string();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, thegn_svc::control::http::router(server_state))
+            .await
+            .unwrap();
+    });
+
+    let via_alias = resolve_connect(
+        &ConnectInputs {
+            alias: crate::cmd::session::env_control_addr(&|key| match key {
+                "THEGN_CONTROL_ADDR" => Some(socket.clone()),
+                "THEGN_CONTROL_TOKEN" => Some(minted.token.clone()),
+                _ => None,
+            }),
+            ..ConnectInputs::default()
+        },
+        || None,
+        |_| unreachable!("the alias is not a peer"),
+    )
+    .unwrap();
+    let via_flag = resolve_connect(
+        &ConnectInputs {
+            connect_flag: Some(socket.clone()),
+            ..ConnectInputs::default()
+        },
+        || Some(minted.token.clone()),
+        |_| unreachable!("host:port is not a peer"),
+    )
+    .unwrap();
+    for (name, selection) in [("alias", via_alias), ("flag", via_flag)] {
+        let Some(ControlAddr::Tcp { addr, .. }) = &selection else {
+            panic!("{name}: expected a TCP selection");
+        };
+        assert_eq!(addr, &socket, "{name}");
+
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.daemon.enabled = false;
+        let handle = open_for_tui_with_inputs(&cfg, waker.clone(), selection)
+            .await
+            .unwrap();
+        assert_eq!(handle.transport_kind(), TransportKind::Remote, "{name}");
+        let required = [
+            thegn_proto::view::FEATURE_VIEWS_V1,
+            thegn_proto::view::FEATURE_SIDEBAR_V1,
+        ];
+        let skew = handle.skew(&required).await.unwrap();
+        assert_eq!(
+            crate::view_feed::feature_refusal(&skew, handle.transport_kind()),
+            None,
+            "{name}: a current service passes the handshake check ({skew:?})"
+        );
+        let old = skew_policy(&required, &[]);
+        let refusal = crate::view_feed::feature_refusal(&old, handle.transport_kind())
+            .expect("a remote service without the view features is refused");
+        assert!(refusal.contains("sidebar.v1"), "{refusal}");
+        assert!(
+            refusal.contains(crate::control_handle::VIEW_FEATURE_SERVER_VERSION),
+            "{refusal}"
+        );
+    }
 
     server.abort();
     service.shutdown().await;

@@ -49,9 +49,6 @@
 //!   `OpenSpec` from the client today, so there is nothing to echo yet; a field
 //!   that reaches one of these paths must route its reply through the same
 //!   refusal as `open`.
-//! - The gRPC `SessionInfo` (`proto/thegn/control/v1/control.proto`) has no
-//!   `honoured` field and `OpenSessionRequest` has no security-field member, so
-//!   a gRPC open cannot carry a security field today.
 
 /// A security-relevant `OpenSpec` extension, named by its `OpenSpec` field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
