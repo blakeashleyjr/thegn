@@ -48,10 +48,24 @@ pub(super) type BoxIo = Box<dyn Io>;
 /// whole M13 regression: the owner could not tell that a switch existed.
 pub const PLAINTEXT_REFUSED: &str = "plaintext http:// to a non-loopback daemon is refused by default (the token and every keystroke would cross the network unencrypted); use an SSH forward or a unix socket, or on a trusted private network (tailnet, WireGuard) opt in with TransportOptions::allow_plaintext_remote, the GUI's --allow-plaintext-remote, or THEGN_ALLOW_PLAINTEXT_REMOTE=1";
 
+/// Opens the byte stream a request or WebSocket rides on, in place of dialling
+/// the endpoint (see [`NativeTransport::with_in_process_dialer`]).
+#[derive(Clone)]
+struct Dialer(
+    Arc<dyn Fn() -> BoxFuture<'static, Result<tokio::io::DuplexStream, ClientError>> + Send + Sync>,
+);
+
+impl std::fmt::Debug for Dialer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Dialer")
+    }
+}
+
 /// The native [`Transport`].
 #[derive(Debug, Clone)]
 pub struct NativeTransport {
     endpoint: Endpoint,
+    dialer: Option<Dialer>,
     allow_plaintext_non_loopback: bool,
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
@@ -62,11 +76,30 @@ impl NativeTransport {
     pub fn new(endpoint: Endpoint) -> Self {
         Self {
             endpoint,
+            dialer: None,
             allow_plaintext_non_loopback: false,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_response: DEFAULT_MAX_RESPONSE,
         }
+    }
+
+    /// Reach a daemon in the same process: every connection (HTTP or
+    /// WebSocket) takes its byte stream from `dial` instead of dialling the
+    /// endpoint, which then only supplies the `Host` header and the bearer
+    /// token. Used by the conformance suite for its in-process transport.
+    /// Not part of the supported embedding API.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_in_process_dialer<F>(mut self, dial: F) -> Self
+    where
+        F: Fn() -> BoxFuture<'static, Result<tokio::io::DuplexStream, ClientError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.dialer = Some(Dialer(Arc::new(dial)));
+        self
     }
 
     /// Opt in to sending the bearer token over plaintext to a trusted private
@@ -136,6 +169,9 @@ impl NativeTransport {
 
     async fn dial(&self) -> Result<BoxIo, ClientError> {
         let dial = async {
+            if let Some(dialer) = &self.dialer {
+                return Ok(Box::new((dialer.0)().await?) as BoxIo);
+            }
             match &self.endpoint {
                 Endpoint::Unix(path) => dial_unix(path).await,
                 Endpoint::Pipe(name) => dial_pipe(name).await,

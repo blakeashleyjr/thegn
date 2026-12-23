@@ -1,15 +1,41 @@
-//! The status bar widgets' topics: weather, metrics and usage, from the wire
+//! The status bar widgets' topics: weather, metrics, usage and plugin
+//! segments, from the wire
 //! types to the GUI's own (`net::facts`). Part of the chrome adapter: like
 //! `views`, this is where the daemon's types are named and nowhere else.
 
 use thegn_proto::view::{
-    MetricHealthView, MetricsView, SkyView, UnitsView, UsageStateView, UsageView, WeatherReading,
+    MetricHealthView, MetricsView, PluginsView, SkyView, UnitsView, UsageStateView, UsageView,
+    WeatherReading,
 };
 
 use crate::net::facts::{
-    Health, MetricMeasurement, MetricTarget, MetricsFacts, UsageAccount, UsageFacts, UsageWindow,
-    WeatherFacts,
+    Health, MetricMeasurement, MetricTarget, MetricsFacts, PluginSegment, PluginsFacts,
+    UsageAccount, UsageFacts, UsageWindow, WeatherFacts,
 };
+
+/// The `plugins` topic's status-bar segments. A runtime that is not live
+/// shows nothing (its last text would read as current), control characters
+/// are removed (the text is plugin-authored), and a segment left blank is
+/// dropped rather than drawn as an empty chip.
+pub(super) fn plugins_from_wire(v: &PluginsView) -> PluginsFacts {
+    if !v.live {
+        return PluginsFacts::default();
+    }
+    let segments = v
+        .segments
+        .iter()
+        .filter_map(|s| {
+            let text: String = s.text.chars().filter(|c| !c.is_control()).collect();
+            let text = text.trim();
+            (!text.is_empty()).then(|| PluginSegment {
+                plugin: s.plugin.clone(),
+                label: s.label.clone(),
+                text: text.to_owned(),
+            })
+        })
+        .collect();
+    PluginsFacts { segments }
+}
 
 /// The condition word a chip shows for a sky class.
 fn sky_word(s: SkyView) -> &'static str {

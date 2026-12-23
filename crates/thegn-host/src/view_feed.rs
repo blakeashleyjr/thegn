@@ -55,7 +55,8 @@ use thegn_core::weather::WeatherSnapshot;
 use thegn_ui_core::Waker;
 
 use crate::control_handle::{
-    ControlHandle, ControlStream, Next, Skew, StreamCommand, StreamEnded, open_for_tui,
+    ControlHandle, ControlStream, Next, Skew, StreamCommand, StreamEnded, TransportKind,
+    open_for_tui, remote_feature_refusal,
 };
 
 /// Connection attempts before the feed gives up until something asks again (a
@@ -197,7 +198,7 @@ struct Connected {
 
 enum Msg {
     Connected(Box<Connected>),
-    RestartDaemon(Vec<String>),
+    Refused(String),
     GaveUp(String),
     Retry,
 }
@@ -314,8 +315,8 @@ impl ViewFeed {
                         send(&tx, &waker, Msg::Connected(Box::new(connected)));
                         return;
                     }
-                    Ok(ConnectResult::Restart(missing)) => {
-                        send(&tx, &waker, Msg::RestartDaemon(missing));
+                    Ok(ConnectResult::Refused(message)) => {
+                        send(&tx, &waker, Msg::Refused(message));
                         return;
                     }
                     Err(error) => {
@@ -610,8 +611,7 @@ impl ViewFeed {
                         stream,
                     }));
                 }
-                Ok(Msg::RestartDaemon(missing)) => {
-                    let message = restart_daemon_status(&missing);
+                Ok(Msg::Refused(message)) => {
                     tracing::warn!(target: "thegn::views", %message, "view stream unavailable due to version skew");
                     self.restart_banner = Some(message);
                     self.link = Link::GaveUp;
@@ -795,7 +795,9 @@ fn send(tx: &Sender<Msg>, waker: &Arc<dyn Waker>, msg: Msg) {
 /// config change alike.
 enum ConnectResult {
     Ready(Connected),
-    Restart(Vec<String>),
+    /// The service lacks features this frontend needs; the message names the
+    /// fix (restart the local daemon, or upgrade a remote server).
+    Refused(String),
 }
 
 async fn connect_once(
@@ -810,8 +812,8 @@ async fn connect_once(
         .skew(REQUIRED_VIEW_FEATURES)
         .await
         .map_err(|error| error.to_string())?;
-    if let Skew::RestartDaemon { missing } = skew {
-        return Ok(ConnectResult::Restart(missing));
+    if let Some(message) = feature_refusal(&skew, handle.transport_kind()) {
+        return Ok(ConnectResult::Refused(message));
     }
     let stream = handle.views(&[]).await.map_err(|error| error.to_string())?;
     Ok(ConnectResult::Ready(Connected {
@@ -819,6 +821,19 @@ async fn connect_once(
         stream,
         skew,
     }))
+}
+
+/// Whether the greeting's features refuse this connection, and with what
+/// message. A local daemon is refused only for an essential feature, and the
+/// fix is a restart. A remote peer is refused for any required feature it
+/// lacks (its sidebar and views are all the chrome a remote frontend has), and
+/// the fix names the server version to upgrade to.
+pub(crate) fn feature_refusal(skew: &Skew, transport: TransportKind) -> Option<String> {
+    match (transport, skew) {
+        (TransportKind::Remote, skew) => remote_feature_refusal(skew.missing()),
+        (_, Skew::RestartDaemon { missing }) => Some(restart_daemon_status(missing)),
+        (_, Skew::Ok | Skew::Degraded { .. }) => None,
+    }
 }
 
 fn restart_daemon_status(missing: &[String]) -> String {

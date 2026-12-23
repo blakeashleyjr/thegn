@@ -58,10 +58,13 @@ including what you have scrolled back to, not just the live tail.
 
 Text goes out two ways at once, so it works whether or not you are over
 ssh: an **OSC 52** sequence to the outer terminal, and the local system
-clipboard. Anything copied also lands in the default register (`"`). A copy larger than
-the 4 MiB out-of-band limit is refused and reported in the status line.
-When the terminal accepts the OSC 52 write, the status line reports that the
-copy was sent to the terminal clipboard.
+clipboard. Anything copied also lands in the default register (`"`). A copy larger than the 1 MiB local clipboard limit is refused and reported in the status line;
+text beyond the 4 MiB OSC 52 out-of-band limit is refused there as well.
+Once the system-clipboard helper has finished, one toast reports the result,
+such as `Copied 120 chars (terminal + system clipboard)`, `Copied 120 chars (terminal)` or
+`Copy failed: …`.
+Over ssh with no display, a helper failure is not shown when the terminal
+accepted the OSC 52 write.
 Copies thegn makes itself (the copy keys and drag-to-copy) report failed or
 abandoned OSC 52 writes the same way.
 Pane output cannot read the outer clipboard, and writes are opt-in through
@@ -75,6 +78,57 @@ viewport and the highlight stays on the lines you picked.
 > A pane running a mouse-aware app (htop, lazygit) gets left-button presses and
 > drags forwarded to it instead. Hold `Shift` to bypass the app and select
 > host-side — the convention every terminal uses.
+
+Some terminals consume `Ctrl-Shift-c` for their own copy action before thegn
+can receive it. Configure the key to pass through when the terminal has no
+selection. `thegn doctor` identifies Ghostty, kitty, and WezTerm from the
+terminal probe, reports the detected binding, and gives the relevant guidance.
+`thegn doctor --fix-terminal` offers to append the repair to the detected
+terminal's user configuration after confirmation.
+
+Ghostty's default binding copies even when it has no selection. Add the
+`performable:` prefix to make it pass through when Ghostty has nothing to copy:
+
+```ini
+keybind = performable:ctrl+shift+c=copy_to_clipboard
+```
+
+Kitty's `copy_to_clipboard` consumes the event with an empty selection. Use
+`copy_or_noop`, which leaves the key available to the application when there is
+nothing selected:
+
+```conf
+map ctrl+shift+c copy_or_noop
+```
+
+WezTerm needs an explicit selection check and a key fallback. In your Lua config,
+use an `action_callback` like this:
+
+```lua
+{ key = 'c', mods = 'CTRL|SHIFT', action = wezterm.action_callback(function(window, pane)
+  local selection = window:get_selection_text_for_pane(pane)
+  if selection and selection ~= '' then
+    window:perform_action(wezterm.action.CopyTo('Clipboard'), pane)
+  else
+    window:perform_action(wezterm.action.SendKey({ key = 'c', mods = 'CTRL|SHIFT' }), pane)
+  end
+end) }
+```
+
+XTSHIFTESCAPE lets Ghostty pass Shift-modified mouse events through. Kitty and
+WezTerm also need their mouse reporting settings changed before Shift-drag can
+reach thegn. Kitty's default grabbed Shift+left mapping starts a kitty
+selection. Remove that mapping so the event can reach the pane application:
+
+```conf
+mouse_map shift+left press grabbed
+```
+
+In WezTerm, set
+`config.bypass_mouse_reporting_modifiers = 'ALT'` so Shift is no longer
+bypassed by the GUI's default mouse modifier. Ordinary drags continue to go to
+mouse-aware apps; Shift-drag selects pane text when the terminal passes it
+through.
 
 ## Scrollback
 
