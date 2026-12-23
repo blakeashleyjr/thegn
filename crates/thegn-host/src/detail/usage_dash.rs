@@ -18,7 +18,7 @@ use crate::chrome::S;
 use crate::seg::Tok;
 use thegn_core::config::UsageConfig;
 use thegn_core::theme::Hue;
-use thegn_core::usage::{AccountUsage, UsageReason, UsageTone};
+use thegn_core::usage::{AccountUsage, UsageTone};
 use thegn_core::usage_view::{self, MetricRow};
 
 /// The overlay title — also the marker [`apply_usage`] uses to recognise a
