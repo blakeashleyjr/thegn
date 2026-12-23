@@ -824,6 +824,7 @@ pub fn bwrap_argv(plan: &LeadMountPlan, inner: &[String]) -> Result<Vec<String>,
     for w in &plan.writable {
         v.extend(["--bind".into(), s(w), s(w)]);
     }
+    // Forge tokens are unset too, even if `host_env_allow` re-admits one.
     for k in UNSET_ENV.iter().chain(crate::config_sandbox::GIT_TOKEN_ENV) {
         v.extend(["--unsetenv".into(), (*k).to_string()]);
     }

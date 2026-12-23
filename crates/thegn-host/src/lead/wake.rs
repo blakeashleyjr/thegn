@@ -778,7 +778,18 @@ mod tests {
                 "{var} removed"
             );
         }
-        // Cleared to the pane allowlist: no daemon-held secret rides along.
+        // The command starts from `host_base_env()`: the allowlisted vars survive.
+        for k in ["PATH", "HOME"] {
+            if let Some(val) = std::env::var_os(k) {
+                assert!(
+                    envs.iter()
+                        .any(|(ek, ev)| *ek == k && *ev == Some(val.as_os_str())),
+                    "{k} must come from the base env"
+                );
+            }
+        }
+        // Checks only that no explicit overlay adds a secret; it does not prove
+        // `env_clear` ran (`get_envs` lists explicit entries only).
         for secret in ["GH_TOKEN", "GITHUB_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"] {
             assert!(
                 !envs.iter().any(|(k, v)| *k == secret && v.is_some()),
