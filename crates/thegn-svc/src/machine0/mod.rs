@@ -744,12 +744,28 @@ impl Machine0Provider {
         .context("machine0: record managed SSH key custody")
     }
 
+    async fn has_ssh_custody(&self, name: &str) -> Result<bool> {
+        let account = thegn_core::managed_ssh::account_label(&self.spec.key_path);
+        let name = name.to_string();
+        tokio::task::spawn_blocking(move || {
+            thegn_core::managed_ssh::read("machine0", &account, &name).map(|row| row.is_some())
+        })
+        .await
+        .context("machine0: managed SSH custody worker failed")?
+        .context("machine0: read managed SSH custody")
+    }
+
     pub(crate) async fn adopt_listed_pending(&self, name: &str) -> Result<()> {
         let names = self.pending_names().await?;
         match listed_pending_action(&names, name) {
-            ListedPending::Settled => return Ok(()),
+            ListedPending::Settled if self.has_ssh_custody(name).await? => return Ok(()),
+            ListedPending::Settled => return Err(unowned_vm_error(name, "adopt")),
             ListedPending::Unknown => {
                 Self::warn_pending_names_unknown(name);
+                anyhow::ensure!(
+                    self.has_ssh_custody(name).await?,
+                    unowned_vm_error(name, "adopt")
+                );
                 return Ok(());
             }
             ListedPending::Adopt => {}
@@ -763,6 +779,10 @@ impl Machine0Provider {
             if action == ListedPending::Unknown {
                 Self::warn_pending_names_unknown(name);
             }
+            anyhow::ensure!(
+                self.has_ssh_custody(name).await?,
+                unowned_vm_error(name, "adopt")
+            );
             return Ok(());
         }
 
@@ -1283,6 +1303,10 @@ impl Machine0Provider {
     /// billing), so a stock image whose declared environment never applied is
     /// healed on the next claim rather than persisting forever.
     pub async fn resume(&self, name: &str) -> Result<()> {
+        anyhow::ensure!(
+            self.has_ssh_custody(name).await?,
+            unowned_vm_error(name, "resume and provision")
+        );
         *self.endpoint.lock().unwrap() = None;
         // awake_endpoint now gates on wait_reachable itself (a fresh resolve after
         // clearing the cache), so this no longer needs an explicit second probe.
@@ -1385,6 +1409,12 @@ fn listed_pending_action(pending_names: &Result<Vec<String>>, name: &str) -> Lis
         Ok(_) => ListedPending::Settled,
         Err(_) => ListedPending::Unknown,
     }
+}
+
+fn unowned_vm_error(name: &str, action: &str) -> anyhow::Error {
+    anyhow!(
+        "machine0: vm {name} has no create record or managed SSH custody on this host; refusing to {action} a VM thegn did not create"
+    )
 }
 
 fn validate_adoption_record(record: &pending::PendingCreate) -> Result<()> {
@@ -1517,7 +1547,7 @@ impl RemoteProvider for Machine0Provider {
         Box::pin(async move {
             let create_guard = create_lock().await?;
             let custody_account = thegn_core::managed_ssh::account_label(&self.spec.key_path);
-            thegn_core::managed_ssh::read("machine0", &custody_account, id)
+            let custody = thegn_core::managed_ssh::read("machine0", &custody_account, id)
                 .context("machine0: validate managed SSH custody before destroy")?;
             let Some(vm) = self.vm_by_name_for_destroy(id).await? else {
                 let inventory = self.list().await?;
@@ -1536,6 +1566,9 @@ impl RemoteProvider for Machine0Provider {
                     .context("machine0: retire managed SSH custody")?;
                 return Ok(()); // already gone
             };
+            if custody.is_none() && self.pending_record(id, &create_guard).await?.is_none() {
+                return Err(unowned_vm_error(id, "destroy"));
+            }
             *self.endpoint.lock().unwrap() = None;
             match self
                 .call_priority(tools::VM_DESTROY, json!({ "id": vm.id }))
@@ -2599,6 +2632,142 @@ mod tests {
         })
     }
 
+    async fn listed_vm_provider(
+        name: &str,
+    ) -> (
+        Machine0Provider,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<usize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let name = name.to_string();
+        let forbidden_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let server_calls = std::sync::Arc::clone(&forbidden_calls);
+        let (endpoint, server) = mcp::tests::fault_server(move |request| {
+            let id = mcp::tests::request_rpc_id(request);
+            let tool = if request.contains("vm_get_by_name") {
+                serde_json::json!({"id": "vm-1", "name": name.clone(), "status": "RUNNING"})
+            } else if request.contains("vm_list") {
+                serde_json::json!({
+                    "vms": [{"id": "vm-1", "name": name.clone(), "status": "RUNNING"}]
+                })
+            } else {
+                if request.contains("vm_create")
+                    || request.contains("vm_destroy")
+                    || request.contains("vm_start")
+                {
+                    server_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                serde_json::json!({"ok": true})
+            };
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {"structuredContent": tool}
+            })
+            .to_string();
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        })
+        .await;
+        let provider = Machine0Provider::new(Machine0Spec {
+            endpoint,
+            api_key: "k".into(),
+            account_identity: "test-account".into(),
+            name: name.clone(),
+            image: String::new(),
+            size: String::new(),
+            size_req: SizeReq::default(),
+            region: String::new(),
+            provision_flake: String::new(),
+            ssh_user: String::new(),
+            key_path: std::env::temp_dir().join("thegn-test-machine0-key"),
+            pubkey: String::new(),
+            max_instances: 1,
+            max_lifetime_secs: 0,
+            skip_ready_wait: true,
+        });
+        (provider, forbidden_calls, server)
+    }
+
+    #[tokio::test]
+    async fn destroy_refuses_a_listed_vm_without_custody_or_pending_record() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-m0-unowned-destroy";
+        let (provider, forbidden_calls, _server) = listed_vm_provider(name).await;
+
+        let error = provider
+            .destroy(name)
+            .await
+            .expect_err("destroy must refuse an unowned listed VM");
+
+        assert!(format!("{error:#}").contains("refusing to destroy"), "{error:#}");
+        assert_eq!(forbidden_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn adopt_listed_pending_refuses_a_listed_vm_without_custody() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-m0-unowned-adopt";
+        let (provider, forbidden_calls, _server) = listed_vm_provider(name).await;
+
+        let error = crate::provider::Provider::Machine0(provider)
+            .ensure_exists(name)
+            .await
+            .expect_err("ensure-exists must refuse an unowned listed VM");
+
+        assert!(format!("{error:#}").contains("refusing to adopt"), "{error:#}");
+        assert_eq!(forbidden_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn adopt_listed_pending_accepts_a_listed_vm_with_custody() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        const PUBKEY: &str =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn";
+        let name = "tg-m0-owned-adopt";
+        let (provider, forbidden_calls, _server) = listed_vm_provider(name).await;
+        let account = thegn_core::managed_ssh::account_label(&provider.spec.key_path);
+        thegn_core::managed_ssh::record_authorized(
+            "machine0",
+            &account,
+            name,
+            &provider.spec.key_path,
+            PUBKEY,
+        )
+        .unwrap();
+
+        let created = crate::provider::Provider::Machine0(provider)
+            .ensure_exists(name)
+            .await
+            .expect("custody proves the listed VM is managed");
+
+        assert!(!created);
+        assert_eq!(forbidden_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn resume_refuses_without_custody() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-m0-unowned-resume";
+        let (provider, forbidden_calls, _server) = listed_vm_provider(name).await;
+
+        let error = provider
+            .resume(name)
+            .await
+            .expect_err("resume must refuse an unowned VM");
+
+        assert!(
+            format!("{error:#}").contains("refusing to resume and provision"),
+            "{error:#}"
+        );
+        assert_eq!(forbidden_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn pending_scope_survives_credential_rotation_and_default_port_spelling() {
         let old_key = provider_for_scope(
@@ -3231,7 +3400,9 @@ mod tests {
                         "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                             .to_string()
                     };
-                    let _ = stream.write_all(response.as_bytes()).await;
+                    if stream.write_all(response.as_bytes()).await.is_err() {
+                        return;
+                    }
                 });
             }
         });
