@@ -1,8 +1,0 @@
-fix(devcontainer): restore overlay order and tighten review findings
-
-Restore env-before-lifecycle ordering in both overlay entry points, drop
-the compose auto-cache change, use contains for mount sources and cover
-src-only objects, and document the non-UTF-8 reference refusal, exact
-selector matching, and merged mount-source checks in OpenSpec.
-
-Refs: HUNT2-bug-core-44
