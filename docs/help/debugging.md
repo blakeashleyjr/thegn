@@ -197,7 +197,10 @@ THEGN_LOG=thegn::frame=debug,thegn::hydrate=debug thegn
 For the compositor and pane daemon, requesting tracing logs enables their
 rotating file sink under the state log directory (`thegn.log` and
 `thegn-daemon.log`). A CLI command can also show its filtered tracing output
-on stderr. This tracing stream is separate from raw file-descriptor-2
+on stderr. `thegn serve` also writes its filtered tracing output to stderr
+when stderr is not a terminal, for example under a container log collector such
+as `fly logs`; `[log] format = "json"` makes those lines JSON. This tracing
+stream is separate from raw file-descriptor-2
 capture: while the compositor owns the alternate screen, stray writes to
 stderr are redirected to `thegn-stderr.log`, with the configured size cap.
 The bundle treats those as separate log sinks.

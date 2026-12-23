@@ -391,3 +391,27 @@ JSON identification reports SHALL expose the stale state.
 
 - **WHEN** `THEGN_LOG` is set and `[log] file = false`
 - **THEN** the interactive host SHALL enable its file sink
+
+### Requirement: Serve mirrors its log to a non-terminal stderr
+
+`thegn serve` SHALL write its filtered tracing output to stderr when stderr is
+not a terminal, whether or not a file sink is configured. The `THEGN_LOG` filter
+SHALL win over `[log] level`, and `[log] format = "json"` SHALL make those lines
+JSON. Standard output SHALL carry only the serve banner. A plain `thegn daemon`
+SHALL NOT write tracing output to stderr.
+
+#### Scenario: Serve warns under a log collector
+
+- **WHEN** `thegn serve` runs with default log settings and piped stderr, and
+  startup logs a warning
+- **THEN** the warning SHALL appear on stderr and SHALL NOT appear on stdout
+
+#### Scenario: Serve runs in a terminal
+
+- **WHEN** `thegn serve` runs with stderr attached to a terminal
+- **THEN** no stderr tracing layer SHALL be installed
+
+#### Scenario: The plain daemon starts
+
+- **WHEN** `thegn daemon` starts with default log settings
+- **THEN** it SHALL install neither a stderr nor a file sink
