@@ -2964,15 +2964,16 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             "release channel neutralised configured experimental features");
     }
     let cfg = cfg;
-    // Best-effort `[[presets]]` warnings (duplicate names, unknown template
-    // refs) — soft, never blocking; hard errors surface in `config validate`.
-    for w in thegn_core::config_presets::preset_warnings(&cfg) {
-        thegn_core::config::config_warn(&w);
-    }
-    // Same soft channel for `[[pipeline.stages]]`: a stage no `next` reaches is
-    // usually a renamed edge, never a reason to refuse to start.
-    for w in thegn_core::config_pipeline::pipeline_warnings(&cfg) {
-        thegn_core::config::config_warn(&w);
+    // Soft `[[presets]]` and `[[pipeline.stages]]` warnings never reach stderr
+    // from an ordinary verb (that corrupts `--json` consumers on every call):
+    // `config validate` reports them in full, and the load logs one line.
+    let soft_warnings: Vec<String> = thegn_core::config_presets::preset_warnings(&cfg)
+        .into_iter()
+        .chain(thegn_core::config_pipeline::pipeline_warnings(&cfg))
+        .collect();
+    if !soft_warnings.is_empty() {
+        tracing::warn!(count = soft_warnings.len(), first = ?soft_warnings.first(),
+            "config has soft warnings; run `thegn config validate` for the full list");
     }
     crate::forge_handle::install(&cfg);
     crate::provider_factory::install_managed_key_scope(cfg.credentials.ssh.managed_key_scope);

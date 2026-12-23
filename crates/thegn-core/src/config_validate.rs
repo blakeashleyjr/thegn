@@ -410,6 +410,15 @@ pub fn validate_diagnostics_with_policy(
                 message,
             }
         }));
+        diagnostics.extend(
+            crate::config_presets::preset_warnings(&cfg)
+                .into_iter()
+                .chain(crate::config_pipeline::pipeline_warnings(&cfg))
+                .map(|message| ValidationDiagnostic {
+                    severity: ValidationSeverity::Warning,
+                    message,
+                }),
+        );
         diagnostics.extend(list_value_warnings(&cfg).into_iter().map(|message| {
             ValidationDiagnostic {
                 severity: ValidationSeverity::Warning,

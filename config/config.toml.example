@@ -2049,6 +2049,8 @@ command = "git diff"
 # name = "review"
 # agent = "reviewer"
 # failover_triggers = ["timeout"]
+# entry = false                  # true marks an extra entry stage (work starts here with no
+#                                #   `next` edge reaching it); the first stage is always one
 # prompt = """
 # Review stage {stage} for issue {issue_number}: correctness, tests, security.
 # Read {parent_artifact}; write your verdict to {artifact} and commit it.

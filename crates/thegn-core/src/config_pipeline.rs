@@ -132,6 +132,11 @@ pub struct PipelineStage {
     /// trigger list, including explicit opt-in to `timeout`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failover_triggers: Option<Vec<crate::config::AgentFailoverTrigger>>,
+    /// Marks this stage as an entry point: work may start here without any
+    /// `next` edge reaching it (for example a chain the supervisor advances by
+    /// routing). The first named stage is always an entry; `entry = true` adds
+    /// more, so the unreachable-stage warning stays quiet for them.
+    pub entry: bool,
 }
 
 /// A precondition a stage transition must satisfy before the supervisor may
@@ -243,6 +248,7 @@ impl Default for PipelineStage {
             validate: Vec::new(),
             requires: Vec::new(),
             failover_triggers: None,
+            entry: false,
         }
     }
 }
@@ -1036,8 +1042,9 @@ fn cycle_errors(stages: &[PipelineStage]) -> Vec<String> {
     out
 }
 
-/// Soft, best-effort warnings surfaced at config load (never block anything): a
-/// stage no `next` edge reaches and which is not the entry stage. It is
+/// Soft, best-effort warnings surfaced by `config validate` (never block
+/// anything): a stage no `next` edge reaches and which is not an entry stage
+/// (the first stage, or one marked `entry = true`). It is
 /// reachable only if the Lead dispatches it by hand — usually a renamed `next`
 /// that was not updated.
 pub fn pipeline_warnings(cfg: &Config) -> Vec<String> {
@@ -1046,7 +1053,7 @@ pub fn pipeline_warnings(cfg: &Config) -> Vec<String> {
     let mut out = Vec::new();
     for (i, s) in stages.iter().enumerate() {
         let Some(n) = s.stage_name() else { continue };
-        if Some(i) == entry {
+        if Some(i) == entry || s.entry {
             continue;
         }
         let reached = stages
@@ -1056,7 +1063,8 @@ pub fn pipeline_warnings(cfg: &Config) -> Vec<String> {
         if !reached {
             out.push(format!(
                 "pipeline stage {n:?} is not the first stage and no stage's `next` reaches it \
-                 — it will only run if the supervisor dispatches it explicitly"
+                 — it will only run if the supervisor dispatches it explicitly \
+                 (set `entry = true` on it if that is intended)"
             ));
         }
     }
@@ -1676,6 +1684,16 @@ permissions = ["Read", "Edit", "Bash(git:*)"]
         // (already a hard error) must not also mint an unreachable warning.
         let cfg = cfg_with(vec![stage("", None), stage("only", None)]);
         assert!(pipeline_warnings(&cfg).is_empty());
+    }
+
+    #[test]
+    fn an_entry_stage_is_a_root_and_does_not_warn() {
+        let mut maint = stage("maintenance-run", None);
+        maint.entry = true;
+        let cfg = cfg_with(vec![stage("first", None), maint, stage("orphan", None)]);
+        let warns = pipeline_warnings(&cfg);
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert!(warns[0].contains("orphan"), "{warns:?}");
     }
 
     #[test]
