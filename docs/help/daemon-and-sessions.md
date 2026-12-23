@@ -597,6 +597,12 @@ the machine restarts. That is what makes "come back tomorrow" work. A
 non-zero value reaps on expiry instead for a local pane daemon. `thegn serve`
 always keeps detached sessions indefinitely, regardless of this setting.
 
+**After a reboot** the PTYs are gone, so thegn reopens each worktree's
+remembered agent in a new pane. If that `[[agents]]` entry has `resume = true`
+(the built-in `claude` entry does), the agent resumes its newest session for
+that worktree rather than starting cold. See `resume` under Agents in
+configuration.
+
 `[daemon] stream_gap_window_secs` (default 600) ends a pane after sustained
 attach-stream sequence gaps that keep forcing reconnects and fresh snapshots.
 Set it to `0` to keep retrying indefinitely; retries still use increasing

@@ -1113,6 +1113,15 @@ pub fn upsert_forge(
     })
 }
 
+/// A plain registry command (`command` is exactly the harness id, as the
+/// welcome tour and the built-ins write it) whose harness can resume a
+/// session: it resumes on resurrection by default (THE-4141).
+fn resumable_builtin(name: &str, command: &str) -> bool {
+    command.trim() == name
+        && crate::harness::harness(name)
+            .is_some_and(|h| h.caps().contains(crate::harness::HarnessCaps::RESUME))
+}
+
 /// Make `name` the default coding agent: the first `[[agents]]` entry (see
 /// `Config::default_agent_name`). Never drops or rewrites another entry:
 ///
@@ -1140,6 +1149,9 @@ pub fn promote_agent(
         let mut t = Table::new();
         t.insert("name", value(n));
         t.insert("command", value(c));
+        if resumable_builtin(n, c) {
+            t.insert("resume", value(true));
+        }
         t
     };
     let root = doc.as_table_mut();
@@ -2212,6 +2224,22 @@ mod tests {
         assert_eq!(agent_names(&text), ["codex", "claude", "shell"]);
         let cfg: crate::config::Config = toml::from_str(&text).unwrap();
         assert_eq!(cfg.default_agent_name(), Some("codex"));
+        let resume_of = |n: &str| cfg.agents.iter().find(|a| a.name == n).map(|a| a.resume);
+        assert_eq!(resume_of("codex"), Some(true));
+        assert_eq!(resume_of("claude"), Some(true));
+        assert_eq!(resume_of("shell"), Some(false));
+    }
+
+    #[test]
+    fn promote_agent_writes_resume_only_for_resumable_plain_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, command) in [("pi", "pi"), ("aider", "aider"), ("claude", "claude --fast")] {
+            let path = dir.path().join(format!("{name}.toml"));
+            std::fs::write(&path, "").unwrap();
+            promote_agent(&path, name, command, &[]).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("resume"), "{name}: {text}");
+        }
     }
 
     #[test]
@@ -2230,6 +2258,7 @@ mod tests {
         assert_eq!(agent_names(&text), ["pi", "claude", "shell"], "{text}");
         assert!(text.contains("command = \"pi --fast\""), "{text}");
         assert!(text.contains("# my pi"), "{text}");
+        assert!(!text.contains("resume"), "{text}");
         // Idempotent: promoting the head again is a no-op.
         promote_agent(&path, "pi", "pi", &[]).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);

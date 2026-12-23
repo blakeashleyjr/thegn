@@ -1539,6 +1539,25 @@ fn post_process_populates_default_agents_and_tools() {
 }
 
 #[test]
+fn builtin_claude_agent_resumes_by_default() {
+    let dir = tmpdir("ppresume");
+    let f = dir.join("missing.toml");
+    let c = Config::load_layered(&MapEnv::default(), &[], Some(f));
+    let claude = c.agents.iter().find(|a| a.name == "claude").unwrap();
+    assert!(claude.resume);
+    let h = crate::harness::harness(&crate::agent_task::provider_id(claude)).unwrap();
+    assert!(h.caps().contains(crate::harness::HarnessCaps::RESUME));
+    assert_eq!(
+        crate::agent_task::auto_resume_id(&c, "claude", Some("sess-abc")),
+        Some("sess-abc".to_string()),
+    );
+    assert!(c.agents.iter().filter(|a| a.name == "shell").all(|a| !a.resume));
+    assert!(c.tools.iter().all(|t| !t.resume));
+    // best-effort: test cleanup: scratch removal must never fail the test
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn post_process_expands_pin_cwd_tilde() {
     let dir = tmpdir("ppcwd");
     let f = dir.join("c.toml");

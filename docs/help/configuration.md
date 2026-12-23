@@ -575,6 +575,7 @@ harness = "claude"            # the launch shape: claude | codex | pi | aider
 model = "claude-opus-5"       # → `claude --model claude-opus-5` on every launch
 env = { CLAUDE_CONFIG_DIR = "file:~/.thegn/accounts/review" }   # pin an account
 permissions = ["Read", "Edit", "Bash", "Grep", "Glob"]        # headless allow-list
+resume = true                 # reopen the newest session after a restart
 
 # Optional ordered alternatives for this role. Existing entries with no
 # `backends` continue to use the single harness/account above.
@@ -609,6 +610,15 @@ continue to use the stage's configured single-backend fields.
 - **`model`** is appended through the harness's own flag (`--model`, `-m`).
   A model on a harness thegn has no flag for fails `thegn config validate` —
   it is never silently dropped.
+- **`resume`** — when a worktree's agent comes back after a daemon restart or
+  reboot, resume the newest session the harness recorded for that worktree
+  (`claude --resume <id>`, `codex resume <id>`) instead of starting a new
+  conversation. The built-in `claude` entry and agents written by the welcome
+  tour turn it on. An entry you write yourself is off unless you set
+  `resume = true`. It applies only to harnesses that can resume a session by
+  id (claude, codex); pi, aider and other commands always start fresh. If no
+  session for the worktree is found, or the stored id looks unsafe, the agent
+  starts fresh.
 - **`env`** is applied last, so it wins over the composed identity env. Values
   expand `env:VAR` and `file:PATH`; never write a raw secret here. A `file:`
   reference follows symlinks and checks the resolved target: it must be a
