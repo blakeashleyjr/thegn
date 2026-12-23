@@ -176,6 +176,7 @@ Anything that compiles runs on the Mac (see the guard note below).
 | `test-update-instance`     |                   | Tests for `scripts/update_instance.py` (no network).                                                                        | light        | OK      |
 | `test-devel-launch`        |                   | Tests for `scripts/devel-launch.sh`.                                                                                        | light        | OK      |
 | `test-env-scrub`           |                   | Harness env scrub: GUI fixture and web-demo children see no caller variables.                                               | light        | OK      |
+| `test-gate-timings`        |                   | THEGN_GATE_TIMINGS=1 adds clippy/nextest timing flags and the nextest `gate` profile only when set.                         | light        | OK      |
 | `test-heredoc-guard`       |                   | Tests for the PreToolUse heredoc guard.                                                                                     | light        | OK      |
 | `test-build-metadata`      |                   | Git-only build invalidation fixtures.                                                                                       | light        | OK      |
 | `test-the429`              |                   | Read-only checkout-hook regression.                                                                                         | light        | OK      |
