@@ -337,6 +337,10 @@ pub enum UiAction {
     /// Jump to the project at 1-based slot N in visible sidebar order
     /// (TUI `summon-project-N`). Out of range is a no-op.
     SummonProject(u8),
+    /// Focus the pin at 1-based slot `n` in the configured pin strip.
+    SummonPin(u8),
+    /// Run each action in order as one configured composite.
+    Composite(Vec<UiAction>),
     /// Pick a project from the palette.
     SwitchProject,
     /// Open the account picker.
@@ -661,6 +665,8 @@ impl UiAction {
             Self::NextProject => "Next project".into(),
             Self::PrevProject => "Previous project".into(),
             Self::SummonProject(n) => format!("Jump to project {n}"),
+            Self::SummonPin(n) => format!("Focus pin {n}"),
+            Self::Composite(actions) => format!("Run {} actions", actions.len()),
             Self::SwitchProject => "Switch project…".into(),
             Self::SwitchAccount => "Switch agent account".into(),
             Self::SwitchBundle => "Switch environment bundle".into(),
@@ -768,6 +774,9 @@ impl UiAction {
         if let Self::SummonProject(n) = self {
             return (1..=9).contains(n).then(|| format!("summon-project-{n}"));
         }
+        if let Self::SummonPin(n) = self {
+            return (1..=9).contains(n).then(|| format!("summon-pin-{n}"));
+        }
         id_table()
             .into_iter()
             .find(|(_, a)| a == self)
@@ -795,17 +804,18 @@ impl UiAction {
         {
             return (1..=9).contains(&n).then(|| Self::SwitchTab(n - 1));
         }
-        for (prefix, action) in [
-            ("summon-worktree-", true),
-            ("summon-project-", false),
-            ("summon-workspace-", false),
+        for prefix in [
+            "summon-worktree-",
+            "summon-project-",
+            "summon-workspace-",
+            "summon-pin-",
         ] {
             if let Some(n) = id.strip_prefix(prefix).and_then(|n| n.parse::<u8>().ok()) {
                 if (1..=9).contains(&n) {
-                    return Some(if action {
-                        Self::SummonWorktree(n)
-                    } else {
-                        Self::SummonProject(n)
+                    return Some(match prefix {
+                        "summon-worktree-" => Self::SummonWorktree(n),
+                        "summon-pin-" => Self::SummonPin(n),
+                        _ => Self::SummonProject(n),
                     });
                 }
                 return None;
@@ -1205,6 +1215,10 @@ mod tests {
                 UiAction::SummonProject(n).id().as_deref(),
                 Some(project_id.as_str())
             );
+
+            let pin_id = format!("summon-pin-{n}");
+            assert_eq!(UiAction::from_id(&pin_id), Some(UiAction::SummonPin(n)));
+            assert_eq!(UiAction::SummonPin(n).id().as_deref(), Some(pin_id.as_str()));
         }
         assert_eq!(
             UiAction::from_id("summon-workspace-3"),
@@ -1213,6 +1227,8 @@ mod tests {
         assert_eq!(UiAction::from_id("summon-worktree-0"), None);
         assert_eq!(UiAction::from_id("summon-worktree-10"), None);
         assert_eq!(UiAction::from_id("summon-project-x"), None);
+        assert_eq!(UiAction::from_id("summon-pin-0"), None);
+        assert_eq!(UiAction::from_id("summon-pin-10"), None);
         assert_eq!(UiAction::SummonWorktree(1).tui_id(), None);
         assert_eq!(super::tui::implemented().len(), 136);
     }

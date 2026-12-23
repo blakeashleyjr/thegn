@@ -1027,6 +1027,23 @@ impl App {
         self.dispatch(UiAction::GoProject(root), fx);
     }
 
+    /// Focus the pin at 1-based slot `n` in the shared pin strip; out of range is a no-op.
+    pub(super) fn summon_pin(&mut self, n: u8, fx: &mut Vec<Effect>) {
+        let Some(id) = n
+            .checked_sub(1)
+            .and_then(|i| self.session.pin_strip().panes.get(i as usize).copied())
+        else {
+            return;
+        };
+        if !self.session.model().pin_strip_visible
+            && let Some(out) = self.run_op(SessionOp::TogglePinStrip)
+        {
+            self.finish(out, fx);
+        }
+        self.session.pin_strip_mut().select(id);
+        self.focus_pin(id, fx);
+    }
+
     /// The first worktree of the next (or previous) project, wrapping.
     pub(super) fn step_project(&mut self, forward: bool, fx: &mut Vec<Effect>) {
         let mut projects: Vec<(String, String)> = Vec::new();

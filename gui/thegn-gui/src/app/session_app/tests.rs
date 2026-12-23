@@ -596,6 +596,35 @@ fn summon_project_goes_to_the_nth_project() {
 }
 
 #[test]
+fn summon_pin_focuses_the_first_pin_in_pin_strip_order() {
+    let mut a = app();
+    act(&mut a, UiAction::NewSession);
+    act(&mut a, UiAction::PinFocused);
+    let first = a.session_pin_strip().panes[0];
+    act(&mut a, UiAction::NewSession);
+    act(&mut a, UiAction::PinFocused);
+
+    act(&mut a, UiAction::SummonPin(1));
+
+    assert_eq!(a.input_target_id(), Some(first));
+    assert_eq!(a.session_pin_strip().selected, Some(first));
+}
+
+#[test]
+fn composite_dispatches_actions_in_order() {
+    let mut a = app();
+    let effects = act(
+        &mut a,
+        UiAction::Composite(vec![UiAction::CycleLatency, UiAction::ToggleRecorder]),
+    );
+
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::CycleLatency, Effect::ToggleRecorder]
+    ));
+}
+
+#[test]
 fn stepping_to_a_worktree_with_tabs_shows_them() {
     let mut a = app();
     act(&mut a, UiAction::AttachSession("logs-55e0".into()));
