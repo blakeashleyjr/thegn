@@ -808,6 +808,8 @@ fn clipboard_defaults_are_on_with_a_10mib_cap() {
         "copied text stays out of the DB by default"
     );
     assert!(!c.allow_pane_writes, "pane clipboard writes are opt-in");
+    assert!(c.copy_on_select, "a mouse selection copies by default");
+    assert!(c.word_separators.contains(' '));
 }
 
 #[test]
@@ -821,6 +823,10 @@ fn parses_clipboard_table() {
     assert_eq!(cfg.clipboard.remote_dir, "/srv/drop");
     assert_eq!(cfg.clipboard.keep_hours, 6);
     assert!(cfg.clipboard.allow_pane_writes);
+    let mouse: Config =
+        toml::from_str("[clipboard]\ncopy_on_select = false\nword_separators = \" /\"\n").unwrap();
+    assert!(!mouse.clipboard.copy_on_select);
+    assert_eq!(mouse.clipboard.word_separators, " /");
     let on: Config = toml::from_str("[clipboard]\npersist_registers = true\n").unwrap();
     assert!(on.clipboard.persist_registers);
 }
@@ -4923,6 +4929,22 @@ fn merge_queue_overlay_applies_present_fields_and_inherits_absent_ones() {
     assert_eq!(base.gate_command, "pnpm test", "present wins");
     assert_eq!(base.target_branch, "ba/rearch");
     assert!(base.auto_land, "absent inherits");
+}
+
+#[test]
+fn merge_queue_overlay_sets_strip_paths_and_inherits_the_default() {
+    let mut base = MergeQueueConfig::default();
+    let default_paths = base.strip_paths.clone();
+    let overlay: MergeQueueOverlay = toml::from_str("strip_paths = []").unwrap();
+    overlay.apply(&mut base);
+    assert!(
+        base.strip_paths.is_empty(),
+        "an explicit empty list disables stripping"
+    );
+
+    let mut inherited = MergeQueueConfig::default();
+    MergeQueueOverlay::default().apply(&mut inherited);
+    assert_eq!(inherited.strip_paths, default_paths, "absent inherits default");
 }
 
 /// `require_enqueue` decides whether a fold can land a branch nobody nominated,

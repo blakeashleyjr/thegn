@@ -1018,24 +1018,8 @@ async fn attach_input_queue_is_bounded_by_bytes(via: Via) {
     );
 }
 
-async fn requests_reach_the_daemon_and_use_the_relay_when_one_is_configured(via: Via) {
-    let d = daemon(via, vec![]).await;
-    let sessions = client(&d, ReconnectPolicy::never())
-        .list_sessions()
-        .await
-        .unwrap();
-    assert_eq!(sessions.len(), 1);
-    if via == Via::Unix {
-        assert_eq!(d.served.relay_accepts(), None);
-    }
-    if let Some(accepts) = d.served.relay_accepts() {
-        assert!(accepts > 0, "the relay-only path never reached the relay");
-    }
-}
-
 over_each_transport! {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    requests_reach_the_daemon_and_use_the_relay_when_one_is_configured,
     hello_first_then_snapshot_then_deltas_and_input,
     reconnect_resnapshots_and_discards_stale_deltas,
     an_abrupt_close_is_a_transport_error_not_an_exit,

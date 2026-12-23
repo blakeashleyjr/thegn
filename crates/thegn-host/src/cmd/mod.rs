@@ -91,6 +91,7 @@ pub mod scrub;
 pub mod search;
 pub mod secret;
 pub mod session;
+pub(crate) mod secret_audit;
 pub mod session_brief;
 pub mod session_fork;
 pub mod session_move;

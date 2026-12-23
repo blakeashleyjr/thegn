@@ -1504,8 +1504,25 @@ impl VercelProvider {
             Err(error) if error_status(&error) == Some(409) => {
                 // The name already exists (perhaps ours from an earlier
                 // attempt, perhaps another host's): never delete it, and
-                // keep the intent so the reaper can reconcile it.
-                return Err(error.context("vercel: a sandbox with this name already exists"));
+                // keep the intent so the reaper can reconcile it. Our own
+                // tagged sandbox (an earlier POST landed before a retry)
+                // is adopted instead.
+                match self
+                    .adopt_conflicting(&name, &controller, &owner, &reserved_intent, &plan.egress)
+                    .await
+                {
+                    Ok(Some(view)) => view,
+                    Ok(None) => {
+                        return Err(
+                            error.context("vercel: a sandbox with this name already exists")
+                        );
+                    }
+                    Err(adopt_error) => {
+                        return Err(adopt_error.context(
+                            "vercel: a sandbox with this name already exists and could not be adopted",
+                        ));
+                    }
+                }
             }
             Err(error) if definite_create_rejection(&error) => {
                 self.retire_record(Some(&reserved_intent)).await;
@@ -1561,6 +1578,52 @@ impl VercelProvider {
                 "--".into(),
             ]),
         })
+    }
+
+    /// A create answered 409 (the name exists; often our own earlier POST that
+    /// landed before a transient failure made `send` retry). `Some(view)` only
+    /// when the sandbox carries this controller's (and owner's) tag and the
+    /// ledger still holds exactly the `creating` intent this call reserved.
+    /// The env's egress is re-applied, because the sandbox may predate a config
+    /// change. `None` keeps the refusal.
+    async fn adopt_conflicting(
+        &self,
+        name: &str,
+        controller: &str,
+        owner: &str,
+        intent: &registry::VpsRecord,
+        egress: &[String],
+    ) -> Result<Option<SandboxView>> {
+        let Some(view) = self.api().get(name, false).await? else {
+            return Ok(None);
+        };
+        if view.name != name
+            || !is_ours(&view, controller)
+            || !policy::tags_prove_ours(&view.tags, controller, owner)
+        {
+            return Ok(None);
+        }
+        let dir = self.ledger_dir();
+        let read_name = name.to_string();
+        let current = tokio::task::spawn_blocking(move || registry::read_at(&dir, &read_name))
+            .await
+            .context("vercel: ledger worker failed")?;
+        let ours = current.is_some_and(|r| {
+            r.state == "creating"
+                && r.provider == LEDGER_PROVIDER
+                && r.owner == intent.owner
+                && r.account == intent.account
+                && r.created_at == intent.created_at
+        });
+        if !ours {
+            return Ok(None);
+        }
+        self.api()
+            .set_network_policy(name, &api::network_policy_body(egress))
+            .await
+            .context("vercel: applying the egress policy to the adopted sandbox failed")?;
+        tracing::info!(sandbox = %name, "vercel: create answered 409 for our own sandbox; adopting it");
+        Ok(Some(view))
     }
 
     /// After a create POST that may have taken effect: best-effort delete,
