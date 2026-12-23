@@ -7,22 +7,26 @@ image="thegn-server:$version"
 container="thegn-server-smoke-$$"
 failure_container="thegn-server-failure-$$"
 fresh_container="thegn-server-fresh-volume-$$"
+owned_container="thegn-server-owned-volume-$$"
 data="$(mktemp -d)"
 fresh_data="$(mktemp -d)"
+owned_data="$(mktemp -d)"
 logs="$(mktemp)"
 image_loaded=false
 
 cleanup() {
-  podman rm -f "$container" "$failure_container" "$fresh_container" >/dev/null 2>&1 || true
+  podman rm -f "$container" "$failure_container" "$fresh_container" \
+    "$owned_container" >/dev/null 2>&1 || true
   if [ "$image_loaded" = true ]; then
     podman run --rm --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 \
       --entrypoint /bin/sh --mount "type=bind,src=$data,dst=/data" "$image" \
       -c 'chmod 0777 /data; for path in /data/* /data/.[!.]* /data/..?*; do [ -e "$path" ] || [ -L "$path" ] || continue; rm -rf -- "$path"; done'
   fi
-  # The entrypoint chowns this one to a subuid, which only the user namespace
-  # can remove.
+  # The fixtures are changed to container ownership, which only the user
+  # namespace can remove.
   podman unshare rm -rf -- "$fresh_data" >/dev/null 2>&1 || true
-  rm -rf -- "$data" "$fresh_data" "$logs"
+  podman unshare rm -rf -- "$owned_data" >/dev/null 2>&1 || true
+  rm -rf -- "$data" "$fresh_data" "$owned_data" "$logs"
 }
 trap cleanup EXIT
 
@@ -123,12 +127,13 @@ status="$(podman wait "$container")"
   exit 1
 }
 
-# A fresh volume (Fly formats it root:root 0755) hides the image's /data chown.
-# Without keep-id the host user is container root, so this mount is root-owned
-# inside the container and the entrypoint must hand it to uid 1000.
+# Model a root-owned fresh volume. Fly's exact initial ownership and mode are
+# not verified by this local fixture. Without keep-id, the host user is
+# container root, so the entrypoint must hand this mount to uid 1000.
 chmod 0755 "$fresh_data"
 podman unshare chown 0:0 "$fresh_data"
 podman run --detach --name "$fresh_container" \
+  --userns=host \
   --mount "type=bind,src=$fresh_data,dst=/data" "$image" --bind 127.0.0.1:0 >/dev/null
 wait_ready "$fresh_container"
 podman exec "$fresh_container" /bin/sh -c '
@@ -143,6 +148,29 @@ podman exec "$fresh_container" /bin/sh -c '
   exit 1
 }
 podman stop --time 10 "$fresh_container" >/dev/null
+
+# An already-owned volume with a different group must keep its group and mode.
+# The server owner still has write access through the existing mode.
+chmod 0750 "$owned_data"
+podman run --rm --userns=keep-id:uid=1000,gid=1000 \
+  --entrypoint /bin/sh --mount "type=bind,src=$owned_data,dst=/data" "$image" \
+  -c 'chown 1000:1001 /data'
+podman run --detach --name "$owned_container" \
+  --userns=keep-id:uid=1000,gid=1000 \
+  --mount "type=bind,src=$owned_data,dst=/data" "$image" --bind 127.0.0.1:0 >/dev/null
+wait_ready "$owned_container"
+podman exec "$owned_container" /bin/sh -c '
+  set -eu
+  [ "$(stat -c %u /data)" = 1000 ]
+  [ "$(stat -c %g /data)" = 1001 ]
+  [ "$(stat -c %a /data)" = 750 ]
+  [ -e /data/thegn ]
+' || {
+  cat "$logs" >&2
+  echo "server image changed the group or mode of an already-owned /data" >&2
+  exit 1
+}
+podman stop --time 10 "$owned_container" >/dev/null
 
 # A bad serve option reaches the supervised server command and must retain its
 # non-zero CLI exit status through tini and the entrypoint.
