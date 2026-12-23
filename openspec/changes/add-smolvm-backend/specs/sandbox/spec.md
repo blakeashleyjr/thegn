@@ -42,3 +42,32 @@ is provided.
 - **AND** an integrity mode that depends on pinned git metadata refuses that
   backend unless an equivalent integrity boundary has been verified for that
   backend under B23 and O23
+
+### Requirement: Sealed refuses guest-kernel backends without a read-only root
+
+A guest-kernel VM boundary MUST NOT count as the `read-only-root` integrity
+control by construction (owner decision O23: refuse). A backend has
+`read-only-root` only when its manifest lists it and live evidence shows a
+read-only or discard root filesystem. The `sealed` profile MUST refuse any
+backend without it, naming the backend and the missing control. Admitting the
+guest-kernel boundary instead requires a B23 amendment.
+
+#### Scenario: smolvm without a verified read-only or discard rootfs
+
+- **WHEN** a pane resolves to the `sealed` profile on smolvm
+- **AND** smolvm's manifest records `read_only_root = "unsupported"` or the
+  rootfs check is unverified
+- **THEN** sealed admission refuses smolvm and names the missing
+  `read-only-root` control
+- **AND** it does not fall back to treating the guest-kernel boundary as a
+  read-only root, because writes to a writable guest root can persist across
+  panes of the same instance
+
+#### Scenario: The spike finds a read-only or discard rootfs option
+
+- **WHEN** live verification records a passing read-only or discard rootfs
+  check for smolvm and the shipped `create` template applies that option
+- **THEN** smolvm's manifest may list `read-only-root` among its integrity
+  controls
+- **AND** sealed admission evaluates smolvm like any other backend that claims
+  the control
