@@ -31,6 +31,10 @@ const REMOTE_CLEANUP_DEADLINE: Duration = Duration::from_secs(10);
 const GIT_PATH_READ_LIMIT: usize = 8 * 1024 * 1024;
 /// Bound conditional git-path rewrites to the same wait used by svc mutations.
 const GIT_PATH_LOCK_WAIT: Duration = Duration::from_secs(120);
+/// Grace period for a refusing git-path writer to exit after closing stdin.
+const GIT_PATH_WRITER_EOF_GRACE: Duration = Duration::from_secs(1);
+/// Poll interval while waiting out that grace period.
+const GIT_PATH_WRITER_POLL: Duration = Duration::from_millis(10);
 static GIT_PATH_WRITE_NONCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1192,21 +1196,7 @@ impl GitLoc {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         let mut child = cmd.spawn()?;
-        let write_result = match child.stdin.take() {
-            Some(mut sink) => std::io::Write::write_all(&mut sink, bytes),
-            None => Err(std::io::Error::other("git path writer has no stdin pipe")),
-        };
-        if let Err(error) = write_result {
-            reap_child(&mut child);
-            return Err(error);
-        }
-        let st = match child.wait() {
-            Ok(status) => status,
-            Err(error) => {
-                reap_child(&mut child);
-                return Err(error);
-            }
-        };
+        let st = feed_stdin_and_wait(&mut child, &[bytes])?;
         if st.success() {
             Ok(())
         } else {
@@ -1237,21 +1227,7 @@ impl GitLoc {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         let mut child = cmd.spawn()?;
-        let write_result = match child.stdin.take() {
-            Some(mut sink) => std::io::Write::write_all(&mut sink, bytes),
-            None => Err(std::io::Error::other("git path writer has no stdin pipe")),
-        };
-        if let Err(error) = write_result {
-            reap_child(&mut child);
-            return Err(error);
-        }
-        let status = match child.wait() {
-            Ok(status) => status,
-            Err(error) => {
-                reap_child(&mut child);
-                return Err(error);
-            }
-        };
+        let status = feed_stdin_and_wait(&mut child, &[bytes])?;
         if status.success() {
             Ok(())
         } else if status.code() == Some(73) {
@@ -1353,27 +1329,7 @@ impl GitLoc {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         let mut child = cmd.spawn()?;
-        let write_result = match child.stdin.take() {
-            Some(mut sink) => {
-                let mut result = std::io::Write::write_all(&mut sink, expected);
-                if result.is_ok() {
-                    result = std::io::Write::write_all(&mut sink, bytes);
-                }
-                result
-            }
-            None => Err(std::io::Error::other("git path writer has no stdin pipe")),
-        };
-        if let Err(error) = write_result {
-            reap_child(&mut child);
-            return Err(error);
-        }
-        let status = match child.wait() {
-            Ok(status) => status,
-            Err(error) => {
-                reap_child(&mut child);
-                return Err(error);
-            }
-        };
+        let status = feed_stdin_and_wait(&mut child, &[expected, bytes])?;
         if status.success() {
             Ok(())
         } else if status.code() == Some(42) {
@@ -1532,7 +1488,7 @@ impl GitLoc {
                         .iter()
                         .skip(command_index + 1)
                         .take_while(|arg| **arg != "--")
-                        .any(|arg| *arg == "--cached");
+                        .any(|arg| matches!(*arg, "--cached" | "--staged"));
                 let policy = if command == "status" {
                     Some("--ignore-submodules=dirty")
                 } else if cached_diff {
@@ -1912,6 +1868,71 @@ fn read_tagged_bounded(
             stderr: Vec::new(),
         },
     )
+}
+
+/// Write `chunks` to a git-path writer's stdin, close it, and wait for the
+/// writer to exit.
+///
+/// The writer scripts refuse before reading stdin (an existing entry, a held
+/// or missing lock, a symlink target): they exit with a status code the
+/// caller maps to a precise error. A payload larger than the pipe buffer then
+/// fails the write with `BrokenPipe`, so the exit status, not the pipe error,
+/// is the answer; a writer that closed stdin yet exited successfully cannot
+/// have stored the payload, so the pipe error stands. The wait for that exit
+/// is bounded: a writer that stalls after closing stdin is killed and reaped
+/// rather than holding the caller forever.
+fn feed_stdin_and_wait(
+    child: &mut std::process::Child,
+    chunks: &[&[u8]],
+) -> std::io::Result<std::process::ExitStatus> {
+    let write_result = match child.stdin.take() {
+        Some(mut sink) => chunks
+            .iter()
+            .try_for_each(|chunk| std::io::Write::write_all(&mut sink, chunk)),
+        None => Err(std::io::Error::other("git path writer has no stdin pipe")),
+    };
+    match write_result {
+        Ok(()) => match child.wait() {
+            Ok(status) => Ok(status),
+            Err(error) => {
+                reap_child(child);
+                Err(error)
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+            wait_for_writer_after_broken_pipe(child, error)
+        }
+        Err(error) => {
+            reap_child(child);
+            Err(error)
+        }
+    }
+}
+
+/// Wait out a short grace period for a writer whose stdin closed to report its
+/// refusal status, then kill and reap it if it is still alive. The broken-pipe
+/// error is returned when the writer never exits, or exits successfully after
+/// closing stdin without storing the payload.
+fn wait_for_writer_after_broken_pipe(
+    child: &mut std::process::Child,
+    pipe_error: std::io::Error,
+) -> std::io::Result<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + GIT_PATH_WRITER_EOF_GRACE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Err(pipe_error),
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                reap_child(child);
+                return Err(pipe_error);
+            }
+            Ok(None) => std::thread::sleep(GIT_PATH_WRITER_POLL),
+            Err(error) => {
+                reap_child(child);
+                return Err(error);
+            }
+        }
+    }
 }
 
 fn reap_child(child: &mut std::process::Child) {
@@ -2384,6 +2405,32 @@ mod tests {
     }
 
     #[test]
+    fn provider_conditional_write_reports_the_held_lock_for_a_payload_over_the_pipe_buffer() {
+        if !flock_available() {
+            return;
+        }
+        let (dir, loc) = provider_repo();
+        let gitdir = dir.path().join(".git");
+        let target = gitdir.join("cas-target-large");
+        let expected = vec![b'o'; 512 * 1024];
+        std::fs::write(&target, &expected).unwrap();
+        let replacement = vec![b'n'; 512 * 1024];
+        let held = util::try_lock_git_mutations(dir.path()).unwrap();
+        let error = loc
+            .write_git_path_if_unchanged_within(
+                "cas-target-large",
+                &expected,
+                &replacement,
+                Duration::from_secs(1),
+            )
+            .expect_err("provider CAS must refuse under the held mutation lock");
+        assert!(error.to_string().contains("git-mutation lock"), "{error}");
+        assert_eq!(std::fs::read(&target).unwrap(), expected);
+        assert_no_cas_write_temps(&gitdir);
+        drop(held);
+    }
+
+    #[test]
     fn local_conditional_write_waits_for_git_mutation_lock() {
         let (dir, _) = provider_repo();
         let gitdir = dir.path().join(".git");
@@ -2605,6 +2652,51 @@ mod tests {
                 .is_err()
         );
         assert_eq!(std::fs::read(target).unwrap(), b"planted");
+    }
+
+    #[test]
+    fn exclusive_git_path_write_reports_an_existing_entry_for_a_payload_over_the_pipe_buffer() {
+        // The writer refuses before reading stdin; a payload larger than the
+        // pipe buffer then fails with EPIPE, which must not mask the refusal
+        // status the API maps to AlreadyExists.
+        let (dir, loc) = provider_repo();
+        let target = dir.path().join(".git/existing-exclusive-large");
+        std::fs::write(&target, b"planted").unwrap();
+        let payload = vec![b'x'; 1024 * 1024];
+
+        let error = loc
+            .write_git_path_new("existing-exclusive-large", &payload)
+            .expect_err("an existing entry must be refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists, "{error}");
+        assert_eq!(std::fs::read(target).unwrap(), b"planted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_pipe_wait_is_bounded_and_reaps_a_lingering_writer() {
+        use std::process::Stdio;
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "exec 0<&-; exec sleep 30"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().unwrap();
+        let payload = vec![b'x'; 1024 * 1024];
+
+        let started = std::time::Instant::now();
+        let error = feed_stdin_and_wait(&mut child, &[payload.as_slice()])
+            .expect_err("a writer that lingers after closing stdin must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "broken-pipe wait exceeded its bounded grace: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "the lingering writer must be killed and reaped"
+        );
     }
 
     #[test]
@@ -3482,6 +3574,35 @@ mod tests {
             missing.git_text(&["remote"]),
             Err(crate::git_run::GitTextError::Failed(_))
         ));
+    }
+
+    #[test]
+    fn git_text_staged_diff_keeps_submodule_changes_like_cached() {
+        // `--staged` is git's synonym for `--cached`; both must skip the
+        // `--ignore-submodules=all` guard, or a staged gitlink change vanishes.
+        let dir = tempfile::tempdir().unwrap();
+        init_gitloc_fixture(dir.path());
+        assert!(
+            util::git_cmd(dir.path())
+                .args([
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    "160000,1111111111111111111111111111111111111111,sub",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let loc = GitLoc::Local(dir.path().to_path_buf());
+        assert_eq!(
+            loc.git_text(&["diff", "--cached", "--name-only"]).unwrap(),
+            "sub"
+        );
+        assert_eq!(
+            loc.git_text(&["diff", "--staged", "--name-only"]).unwrap(),
+            "sub"
+        );
     }
 
     #[test]
