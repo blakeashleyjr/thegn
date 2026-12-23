@@ -1958,7 +1958,7 @@ fn attach_vpn_with<P: VpnProvider>(
     };
     if let Err(e) = provider.ready(rt, &sidecar, vpn.ready_timeout) {
         rollback_vpn(provider, rt, &sidecar, remove_sidecar);
-        return apply_vpn_error(spec, on_error, true, format!("vpn: {e}"));
+        return apply_vpn_error(spec, on_error, true, format!("vpn: {e:#}"));
     }
     // Userspace tunnels: point the inner process at the SOCKS/HTTP proxy.
     if let Some(proxy) = &attach.proxy {
