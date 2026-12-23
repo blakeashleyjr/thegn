@@ -7134,6 +7134,20 @@ impl Config {
         util::thegn_config_dir().join("config.toml")
     }
 
+    /// The shared workspace config (`<config home>/thegn/config.toml`), read by
+    /// every instance regardless of `THEGN_CONFIG_DIR`.
+    pub(crate) fn shared_path() -> PathBuf {
+        util::xdg_config_home().join("thegn").join("config.toml")
+    }
+
+    /// `<instance config dir>/overlay.toml`: the instance-only keys of a second
+    /// instance. `None` when this instance's config dir is the shared one (the
+    /// stable instance never layers an overlay).
+    pub(crate) fn instance_overlay_path() -> Option<PathBuf> {
+        let dir = util::thegn_config_dir();
+        (dir != util::xdg_config_home().join("thegn")).then(|| dir.join("overlay.toml"))
+    }
+
     fn known_cli_override_key(key: &str) -> Option<String> {
         let key = crate::config_compat::canonical_key(key);
         let config = serde_json::to_value(Self::default()).ok()?;
@@ -7169,7 +7183,18 @@ impl Config {
         path: Option<PathBuf>,
     ) -> Result<Self, String> {
         let _span = tracing::info_span!("config_load_layered").entered();
-        let file = path.unwrap_or_else(Self::path);
+        // A second instance (dev) that has an `overlay.toml` in its config dir
+        // reads the shared workspace config as its base and layers only its
+        // instance keys over it, so a key added to the shared file reaches it.
+        let instance_overlay = if path.is_none() {
+            Self::instance_overlay_path().filter(|p| p.is_file())
+        } else {
+            None
+        };
+        let file = match (&instance_overlay, path) {
+            (Some(_), _) => Self::shared_path(),
+            (None, path) => path.unwrap_or_else(Self::path),
+        };
         // Only a *missing* file falls back to empty. An existing but unreadable
         // file (EACCES/EIO/invalid-UTF-8) must NOT masquerade as absent — return
         // Err so load_layered's warn-and-default path fires instead of silently
@@ -7223,6 +7248,21 @@ impl Config {
                 }
             }
         });
+
+        // Instance overlay: the instance keys (ports, worktrees_dir, ...) win
+        // over the shared base. An unreadable overlay warns and is skipped.
+        if let Some(ofile) = &instance_overlay {
+            match read_tolerant_config_source(ofile) {
+                Ok(Some(os)) => {
+                    let _overlay_source = crate::config_diagnostics::source(ofile, &os);
+                    if let Err(e) = Self::apply_toml_overlay(&mut cfg, &os) {
+                        config_warn(&format!("instance overlay {}: {e}", ofile.display()));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => config_warn(&format!("instance overlay {}: {e}", ofile.display())),
+            }
+        }
 
         // Profile overlay (H): a named profile's own `config.toml` (a full
         // Config-shaped overlay) merges over the shared base, from the REAL

@@ -1557,7 +1557,7 @@ start-dev name="dev": build
       "THEGN_CHANNEL=dev" \
       "{{bin}}"
 
-# Start the DEV instance with the DEBUG build (`just live` uses a release build). The first launch seeds ~/.config/thegn-dev from the stable config (ports shifted, secrets not copied). See `thegn help two-instances`.
+# Start the DEV instance with the DEBUG build (`just live` uses a release build). The first launch writes ~/.config/thegn-dev/overlay.toml (dev ports only) over the shared stable config. See `thegn help two-instances`.
 devel: build
     exec env THEGN_DEVEL_BIN="{{bin}}" "$PWD/scripts/devel-launch.sh"
 

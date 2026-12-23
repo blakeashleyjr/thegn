@@ -2748,6 +2748,40 @@ fn path_is_under_xdg_config() {
 }
 
 #[test]
+fn instance_overlay_layers_over_shared_config() {
+    struct NoEnv;
+    impl EnvSource for NoEnv {
+        fn get(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+    let root = tmpdir("instance-overlay");
+    let xdg = root.join("xdg");
+    let dev = root.join("dev");
+    std::fs::create_dir_all(xdg.join("thegn")).expect("shared dir");
+    std::fs::create_dir_all(&dev).expect("dev dir");
+    std::fs::write(
+        xdg.join("thegn").join("config.toml"),
+        "[serve]\nbind = \"127.0.0.1:5380\"\n[update]\ncheck = false\n",
+    )
+    .expect("shared config");
+    std::fs::write(dev.join("overlay.toml"), "[serve]\nbind = \"127.0.0.1:5381\"\n")
+        .expect("overlay");
+    let xdg_str = xdg.to_str().expect("UTF-8").to_string();
+    let dev_str = dev.to_str().expect("UTF-8").to_string();
+    let _env = crate::testenv::EnvGuard::set(&[
+        ("XDG_CONFIG_HOME", xdg_str.as_str()),
+        (util::THEGN_CONFIG_DIR_ENV, dev_str.as_str()),
+    ]);
+    let cfg = Config::try_load_layered(&NoEnv, &[], None).unwrap();
+    // The shared key reaches the instance without a copy; the overlay key wins.
+    assert_eq!(cfg.update.check, Some(false));
+    assert_eq!(cfg.serve.bind, "127.0.0.1:5381");
+    // best-effort: test cleanup: scratch removal must never fail the test
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn repo_sandbox_expands_mount_tildes() {
     let mut cfg = Config::default();
     // A configured tilde

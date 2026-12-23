@@ -56,7 +56,20 @@ fn secrets_lock_wait() -> std::time::Duration {
 }
 
 /// The keyring "service" all thegn secrets live under.
-const KEYRING_SERVICE: &str = "thegn";
+///
+/// The dev channel (`THEGN_CHANNEL=dev`) uses its own service, so dev secret
+/// writes never touch the stable instance's keyring entries.
+fn keyring_service() -> &'static str {
+    keyring_service_for(std::env::var("THEGN_CHANNEL").ok().as_deref())
+}
+
+fn keyring_service_for(channel: Option<&str>) -> &'static str {
+    if channel.is_some_and(|c| c.trim().eq_ignore_ascii_case("dev")) {
+        "thegn-dev"
+    } else {
+        "thegn"
+    }
+}
 
 /// Resolve a [`SecretRef`](self) string to a token value, with the historic
 /// bare-as-env-name semantics of the provider `api_key_env` family. `None` when
@@ -1185,7 +1198,7 @@ fn probe_keyring_bounded() -> bool {
 /// Always call it through `probe_keyring_bounded`.
 fn probe_keyring() -> bool {
     let probe = "__thegn_keyring_probe__";
-    match keyring::Entry::new(KEYRING_SERVICE, probe) {
+    match keyring::Entry::new(keyring_service(), probe) {
         Ok(e) => {
             let ok = e.set_password("1").is_ok();
             if ok {
@@ -1475,7 +1488,8 @@ fn keyring_get(account: &str) -> Result<Option<String>, KeyringReadError> {
     let account = account.to_string();
     match run_keyring_op_with_timeout("get", KEYRING_PROBE_TIMEOUT, move || {
         keyring_read_outcome(
-            keyring::Entry::new(KEYRING_SERVICE, &account).and_then(|entry| entry.get_password()),
+            keyring::Entry::new(keyring_service(), &account)
+                .and_then(|entry| entry.get_password()),
         )
     }) {
         KeyringOutcome::Completed(value) => value,
@@ -1537,7 +1551,7 @@ fn keyring_set(account: &str, token: &str, hold: Option<KeyringHold>) -> Keyring
         KEYRING_PROBE_TIMEOUT,
         hold,
         move || {
-            keyring::Entry::new(KEYRING_SERVICE, &account)
+            keyring::Entry::new(keyring_service(), &account)
                 .and_then(|entry| entry.set_password(&token))
                 .map_err(keyring_write_error)
         },
@@ -1552,7 +1566,7 @@ fn keyring_del(account: &str, hold: Option<KeyringHold>) -> KeyringMutation {
         "delete",
         KEYRING_PROBE_TIMEOUT,
         hold,
-        move || match keyring::Entry::new(KEYRING_SERVICE, &account)
+        move || match keyring::Entry::new(keyring_service(), &account)
             .and_then(|entry| entry.delete_credential())
         {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
@@ -5031,5 +5045,13 @@ mod tests {
         };
         assert!(error.message().contains("accessible to other users"));
         assert!(!error.message().contains(VALUE));
+    }
+
+    #[test]
+    fn dev_channel_uses_its_own_keyring_service() {
+        assert_eq!(keyring_service_for(Some("dev")), "thegn-dev");
+        assert_eq!(keyring_service_for(Some(" DEV ")), "thegn-dev");
+        assert_eq!(keyring_service_for(Some("stable")), "thegn");
+        assert_eq!(keyring_service_for(None), "thegn");
     }
 }
