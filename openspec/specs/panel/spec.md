@@ -705,9 +705,14 @@ confirmation and dispatch the same selected or all-unresolved feedback through
 the existing off-loop `PrReview` runner and sandbox/isolation-floor policy. With
 no target, or on a fail-closed isolation-floor miss, the action SHALL report why
 and do nothing. Remote text entering a PTY SHALL have terminal controls stripped
-and embedded 7-bit or 8-bit bracketed-paste terminators neutralized.
-Review metadata such as paths SHALL use the shared single-line terminal text
-policy; ordinary line breaks in framed comment and diff bodies SHALL remain
+and embedded 7-bit or 8-bit bracketed-paste terminators neutralized. Text from
+comments, submitted reviews, and diff hunks, whether sent to a live pane or a
+headless agent, SHALL have shared `is_format` format controls removed, with
+U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR visibly replaced by U+FFFD
+rather than silently dropped. Sanitization SHALL run before data-frame tag
+defanging so no invisible format control can hide a frame tag from the defang
+scan. Review metadata such as paths SHALL use the shared single-line terminal
+text policy; ordinary line breaks in framed comment and diff bodies SHALL remain
 readable. Feedback SHALL be bounded to 32 KiB of UTF-8 bytes, report both
 aggregate and per-field clipping with a truncation marker, and close any open
 data frames before that marker.
@@ -731,6 +736,15 @@ data frames before that marker.
 
 - **WHEN** a comment contains terminal controls or an embedded bracketed-paste terminator
 - **THEN** the controls are stripped and the marker is neutralized before one non-submitting paste is written
+
+#### Scenario: Invisible format controls are stripped from hostile feedback
+
+- **WHEN** a comment, submitted-review, or diff-hunk body contains Unicode tag
+  characters, bidi overrides, zero-width characters, or U+2028/U+2029, including
+  a frame tag split by an invisible character
+- **THEN** the shared `is_format` controls are removed, U+2028/U+2029 are
+  replaced visibly with U+FFFD, and data-frame tags are defanged after
+  sanitization so the emitted frames stay balanced
 
 #### Scenario: Review feedback is clipped safely
 
