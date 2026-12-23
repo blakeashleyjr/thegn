@@ -220,4 +220,22 @@ for probe in "$old_format" "$failed_probe"; do
     fail "smoke omitted unreadable revision diagnostic: $(cat "$TMP/smoke-probe.out")"
 done
 
+# THE-4309: gate recipes reuse the workspace test build (no `-p` feature
+# re-resolve), and every nextest filter is guarded against matching nothing.
+for recipe in ratchets-all contract-ratchets; do
+  body="$(cd "$ROOT" && just --show "$recipe")"
+  while IFS= read -r line; do
+    [[ $line == *"cargo nextest"* || $line == *"cargo test"* ]] || continue
+    [[ $line == *" -p "* ]] && fail "$recipe uses -p: $line"
+    [[ $line == *"--no-tests=fail"* ]] || fail "$recipe nextest line lacks --no-tests=fail: $line"
+  done <<<"$body"
+done
+n="$(cd "$ROOT" && just --show ratchets-all | grep -c 'cargo nextest run' || true)"
+[[ $n -eq 1 ]] || fail "ratchets-all must run exactly one nextest invocation (got $n)"
+ci_header="$(cd "$ROOT" && just --show ci | grep -m1 '^ci:')"
+[[ $ci_header == *sandbox-e2e-db* ]] && fail "ci still depends on sandbox-e2e-db"
+# sandbox-e2e-db keeps `-p`: its only caller is a cold standalone CI job.
+(cd "$ROOT" && just --show sandbox-e2e-db) | grep -q -- '--no-tests=fail' ||
+  fail "sandbox-e2e-db lacks --no-tests=fail"
+
 echo "justfile-bin-test: PASS"

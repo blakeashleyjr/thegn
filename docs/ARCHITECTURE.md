@@ -594,7 +594,7 @@ probe (present / absent / unreachable) so an undecidable remote halts rather
 than silently degrading.
 
 **Gate:** `openspec/specs/sandbox` (59 requirements at `cbf36fe3a`),
-`just sandbox-e2e-db` in `just ci`.
+`just sandbox-e2e-db` (CI `sandbox-e2e` job; also covered by `just test`).
 
 Network: only `network = "none"` is enforced locally (reported offline);
 allow/block lists are advisory; no thegn egress datapath exists yet.

@@ -40,7 +40,7 @@ name: ci
 #
 # `just ci` locally = lint (fmt + guards + ratchets) deps-audit build
 # check-cross check-features check-msrv test doc-check openspec-validate
-# coverage smoke sandbox-e2e-db term-check nix-build — and
+# coverage smoke term-check nix-build — and
 # `just ci-local` adds e2e. Stages NOT in the routine gate:
 #  - security-e2e (GitHub-hosted only; required mode fails on missing prerequisites).
 #    Its second step runs the user-namespace suite registry

@@ -719,7 +719,9 @@ agent-metrics csv:
 # These generated/runtime ratchets deliberately name their owning capability on
 # failure. They are also selected by the full workspace test below, but keeping
 # this focused preflight explicit prevents a future test-layout change from
-# silently removing contract drift detection from the normal gate.
+# silently removing contract drift detection from the normal gate. The filters
+# are `--workspace` so they reuse the `just test` build: `-p` would resolve
+# different features and recompile core and its dependents.
 contract-ratchets:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -733,15 +735,15 @@ contract-ratchets:
       fi
     }
     run_gate "plugin API schema and accepted extension points" "plugin-api / align-plugin-v03-contract" \
-      cargo nextest run -p thegn-core -E 'binary(/plugin_api_wire/)'
+      cargo nextest run --workspace --no-tests=fail -E 'package(thegn-core) & binary(/plugin_api_wire/)'
     run_gate "control v1 generated schema" "control-plane / audit-remote-surface-map" \
-      cargo nextest run -p thegn-svc -E 'binary(/control_schema/)'
+      cargo nextest run --workspace --no-tests=fail -E 'package(thegn-svc) & binary(/control_schema/)'
     run_gate "cross-client surface-gap ledger" "capability-catalog / audit-remote-surface-map" \
-      cargo nextest run -p thegn-core -E 'test(ratchet_pins_surface_gaps)'
+      cargo nextest run --workspace --no-tests=fail -E 'package(thegn-proto) & test(ratchet_pins_surface_gaps)'
 
 # The full gate. `lint` now runs the treefmt fail-on-change check first, so the
 # formatting gate lives there (no separate `fmt-check` stage needed here).
-ci: lint deps-audit build check-cross check-features check-msrv test test-doc doc-check openspec-validate coverage smoke sandbox-e2e-db term-check nix-build
+ci: lint deps-audit build check-cross check-features check-msrv test test-doc doc-check openspec-validate coverage smoke term-check nix-build
     @echo "ci: all green"
 
 # The local superset: everything `ci` gates plus the muse e2e suite, which is
@@ -1128,14 +1130,10 @@ ratchets:
 # Rust-side platform/host-key/surface/completion/help checks and therefore
 # compiles their test targets. Keep the cheap source-only target suitable for
 # merge-fold inner loops; use this target when claiming all architecture
-# ratchets have passed.
+# ratchets have passed. One `--workspace` run, so it reuses the `just test`
+# build instead of re-resolving features per `-p` crate.
 ratchets-all: ratchets
-    cargo nextest run -p thegn-core -E 'test(/ratchet/)'
-    cargo nextest run -p thegn-svc -E 'test(/ratchet/)'
-    cargo nextest run -p thegn-host -E 'test(/ratchet/)'
-    cargo nextest run -p thegn-media -E 'test(/ratchet/)'
-    cargo nextest run -p thegn-metrics -E 'test(/ratchet/)'
-    cargo nextest run -p thegn-proc -E 'test(/ratchet/)'
+    cargo nextest run --workspace --no-tests=fail -E 'test(/ratchet/)'
 
 lint: ratchets perf-selftest check-wasm-test check-android-test
     @for t in treefmt shellcheck yamllint taplo; do command -v "$t" >/dev/null 2>&1 || { echo "lint: '$t' not found — run inside 'nix develop' (or 'direnv allow'); 'just doctor' for details"; exit 1; }; done
@@ -1475,9 +1473,11 @@ sandbox-e2e: build
     fi
 
 
-# DB audit trail — Tier 1, no podman; always runs in CI.
+# DB audit trail — Tier 1, no podman. Only the CI `sandbox-e2e` job calls this
+# (`just test` already runs these tests in the workspace suite), so `-p` is the
+# cheapest cold build here.
 sandbox-e2e-db:
-    cargo test -p thegn-core --lib -- db::tests::container_events
+    cargo nextest run -p thegn-core --lib --no-tests=fail -E 'test(/^db::tests::container_events/)'
 
 # Full podman-backed suite (Tier 2). Discovers podman and exits cleanly if absent.
 sandbox-e2e-full: build
