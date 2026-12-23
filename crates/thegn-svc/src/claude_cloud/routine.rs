@@ -377,9 +377,9 @@ mod tests {
                 reqwest::Url::parse(&endpoint).unwrap(),
                 FireLimits::DEFAULT,
             )
-                .await
-                .unwrap_err()
-                .starts_with("routine_not_authorized:")
+            .await
+            .unwrap_err()
+            .starts_with("routine_not_authorized:")
         );
         assert!(server.join().unwrap().starts_with("POST "));
 
@@ -392,9 +392,9 @@ mod tests {
                 reqwest::Url::parse(&endpoint).unwrap(),
                 FireLimits::DEFAULT,
             )
-                .await
-                .unwrap_err()
-                .contains("retry after 42")
+            .await
+            .unwrap_err()
+            .contains("retry after 42")
         );
         assert!(server.join().unwrap().starts_with("POST "));
     }
@@ -408,8 +408,7 @@ mod tests {
         );
         std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut buffer = [0; 4096];
-            stream.read(&mut buffer).unwrap();
+            read_request(&mut stream);
             std::thread::sleep(Duration::from_secs(3));
         });
         let opts = RoutineOpts {
@@ -443,7 +442,7 @@ mod tests {
             read_request(&mut stream);
             let header = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
             stream.write_all(header).unwrap_or(());
-            stream.write_all(&vec![b'a'; 4096]).unwrap_or(());
+            stream.write_all(&[b'a'; 4096]).unwrap_or(());
         });
         let opts = RoutineOpts {
             trigger_url: "https://api.anthropic.com/v1/claude_code/routines/trig_streamed/fire",
