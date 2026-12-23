@@ -1208,8 +1208,11 @@ impl IoRequest {
 /// literals keep their brackets (`[::1]`) and are never split on their colons.
 fn host_from_url(url: &str) -> String {
     let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    // A backslash ends the authority too: WHATWG URL parsers (the `url`
+    // crate, browsers) read `\` as `/` in http(s) URLs, so
+    // `http://evil.example\@good.example/` connects to `evil.example`.
     let authority = after_scheme
-        .split(['/', '?', '#'])
+        .split(['/', '\\', '?', '#'])
         .next()
         .unwrap_or(after_scheme);
     let host_port = authority
@@ -1248,7 +1251,9 @@ pub struct PluginRuntime {
     audit_evicted: u64,
     audit_expired: u64,
     generation: u64,
-    state: BTreeMap<String, (serde_json::Value, usize)>,
+    /// Keyed by `(plugin id, key)` rather than a joined string, so a plugin
+    /// id containing `:` can never alias another plugin's key.
+    state: BTreeMap<(String, String), (serde_json::Value, usize)>,
     state_bytes: usize,
     host_values: BTreeMap<String, serde_json::Value>,
     subscriptions: std::collections::HashSet<(PluginId, EventKind)>,
@@ -1696,7 +1701,7 @@ impl PluginRuntime {
         key: &str,
         val: serde_json::Value,
     ) -> Result<(), PluginApiError> {
-        let state_key = format!("{}:{key}", plugin.as_str());
+        let state_key = (plugin.as_str().to_string(), key.to_string());
         let cap = Capability::new("state", plugin.as_str());
         self.audit(plugin, cap, "state.set")?;
         if key.len() > MAX_STATE_KEY_BYTES {
@@ -1723,7 +1728,13 @@ impl PluginRuntime {
                 ));
             }
         };
-        let entry_bytes = state_key.len().saturating_add(value_bytes);
+        // Accounted as the former `"<plugin>:<key>"` string plus the value.
+        let entry_bytes = state_key
+            .0
+            .len()
+            .saturating_add(1)
+            .saturating_add(state_key.1.len())
+            .saturating_add(value_bytes);
         let old_bytes = self.state.get(&state_key).map_or(0, |(_, bytes)| *bytes);
         if old_bytes == 0 && self.state.len() >= MAX_STATE_KEYS {
             return Err(quota_error(
@@ -1762,7 +1773,7 @@ impl PluginRuntime {
         plugin: PluginId,
         key: &str,
     ) -> Result<Option<serde_json::Value>, PluginApiError> {
-        let state_key = format!("{}:{key}", plugin.as_str());
+        let state_key = (plugin.as_str().to_string(), key.to_string());
         let cap = Capability::new("state", plugin.as_str());
         self.audit(plugin, cap, "state.get")?;
         Ok(self.state.get(&state_key).map(|(value, _)| value.clone()))
@@ -4976,6 +4987,47 @@ timeout_secs = 5
         );
         assert_eq!(WORKTREE_SCANNED_EVENT, "thegn.worktree_scanned");
         assert_eq!(MAX_ROW_TTL_SECS, 86_400);
+    }
+
+    #[test]
+    fn state_keys_of_colon_bearing_plugin_ids_do_not_alias() {
+        // Plugin ids may contain `:`; a joined `"<plugin>:<key>"` slot let
+        // plugin `a:b` read and overwrite plugin `a`'s key `b:c`.
+        let mut runtime = PluginRuntime::new(NegotiatedManifest {
+            granted: [
+                Capability::new("state", "a"),
+                Capability::new("state", "a:b"),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        });
+        runtime
+            .state_set(PluginId::new("a"), "b:c", serde_json::json!("secret"))
+            .unwrap();
+        assert_eq!(runtime.state_get(PluginId::new("a:b"), "c").unwrap(), None);
+        runtime
+            .state_set(PluginId::new("a:b"), "c", serde_json::json!("clobber"))
+            .unwrap();
+        assert_eq!(
+            runtime.state_get(PluginId::new("a"), "b:c").unwrap(),
+            Some(serde_json::json!("secret"))
+        );
+    }
+
+    #[test]
+    fn io_capability_host_stops_at_a_backslash_like_whatwg_parsers() {
+        for (url, host) in [
+            ("http://evil.example\\@good.example/", "evil.example"),
+            ("https://evil.example\\good.example", "evil.example"),
+            ("http://u:p@evil.example:80\\x@good.example", "evil.example"),
+        ] {
+            assert_eq!(host_from_url(url), host, "{url}");
+            assert_eq!(
+                IoRequest::network("GET", url).required_capability(),
+                Capability::new("network", host)
+            );
+        }
     }
 
     #[test]
