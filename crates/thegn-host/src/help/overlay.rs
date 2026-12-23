@@ -216,6 +216,11 @@ impl HelpOverlay {
         &self.page
     }
 
+    #[cfg(test)]
+    pub(crate) fn registry_for_test(&self) -> &Arc<HelpRegistry> {
+        &self.reg
+    }
+
     pub fn anchor(&mut self) -> Option<HelpAnchor> {
         if let Some(OverlayTarget::Anchor(anchor)) = self.pending_target.as_ref() {
             return Some(*anchor);
