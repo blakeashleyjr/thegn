@@ -105,6 +105,34 @@ pub fn redact_json(v: &mut Value) {
     redact_json_at::<&str>(&[], v);
 }
 
+/// Redact the effective value and every layer in a config explanation.
+pub fn redact_config_origin(origin: &mut crate::config_resolve::KeyOrigin) {
+    redact_config_value(&origin.key, &mut origin.value);
+    for (_, value) in &mut origin.trace {
+        redact_config_value(&origin.key, value);
+    }
+}
+
+/// Redact a value using its dotted config path.
+pub fn redact_config_value(key: &str, value: &mut Value) {
+    let segments: Vec<&str> = key.split('.').collect();
+    let leaf = segments.last().copied().unwrap_or(key);
+    let sensitive_key = segments
+        .iter()
+        .find(|segment| is_sensitive(segment));
+    let wrapper_key = sensitive_key.copied().unwrap_or(leaf);
+    let mut wrapped = json!({ wrapper_key: std::mem::take(value) });
+    if sensitive_key.is_some() {
+        redact_json(&mut wrapped);
+    } else {
+        redact_json_at(&segments[..segments.len().saturating_sub(1)], &mut wrapped);
+    }
+    *value = wrapped
+        .get_mut(wrapper_key)
+        .map(Value::take)
+        .unwrap_or(Value::Null);
+}
+
 /// Redact a JSON subtree while carrying its path from the config root.
 pub fn redact_json_at<S: AsRef<str>>(prefix: &[S], v: &mut Value) {
     let mut path: Vec<String> = prefix

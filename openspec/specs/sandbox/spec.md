@@ -2861,6 +2861,9 @@ replace the trusted list.
 The system SHALL provide `thegn config explain <key>` reporting the effective
 value, the trust layer that set it, and — for `sandbox.*` keys with a repo path
 — the clamp trace (which requests were denied or are pending, and why).
+When a repository root is supplied, the explanation SHALL include the effective
+`[workspace.<slug>]` value and its `Workspace` trace entry, so CLI and MCP
+explanations report the same repository-specific value.
 The project/worktree Info popup and command palette SHALL expose the same
 read-only explanation for a supplied key in the active or explicitly selected
 repository. The display SHALL preserve the CLI's redaction for the effective
@@ -2870,7 +2873,9 @@ event loop, and a result MUST be discarded if its request or selected repository
 is no longer current. Untrusted repository overlay text and repository paths
 shown in the text trace SHALL be rendered single-line with terminal controls
 and line breaks neutralized. JSON explanations SHALL escape terminal-sensitive
-scalar characters while preserving formatting and the decoded values.
+scalar characters while preserving formatting and the decoded values. They
+SHALL retain the existing `cascade_value` field and expose the redacted resolver
+trace as `trace` entries with `layer` and `value` fields.
 
 #### Scenario: Explain shows why egress was clamped
 
