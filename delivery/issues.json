@@ -2751,6 +2751,13 @@
       ]
     },
     {
+      "issue": "THE-3963",
+      "project": "Spec & Tracker Reconciliation",
+      "changes": [
+        "add-policy-const-ratchet"
+      ]
+    },
+    {
       "issue": "THE-3895",
       "project": "Runtime Security & Host Architecture",
       "changes": [
@@ -2776,6 +2783,13 @@
       "project": "Client API & Remote Access",
       "changes": [
         "gui-client-iroh-transport"
+      ]
+    },
+    {
+      "issue": "THE-4033",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "select-installed-instance"
       ]
     },
     {

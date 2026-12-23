@@ -979,7 +979,7 @@ impl Placement {
                 let argv = self.probe_argv(bin);
                 // Bounded: a wedged control transport (ssh/provider exec that
                 // connects then black-holes) must NOT block resolution forever.
-                // On timeout/spawn-failure we get `None` ⇒ `Unreachable`, which the
+                // On timeout/spawn-failure we get a typed error ⇒ `Unreachable`, which the
                 // caller's retry + backend chain already handle. A clean exit maps
                 // back through `classify_probe` (nonzero ⇒ transport failure ⇒
                 // Unreachable; exit 0 ⇒ the stdout sentinel decides present/absent).
@@ -987,10 +987,10 @@ impl Placement {
                     &argv,
                     crate::sandbox::REMOTE_PROBE_TIMEOUT,
                 ) {
-                    Some((success, stdout)) => {
+                    Ok((success, stdout)) => {
                         classify_probe(Some(if success { 0 } else { 255 }), &stdout)
                     }
-                    None => RuntimeProbe::Unreachable,
+                    Err(_) => RuntimeProbe::Unreachable,
                 }
             }
         }
@@ -1130,15 +1130,23 @@ fn run_argv_bounded(argv: &[String], timeout: std::time::Duration) -> Result<(),
         other => {
             let success = other.exit_success();
             match other.into_stderr() {
-                Some((true, _)) => Ok(()),
-                Some((false, stderr)) => Err(format!(
-                    "`{shown}` failed: {}",
-                    lifecycle_stderr_display(&stderr)
-                )),
-                None if success == Some(true) => Ok(()),
-                None => Err(format!(
-                    "`{shown}` failed (its exit could not be read cleanly)"
-                )),
+                Ok((true, _)) => Ok(()),
+                Ok((false, stderr)) => {
+                    Err(format!("`{shown}` failed: {}", lifecycle_stderr_display(&stderr)))
+                }
+                Err(error)
+                    if success == Some(true)
+                        && matches!(
+                            &error,
+                            thegn_proc::ProcError::OutputLimit(thegn_proc::Which::Stderr)
+                        ) =>
+                {
+                    // Stderr is diagnostic only: preserve a successful side effect when
+                    // the bounded diagnostic capture alone filled. Pipe read and
+                    // supervision failures remain visible to the caller.
+                    Ok(())
+                }
+                Err(error) => Err(format!("`{shown}` failed: {error}")),
             }
         }
     }

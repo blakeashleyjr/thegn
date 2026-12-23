@@ -69,6 +69,8 @@ mod gate_capture;
 mod gate_sandbox;
 mod heavy_slot;
 #[cfg(test)]
+mod session_structural_ratchet_tests;
+#[cfg(test)]
 mod tmp_root_ratchet_tests;
 // THE-505 process-source capture, wired through `config_startup`.
 mod config_capture;
@@ -375,8 +377,8 @@ mod theme_rename;
 mod theme_store;
 mod toast;
 mod toolchain_ui;
-mod update_notice;
 mod ui_waker;
+mod update_notice;
 mod usage_budget;
 mod vercel_bridge;
 mod vercel_login;
@@ -435,8 +437,10 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "NAME")]
     pub profile: Option<String>,
 
-    /// Connect the interactive TUI to a remote daemon at this origin.
-    #[arg(long, global = true, value_name = "ORIGIN")]
+    /// Connect the interactive TUI to a remote daemon: an origin
+    /// (`https://host`, `host:port`, token from `THEGN_CONNECT_TOKEN`) or a
+    /// saved direct peer (`peer:NAME`). Falls back to `THEGN_CONNECT`.
+    #[arg(long, global = true, value_name = "ORIGIN|peer:NAME")]
     pub connect: Option<String>,
 
     /// A non-interactive subcommand. With none, launch the compositor.
@@ -827,6 +831,9 @@ pub enum Command {
         /// Remove registry rows proven stale after showing the dry-run plan by default.
         #[arg(long)]
         fix: bool,
+        /// Repair the detected terminal's Ctrl+Shift+C copy binding after confirmation.
+        #[arg(long)]
+        fix_terminal: bool,
         /// Print the tailnet name and control URL verbatim. Doctor redacts them
         /// by default (`***redacted***`) because its output gets pasted into
         /// issues; this flag (alias `--unredacted`) opts into identifying detail.
@@ -857,7 +864,7 @@ pub enum Command {
         static_: bool,
     },
     /// Serve this machine's thegn to remote thin clients: runs the pane
-    /// daemon in the foreground with a TCP control listener (HTTP/WS + gRPC,
+    /// daemon in the foreground with a TCP control listener (HTTP/WS,
     /// scoped bearer tokens) and prints a single-use pairing URL. The backend
     /// is loopback-only unless a strict terminator/tunnel topology or the
     /// explicitly unsafe plaintext escape hatch is selected.
@@ -1649,7 +1656,6 @@ fn report_startup_error<W, F>(
 
 fn main() -> std::process::ExitCode {
     thegn_svc::install_ring_crypto_provider();
-    install_credential_audit_sink();
     let mut error_policy = StartupErrorPolicy {
         record: true,
         allow_chain_stderr: true,
@@ -1704,6 +1710,10 @@ fn main() -> std::process::ExitCode {
 }
 
 fn install_credential_audit_sink() {
+    debug_assert!(
+        secret_seal::installed(),
+        "credential audit writer must start after the seal key source is installed"
+    );
     let (sender, receiver) = std::sync::mpsc::sync_channel(512);
     if !thegn_core::secret_audit::install_persistence_sink(sender) {
         return;
@@ -2428,6 +2438,12 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     }
     .map_err(|error| anyhow::anyhow!("profile selection refused: {error}"))?;
 
+    // The credential-audit writer is the first thread the host starts. It opens the DB, so it
+    // must follow every single-threaded env mutation (git scrub, completion reroot, seal-key
+    // scrub, profile reroot) and the brand migration. Moving it earlier reintroduces
+    // getenv/setenv UB and writes audit rows into the wrong profile's DB (THE-4087).
+    install_credential_audit_sink();
+
     if std::env::var_os("THEGN_INSTANCE_SELECTED").as_deref() == Some(std::ffi::OsStr::new("1")) {
         let observed = match thegn_core::db::Db::open_read_only_current()? {
             Some(db) => Some(db.schema_version()?),
@@ -2563,6 +2579,11 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     let admitted = admit_configuration(&cli, thegn_core::db::MigrationActor::Controller, false)?;
     // `[sandbox.git]` protects an explicit merge target (see provider_git).
     crate::provider_git::install_merge_target_lookup(admitted.config());
+    // Resolve the remote selection (`--connect`, `THEGN_CONNECT`, or the
+    // `THEGN_CONTROL_ADDR` alias) once, before the alternate screen: panes and
+    // the view stream both read this answer, and a bad origin, a missing token
+    // or an unusable `peer:NAME` profile is a plain error here.
+    crate::control_handle::install_connect_selection(cli.connect.as_deref())?;
     let result = rt.block_on(run::main(cli, admitted, admission_t0));
     // Drain queued best-effort DB writes (yank registers, panel ui_state) before
     // exit. The writer is its own std thread, so it outlives the runtime and this
@@ -2605,6 +2626,54 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     // down its alternate screen and maps Retryable to exit 2. Returning here
     // also lets the runtime, profile lock, and other guards unwind normally.
     result
+}
+
+#[cfg(test)]
+mod startup_order_tests {
+    #[test]
+    fn credential_audit_writer_starts_after_single_threaded_env_mutation() {
+        let source = include_str!("main.rs");
+        let main_body = source
+            .split_once("fn main() -> std::process::ExitCode {")
+            .and_then(|(_, body)| body.split_once("\n}\n"))
+            .map(|(body, _)| body)
+            .expect("main function body should be present");
+        assert!(!main_body.contains("install_credential_audit_sink("));
+
+        let run_main_body = source
+            .split_once("fn run_main(")
+            .and_then(|(_, body)| body.split_once("\n}\n"))
+            .map(|(body, _)| body)
+            .expect("run_main function body should be present");
+        let scrub_git_env = run_main_body
+            .find("thegn_core::util::scrub_git_env();")
+            .expect("git environment scrub should be present");
+        let maybe_complete = run_main_body
+            .find("crate::complete::maybe_complete();")
+            .expect("completion check should be present");
+        let seal_install = run_main_body
+            .find("secret_seal::install(")
+            .expect("seal key source install should be present");
+        let migration = run_main_body
+            .find("run_startup_migration()")
+            .expect("brand migration should be present");
+        let profile_reroot = run_main_body
+            .find("thegn_core::profile::reroot(cli.profile")
+            .expect("profile reroot should be present");
+        let audit_sink = run_main_body
+            .find("install_credential_audit_sink();")
+            .expect("credential audit sink install should be present");
+        let runtime = run_main_body
+            .find("tokio::runtime::Builder::new_multi_thread()")
+            .expect("runtime creation should be present");
+
+        assert!(audit_sink > scrub_git_env);
+        assert!(audit_sink > maybe_complete);
+        assert!(audit_sink > seal_install);
+        assert!(audit_sink > migration);
+        assert!(audit_sink > profile_reroot);
+        assert!(audit_sink < runtime);
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2968,14 +3037,21 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
     }
     let cfg = cfg;
     // Best-effort `[[presets]]` warnings (duplicate names, unknown template
-    // refs) — soft, never blocking; hard errors surface in `config validate`.
-    for w in thegn_core::config_presets::preset_warnings(&cfg) {
-        thegn_core::config::config_warn(&w);
-    }
-    // Same soft channel for `[[pipeline.stages]]`: a stage no `next` reaches is
-    // usually a renamed edge, never a reason to refuse to start.
-    for w in thegn_core::config_pipeline::pipeline_warnings(&cfg) {
-        thegn_core::config::config_warn(&w);
+    // refs) and `[[pipeline.stages]]` warnings (a stage no `next` reaches is
+    // usually a renamed edge) — soft, never blocking. THE-4024: they are
+    // static facts about the config, so a CLI verb does not repeat them on
+    // every invocation: `thegn config doctor` (alias of `config validate`)
+    // lists each with its file until fixed, and `THEGN_LOG=debug` logs them
+    // here. Hard errors surface in `config validate`.
+    for w in thegn_core::config_presets::preset_warnings(&cfg)
+        .into_iter()
+        .chain(thegn_core::config_pipeline::pipeline_warnings(&cfg))
+    {
+        tracing::debug!(
+            target: "thegn::config",
+            warning = %w,
+            "config warning (`thegn config doctor` lists it)"
+        );
     }
     crate::forge_handle::install(&cfg);
     crate::provider_factory::install_managed_key_scope(cfg.credentials.ssh.managed_key_scope);
@@ -3124,11 +3200,18 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             json,
             strict,
             fix,
+            fix_terminal,
             full,
             action,
         } => {
-            if fix && action.is_some() {
-                anyhow::bail!("--fix cannot be combined with a doctor subcommand");
+            if (fix || fix_terminal) && action.is_some() {
+                anyhow::bail!("doctor fix options cannot be combined with a subcommand");
+            }
+            if fix && fix_terminal {
+                anyhow::bail!("--fix and --fix-terminal cannot be combined");
+            }
+            if fix_terminal && json {
+                anyhow::bail!("--fix-terminal cannot be combined with --json");
             }
             match action {
                 Some(DoctorAction::Bundle { args }) => {
@@ -3139,6 +3222,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
                     json,
                     strict,
                     fix,
+                    fix_terminal,
                     full,
                     config_path,
                     repo_context,
