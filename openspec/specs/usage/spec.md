@@ -181,7 +181,10 @@ SHALL scan explicitly configured `[usage] profile_roots` and profile roots
 derived from active credential homes shaped like
 `<root>/<profile>/<provider-default-dir>`. An active credential home whose
 profile directory has the same filesystem identity as `HOME` SHALL NOT derive
-a profile root.
+a profile root. Each directory in `[usage] codex_homes` SHALL be a Codex
+candidate home. A Codex home with no login SHALL be reported as signed out,
+naming its `CODEX_HOME`, and SHALL NOT be reported as unavailable; unavailable
+is reserved for failures to start or complete the app-server handshake.
 
 #### Scenario: The ambient credential home is enabled
 

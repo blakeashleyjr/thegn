@@ -629,6 +629,7 @@ ui.sidebar_wide_ratio
 ui.sidebar_width
 ui.tab_title_from_terminal
 usage.allow_network
+usage.codex_homes
 usage.crit_percent
 usage.discover_profiles
 usage.enabled

@@ -72,7 +72,9 @@ looking at:
 2. every immediate child of `[usage] profile_roots` (default
    `~/.claude-profiles`) that holds the harness's auth marker — either at the
    child itself, or one level in;
-3. any `[[usage.accounts]]` you configure.
+3. every directory in `[usage] codex_homes` (Codex only; a home without
+   `auth.json` shows as signed out);
+4. any `[[usage.accounts]]` you configure.
 
 Each account is then identified from its own `.claude.json`, so rows are labelled
 `you@example.com (Your Org)` rather than eight identical "Claude"s. Two paths to

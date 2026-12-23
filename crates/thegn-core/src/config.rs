@@ -2023,6 +2023,10 @@ pub struct UsageConfig {
     /// when it contains the provider's auth marker, at the child itself or one
     /// level in (so both `<root>/work` and `<root>/work/.claude` are found).
     pub profile_roots: Vec<String>,
+    /// Extra Codex credential homes (`CODEX_HOME` directories) to track, `~`
+    /// expanded. Added to `$CODEX_HOME` / `~/.codex`; a home with no `auth.json`
+    /// is reported as signed out.
+    pub codex_homes: Vec<String>,
     /// Extra credential homes to track, and overrides for discovered ones.
     /// See [`crate::usage::UsageAccount`].
     pub accounts: Vec<crate::usage::UsageAccount>,
@@ -2046,6 +2050,7 @@ impl Default for UsageConfig {
             providers: vec!["codex".into(), "claude".into(), "antigravity".into()],
             // Claude Code's own multi-account convention. Harmless when absent.
             profile_roots: vec!["~/.claude-profiles".into()],
+            codex_homes: Vec::new(),
             accounts: Vec::new(),
             alerts: crate::usage::UsageAlertsConfig::default(),
         }

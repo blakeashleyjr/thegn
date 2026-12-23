@@ -156,6 +156,10 @@ const OMITTED: &[(&str, &str)] = &[
         "session-facing account visibility preference is not exposed",
     ),
     (
+        "usage.codex_homes",
+        "extra Codex credential home paths are not exposed",
+    ),
+    (
         "usage.accounts",
         "usage account credentials and paths are not exposed",
     ),

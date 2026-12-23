@@ -477,6 +477,18 @@ pub(crate) fn candidate_homes(
         }
     }
 
+    if cfg.providers.iter().any(|provider| provider == "codex") {
+        for dir in cfg.codex_homes.iter().filter(|dir| !dir.trim().is_empty()) {
+            out.push(HomeCandidate {
+                provider: "codex".into(),
+                dir: PathBuf::from(thegn_core::util::expand_tilde(dir)),
+                origin: HomeOrigin::Default,
+                label: None,
+                enabled: true,
+            });
+        }
+    }
+
     if cfg.discover_profiles {
         let roots = discovery_roots(cfg);
         for root in &roots {
@@ -749,7 +761,13 @@ fn codex_usage_with(
                 "no rate-limit data",
             ),
         },
-        Ok(None) => unavailable(thegn_core::usage::UsageReason::SignedOut, "signed out"),
+        Ok(None) => unavailable(
+            thegn_core::usage::UsageReason::SignedOut,
+            &format!(
+                "signed out — run `codex login` (CODEX_HOME={})",
+                home.dir.display()
+            ),
+        ),
         Err(()) => unavailable(
             thegn_core::usage::UsageReason::Other("app-server unavailable".into()),
             "app-server unavailable",
@@ -838,7 +856,17 @@ fn codex_app_server_snapshot(home: &Path) -> Result<Option<serde_json::Value>, (
         .map_err(|_| ())?;
         input.flush().map_err(|_| ())?;
         drop(input);
-        read_app_server_response(&mut output, 3).map(Some)
+        let reply = read_app_server_message(&mut output, 3, APP_SERVER_LINE_CAP)?;
+        if let Some(error) = reply.get("error") {
+            // A home with no login answers `account/read` with a null account,
+            // and some versions fail the rate-limit read instead.
+            return if app_server_error_is_auth(error) {
+                Ok(None)
+            } else {
+                Err(())
+            };
+        }
+        reply.get("result").cloned().map(Some).ok_or(())
     })();
     if watchdog_should_warn(finish_watchdog(&finish_tx, watchdog)?) {
         tracing::warn!("Codex app-server usage watchdog stopped unexpectedly");
@@ -911,6 +939,30 @@ fn read_app_server_response_capped(
     id: u64,
     cap: usize,
 ) -> Result<serde_json::Value, ()> {
+    let value = read_app_server_message(output, id, cap)?;
+    if value.get("error").is_some() {
+        return Err(());
+    }
+    value.get("result").cloned().ok_or(())
+}
+
+/// Whether a JSON-RPC `error` object says the home has no usable login.
+fn app_server_error_is_auth(error: &serde_json::Value) -> bool {
+    error
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|message| {
+            let message = message.to_ascii_lowercase();
+            message.contains("authentication required") || message.contains("not logged in")
+        })
+}
+
+/// The whole JSON-RPC message answering request `id`, error replies included.
+fn read_app_server_message(
+    output: &mut impl std::io::BufRead,
+    id: u64,
+    cap: usize,
+) -> Result<serde_json::Value, ()> {
     let mut line = Vec::new();
     loop {
         match read_bounded_line(output, &mut line, cap).map_err(|_| ())? {
@@ -921,10 +973,7 @@ fn read_app_server_response_capped(
             continue;
         };
         if value.get("id").and_then(serde_json::Value::as_u64) == Some(id) {
-            if value.get("error").is_some() {
-                return Err(());
-            }
-            return value.get("result").cloned().ok_or(());
+            return Ok(value);
         }
     }
 }
@@ -1591,6 +1640,11 @@ mod tests {
         };
         let signed_out = codex_usage_with(&cfg, &home, 1000, |_| Ok(None));
         assert_eq!(signed_out.reason, thegn_core::usage::UsageReason::SignedOut);
+        let note = signed_out.note.as_deref().unwrap_or_default();
+        assert!(note.starts_with("signed out"), "{note}");
+        assert!(note.contains("codex login"), "{note}");
+        assert!(note.contains(&root.path().display().to_string()), "{note}");
+        assert!(!note.contains("unavailable"), "{note}");
         let unavailable = codex_usage_with(&cfg, &home, 1000, |_| Err(()));
         assert_eq!(
             unavailable.state,
@@ -1607,6 +1661,66 @@ mod tests {
             panic!("network-off Codex gather must not start app-server")
         });
         assert_eq!(offline.reason, thegn_core::usage::UsageReason::ConsentOff);
+    }
+
+    #[test]
+    fn app_server_auth_required_error_is_recognised() {
+        let auth = serde_json::json!({"code": -32600, "message": "authentication required"});
+        let other = serde_json::json!({"code": -32603, "message": "boom"});
+        assert!(app_server_error_is_auth(&auth));
+        assert!(!app_server_error_is_auth(&other));
+    }
+
+    #[test]
+    fn codex_homes_are_discovered_and_signed_out_one_is_not_unavailable() {
+        let temp = tempfile::tempdir().unwrap();
+        let ambient = temp.path().join("ambient");
+        let signed_in = temp.path().join("signed-in");
+        let signed_out = temp.path().join("signed-out");
+        for dir in [&ambient, &signed_in, &signed_out] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(signed_in.join("auth.json"), b"{}").unwrap();
+        let _env = thegn_core::testenv::IsolatedState::with_env(&[(
+            "CODEX_HOME",
+            ambient.to_str().unwrap(),
+        )]);
+        let cfg = UsageConfig {
+            allow_network: true,
+            codex_homes: vec![
+                signed_in.display().to_string(),
+                signed_out.display().to_string(),
+            ],
+            ..hermetic(&["codex"])
+        };
+        let dirs: Vec<PathBuf> = candidate_homes(&cfg, &[])
+            .into_iter()
+            .map(|candidate| candidate.dir)
+            .collect();
+        assert!(dirs.contains(&signed_in) && dirs.contains(&signed_out));
+
+        let probe = |dir: &Path| {
+            let home = UsageHome {
+                provider: "codex".into(),
+                dir: dir.to_path_buf(),
+                origin: HomeOrigin::Default,
+                label: None,
+            };
+            codex_usage_with(&cfg, &home, 1000, |home| {
+                if home.join("auth.json").is_file() {
+                    Ok(Some(serde_json::json!({
+                        "rateLimits": {"primary": {"usedPercent": 10, "windowDurationMins": 300}}
+                    })))
+                } else {
+                    Ok(None)
+                }
+            })
+        };
+        let ok = probe(&signed_in);
+        assert_ne!(ok.reason, thegn_core::usage::UsageReason::SignedOut);
+        let out = probe(&signed_out);
+        assert_eq!(out.reason, thegn_core::usage::UsageReason::SignedOut);
+        assert!(!out.note.as_deref().unwrap_or_default().contains("unavailable"));
     }
 
     #[test]
