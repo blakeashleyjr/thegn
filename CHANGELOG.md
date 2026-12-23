@@ -7,6 +7,10 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `agent run --wait --track` now rebinds its dispatch row to the quota-retry session, so `agent result --row`, `dispatch wait --row` and the JSON `dispatch_run.session` follow the session that actually ran.
+
 ## [0.1.0-alpha.183] — 2026-12-19
 
 ### Fixed

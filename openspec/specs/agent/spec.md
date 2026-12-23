@@ -98,6 +98,14 @@ remain parked for human review.
 - **THEN** it emits JSON with `status: "refused"` and a structured
   `refused.reason` of `active_dispatch`, then exits non-zero
 
+#### Scenario: A quota retry rebinds the tracked row
+
+- **WHEN** a tracked `agent run --wait` retries on another backend after a
+  quota failure
+- **THEN** the dispatch row names the retry session and a newer run generation
+- **AND** the row closes from the retry's exit
+- **AND** a row that already has a newer verdict is kept and no retry starts
+
 #### Scenario: An unverified daemon roster proves nothing
 
 - **WHEN** `dispatch reap` reaches a daemon whose state scope cannot be verified

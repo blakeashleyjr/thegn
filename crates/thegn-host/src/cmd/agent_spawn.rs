@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use thegn_core::config::{Config, EnvProviderKind};
 use thegn_core::db::Db;
-use thegn_core::issue::AgentDispatchStatus;
+use thegn_core::issue::{AgentDispatchStatus, DispatchRunRef};
 use thegn_core::pipeline_report::display_cell;
 use thegn_core::store::NotificationStore;
 use thegn_core::store::WorkspaceStore;
@@ -1181,7 +1181,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             return Err(error);
         }
     };
-    let dispatch_run = match row {
+    let mut dispatch_run = match row {
         Some(row) => Db::open()?.dispatch_run_ref(row)?,
         None => None,
     };
@@ -1236,7 +1236,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         }
         return Ok(crate::cmd::EXIT_OK);
     }
-    let tracked_session = info.id.clone();
+    let mut tracked_session = info.id.clone();
     let mut observed = match observe_until_exit(
         &client,
         &info.id,
@@ -1313,7 +1313,29 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                 }
                 None => None,
             };
-            if let Some(next_backend) = next {
+            // A tracked row must follow the retry (THE-4115): reserve it before
+            // the open, fenced on the first run, so neither the reaper nor the
+            // close below reads the retry through the first session's exit.
+            let next = match (next, row) {
+                (Some(next_backend), Some(row)) => {
+                    let first = tracked_session.clone();
+                    match with_blocking_db(move |db| reserve_quota_retry(db, row, &first)).await {
+                        Ok(Some(run)) => Some((next_backend, Some(run))),
+                        Ok(None) => {
+                            thegn_core::msg::warn(&format!(
+                                "agent run: dispatch {row} has a newer verdict; not retrying on {next_backend}"
+                            ));
+                            None
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, row, "could not reserve the dispatch row; skipping the quota retry");
+                            None
+                        }
+                    }
+                }
+                (next, _) => next.map(|next_backend| (next_backend, None)),
+            };
+            if let Some((next_backend, reserved)) = next {
                 thegn_core::msg::info(&format!(
                     "agent run: quota limit on backend {current}; retrying once on {next_backend}"
                 ));
@@ -1337,8 +1359,44 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                 .await;
                 let (retry_info, _) = match retry_open {
                     Ok(opened) => opened,
-                    Err(error) => return emit_wait_failure(json, &error),
+                    Err(error) => {
+                        if let Some(run) = reserved {
+                            release_quota_retry(run, &next_backend).await;
+                        }
+                        return emit_wait_failure(json, &error);
+                    }
                 };
+                if let Some(run) = reserved {
+                    let row = run.id;
+                    let session = retry_info.id.clone();
+                    let published =
+                        with_blocking_db(move |db| publish_quota_retry(db, row, &session)).await;
+                    if !matches!(published, Ok(true)) {
+                        // The retry session has no roster ownership: stop it.
+                        if let Err(error) = client.kill(&retry_info.id).await {
+                            tracing::warn!(%error, session = %retry_info.id, "could not stop the unpublished quota retry session");
+                        }
+                        let error = match published {
+                            Err(error) => {
+                                release_quota_retry(run, &next_backend).await;
+                                error.context(format!(
+                                    "dispatch {row} could not be published to the quota retry session"
+                                ))
+                            }
+                            Ok(_) => anyhow::anyhow!(
+                                "dispatch {row} changed while the quota retry was opening; the retry session was stopped"
+                            ),
+                        };
+                        return emit_wait_failure(json, &error);
+                    }
+                    tracked_session = retry_info.id.clone();
+                    match with_blocking_db(move |db| db.dispatch_run_ref(row)).await {
+                        Ok(run) => dispatch_run = run,
+                        Err(error) => {
+                            tracing::warn!(%error, row, "could not re-read the dispatch run after the quota retry");
+                        }
+                    }
+                }
                 info = retry_info;
                 backend = Some(next_backend);
                 provider_sandbox = provider_sandbox_summary(&info);
@@ -1716,6 +1774,78 @@ pub(crate) fn close_tracked_row(
     } else {
         TrackedClose::Kept(kept_status(db, row)?)
     })
+}
+
+/// Reserve a tracked row for an `agent run --wait` quota retry, fenced on the
+/// first run: `running` → `spawning` (THE-4115). The reaper's running pass
+/// skips `spawning` rows, so the first session's exit cannot classify the row
+/// while the retry opens. `None` when the row is missing, was republished to
+/// another session, or its status moved (a newer verdict). Blocking.
+pub(crate) fn reserve_quota_retry(
+    db: &Db,
+    row: i64,
+    first_session: &str,
+) -> Result<Option<DispatchRunRef>> {
+    let Some(run) = db.dispatch_run_ref(row)? else {
+        return Ok(None);
+    };
+    if run.session_id.as_str() != first_session {
+        return Ok(None);
+    }
+    let reserved = db.compare_and_set_dispatch_status_run(
+        &run,
+        AgentDispatchStatus::Running,
+        AgentDispatchStatus::Spawning,
+        Some("agent run --wait: quota limit; retrying on another backend"),
+    )?;
+    Ok(reserved.then_some(run))
+}
+
+/// Publish the retry session on a reserved row: `spawning` → `running`, the
+/// new session id, `run_gen + 1` and a cleared exit stamp — the same
+/// publication a transport-retry relaunch uses. `false` when the reservation
+/// was taken away meanwhile. Blocking.
+pub(crate) fn publish_quota_retry(db: &Db, row: i64, retry_session: &str) -> Result<bool> {
+    let artifact = db
+        .get_dispatch(row)?
+        .and_then(|dispatch| dispatch.artifact_path)
+        .unwrap_or_default();
+    db.compare_and_set_dispatch_retry_run(
+        row,
+        AgentDispatchStatus::Spawning,
+        retry_session,
+        &artifact,
+    )
+}
+
+/// Settle a reservation whose retry never ran: `spawning` → `failed`, fenced
+/// on the reserved run. Blocking.
+pub(crate) fn settle_quota_retry(db: &Db, run: &DispatchRunRef, note: &str) -> Result<bool> {
+    db.compare_and_set_dispatch_status_run(
+        run,
+        AgentDispatchStatus::Spawning,
+        AgentDispatchStatus::Failed,
+        Some(note),
+    )
+}
+
+/// [`settle_quota_retry`] off the async task, best effort: the caller is
+/// already reporting the failure that stopped the retry.
+async fn release_quota_retry(run: DispatchRunRef, next_backend: &str) {
+    let row = run.id;
+    let note = format!("agent run --wait: quota retry on {next_backend} could not start");
+    if let Err(error) = with_blocking_db(move |db| settle_quota_retry(db, &run, &note)).await {
+        tracing::warn!(%error, row, "could not settle the dispatch row after a failed quota retry");
+    }
+}
+
+/// Run `f` against the state database on the blocking pool.
+async fn with_blocking_db<T: Send + 'static>(
+    f: impl FnOnce(&Db) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(move || f(&Db::open()?))
+        .await
+        .map_err(|e| anyhow::anyhow!("agent run dispatch task failed: {e}"))?
 }
 
 /// The status a preserved row reads now (best effort — `Unknown` when it
@@ -2324,18 +2454,19 @@ fn exited_session_observation(
 #[cfg(test)]
 mod tests {
     use super::{
-        CliCheck, DEFAULT_TIMEOUT_SECS, EnvChoice, PIPELINE_ENV, PROGRESS_EVERY, TAIL_BYTES,
-        TAIL_LINES, TailRing, TrackedClose, WaitStatus, add_pane_refusal_json, agent_program,
-        cli_check_argv, cli_check_outcome, cli_missing_warning, close_result, close_tracked_row,
-        credential_refusal, credential_refusal_blocking, effective_agent_program,
-        emit_wait_failure, env_choice, exit_hint, exited_session_observation, fallback_json,
-        local_fallback_env, model_credentials_required, other_live_sessions, output_tail,
-        pane_refused_outcome, pin_env_for_run, process_exit_code, progress_line,
-        project_wait_result_warning, provider_sandbox_summary, pull_completed_for_stop, pull_result,
-        quota_retry_gate, refusal_evidence, remembered_consent, run_harness,
-        sandbox_launch_warning,
-        should_stop_after_run, ssh_cli_preflight_error, stop_result, strip_ansi, tail_lines,
-        tracked_exit_status, wait_deadline, wait_failure_json,
+        CliCheck, DEFAULT_TIMEOUT_SECS, EnvChoice, PIPELINE_ENV, PROGRESS_EVERY, ResultStatus,
+        TAIL_BYTES, TAIL_LINES, TailRing, TrackedClose, WaitStatus, add_pane_refusal_json,
+        agent_program, cli_check_argv, cli_check_outcome, cli_missing_warning, close_result,
+        close_tracked_row, credential_refusal, credential_refusal_blocking,
+        effective_agent_program, emit_wait_failure, env_choice, exit_hint,
+        exited_session_observation, fallback_json, local_fallback_env, model_credentials_required,
+        other_live_sessions, output_tail, pane_refused_outcome, pin_env_for_run, process_exit_code,
+        progress_line, project_wait_result_warning, provider_sandbox_summary, publish_quota_retry,
+        pull_completed_for_stop, pull_result, quota_retry_gate, refusal_evidence,
+        remembered_consent, reserve_quota_retry, resolve_row_session, run_harness,
+        sandbox_launch_warning, settle_quota_retry, should_stop_after_run, ssh_cli_preflight_error,
+        status_from_sessions, stop_result, strip_ansi, tail_lines, tracked_exit_status,
+        wait_deadline, wait_failure_json,
     };
     use std::time::Duration;
     use thegn_core::config::Config;
@@ -4122,6 +4253,128 @@ mod tests {
         );
         let read = db.get_dispatch(row).expect("read").expect("row exists");
         assert_eq!(read.status, AgentDispatchStatus::Running);
+    }
+
+    #[test]
+    fn quota_retry_rebinds_the_tracked_row_to_the_retry_session() {
+        use thegn_core::store::NotificationStore;
+        let _state = IsolatedState::new();
+        let db = Db::open_memory().expect("db");
+        let row = running_tracked_row(&db, "session-1");
+        let status = || db.get_dispatch(row).expect("read").expect("row").status;
+        let before = db.dispatch_run_ref(row).expect("run").expect("row");
+
+        let reserved = reserve_quota_retry(&db, row, "session-1")
+            .expect("reserve")
+            .expect("the first run still owns the row");
+        assert_eq!(reserved.run_gen, before.run_gen);
+        assert_eq!(status(), AgentDispatchStatus::Spawning);
+
+        assert!(publish_quota_retry(&db, row, "session-2").expect("publish"));
+        let after = db.dispatch_run_ref(row).expect("run").expect("row");
+        assert_eq!(after.session_id.as_str(), "session-2");
+        assert!(after.run_gen > before.run_gen);
+        assert_eq!(status(), AgentDispatchStatus::Running);
+
+        assert_eq!(
+            close_tracked_row(&db, row, "session-1", Some(1)).expect("stale close"),
+            TrackedClose::Kept(AgentDispatchStatus::Running),
+            "the dead first session cannot close the row"
+        );
+        assert_eq!(
+            close_tracked_row(&db, row, "session-2", Some(0)).expect("close"),
+            TrackedClose::Closed(AgentDispatchStatus::Done)
+        );
+
+        // `agent result --row`: the row's session, then its roster exit.
+        let exited = |id: &str, code| thegn_svc::control::SessionInfo {
+            id: id.to_string(),
+            exited_at_ms: Some(1),
+            exit_code: Some(code),
+            ..Default::default()
+        };
+        let session = resolve_row_session(&db, row).expect("row session");
+        assert_eq!(session, "session-2");
+        assert_eq!(
+            status_from_sessions(&[exited("session-1", 1), exited("session-2", 0)], &session),
+            ResultStatus::Exited(Some(0))
+        );
+    }
+
+    #[test]
+    fn quota_retry_reservation_refuses_a_newer_verdict() {
+        use thegn_core::store::NotificationStore;
+        let _state = IsolatedState::new();
+        let db = Db::open_memory().expect("db");
+        let row = running_tracked_row(&db, "session-2");
+        let status = || db.get_dispatch(row).expect("read").expect("row").status;
+
+        assert!(
+            reserve_quota_retry(&db, row, "session-1")
+                .expect("reserve")
+                .is_none(),
+            "the row was republished to another session"
+        );
+        assert_eq!(status(), AgentDispatchStatus::Running);
+
+        db.set_dispatch_status_checked(
+            row,
+            AgentDispatchStatus::Running,
+            AgentDispatchStatus::WaitingHuman,
+            Some("parked: transport failure"),
+        )
+        .expect("park");
+        assert!(
+            reserve_quota_retry(&db, row, "session-2")
+                .expect("reserve")
+                .is_none(),
+            "the row was parked"
+        );
+        assert_eq!(status(), AgentDispatchStatus::WaitingHuman);
+
+        assert!(
+            reserve_quota_retry(&db, 99, "session-1")
+                .expect("reserve")
+                .is_none(),
+            "the row does not exist"
+        );
+    }
+
+    #[test]
+    fn quota_retry_settles_an_unopened_reservation_as_failed() {
+        use thegn_core::store::NotificationStore;
+        let _state = IsolatedState::new();
+        let db = Db::open_memory().expect("db");
+        let row = running_tracked_row(&db, "session-1");
+        let run = reserve_quota_retry(&db, row, "session-1")
+            .expect("reserve")
+            .expect("reserved");
+        assert!(settle_quota_retry(&db, &run, "could not start").expect("settle"));
+        let read = db.get_dispatch(row).expect("read").expect("row exists");
+        assert_eq!(read.status, AgentDispatchStatus::Failed);
+        assert!(!publish_quota_retry(&db, row, "session-2").expect("publish"));
+    }
+
+    #[test]
+    fn quota_retry_publish_loses_to_a_concurrent_verdict() {
+        use thegn_core::store::NotificationStore;
+        let _state = IsolatedState::new();
+        let db = Db::open_memory().expect("db");
+        let row = running_tracked_row(&db, "session-1");
+        reserve_quota_retry(&db, row, "session-1")
+            .expect("reserve")
+            .expect("reserved");
+        db.set_dispatch_status_checked(
+            row,
+            AgentDispatchStatus::Spawning,
+            AgentDispatchStatus::Failed,
+            None,
+        )
+        .expect("human verdict");
+        assert!(!publish_quota_retry(&db, row, "session-2").expect("publish"));
+        let read = db.get_dispatch(row).expect("read").expect("row exists");
+        assert_eq!(read.status, AgentDispatchStatus::Failed);
+        assert_eq!(read.session_id.as_deref(), Some("session-1"));
     }
 
     #[test]
