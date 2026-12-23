@@ -257,9 +257,7 @@ fn pem_private_key_marker(line: &str, kind: &str) -> Option<(usize, usize)> {
                 search_from = scan;
                 break;
             }
-            let Some(ch) = line[scan..].chars().next() else {
-                return None;
-            };
+            let ch = line[scan..].chars().next()?;
             if matches!(ch, '\r' | '\n') {
                 return None;
             }

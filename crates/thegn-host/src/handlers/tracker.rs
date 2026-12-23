@@ -90,6 +90,7 @@ pub(crate) struct TrackerCtx<'a> {
     // Worktree-creation plumbing (branch-from-issue / agent dispatch).
     pub create_gen: &'a mut u64,
     pub create_tx: &'a tokio_mpsc::UnboundedSender<crate::wizard::CreateEvent>,
+    #[allow(dead_code)]
     pub inflight: &'a mut crate::handlers::creating::InFlight,
     pub wizard_ui: &'a mut Option<crate::wizard::NewWorktreeWizard>,
     pub pending_issue_starts: &'a mut std::collections::HashMap<u64, PendingIssueStart>,

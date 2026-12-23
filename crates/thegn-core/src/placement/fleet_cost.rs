@@ -347,10 +347,10 @@ pub fn mark_unrecorded(view: &mut FleetView, ours: impl Fn(&FleetRow) -> Option<
     view.unrecorded = view.rows.iter().filter(|row| row.unrecorded).count();
 }
 
-/// Direct [`FleetRow`] accesses made by [`join`] while binding records
-/// (test-only): a linear scan would count one visit per candidate row.
 #[cfg(test)]
 thread_local! {
+    /// Direct [`FleetRow`] accesses made by [`join`] while binding records
+    /// (test-only): a linear scan would count one visit per candidate row.
     static BIND_ROW_ACCESSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

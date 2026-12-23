@@ -503,8 +503,8 @@ fn rebase_phase(raw: &str) -> Option<&str> {
 /// it, stopping at any other closed rebase. Marks inside the span are ignored
 /// because an abort returns HEAD to the pre-rebase state regardless.
 fn abort_start_for(entries: &[ReflogEntry], abort: usize) -> Option<usize> {
-    for k in abort + 1..entries.len() {
-        match rebase_phase(&entries[k].raw) {
+    for (k, entry) in entries.iter().enumerate().skip(abort + 1) {
+        match rebase_phase(&entry.raw) {
             Some("start") => return Some(k),
             Some("finish" | "abort") => return None,
             _ => {}

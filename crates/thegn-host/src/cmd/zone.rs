@@ -187,10 +187,8 @@ mod tests {
         assert!(db.zone_of_workspace("/w/r").unwrap().is_none());
     }
 
-    #[test]
-    fn assigning_the_home_repository_is_refused_and_unassignment_clears_membership() {
-        let state = crate::testenv::IsolatedState::new();
-        let home = state.root();
+    #[expect(clippy::disallowed_methods, reason = "test fixture invokes git off the event loop")]
+    fn init_home_repo(home: &Path) {
         let init = util::git_cmd(home)
             .args(["-c", "commit.gpgsign=false", "init", "-q"])
             .output()
@@ -200,6 +198,13 @@ mod tests {
             "git init failed: {}",
             String::from_utf8_lossy(&init.stderr)
         );
+    }
+
+    #[test]
+    fn assigning_the_home_repository_is_refused_and_unassignment_clears_membership() {
+        let state = crate::testenv::IsolatedState::new();
+        let home = state.root();
+        init_home_repo(home);
         let home_arg = home.to_string_lossy().into_owned();
         let repo_root = repo::main_worktree(home).expect("home git repository");
         let repo_key = repo_root.to_string_lossy().into_owned();
@@ -251,15 +256,7 @@ mod tests {
     fn assigning_the_home_repository_through_a_different_spelling_is_refused() {
         let temp = thegn_core::testenv::symlinked_tempdir();
         let home = temp.real_path();
-        let init = util::git_cmd(home)
-            .args(["-c", "commit.gpgsign=false", "init", "-q"])
-            .output()
-            .unwrap();
-        assert!(
-            init.status.success(),
-            "git init failed: {}",
-            String::from_utf8_lossy(&init.stderr)
-        );
+        init_home_repo(home);
         let home_arg = home.to_string_lossy().into_owned();
         let db = Db::open_memory().unwrap();
         db.create_zone("z1", 1).unwrap();

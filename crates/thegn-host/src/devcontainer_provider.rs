@@ -1405,8 +1405,10 @@ mod tests {
         }
         let selected = selected.canonicalize().unwrap();
         let lookalike = lookalike.canonicalize().unwrap();
-        let mut sandbox = thegn_core::config::SandboxConfig::default();
-        sandbox.backend_chain = vec!["podman-rootless".into()];
+        let sandbox = thegn_core::config::SandboxConfig {
+            backend_chain: vec!["podman-rootless".into()],
+            ..Default::default()
+        };
 
         let endpoint = {
             let _guard = crate::testenv::ENV_LOCK

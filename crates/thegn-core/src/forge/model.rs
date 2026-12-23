@@ -813,14 +813,17 @@ pub enum DiffLineKind {
     Del,
 }
 
+type HunkCounters = Option<(u64, u64)>;
+type LineAnchors = (Option<u64>, Option<u64>);
+
 /// Advance a hunk's `(old, new)` line counters by one body line, returning the
 /// next counters and this line's old/new anchors. A counter at `u64::MAX`
 /// emits its own anchor but cannot advance: the rest of the hunk then carries
 /// no line numbers rather than panicking (debug) or wrapping (release).
 fn advance_hunk_counters(
-    counters: Option<(u64, u64)>,
+    counters: HunkCounters,
     kind: DiffLineKind,
-) -> (Option<(u64, u64)>, (Option<u64>, Option<u64>)) {
+) -> (HunkCounters, LineAnchors) {
     match (kind, counters) {
         (_, None) => (None, (None, None)),
         (DiffLineKind::Context, Some((old_no, new_no))) => (

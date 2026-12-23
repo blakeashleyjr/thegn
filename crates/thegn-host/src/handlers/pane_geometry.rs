@@ -186,7 +186,7 @@ mod tests {
 
     fn assert_fresh_resurrection_state(tab: &Tab) {
         assert!(
-            tab.pane_cmds.get(&1).is_none(),
+            !tab.pane_cmds.contains_key(&1),
             "an ended foreground command must be cleared in the persisted snapshot: {:?}",
             tab.pane_cmds
         );

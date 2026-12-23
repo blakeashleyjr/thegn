@@ -966,6 +966,7 @@ pub fn signal_pid(pid: u32, sig: super::ProcSignal) -> Result<(), String> {
 /// tools, so their `.cast` files must never be group/world readable. Existing
 /// paths are rejected so open readers of an old recording cannot observe new
 /// terminal output through the same inode.
+#[cfg(test)]
 pub fn create_private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
