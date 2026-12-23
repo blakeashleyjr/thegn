@@ -5952,6 +5952,45 @@ async fn http_lead_request_reads_the_pairing_row_once() {
     );
 }
 
+/// The event stream's liveness-tick slide waits for a held control store on
+/// the blocking pool, so other tasks on the executor keep running, and the
+/// slide is written before it returns.
+#[tokio::test(flavor = "current_thread")]
+async fn event_stream_lead_slide_waits_for_store_without_blocking_executor() {
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false);
+    let now = super::http::now_ms();
+    let minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        LEAD_LABEL,
+        None,
+        Some(now + 20_000),
+        now,
+    );
+    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+    let mut ctx =
+        auth::verify(&*r.db.lock().unwrap(), &minted.token, now).expect("lead token verifies");
+    ctx.lead_confined = true;
+
+    with_store_held_by_other_thread(Arc::clone(&r.db), async {
+        super::http::slide_lead_on_recheck(&r.state.store, &ctx, 3_600).await;
+    })
+    .await;
+
+    let row =
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&minted.row.pairing_id)
+            .unwrap()
+            .unwrap();
+    assert!(
+        row.expires_at.unwrap() > now + 20_000,
+        "the slide is written by the time it returns"
+    );
+}
+
 /// A legacy device row (NULL `expires_at`) still resolves through
 /// `pairing_for_auth`; both stream liveness re-checks must apply the same
 /// hard cap request auth does.

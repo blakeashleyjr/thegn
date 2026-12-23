@@ -4959,12 +4959,24 @@ pub(super) fn forbidden_topic_response(topic: &str) -> Response {
 /// waits on `/v1/events` makes no other call, so without this the stream's own
 /// re-check would close it at the TTL ("credential revoked") and the
 /// reconnect would fail on the expired token. Call after the credential is
-/// confirmed live; a no-op for anyone but a confined caller with a TTL.
-fn slide_lead_on_recheck(store: &Mutex<dyn ControlStore + Send>, ctx: &AuthCtx, ttl_secs: u64) {
-    if ctx.lead_confined && ttl_secs > 0 {
-        let store = store.lock().unwrap_or_else(|p| p.into_inner());
-        auth::slide_lead_expiry(&*store, ctx, now_ms(), ttl_secs);
+/// confirmed live; a no-op for anyone but a confined caller with a TTL. The
+/// store lock and SQLite write run on the blocking pool.
+pub(super) async fn slide_lead_on_recheck(
+    store: &Arc<Mutex<dyn ControlStore + Send>>,
+    ctx: &AuthCtx,
+    ttl_secs: u64,
+) {
+    if !ctx.lead_confined || ttl_secs == 0 {
+        return;
     }
+    let store = Arc::clone(store);
+    let ctx = ctx.clone();
+    // best-effort: a failed slide only shortens the token; the next tick retries.
+    let _ = tokio::task::spawn_blocking(move || {
+        let store = store.lock().unwrap_or_else(|p| p.into_inner());
+        auth::slide_lead_expiry(&*store, &ctx, now_ms(), ttl_secs);
+    })
+    .await;
 }
 
 /// `GET /v1/views/{topic}` — one topic's current body as JSON. Read scope.
@@ -5119,7 +5131,7 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
                 if alive != Some(true) {
                     continue;
                 }
-                slide_lead_on_recheck(&state.store, &ctx, state.lead_token_ttl_secs);
+                slide_lead_on_recheck(&state.store, &ctx, state.lead_token_ttl_secs).await;
                 if !send_stream_frame(&mut socket, Message::Ping(Default::default())).await {
                     return;
                 }
