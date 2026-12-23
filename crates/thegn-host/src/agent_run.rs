@@ -1457,6 +1457,11 @@ pub(crate) fn run_outcome_cancellable(
             );
         }
     }
+    // Whatever this process inherited, the agent runs in the selected instance
+    // only: stale routing variables are removed and this instance's own are
+    // installed. A credential-free task gets no installation locators (HOME,
+    // state and config roots), so its sealed environment only loses routing.
+    crate::cmd::instance::apply_to_command(&mut cmd, !task.credential_free);
     for (k, v) in legacy_env(task) {
         cmd.env(k, v);
     }

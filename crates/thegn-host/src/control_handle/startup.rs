@@ -15,7 +15,9 @@
 //!   [`crate::daemon::tui_seed`] (its own database connection, opened off the
 //!   loop);
 //! - `--connect <origin>` or `THEGN_CONNECT` — a remote daemon with the scoped
-//!   token from `THEGN_CONNECT_TOKEN` or `THEGN_CONNECT_TOKEN_FILE`.
+//!   token from `THEGN_CONNECT_TOKEN` or `THEGN_CONNECT_TOKEN_FILE`;
+//! - `--connect peer:NAME` — the saved direct Iroh peer `NAME`;
+//! - `THEGN_CONTROL_ADDR` + `THEGN_CONTROL_TOKEN` — the legacy TCP alias.
 //!
 //! **Async and off the loop.** Both branches do blocking work (a daemon probe or
 //! spawn, a database open). The caller runs [`open_for_tui`] on the runtime, not
@@ -28,56 +30,118 @@ use thegn_svc::control::client::{ControlAddr, ControlClient};
 use thegn_ui_core::Waker;
 
 use super::{
-    Caller, ControlHandle, HandleError, HandleResult, NoWake, SelectInputs, TransportChoice,
-    select_transport,
+    Caller, ConnectInputs, ControlHandle, HandleError, HandleResult, NoWake, SelectError,
+    SelectInputs, TransportChoice, resolve_connect, select_transport,
 };
+
+/// The remote selection this process resolved at startup, shared by the panes
+/// ([`crate::cmd::session::selected_control_addr`]) and the view stream
+/// ([`open_for_tui`]). Unset in processes that never installed one (CLI verbs,
+/// tests), which then read the environment as before.
+static CONNECT_SELECTION: std::sync::OnceLock<Option<ControlAddr>> = std::sync::OnceLock::new();
+
+/// Resolve the remote selection from `--connect` and the environment, and keep
+/// it for the life of the process. Blocking (a token file, a saved peer
+/// profile, a keyring lookup): the compositor calls it before the terminal
+/// enters the alternate screen, so a refusal is a plain error on the user's
+/// terminal and no pane or view ever starts against the wrong service.
+pub(crate) fn install_connect_selection(connect_flag: Option<&str>) -> Result<(), SelectError> {
+    let selection = resolve_ambient_connect(connect_flag)?;
+    // A second install (never expected) keeps the first answer: panes that
+    // already started used it.
+    if CONNECT_SELECTION.set(selection).is_err() {
+        tracing::debug!(target: "thegn::startup", "remote selection already installed; keeping the first");
+    }
+    Ok(())
+}
+
+/// The selection [`install_connect_selection`] kept: `None` when nothing was
+/// installed, `Some(None)` for "installed, and it is local".
+pub(crate) fn installed_connect_selection() -> Option<Option<ControlAddr>> {
+    CONNECT_SELECTION.get().cloned()
+}
+
+/// The raw selection inputs from `connect_flag` and the process environment.
+pub(crate) fn ambient_connect_inputs(connect_flag: Option<&str>) -> ConnectInputs {
+    ConnectInputs {
+        connect_flag: connect_flag.map(str::to_owned),
+        connect_env: std::env::var("THEGN_CONNECT").ok(),
+        alias: crate::cmd::session::env_control_addr(&|key| std::env::var(key).ok()),
+    }
+}
+
+/// [`resolve_connect`] over the ambient inputs, with the production credential
+/// readers. Blocking.
+pub(crate) fn resolve_ambient_connect(
+    connect_flag: Option<&str>,
+) -> Result<Option<ControlAddr>, SelectError> {
+    resolve_connect(
+        &ambient_connect_inputs(connect_flag),
+        read_connect_token,
+        resolve_peer,
+    )
+}
+
+/// The token for an origin: `THEGN_CONNECT_TOKEN`, else the file
+/// `THEGN_CONNECT_TOKEN_FILE` names. Blocking.
+fn read_connect_token() -> Option<String> {
+    if let Ok(token) = std::env::var("THEGN_CONNECT_TOKEN") {
+        return Some(token);
+    }
+    let path = std::env::var_os("THEGN_CONNECT_TOKEN_FILE")?;
+    crate::secret::resolve(&format!(
+        "file:{}",
+        std::path::PathBuf::from(path).display()
+    ))
+}
+
+/// `peer:NAME` → the saved direct profile's Iroh address. Blocking.
+#[cfg(feature = "iroh")]
+pub(crate) fn resolve_peer(name: &str) -> Result<ControlAddr, SelectError> {
+    crate::cmd::pair::peer_control_addr(name).map_err(|error| SelectError::Peer {
+        name: name.to_owned(),
+        reason: format!("{error:#}"),
+    })
+}
+
+/// `peer:NAME` needs the Iroh transport, which this build lacks.
+#[cfg(not(feature = "iroh"))]
+pub(crate) fn resolve_peer(name: &str) -> Result<ControlAddr, SelectError> {
+    Err(SelectError::PeerUnsupported(name.to_owned()))
+}
 
 /// The handle for the transport `cfg` selects. `waker` is pulsed by every
 /// stream opened from the handle, when a frame is queued for the UI loop.
+///
+/// The remote selection is the one [`install_connect_selection`] kept, so the
+/// view stream reaches the same service as the panes. A process that installed
+/// none resolves `connect_flag` and the environment here, off the loop.
 pub(crate) async fn open_for_tui(
     cfg: &Config,
     waker: Arc<dyn Waker>,
     connect_flag: Option<&str>,
 ) -> HandleResult<ControlHandle> {
-    // An unset or blank variable is no origin; `Err` is simply absent.
-    let connect_env = std::env::var("THEGN_CONNECT")
-        .ok()
-        .filter(|origin| !origin.trim().is_empty());
-    let needs_token = connect_flag
-        .into_iter()
-        .chain(connect_env.as_deref())
-        .any(|origin| !origin.trim().is_empty());
-    let token = if needs_token {
-        if let Ok(token) = std::env::var("THEGN_CONNECT_TOKEN") {
-            Some(token)
-        } else if let Some(path) = std::env::var_os("THEGN_CONNECT_TOKEN_FILE") {
-            tokio::task::spawn_blocking(move || {
-                crate::secret::resolve(&format!(
-                    "file:{}",
-                    std::path::PathBuf::from(path).display()
-                ))
-            })
-            .await
-            .map_err(|error| HandleError::Transport(error.into()))?
-        } else {
-            None
+    let remote = match installed_connect_selection() {
+        Some(selection) => selection,
+        None => {
+            let flag = connect_flag.map(str::to_owned);
+            tokio::task::spawn_blocking(move || resolve_ambient_connect(flag.as_deref()))
+                .await
+                .map_err(|error| HandleError::Transport(error.into()))?
+                .map_err(|error| HandleError::Transport(error.into()))?
         }
-    } else {
-        None
     };
-    open_for_tui_with_inputs(cfg, waker, connect_flag, connect_env.as_deref(), token).await
+    open_for_tui_with_inputs(cfg, waker, remote).await
 }
 
-/// Testable production selection path with ambient environment resolved by the
-/// caller. The token remains scoped to the selected remote transport.
+/// Testable production selection path with the remote selection resolved by
+/// the caller. Its token stays scoped to the selected remote transport.
 pub(crate) async fn open_for_tui_with_inputs(
     cfg: &Config,
     waker: Arc<dyn Waker>,
-    connect_flag: Option<&str>,
-    connect_env: Option<&str>,
-    token: Option<String>,
+    remote: Option<ControlAddr>,
 ) -> HandleResult<ControlHandle> {
-    let choice = select_transport(&tui_inputs(cfg, connect_flag, connect_env, token))
+    let choice = select_transport(&tui_inputs(cfg, remote))
         .map_err(|error| HandleError::Transport(error.into()))?;
     // Keep the production TUI entry point on the same constructor used by the
     // transport-selection tests. Only the selected branch's dependency runs:
@@ -109,18 +173,11 @@ pub(crate) async fn open_for_tui_with_inputs(
 /// usable private socket. Reading only `cfg.daemon.enabled` here started a
 /// background daemon for a `THEGN_NO_DAEMON=1` run (every perf harness sets
 /// it) and left it running after the UI exited.
-fn tui_inputs(
-    cfg: &Config,
-    connect_flag: Option<&str>,
-    connect_env: Option<&str>,
-    token: Option<String>,
-) -> SelectInputs {
+fn tui_inputs(cfg: &Config, remote: Option<ControlAddr>) -> SelectInputs {
     SelectInputs {
         caller: Caller::Tui,
         daemon_enabled: crate::handlers::startup::daemon_active(cfg),
-        connect_flag: connect_flag.map(str::to_owned),
-        connect_env: connect_env.map(str::to_owned),
-        token,
+        remote,
         ..SelectInputs::default()
     }
 }
@@ -214,10 +271,10 @@ mod tests {
         cfg.daemon.enabled = true;
         for var in ["THEGN_NO_DAEMON", "THEGN_BENCH_FIRST_FRAME_EXIT"] {
             let _state = IsolatedState::with_env(&[(var, "1")]);
-            assert!(!tui_inputs(&cfg, None, None, None).daemon_enabled, "{var}");
+            assert!(!tui_inputs(&cfg, None).daemon_enabled, "{var}");
             assert!(
                 matches!(
-                    select_transport(&tui_inputs(&cfg, None, None, None)),
+                    select_transport(&tui_inputs(&cfg, None)),
                     Ok(TransportChoice::InProcess)
                 ),
                 "{var}"
@@ -226,7 +283,7 @@ mod tests {
         let _state = IsolatedState::new();
         cfg.daemon.enabled = false;
         assert!(matches!(
-            select_transport(&tui_inputs(&cfg, None, None, None)),
+            select_transport(&tui_inputs(&cfg, None)),
             Ok(TransportChoice::InProcess)
         ));
     }

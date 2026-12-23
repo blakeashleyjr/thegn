@@ -15851,13 +15851,31 @@ async fn actions_invoke_requires_the_mapped_capability_scope_for_every_audited_a
                 "{id}: a mapped capability needs {} in addition to Write",
                 mapped.as_str()
             );
-            let exact = token(&r, &format!("write,{}", mapped.as_str()));
+            // The full requirement list: `merge-drain` also needs `git`,
+            // like `POST /v1/merge/drain`'s `may_route_merge`.
+            let needs = thegn_core::action_authz::action_requirements(id)
+                .unwrap_or_else(|e| panic!("{id}: {e:?}"))
+                .scopes;
+            let grant = needs
+                .iter()
+                .map(Scope::as_str)
+                .collect::<Vec<_>>()
+                .join(",");
+            let exact = token(&r, &grant);
             assert_eq!(
                 invoke_action_as(&r, &exact, id).await,
                 StatusCode::OK,
-                "{id}: a {} token should reach the action",
-                mapped.as_str()
+                "{id}: a {grant} token should reach the action"
             );
+            if needs.len() > 2 {
+                let narrow = token(&r, &format!("write,{}", mapped.as_str()));
+                assert_eq!(
+                    invoke_action_as(&r, &narrow, id).await,
+                    StatusCode::FORBIDDEN,
+                    "{id}: write,{} alone is narrower than {grant}",
+                    mapped.as_str()
+                );
+            }
         } else {
             assert_eq!(
                 invoke_action_as(&r, &write, id).await,

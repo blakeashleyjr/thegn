@@ -45,6 +45,7 @@ print_env() {
   host_session_env
   printf 'unset %s\n' "$pane_vars"
   printf "export %s='%s'\n" XDG_STATE_HOME "$state"
+  printf "export %s='%s'\n" THEGN_STATE_DIR "$state"
   printf "export %s='%s'\n" XDG_RUNTIME_DIR "$real_run"
   printf "export %s='%s'\n" THEGN_DIR "$root/home"
   printf "export %s='%s'\n" THEGN_CONFIG_DIR "$cfg"
@@ -208,6 +209,7 @@ launch() {
   set -- "$@" \
     "THEGN_ALACRITTY_CONFIG=$checkout/config/alacritty.toml" \
     "XDG_STATE_HOME=$state" \
+    "THEGN_STATE_DIR=$state" \
     "XDG_RUNTIME_DIR=$real_run" \
     "THEGN_DIR=$root/home" \
     "THEGN_CONFIG_DIR=$cfg" \
@@ -234,6 +236,7 @@ daemon() {
   set -- "$@" \
     "THEGN_ALACRITTY_CONFIG=$checkout/config/alacritty.toml" \
     "XDG_STATE_HOME=$state" \
+    "THEGN_STATE_DIR=$state" \
     "XDG_RUNTIME_DIR=$real_run" \
     "THEGN_DIR=$root/home" \
     "THEGN_CONFIG_DIR=$cfg" \
