@@ -33,10 +33,14 @@ a repo's `.thegn.toml` do not change the channel.
 An installed instance ignores a `THEGN_CHANNEL` that disagrees with it, logs a
 warning and shows a note in `thegn doctor`. A variable inherited from a dev
 pane therefore never turns on experimental features over your stable data.
+The warning also appears when the variable matches the instance's default but
+its `config.toml` selects the other channel. Each instance reads only its own
+`config.toml`, so another instance's config directory never changes it, and a
+dev build on your stable data still runs stable unless that file opts in.
 `THEGN_CHANNEL` still picks the channel for a throwaway instance (an
-`XDG_STATE_HOME` that is neither the stable nor the dev state directory) and
-for the dev build (`nix run .#dev`) on the default directories. On Windows
-installed instances are not recognised, so `THEGN_CHANNEL` always applies.
+`XDG_STATE_HOME` that is neither the stable nor the dev state directory). On
+Windows installed instances are not recognised, so `THEGN_CHANNEL` always
+applies.
 
 ## What is dev-only
 

@@ -125,28 +125,24 @@ impl ChannelInputs {
     /// dev pane never enables dev features on stable data.
     ///
     /// Without an installed instance the order is `THEGN_CHANNEL`, the
-    /// `channel` key, the compiled default. A dev-channel build on the stable
-    /// roots (`nix profile install .#dev`) also takes that order: choosing that
-    /// binary is itself the opt-in.
+    /// `channel` key, the compiled default. The compiled default never
+    /// overrides an installed instance: a dev-feature binary on stable data
+    /// still runs stable unless that instance's config opts in.
     pub fn resolve(self) -> ChannelResolution {
-        let pinned_by = self
-            .instance
-            .filter(|i| !(*i == LocalInstance::Stable && self.compiled == Channel::Dev));
-        let Some(instance) = pinned_by else {
+        let Some(instance) = self.instance else {
             return ChannelResolution {
                 channel: self.env.or(self.config).unwrap_or(self.compiled),
-                pinned_by,
+                pinned_by: None,
                 ignored_env: None,
             };
         };
-        let default = instance.default_channel();
-        let channel = self.config.unwrap_or(default);
+        let channel = self.config.unwrap_or_else(|| instance.default_channel());
         ChannelResolution {
             channel,
-            pinned_by,
-            // The dev launchers always export `THEGN_CHANNEL=dev`; matching the
-            // instance's default is not a contradiction worth a warning.
-            ignored_env: self.env.filter(|env| *env != channel && *env != default),
+            pinned_by: Some(instance),
+            // Any disagreement is reported, including a variable that matches
+            // the instance default but not its configured channel.
+            ignored_env: self.env.filter(|env| *env != channel),
         }
     }
 }
@@ -363,25 +359,24 @@ mod tests {
             (dev, None, None, Dev, None),
             (dev, None, Some(Dev), Dev, None),
             (dev, None, Some(Stable), Dev, Some(Stable)),
-            (dev, Some(Stable), Some(Dev), Stable, None),
+            (dev, Some(Stable), Some(Dev), Stable, Some(Dev)),
+            (stable, Some(Dev), Some(Stable), Dev, Some(Stable)),
         ] {
-            let got = inputs(instance, config, env, Stable);
-            assert_eq!(
-                (got.channel, got.ignored_env, got.pinned_by),
-                (channel, ignored, instance),
-                "{instance:?} config={config:?} env={env:?}"
-            );
+            for compiled in [Stable, Dev] {
+                let got = inputs(instance, config, env, compiled);
+                assert_eq!(
+                    (got.channel, got.ignored_env, got.pinned_by),
+                    (channel, ignored, instance),
+                    "{instance:?} config={config:?} env={env:?} compiled={compiled:?}"
+                );
+            }
         }
     }
 
     #[test]
-    fn unnamed_roots_and_dev_builds_keep_the_environment_override() {
+    fn unnamed_roots_keep_the_environment_override() {
         use Channel::{Dev, Stable};
-        for (instance, compiled) in [
-            (None, Stable),
-            (None, Dev),
-            (Some(LocalInstance::Stable), Dev),
-        ] {
+        for (instance, compiled) in [(None, Stable), (None, Dev)] {
             for env in [Stable, Dev] {
                 let got = inputs(instance, None, Some(env), compiled);
                 assert_eq!((got.channel, got.pinned_by), (env, None));

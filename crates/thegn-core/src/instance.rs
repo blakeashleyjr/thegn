@@ -42,13 +42,36 @@ impl LocalInstance {
         }
     }
 
+    /// This instance's own config directory under the account `home`.
+    pub fn config_dir(self, home: &Path) -> Option<PathBuf> {
+        let key = match self {
+            Self::Stable => "stable_config",
+            Self::Dev => "dev_config",
+        };
+        layout_path(key).map(|path| home.join(path))
+    }
+
     /// The instance that owns `state_home` under the account `home`. The state
     /// root decides because it holds the database and the daemon; `None` for
     /// any other root (tests, throwaway instances).
     pub fn owning_state_home(state_home: &Path, home: &Path) -> Option<Self> {
+        Self::owning_state_home_by(state_home, home, |path| path.to_path_buf())
+    }
+
+    /// [`Self::owning_state_home`] comparing `normalize(state_home)` with
+    /// `normalize(<home>/<instance state>)`, so both sides can be resolved the
+    /// same way (for example through symlinks).
+    pub fn owning_state_home_by(
+        state_home: &Path,
+        home: &Path,
+        normalize: impl Fn(&Path) -> PathBuf,
+    ) -> Option<Self> {
+        let wanted = normalize(state_home);
         [(Self::Stable, "stable_state"), (Self::Dev, "dev_state")]
             .into_iter()
-            .find(|(_, key)| layout_path(key).is_some_and(|path| home.join(path) == state_home))
+            .find(|(_, key)| {
+                layout_path(key).is_some_and(|path| normalize(&home.join(path)) == wanted)
+            })
             .map(|(instance, _)| instance)
     }
 }

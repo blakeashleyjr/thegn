@@ -145,13 +145,25 @@ pub fn resolve(
 /// The installed instance whose state root this process uses. Compares against
 /// the state home from before any profile reroot, so every profile of an
 /// instance counts as that instance.
-fn current_instance() -> Option<LocalInstance> {
-    let home = crate::platform::account_home().filter(|home| home.is_absolute())?;
-    let state_home = thegn_core::profile::default_state_home();
+fn identify_instance(
+    state_home: &std::path::Path,
+    home: &std::path::Path,
+) -> Option<LocalInstance> {
     let real =
         |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    LocalInstance::owning_state_home(&state_home, &home)
-        .or_else(|| LocalInstance::owning_state_home(&real(&state_home), &real(&home)))
+    LocalInstance::owning_state_home(state_home, home)
+        .or_else(|| LocalInstance::owning_state_home_by(state_home, home, real))
+}
+
+/// The installed instance whose state root this process uses, with the
+/// `config.toml` that instance owns. The opt-in is read from that file, never
+/// from the ambient config directory, so another instance's config cannot
+/// change this instance's channel.
+fn current_instance() -> Option<(LocalInstance, std::path::PathBuf)> {
+    let home = crate::platform::account_home().filter(|home| home.is_absolute())?;
+    let instance = identify_instance(&thegn_core::profile::default_state_home(), &home)?;
+    let config = instance.config_dir(&home)?.join("config.toml");
+    Some((instance, config))
 }
 
 /// Resolve from the real process environment and install the result. Returns
@@ -159,9 +171,13 @@ fn current_instance() -> Option<LocalInstance> {
 /// usually runs before the log subscriber exists, so follow it with
 /// [`warn_ignored_env`] once logging is installed.
 pub fn resolve_and_install() -> Channel {
-    let body = thegn_core::fsperm::read_regular_text_bounded(&Config::path(), MAX_CONFIG_BYTES);
+    let (instance, config_path) = match current_instance() {
+        Some((instance, path)) => (Some(instance), path),
+        None => (None, Config::path()),
+    };
+    let body = thegn_core::fsperm::read_regular_text_bounded(&config_path, MAX_CONFIG_BYTES);
     let resolution = resolve(
-        current_instance(),
+        instance,
         body.ok().as_deref(),
         &thegn_core::config::ProcessEnv,
     );
@@ -316,7 +332,6 @@ mod tests {
 
     /// THE-4039: a `THEGN_CHANNEL=dev` leaked into a stable process must not
     /// turn on dev features over stable data.
-    #[cfg(not(feature = "dev"))]
     #[test]
     fn dev_env_on_the_stable_instance_resolves_to_stable_and_warns() {
         let stable = Some(LocalInstance::Stable);
@@ -341,6 +356,56 @@ mod tests {
             assert_eq!(resolution.channel, channel, "{body:?} {env:?}");
             assert_eq!(captured_warnings(|| warn_if_ignored(&resolution)), "");
         }
+
+        // A variable that matches the instance default but not its configured
+        // channel still disagrees with the effective channel, in both directions.
+        for (instance, body, env) in [
+            (LocalInstance::Dev, "channel = \"stable\"", "dev"),
+            (LocalInstance::Stable, "channel = \"dev\"", "stable"),
+        ] {
+            let resolution = resolve(Some(instance), Some(body), &Env(Some(env)));
+            let log = captured_warnings(|| warn_if_ignored(&resolution));
+            assert!(
+                log.contains(&format!("ignoring THEGN_CHANNEL={env}")),
+                "{log}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn instance_is_identified_through_symlinked_state_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let alias = dir.path().join("alias");
+        for key in ["stable_state", "dev_state"] {
+            let path = home.join(thegn_core::instance::layout_path(key).unwrap());
+            std::fs::create_dir_all(&path).unwrap();
+        }
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+        let real = |key| home.join(thegn_core::instance::layout_path(key).unwrap());
+        let via_alias = |key| alias.join(thegn_core::instance::layout_path(key).unwrap());
+        for (key, instance) in [
+            ("stable_state", LocalInstance::Stable),
+            ("dev_state", LocalInstance::Dev),
+        ] {
+            // Resolved state root with the account home reached by an alias,
+            // and the reverse.
+            assert_eq!(identify_instance(&real(key), &alias), Some(instance));
+            assert_eq!(identify_instance(&via_alias(key), &home), Some(instance));
+        }
+        let independent = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&independent).unwrap();
+        assert_eq!(identify_instance(&independent, &home), None);
+    }
+
+    #[test]
+    fn each_instance_reads_only_its_own_config() {
+        let home = std::path::Path::new("/home/example");
+        let stable = LocalInstance::Stable.config_dir(home).unwrap();
+        let dev = LocalInstance::Dev.config_dir(home).unwrap();
+        assert_ne!(stable, dev);
+        assert!(stable.starts_with(home) && dev.starts_with(home));
     }
 
     #[test]

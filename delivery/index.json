@@ -1732,6 +1732,18 @@
       "archive_path": "openspec/changes/archive/2026-09-30-centralize-tracker-http-policy/"
     },
     {
+      "change": "channel-follows-instance",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4039",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "The release channel follows the installed instance and its own config.toml; an ignored THEGN_CHANNEL is reported. Lane units calling thegn --instance, stg.sh retirement and the SCRIPT-AUDIT/Dogfood record remain pending external delivery."
+    },
+    {
       "change": "classify-agent-attempt-failures",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

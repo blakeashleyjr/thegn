@@ -1860,7 +1860,9 @@ fn daemon_channel_line(cli: thegn_core::channel::Channel, daemon: Option<Option<
         Some(None) => "unknown (older daemon)".to_string(),
         Some(Some(ch)) if ch == cli.as_str() => format!("{ch} (matches)"),
         Some(Some(ch)) if ch == Channel::Stable.as_str() && cli == Channel::Dev => {
-            format!("{ch} — MISMATCH: this CLI is dev; restart the daemon with THEGN_CHANNEL=dev")
+            format!(
+                "{ch} — MISMATCH: this CLI is dev; restart the daemon from the dev instance (`thegn --instance dev daemon stop`, then rerun) or after setting channel = \"dev\" in the instance's config.toml"
+            )
         }
         Some(Some(ch)) => format!("{ch} (this CLI is {})", cli.as_str()),
     }
@@ -13822,7 +13824,7 @@ args = ["--verbose"]
         );
         assert_eq!(
             daemon_channel_line(Channel::Dev, Some(Some("stable"))),
-            "stable — MISMATCH: this CLI is dev; restart the daemon with THEGN_CHANNEL=dev"
+            "stable — MISMATCH: this CLI is dev; restart the daemon from the dev instance (`thegn --instance dev daemon stop`, then rerun) or after setting channel = \"dev\" in the instance's config.toml"
         );
         assert_eq!(
             daemon_channel_line(Channel::Stable, Some(Some("dev"))),

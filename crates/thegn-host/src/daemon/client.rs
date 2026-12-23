@@ -186,7 +186,7 @@ fn channel_from_scope_reply(value: &Value) -> Option<String> {
 fn verify_daemon_channel(actual: Option<&str>, expected: &str) -> Result<()> {
     if let Some(actual) = actual.filter(|actual| *actual != expected) {
         return Err(crate::public_refusal(format!(
-            "this thegn CLI uses the {expected} channel but reached a {actual} channel daemon; use the matching thegn instance or socket, or restart the daemon with THEGN_CHANNEL={expected}"
+            "this thegn CLI uses the {expected} channel but reached a {actual} channel daemon; use the matching thegn instance (`thegn --instance <name>`) or socket, or set channel = \"{expected}\" in this instance's config.toml and restart the daemon"
         )));
     }
     Ok(())

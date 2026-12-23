@@ -2777,6 +2777,13 @@
       "changes": [
         "gui-client-iroh-transport"
       ]
+    },
+    {
+      "issue": "THE-4039",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "channel-follows-instance"
+      ]
     }
   ]
 }
