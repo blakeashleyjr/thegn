@@ -163,7 +163,7 @@ impl EntityKind {
                 EntityKind::Function
             }
             "method_declaration" | "method_definition" => EntityKind::Method,
-            "struct_item" | "type_declaration" => EntityKind::Struct,
+            "struct_item" | "type_declaration" | "type_spec" => EntityKind::Struct,
             "enum_item" | "enum_declaration" => EntityKind::Enum,
             "trait_item" => EntityKind::Trait,
             "impl_item" => EntityKind::Impl,
@@ -284,7 +284,7 @@ static GO: LazyLock<Grammar> = LazyLock::new(|| {
         r#"
         (function_declaration name: (identifier) @name) @def
         (method_declaration name: (field_identifier) @name) @def
-        (type_declaration (type_spec name: (type_identifier) @name)) @def
+        (type_declaration (type_spec name: (type_identifier) @name) @def)
         "#,
     )
 });
@@ -391,6 +391,10 @@ pub fn entities_for_diff(new_source: &str, lang: Lang, hunks: &[PatchHunk]) -> V
     }
     // Accumulate (added, deleted) per entity index.
     let mut acc: Vec<(u32, u32)> = vec![(0, 0); entities.len()];
+    // Every added new-file line, so `Touch::Added` can require that an entity's
+    // whole span is new (a nested entity's lines count toward its parent here,
+    // unlike the innermost attribution of the churn counters).
+    let mut added_lines = std::collections::BTreeSet::new();
     // Find the entity owning a 1-based new-file line (innermost = narrowest).
     let owner = |line: u32| innermost_containing(&entities, line);
 
@@ -406,6 +410,7 @@ pub fn entities_for_diff(new_source: &str, lang: Lang, hunks: &[PatchHunk]) -> V
                     if let Some(i) = owner(new_line) {
                         acc[i].0 += 1;
                     }
+                    added_lines.insert(new_line);
                     new_line += 1;
                 }
                 LineKind::Del => {
@@ -427,10 +432,12 @@ pub fn entities_for_diff(new_source: &str, lang: Lang, hunks: &[PatchHunk]) -> V
         .zip(acc)
         .filter(|(_, (a, d))| *a > 0 || *d > 0)
         .map(|(e, (added, deleted))| {
-            // Touch heuristic: only-adds with no deletes ⇒ Added; only-deletes ⇒
-            // Removed; both ⇒ Modified.
+            // Touch heuristic: every line of the entity added (and nothing
+            // deleted) ⇒ Added; only-deletes ⇒ Removed; anything else, such as
+            // a line inserted into an existing body, ⇒ Modified.
+            let fully_added = (e.start_line..=e.end_line).all(|l| added_lines.contains(&l));
             let touch = match (added > 0, deleted > 0) {
-                (true, false) => Touch::Added,
+                (true, false) if fully_added => Touch::Added,
                 (false, true) => Touch::Removed,
                 _ => Touch::Modified,
             };
@@ -876,6 +883,105 @@ diff --git a/x.rs b/x.rs
             assert_eq!(keep.touch, Touch::Removed);
             assert!(keep.deleted > 0 && keep.added == 0);
         }
+    }
+
+    #[test]
+    fn entities_for_diff_insert_into_existing_body_is_modified_not_added() {
+        // One line inserted into a function that already existed: the entity
+        // is edited, not new, so it must not read as "add `grow`".
+        let new_source = "\
+fn grow() -> i32 {
+    let x = 1;
+    let y = 2;
+    x + y
+}
+";
+        let diff = "\
+diff --git a/x.rs b/x.rs
+--- a/x.rs
++++ b/x.rs
+@@ -1,4 +1,5 @@
+ fn grow() -> i32 {
+     let x = 1;
++    let y = 2;
+     x + y
+ }
+";
+        let files = parse_patch(diff);
+        let changes = entities_for_diff(new_source, Lang::Rust, &files[0].hunks);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(changes[0].name, "grow");
+        assert_eq!((changes[0].added, changes[0].deleted), (1, 0));
+        assert_eq!(changes[0].touch, Touch::Modified);
+    }
+
+    #[test]
+    fn entities_for_diff_new_class_with_methods_is_added() {
+        // A wholly new class is Added even though its method lines are
+        // attributed to the (also new) method.
+        let new_source = "\
+class Widget {
+  render() {
+    return 1;
+  }
+}
+";
+        let diff = "\
+diff --git a/x.js b/x.js
+--- a/x.js
++++ b/x.js
+@@ -0,0 +1,5 @@
++class Widget {
++  render() {
++    return 1;
++  }
++}
+";
+        let files = parse_patch(diff);
+        let changes = entities_for_diff(new_source, Lang::JavaScript, &files[0].hunks);
+        assert_eq!(changes.len(), 2, "{changes:?}");
+        assert!(
+            changes.iter().all(|c| c.touch == Touch::Added),
+            "{changes:?}"
+        );
+    }
+
+    #[test]
+    fn go_grouped_type_declaration_gives_each_type_its_own_span() {
+        let src = "\
+package main
+
+type (
+\tA struct {
+\t\tx int
+\t}
+\tB struct {
+\t\ty int
+\t}
+)
+";
+        let ents = parse_entities(src, Lang::Go);
+        let a = ents.iter().find(|e| e.name == "A").unwrap();
+        let b = ents.iter().find(|e| e.name == "B").unwrap();
+        assert_eq!((a.start_line, a.end_line), (4, 6), "{ents:?}");
+        assert_eq!((b.start_line, b.end_line), (7, 9), "{ents:?}");
+        assert_eq!(a.kind, EntityKind::Struct);
+
+        // An edit inside `A` belongs to `A`, not to the group's last type.
+        let diff = "\
+diff --git a/x.go b/x.go
+--- a/x.go
++++ b/x.go
+@@ -4,3 +4,3 @@ type (
+ \tA struct {
+-\t\tz int
++\t\tx int
+ \t}
+";
+        let files = parse_patch(diff);
+        let changes = entities_for_diff(src, Lang::Go, &files[0].hunks);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(changes[0].name, "A");
     }
 
     #[test]
