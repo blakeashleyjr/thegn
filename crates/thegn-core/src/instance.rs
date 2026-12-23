@@ -17,6 +17,35 @@ pub fn layout_path(name: &str) -> Option<&'static Path> {
     })
 }
 
+/// Whether this binary may open an installed instance's state: a release
+/// profile build without the test helpers. `cargo build`, `cargo test` and any
+/// build that unified `test-utils` into this crate are not.
+pub const RELEASE_STAMPED: bool = !cfg!(any(debug_assertions, test, feature = "test-utils"));
+
+/// The marker file inside `state_home`, when the installers (`just live`,
+/// `just update`, the Home Manager module) marked that root as an instance's.
+/// Presence is what counts; a dangling link still marks the root.
+pub fn root_marker(state_home: &Path) -> Option<PathBuf> {
+    let marker = state_home.join(layout_path("root_marker")?);
+    marker.symlink_metadata().is_ok().then_some(marker)
+}
+
+/// Refuse a marked state root to a build that is not `release_stamped`
+/// (callers pass [`RELEASE_STAMPED`]). Reads only; creates nothing.
+pub fn check_state_root(state_home: &Path, release_stamped: bool) -> Result<(), String> {
+    if release_stamped {
+        return Ok(());
+    }
+    match root_marker(state_home) {
+        None => Ok(()),
+        Some(marker) => Err(format!(
+            "this is a debug or test build of thegn, and {} belongs to an installed instance (marked by {}); nothing was opened or written. Run `thegn` (stable) or `thegn-dev` (dev), or use `thegn-debug` for this build with throwaway state",
+            state_home.display(),
+            marker.display()
+        )),
+    }
+}
+
 /// Environment names that route a process to one thegn installation.
 pub const INSTANCE_VARS: &[&str] = &[
     "THEGN_CHANNEL",
@@ -88,8 +117,12 @@ pub fn resolve_instance(name: &str, installed: &InstalledInstances) -> Result<In
         ));
     }
     let bin_dir = binary.parent().unwrap_or(&binary).to_path_buf();
+    // `thegn` on PATH always means stable, so only stable's directory leads.
+    // The dev binary shares that file name: its directory is dropped instead,
+    // and `thegn-dev` or `$THEGN_BIN` reach it.
+    let lead = (name == "stable").then(|| bin_dir.clone());
     let path = std::env::join_paths(
-        std::iter::once(bin_dir.clone()).chain(
+        lead.into_iter().chain(
             installed
                 .path
                 .iter()
@@ -97,7 +130,7 @@ pub fn resolve_instance(name: &str, installed: &InstalledInstances) -> Result<In
                 .filter(move |dir| dir != &bin_dir),
         ),
     )
-    .map_err(|error| format!("cannot prepend instance binary directory to PATH: {error}"))?;
+    .map_err(|error| format!("cannot build PATH for the instance: {error}"))?;
     let mut set = vec![
         ("HOME", installed.home.as_os_str().to_owned()),
         ("THEGN_BIN", binary.as_os_str().to_owned()),
@@ -230,6 +263,33 @@ mod tests {
                 .any(|(key, value)| { *key == "THEGN_CHANNEL" && value == &dev })
         );
         assert!(resolve_instance("other", &installed()).is_err());
+    }
+
+    #[test]
+    fn thegn_on_path_is_never_the_dev_binary() {
+        let mut installed = installed();
+        let dev_bin = installed.dev_binary.parent().unwrap().to_path_buf();
+        let inherited = [dev_bin.clone(), fixture_path("/usr/bin")];
+        installed.path = Some(std::env::join_paths(&inherited).unwrap());
+        let path_dirs = |name: &str| -> Vec<PathBuf> {
+            let resolved = resolve_instance(name, &installed).unwrap();
+            let (_, path) = resolved.set.iter().find(|(key, _)| *key == "PATH").unwrap();
+            std::env::split_paths(path).collect()
+        };
+        assert_eq!(path_dirs("dev"), [fixture_path("/usr/bin")]);
+        assert_eq!(path_dirs("stable")[0], fixture_path("/nix/profile/bin"));
+    }
+
+    #[test]
+    fn only_a_stamped_build_may_open_a_marked_root() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(check_state_root(root.path(), false).is_ok());
+        let marker = root.path().join(layout_path("root_marker").unwrap());
+        std::fs::write(&marker, "stable\n").unwrap();
+        let error = check_state_root(root.path(), false).unwrap_err();
+        assert!(error.contains(&marker.display().to_string()), "{error}");
+        assert!(error.contains("thegn-dev"), "{error}");
+        assert!(check_state_root(root.path(), true).is_ok());
     }
 
     #[test]

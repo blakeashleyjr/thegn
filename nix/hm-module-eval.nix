@@ -19,6 +19,16 @@
       });
       default = {};
     };
+    options.xdg.stateFile = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule {
+        options.text = lib.mkOption {type = lib.types.str;};
+        options.force = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+        };
+      });
+      default = {};
+    };
     options.assertions = lib.mkOption {
       type = lib.types.listOf (lib.types.submodule {
         options = {

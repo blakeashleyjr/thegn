@@ -83,3 +83,30 @@ fn open_at_allows_a_distinct_path() {
 
     assert!(Db::open_at(&path).is_ok());
 }
+
+#[test]
+fn writable_opens_refuse_a_marked_root_and_write_nothing() {
+    let isolated = isolated_state();
+    let root = isolated.root().join("installed");
+    std::fs::create_dir(&root).unwrap();
+    let marker = root.join(crate::instance::layout_path("root_marker").unwrap());
+    std::fs::write(&marker, "dev\n").unwrap();
+    let path = root.join("thegn/thegn.db");
+
+    let errors = [
+        Db::open_at(&path).err(),
+        Db::open_existing_write_at(&path).err(),
+        Db::open_at_allowing_older_build(&path).err(),
+    ];
+    for error in errors {
+        let error = error.expect("a marked root must be refused").to_string();
+        assert!(
+            error.contains("belongs to an installed instance"),
+            "{error}"
+        );
+    }
+    assert!(!root.join("thegn").exists());
+
+    std::fs::remove_file(&marker).unwrap();
+    assert!(Db::open_at(&path).is_ok());
+}

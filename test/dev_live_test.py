@@ -169,6 +169,7 @@ class DevLiveTests(unittest.TestCase):
             "dev_state=.dev/state\n"
             "dev_home=.dev/home\n"
             "dev_config=.config/thegn-dev\n"
+            "root_marker=thegn.instance\n"
         )
         stable = home / ".stable/thegn"
         stable.parent.mkdir(parents=True)
@@ -186,6 +187,10 @@ class DevLiveTests(unittest.TestCase):
 
         self.assertEqual(stable.read_bytes(), b"stable binary")
         self.assertEqual((home / ".dev/bin/thegn").read_bytes(), b"prebuilt dev binary")
+        self.assertEqual((home / ".dev/state/thegn.instance").read_text(), "dev\n")
+        for name in ("thegn-dev", "tg-dev"):
+            self.assertTrue(os.access(home / ".local/bin" / name, os.X_OK))
+        self.assertFalse((home / ".local/bin/thegn").exists())
 
     def test_prebuilt_dev_install_refuses_stable_build_record_destination(self):
         home = self.root / "home"
@@ -198,6 +203,7 @@ class DevLiveTests(unittest.TestCase):
             "dev_state=.dev/state\n"
             "dev_home=.dev/home\n"
             "dev_config=.config/thegn-dev\n"
+            "root_marker=thegn.instance\n"
         )
         stable = home / ".dev/bin/thegn.build.json"
         stable.parent.mkdir(parents=True)
@@ -227,6 +233,7 @@ class DevLiveTests(unittest.TestCase):
             "dev_state=.dev/state\n"
             "dev_home=.dev/home\n"
             "dev_config=.config/thegn-dev\n"
+            "root_marker=thegn.instance\n"
         )
         stable = home / ".dev/bin/.build.lock"
         built = self.root / "built"
@@ -252,6 +259,7 @@ class DevLiveTests(unittest.TestCase):
             "dev_state=.dev/state\n"
             "dev_home=.dev/home\n"
             "dev_config=.config/thegn-dev\n"
+            "root_marker=thegn.instance\n"
         )
         built = self.root / "built"
         built.write_bytes(b"prebuilt dev binary")
@@ -304,6 +312,35 @@ class DevLiveTests(unittest.TestCase):
         expected = live.dev_env({}, paths, "info", 20, 5)
         for name in ("XDG_STATE_HOME", "THEGN_DIR", "THEGN_CONFIG_DIR", "THEGN_CHANNEL", "THEGN_NO_MIGRATE"):
             self.assertEqual(launcher[name], expected[name])
+
+    def test_dev_launchers_start_the_dev_binary_and_keep_foreign_files(self):
+        home = self.root / "ho me"
+        paths = live.dev_paths(home)
+        paths["bin"].parent.mkdir(parents=True)
+        paths["bin"].write_text("#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\"\n")
+        paths["bin"].chmod(0o755)
+        live.install_launchers(home, paths)
+        launcher = home / ".local/bin/thegn-dev"
+        output = subprocess.run([str(launcher), "wt", "a b"], check=True, stdout=subprocess.PIPE, text=True, timeout=30).stdout
+        self.assertEqual(output.splitlines(), [str(paths["bin"]), "--instance", "dev", "wt", "a b"])
+
+        launcher.write_text("#!/bin/sh\necho mine\n")
+        alias = home / ".local/bin/tg-dev"
+        alias.unlink()
+        alias.symlink_to("/nonexistent")
+        live.install_launchers(home, paths)
+        self.assertEqual(launcher.read_text(), "#!/bin/sh\necho mine\n")
+        self.assertTrue(alias.is_symlink())
+
+    def test_mark_root_keeps_an_existing_marker_link(self):
+        state = self.root / "state"
+        live.mark_root(state, "stable")
+        marker = state / "thegn.instance"
+        self.assertEqual(marker.read_text(), "stable\n")
+        marker.unlink()
+        marker.symlink_to("/nonexistent")
+        live.mark_root(state, "stable")
+        self.assertTrue(marker.is_symlink())
 
     def test_dev_daemons_filter_state_and_command(self):
         proc = self.root / "proc"

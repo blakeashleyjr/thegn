@@ -2375,7 +2375,7 @@ fn pane_instance_note_table() {
     assert_eq!(
         pane_instance_note(Some("/run/other-thegn.sock"), "/run/thegn.sock").as_deref(),
         Some(
-            "this shell is a pane of another thegn instance (control socket /run/other-thegn.sock); this binary uses /run/thegn.sock: in a dev pane run $THEGN_BIN or put ~/.thegn-devel/bin first on PATH"
+            "this shell is a pane of another thegn instance (control socket /run/other-thegn.sock); this binary uses /run/thegn.sock: in a dev pane run thegn-dev"
         )
     );
 }
@@ -3909,7 +3909,7 @@ fn pane_instance_note(pane_socket: Option<&str>, own_socket: &str) -> Option<Str
         return None;
     }
     Some(format!(
-        "this shell is a pane of another thegn instance (control socket {}); this binary uses {}: in a dev pane run $THEGN_BIN or put ~/.thegn-devel/bin first on PATH",
+        "this shell is a pane of another thegn instance (control socket {}); this binary uses {}: in a dev pane run thegn-dev",
         clean_instance_value(pane_socket),
         clean_instance_value(own_socket),
     ))

@@ -120,7 +120,7 @@ Anything that compiles runs on the Mac (see the guard note below).
 | `live`                | `[level size_mb files *flags]` | Build when inputs changed, install to `~/.thegn-devel/bin/thegn`, start the dev instance (`--here`, `--restart-daemon`, `--prebuilt`).                                | Mac (only when source changed)          | OK     |
 | `live-plan`           | `[level size_mb files *flags]` | What `live` would do; changes nothing.                                                                                                                                | light                                   | OK     |
 | `update`              | `[target] [*args]`             | Update stable or dev from a verified release or a source build; no target prints status. Dispatches to `scripts/update_instance.py`.                                  | light (source targets build on the Mac) | OK     |
-| `devel`               |                                | Dev instance with the DEBUG build (`target/debug/thegn`) via `scripts/devel-launch.sh`.                                                                               | Mac                                     | DUP    |
+| `devel`               |                                | DEBUG build with the dev config and its own state (`~/.thegn-devel-debug`).                                                                                           | Mac                                     | DUP    |
 | `devel-env`           |                                | Print the dev instance environment as `export` lines.                                                                                                                 | light                                   | OK     |
 | `devel-desktop`       |                                | Print a `.desktop` entry for the dev instance.                                                                                                                        | light                                   | OK     |
 | `run`                 | `*args`                        | Build, then run a subcommand against the debug build (`just run list`).                                                                                               | Mac                                     | OK     |
@@ -318,7 +318,7 @@ symbol was checked in the tree.
 ### DUPLICATE or overlapping
 
 - `attach` is an alias of `start`. `start`, `start-dev` and `start-mq` are three copies of one shell body that differ only by `THEGN_CHANNEL=dev` or the `--set merge_queue.*` flags; `install-clean` is the same launch with a random state dir. `start-dev` is the only one named in the docs (`two-instances.md`); `attach`, `start-mq` and `install-clean` are referenced by no doc, script or workflow.
-- `devel` (debug build) and `live` (release build) both run the dev instance through `devel-launch.sh`; `host` and `run` overlap `start`.
+- `devel` (debug build, own state root) and `live` (release build, the dev instance) both launch through `devel-launch.sh`; `host` and `run` overlap `start`.
 - `fmt-check` (`nix fmt -- --ci`) duplicates the `treefmt --ci` step inside `lint`.
 - `ratchets-all` runs `ratchets` plus the Rust ratchet tests that `test` already runs; `contract-ratchets` repeats three tests that `test` also selects (kept deliberately as a labelled preflight).
 - `test-sprite`, `sprites-live` and `sprites-live-recycle` are three entry points to live Sprites runs; `test-sprite` is referenced by nothing.

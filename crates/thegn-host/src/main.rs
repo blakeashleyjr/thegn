@@ -2320,6 +2320,23 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     // owns the screen), writes a best-effort crash report, and prints a notice.
     // See `thegn_core::log_trace::install_panic_hook`.
     thegn_core::log_trace::install_panic_hook();
+
+    // A debug or test build must not open an installed instance's state root
+    // (THE-4035). Decide before anything can panic, so neither the crash writer
+    // nor the startup-error log touches that root; the refusal itself waits
+    // until `--help` and the embedded-output commands, which open no state,
+    // have had their turn.
+    let marked_root = thegn_core::instance::check_state_root(
+        &thegn_core::util::xdg_state_home(),
+        thegn_core::instance::RELEASE_STAMPED,
+    );
+    if marked_root.is_err() {
+        error_policy.record = false;
+        thegn_core::diagnostics::configure_crash(
+            false,
+            thegn_core::diagnostics::DEFAULT_CRASH_RETENTION,
+        );
+    }
     thegn_core::db::set_background_worker_hook(background_qos);
 
     // Parse through the grouped-help wrapper (cli_help) so top-level --help
@@ -2347,6 +2364,7 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     {
         return command_intent::dispatch_static(intent, cli.config.as_deref());
     }
+    marked_root.map_err(public_refusal)?;
 
     // One-time superzej → thegn state migration (renames the old state/config/
     // app-home roots). MUST run before profile::reroot (profile roots live

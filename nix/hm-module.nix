@@ -2465,5 +2465,13 @@ in {
     xdg.configFile."thegn/config.toml" = lib.mkIf cfg.manageConfig {
       source = configFile;
     };
+
+    # Mark the default state root as an installed instance's, so debug builds
+    # refuse it (`root_marker` in instance-layout.txt). `just update stable` may
+    # have written the same marker as a plain file, hence `force`.
+    xdg.stateFile."thegn.instance" = {
+      text = "stable\n";
+      force = true;
+    };
   };
 }

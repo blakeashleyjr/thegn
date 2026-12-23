@@ -1328,7 +1328,7 @@ impl Db {
     /// changing journal mode, or running startup pruning. Callers must hold the
     /// shared maintenance lease before using the returned handle.
     pub fn open_existing_write_at(path: &std::path::Path) -> Result<Option<Db>> {
-        refuse_real_state_write(path);
+        refuse_real_state_write(path)?;
         // Only a missing file is absence. A directory, a dangling link or a
         // path that cannot be inspected is an error, not an empty store.
         if !Self::read_only_file_exists(path)? {
@@ -1771,19 +1771,27 @@ pub(crate) fn db_path() -> PathBuf {
 
 /// Prevent test builds from writing through an opener to the user's live
 /// XDG state database. `test-utils` is enabled for dependent host and svc test
-/// binaries, including host integration tests; ordinary builds compile this
-/// into an inline no-op.
+/// binaries, including host integration tests.
+///
+/// Every build without a release stamp is also refused, as an error, a database
+/// under a state root marked as an installed instance's (THE-4035). `main`
+/// refuses the ambient root earlier; this covers explicit paths.
 #[inline]
-fn refuse_real_state_write(_path: &Path) {
+fn refuse_real_state_write(path: &Path) -> Result<()> {
+    if let Some(state_home) = path.parent().and_then(Path::parent) {
+        crate::instance::check_state_root(state_home, crate::instance::RELEASE_STAMPED)
+            .map_err(anyhow::Error::msg)?;
+    }
     #[cfg(any(test, feature = "test-utils"))]
     {
         let ambient = crate::testenv::ambient_state_roots();
         assert!(
-            !crate::testenv::is_real_state_path(_path, &util::home(), ambient),
+            !crate::testenv::is_real_state_path(path, &util::home(), ambient),
             "THE-744: refusing test write to real state path {}",
-            _path.display()
+            path.display()
         );
     }
+    Ok(())
 }
 
 /// Return the normalized shared path when `candidate` names, or might name,
@@ -1962,7 +1970,7 @@ impl Db {
 
     fn open_timed() -> Result<Db> {
         let path = db_path();
-        refuse_real_state_write(&path);
+        refuse_real_state_write(&path)?;
         // NOT memoized. Skipping this after the first open would save about four
         // syscalls and cost correctness twice over: one process opens many state
         // dirs (every test that isolates `XDG_STATE_HOME`), and a state dir
@@ -2039,7 +2047,7 @@ impl Db {
         path: &std::path::Path,
         busy_timeout: std::time::Duration,
     ) -> Result<Db> {
-        refuse_real_state_write(path);
+        refuse_real_state_write(path)?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|error| add_open_context(error.into(), path))?;
             let _ = crate::fsperm::restrict_dir_to_owner(dir);
@@ -2099,7 +2107,7 @@ impl Db {
         operation: SchemaOperation,
     ) -> Result<Option<CompatibleDb>> {
         if operation.access() == SchemaRequirementAccess::ReadWrite {
-            refuse_real_state_write(path);
+            refuse_real_state_write(path)?;
         }
         // `None` is reserved for a missing file: callers bootstrap on it.
         if !Self::read_only_file_exists(path)? {
@@ -2343,7 +2351,7 @@ impl Db {
     /// [`ALLOW_OLD_BUILD_ENV`] escape hatch, so the tolerant branch is
     /// reachable (and testable) without mutating process-global environment.
     pub fn open_at_allowing_older_build(path: &std::path::Path) -> Result<Db> {
-        refuse_real_state_write(path);
+        refuse_real_state_write(path)?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|error| add_open_context(error.into(), path))?;
             let _ = crate::fsperm::restrict_dir_to_owner(dir); // best-effort: hardening: a failed chmod must never block DB open

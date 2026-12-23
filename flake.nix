@@ -641,21 +641,17 @@
         fi
       '';
 
+      # This checkout's debug build under its own name, with throwaway state.
+      thegnDebug = pkgs.writeShellScriptBin "thegn-debug" (builtins.readFile ./scripts/thegn-debug.sh);
+
       # Shared dev-shell shellHook (mold linker, sccache on a per-mount-ns socket,
       # CARGO_BUILD_JOBS headroom, pinned yazi, OpenSpec seeding). Used by BOTH the
       # full `default` shell and the trimmed `sprite-full` shell so they never drift.
       devShellHook = ''
         export THEGN_PRE_COMMIT_CONFIG="${preCommit.config.configFile}"
-        # NOTE: this puts the DEBUG build on PATH, while `just live` runs a
-        # release build of the dev instance. The two age independently and both print the same
-        # `thegn --version` (the crate version rarely moves), so "I rebuilt it"
-        # can be true of one and false of the other — that is how a v57 runtime
-        # came to drive a v62 database for hours on 2026-08-29.
-        # `thegn doctor` now prints the schema pair and BOTH binaries' paths;
-        # check it before trusting a rebuild, and note that a database newer
-        # than the binary is refused outright (THEGN_ALLOW_SCHEMA_DOWNGRADE=1
-        # restores the old tolerant read-only behaviour).
-        export PATH="$PWD/target/debug:$PATH"
+        # Never put target/ on PATH: `thegn` means the installed stable binary,
+        # `thegn-dev` the dev instance, and `thegn-debug` (a package of this
+        # shell) this checkout's debug build with throwaway state.
         # Point pkg-config at the nix OpenSSL .pc files. Without this,
         # PKG_CONFIG_PATH is empty and pkg-config falls back to its host
         # default search path (/usr/lib/.../pkgconfig). This keeps any system
@@ -1002,9 +998,8 @@
         # zsh so a sandbox/sprite pane (which enters THIS devShell via
         # THEGN_DEVSHELL=sandbox) has a real login shell — the pane's shell probe
         # finds it instead of dropping to a bare `/bin/sh`.
-        packages = [rustToolchain pkgs.just pkgs.zsh pkgs.gdu];
+        packages = [rustToolchain pkgs.just pkgs.zsh pkgs.gdu thegnDebug];
         shellHook = ''
-          export PATH="$PWD/target/debug:$PATH"
           echo "thegn sandbox shell (lean: rust + just). Need a tool? Ephemeral:"
           echo "  nix shell nixpkgs#<tool>   |   persistent: nix profile install nixpkgs#<tool>"
         '';
@@ -1115,7 +1110,7 @@
           # The same pinned yazi as the package, so the drawer's preview tools
           # resolve on PATH and `just host` runs the version thegn ships.
           ++ voiceNativeInputs
-          ++ [yaziPinned]
+          ++ [yaziPinned thegnDebug]
           ++ yaziDeps
           # Faster linker, wired via CARGO_TARGET_*_RUSTFLAGS in shellHook
           # below. Linux-only in nixpkgs — gate it so the shell evaluates on
@@ -1173,7 +1168,7 @@
             openspec
           ]
           ++ voiceNativeInputs
-          ++ [yaziPinned]
+          ++ [yaziPinned thegnDebug]
           ++ yaziDeps
           ++ pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.mold];
         shellHook = devShellHook;

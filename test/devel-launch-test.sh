@@ -78,12 +78,12 @@ chmod +x "$tmp/bin/getent"
 
 dev_print_env="$(STUB_OUT="$tmp/print-env.stub.env" HOME="$tmp/home" PATH="$tmp/bin:$PATH" \
   THEGN_DEVEL_BIN="$tmp/stub/thegn" "$launcher" --print-env)"
-contains "$dev_print_env" "export PATH='$tmp/stub:$tmp/bin:"
-
-dedup_print_env="$(STUB_OUT="$tmp/dedup.stub.env" HOME="$tmp/home" PATH="$tmp/stub:$tmp/bin:$PATH" \
-  THEGN_DEVEL_BIN="$tmp/stub/thegn" "$launcher" --print-env)"
-contains "$dedup_print_env" "export PATH='$tmp/stub:$tmp/bin:"
-[[ $dedup_print_env != *"export PATH='$tmp/stub:$tmp/stub:"* ]] || fail 'dev binary directory was duplicated on PATH'
+# `thegn` on PATH stays stable (THE-4035): the launcher never touches PATH.
+[[ $dev_print_env != *'export PATH='* ]] || fail '--print-env changes PATH'
+contains "$dev_print_env" "export XDG_STATE_HOME='$tmp/home/.thegn-devel/state'"
+debug_print_env="$(HOME="$tmp/home" PATH="$tmp/bin:$PATH" "$launcher" --debug --print-env)"
+contains "$debug_print_env" "export XDG_STATE_HOME='$tmp/home/.thegn-devel-debug/state'"
+contains "$debug_print_env" "export THEGN_DIR='$tmp/home/.thegn-devel-debug/home'"
 
 STUB_OUT="$tmp/stub.env" HOME="$tmp/home" PATH="$tmp/bin:$PATH" \
   THEGN_DEVEL_BIN="$tmp/stub/thegn" THEGN_SESSION_ID=x XDG_RUNTIME_DIR="$tmp/run0" \
@@ -94,7 +94,25 @@ fi
 stub_env="$(<"$tmp/stub.env")"
 contains "$stub_env" "XDG_RUNTIME_DIR=$tmp/run0"
 contains "$stub_env" 'THEGN_CHANNEL=dev'
-contains "$stub_env" "PATH=$tmp/stub:"
+grep -qxF "PATH=$tmp/bin:$PATH" "$tmp/stub.env" || fail 'launch changed PATH'
+
+# thegn-debug runs the debug build with throwaway roots and no pane identity.
+mkdir -p "$tmp/checkout/target/debug"
+cp "$tmp/stub/thegn" "$tmp/checkout/target/debug/thegn"
+STUB_OUT="$tmp/debug.stub.env" THEGN_SESSION_ID=x XDG_STATE_HOME="$tmp/home/.local/state" \
+  THEGN_DEBUG_BIN="$tmp/checkout/target/debug/thegn" "$repo/scripts/thegn-debug.sh"
+debug_root="$(cd "$tmp/checkout/target" && pwd -P)/thegn-debug"
+grep -qxF "XDG_STATE_HOME=$debug_root/state" "$tmp/debug.stub.env" || fail 'thegn-debug kept the inherited state root'
+grep -qxF "THEGN_CONFIG_DIR=$debug_root/config" "$tmp/debug.stub.env" || fail 'thegn-debug kept the inherited config dir'
+if grep -q '^THEGN_SESSION_ID=' "$tmp/debug.stub.env"; then
+  fail 'thegn-debug leaked THEGN_SESSION_ID'
+fi
+
+# Dev shells: `thegn` must not resolve under target/, so nothing there goes on PATH.
+if grep -nE 'PATH=.*target/' "$repo/flake.nix"; then
+  fail 'flake.nix puts a target/ directory on PATH'
+fi
+[[ $(grep -c 'thegnDebug' "$repo/flake.nix") -eq 4 ]] || fail 'a dev shell lost the thegn-debug shim'
 
 mkdir -p "$tmp/a b/scripts"
 cp "$launcher" "$tmp/a b/scripts/devel-launch.sh"
