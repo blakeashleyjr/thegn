@@ -53,7 +53,7 @@ fn topics(raw: &[String]) -> Result<Vec<TopicId>> {
                 Ok(topic)
             } else {
                 Err(anyhow!(
-                    "unknown view topic {arg:?}; use sessions, worktrees, sidebar, status, weather, metrics, usage, notifications, panel:<worktree path> or panel:<worktree id>:<section>"
+                "unknown view topic {arg:?}; use sessions, worktrees, sidebar, status, weather, metrics, usage, notifications, lead, panel:<worktree path> or panel:<worktree id>:<section>"
                 ))
             }
         })

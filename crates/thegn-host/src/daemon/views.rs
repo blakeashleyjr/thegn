@@ -351,6 +351,17 @@ pub(crate) const REGISTRY: &[TopicSpec] = &[
         time_driven: false,
         user_level: true,
     },
+    TopicSpec {
+        kind: "lead",
+        pacing: Pacing {
+            debounce: Duration::from_millis(100),
+            min_interval: Duration::from_secs(1),
+            max_wait: Duration::from_secs(5),
+        },
+        feed: None,
+        time_driven: true,
+        user_level: true,
+    },
     // Plugin counters and status-bar segments, read from the runtime's
     // published snapshot. Poked by `view_plugins`' watch of the run directory,
     // and rebuilt on a slow timer while subscribed so a runtime that died is
@@ -2122,6 +2133,15 @@ impl TopicBuilder for ServiceBuilder {
                     super::view_db_watch::ensure_watching(&svc).await;
                     super::view_shares::build(&svc).await
                 }
+                TopicId::Lead => {
+                    let cfg = super::view_config::current(&svc);
+                    fitted(thegn_core::view::LeadStatusView {
+                        configured: crate::lead::enabled(&cfg),
+                        state: "not_started".to_string(),
+                        token_ttl_secs: cfg.lead.as_ref().map_or(0, |lead| lead.token_ttl_secs),
+                        ..Default::default()
+                    })
+                }
                 TopicId::Plugins => super::view_plugins::build(&svc).await,
                 TopicId::Panel(path) => build_panel(&svc, path, PanelSection::Git).await,
                 TopicId::PanelSection { section, .. } => {
@@ -2150,6 +2170,7 @@ impl TopicBuilder for ServiceBuilder {
             }
             TopicId::Notifications | TopicId::Config => None,
             TopicId::Calendar { .. } => Some(Duration::from_secs(60)),
+            TopicId::Lead => Some(Duration::from_secs(15)),
             // Pipeline and shares have no clock: they are poked by writes
             // (`view_db_watch`), never by a timer.
             TopicId::Pipeline | TopicId::Shares => None,

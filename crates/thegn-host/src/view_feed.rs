@@ -97,6 +97,7 @@ pub(crate) fn channel(topic: &TopicId) -> Channel {
         // overlay read the same data and no narrower channel covers the panel.
         // The topic changes once per poll interval, so the cost is nil.
         TopicId::Usage => Channel::Chrome,
+        TopicId::Lead => Channel::Chrome,
         _ => Channel::Chrome,
     }
 }
@@ -120,6 +121,9 @@ pub(crate) fn wanted_topics(cfg: &Config) -> Vec<TopicId> {
     // with usage tracking off when `[model_proxy.budget]` is on.
     if cfg.usage.enabled || crate::daemon::view_usage::budget_alerts_on(cfg) {
         wanted.push(TopicId::Usage);
+    }
+    if crate::lead::enabled(cfg) {
+        wanted.push(TopicId::Lead);
     }
     wanted
 }
@@ -543,6 +547,15 @@ impl ViewFeed {
         if apply_cached_tree_inputs(model, &self.cache) {
             applied.tree = true;
             applied.raise(Channel::Sidebar);
+        }
+        let lead = model.sidebar_status.lead_local.as_ref().map(|local| {
+            thegn_core::lead_bar::bar_from_view(
+                self.cache.lead(), local, thegn_core::util::now_ms() / 1000,
+            )
+        });
+        if model.sidebar_status.lead != lead {
+            model.sidebar_status.lead = lead;
+            applied.raise(Channel::Chrome);
         }
         applied
     }
