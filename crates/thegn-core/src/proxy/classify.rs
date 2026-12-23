@@ -310,13 +310,13 @@ pub fn classify_response(status_code: u16, body: &[u8]) -> (FailKind, String) {
             clear_bare_string_signals
                 .iter()
                 .copied()
-                .any(|keyword| contains_availability_keyword(m, keyword))
+                .any(|keyword| contains_availability_keyword(&m, keyword))
         } else {
             AVAILABILITY_KEYWORDS
                 .iter()
                 .copied()
                 .chain(clear_bare_string_signals.iter().copied())
-                .any(|keyword| contains_availability_keyword(m, keyword))
+                .any(|keyword| contains_availability_keyword(&m, keyword))
         };
         let availability = keyword_availability || structured_availability_error(body);
         if availability {
