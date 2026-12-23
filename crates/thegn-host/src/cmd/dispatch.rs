@@ -2607,11 +2607,15 @@ fn artifact_chain_is_plain(wt: &std::path::Path, artifact: &str) -> bool {
 }
 
 /// Return Some(true/false) for Git exit 0/1, bounded by GITLOC_READ_DEADLINE;
-/// other failures are unknown.
+/// other failures are unknown. Pathspecs are literal: a row's artifact path is
+/// a file name, never a glob or `:(magic)` pattern that could match some other
+/// committed file.
 fn git_exit_0_or_1(worktree: &std::path::Path, args: &[&str]) -> Option<bool> {
+    let mut literal = vec!["--literal-pathspecs"];
+    literal.extend_from_slice(args);
     let outcome = thegn_core::git_run::git_run(
         worktree,
-        args,
+        &literal,
         &thegn_core::git_run::GitPolicy::read(thegn_core::remote::GITLOC_READ_DEADLINE),
         &NO_CANCEL,
     );
@@ -3279,7 +3283,7 @@ fn verify(id: i64, json: bool) -> Result<()> {
             yes_no(report.report_present),
             yes_no(report.ok)
         );
-        outln!("  trusted gate: {}", trusted.detail(id));
+        outln!("  trusted gate: {}", trusted_gate_human_text(&trusted, id));
         outln!("  worker gate claim: non-authoritative");
         for warning in &warnings {
             outln!("  warning: {warning}");
@@ -3342,6 +3346,16 @@ fn verify_human_text(
             .map(|reason| pipeline_report::display_cell(reason))
             .collect(),
     )
+}
+
+/// The trusted-gate detail for human `dispatch verify` output. A stored gate
+/// reason can carry runner or Git error text from the worker's repository, so
+/// it is rendered terminal-safe like the rest of the verify output.
+fn trusted_gate_human_text(
+    trusted: &thegn_core::pipeline_gate_attest::TrustedGate,
+    row: i64,
+) -> String {
+    pipeline_report::display_cell(&trusted.detail(row))
 }
 
 fn wait_human_text(stage: &str, report: Option<&str>) -> (String, Option<String>) {
@@ -5043,6 +5057,22 @@ mod tests {
     }
 
     #[test]
+    fn verify_human_output_sanitizes_the_trusted_gate_detail() {
+        let trusted = thegn_core::pipeline_gate_attest::TrustedGate::NotPassed {
+            attestation_id: 3,
+            outcome: thegn_core::pipeline_gate_attest::GateOutcome::Error,
+            reason: "runner error: \u{1b}]52;c;cGF5bG9hZA==\u{7}\u{1b}[2J\u{202e}gate".into(),
+        };
+        let text = trusted_gate_human_text(&trusted, 9);
+        assert!(
+            !text.chars().any(|c| c.is_control() || c == '\u{202e}'),
+            "{text:?}"
+        );
+        assert!(text.contains("runner error"));
+        assert!(text.contains("thegn dispatch gate 9"));
+    }
+
+    #[test]
     fn lease_cli_classifies_missing_expired_replaced_and_live_outcomes() {
         let now = 10_000;
         assert_eq!(lease_show_outcome(None, now), "free");
@@ -5731,6 +5761,31 @@ mod tests {
         let f = verify_facts(&row_in(&root, Some(ARTIFACT)));
         assert!(f.exists && f.tracked && !f.dirty);
         assert!(!f.artifact_probe_unknown);
+    }
+
+    #[test]
+    fn an_artifact_path_is_a_literal_pathspec_not_a_glob() {
+        let (_d, root) = git_repo("literal-pathspec");
+        // A committed file the glob would match…
+        std::fs::write(root.join("notes.md"), "committed").unwrap();
+        assert!(git_ok(&root, &["add", "--", "notes.md"]));
+        assert!(git_ok(&root, &["commit", "-q", "-m", "notes"]));
+        // …and an ignored, never-committed file literally named `*.md`, so the
+        // worktree still reads clean.
+        std::fs::write(root.join(".git/info/exclude"), "/[*].md\n").unwrap();
+        std::fs::write(root.join("*.md"), "never committed").unwrap();
+        let mut row = row_in(&root, Some("*.md"));
+        row.stage = None;
+        let f = verify_facts(&row);
+        assert!(f.exists, "the literal file is present");
+        assert!(
+            !f.tracked,
+            "an uncommitted artifact must not borrow another file's commit through a glob pathspec"
+        );
+        assert!(!f.artifact_probe_unknown);
+        let mut row = row_in(&root, Some(":(top)notes.md"));
+        row.stage = None;
+        assert!(!verify_facts(&row).tracked, "pathspec magic is literal too");
     }
 
     #[test]
