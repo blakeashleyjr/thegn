@@ -31,6 +31,7 @@ pub const STANDARD_CREDENTIAL_PATHS: &[&str] = &[
     ".config/gcloud",
     ".kube",
     ".docker/config.json",
+    ".config/containers/auth.json",
     ".netrc",
     ".git-credentials",
     ".config/git/credentials",
@@ -123,7 +124,8 @@ fn is_repository(dir: &Path) -> bool {
 
 /// The host paths a `standard` pane must not read, canonical and de-duplicated:
 ///
-/// - each [`STANDARD_CREDENTIAL_PATHS`] entry that exists under `home`;
+/// - each [`STANDARD_CREDENTIAL_PATHS`] entry that exists under `home`, and
+///   the registry login named by `REGISTRY_AUTH_FILE` or `DOCKER_CONFIG`;
 /// - sibling Thegn and Claude profiles, leaving the active profiles visible;
 /// - on macOS, each `MACOS_CREDENTIAL_PATHS` entry and matching 1Password
 ///   group containers;
@@ -180,6 +182,22 @@ pub fn standard_hidden_paths_with_env(
     for rel in STANDARD_CREDENTIAL_PATHS {
         if let Some(target) = hide_target(&home.join(rel), &home_canon) {
             push(target);
+        }
+    }
+    // Registry logins at an env-selected location: podman and skopeo read
+    // `REGISTRY_AUTH_FILE`, docker reads `$DOCKER_CONFIG/config.json`.
+    for (variable, child) in [
+        ("REGISTRY_AUTH_FILE", None),
+        ("DOCKER_CONFIG", Some("config.json")),
+    ] {
+        if let Some(raw) = env(variable) {
+            let root = PathBuf::from(raw);
+            if root.is_absolute() {
+                let path = child.map_or(root.clone(), |child| root.join(child));
+                if let Some(target) = hide_target(&path, &home_canon) {
+                    push(target);
+                }
+            }
         }
     }
     let managed_secrets = crate::util::thegn_config_dir_for(os, env).join("secrets");
@@ -898,6 +916,43 @@ mod tests {
             !hidden.contains(&modern),
             "history directory must remain accessible"
         );
+    }
+
+    #[test]
+    fn container_registry_logins_are_hidden_at_default_and_env_locations() {
+        let f = fixture();
+        let podman = f.home.join(".config/containers/auth.json");
+        std::fs::create_dir_all(podman.parent().unwrap()).unwrap();
+        std::fs::write(&podman, b"{\"auths\":{}}").unwrap();
+        let h = hidden(&f);
+        assert!(h.contains(&podman), "{h:?}");
+        let home = f.home.as_path();
+        let masks = host_hidden_masks(&h, &[(home, home)], &[]);
+        assert!(masks.contains(&EscapeMask::NullBind(podman)), "{masks:?}");
+
+        let registry_auth = f.home.join("registry/auth.json");
+        let docker_dir = f.home.join("docker-alt");
+        std::fs::create_dir_all(registry_auth.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&docker_dir).unwrap();
+        std::fs::write(&registry_auth, b"{}").unwrap();
+        std::fs::write(docker_dir.join("config.json"), b"{}").unwrap();
+        let env = |key: &str| match key {
+            "REGISTRY_AUTH_FILE" => Some(registry_auth.as_os_str().to_owned()),
+            "DOCKER_CONFIG" => Some(docker_dir.as_os_str().to_owned()),
+            _ => None,
+        };
+        let h = standard_hidden_paths_with_env(
+            &f.home,
+            HostOs::Linux,
+            &f.worktree,
+            Some(&f.common),
+            None,
+            None,
+            &env,
+        );
+        assert!(h.contains(&registry_auth), "{h:?}");
+        assert!(h.contains(&docker_dir.join("config.json")), "{h:?}");
+        assert!(!h.contains(&docker_dir), "only the login file is hidden");
     }
 
     #[test]

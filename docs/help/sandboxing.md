@@ -164,8 +164,10 @@ hides these paths from the read-only `$HOME` (an empty directory or file
 replaces each one; systemd makes it inaccessible):
 
 - credential locations: `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube`,
-  `~/.docker/config.json`, `~/.netrc`, `~/.git-credentials`,
-  `~/.config/git/credentials`, `~/.config/{gh,hub,glab-cli,doctl,hcloud,op,sops,age,rclone}`,
+  `~/.docker/config.json`, `~/.config/containers/auth.json` (and the registry
+  login named by `REGISTRY_AUTH_FILE` or `DOCKER_CONFIG`), `~/.netrc`,
+  `~/.git-credentials`, `~/.config/git/credentials`,
+  `~/.config/{gh,hub,glab-cli,doctl,hcloud,op,sops,age,rclone}`,
   `~/.secrets`, `~/.password-store`, `~/.vault-token`, `~/.npmrc`, `~/.pypirc`,
   `~/.cargo/credentials*`, `~/.terraform.d/credentials.tfrc.json`, gpg private
   keys, keyrings and browser profiles;
