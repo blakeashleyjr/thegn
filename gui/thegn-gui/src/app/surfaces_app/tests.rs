@@ -2045,6 +2045,68 @@ fn the_daemon_serving_views_makes_the_app_follow_the_widget_topics_once() {
 }
 
 #[test]
+fn a_daemon_with_plugins_v1_makes_the_app_follow_the_plugins_topic() {
+    let subs = |fx: &[Effect]| -> Vec<Topic> {
+        fx.iter()
+            .filter_map(|e| match e {
+                Effect::Net(NetCmd::Subscribe(t)) => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let feat = |views_v1, plugins_v1| {
+        UiEvent::Net(NetEvent::Features(DaemonFeatures {
+            views_v1,
+            plugins_v1,
+            ..DaemonFeatures::default()
+        }))
+    };
+    // Advertised in the first streaming greeting: followed with the widgets.
+    let mut a = app();
+    assert!(subs(&a.update(feat(true, true))).contains(&Topic::Plugins));
+    assert!(
+        !subs(&a.update(feat(true, true))).contains(&Topic::Plugins),
+        "a repeat greeting does not resubscribe"
+    );
+    // Gained by a later greeting: followed then, once.
+    let mut a = app();
+    assert!(!subs(&a.update(feat(true, false))).contains(&Topic::Plugins));
+    assert_eq!(subs(&a.update(feat(true, true))), [Topic::Plugins]);
+    // Without the view stream there is nothing to subscribe to.
+    let mut a = app();
+    assert!(subs(&a.update(feat(false, true))).is_empty());
+}
+
+#[test]
+fn plugin_segments_reach_the_chips_and_go_with_their_topic() {
+    let mut a = app();
+    a.update(UiEvent::Net(NetEvent::View {
+        topic: Topic::Plugins,
+        epoch: 1,
+        rev: 1,
+        stale: None,
+        stale_since_ms: None,
+        body: ViewBody::Plugins(demo::widgets::plugins()),
+    }));
+    let texts: Vec<String> = a
+        .widget_chips()
+        .into_iter()
+        .filter(|c| c.kind == widgets::Kind::Plugin)
+        .map(|c| c.text)
+        .collect();
+    assert_eq!(texts, ["\u{23f1} 09:41", "builds 3/3 green"]);
+    a.update(UiEvent::Net(NetEvent::ViewGone {
+        topic: Topic::Plugins,
+    }));
+    assert!(
+        a.widget_chips()
+            .iter()
+            .all(|c| c.kind != widgets::Kind::Plugin),
+        "a topic that ends takes its segments"
+    );
+}
+
+#[test]
 fn widget_bodies_reach_the_chips_and_their_absence_is_tolerated() {
     let mut a = app();
     assert!(a.widget_chips().is_empty(), "no topic, no chip");

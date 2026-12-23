@@ -22,7 +22,7 @@
 
 use thegn_gfx::LatencyMode;
 
-use crate::net::facts::{MetricsFacts, UsageFacts, WeatherFacts};
+use crate::net::facts::{MetricsFacts, PluginsFacts, UsageFacts, WeatherFacts};
 use crate::shell::ClientConfig;
 use crate::ui::hash::InputHasher;
 
@@ -263,6 +263,8 @@ pub struct WidgetBodies {
     pub metrics: Option<MetricsFacts>,
     /// AI usage.
     pub usage: Option<UsageFacts>,
+    /// Plugin status-bar segments.
+    pub plugins: Option<PluginsFacts>,
 }
 
 /// Everything the surfaces keep on the app.

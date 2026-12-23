@@ -278,6 +278,14 @@ impl ViewStore {
         }
     }
 
+    /// Plugin status-bar segments, once received.
+    pub fn plugins(&self) -> Option<&crate::net::facts::PluginsFacts> {
+        match &self.entries.get(&Topic::Plugins)?.body {
+            ViewBody::Plugins(v) => Some(v),
+            _ => None,
+        }
+    }
+
     /// AI usage, once received.
     pub fn usage(&self) -> Option<&crate::net::facts::UsageFacts> {
         match &self.entries.get(&Topic::Usage)?.body {

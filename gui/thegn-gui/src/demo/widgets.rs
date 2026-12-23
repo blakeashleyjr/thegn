@@ -1,5 +1,5 @@
-//! The demo's status-bar topics: a weather reading, a metrics scrape and AI
-//! usage, plausible enough to show every chip and every tone.
+//! The demo's status-bar topics: a weather reading, a metrics scrape, AI
+//! usage and plugin segments, plausible enough to show every chip and every tone.
 
 use crate::net::facts::{
     Health, MetricMeasurement, MetricTarget, MetricsFacts, UsageAccount, UsageFacts, UsageWindow,
@@ -94,6 +94,22 @@ pub fn usage_at(now_s: i64) -> UsageFacts {
                 plan: None,
                 windows: Vec::new(),
             },
+        ],
+    }
+}
+
+/// The demo's plugin status-bar segments: what a clock and a build-status
+/// plugin would contribute.
+pub fn plugins() -> crate::net::facts::PluginsFacts {
+    let seg = |plugin: &str, label: &str, text: &str| crate::net::facts::PluginSegment {
+        plugin: plugin.into(),
+        label: label.into(),
+        text: text.into(),
+    };
+    crate::net::facts::PluginsFacts {
+        segments: vec![
+            seg("demo-clock", "time", "\u{23f1} 09:41"),
+            seg("demo-builds", "builds", "builds 3/3 green"),
         ],
     }
 }

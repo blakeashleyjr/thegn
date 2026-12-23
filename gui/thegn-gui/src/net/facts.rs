@@ -1,5 +1,5 @@
 //! What the status bar's widgets and the usage/monitor overlays read: the
-//! GUI's own copies of `weather`, `metrics` and `usage` view bodies.
+//! GUI's own copies of `weather`, `metrics`, `usage` and `plugins` view bodies.
 //!
 //! Like the rest of the chrome data model these are converted from the wire
 //! types in exactly one place (`live::views`), so the view never names a
@@ -25,6 +25,25 @@ pub struct WeatherFacts {
     pub lo: f32,
     /// Imperial units (°F, mph) rather than metric.
     pub imperial: bool,
+}
+
+/// One plugin-contributed status-bar segment, as the `plugins` topic carries it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PluginSegment {
+    /// The contributing plugin's id.
+    pub plugin: String,
+    /// The contribution's declared label.
+    pub label: String,
+    /// The plain text it shows now (control characters already removed).
+    pub text: String,
+}
+
+/// The status-bar part of the `plugins` topic. Segments of a runtime that is
+/// no longer live are dropped at the conversion, never shown stale.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PluginsFacts {
+    /// In the daemon's stable (plugin id, contribution) order.
+    pub segments: Vec<PluginSegment>,
 }
 
 /// A scrape target's health.

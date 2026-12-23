@@ -154,6 +154,9 @@ impl App {
         } else {
             v.extend(w.usage.as_ref().and_then(widgets::usage_chip));
         }
+        if let Some(p) = &w.plugins {
+            v.extend(widgets::plugin_chips(p));
+        }
         v.extend(widgets::inbox_chip(
             self.surfaces.inbox.unread(),
             self.surfaces.inbox.worst_unread(),
@@ -287,12 +290,24 @@ impl App {
 
     // ---- topics -------------------------------------------------------------
 
-    /// The daemon serves the view stream: follow the widgets' topics.
+    /// The daemon serves the view stream: follow the widgets' topics (the
+    /// plugin segments only where the daemon advertises `plugins.v1`).
     pub(super) fn follow_widget_topics(&mut self, fx: &mut Vec<Effect>) {
         for t in [Topic::Weather, Topic::Metrics, Topic::Usage] {
             fx.push(Effect::Net(NetCmd::Subscribe(t)));
         }
         fx.push(Effect::Net(NetCmd::Subscribe(Topic::Config)));
+        if self.daemon_features.plugins_v1 {
+            fx.push(Effect::Net(NetCmd::Subscribe(Topic::Plugins)));
+        }
+    }
+
+    /// A streaming daemon that gains `plugins.v1` after the first greeting
+    /// needs the follow that `follow_widget_topics` skipped.
+    pub(super) fn on_plugins_feature(&self, first: bool, newly: bool, fx: &mut Vec<Effect>) {
+        if newly && !first && self.daemon_features.views_v1 {
+            fx.push(Effect::Net(NetCmd::Subscribe(Topic::Plugins)));
+        }
     }
 
     /// Rebuild shipped defaults, then the local preference fallback, then the
@@ -380,6 +395,7 @@ impl App {
             weather: self.store.weather().cloned(),
             metrics: self.store.metrics().cloned(),
             usage: self.store.usage().cloned(),
+            plugins: self.store.plugins().cloned(),
         };
         if next != self.surfaces.widgets {
             self.surfaces.widgets = next;
@@ -539,7 +555,10 @@ impl App {
 
     /// A widget topic ended: its chip goes.
     pub(super) fn on_widget_view_gone(&mut self, topic: &Topic) {
-        if matches!(topic, Topic::Weather | Topic::Metrics | Topic::Usage) {
+        if matches!(
+            topic,
+            Topic::Weather | Topic::Metrics | Topic::Usage | Topic::Plugins
+        ) {
             self.on_widget_view();
         }
     }

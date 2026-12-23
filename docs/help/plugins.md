@@ -129,7 +129,8 @@ admitted with.
   `activate`, then `render` per cadence, and `deactivate` on shutdown.
 
 A `StatusBarSegment` contribution's `update` messages paint a segment in the
-statusbar; a `NotificationSource`'s `notify` messages land in the
+statusbar (the desktop and Android clients show the segment's text too, and
+drop whole segments when the bar is narrow); a `NotificationSource`'s `notify` messages land in the
 notification center; a `PaletteAction` contribution appears as a row in the
 [[command-palette]] — invoking it sends the plugin an `on_event`
 (`kind: Action`) if it is resident, or runs it once if it is one-shot. Lines that are not valid JSON are kept as diagnostics

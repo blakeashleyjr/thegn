@@ -276,6 +276,19 @@ refused with the typed `unsupported` RPC error before dispatch.
 - **WHEN** an accepted `StatusBarSegment` contribution's plugin sends `update` with a view for its surface
 - **THEN** the statusbar renders that view via `draw_plugin_view` in the segment's slot on the next frame
 
+#### Scenario: The graphical client draws statusbar segments
+
+- **WHEN** a daemon that advertises `plugins.v1` publishes `plugins` topic segments from a live plugin runtime
+- **THEN** the graphical client subscribes to `plugins` and draws each segment's plain text as a status-bar chip, in the topic's order
+- **AND** when the bar is too narrow it drops whole segments, the rightmost first and before the usage, inbox and key-lock chips, never cutting a segment mid-text
+- **AND** a runtime that is no longer live, or a topic that ends, leaves no segment on the bar
+
+#### Scenario: The graphical client renders app views
+
+- **WHEN** the graphical client renders an app view
+- **THEN** it draws `split`, `weighted_split`, `list`, `text`, `form`, `table`, `tree`, `actions`, `confirm` and `progress` widgets with keyboard focus (Tab order, arrow cursors, Space to select or flip, Enter to activate or submit) and pointer targets
+- **AND** any other widget kind, including one a newer plugin adds, a node without a kind, or a node nested past the depth limit, draws as a labelled fallback naming its kind and id while the rest of the view still renders, and no input or size panics the renderer
+
 ### Requirement: host.call is scope-checked and dispatched
 
 A `host.call` request SHALL be checked against the plugin's declared `scopes`
