@@ -243,16 +243,65 @@ pub const DRAWER_CONTROL_CARRY_MAX: usize = 3 * 4096 + 64;
 /// from an unterminated `ESC ]` onward (capped at
 /// [`DRAWER_CONTROL_CARRY_MAX`]) are kept and prepended to the next chunk.
 /// The host keeps one per drawer pane and resets it when the pane changes.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct DrawerControlStream {
     carry: Vec<u8>,
+    /// The provider resolved for the last chunk, reused while the `[drawer]`
+    /// fields that select it are unchanged. Building one per PTY read reads
+    /// the process environment and allocates on the event loop.
+    provider: Option<CachedProvider>,
+}
+
+/// A resolved provider plus the `[drawer]` fields it was resolved from.
+/// `kind`, `command` and `config_home` decide which provider runs and whether
+/// it has a control channel; nothing else in the config affects decoding.
+#[derive(Clone)]
+struct CachedProvider {
+    kind: Option<DrawerKind>,
+    command: String,
+    config_home: String,
+    fm: std::sync::Arc<dyn FileManager>,
+}
+
+impl CachedProvider {
+    fn matches(&self, cfg: &Config) -> bool {
+        self.kind == cfg.drawer.kind
+            && self.command == cfg.drawer.command
+            && self.config_home == cfg.drawer.config_home
+    }
+}
+
+impl std::fmt::Debug for DrawerControlStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DrawerControlStream")
+            .field("carry", &self.carry.len())
+            .field("provider", &self.provider.as_ref().map(|p| p.fm.id()))
+            .finish()
+    }
 }
 
 impl DrawerControlStream {
+    /// The provider for `cfg`, rebuilt only when its selecting fields change.
+    fn provider(&mut self, cfg: &Config) -> std::sync::Arc<dyn FileManager> {
+        match &self.provider {
+            Some(cached) if cached.matches(cfg) => cached.fm.clone(),
+            _ => {
+                let fm: std::sync::Arc<dyn FileManager> = file_manager_for(cfg).into();
+                self.provider = Some(CachedProvider {
+                    kind: cfg.drawer.kind,
+                    command: cfg.drawer.command.clone(),
+                    config_home: cfg.drawer.config_home.clone(),
+                    fm: fm.clone(),
+                });
+                fm
+            }
+        }
+    }
+
     /// Decode the next output chunk through [`decode_control`], with any
     /// carried prefix from the previous chunk in front of it.
     pub fn feed(&mut self, cfg: &Config, bytes: &[u8]) -> Vec<DrawerCmd> {
-        let fm = file_manager_for(cfg);
+        let fm = self.provider(cfg);
         if !fm.caps().control_channel {
             self.carry.clear();
             return Vec::new();
@@ -836,6 +885,47 @@ mod tests {
         assert_eq!(
             stream.feed(&cfg, &frame[split..]),
             vec![DrawerCmd::Editor(path)]
+        );
+    }
+
+    // HUNT2-perf-core-49: the host feeds every drawer PTY read through the
+    // stream on the event loop; the provider (env reads, allocations) must be
+    // resolved once per drawer config, not once per chunk.
+    #[test]
+    fn drawer_control_stream_reuses_provider_until_drawer_config_changes() {
+        fn cached_provider(s: &DrawerControlStream) -> std::sync::Arc<dyn FileManager> {
+            s.provider.as_ref().expect("provider resolved").fm.clone()
+        }
+        let yazi = cfg_with(None, "");
+        let mut s = DrawerControlStream::default();
+        assert!(s.feed(&yazi, b"plain output").is_empty());
+        // Hold a strong reference so a rebuilt provider cannot reuse the first
+        // allocation's address and fool the pointer comparison.
+        let first = cached_provider(&s);
+        assert!(s.feed(&yazi, b"more output").is_empty());
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &cached_provider(&s)),
+            "same config reuses the provider"
+        );
+        assert_eq!(
+            s.feed(&yazi, b"\x1b]5379;close\x07"),
+            vec![DrawerCmd::Close]
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &cached_provider(&s)),
+            "same config reuses the provider after decoding"
+        );
+
+        // A changed selecting field re-resolves: a capless manager is not scanned.
+        let custom = cfg_with(Some(DrawerKind::Custom), "lf");
+        assert!(s.feed(&custom, b"\x1b]5379;close\x07").is_empty());
+        let mut system = cfg_with(None, "");
+        system.drawer.config_home = "system".into();
+        assert!(s.feed(&system, b"\x1b]5379;close\x07").is_empty());
+        // And back again.
+        assert_eq!(
+            s.feed(&yazi, b"\x1b]5379;close\x07"),
+            vec![DrawerCmd::Close]
         );
     }
 

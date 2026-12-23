@@ -487,11 +487,15 @@ impl EventBus {
     }
 
     /// Publish an event to all subscribers.
+    ///
+    /// A subscriber whose receiver was dropped is removed, so it no longer
+    /// costs an event clone on every later publish.
     pub fn publish(&self, event: &Event) {
-        if let Ok(state) = self.state.lock() {
-            for tx in &state.subscribers {
-                let _ = tx.send(event.clone()); // best-effort: send to possibly-gone subscriber; a closed channel is the subscriber going away
-            }
+        if let Ok(mut state) = self.state.lock() {
+            // A failed send means the subscriber went away: drop its sender.
+            state
+                .subscribers
+                .retain(|tx| tx.send(event.clone()).is_ok());
         }
     }
 
@@ -541,10 +545,11 @@ impl EventBus {
     /// sites already call `emit_sound` inline and must NOT call this (it would
     /// double-fire).
     pub fn notify_sound(&self, notification: &crate::notification::Notification) {
-        if let Ok(state) = self.state.lock() {
-            for tx in &state.sound_receivers {
-                let _ = tx.send(notification.clone()); // best-effort: send to possibly-gone subscriber; a closed channel is the subscriber going away
-            }
+        if let Ok(mut state) = self.state.lock() {
+            // A failed send means the receiver went away: drop its sender.
+            state
+                .sound_receivers
+                .retain(|tx| tx.send(notification.clone()).is_ok());
         }
     }
 
@@ -812,6 +817,38 @@ mod tests {
         // Both subscribers should receive the event
         assert!(sub1.try_recv().is_some());
         assert!(sub2.try_recv().is_some());
+    }
+
+    // HUNT2-perf-core-49: a dropped subscriber's sender was kept forever and
+    // every publish cloned the event into its closed channel.
+    #[test]
+    fn dropped_subscribers_are_pruned_on_publish() {
+        use crate::notification::{Notification, NotificationKind};
+        let bus = EventBus::new();
+        let live = bus.subscribe();
+        for _ in 0..3 {
+            drop(bus.subscribe());
+        }
+        drop(bus.sound_receiver());
+        let live_sound = bus.sound_receiver();
+        bus.publish(&Event::LogError {
+            message: "x".into(),
+        });
+        bus.notify_sound(&Notification {
+            id: 1,
+            kind: NotificationKind::Mentioned,
+            source_ref: "x".into(),
+            message: "m".into(),
+            created_at_ms: 0,
+            read: false,
+            worktree_path: String::new(),
+        });
+        let state = bus.state.lock().unwrap();
+        assert_eq!(state.subscribers.len(), 1);
+        assert_eq!(state.sound_receivers.len(), 1);
+        drop(state);
+        assert!(live.try_recv().is_some());
+        assert!(live_sound.try_recv().is_ok());
     }
 
     /// Build one of every event variant for exhaustive coverage.
