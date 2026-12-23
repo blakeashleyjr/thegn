@@ -36,6 +36,10 @@ pub const MAX_COMMAND_LINE_UTF16_UNITS: usize = 32_766;
 pub enum CmdlineError {
     /// A NUL character appeared in an argument; it would truncate the line.
     NulInArgument,
+    /// A quote appeared in `argv[0]`. `CommandLineToArgvW` reads the program
+    /// name without backslash escapes, so the quote would end it early and the
+    /// rest would become extra arguments.
+    QuoteInProgramName,
     /// The joined line exceeds [`MAX_COMMAND_LINE_UTF16_UNITS`] UTF-16 units.
     TooLong,
 }
@@ -45,6 +49,9 @@ impl fmt::Display for CmdlineError {
         match self {
             Self::NulInArgument => {
                 write!(f, "Windows command-line arguments cannot contain NUL")
+            }
+            Self::QuoteInProgramName => {
+                write!(f, "Windows program names cannot contain a quote")
             }
             Self::TooLong => write!(
                 f,
@@ -62,12 +69,15 @@ impl std::error::Error for CmdlineError {}
 /// An argument is quoted when it is empty or contains an ASCII whitespace
 /// separator or a quote. Quotes are included because an embedded quote is only
 /// literal inside a quoted argument, which is where the doubled backslashes
-/// apply.
+/// apply. `argv[0]` is parsed without escapes, so a quote in it is refused.
 pub fn join(argv: &[String]) -> Result<String, CmdlineError> {
     let mut command_line = String::new();
     for (index, arg) in argv.iter().enumerate() {
         if arg.contains('\0') {
             return Err(CmdlineError::NulInArgument);
+        }
+        if index == 0 && arg.contains('"') {
+            return Err(CmdlineError::QuoteInProgramName);
         }
         if index > 0 {
             command_line.push(' ');
@@ -220,11 +230,15 @@ mod tests {
         for _ in 0..2_000 {
             let argc = (next(&mut state) % 5) as usize;
             let mut argv = Vec::with_capacity(argc);
-            for _ in 0..argc {
+            for position in 0..argc {
                 let pieces = (next(&mut state) % 7) as usize;
                 let mut arg = String::new();
                 for _ in 0..pieces {
                     let pick = (next(&mut state) % FRAGMENTS.len() as u64) as usize;
+                    // `join` refuses a quote in `argv[0]`.
+                    if position == 0 && FRAGMENTS[pick] == "\"" {
+                        continue;
+                    }
                     arg.push_str(FRAGMENTS[pick]);
                 }
                 argv.push(arg);
@@ -245,7 +259,10 @@ mod tests {
         );
         assert_eq!(join(&["tab\there".to_owned()]).unwrap(), "\"tab\there\"");
         // A quote is escaped inside the quotes; the run before it is doubled.
-        assert_eq!(join(&["a\\\"b c".to_owned()]).unwrap(), "\"a\\\\\\\"b c\"");
+        assert_eq!(
+            join(&["app".to_owned(), "a\\\"b c".to_owned()]).unwrap(),
+            "app \"a\\\\\\\"b c\""
+        );
         // Trailing backslashes inside a quoted argument are doubled.
         assert_eq!(
             join(&["ends with slash\\".to_owned()]).unwrap(),
@@ -303,6 +320,25 @@ mod tests {
             assert_eq!(split(&line), vec![arg]);
             assert_eq!(split(&format!("one{separator}two")), ["one", "two"]);
         }
+    }
+
+    #[test]
+    fn refuses_quote_in_program_name() {
+        // `CommandLineToArgvW` would read `"C:\app.exe\"` as the program
+        // name and `--evil` as an injected argument.
+        assert_eq!(
+            join(&["C:\\app.exe\" --evil \"x".to_owned()]),
+            Err(CmdlineError::QuoteInProgramName)
+        );
+        assert_eq!(
+            join(&["\"".to_owned()]),
+            Err(CmdlineError::QuoteInProgramName)
+        );
+        // Quotes after `argv[0]` are still escaped, not refused.
+        assert_eq!(
+            join(&["app".to_owned(), "\"".to_owned()]).unwrap(),
+            "app \"\\\"\""
+        );
     }
 
     #[test]

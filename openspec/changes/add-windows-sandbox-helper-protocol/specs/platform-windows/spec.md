@@ -18,8 +18,9 @@ anything, including when decoding fails, so the request and any proxy URL or
 lease token it carries never reach the workload environment. A decoded request
 SHALL include an MXC policy if and only if its mode is `mxc`, and any CPU rate
 SHALL be in `1..=10000`. A decoded
-request SHALL also have a non-empty absolute Windows `argv[0]` and absolute
-Windows paths in `cwd` and every MXC filesystem policy list, no NUL in any
+request SHALL also have a non-empty absolute Windows `argv[0]` without a quote
+and absolute Windows paths in `cwd`, any `status_path` and every MXC filesystem
+policy list, no NUL in any
 string, no control characters in paths, profile, status or network policy
 strings, and non-empty environment names without `=` or control characters.
 
@@ -41,7 +42,7 @@ strings, and non-empty environment names without `=` or control characters.
 
 - **WHEN** an MXC request omits its policy, a Job request carries an MXC policy,
   a request has a CPU rate outside `1..=10000`, or a request carries a relative
-  path, a NUL, a control character in a path, profile, status or network policy
+  path (including a relative `status_path`), a quote in `argv[0]`, a NUL, a control character in a path, profile, status or network policy
   string, or an invalid environment name
 - **THEN** decoding fails with a fixed policy validation error after removing
   all request-prefixed values from the environment
@@ -52,7 +53,8 @@ strings, and non-empty environment names without `=` or control characters.
 argument that is empty or contains ASCII whitespace (space, tab, line feed,
 vertical tab, form feed, carriage return or `0x1C`..=`0x1F`) or a quote; double
 the backslashes before an embedded quote and add one escape backslash; double
-trailing backslashes inside a quoted argument; refuse NUL; and refuse a command
+trailing backslashes inside a quoted argument; refuse NUL; refuse a quote in
+`argv[0]`, which `CommandLineToArgvW` reads without escapes; and refuse a command
 line longer than 32,766 UTF-16 units. `win_cmdline::split` SHALL implement the
 fixture oracle for `CommandLineToArgvW` argument-tail parsing after `argv[0]`
 as Wine's shell parser does: within a run of consecutive quotes the opening
@@ -70,6 +72,12 @@ not evidence about the real API.
 - **WHEN** argv fixtures containing empty strings, whitespace, quotes,
   backslashes and Unicode are joined and parsed by the fixture oracle
 - **THEN** the original argv is recovered
+
+#### Scenario: A quote in the program name is refused
+
+- **WHEN** `argv[0]` contains a quote
+- **THEN** `join` fails instead of producing a line whose program name ends
+  early and whose remainder becomes extra child arguments
 
 #### Scenario: Consecutive quotes follow the CommandLineToArgvW modulo-three rule
 

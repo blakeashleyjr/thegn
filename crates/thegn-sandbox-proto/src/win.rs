@@ -49,6 +49,7 @@ pub struct WinSandboxRequest {
     pub stdio: WinStdio,
     /// PSEC container/profile name; `Some` only for the egress service launch.
     pub profile_name: Option<String>,
+    /// Absolute Windows path the helper writes [`HelperStatus`] to.
     pub status_path: Option<String>,
 }
 
@@ -67,8 +68,12 @@ impl WinSandboxRequest {
         if self.argv.is_empty() {
             return Err(ProtoError::InvalidRequest);
         }
+        // `CommandLineToArgvW` reads `argv[0]` without backslash escapes, so a
+        // quote in it would end the program name early and turn the rest into
+        // extra child arguments. No Windows file name contains one.
         if self.argv.iter().any(|arg| arg.contains('\0'))
             || has_control(&self.argv[0])
+            || self.argv[0].contains('"')
             || !is_absolute_windows_path(&self.argv[0])
         {
             return Err(ProtoError::InvalidRequest);
@@ -91,7 +96,11 @@ impl WinSandboxRequest {
         {
             return Err(ProtoError::InvalidRequest);
         }
-        if self.status_path.as_deref().is_some_and(has_control) {
+        if self
+            .status_path
+            .as_deref()
+            .is_some_and(|path| !valid_absolute_path(path))
+        {
             return Err(ProtoError::InvalidRequest);
         }
         if let Some(mxc) = &self.mxc {
@@ -967,6 +976,42 @@ mod tests {
         assert!(valid_absolute_path(r"\\server\share"));
         assert!(!valid_absolute_path("C:relative"));
         assert!(!valid_absolute_path(r"\rooted"));
+    }
+
+    #[test]
+    fn request_rejects_relative_status_path() {
+        for status_path in ["status.json", r"..\status.json", r"\rooted\status.json", ""] {
+            let mut request = fixture();
+            request.status_path = Some(status_path.to_owned());
+            let mut env = encode_request_env(&request).unwrap();
+            assert_eq!(
+                decode_request_env(&mut env),
+                Err(ProtoError::InvalidRequest),
+                "status path {status_path:?} must be refused"
+            );
+            assert!(env.is_empty());
+        }
+        let mut request = fixture();
+        request.status_path = None;
+        assert_eq!(request.validate(), Ok(()));
+    }
+
+    #[test]
+    fn request_rejects_quote_in_program_name() {
+        // `argv[0]` is parsed without escapes, so this would hand the child an
+        // injected `--evil` argument.
+        let mut request = fixture();
+        request.argv[0] = r#"C:\work\app.exe" --evil "x"#.to_owned();
+        let mut env = encode_request_env(&request).unwrap();
+        assert_eq!(
+            decode_request_env(&mut env),
+            Err(ProtoError::InvalidRequest)
+        );
+        assert!(env.is_empty());
+        // Quotes stay allowed in the arguments after `argv[0]`.
+        let mut request = fixture();
+        request.argv.push("say \"hi\"".to_owned());
+        assert_eq!(request.validate(), Ok(()));
     }
 
     #[test]
