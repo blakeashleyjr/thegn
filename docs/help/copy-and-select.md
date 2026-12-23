@@ -40,9 +40,12 @@ including what you have scrolled back to, not just the live tail.
 Text goes out two ways at once, so it works whether or not you are over
 ssh: an **OSC 52** sequence to the outer terminal, and the local system
 clipboard. Anything copied also lands in the default register (`"`). A copy larger than
-the 4 MiB out-of-band limit is refused and reported in the status line.
-When the terminal accepts the OSC 52 write, the status line reports that the
-copy was sent to the terminal clipboard.
+the 1 MiB clipboard limit is refused and reported in the status line.
+Once the system-clipboard helper has finished, one toast reports the result,
+such as `Copied 120 chars (terminal + system clipboard)`, `Copied 120 chars (terminal)` or
+`Copy failed: …`.
+Over ssh with no display, a helper failure is not shown when the terminal
+accepted the OSC 52 write.
 Copies thegn makes itself (the copy keys and drag-to-copy) report failed or
 abandoned OSC 52 writes the same way.
 Pane output cannot read the outer clipboard, and writes are opt-in through
