@@ -1,4 +1,0 @@
-fix(merge-cleanup): encode OCI mount sources unambiguously
-
-Hex-encode inspected mount paths so carriage returns and other record bytes cannot be mistaken for line framing. Add a Unix regression test for a mounted worktree path ending in a carriage return.
-Refs: HUNT2-bug-host-111
