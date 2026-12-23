@@ -1,8 +1,15 @@
 Verdict: implementation-ready
 
-Fix pass, test-only change in `crates/thegn-core/src/db_tests.rs`:
-- Added helper `count_commits` (commit_hook counter, same pattern as `resolve_orphan_attention_prepares_one_update`).
-- `ack_attention_many_acks_and_retires_every_target_in_one_commit`: seeds a notification and a live session hand for three worktrees, acks two, asserts exactly one commit, two acks, one unread (`/wt/c`) and only hand `sc` left.
-- `mark_notifications_read_many_marks_only_the_given_ids_in_one_commit`: seeds three rows, dismisses two, asserts one commit and that the remaining unread id is the third.
+Changed:
 
-Unsure points: `conn_mut` is `pub(crate)` and db_tests is in-crate; the `hand(session, path, body, since)` helper signature was read at db_tests.rs:6942. Not compiled or run, per lane rules. The ratchet script was not run.
+- `openspec/specs/agent-orchestration/spec.md`: removed the legacy pipeline policy normalization requirement and its two scenarios. They described lowering pipeline stages and policy into the removed reserved workflow.
+- `crates/thegn-core/src/config.rs`: updated the `Config::pipeline` field documentation to say the configured stage chart is empty by default, without claiming an automatic workflow projection or shipped chart.
+- `.lane/commit-msg.txt`: replaced the stale message with a fix-up message for this THE-3968 pass.
+
+Tests added: none. This pass changes only specification and documentation text; the prior implementation's tests were not changed.
+
+Uncertainty: none about the edited wording or references. No build or test command was run, as required.
+
+Ratchets: ran the requested script. It emitted many `ERROR` lines unrelated to these edits, including tracked files matching committed ignore rules, ignored-result and db-open violations in other files, and stale entries in API bypass, frontend-git, and CLI direct-connect ratchets. The script ended with `ratchets-done`; no ratchet allowlists or unrelated files were changed.
+
+Deliberately not done: no tests or runtime code changes were made because this fix pass only removes obsolete workflow-projection claims from the spec and field documentation. Unrelated ratchet failures were left untouched.

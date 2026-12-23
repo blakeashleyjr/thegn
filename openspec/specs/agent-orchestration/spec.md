@@ -707,29 +707,6 @@ change.
 - **THEN** the row is left alone, so it cannot validate the child's live tree;
   same-stage chunk and retry children do not count as stage handoffs
 
-### Requirement: Legacy pipeline policy survives workflow normalization
-
-When a legacy `[[pipeline.stages]]` chart is lowered into the reserved
-`pipeline` workflow, the normalized chart MUST preserve stage declaration order,
-entry, trimmed edges and requirements, named validations, blocked policy,
-concurrency, timeout, and effective execution environment. It MUST retain the
-legacy supervisor switches and terminal requirements as planner inputs, and
-resolve stage launch data with the same agent, harness, model, environment and
-permission precedence as legacy launches. An empty legacy chart MUST NOT carry
-legacy stage or supervisor policy into the reserved workflow.
-
-#### Scenario: A legacy stage is lowered without losing launch policy
-
-- **WHEN** a legacy chart has stage overrides and pipeline defaults
-- **THEN** the reserved workflow carries the same effective launch values and
-  stage policy, with stage execution environment taking precedence over the
-  pipeline default
-
-#### Scenario: An empty legacy chart has no legacy policy inputs
-
-- **WHEN** the legacy chart contains no stages
-- **THEN** the reserved workflow contains no legacy stage or supervisor policy
-
 ### Requirement: A pipeline configuration that could never be satisfied is refused
 
 thegn SHALL reject, at explicit config validation, a validation step that does

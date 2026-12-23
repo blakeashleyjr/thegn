@@ -6023,11 +6023,11 @@ pub struct Config {
     /// `[jobs]` — the explicitly selected build/test runner (`thegn job run`):
     /// an `[env.<name>]` whose provider is `sprites` or `vercel`.
     pub jobs: JobsConfig,
-    /// `[pipeline]` — the declarative `[[pipeline.stages]]` org chart a
+    /// `[pipeline]` — the configured declarative `[[pipeline.stages]]` chart a
     /// supervising agent reads (`thegn config get pipeline --json`) to run a
     /// multi-stage pipeline. **Structure, not judgment**: thegn validates and
-    /// displays it and never advances a stage itself. Empty by default; its
-    /// workflow projection uses the shipped minimal chart when no stages exist.
+    /// displays it and never advances a stage itself. Empty by default, with no
+    /// stages configured.
     /// See [`crate::config_pipeline`].
     pub pipeline: Pipeline,
     /// `[skills]` — embedded and configured agent recipes seeded into native

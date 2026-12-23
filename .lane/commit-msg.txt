@@ -1,8 +1,6 @@
-test(core): make the attention batch tests detect per-row commits
+docs(pipeline): remove stale workflow projection claims
 
-Seed live session hands for every worktree and assert only the targeted ones
-are cleared. Install a commit hook and assert one commit per batch. The
-notification batch test now dismisses two of three rows and checks the
-remaining unread id.
+Remove the deleted workflow normalization requirement and describe the empty
+pipeline default without promising a projected chart.
 
-Refs: THE-3816
+Refs: THE-3968
