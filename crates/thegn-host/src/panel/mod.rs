@@ -942,6 +942,8 @@ pub struct PanelData {
     /// Trusted descriptions of approval-request rows, keyed by source ref —
     /// resolved off-loop with the inbox (`approval_effects::describe`).
     pub approval_descriptions: std::collections::BTreeMap<String, String>,
+    /// Approval request refs that remain pending after TTL and live-grant checks.
+    pub pending_approval_refs: std::collections::HashSet<String>,
     /// Last committed notification-write epoch observed before inbox hydration.
     pub notifications_epoch: u64,
     /// Loop-owned optimistic changes not yet covered by a hydrated DB snapshot.

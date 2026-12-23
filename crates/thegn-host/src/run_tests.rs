@@ -5976,3 +5976,71 @@ fn lead_approvals_chip_and_chord_share_one_handler() {
     let open = handler.find("open_panel_section(").expect("opens section");
     assert!(widen < open);
 }
+
+/// THE-4070: review waits for the all-repos hydration, then selects its
+/// cross-repo pending row; an empty accepted queue does not enable row mode.
+#[test]
+fn lead_approvals_completes_after_all_repos_hydration() {
+    let mut panel = crate::panel::PanelData::default();
+    panel.notifications.push(thegn_core::notification::Notification {
+        id: 1,
+        kind: thegn_core::notification::NotificationKind::AgentAttention,
+        source_ref: thegn_core::approval_request::source_ref(
+            "linear:THE-1",
+            "review",
+            &"a".repeat(40),
+        ),
+        message: "request".into(),
+        created_at_ms: 1,
+        read: false,
+        worktree_path: "/repo-a/wt".into(),
+    });
+    panel
+        .pending_approval_refs
+        .insert(panel.notifications[0].source_ref.clone());
+    let mut ui = crate::panel::PanelUi {
+        open: crate::panel::Section::Notifications,
+        ..Default::default()
+    };
+
+    assert_eq!(super::complete_lead_approvals(&panel, &mut ui), None);
+    assert!(!ui.row_mode);
+
+    let mut panel = crate::panel::PanelData::default();
+    panel.scope.system_all = true;
+    panel.notifications.push(thegn_core::notification::Notification {
+        id: 2,
+        kind: thegn_core::notification::NotificationKind::AgentAttention,
+        source_ref: thegn_core::approval_request::source_ref(
+            "linear:THE-2",
+            "review",
+            &"b".repeat(40),
+        ),
+        message: "cross-repo request".into(),
+        created_at_ms: 1,
+        read: false,
+        worktree_path: "/repo-b/wt".into(),
+    });
+    let source = panel.notifications[0].source_ref.clone();
+    panel.pending_approval_refs.insert(source.clone());
+
+    assert_eq!(
+        super::complete_lead_approvals(&panel, &mut ui),
+        Some("Approvals (all repos): y approve · n reject")
+    );
+    assert!(ui.row_mode);
+    assert_eq!(ui.notifications_cursor, 0);
+    assert_eq!(
+        crate::panel::sections::notifications::selected_notification(&panel, &ui)
+            .map(|row| row.source_ref.as_str()),
+        Some(source.as_str())
+    );
+
+    panel.notifications.clear();
+    panel.pending_approval_refs.clear();
+    assert_eq!(
+        super::complete_lead_approvals(&panel, &mut ui),
+        Some("No pending approvals across repos")
+    );
+    assert!(!ui.row_mode);
+}
