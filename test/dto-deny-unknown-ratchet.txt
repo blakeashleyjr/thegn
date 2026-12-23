@@ -4,6 +4,9 @@
 crates/thegn-proto/src/control_dto.rs::BindingSetReq
 crates/thegn-proto/src/control_dto.rs::BindingsQuery
 crates/thegn-proto/src/control_dto.rs::CiTriggerReq
+crates/thegn-proto/src/control_dto.rs::ConnectionActionReq
+crates/thegn-proto/src/control_dto.rs::ForwardAddReq
+crates/thegn-proto/src/control_dto.rs::ForwardRemoveReq
 crates/thegn-proto/src/control_dto.rs::GitDiffQuery
 crates/thegn-proto/src/control_dto.rs::GitDiscardFile
 crates/thegn-proto/src/control_dto.rs::GitDiscardReq
@@ -21,6 +24,8 @@ crates/thegn-proto/src/control_dto.rs::PrQueueAddReq
 crates/thegn-proto/src/control_dto.rs::PrQueueRefreshReq
 crates/thegn-proto/src/control_dto.rs::SearchQueryReq
 crates/thegn-proto/src/control_dto.rs::SearchReplaceReq
+crates/thegn-proto/src/control_dto.rs::ShareStartReq
+crates/thegn-proto/src/control_dto.rs::ShareStopReq
 crates/thegn-proto/src/control_dto.rs::SidebarReorderReq
 crates/thegn-proto/src/control_dto.rs::WorkspaceAddReq
 crates/thegn-proto/src/control_dto.rs::WorkspaceRemoveReq

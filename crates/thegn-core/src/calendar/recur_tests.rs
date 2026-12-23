@@ -60,6 +60,20 @@ fn a_rule_without_freq_is_rejected() {
 }
 
 #[test]
+fn the_rrule_prefix_is_case_insensitive_like_the_parts() {
+    // Part names are already matched case-insensitively; the property-name
+    // prefix used to be the one exception, so `rrule:` read as a missing FREQ.
+    let upper = RRule::parse("RRULE:FREQ=DAILY;COUNT=2").unwrap();
+    assert_eq!(RRule::parse("rrule:FREQ=DAILY;COUNT=2"), Ok(upper.clone()));
+    assert_eq!(RRule::parse("  Rrule:freq=daily;count=2"), Ok(upper));
+    // A multibyte prefix-length string is not sliced mid-character.
+    assert!(matches!(
+        RRule::parse("RRUL€FREQ=DAILY"),
+        Err(RecurError::BadFreq(_))
+    ));
+}
+
+#[test]
 fn a_zero_interval_is_rejected_not_rewritten() {
     // INTERVAL=0 is invalid; it neither advances nor may silently become 1.
     assert!(matches!(
@@ -1191,6 +1205,79 @@ fn a_huge_count_stops_at_the_end_of_the_window() {
     assert_eq!(got.len(), 7);
 }
 
+#[test]
+fn an_exhausted_calendar_count_stops_before_the_next_matching_period() {
+    // COUNT=1 is used up on DTSTART, so the walk must not scan a year of
+    // rejected daily periods just to discover there is no second occurrence.
+    let rec = Recurrence {
+        rules: vec![RRule::parse("FREQ=DAILY;COUNT=1;BYMONTH=12").unwrap()],
+        ..Default::default()
+    };
+    let mut budget = ExpansionBudget::limited(366, 10, 10, 1, 10, 10_000);
+    let got = expand_local_bounded(
+        &rec,
+        dt(2025, 12, 31, 9, 0),
+        d(2025, 12, 31),
+        d(2026, 12, 31),
+        &mut budget,
+    )
+    .unwrap();
+    assert_eq!(got, vec![dt(2025, 12, 31, 9, 0)]);
+}
+
+#[test]
+fn an_exhausted_subdaily_count_stops_before_scanning_rejected_candidates() {
+    // DTSTART consumes the sole COUNT occurrence before the February window;
+    // the rejected seconds after it must not exhaust the recurrence budget.
+    let rec = Recurrence {
+        rules: vec![
+            RRule::parse("FREQ=SECONDLY;COUNT=1;BYMONTH=1;BYSECOND=0").unwrap(),
+        ],
+        rdates: vec![
+            EventTime::Zoned {
+                local: dt(2026, 2, 2, 9, 0),
+                zone: TzRef::new("UTC"),
+            },
+            EventTime::Zoned {
+                local: dt(2026, 2, 3, 9, 0),
+                zone: TzRef::new("UTC"),
+            },
+        ],
+        exdates: vec![EventTime::Zoned {
+            local: dt(2026, 2, 3, 9, 0),
+            zone: TzRef::new("UTC"),
+        }],
+    };
+    let mut budget = ExpansionBudget::limited(4, 10, 10, 4, 10, 10_000);
+    let got = expand_local_bounded(
+        &rec,
+        dt(2026, 1, 31, 23, 59),
+        d(2026, 2, 1),
+        d(2026, 2, 4),
+        &mut budget,
+    )
+    .unwrap();
+    assert_eq!(got, vec![dt(2026, 2, 2, 9, 0)]);
+}
+
+#[test]
+fn a_subdaily_count_keeps_its_final_counted_occurrence() {
+    let rec = Recurrence {
+        rules: vec![RRule::parse("FREQ=SECONDLY;COUNT=1;BYMONTH=1;BYSECOND=0").unwrap()],
+        ..Default::default()
+    };
+    let mut budget = ExpansionBudget::limited(1, 10, 10, 1, 10, 10_000);
+    let got = expand_local_bounded(
+        &rec,
+        dt(2026, 1, 31, 23, 59),
+        d(2026, 1, 31),
+        d(2026, 1, 31),
+        &mut budget,
+    )
+    .unwrap();
+    assert_eq!(got, vec![dt(2026, 1, 31, 23, 59)]);
+}
+
 // --- typed RDATE / EXDATE / UNTIL (THE-478) ----------------------------------
 
 fn chicago_start() -> EventTime {
@@ -1346,6 +1433,26 @@ fn a_utc_until_compares_a_gap_occurrence_by_its_realized_instant() {
         })
         .collect();
     assert_eq!(days, vec![7]);
+}
+
+#[test]
+fn a_monotonic_subdaily_until_stops_without_a_dst_margin_scan() {
+    for (rule, start) in [
+        ("FREQ=SECONDLY;UNTIL=20260101T000000", dt(2026, 1, 1, 0, 0)),
+        (
+            "FREQ=SECONDLY;UNTIL=20260101",
+            d(2026, 1, 1).and_hms_opt(23, 59, 59).unwrap(),
+        ),
+    ] {
+        let rec = Recurrence {
+            rules: vec![RRule::parse(rule).unwrap()],
+            ..Default::default()
+        };
+        let mut budget = ExpansionBudget::limited(1, 10, 10, 1, 10, 10_000);
+        let got = expand_local_bounded(&rec, start, d(2026, 1, 1), d(2026, 1, 1), &mut budget)
+            .unwrap();
+        assert_eq!(got, vec![start], "{rule}");
+    }
 }
 
 #[test]
@@ -1903,63 +2010,188 @@ fn subdaily_bysetpos_selects_within_each_frequency_interval() {
     assert_eq!(hourly("FREQ=HOURLY;BYHOUR=9,10,11;BYSETPOS=1"), all);
     assert_eq!(hourly("FREQ=HOURLY;BYHOUR=9,10,11;BYSETPOS=-1,2"), all);
 
-    // RFC expansion makes several candidates within each hourly interval.
-    // Until BYSETPOS can select from that full set, the fallible API refuses
-    // this rule instead of returning an incorrect empty result.
+    // RFC expansion makes several candidates within each hourly interval, and
+    // BYSETPOS selects from that full set (this used to be a typed refusal).
+    let from_930 = |rule: &str| {
+        let rec = Recurrence {
+            rules: vec![RRule::parse(rule).unwrap()],
+            ..Default::default()
+        };
+        let mut budget = ExpansionBudget::default();
+        expand_local_bounded(
+            &rec,
+            dt(2026, 8, 1, 9, 30),
+            d(2026, 8, 1),
+            d(2026, 8, 1),
+            &mut budget,
+        )
+    };
+    let hms = |h: u32, mi: u32, s: u32| d(2026, 8, 1).and_hms_opt(h, mi, s).unwrap();
+    assert_eq!(
+        from_930("FREQ=HOURLY;BYHOUR=9,10;BYMINUTE=0,30;BYSETPOS=2"),
+        Ok(vec![hms(9, 30, 0), hms(10, 30, 0)])
+    );
+    assert_eq!(
+        from_930("FREQ=HOURLY;BYSECOND=0,30;BYSETPOS=2;COUNT=3"),
+        Ok(vec![hms(9, 30, 30), hms(10, 30, 30), hms(11, 30, 30)])
+    );
+    assert_eq!(
+        from_930("FREQ=MINUTELY;BYSECOND=0,30;BYSETPOS=2;COUNT=3"),
+        Ok(vec![hms(9, 30, 30), hms(9, 31, 30), hms(9, 32, 30)])
+    );
+    // A single expanded minute that differs from DTSTART's is still the
+    // interval's candidate: the 09:00 of DTSTART's hour precedes DTSTART.
+    assert_eq!(
+        from_930("FREQ=HOURLY;BYMINUTE=0;BYSETPOS=1;COUNT=3"),
+        Ok(vec![hms(10, 0, 0), hms(11, 0, 0), hms(12, 0, 0)])
+    );
+}
+
+#[test]
+fn subdaily_byminute_and_bysecond_expand_each_interval() {
+    // RFC 5545: BYMINUTE expands HOURLY and BYSECOND expands HOURLY and
+    // MINUTELY. Treating them as filters on the stepped instant kept only the
+    // candidates that happened to share DTSTART's minute or second, so
+    // "every half hour" produced only the top of each hour.
+    let expand = |rule: &str| {
+        let rec = Recurrence {
+            rules: vec![RRule::parse(rule).unwrap()],
+            ..Default::default()
+        };
+        expand_local(&rec, dt(2026, 8, 1, 9, 0), d(2026, 8, 1), d(2026, 8, 1))
+    };
+    let hms = |h: u32, mi: u32, s: u32| d(2026, 8, 1).and_hms_opt(h, mi, s).unwrap();
+    assert_eq!(
+        expand("FREQ=HOURLY;BYMINUTE=0,30;COUNT=5"),
+        vec![
+            hms(9, 0, 0),
+            hms(9, 30, 0),
+            hms(10, 0, 0),
+            hms(10, 30, 0),
+            hms(11, 0, 0)
+        ]
+    );
+    assert_eq!(
+        expand("FREQ=MINUTELY;INTERVAL=20;BYSECOND=15,45;BYHOUR=9;COUNT=4"),
+        vec![hms(9, 0, 15), hms(9, 0, 45), hms(9, 20, 15), hms(9, 20, 45)]
+    );
+    // UNTIL bounds each expanded candidate, not just the interval's start.
+    assert_eq!(
+        expand("FREQ=HOURLY;INTERVAL=2;BYMINUTE=45,15;UNTIL=20260801T121500"),
+        vec![hms(9, 15, 0), hms(9, 45, 0), hms(11, 15, 0), hms(11, 45, 0)]
+    );
+    // A coarser part still limits: MINUTELY's own BYMINUTE.
+    assert_eq!(
+        expand("FREQ=MINUTELY;INTERVAL=15;BYMINUTE=30;BYHOUR=9,10"),
+        vec![hms(9, 30, 0), hms(10, 30, 0)]
+    );
+}
+
+#[test]
+fn subdaily_rules_preserve_subsecond_dtstart_precision() {
+    // Rebuilding each candidate with and_hms_opt zeroed the subsecond, which
+    // both dropped the occurrence before a fractional DTSTART and shifted the
+    // whole series. Rules with no finer BY expansion must keep the stepped
+    // timestamp.
+    let start = dt(2026, 8, 1, 9, 0).with_nanosecond(500_000_000).unwrap();
+    let expand = |rule: &str| {
+        let rec = Recurrence {
+            rules: vec![RRule::parse(rule).unwrap()],
+            ..Default::default()
+        };
+        expand_local(&rec, start, d(2026, 8, 1), d(2026, 8, 1))
+    };
+    let at = |h: u32, mi: u32, s: u32| {
+        d(2026, 8, 1)
+            .and_hms_opt(h, mi, s)
+            .unwrap()
+            .with_nanosecond(500_000_000)
+            .unwrap()
+    };
+    assert_eq!(
+        expand("FREQ=HOURLY;COUNT=2"),
+        vec![at(9, 0, 0), at(10, 0, 0)]
+    );
+    assert_eq!(
+        expand("FREQ=MINUTELY;COUNT=2"),
+        vec![at(9, 0, 0), at(9, 1, 0)]
+    );
+    assert_eq!(
+        expand("FREQ=SECONDLY;COUNT=2"),
+        vec![at(9, 0, 0), at(9, 0, 1)]
+    );
+}
+
+#[test]
+fn subdaily_leap_second_bysecond_is_refused() {
+    // BYSECOND=60 is accepted by the parser, but Chrono cannot represent a
+    // leap second. Dropping it from the candidate set would make BYSETPOS=2
+    // select from a different set than RFC 5545 names, so refuse the rule.
     let rec = Recurrence {
-        rules: vec![RRule::parse("FREQ=HOURLY;BYHOUR=9,10;BYMINUTE=0,30;BYSETPOS=2").unwrap()],
+        rules: vec![RRule::parse("FREQ=MINUTELY;BYSECOND=0,60;BYSETPOS=2").unwrap()],
         ..Default::default()
     };
     let mut budget = ExpansionBudget::default();
     assert_eq!(
         expand_local_bounded(
             &rec,
-            dt(2026, 8, 1, 9, 30),
+            dt(2026, 8, 1, 9, 0),
             d(2026, 8, 1),
             d(2026, 8, 1),
             &mut budget,
         ),
         Err(ExpansionError::UnsupportedRecurrence)
     );
+}
 
-    for rule in [
-        "FREQ=HOURLY;BYSECOND=0,30;BYSETPOS=2",
-        "FREQ=MINUTELY;BYSECOND=0,30;BYSETPOS=2",
-    ] {
-        let rec = Recurrence {
-            rules: vec![RRule::parse(rule).unwrap()],
-            ..Default::default()
-        };
-        let mut budget = ExpansionBudget::default();
-        assert_eq!(
-            expand_local_bounded(
-                &rec,
-                dt(2026, 8, 1, 9, 30),
-                d(2026, 8, 1),
-                d(2026, 8, 1),
-                &mut budget,
-            ),
-            Err(ExpansionError::UnsupportedRecurrence),
-            "{rule}"
-        );
-    }
-
-    // Even a single expanded minute can differ from DTSTART's minute, so it
-    // cannot be treated as a filter when BYSETPOS is requested.
+#[test]
+fn a_floating_until_stops_subdaily_scan_beyond_the_bound() {
+    // A one-day SECONDLY walk already covers 86,400 steps; charging and
+    // constructing rejected candidates after the midnight bound doubled that
+    // past this small shared budget.
     let rec = Recurrence {
-        rules: vec![RRule::parse("FREQ=HOURLY;BYMINUTE=0;BYSETPOS=1").unwrap()],
+        rules: vec![RRule::parse("FREQ=SECONDLY;UNTIL=20260801T000000").unwrap()],
         ..Default::default()
     };
-    let mut budget = ExpansionBudget::default();
+    let mut budget = ExpansionBudget {
+        max_recurrence_work: 100_000,
+        ..Default::default()
+    };
     assert_eq!(
         expand_local_bounded(
             &rec,
-            dt(2026, 8, 1, 9, 30),
+            dt(2026, 8, 1, 0, 0),
             d(2026, 8, 1),
             d(2026, 8, 1),
             &mut budget,
         ),
-        Err(ExpansionError::UnsupportedRecurrence)
+        Ok(vec![dt(2026, 8, 1, 0, 0)])
+    );
+}
+
+#[test]
+fn an_extreme_utc_until_projects_without_panicking() {
+    // NaiveDate::MAX in Tokyo is past NaiveDateTime::MAX; naive_local would
+    // panic. The projected bound must clamp and let the normal occurrences
+    // expand.
+    let mut rule = RRule::parse("FREQ=HOURLY;COUNT=2").unwrap();
+    rule.until = Some(NaiveDate::MAX.and_hms_opt(23, 59, 59).unwrap());
+    rule.until_form = UntilForm::Utc;
+    let rec = Recurrence {
+        rules: vec![rule],
+        ..Default::default()
+    };
+    let mut budget = ExpansionBudget::default();
+    assert_eq!(
+        expand_local_in(
+            &rec,
+            dt(2026, 8, 1, 9, 0),
+            Some(chrono_tz::Asia::Tokyo),
+            d(2026, 8, 1),
+            d(2026, 8, 1),
+            &mut budget,
+        ),
+        Ok(vec![dt(2026, 8, 1, 9, 0), dt(2026, 8, 1, 10, 0)])
     );
 }
 
@@ -1984,6 +2216,33 @@ fn subdaily_bysetpos_scans_are_charged_to_recurrence_work() {
             dt(2026, 8, 3, 0, 0),
             d(2026, 8, 3),
             d(2026, 8, 3),
+            &mut budget,
+        ),
+        Err(ExpansionError::Budget(ExpansionLimit::RecurrenceWork))
+    );
+}
+
+#[test]
+fn subdaily_time_filter_scans_are_charged_to_recurrence_work() {
+    let mut rule = RRule::parse("FREQ=SECONDLY").unwrap();
+    // BYSECOND retains duplicates and is scanned linearly at every stepped
+    // second. 60 never matches an ordinary second, so nothing materializes and
+    // only the shared work budget can stop the walk.
+    rule.by_second = vec![60; 400];
+    let rec = Recurrence {
+        rules: vec![rule],
+        ..Default::default()
+    };
+    let mut budget = ExpansionBudget {
+        max_recurrence_work: 100_000,
+        ..Default::default()
+    };
+    assert_eq!(
+        expand_local_bounded(
+            &rec,
+            dt(2026, 8, 1, 0, 0),
+            d(2026, 8, 1),
+            d(2026, 8, 1),
             &mut budget,
         ),
         Err(ExpansionError::Budget(ExpansionLimit::RecurrenceWork))

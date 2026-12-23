@@ -9,29 +9,42 @@ pub(super) struct VerificationKey {
     path: PathBuf,
     identity: String,
     version: i64,
+    schema_cookie: i64,
 }
 
 impl VerificationKey {
-    pub(super) fn for_path(path: &Path, version: i64) -> Option<Self> {
-        Self::for_path_with_identity(path, version, crate::util::file_identity_for_memo)
+    pub(super) fn for_path(path: &Path, version: i64, schema_cookie: i64) -> Option<Self> {
+        Self::for_path_with_identity(
+            path,
+            version,
+            schema_cookie,
+            crate::util::file_identity_for_memo,
+        )
     }
 
     fn for_path_with_identity(
         path: &Path,
         version: i64,
+        schema_cookie: i64,
         identity_for_path: impl FnOnce(&Path) -> Option<String>,
     ) -> Option<Self> {
         let path = std::fs::canonicalize(path).ok()?;
         let identity = identity_for_path(&path);
-        Self::from_canonical_path(path, version, identity)
+        Self::from_canonical_path(path, version, schema_cookie, identity)
     }
 
-    fn from_canonical_path(path: PathBuf, version: i64, identity: Option<String>) -> Option<Self> {
+    fn from_canonical_path(
+        path: PathBuf,
+        version: i64,
+        schema_cookie: i64,
+        identity: Option<String>,
+    ) -> Option<Self> {
         let identity = identity?;
         Some(Self {
             path,
             identity,
             version,
+            schema_cookie,
         })
     }
 }
@@ -53,7 +66,8 @@ pub(super) fn verify_once(
     verify: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     // Page integrity is checked separately on every open. This memo avoids
-    // repeating only the schema-shape probes for the same Unix file identity.
+    // repeating only the schema-shape probes for the same file identity, schema
+    // version and SQLite schema cookie.
     if is_verified(&key) {
         return Ok(());
     }
@@ -225,9 +239,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("schema.db");
         ready_db(&path);
-        let v1 = VerificationKey::for_path(&path, 1).unwrap();
-        let v2 = VerificationKey::for_path(&path, 2).unwrap();
+        let v1 = VerificationKey::for_path(&path, 1, 0).unwrap();
+        let v2 = VerificationKey::for_path(&path, 2, 0).unwrap();
+        let changed_cookie = VerificationKey::for_path(&path, 1, 1).unwrap();
         assert_ne!(v1, v2);
+        assert_ne!(v1, changed_cookie);
 
         let before = verification_count();
         verify_once(v1.clone(), || {
@@ -251,11 +267,41 @@ mod tests {
     }
 
     #[test]
+    fn in_place_schema_change_is_rejected_after_memoized_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in-place-schema.sqlite");
+        ready_db(&path);
+        ready_db(&path); // Establish the schema verification memo.
+        let before = verification_count();
+        ready_db(&path);
+        assert_eq!(
+            verification_count(),
+            before,
+            "a warm reopen must reuse the schema verification memo"
+        );
+
+        let conn = Db::open_connection(&path, BUSY).unwrap();
+        conn.execute_batch("DROP TABLE model_proxy_scope_memberships")
+            .unwrap();
+        drop(conn);
+        let error = match Db::open_connection(&path, BUSY)
+            .and_then(|conn| Db::init_with(conn, true, Some(&path), Some(&path), BUSY))
+        {
+            Ok(_) => panic!("an in-place schema change must invalidate the verification memo"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("model_proxy_scope_memberships"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
     fn verification_key_is_not_created_without_reliable_file_identity() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
         assert!(
-            VerificationKey::for_path_with_identity(path, 1, |_| None).is_none(),
+            VerificationKey::for_path_with_identity(path, 1, 0, |_| None).is_none(),
             "a canonical path alone must not memoize schema verification"
         );
     }

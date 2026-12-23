@@ -91,39 +91,53 @@ available, so this contract does not enable third-party execution.
 
 The checked-in JSON schema carries this same table as
 `x-thegn-extension-support`; `thegn plugin check` applies it without launching
-the plugin.
+the plugin. The table below is generated from `HOST_EXTENSION_SUPPORT` in
+`thegn-core`; "Since API" is the plugin API version that introduced the wire
+name, not a promise that the host runs it. Regenerate both generated tables
+with `THEGN_UPDATE_SNAPSHOTS=1 cargo test -p thegn-core --test plugin_api_wire`.
 
-| Extension point      | State            | Required capability    | Modes              | Cadence             | Owner                            |
-| -------------------- | ---------------- | ---------------------- | ------------------ | ------------------- | -------------------------------- |
-| `WorktreeField`      | wired            | `surface:rowfield`     | resident           | on-demand           | [row-field recipe](row-field.md) |
-| `AppTab`             | wired            | `surface:app`          | resident           | on-demand           | plugin app runtime               |
-| `StatusBarSegment`   | wired            | `surface:statusbar`    | one-shot, resident | on-demand, interval | general compositor               |
-| `PanelSection`       | reserved         | `surface:panel`        | —                  | —                   | THE-108                          |
-| `SidebarTab`         | reserved         | `surface:sidebar`      | —                  | —                   | THE-107                          |
-| `PaletteAction`      | wired            | `surface:palette`      | one-shot, resident | on-demand           | general compositor               |
-| `NotificationSource` | wired            | `surface:notification` | one-shot, resident | on-demand, interval | general compositor               |
-| `HarnessAdapter`     | reserved         | `surface:harness`      | —                  | —                   | `add-agent-harness-seam`         |
-| `ProgramAdapter`     | reserved         | `surface:program`      | —                  | —                   | no accepted runtime owner        |
-| `Theme`              | reserved         | `surface:theme`        | —                  | —                   | THE-107                          |
-| `Automation`         | reserved         | `surface:automation`   | —                  | —                   | native engine only               |
-| `DataSource`         | separate adapter | `surface:data`         | —                  | —                   | calendar command accounts        |
-| `IssueProvider`      | wired            | `surface:provider`     | resident           | on-demand           | issue provider bridge            |
-| `CiProvider`         | reserved         | `surface:provider`     | —                  | —                   | no dynamic selector              |
-| `ForgeProvider`      | reserved         | `surface:provider`     | —                  | —                   | no dynamic selector              |
-| `DebugAdapter`       | reserved         | `surface:debug`        | —                  | —                   | THE-102                          |
+<!-- BEGIN GENERATED extension-support -->
+
+| Extension point      | State            | Required capability    | Modes              | Cadence             | Owner                                       | Since API |
+| -------------------- | ---------------- | ---------------------- | ------------------ | ------------------- | ------------------------------------------- | --------- |
+| `WorktreeField`      | wired            | `surface:rowfield`     | resident           | on-demand           | sidebar row fields                          | 0.5.0     |
+| `AppTab`             | wired            | `surface:app`          | resident           | on-demand           | plugin app runtime (dev channel)            | 0.4.0     |
+| `StatusBarSegment`   | wired            | `surface:statusbar`    | one-shot, resident | on-demand, interval | general compositor statusbar runtime        | 0.1.0     |
+| `PanelSection`       | reserved         | `surface:panel`        | —                  | —                   | THE-108                                     | 0.3.0     |
+| `SidebarTab`         | reserved         | `surface:sidebar`      | —                  | —                   | THE-107                                     | 0.1.0     |
+| `PaletteAction`      | wired            | `surface:palette`      | one-shot, resident | on-demand           | general compositor palette runtime          | 0.1.0     |
+| `NotificationSource` | wired            | `surface:notification` | one-shot, resident | on-demand, interval | general compositor notification runtime     | 0.1.0     |
+| `HarnessAdapter`     | reserved         | `surface:harness`      | —                  | —                   | add-agent-harness-seam                      | 0.1.0     |
+| `ProgramAdapter`     | reserved         | `surface:program`      | —                  | —                   | no accepted runtime owner                   | 0.1.0     |
+| `Theme`              | reserved         | `surface:theme`        | —                  | —                   | THE-107                                     | 0.1.0     |
+| `Automation`         | reserved         | `surface:automation`   | —                  | —                   | native automation engine; no plugin adapter | 0.1.0     |
+| `DataSource`         | separate adapter | `surface:data`         | —                  | —                   | calendar command-account adapter            | 0.1.0     |
+| `IssueProvider`      | wired            | `surface:provider`     | resident           | on-demand           | issue provider bridge                       | 0.2.0     |
+| `CiProvider`         | reserved         | `surface:provider`     | —                  | —                   | no dynamic CI provider selector             | 0.2.0     |
+| `ForgeProvider`      | reserved         | `surface:provider`     | —                  | —                   | no dynamic forge provider selector          | 0.2.0     |
+| `DebugAdapter`       | reserved         | `surface:debug`        | —                  | —                   | THE-102                                     | 0.3.0     |
+
+<!-- END GENERATED extension-support -->
 
 The five non-UI adapter contributions have explicit deferred dispositions for
 API 0.6. Their wire names remain accepted for forward compatibility, but the
-general plugin host rejects those contributions before activation and `thegn plugin check`
-reports them as unsupported:
+general plugin host rejects those contributions before activation, and both
+negotiation and `thegn plugin check` report them as typed unsupported
+rejections (`RejectionKind::Unsupported`). The schema snapshot carries the same
+decisions as `x-thegn-adapter-dispositions`; the table is generated from
+`ADAPTER_DISPOSITIONS`:
 
-| Extension point  | Decision | Owner issue | Declared capability  | Host-call scopes | Reason for deferral                                                                                     | Lifecycle and resources                                                                                       | Trust boundary                                                                                         |
-| ---------------- | -------- | ----------- | -------------------- | ---------------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `Automation`     | defer    | THE-200     | `surface:automation` | none             | The native automation engine owns rule evaluation; a plugin trigger and authority model is not defined. | No adapter callback or adapter-specific resources; other accepted contributions may share the plugin process. | No plugin grants or execution authority are inferred from the contribution.                            |
-| `HarnessAdapter` | defer    | THE-200     | `surface:harness`    | none             | THE-117 established the harness seam, but the runtime registry remains closed to plugins.               | No adapter callback or harness/session resources; other accepted contributions may share the plugin process.  | Plugin scope checks do not contain native subprocesses; future adapters need an explicit trust policy. |
-| `ProgramAdapter` | defer    | THE-200     | `surface:program`    | none             | No plugin-facing program selection or lifecycle contract is defined.                                    | No adapter callback or program process resources; other accepted contributions may share the plugin process.  | `surface:program` grants no process-launch authority.                                                  |
-| `CiProvider`     | defer    | THE-200     | `surface:provider`   | none             | The current CI selector is closed and cannot select dynamic plugin providers.                           | No provider callback or CI resources; other accepted contributions may share the plugin process.              | `surface:provider` grants no network access and does not contain plugin code.                          |
-| `ForgeProvider`  | defer    | THE-200     | `surface:provider`   | none             | The current forge selector is closed and cannot select dynamic plugin providers.                        | No provider callback or forge resources; other accepted contributions may share the plugin process.           | `surface:provider` grants no network access and does not contain plugin code.                          |
+<!-- BEGIN GENERATED adapter-dispositions -->
+
+| Extension point  | Decision | Owner issue | Declared capability  | Host-call scopes | Reason                                                                                                                            | Lifecycle and resources                                                                                                             | Trust boundary                                                                                         |
+| ---------------- | -------- | ----------- | -------------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `Automation`     | defer    | THE-200     | `surface:automation` | none             | The native automation engine owns rule evaluation; a plugin trigger and authority model is not defined.                           | Any rejected contribution refuses the enabled plugin before startup; no adapter callback or adapter-specific resources are created. | No plugin grants or execution authority are inferred from the contribution.                            |
+| `HarnessAdapter` | defer    | THE-200     | `surface:harness`    | none             | THE-117 established the harness seam, but the runtime registry remains closed to plugins.                                         | Any rejected contribution refuses the enabled plugin before startup; no adapter callback or harness/session resources are created.  | Plugin scope checks do not contain native subprocesses; future adapters need an explicit trust policy. |
+| `ProgramAdapter` | defer    | THE-200     | `surface:program`    | none             | No plugin-facing program selection or lifecycle contract is defined.                                                              | Any rejected contribution refuses the enabled plugin before startup; no adapter callback or program process resources are created.  | `surface:program` grants no process-launch authority.                                                  |
+| `CiProvider`     | defer    | THE-200     | `surface:provider`   | none             | The current CI selector is closed and cannot select dynamic plugin providers; the CI adapter has no production construction path. | Any rejected contribution refuses the enabled plugin before startup; no provider callback or CI resources are created.              | `surface:provider` grants no network access and does not contain plugin code.                          |
+| `ForgeProvider`  | defer    | THE-200     | `surface:provider`   | none             | The current forge selector is closed and cannot select dynamic plugin providers.                                                  | Any rejected contribution refuses the enabled plugin before startup; no provider callback or forge resources are created.           | `surface:provider` grants no network access and does not contain plugin code.                          |
+
+<!-- END GENERATED adapter-dispositions -->
 
 These are compatibility dispositions, not runtime promises. The capability
 names are vocabulary only for these rows; they authorize no scopes, callbacks,

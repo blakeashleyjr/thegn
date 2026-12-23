@@ -200,6 +200,7 @@ fn redact_url_secrets(s: &str) -> String {
         let url_end = rest[authority_start..]
             .find(|c: char| c.is_whitespace() || "\"<>".contains(c))
             .map_or(rest.len(), |end| authority_start + end);
+        let url_end = authority_start + first_url_len(&rest[authority_start..url_end]);
         let url = &rest[authority_start..url_end];
         out.push_str(&rest[..authority_start]);
         let (authority, tail) = url.split_at(url.find(['/', '?', '#']).unwrap_or(url.len()));
@@ -223,17 +224,45 @@ fn redact_url_secrets(s: &str) -> String {
     out
 }
 
+/// Length of the first URL in `run`, the text after a `scheme://` up to the
+/// next delimiter. A comma-joined list or a proxy-prefixed URL puts a second
+/// `scheme://` in what would otherwise be this URL's path, and that one's
+/// userinfo would be copied verbatim: end this URL where the next scheme
+/// starts, so the caller's next pass redacts it. A `://` after the query or
+/// fragment marker stays inside the query, which is masked whole.
+fn first_url_len(run: &str) -> usize {
+    let path_end = run.find(['?', '#']).unwrap_or(run.len());
+    let Some(nested) = run[..path_end].find("://") else {
+        return run.len();
+    };
+    let scheme_len = run[..nested]
+        .bytes()
+        .rev()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+        .count();
+    nested - scheme_len
+}
+
 /// Read the last `n` lines of a log file, running each through the text redactor
 /// as a belt-and-braces pass (lines are already redacted at emit time). Missing
-/// file ⇒ empty. Only the final `MAX_TAIL_READ_BYTES` are read, and invalid
+/// file ⇒ empty. A sink that is a symlink or not a regular file ⇒ empty too:
+/// the log writers never write through a symlink, so one at a sink path is not
+/// a log, and following it would archive whatever it points at. Only the
+/// final `MAX_TAIL_READ_BYTES` are read, and invalid
 /// UTF-8 (raw stderr capture can hold any bytes) is replaced rather than
 /// dropping the whole tail.
 fn redacted_tail(path: &std::path::Path, n: usize) -> String {
     use std::io::{Seek as _, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Ok(mut file) = crate::platform::open_read_nofollow(path) else {
         return String::new();
     };
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let Ok(metadata) = file.metadata() else {
+        return String::new();
+    };
+    if !metadata.file_type().is_file() {
+        return String::new();
+    }
+    let len = metadata.len();
     let start = len.saturating_sub(MAX_TAIL_READ_BYTES);
     let starts_at_line_boundary = if start == 0 {
         true
@@ -264,29 +293,36 @@ fn redacted_tail(path: &std::path::Path, n: usize) -> String {
         // The first line was cut mid-way by the byte window.
         lines.remove(0);
     }
-    let start = lines.len().saturating_sub(n);
-    let tail = lines[start..].join("\n");
-    // The window may begin inside a PEM body: a closing marker before any
-    // opening one means it did. Then redact through that first closing marker.
-    let starts_inside_private_key = len > MAX_TAIL_READ_BYTES
-        && tail
+    // Redact the bounded window with its PEM context before selecting the
+    // final `n` lines: a BEGIN marker just outside the line limit must still
+    // redact the key body it opens. The window may itself begin inside a PEM
+    // body (byte truncation): a closing marker before any opening one means it
+    // did, so redact through that first closing marker conservatively. Check
+    // the whole byte window before selecting lines, and use the same whitespace
+    // handling as the shared redactor.
+    let window = lines.join("\n");
+    let starts_inside_private_key = start > 0
+        && window
             .lines()
-            .map(|line| line.trim_end_matches('\r'))
+            .map(str::trim)
             .find(|line| {
                 (line.starts_with("-----BEGIN ") || line.starts_with("-----END "))
                     && line.ends_with(" PRIVATE KEY-----")
             })
             .is_some_and(|marker| marker.starts_with("-----END "));
-    if starts_inside_private_key {
-        let guarded = format!("-----BEGIN PRIVATE KEY-----\n{tail}");
+    let redacted = if starts_inside_private_key {
+        let guarded = format!("-----BEGIN PRIVATE KEY-----\n{window}");
         let redacted = thegn_core::log_redact::redact_text(&guarded);
         redacted
             .split_once('\n')
             .map(|(_, remainder)| remainder.to_string())
             .unwrap_or_default()
     } else {
-        thegn_core::log_redact::redact_text(&tail)
-    }
+        thegn_core::log_redact::redact_text(&window)
+    };
+    let redacted_lines: Vec<&str> = redacted.lines().collect();
+    let tail_start = redacted_lines.len().saturating_sub(n);
+    redacted_lines[tail_start..].join("\n")
 }
 
 /// Render the WARN ring captured by this bundle process. A bundle command is a
@@ -411,7 +447,9 @@ impl TarBuilder {
         let nb = name.as_bytes();
         let nlen = nb.len().min(100);
         header[..nlen].copy_from_slice(&nb[..nlen]);
-        octal(&mut header[100..108], 0o644); // mode
+        // Owner-only: `tar -xp` (and root's default) restores this mode, and
+        // the entries are tails of owner-only logs and crash reports.
+        octal(&mut header[100..108], 0o600); // mode
         octal(&mut header[108..116], 0); // uid
         octal(&mut header[116..124], 0); // gid
         octal(&mut header[124..136], data.len() as u64); // size
@@ -489,6 +527,61 @@ mod tests {
     }
 
     #[test]
+    fn tar_entries_are_owner_only() {
+        let mut t = TarBuilder::new();
+        t.append("logs/thegn.log", b"tail");
+        let bytes = t.finish();
+        assert_eq!(&bytes[100..108], b"0000600\0");
+    }
+
+    #[test]
+    fn log_tail_does_not_follow_a_symlinked_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("outside.txt");
+        std::fs::write(&target, b"must not enter a bundle\n").unwrap();
+        let link = dir.path().join("thegn.log");
+        if crate::platform::symlink_file(&target, &link).is_ok() {
+            assert_eq!(redacted_tail(&link, 500), "");
+        }
+        // The directory itself is not a log either.
+        assert_eq!(redacted_tail(dir.path(), 500), "");
+        // A regular sink beside it is still read.
+        let real = dir.path().join("thegn-daemon.log");
+        std::fs::write(&real, b"daemon line\n").unwrap();
+        assert_eq!(redacted_tail(&real, 500), "daemon line");
+    }
+
+    #[test]
+    fn url_redaction_covers_a_second_url_in_the_same_run() {
+        // A comma-joined list: the second URL's userinfo was copied verbatim.
+        assert_eq!(
+            redact_url_secrets(
+                "https://a.example.test/x,https://bob:list-sentinel@b.example.test/y"
+            ),
+            "https://a.example.test/x,https://***redacted***@b.example.test/y"
+        );
+        // A proxy-prefixed URL: the inner URL sits in the outer one's path.
+        assert_eq!(
+            redact_url_secrets(
+                "https://proxy.example.test/https://carol:nested-sentinel@origin.example.test/p?sig=q-sentinel"
+            ),
+            "https://proxy.example.test/https://***redacted***@origin.example.test/p?***redacted***"
+        );
+        // A URL inside a query stays inside the masked query.
+        assert_eq!(
+            redact_url_secrets(
+                "https://h.example.test/cb?next=https://dave:query-sentinel@x.example.test/"
+            ),
+            "https://h.example.test/cb?***redacted***"
+        );
+        // Userinfo before a list separator is still masked.
+        assert_eq!(
+            redact_url_secrets("https://erin:first-sentinel@a.example.test,https://b.example.test"),
+            "https://***redacted***@a.example.test,https://b.example.test"
+        );
+    }
+
+    #[test]
     fn log_tail_survives_invalid_utf8_and_reads_only_the_end() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("thegn-stderr.log");
@@ -538,6 +631,83 @@ mod tests {
         assert!(!tail.contains(key_body.as_str()));
         assert!(!tail.contains("key-body-sentinel-7f31"));
         assert!(tail.contains("after-block-safe"), "{tail:?}");
+    }
+
+    #[test]
+    fn log_tail_redacts_pem_when_the_line_limit_drops_the_begin_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pem-lines.log");
+        let mut body = String::from("-----BEGIN PRIVATE KEY-----\n");
+        body.push_str("line-cutoff-sentinel-4a8c\n");
+        body.push_str("-----END PRIVATE KEY-----\n");
+        for _ in 0..497 {
+            body.push_str("ordinary line\n");
+        }
+        body.push_str("after-cutoff-safe\n");
+        std::fs::write(&path, body).unwrap();
+        let tail = redacted_tail(&path, 500);
+        assert!(!tail.contains("line-cutoff-sentinel-4a8c"), "{tail:?}");
+        assert!(tail.contains("after-cutoff-safe"), "{tail:?}");
+    }
+
+    #[test]
+    fn log_tail_redacts_pem_from_an_indented_byte_truncated_end_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pem-indented.log");
+        let mut body = b"-----BEGIN PRIVATE KEY-----\n".to_vec();
+        body.resize(MAX_TAIL_READ_BYTES as usize + 20, b'K');
+        body.extend_from_slice(b"\nindented-key-body-sentinel-5d92\n");
+        body.extend_from_slice(b"    -----END PRIVATE KEY-----\nindented-after-safe\n");
+        std::fs::write(&path, body).unwrap();
+        let tail = redacted_tail(&path, 500);
+        assert!(!tail.contains("indented-key-body-sentinel-5d92"), "{tail:?}");
+        assert!(tail.contains("indented-after-safe"), "{tail:?}");
+    }
+
+    #[test]
+    fn log_tail_redacts_indented_pem_when_the_byte_window_starts_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("indented-pem.log");
+        let mut body = b"  -----BEGIN PRIVATE KEY-----\n".to_vec();
+        body.resize(MAX_TAIL_READ_BYTES as usize + 20, b'K');
+        body.extend_from_slice(
+            b"\n  key-body-sentinel-4b8e\n  -----END PRIVATE KEY-----\n  after-block-safe\n",
+        );
+        std::fs::write(&path, body).unwrap();
+        let tail = redacted_tail(&path, 500);
+        assert!(!tail.contains("key-body-sentinel-4b8e"), "{tail:?}");
+        assert!(tail.contains("after-block-safe"), "{tail:?}");
+    }
+
+    #[test]
+    fn log_tail_redacts_pem_when_the_line_limit_starts_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pem-lines.log");
+        let mut body = String::from(
+            "-----BEGIN PRIVATE KEY-----\nkey-body-sentinel-9c4d\n-----END PRIVATE KEY-----\n",
+        );
+        for index in 0..498 {
+            body.push_str(&format!("ordinary line {index}\n"));
+        }
+        std::fs::write(&path, body).unwrap();
+        let tail = redacted_tail(&path, 500);
+        assert!(!tail.contains("key-body-sentinel-9c4d"), "{tail:?}");
+        assert!(!tail.contains("PRIVATE KEY"), "{tail:?}");
+        assert!(tail.contains("ordinary line 0"), "{tail:?}");
+        assert!(tail.contains("ordinary line 497"), "{tail:?}");
+    }
+
+    #[test]
+    fn log_tail_does_not_follow_a_symlink_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("outside.log");
+        let link = dir.path().join("thegn.log");
+        std::fs::write(&target, b"outside-sentinel-2e7a\n").unwrap();
+        if crate::platform::symlink_file(&target, &link).is_err() {
+            return;
+        }
+        let tail = redacted_tail(&link, 500);
+        assert!(!tail.contains("outside-sentinel-2e7a"), "{tail:?}");
     }
 
     #[test]

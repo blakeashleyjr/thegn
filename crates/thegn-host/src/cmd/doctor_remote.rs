@@ -3,7 +3,7 @@
 //! Offline: no provider call, names only, never values. `json` is a stable
 //! shape that the live preflight reads (`remote_live`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use thegn_core::config::{Config, EnvProviderKind};
 use thegn_core::outln;
@@ -252,6 +252,21 @@ fn bound_names(cfg: &Config, db: &thegn_core::db::Db, provider: &str) -> Option<
     Some(out)
 }
 
+/// Bound sandbox names per provider, read at most once per report: every env
+/// of a provider shares the answer, and reading it walks every worktree row.
+type BoundCache = BTreeMap<&'static str, Option<BTreeSet<String>>>;
+
+fn bound_for<'c>(
+    cache: &'c mut BoundCache,
+    provider: &'static str,
+    load: impl FnOnce(&str) -> Option<BTreeSet<String>>,
+) -> Option<&'c BTreeSet<String>> {
+    cache
+        .entry(provider)
+        .or_insert_with(|| load(provider))
+        .as_ref()
+}
+
 pub(crate) fn json(cfg: &Config) -> serde_json::Value {
     let db = thegn_core::db::Db::open_read_only_current().ok().flatten();
     let (journal, unreadable, journal_error) = match sync_journal::list_at(&sync_journal::dir()) {
@@ -304,7 +319,29 @@ pub(crate) fn json_with(
     now: i64,
     journal: &[SyncJournalEntry],
 ) -> serde_json::Value {
+    let has_db = db.is_some();
+    rows_with(
+        cfg,
+        records,
+        now,
+        journal,
+        has_db,
+        |name| db.and_then(|db| db.pool_spare_by_name(name).ok().flatten()),
+        |provider| db.and_then(|db| bound_names(cfg, db, provider)),
+    )
+}
+
+fn rows_with(
+    cfg: &Config,
+    records: &[VpsRecord],
+    now: i64,
+    journal: &[SyncJournalEntry],
+    has_db: bool,
+    mut pool_spare: impl FnMut(&str) -> Option<thegn_core::db::PoolSpare>,
+    mut load_bound: impl FnMut(&str) -> Option<BTreeSet<String>>,
+) -> serde_json::Value {
     let controller = controller_id_readable();
+    let mut bound_cache = BoundCache::new();
     let rows = remote_envs(cfg)
         .into_iter()
         .map(|(name, kind)| {
@@ -320,12 +357,13 @@ pub(crate) fn json_with(
             };
             let ledger = if ssh { Vec::new() } else { ledger_names_for(records, provider) };
             let count = |state: &str| ledger.iter().filter(|(_, s, _)| s == state).count();
-            let pool_spares = match db {
-                Some(db) => ledger
+            let pool_spares = if has_db {
+                ledger
                     .iter()
-                    .filter_map(|(n, _, _)| db.pool_spare_by_name(n).ok().flatten())
-                    .collect::<Vec<_>>(),
-                None => Vec::new(),
+                    .filter_map(|(n, _, _)| pool_spare(n))
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
             };
             let pool_states = pool_spares
                 .iter()
@@ -336,22 +374,28 @@ pub(crate) fn json_with(
                 .iter()
                 .filter(|(_, s, at)| s == "creating" && now.saturating_sub(*at) > STALE_CREATING_SECS)
                 .count();
+            let spare_names = pool_spares
+                .iter()
+                .map(|spare| spare.sandbox_name.as_str())
+                .collect::<BTreeSet<_>>();
             let mut unbound_error = String::new();
-            let unbound: Vec<String> = match db.map(|db| (db, bound_names(cfg, db, provider))) {
-                Some((db, Some(bound))) => ledger
-                    .iter()
-                    .map(|(n, _, _)| n)
-                    .filter(|n| !bound.contains(*n))
-                    .filter(|n| !matches!(db.pool_spare_by_name(n), Ok(Some(_))))
-                    .map(|n| clean(n))
-                    .collect(),
-                Some((_, None)) => {
-                    if !ledger.is_empty() {
+            // With no ledger sandbox nothing can be unbound: skip the read.
+            let unbound: Vec<String> = if has_db && !ledger.is_empty() {
+                match bound_for(&mut bound_cache, provider, &mut load_bound) {
+                    Some(bound) => ledger
+                        .iter()
+                        .map(|(n, _, _)| n)
+                        .filter(|n| !bound.contains(*n))
+                        .filter(|n| !spare_names.contains(n.as_str()))
+                        .map(|n| clean(n))
+                        .collect(),
+                    None => {
                         unbound_error = "could not read worktrees".to_string();
+                        Vec::new()
                     }
-                    Vec::new()
                 }
-                None => Vec::new(),
+            } else {
+                Vec::new()
             };
             let sandbox = env_sandbox(cfg, env);
             let placement = env.placement.as_str();
@@ -734,6 +778,158 @@ mod tests {
         assert!(row["token_resolves"].as_bool().unwrap_or(false));
         assert_eq!(row["ledger"]["ready"], 0);
         assert_eq!(row["review"], "");
+    }
+
+    #[test]
+    fn row_building_scans_bindings_once_per_provider_and_reuses_spares() {
+        let _state = IsolatedState::new();
+        let env = |provider: &str| {
+            let mut env = thegn_core::config::EnvConfig {
+                placement: thegn_core::config::PlacementMode::Provider,
+                ..Default::default()
+            };
+            env.provider.provider = provider.into();
+            env
+        };
+        let mut cfg = Config::default();
+        cfg.env.insert("a-sprites".into(), env("sprites"));
+        cfg.env.insert("b-sprites".into(), env("sprites"));
+        cfg.env.insert("c-vercel".into(), env("vercel"));
+        cfg.env.insert("d-vercel".into(), env("vercel"));
+        let records = [
+            rec("bound-s", "sprites", "ready", 0),
+            rec("spare-s", "sprites", "ready", 0),
+            rec("orphan-s", "sprites", "ready", 0),
+            rec("bound-v", "vercel", "ready", 0),
+            rec("spare-v", "vercel", "ready", 0),
+            rec("orphan-v", "vercel", "ready", 0),
+        ];
+        let bound_loads = std::cell::RefCell::new(Vec::<String>::new());
+        let spare_loads = std::cell::RefCell::new(Vec::<String>::new());
+        let out = rows_with(
+            &cfg,
+            &records,
+            0,
+            &[],
+            true,
+            |name| {
+                spare_loads.borrow_mut().push(name.to_string());
+                if name.starts_with("spare-") {
+                    Some(thegn_core::db::PoolSpare {
+                        sandbox_name: name.to_string(),
+                        repo_path: "/repo".into(),
+                        env_name: "remote".into(),
+                        state: "ready".into(),
+                        quarantine_reason: None,
+                        checkpoint_id: None,
+                        lock_hash: None,
+                        created_at: 0,
+                        updated_at: 0,
+                        provider_scope: None,
+                        attempt_id: None,
+                        resource_generation: None,
+                        row_version: 0,
+                    })
+                } else {
+                    None
+                }
+            },
+            |provider| {
+                bound_loads.borrow_mut().push(provider.to_string());
+                Some(match provider {
+                    "sprites" => BTreeSet::from(["bound-s".to_string()]),
+                    "vercel" => BTreeSet::from(["bound-v".to_string()]),
+                    _ => BTreeSet::new(),
+                })
+            },
+        );
+        assert_eq!(*bound_loads.borrow(), ["sprites", "vercel"]);
+        // Spares are looked up once per ledger entry per row; the unbound
+        // filter reuses them instead of querying again.
+        assert_eq!(spare_loads.borrow().len(), 12);
+        let rows = out.as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        for row in rows {
+            let expected = if row["provider"] == "sprites" {
+                "orphan-s"
+            } else {
+                "orphan-v"
+            };
+            assert_eq!(row["unbound"], serde_json::json!([expected]));
+            assert_eq!(row["unbound_error"], "");
+            assert_eq!(row["pool_ready"], 1);
+        }
+    }
+
+    #[test]
+    fn row_building_skips_binding_scan_for_empty_ledgers() {
+        let _state = IsolatedState::new();
+        let mut cfg = cfg_with("vercel");
+        cfg.env.insert(
+            "ssh".into(),
+            thegn_core::config::EnvConfig {
+                placement: thegn_core::config::PlacementMode::Ssh,
+                ..Default::default()
+            },
+        );
+        let bound_loads = std::cell::Cell::new(0);
+        let spare_loads = std::cell::Cell::new(0);
+        let out = rows_with(
+            &cfg,
+            &[],
+            0,
+            &[],
+            true,
+            |_| {
+                spare_loads.set(spare_loads.get() + 1);
+                None
+            },
+            |_| {
+                bound_loads.set(bound_loads.get() + 1);
+                None
+            },
+        );
+        assert_eq!(bound_loads.get(), 0);
+        assert_eq!(spare_loads.get(), 0);
+        for row in out.as_array().unwrap() {
+            assert_eq!(row["unbound"], serde_json::json!([]));
+            assert_eq!(row["unbound_error"], "");
+        }
+    }
+
+    #[test]
+    fn row_building_caches_failed_worktree_read_as_unknown() {
+        let _state = IsolatedState::new();
+        let mut cfg = Config::default();
+        for name in ["a", "b"] {
+            let mut env = thegn_core::config::EnvConfig {
+                placement: thegn_core::config::PlacementMode::Provider,
+                ..Default::default()
+            };
+            env.provider.provider = "sprites".into();
+            cfg.env.insert(name.into(), env);
+        }
+        let records = [rec("orphan-1", "sprites", "ready", 0)];
+        let bound_loads = std::cell::Cell::new(0);
+        let out = rows_with(
+            &cfg,
+            &records,
+            0,
+            &[],
+            true,
+            |_| None,
+            |_| {
+                bound_loads.set(bound_loads.get() + 1);
+                None
+            },
+        );
+        assert_eq!(bound_loads.get(), 1);
+        let rows = out.as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row["unbound"], serde_json::json!([]));
+            assert_eq!(row["unbound_error"], "could not read worktrees");
+        }
     }
 
     #[test]

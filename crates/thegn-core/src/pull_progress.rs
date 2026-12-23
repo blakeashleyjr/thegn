@@ -203,14 +203,22 @@ fn split_layer_line(line: &str) -> Option<(&str, &str)> {
         && head
             .chars()
             .all(|c| c.is_ascii_hexdigit() && !c.is_uppercase());
-    is_layer_id.then_some((head, rest))
+    // Docker's per-image header is `<tag>: Pulling from <repo>`; a tag made
+    // of lowercase hex (a short commit SHA, a date) is not a layer.
+    let is_image_header = rest.starts_with("Pulling from ");
+    (is_layer_id && !is_image_header).then_some((head, rest))
 }
 
-/// Whether `rest` marks its layer finished. Podman says `done`; docker says
-/// `Pull complete` (with `Already exists` for cached layers).
+/// Whether `rest` marks its layer finished. Podman says `done` (newer
+/// releases append a `   |` bar remnant) or `skipped: already exists` for a
+/// cached layer; docker says `Pull complete` (with `Already exists` for cached
+/// layers).
 fn is_complete_marker(rest: &str) -> bool {
-    let rest = rest.trim();
-    rest == "done" || rest == "Pull complete" || rest == "Already exists"
+    let rest = rest.trim().trim_end_matches('|').trim_end();
+    rest == "done"
+        || rest == "skipped: already exists"
+        || rest == "Pull complete"
+        || rest == "Already exists"
 }
 
 /// Scan `rest` for a `<size> / <size>` or `<size>/<size>` byte pair, ignoring
@@ -295,6 +303,27 @@ mod tests {
         // Cached layer.
         let s = p.feed_line("9a1e25ce7c4f: Already exists").unwrap();
         assert_eq!((s.layers_done, s.layers_total), (2, 2));
+    }
+
+    #[test]
+    fn podman_bar_suffix_and_skipped_layers_count_as_complete() {
+        let mut p = PullParser::new();
+        let s = p.feed_line("Copying blob 3f4ca61aafcd done   | ").unwrap();
+        assert_eq!((s.layers_done, s.layers_total), (1, 1));
+        let s = p
+            .feed_line("Copying blob 8a1e25ce7c4f skipped: already exists  ")
+            .unwrap();
+        assert_eq!((s.layers_done, s.layers_total), (2, 2));
+    }
+
+    #[test]
+    fn docker_hex_tag_header_is_not_a_layer() {
+        let mut p = PullParser::new();
+        // Image tagged with a short commit SHA: the header must not register
+        // a phantom layer that never completes.
+        assert!(p.feed_line("3f4ca61: Pulling from org/app").is_none());
+        let s = p.feed_line("9a1e25ce7c4f: Pull complete").unwrap();
+        assert_eq!((s.layers_done, s.layers_total), (1, 1));
     }
 
     #[test]

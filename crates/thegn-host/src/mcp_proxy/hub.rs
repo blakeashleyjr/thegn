@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use thegn_core::config::Config;
-use thegn_core::mcp::proxy::aggregate::{Aggregate, UpstreamSummary, UpstreamTools, aggregate};
+use thegn_core::mcp::proxy::aggregate::{
+    Aggregate, UpstreamSummary, UpstreamTools, aggregate_with_reserved,
+};
 use thegn_core::mcp::proxy::partition::{WorktreeContext, expand_spec};
 use thegn_core::mcp::proxy::{filter, initialize_result, route};
 
@@ -31,6 +33,12 @@ pub struct UpstreamReport {
     pub health_age_ms: Option<i64>,
     pub exposed: Vec<String>,
     pub hidden: Vec<String>,
+    /// Tools dropped because their raw or joined advertised name is invalid.
+    /// Counted, never echoed: raw upstream names are untrusted bytes.
+    pub invalid: usize,
+    /// Tools dropped because their namespaced name collided with another
+    /// upstream or a sibling's configured namespace.
+    pub collisions: usize,
     /// Withheld because its scope/placeholders could not be satisfied here.
     pub withheld_reason: Option<String>,
     /// Failed to spawn / resolve a secret (running is false; tools absent).
@@ -42,6 +50,9 @@ pub struct Hub {
     upstreams: Vec<Upstream>,
     aggregate: Aggregate,
     reports: Vec<UpstreamReport>,
+    /// Every configured exposed server name for this hub, reserved as a
+    /// namespace owner before any server is resolved or spawned.
+    reserved_names: Vec<String>,
     request_timeout: Duration,
 }
 
@@ -81,6 +92,12 @@ impl Hub {
 
         let mut upstreams: Vec<Upstream> = Vec::new();
         let mut reports: Vec<UpstreamReport> = Vec::new();
+        let mut reserved_names = Vec::new();
+        for (name, srv) in &cfg.mcp_servers {
+            if selection.includes(name) && srv.is_proxy_exposed() {
+                reserved_names.push(name.clone());
+            }
+        }
 
         for (name, srv) in &cfg.mcp_servers {
             if !selection.includes(name) {
@@ -103,6 +120,8 @@ impl Hub {
                         health_age_ms: None,
                         exposed: Vec::new(),
                         hidden: Vec::new(),
+                        invalid: 0,
+                        collisions: 0,
                         withheld_reason: Some(withheld.reason),
                         error: None,
                     });
@@ -127,6 +146,8 @@ impl Hub {
                         health_age_ms: None,
                         exposed: Vec::new(),
                         hidden: Vec::new(),
+                        invalid: 0,
+                        collisions: 0,
                         withheld_reason: None,
                         error: Some(e),
                     });
@@ -152,6 +173,8 @@ impl Hub {
                         health_age_ms: None,
                         exposed: Vec::new(), // filled from the aggregate below
                         hidden: Vec::new(),
+                        invalid: 0,
+                        collisions: 0,
                         withheld_reason: None,
                         error: None,
                     });
@@ -166,6 +189,8 @@ impl Hub {
                     health_age_ms: None,
                     exposed: Vec::new(),
                     hidden: Vec::new(),
+                    invalid: 0,
+                    collisions: 0,
                     withheld_reason: None,
                     error: Some(e),
                 }),
@@ -176,6 +201,7 @@ impl Hub {
             upstreams,
             aggregate: Aggregate::default(),
             reports,
+            reserved_names,
             request_timeout: timeout,
         };
         hub.rebuild_aggregate();
@@ -194,18 +220,27 @@ impl Hub {
                 exposure: &u.exposure,
             })
             .collect();
-        let agg = aggregate(&inputs);
-        // Fold per-upstream exposed/hidden onto running reports.
+        // Reserve every configured exposed server name, including siblings
+        // that failed to spawn or were withheld, so an available upstream
+        // cannot impersonate their namespace.
+        let agg = {
+            let reserved: Vec<&str> = self.reserved_names.iter().map(String::as_str).collect();
+            aggregate_with_reserved(&inputs, &reserved)
+        };
+        // Fold per-upstream policy breakdown onto the reports.
         for UpstreamSummary {
             name,
             exposed,
             hidden,
-            ..
+            collisions,
+            invalid,
         } in &agg.summary
         {
             if let Some(r) = self.reports.iter_mut().find(|r| &r.name == name) {
                 r.exposed = exposed.clone();
                 r.hidden = hidden.clone();
+                r.collisions = collisions.len();
+                r.invalid = *invalid;
             }
         }
         self.aggregate = agg;
@@ -427,6 +462,24 @@ mod tests {
         ])
     }
 
+    #[cfg(unix)]
+    fn running_report(name: &str) -> super::UpstreamReport {
+        super::UpstreamReport {
+            name: name.into(),
+            scope: "global".into(),
+            partition_key: Some("global".into()),
+            running: true,
+            breaker: "closed".into(),
+            health_age_ms: None,
+            exposed: Vec::new(),
+            hidden: Vec::new(),
+            invalid: 0,
+            collisions: 0,
+            withheld_reason: None,
+            error: None,
+        }
+    }
+
     #[test]
     fn profile_selection_includes_only_its_servers() {
         let sel = ServerSelection::resolve(&profiles(), Some("lead")).unwrap();
@@ -553,6 +606,87 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn unavailable_sibling_namespace_cannot_be_impersonated() {
+        use super::super::upstream::upstream_with_tools;
+        use super::{Aggregate, UpstreamReport};
+
+        let tools = json!({ "tools": [
+            { "name": "b__c", "inputSchema": { "type": "object" } },
+            { "name": "ok", "inputSchema": { "type": "object" } },
+        ] });
+        let mut hub = Hub {
+            upstreams: vec![upstream_with_tools("a", tools)],
+            aggregate: Aggregate::default(),
+            reports: vec![
+                running_report("a"),
+                UpstreamReport {
+                    name: "a__b".into(),
+                    scope: "workspace".into(),
+                    partition_key: None,
+                    running: false,
+                    breaker: "n/a".into(),
+                    withheld_reason: Some("workspace-scoped upstream withheld".into()),
+                    ..running_report("a__b")
+                },
+            ],
+            reserved_names: vec!["a".into(), "a__b".into()],
+            request_timeout: Duration::from_millis(50),
+        };
+        hub.rebuild_aggregate();
+        let listed = hub
+            .handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .unwrap();
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["a__ok"]);
+        let call = hub
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "a__b__c", "arguments": {} },
+            }))
+            .unwrap();
+        assert_eq!(call["error"]["code"], -32601);
+        let reports = hub.reports(0);
+        let a = reports.iter().find(|r| r.name == "a").unwrap();
+        assert_eq!(a.collisions, 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn reports_carry_invalid_and_collision_counts_without_raw_names() {
+        use super::super::upstream::upstream_with_tools;
+        use super::Aggregate;
+
+        let tools = json!({ "tools": [
+            { "name": "ok" },
+            { "name": "ok" },
+            { "name": "bad\nname" },
+        ] });
+        let mut hub = Hub {
+            upstreams: vec![upstream_with_tools("a", tools)],
+            aggregate: Aggregate::default(),
+            reports: vec![running_report("a")],
+            reserved_names: vec!["a".into()],
+            request_timeout: Duration::from_millis(50),
+        };
+        hub.rebuild_aggregate();
+        let reports = hub.reports(0);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].exposed, ["ok"]);
+        assert_eq!(reports[0].invalid, 1);
+        assert_eq!(reports[0].collisions, 1);
+        let rendered = format!("{reports:?}");
+        assert!(!rendered.contains("bad\nname"), "{rendered}");
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn routed_tool_call_preserves_upstream_error_data_and_safely_maps_code() {
         use super::super::upstream::upstream_with_reply;
         use thegn_core::mcp::proxy::aggregate::{UpstreamTools, aggregate};
@@ -576,6 +710,7 @@ mod tests {
                 upstreams: vec![upstream],
                 aggregate: aggregate.clone(),
                 reports: Vec::new(),
+                reserved_names: Vec::new(),
                 request_timeout: Duration::from_millis(50),
             };
             let reply = hub

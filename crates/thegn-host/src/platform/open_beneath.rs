@@ -4,6 +4,8 @@ use std::fs::File;
 use std::io;
 use std::path::{Component, Path};
 
+static NEXT_SHIM_STAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A selected file whose later open must still identify the same regular file
 /// beneath the same permitted root.
 pub(crate) struct SelectedRegularFile {
@@ -55,12 +57,165 @@ pub(crate) fn select_regular_beneath(root: &Path, rel: &Path) -> io::Result<Sele
 /// Open a regular file beneath `root`, refusing absolute paths and traversal.
 ///
 /// Linux uses one `openat2` lookup with beneath-root and no-symlink resolution.
-/// Other platforms fail closed because this module cannot bind a path lookup
-/// to the verified directory handle there.
+/// Other Unix platforms pin the root and walk each component with `openat`,
+/// refusing symlinks without blocking. Remaining platforms fail closed because
+/// this module cannot bind a path lookup to the verified directory handle there.
 pub(crate) fn open_regular_beneath(root: &Path, rel: &Path) -> io::Result<File> {
     validate_relative(rel)?;
     let root = open_root(root)?;
     open_from_root(&root, rel)
+}
+
+/// Whether this platform resolves a root-relative path under a held root
+/// descriptor. Where it does not, every beneath-root open fails closed.
+#[cfg_attr(not(test), allow(dead_code))] // tests skip unsupported platforms
+pub(crate) const BENEATH_RESOLUTION_SUPPORTED: bool = cfg!(target_os = "linux");
+
+/// Return whether a `.git` entry exists in any directory on this root-relative
+/// path. The lookup is anchored to the pinned root and refuses ambiguous
+/// resolution errors so callers can fail closed.
+pub(crate) fn has_nested_git_dir(root: &File, rel: &Path) -> io::Result<bool> {
+    validate_relative(rel)?;
+    #[cfg(target_os = "linux")]
+    {
+        let mut parent = std::path::PathBuf::new();
+        let parts = rel.components().collect::<Vec<_>>();
+        for component in parts.iter().take(parts.len().saturating_sub(1)) {
+            parent.push(component.as_os_str());
+            let marker = parent.join(".git");
+            match open_linux_with(root, &marker, 0) {
+                Ok(_) => return Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => return Ok(true),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _root_metadata = root.metadata()?;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "nested-root lookup unsupported",
+        ))
+    }
+}
+
+/// Open `root` as a directory handle without following a final symlink, for
+/// callers that keep the root pinned across many later opens.
+pub(crate) fn open_root_dir(root: &Path) -> io::Result<File> {
+    open_root(root)
+}
+
+/// Open a regular file beneath an already-held root directory handle. With
+/// `same_mount`, resolution also refuses to cross a mount point (including a
+/// bind mount), so the file stays on the root's filesystem.
+pub(crate) fn open_regular_beneath_dir(
+    _root: &File,
+    rel: &Path,
+    _same_mount: bool,
+) -> io::Result<File> {
+    validate_relative(rel)?;
+    #[cfg(target_os = "linux")]
+    {
+        // RESOLVE_NO_XDEV.
+        open_linux_with(_root, rel, if _same_mount { 0x01 } else { 0 })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cannot verify root-relative file identity on this platform",
+        ))
+    }
+}
+
+/// Why a beneath-root lookup refused a path, when the refusal is one of the
+/// resolution guards rather than a missing or unreadable entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BeneathRefusal {
+    /// A symlink or magic link in some component.
+    Link,
+    /// The lookup would leave the root or cross a mount point.
+    CrossesRoot,
+}
+
+/// Classify an error from [`open_regular_beneath_dir`].
+pub(crate) fn beneath_refusal(_error: &io::Error) -> Option<BeneathRefusal> {
+    #[cfg(unix)]
+    {
+        match _error.raw_os_error() {
+            Some(libc::ELOOP) => Some(BeneathRefusal::Link),
+            Some(libc::EXDEV) => Some(BeneathRefusal::CrossesRoot),
+            _ => None,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// The metadata that identifies one version of an open file: which inode it
+/// is, and the size and change times that move on every content write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) len: u64,
+    pub(crate) mtime_ns: i128,
+    pub(crate) ctime_ns: i128,
+    pub(crate) nlink: u64,
+}
+
+/// Read the [`FileStamp`] of an open file through its descriptor.
+pub(crate) fn file_stamp(file: &File) -> io::Result<FileStamp> {
+    let metadata = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(FileStamp {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            len: metadata.len(),
+            mtime_ns: i128::from(metadata.mtime()) * 1_000_000_000
+                + i128::from(metadata.mtime_nsec()),
+            ctime_ns: i128::from(metadata.ctime()) * 1_000_000_000
+                + i128::from(metadata.ctime_nsec()),
+            nlink: metadata.nlink(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime_ns = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |duration| duration.as_nanos() as i128);
+        Ok(FileStamp {
+            dev: 0,
+            ino: 0,
+            len: metadata.len(),
+            mtime_ns,
+            ctime_ns: mtime_ns,
+            nlink: 1,
+        })
+    }
+}
+
+/// Positional read that leaves the descriptor's cursor alone.
+pub(crate) fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_at(buf, offset)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::os::windows::fs::FileExt;
+        file.seek_read(buf, offset)
+    }
 }
 
 fn open_root(root: &Path) -> io::Result<File> {
@@ -92,7 +247,11 @@ fn open_from_root(_root: &File, _rel: &Path) -> io::Result<File> {
     {
         open_linux(_root, _rel)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        open_unix_walk(_root, _rel)
+    }
+    #[cfg(not(unix))]
     {
         // This platform has no supported beneath-root resolution primitive in
         // this module. Fail closed rather than use a rename-racy component walk.
@@ -101,6 +260,47 @@ fn open_from_root(_root: &File, _rel: &Path) -> io::Result<File> {
             "cannot verify root-relative file identity on this platform",
         ))
     }
+}
+
+/// Open every component relative to the pinned root directory, refusing a
+/// symlink or non-directory in each parent and a non-regular final file.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn open_unix_walk(root: &File, rel: &Path) -> io::Result<File> {
+    let parts: Vec<Component<'_>> = rel.components().collect();
+    let Some((Component::Normal(name), parents)) = parts.split_last() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path must contain only normal relative components",
+        ));
+    };
+    let mut dir = root.try_clone()?;
+    for component in parents {
+        let Component::Normal(name) = component else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path must contain only normal relative components",
+            ));
+        };
+        let flags = libc::O_RDONLY
+            | libc::O_DIRECTORY
+            | libc::O_NOFOLLOW
+            | libc::O_CLOEXEC
+            | libc::O_NONBLOCK;
+        dir = openat_unix(&dir, name, flags, 0)?;
+    }
+    let flags = libc::O_RDONLY
+        | libc::O_NOFOLLOW
+        | libc::O_NONBLOCK
+        | libc::O_NOCTTY
+        | libc::O_CLOEXEC;
+    let file = openat_unix(&dir, name, flags, 0)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 fn validate_relative(rel: &Path) -> io::Result<()> {
@@ -148,6 +348,11 @@ fn validate_relative(rel: &Path) -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn open_linux(root: &File, rel: &Path) -> io::Result<File> {
+    open_linux_with(root, rel, 0)
+}
+
+#[cfg(target_os = "linux")]
+fn open_linux_with(root: &File, rel: &Path, extra_resolve: u64) -> io::Result<File> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
@@ -159,14 +364,10 @@ fn open_linux(root: &File, rel: &Path) -> io::Result<File> {
     }
     let path = CString::new(rel.as_os_str().as_bytes()).map_err(io::Error::other)?;
     let how = OpenHow {
-        flags: (libc::O_RDONLY
-            | libc::O_NOFOLLOW
-            | libc::O_NONBLOCK
-            | libc::O_NOCTTY
-            | libc::O_CLOEXEC) as u64,
+        flags: (libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64,
         mode: 0,
         // RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH.
-        resolve: 0x02 | 0x04 | 0x08,
+        resolve: 0x02 | 0x04 | 0x08 | extra_resolve,
     };
     // SAFETY: the root descriptor is live, path is NUL-terminated, and `how`
     // matches the Linux open_how ABI. openat2 performs the entire lookup under
@@ -191,7 +392,17 @@ fn open_linux(root: &File, rel: &Path) -> io::Result<File> {
             "not a regular file",
         ));
     }
-    Ok(file)
+    let before = file_stamp(&file)?;
+    // Reopen the already verified O_PATH inode through procfs. This avoids a
+    // second pathname lookup that could race with replacement by a device.
+    let data = File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+    if file_stamp(&data)? != before {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "entry changed during open",
+        ));
+    }
+    Ok(data)
 }
 
 /// A directory beneath a pinned root, held open so later reads and writes
@@ -231,6 +442,32 @@ pub(crate) fn open_dir_beneath(root: &Path, rel: &Path) -> io::Result<DirBeneath
             ));
         }
         Ok(DirBeneath { path })
+    }
+}
+
+/// Open `path` itself as a pinned directory, refusing a symlink at its final
+/// component. Later operations run relative to the held descriptor on unix.
+pub(crate) fn open_dir(path: &Path) -> io::Result<DirBeneath> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        Ok(DirBeneath { dir })
+    }
+    #[cfg(not(unix))]
+    {
+        if !std::fs::symlink_metadata(path)?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a directory",
+            ));
+        }
+        Ok(DirBeneath {
+            path: path.to_path_buf(),
+        })
     }
 }
 
@@ -369,6 +606,120 @@ impl DirBeneath {
                 Err(e)
             }
         }
+    }
+
+    /// Install an executable file at `name` from a fresh, exclusively created
+    /// stage in this pinned directory. Permissions are applied through the open
+    /// handle, so swapping the staging name for a link cannot chmod another
+    /// file, and the stage must still name that handle before it is renamed
+    /// over `name`. On failure only this invocation's stage is removed.
+    pub(crate) fn install_executable(
+        &self,
+        name: &std::ffi::OsStr,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        self.install_executable_with(name, bytes, |_| {})
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_executable_with_hook(
+        &self,
+        name: &std::ffi::OsStr,
+        bytes: &[u8],
+        after_stage: impl FnOnce(&std::ffi::OsStr),
+    ) -> io::Result<()> {
+        self.install_executable_with(name, bytes, after_stage)
+    }
+
+    fn install_executable_with(
+        &self,
+        name: &std::ffi::OsStr,
+        bytes: &[u8],
+        after_stage: impl FnOnce(&std::ffi::OsStr),
+    ) -> io::Result<()> {
+        use std::io::Write;
+        let label = name.to_string_lossy();
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let serial = NEXT_SHIM_STAGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let stage = std::ffi::OsString::from(format!(".{label}.{pid}.{serial}.tmp"));
+            let stage_name = stage.as_os_str();
+            let mut file = match self.create_new(stage_name) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            };
+            let published = (|| -> io::Result<()> {
+                file.write_all(bytes)?;
+                after_stage(stage_name);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+                }
+                if !self.stage_is_same_file(stage_name, &file)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "job shim staging file was replaced before publish",
+                    ));
+                }
+                self.rename(stage_name, name)
+            })();
+            if let Err(error) = published {
+                let still_ours = self.stage_is_same_file(stage_name, &file).unwrap_or(false);
+                drop(file);
+                if still_ours
+                    && let Err(cleanup) = self.remove(stage_name)
+                {
+                    tracing::debug!(
+                        %cleanup,
+                        "job shim staging file left behind after a failed install"
+                    );
+                }
+                return Err(error);
+            }
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate a job shim staging file",
+        ))
+    }
+
+    #[cfg(unix)]
+    fn stage_is_same_file(&self, name: &std::ffi::OsStr, file: &File) -> io::Result<bool> {
+        use std::os::fd::AsRawFd;
+        let name = component_cstring(name)?;
+        // SAFETY: `libc::stat` is a plain C struct valid when zeroed, and
+        // `file` stays open for the call.
+        let mut opened: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `file` is a live descriptor for the duration of the call.
+        if unsafe { libc::fstat(file.as_raw_fd(), &mut opened) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `libc::stat` is a plain C struct valid when zeroed.
+        let mut named: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: the pinned directory descriptor stays open for the call and
+        // `name` is one NUL-terminated component.
+        if unsafe {
+            libc::fstatat(
+                self.dir.as_raw_fd(),
+                name.as_ptr(),
+                &mut named,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(named.st_mode & libc::S_IFMT == libc::S_IFREG
+            && opened.st_dev == named.st_dev
+            && opened.st_ino == named.st_ino)
+    }
+
+    #[cfg(not(unix))]
+    fn stage_is_same_file(&self, _name: &std::ffi::OsStr, _file: &File) -> io::Result<bool> {
+        Ok(true)
     }
 
     /// Best-effort cleanup of a temp file after a failed replacement: the
