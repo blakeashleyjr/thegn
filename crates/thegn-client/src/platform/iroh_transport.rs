@@ -34,6 +34,7 @@ use super::native::{
 };
 use crate::error::ClientError;
 use crate::transport::{BoxFuture, HttpRequest, HttpResponse, Transport, WsConnection};
+use crate::transport::{WsIncoming, WsOutgoing};
 
 /// The ALPN of the host's control endpoint (`thegn_svc::control::iroh`).
 pub const IROH_CONTROL_ALPN: &[u8] = b"thegn/control/v1";
@@ -65,7 +66,7 @@ pub struct IrohTransport {
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
     pub max_response: usize,
-    session: tokio::sync::Mutex<Session>,
+    session: Arc<tokio::sync::Mutex<Session>>,
 }
 
 /// The local endpoint (bound once) and the current connection, if any.
@@ -136,7 +137,7 @@ impl IrohTransport {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_response: DEFAULT_MAX_RESPONSE,
-            session: tokio::sync::Mutex::new(Session::default()),
+            session: Arc::new(tokio::sync::Mutex::new(Session::default())),
         })
     }
 
@@ -318,7 +319,13 @@ impl IrohTransport {
         // QUIC has its own idle timeout, but a host that stops answering
         // while the connection lingers is found by the same ping/read-idle
         // bound the TCP transport uses.
-        Ok(ws_connection(ws, true))
+        Ok(Box::new(IrohWs {
+            inner: ws_connection(ws, true),
+            connection: used_connection.ok_or_else(|| {
+                ClientError::Connect("Iroh WebSocket has no connection".into())
+            })?,
+            session: self.session.clone(),
+        }))
     }
 }
 
@@ -350,17 +357,77 @@ impl Transport for IrohTransport {
 
 impl Drop for IrohTransport {
     fn drop(&mut self) {
-        let session = std::mem::take(self.session.get_mut());
-        if let Some(connection) = session.connection {
+        let session = self.session.try_lock().ok().and_then(|mut session| {
+            Some((session.connection.take(), session.endpoint.take()))
+        });
+        let Some((connection, endpoint)) = session else {
+            return;
+        };
+        if let Some(connection) = connection {
             connection.close(0u32.into(), b"client closed");
         }
         // Closing the endpoint is async; hand it to the runtime when there is
         // one. Without a runtime the endpoint's own drop releases the socket.
-        if let Some(endpoint) = session.endpoint
+        if let Some(endpoint) = endpoint
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             runtime.spawn(async move { endpoint.close().await });
         }
+    }
+}
+
+struct IrohWs {
+    inner: Box<dyn WsConnection>,
+    connection: Connection,
+    session: Arc<tokio::sync::Mutex<Session>>,
+}
+
+impl WsConnection for IrohWs {
+    fn recv(&mut self) -> BoxFuture<'_, WsIncoming> {
+        Box::pin(async move {
+            loop {
+                tokio::select! {
+                    incoming = self.inner.recv() => return incoming,
+                    () = tokio::time::sleep(Duration::from_secs(1)) => {
+                        let mut session = self.session.lock().await;
+                        if note_use(&mut session.last_use)
+                            && session.connection.as_ref().is_some_and(|cached| {
+                                cached.stable_id() == self.connection.stable_id()
+                            })
+                        {
+                            if let Some(stale) = session.connection.take() {
+                                stale.close(0u32.into(), b"client resumed from suspend");
+                            }
+                            return WsIncoming::Closed {
+                                clean: false,
+                                reason: "client resumed from suspend".into(),
+                            };
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn send(&mut self, msg: WsOutgoing) -> BoxFuture<'_, Result<(), ClientError>> {
+        Box::pin(async move {
+            let mut session = self.session.lock().await;
+            if note_use(&mut session.last_use)
+                && session
+                    .connection
+                    .as_ref()
+                    .is_some_and(|cached| cached.stable_id() == self.connection.stable_id())
+            {
+                if let Some(stale) = session.connection.take() {
+                    stale.close(0u32.into(), b"client resumed from suspend");
+                }
+                return Err(ClientError::Transport(
+                    "client resumed from suspend; reconnect the WebSocket".into(),
+                ));
+            }
+            drop(session);
+            self.inner.send(msg).await
+        })
     }
 }
 
@@ -641,10 +708,10 @@ mod tests {
         }
         assert_eq!(host.connections.lock().unwrap().len(), 1);
 
-        // Move the recorded wall clock back, as if the machine had slept.
+        // Advance wall time without advancing monotonic time, as on resume.
         let stale = {
             let mut session = t.session.lock().await;
-            session.last_use.as_mut().unwrap().wall -= Duration::from_secs(60);
+            session.last_use.as_mut().unwrap().wall += Duration::from_secs(60);
             session.connection.clone().unwrap()
         };
         assert!(stale.close_reason().is_none());
@@ -772,6 +839,67 @@ mod tests {
             Err(ClientError::Connect(message)) if message.contains("timed out")
         ));
         assert!(t.websocket("/v1/views".into()).await.is_ok());
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+        task.abort();
+        endpoint.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_established_websocket_detects_resume_and_reconnects() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let mut secret = [0u8; 32];
+        getrandom::fill(&mut secret).unwrap();
+        let endpoint = thegn_svc::control::iroh::bind_direct(secret).await.unwrap();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (ep, accepted_count) = (endpoint.clone(), accepted.clone());
+        let task = tokio::spawn(async move {
+            while let Some(incoming) = ep.accept().await {
+                let Ok(connection) = incoming.await else {
+                    continue;
+                };
+                accepted_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                        tokio::spawn(async move {
+                            let mut head = Vec::new();
+                            let mut buf = [0u8; 1024];
+                            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                                match recv.read(&mut buf).await {
+                                    Ok(Some(n)) if n > 0 => head.extend_from_slice(&buf[..n]),
+                                    _ => return,
+                                }
+                            }
+                            let text = String::from_utf8_lossy(&head);
+                            let key = text.lines().find_map(|line| {
+                                line.strip_prefix("Sec-WebSocket-Key: ")
+                                    .or_else(|| line.strip_prefix("sec-websocket-key: "))
+                            }).unwrap_or("").trim();
+                            let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+                            let response = format!(
+                                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                            );
+                            if send.write_all(response.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        let addr = thegn_svc::control::iroh::direct_address(&endpoint).unwrap();
+        let t = IrohTransport::new(addr, "tgc1_secret", IrohRelay::Disabled, key()).unwrap();
+        let mut ws = t.websocket("/v1/views".into()).await.unwrap();
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        t.session.lock().await.last_use.as_mut().unwrap().wall += Duration::from_secs(60);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), ws.recv()).await.unwrap(),
+            WsIncoming::Closed { reason, .. } if reason.contains("resumed from suspend")
+        ));
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let _replacement = t.websocket("/v1/views".into()).await.unwrap();
         assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
         task.abort();
         endpoint.close().await;

@@ -20,7 +20,9 @@ recreation. It SHALL rank streams with the shared
 `/v1/views`, and those above `/v1/events`. It SHALL treat a wall-clock advance
 that exceeds the monotonic-clock advance by more than five seconds between
 uses as a resume from suspend, and dial a fresh connection before the next
-stream instead of reusing the old one. Request deadline
+stream instead of reusing the old one. While an Iroh WebSocket is established,
+it SHALL check for a resume at least once per second, close the stale connection,
+and report the WebSocket closed so the client can reconnect. Request deadline
 cleanup SHALL not wait beyond the deadline or invalidate a different
 connection that replaced the one used by the expired exchange. A timed-out
 WebSocket upgrade SHALL invalidate the connection that carried the upgrade.
@@ -48,6 +50,14 @@ WebSocket upgrade SHALL invalidate the connection that carried the upgrade.
   makes a request through the transport
 - **THEN** the transport closes the connection from before the suspend and
   carries the request on a new one
+
+#### Scenario: An established WebSocket resumes after suspend
+
+- **WHEN** the machine sleeps for more than five seconds while a GUI WebSocket
+  is established
+- **THEN** the transport detects the resume within one second, closes the old
+  connection, and the next WebSocket upgrade dials a fresh connection without
+  an unrelated request
 
 #### Scenario: A relay address under a direct-only transport
 
