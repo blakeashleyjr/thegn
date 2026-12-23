@@ -919,11 +919,37 @@ large worktree sets. `--missing`, `--contained`, `--wip`, and `--merged-into`
 SHALL use the selected repository's inventory rather than collecting status and
 ahead/behind facts for every known repository.
 
+Prune SHALL walk the target's history once per run and share the result between
+worktrees. The shared walk MAY settle that a branch is `unique` or `unknown`;
+`patch-equivalent` SHALL be reported only after Git's own patch comparison of
+that branch. Worktrees SHALL be inspected concurrently by a bounded pool, and
+the decisions SHALL NOT depend on the order in which inspections finish.
+
 #### Scenario: Large merged inventory reports progress
 
 - **WHEN** prune inspects a repository with many managed worktrees
 - **THEN** it reports progress during inventory and uses one worktree listing
   and one merged-branch listing for the selected repository
+
+### Requirement: Worktree prune streams machine-readable results
+
+`thegn wt prune --json` SHALL write NDJSON: exactly one `"type": "worktree"`
+line per reported worktree, written once its outcome is final, then one
+`"type": "summary"` line with the totals. A dry run and every kept worktree
+SHALL be written as soon as that worktree is inspected; with `--apply`, a
+planned removal SHALL be written after its removal is settled. Lines MAY appear
+in any path order. Progress SHALL go to stderr only.
+
+#### Scenario: A run is terminated early
+
+- **WHEN** a `--json` run is killed before every worktree is inspected
+- **THEN** stdout holds one complete JSON line for each worktree inspected so
+  far and no summary line
+
+#### Scenario: One worktree is slow
+
+- **WHEN** Git stalls while inspecting one worktree
+- **THEN** the other worktrees' lines are still written without waiting for it
 
 ### Requirement: Worktree pruning recognizes contained trees and missing rows
 

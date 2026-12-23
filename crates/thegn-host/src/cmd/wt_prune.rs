@@ -10,7 +10,9 @@
 //! removal, and a branch whose tip moved since planning is left alone.
 
 use anyhow::{Context, Result, anyhow};
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash as _, Hasher as _};
 use std::path::Path;
 use thegn_core::config::Config;
 use thegn_core::db::Db;
@@ -62,7 +64,8 @@ pub struct PruneArgs {
     /// dispatches and `keep` dispositions also hold their worktrees.
     #[arg(long)]
     pub apply: bool,
-    /// Emit one JSON object instead of the human summary.
+    /// Emit NDJSON instead of the human summary: one line per worktree as soon
+    /// as it is decided, then a summary line.
     #[arg(long)]
     pub json: bool,
 }
@@ -259,87 +262,438 @@ impl MergeClass {
     }
 }
 
-/// Find a ref whose merged tree contains the candidate tree.
-fn merged_local_refs(dir: &Path, target: &str) -> Vec<String> {
-    let Ok(refs) = merged_branch_names(dir, target) else {
-        return Vec::new();
-    };
-    refs.into_keys()
-        .map(|reference| format!("refs/heads/{reference}"))
-        .chain(std::iter::once(target.to_owned()))
-        .collect()
-}
-
 struct ContainmentInventory {
-    refs: Vec<(String, String)>,
+    refs: Vec<ContainmentRef>,
     safe_merge_driver: bool,
 }
 
-fn containment_inventory(dir: &Path, refs: &[String]) -> ContainmentInventory {
+/// A ref that may contain a candidate: the target, or a branch merged into it.
+struct ContainmentRef {
+    name: String,
+    commit: String,
+    tree: String,
+}
+
+/// How many refs one `git merge-tree --stdin` process tests before the results
+/// are looked at.
+const CONTAINMENT_BATCH: usize = 64;
+
+/// Read the target and every local branch merged into it, one entry per
+/// commit, target first. `target_label` is how the target is reported.
+fn containment_inventory(dir: &Path, target: &str, target_label: &str) -> ContainmentInventory {
     let git = GitLoc::Local(dir.to_path_buf());
     let safe_merge_driver = git
         .git_text(&["config", "--get-regexp", r"^merge\..*\.driver$"])
         .is_err();
-    let refs = refs
-        .iter()
-        .filter_map(|reference| {
-            let tree = git
-                .git_text(&[
-                    "rev-parse",
-                    "--verify",
-                    "-q",
-                    &format!("{reference}^{{tree}}"),
-                ])
-                .ok()?;
-            Some((reference.clone(), tree))
-        })
-        .collect();
+    let mut refs = Vec::new();
+    let mut seen = HashSet::new();
+    if let Ok(commit) = resolve_commit(dir, target)
+        && let Ok(tree) =
+            git.git_text(&["rev-parse", "--verify", "-q", &format!("{commit}^{{tree}}")])
+    {
+        seen.insert(commit.clone());
+        refs.push(ContainmentRef {
+            name: target_label.to_owned(),
+            commit,
+            tree,
+        });
+    }
+    for head in head_refs(dir, &[&format!("--merged={target}")]).unwrap_or_default() {
+        if seen.insert(head.commit.clone()) {
+            refs.push(head);
+        }
+    }
     ContainmentInventory {
         refs,
         safe_merge_driver,
     }
 }
 
-fn contained_by_refs(
+/// Local branches with their commit and tree, in name order.
+fn head_refs(dir: &Path, filter: &[&str]) -> Result<Vec<ContainmentRef>> {
+    let mut args = vec![
+        "for-each-ref",
+        "--format=%(refname)%00%(objectname)%00%(tree)%00",
+    ];
+    args.extend_from_slice(filter);
+    args.push("refs/heads");
+    let output = GitLoc::Local(dir.to_path_buf()).git_text(&args)?;
+    let mut fields = output.split('\0');
+    let mut heads = Vec::new();
+    while let (Some(name), Some(commit), Some(tree)) = (fields.next(), fields.next(), fields.next())
+    {
+        let name = name.trim_start_matches('\n');
+        if let Some(name) = name.strip_prefix("refs/heads/")
+            && !commit.is_empty()
+            && !tree.is_empty()
+        {
+            heads.push(ContainmentRef {
+                name: name.to_owned(),
+                commit: commit.to_owned(),
+                tree: tree.to_owned(),
+            });
+        }
+    }
+    Ok(heads)
+}
+
+/// Find a ref whose tree does not change when `branch_tip` is merged into it.
+fn contained_by_refs<'a>(
     dir: &Path,
     branch_tip: &str,
-    inventory: &ContainmentInventory,
+    refs: impl Iterator<Item = &'a ContainmentRef>,
 ) -> Option<String> {
-    let git = GitLoc::Local(dir.to_path_buf());
-    if !inventory.safe_merge_driver {
-        return None;
-    }
-    for (reference, target_tree) in &inventory.refs {
-        let Ok(merge_output) = git.git_text(&[
-            "-c",
-            "core.hooksPath=/dev/null",
-            "merge-tree",
-            "--write-tree",
-            reference,
-            branch_tip,
-        ]) else {
-            continue;
-        };
-        let Some(merged_tree) = merge_output.lines().next() else {
-            continue;
-        };
-        if merged_tree == target_tree {
-            // Refs are fully qualified for Git; report the branch name.
-            return Some(
-                reference
-                    .strip_prefix("refs/heads/")
-                    .unwrap_or(reference)
-                    .to_owned(),
-            );
+    let refs: Vec<&ContainmentRef> = refs.collect();
+    for batch in refs.chunks(CONTAINMENT_BATCH) {
+        let trees = merged_trees(dir, batch, branch_tip).unwrap_or_else(|| {
+            batch
+                .iter()
+                .map(|candidate| merged_tree(dir, &candidate.commit, branch_tip))
+                .collect()
+        });
+        for (candidate, tree) in batch.iter().zip(trees) {
+            if tree.as_deref() == Some(candidate.tree.as_str()) {
+                return Some(candidate.name.clone());
+            }
         }
     }
     None
 }
 
+/// The tree of a clean merge of `branch_tip` into `commit`.
+fn merged_tree(dir: &Path, commit: &str, branch_tip: &str) -> Option<String> {
+    GitLoc::Local(dir.to_path_buf())
+        .git_text(&["merge-tree", "--write-tree", commit, branch_tip])
+        .ok()?
+        .lines()
+        .next()
+        .map(str::to_owned)
+}
+
+/// [`merged_tree`] for several refs in one Git process. `None` when Git cannot
+/// answer the whole batch (an older Git, or a pair without a merge base).
+fn merged_trees(
+    dir: &Path,
+    refs: &[&ContainmentRef],
+    branch_tip: &str,
+) -> Option<Vec<Option<String>>> {
+    let input: String = refs
+        .iter()
+        .map(|candidate| format!("{} {branch_tip}\n", candidate.commit))
+        .collect();
+    let output = git_with_input(
+        dir,
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--stdin",
+            "--no-messages",
+            "--name-only",
+        ],
+        &input,
+    )?;
+    parse_merged_trees(&String::from_utf8(output).ok()?, refs.len())
+}
+
+/// Parse `merge-tree --stdin --no-messages --name-only`: per merge a status
+/// (`1` is clean), the tree, any conflicted names, then an empty field.
+fn parse_merged_trees(output: &str, expected: usize) -> Option<Vec<Option<String>>> {
+    let mut fields = output.strip_suffix('\0')?.split('\0');
+    let mut trees = Vec::with_capacity(expected);
+    while let Some(status) = fields.next() {
+        let tree = fields.next()?;
+        while !fields.next()?.is_empty() {}
+        trees.push((status == "1").then(|| tree.to_owned()));
+    }
+    (trees.len() == expected).then_some(trees)
+}
+
+/// Run a guarded read-only Git batch command; `None` on any failure.
+fn git_with_input(dir: &Path, args: &[&str], input: &str) -> Option<Vec<u8>> {
+    let mut command = GitLoc::Local(dir.to_path_buf()).git_command(&guarded_raw_git_args(args));
+    match thegn_core::git_run::run_command_with_input(
+        &mut command,
+        &GitPolicy::read(std::time::Duration::from_secs(60)),
+        input.as_bytes(),
+        &std::sync::atomic::AtomicBool::new(false),
+    ) {
+        GitOutcome::Ok(bytes) => Some(bytes),
+        GitOutcome::EmptyOk => Some(Vec::new()),
+        _ => None,
+    }
+}
+
+/// One rev-walk of the target and of every unmerged candidate, shared by all
+/// worktrees so none has to walk the target again.
+struct TargetWalk {
+    /// Commits reachable from a candidate but not from the target.
+    unique: HashMap<String, WalkedCommit>,
+    /// Target commits that some candidate does not have.
+    target: HashMap<String, Vec<String>>,
+    /// Every target commit outside `target` is an ancestor of every candidate.
+    target_is_bounded: bool,
+    /// `None` when the changed paths could not be read.
+    target_paths: Option<TargetPaths>,
+}
+
+/// Hashed paths changed by the commits in [`TargetWalk::target`]. A collision
+/// only sends a branch to the exact Git comparison.
+struct TargetPaths {
+    /// The whole changed-path set of each non-merge commit.
+    sets: HashSet<Vec<u64>>,
+    /// Every path some commit changed, conflict resolutions included.
+    touched: HashSet<u64>,
+}
+
+struct WalkedCommit {
+    parents: Vec<String>,
+    /// Sorted hashes of the changed paths; `None` for merges and unread commits.
+    paths: Option<Vec<u64>>,
+}
+
+impl TargetWalk {
+    /// `tips` are the candidate commits not merged into `target` (a commit id).
+    fn read(dir: &Path, target: &str, tips: &[&str]) -> Option<Self> {
+        let mut input: String = tips.iter().map(|tip| format!("{tip}\n")).collect();
+        input.push_str(&format!("^{target}\n"));
+        let unique = rev_list_parents(dir, &input)?;
+        // Every parent outside the walk is reachable from the target.
+        let forks: HashSet<&str> = unique
+            .values()
+            .flatten()
+            .filter(|parent| !unique.contains_key(*parent))
+            .map(String::as_str)
+            .collect();
+        let base = common_base(dir, forks);
+        let exclude = base.as_ref().map(|base| format!("^{base}\n"));
+        let input = format!("{target}\n{}", exclude.unwrap_or_default());
+        let walked_target = rev_list_parents(dir, &input)?;
+        let target_paths = changed_paths(dir, &walked_target).map(|paths| TargetPaths {
+            touched: paths.values().flatten().copied().collect(),
+            sets: paths
+                .into_iter()
+                .filter(|(commit, _)| walked_target[commit].len() < 2)
+                .map(|(_, paths)| paths)
+                .collect(),
+        });
+        let mut unique_paths = changed_paths(dir, &unique).unwrap_or_default();
+        Some(Self {
+            unique: unique
+                .into_iter()
+                .map(|(commit, parents)| {
+                    let paths = unique_paths.remove(&commit).filter(|_| parents.len() < 2);
+                    (commit, WalkedCommit { parents, paths })
+                })
+                .collect(),
+            target: walked_target,
+            target_is_bounded: base.is_some(),
+            target_paths,
+        })
+    }
+
+    /// Classify an unmerged tip when the walk alone settles it. `None` leaves
+    /// the exact patch comparison to [`classify_branch_from_tips`]: the walk
+    /// proves a commit has no equivalent, never that it has one.
+    fn classify(&self, tip: &str) -> Option<MergeClass> {
+        let (commits, forks) = self.unique_history(tip, MAX_CHERRY_COMMITS)?;
+        if commits.len() > MAX_CHERRY_COMMITS || forks.is_empty() {
+            return Some(MergeClass::Unknown);
+        }
+        let target_paths = self.target_paths.as_ref()?;
+        // Equal patches touch equal paths, so a path set the target never
+        // changed in one commit has no equivalent there.
+        commits
+            .iter()
+            .filter_map(|commit| self.unique.get(*commit)?.paths.as_ref())
+            .any(|paths| !target_paths.sets.contains(paths))
+            .then_some(MergeClass::Unique)
+    }
+
+    /// Commits only `tip` has, stopping once there are more than `limit`, and
+    /// the target commits they fork from.
+    fn unique_history(&self, tip: &str, limit: usize) -> Option<(HashSet<&str>, Vec<&str>)> {
+        let (tip, _) = self.unique.get_key_value(tip)?;
+        let mut commits = HashSet::from([tip.as_str()]);
+        let mut forks = Vec::new();
+        let mut pending = vec![tip.as_str()];
+        while let Some(commit) = pending.pop() {
+            for parent in &self.unique.get(commit)?.parents {
+                if !self.unique.contains_key(parent) {
+                    forks.push(parent.as_str());
+                } else if commits.insert(parent) {
+                    pending.push(parent);
+                }
+            }
+            if commits.len() > limit {
+                break;
+            }
+        }
+        Some((commits, forks))
+    }
+
+    /// Target commits in the walk that `tip` already has.
+    fn target_history(&self, tip: &str) -> Option<HashSet<&str>> {
+        let (_, mut pending) = self.unique_history(tip, usize::MAX)?;
+        let mut seen = HashSet::new();
+        while let Some(commit) = pending.pop() {
+            if let Some((commit, parents)) = self.target.get_key_value(commit)
+                && seen.insert(commit.as_str())
+            {
+                pending.extend(parents.iter().map(String::as_str));
+            }
+        }
+        Some(seen)
+    }
+
+    /// Whether `tip` changes a path that no target commit it lacks has touched.
+    /// Merging it into any ref on the target then changes that path, so no ref
+    /// contains it. (Git's opt-in `merge.directoryRenames=true` could move such
+    /// a path; the branch is then kept, never wrongly removed.)
+    fn changes_untouched_path(&self, tip: &str) -> bool {
+        let Some(target_paths) = &self.target_paths else {
+            return false;
+        };
+        let Some((commits, _)) = self.unique_history(tip, MAX_CHERRY_COMMITS) else {
+            return false;
+        };
+        if commits.len() > MAX_CHERRY_COMMITS {
+            return false;
+        }
+        // A path changed exactly once in a merge-free history surely differs
+        // from the fork point; one changed twice may have been reverted.
+        let mut changes = HashMap::<u64, usize>::new();
+        for commit in commits {
+            let Some(paths) = self.unique.get(commit).and_then(|c| c.paths.as_ref()) else {
+                return false;
+            };
+            for path in paths {
+                *changes.entry(*path).or_default() += 1;
+            }
+        }
+        changes
+            .iter()
+            .any(|(path, count)| *count == 1 && !target_paths.touched.contains(path))
+    }
+
+    /// [`contained_by_refs`] for an unmerged tip. Merging `tip` into one of its
+    /// own ancestors yields `tip`'s tree, so those refs need no Git merge.
+    fn containing_ref(
+        &self,
+        dir: &Path,
+        tip: &str,
+        tip_tree: &str,
+        refs: &[ContainmentRef],
+    ) -> Option<String> {
+        if self
+            .unique_history(tip, usize::MAX)
+            .is_some_and(|(_, forks)| forks.is_empty())
+        {
+            // No history in common with the target, so Git refuses the merge.
+            return None;
+        }
+        let history = self.target_history(tip).unwrap_or_default();
+        let known = self.unique.contains_key(tip);
+        let (ancestors, others): (Vec<_>, Vec<_>) = refs.iter().partition(|candidate| {
+            known
+                && if self.target.contains_key(&candidate.commit) {
+                    history.contains(candidate.commit.as_str())
+                } else {
+                    self.target_is_bounded
+                }
+        });
+        ancestors
+            .iter()
+            .find(|candidate| candidate.tree == tip_tree)
+            .map(|candidate| candidate.name.clone())
+            .or_else(|| {
+                (!self.changes_untouched_path(tip))
+                    .then(|| contained_by_refs(dir, tip, others.into_iter()))?
+            })
+    }
+}
+
+/// `git rev-list --parents` over revisions given one per line.
+fn rev_list_parents(dir: &Path, revisions: &str) -> Option<HashMap<String, Vec<String>>> {
+    let output = git_with_input(dir, &["rev-list", "--parents", "--stdin"], revisions)?;
+    let output = String::from_utf8(output).ok()?;
+    Some(
+        output
+            .lines()
+            .filter_map(|line| {
+                let mut ids = line.split(' ').map(str::to_owned);
+                Some((ids.next()?, ids.collect()))
+            })
+            .collect(),
+    )
+}
+
+/// A common ancestor of all `commits`, if they have one.
+fn common_base(dir: &Path, commits: HashSet<&str>) -> Option<String> {
+    let git = GitLoc::Local(dir.to_path_buf());
+    let commits: Vec<&str> = commits.into_iter().collect();
+    let mut base: Option<String> = None;
+    // Chunked so the argument list stays within every platform's limit.
+    for chunk in commits.chunks(200) {
+        let mut args = vec!["merge-base", "--octopus"];
+        args.extend(base.as_deref());
+        args.extend_from_slice(chunk);
+        base = Some(git.git_text(&args).ok().filter(|base| !base.is_empty())?);
+    }
+    base
+}
+
+/// Sorted hashes of the paths each commit changed. For a merge these are only
+/// the paths that differ from every parent.
+fn changed_paths(
+    dir: &Path,
+    commits: &HashMap<String, Vec<String>>,
+) -> Option<HashMap<String, Vec<u64>>> {
+    let ids: Vec<&str> = commits.keys().map(String::as_str).collect();
+    let mut sets = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(2000) {
+        let input: String = chunk.iter().map(|id| format!("{id}\n")).collect();
+        let output = git_with_input(
+            dir,
+            &[
+                "diff-tree",
+                "--stdin",
+                "--root",
+                "--always",
+                "-r",
+                "-c",
+                "--no-renames",
+                "--ignore-submodules=none",
+                "--name-only",
+                "-z",
+            ],
+            &input,
+        )?;
+        let mut fields = output
+            .split(|byte| *byte == 0)
+            .filter(|field| !field.is_empty())
+            .peekable();
+        for (index, id) in chunk.iter().enumerate() {
+            if fields.next()? != id.as_bytes() {
+                return None;
+            }
+            let next = chunk.get(index + 1).map(|next| next.as_bytes());
+            let mut paths = Vec::new();
+            while let Some(path) = fields.next_if(|field| Some(*field) != next) {
+                let mut hasher = std::hash::DefaultHasher::new();
+                path.hash(&mut hasher);
+                paths.push(hasher.finish());
+            }
+            paths.sort_unstable();
+            sets.insert((*id).to_owned(), paths);
+        }
+    }
+    Some(sets)
+}
+
 #[cfg(test)]
 fn contained_by_ref(dir: &Path, branch_tip: &str, target: &str) -> Option<String> {
-    let refs = merged_local_refs(dir, target);
-    contained_by_refs(dir, branch_tip, &containment_inventory(dir, &refs))
+    let inventory = containment_inventory(dir, target, target);
+    contained_by_refs(dir, branch_tip, inventory.refs.iter())
 }
 
 #[cfg(test)]
@@ -390,8 +744,9 @@ fn classify_branch_from_tips(
         return MergeClass::Ancestor;
     }
     if contained && {
-        let refs = merged_local_refs(dir, target_tip);
-        contained_by_refs(dir, candidate_tip, &containment_inventory(dir, &refs)).is_some()
+        let inventory = containment_inventory(dir, target_tip, target_tip);
+        inventory.safe_merge_driver
+            && contained_by_refs(dir, candidate_tip, inventory.refs.iter()).is_some()
     } {
         return MergeClass::Contained;
     }
@@ -666,6 +1021,7 @@ fn facts_for_classified(
         &target_tip,
         ancestor_from_inventory,
         true,
+        &crate::platform::proc::CwdSnapshot::capture(),
     )
 }
 
@@ -684,6 +1040,7 @@ fn facts_for_tips(
     target_tip: &str,
     ancestor_from_inventory: bool,
     inspect_status: bool,
+    cwds: &crate::platform::proc::CwdSnapshot,
 ) -> Result<PruneFacts> {
     let dir = Path::new(path);
     let branch_opt = (!branch.is_empty()).then(|| branch.to_string());
@@ -732,7 +1089,7 @@ fn facts_for_tips(
         tree_clean,
         only_thegn_dirty,
         dirty_path,
-        live_cwd_pids: crate::platform::proc::pids_with_cwd_under(dir),
+        live_cwd_pids: cwds.pids_under(dir),
         held_by_session: false,
         queued_or_running_lane: false,
         merge_queue_row: false,
@@ -879,7 +1236,7 @@ fn prune_worktrees(
         if row.repo_root.as_str() == root_s.as_str()
             && !seen.contains(&row.worktree)
             && !Path::new(&row.worktree).is_dir()
-            && missing_row_skip_reason(cfg, &row).is_none()
+            && missing_row_skip_reason(cfg, db, &row).is_none()
         {
             out.push(PruneWorktree {
                 path: row.worktree,
@@ -939,6 +1296,305 @@ fn merged_branch_names(root: &Path, target: &str) -> Result<HashMap<String, Stri
         }
     }
     Ok(refs)
+}
+
+/// Most worktrees inspected at once. Each inspection is mostly Git processes,
+/// so more workers than this contend for disk rather than finish sooner.
+const MAX_INSPECT_WORKERS: usize = 16;
+
+fn inspect_workers(worktrees: usize) -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_INSPECT_WORKERS)
+        .min(worktrees)
+}
+
+/// Run `inspect` over `items` on one thread per element of `states`, handing
+/// each result to `consume` on the calling thread as it completes.
+fn inspect_in_parallel<T: Sync, S: Send, R: Send>(
+    items: &[T],
+    states: Vec<S>,
+    inspect: impl Fn(&mut S, &T) -> R + Sync,
+    mut consume: impl FnMut(usize, R),
+) {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let (sender, results) = std::sync::mpsc::channel();
+        for mut state in states {
+            let (sender, next, inspect) = (sender.clone(), &next, &inspect);
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(item) = items.get(index) else {
+                        break;
+                    };
+                    if sender.send((index, inspect(&mut state, item))).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(sender);
+        for (index, result) in results {
+            consume(index, result);
+        }
+    });
+}
+
+/// What every worktree inspection shares; read once before the workers start.
+struct InspectContext<'a> {
+    cfg: &'a Config,
+    args: &'a PruneArgs,
+    root: &'a Path,
+    target: &'a str,
+    target_name: &'a str,
+    target_branches: HashSet<String>,
+    protected_branches: &'a [String],
+    branch_tips: HashMap<String, String>,
+    merged_branches: HashMap<String, String>,
+    merged_into_branches: HashMap<String, String>,
+    /// Set with `--contained`.
+    containment: Option<ContainmentInventory>,
+    /// Trees of the local branch tips, by commit; read with `--contained`.
+    tip_trees: HashMap<String, String>,
+    /// `None` when the shared walk failed: each branch is then compared alone.
+    walk: Option<TargetWalk>,
+    cwds: crate::platform::proc::CwdSnapshot,
+    now: u64,
+}
+
+struct Inspected {
+    tip: Option<String>,
+    facts: PruneFacts,
+    class: MergeClass,
+    containing_ref: Option<String>,
+    stale_wip: bool,
+}
+
+impl InspectContext<'_> {
+    /// The ref containing `tip`, when `--contained` asks for one.
+    fn containing_ref(&self, tip: &str, merged: bool) -> Option<String> {
+        let inventory = self.containment.as_ref()?;
+        if !inventory.safe_merge_driver {
+            return None;
+        }
+        if merged {
+            return Some(self.target_name.to_owned());
+        }
+        match (&self.walk, self.tip_trees.get(tip)) {
+            (Some(walk), Some(tree)) => walk.containing_ref(self.root, tip, tree, &inventory.refs),
+            _ => contained_by_refs(self.root, tip, inventory.refs.iter()),
+        }
+    }
+
+    fn inspect(&self, db: &Db, worktree: &PruneWorktree) -> Result<Inspected> {
+        let args = self.args;
+        let tip = self.branch_tips.get(&worktree.branch).cloned();
+        let provider_sandbox = !matches!(
+            crate::provider_git::bound_offline_in(self.cfg, db, &worktree.path),
+            Ok(crate::provider_git::OfflineBinding::Unbound)
+        );
+        let merged = tip
+            .as_ref()
+            .is_some_and(|tip| self.merged_branches.get(&worktree.branch) == Some(tip));
+        let containing_ref = tip
+            .as_deref()
+            .and_then(|tip| self.containing_ref(tip, merged));
+        let mut class = if containing_ref.is_some() {
+            MergeClass::Contained
+        } else if tip.as_deref() == Some(self.target) {
+            MergeClass::Empty
+        } else if merged {
+            MergeClass::Ancestor
+        } else {
+            tip.as_deref().map_or(MergeClass::Unknown, |tip| {
+                self.walk
+                    .as_ref()
+                    .and_then(|walk| walk.classify(tip))
+                    .unwrap_or_else(|| {
+                        classify_branch_from_tips(
+                            Path::new(&worktree.path),
+                            tip,
+                            self.target,
+                            false,
+                            Some(false),
+                        )
+                    })
+            })
+        };
+        let held_by_session = db.has_cleanup_dispatch(&worktree.path)?;
+        let merged_into = tip
+            .as_ref()
+            .is_some_and(|tip| self.merged_into_branches.get(&worktree.branch) == Some(tip));
+        let mut facts = facts_for_tips(
+            &worktree.path,
+            &worktree.branch,
+            self.target,
+            self.root,
+            provider_sandbox,
+            args.cherry,
+            args.contained,
+            args.ignore_thegn_metadata,
+            class,
+            tip.clone(),
+            self.target,
+            merged,
+            merged
+                || merged_into
+                || (args.cherry
+                    && matches!(class, MergeClass::PatchEquivalent | MergeClass::Empty))
+                || (args.contained && class == MergeClass::Contained),
+            &self.cwds,
+        )?;
+        facts.merged_into_any = merged_into;
+        if args.merged_into.is_some() {
+            facts.ancestor_of_target = false;
+            facts.patch_equivalent = false;
+            facts.empty = false;
+            if !facts.merged_into_any {
+                class = MergeClass::Unique;
+            }
+        }
+        facts.is_target_branch |= self
+            .protected_branches
+            .iter()
+            .any(|protected| branch_name(protected) == worktree.branch);
+        if facts.merged_into_any {
+            class = MergeClass::Ancestor;
+        }
+        add_live_holds(db, &worktree.path, &mut facts)?;
+        facts.held_by_session = held_by_session;
+        facts.is_target_branch =
+            facts.is_target_branch || self.target_branches.contains(&worktree.branch);
+        let stale_wip = args.wip
+            && args.stale_days.is_some_and(|days| {
+                worktree.created_at > 0
+                    && self.now.saturating_sub(worktree.created_at as u64)
+                        >= days.saturating_mul(86_400)
+            })
+            && facts.dirty_path.is_some();
+        if stale_wip {
+            facts.tree_clean = true;
+        }
+        Ok(Inspected {
+            tip,
+            facts,
+            class,
+            containing_ref,
+            stale_wip,
+        })
+    }
+}
+
+/// The `--json` output: one line per worktree, written as soon as its result
+/// is final, then one summary line. A stream without a summary was cut short.
+struct JsonStream {
+    enabled: bool,
+    written: HashSet<String>,
+}
+
+impl JsonStream {
+    /// Write a worktree's line, unless it already has one.
+    fn worktree(&mut self, path: &str, mut row: serde_json::Value) -> Result<()> {
+        if self.enabled && self.written.insert(path.to_owned()) {
+            row["type"] = "worktree".into();
+            row["path"] = path.into();
+            super::emit_json(&row)?;
+        }
+        Ok(())
+    }
+
+    fn kept(&mut self, path: &str, reason: &str) -> Result<()> {
+        self.worktree(
+            path,
+            serde_json::json!({"action": "keep", "reason": reason}),
+        )
+    }
+
+    fn missing_row(
+        &mut self,
+        path: &str,
+        apply: bool,
+        skipped: &[(String, String)],
+        failed: &[(String, String)],
+    ) -> Result<()> {
+        self.worktree(
+            path,
+            serde_json::json!({
+                "action": effective_action(path, apply, skipped, failed),
+                "reason": row_action_reason(path, skipped, failed)
+                    .unwrap_or("missing local worktree folder"),
+                "delete_branch": false,
+            }),
+        )
+    }
+}
+
+/// Write the line of a freshly inspected worktree. With `--apply`, a planned
+/// removal is written once its outcome is known instead.
+fn stream_inspected(
+    stream: &mut JsonStream,
+    args: &PruneArgs,
+    path: &str,
+    result: &std::result::Result<Inspected, String>,
+) -> Result<()> {
+    let result = match result {
+        Ok(result) => result,
+        Err(reason) => return stream.kept(path, reason),
+    };
+    match wt_prune::decide(&result.facts) {
+        PruneDecision::Keep(reason) => stream.worktree(
+            path,
+            serde_json::json!({
+                "action": "keep",
+                "reason": reason.code(),
+                "dirty_path": result.facts.dirty_path,
+                "class": result.class.code(),
+            }),
+        ),
+        PruneDecision::Remove { .. } if args.apply => Ok(()),
+        PruneDecision::Remove { .. } => stream.worktree(
+            path,
+            removal_row(
+                args,
+                "remove",
+                None,
+                result.class,
+                result.containing_ref.as_deref(),
+                result.stale_wip,
+                None,
+                None,
+            ),
+        ),
+    }
+}
+
+/// The `--json` fields of a worktree planned for removal.
+#[allow(clippy::too_many_arguments)]
+fn removal_row(
+    args: &PruneArgs,
+    action: &str,
+    outcome: Option<&str>,
+    class: MergeClass,
+    containing_ref: Option<&str>,
+    stale_wip: bool,
+    branch_retained: Option<&str>,
+    size_bytes: Option<u64>,
+) -> serde_json::Value {
+    let reason = match (outcome, containing_ref) {
+        (Some(outcome), _) => outcome.to_owned(),
+        (None, _) if stale_wip => "stale dirty worktree; preserve as WIP commit".to_owned(),
+        (None, Some(reference)) => format!("contained by {reference}"),
+        (None, None) => "merged".to_owned(),
+    };
+    serde_json::json!({
+        "action": action,
+        "delete_branch": args.delete_branch && !stale_wip,
+        "branch_retained": branch_retained,
+        "size_bytes": size_bytes,
+        "class": class.code(),
+        "reason": reason,
+    })
 }
 
 pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
@@ -1051,138 +1707,108 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
         .as_secs();
     let mut stale_wip = HashMap::<String, bool>::new();
     let mut missing_rows = Vec::<thegn_core::models::WorktreeRow>::new();
-    let containment_refs = if args.contained {
-        let refs = merged_local_refs(&root, &target);
-        containment_inventory(&root, &refs)
-    } else {
-        ContainmentInventory {
-            refs: Vec::new(),
-            safe_merge_driver: false,
-        }
+    let mut stream = JsonStream {
+        enabled: args.json,
+        written: HashSet::new(),
     };
-    for (index, worktree) in worktrees.into_iter().enumerate() {
-        if index > 0 && (index.is_multiple_of(25) || index + 1 == candidate_count) {
-            thegn_core::msg::info(&format!(
-                "Inspected {}/{} worktrees for prune",
-                index + 1,
-                candidate_count
-            ));
+    let mut present = Vec::new();
+    for worktree in worktrees {
+        if worktree.exists {
+            present.push(worktree);
+        } else if !args.missing {
+            stream.kept(&worktree.path, "missing")?;
+            skipped.push((worktree.path, "missing".to_string()));
+        } else if let Ok(Some(row)) = db.worktree_record(&worktree.path) {
+            if let Some(reason) = missing_row_skip_reason(cfg, &db, &row) {
+                skipped.push((worktree.path, reason.to_string()));
+            } else if confirmed_absent(Path::new(&worktree.path)) {
+                missing_rows.push(row);
+            }
         }
-        if !worktree.exists {
-            if args.missing {
-                if let Ok(Some(row)) = db.worktree_record(&worktree.path) {
-                    if let Some(reason) = missing_row_skip_reason(cfg, &row) {
-                        skipped.push((worktree.path, reason.to_string()));
-                    } else if confirmed_absent(Path::new(&worktree.path)) {
-                        missing_rows.push(row);
+    }
+    if !args.missing {
+        let unmerged: Vec<&str> = present
+            .iter()
+            .filter_map(|worktree| {
+                let tip = branch_tips.get(&worktree.branch)?;
+                (merged_branches.get(&worktree.branch) != Some(tip)).then_some(tip.as_str())
+            })
+            .collect();
+        let walk = TargetWalk::read(&root, &target, &unmerged);
+        let containment = args
+            .contained
+            .then(|| containment_inventory(&root, &target, &target_name));
+        let tip_trees = if args.contained {
+            head_refs(&root, &[])?
+                .into_iter()
+                .map(|head| (head.commit, head.tree))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let context = InspectContext {
+            cfg,
+            args: &args,
+            root: &root,
+            target: &target,
+            target_name: &target_name,
+            target_branches,
+            protected_branches: &protected_branches,
+            branch_tips,
+            merged_branches,
+            merged_into_branches,
+            containment,
+            tip_trees,
+            walk,
+            cwds: crate::platform::proc::CwdSnapshot::capture(),
+            now,
+        };
+        // SQLite handles are not shared between threads: one per worker.
+        let handles = (0..inspect_workers(present.len()))
+            .map(|_| match Db::open_read_only_current()? {
+                Some(db) => Ok(db),
+                None => Db::open_memory(),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut inspected = candidate_count - present.len();
+        let mut results = Vec::with_capacity(present.len());
+        let mut written = Ok(());
+        inspect_in_parallel(
+            &present,
+            handles,
+            |db, worktree| {
+                gather_candidate(Path::new(&worktree.path), || context.inspect(db, worktree))
+            },
+            |index, result| {
+                inspected += 1;
+                if inspected.is_multiple_of(25) || inspected == candidate_count {
+                    thegn_core::msg::info(&format!(
+                        "Inspected {inspected}/{candidate_count} worktrees for prune"
+                    ));
+                }
+                if written.is_ok() {
+                    written = stream_inspected(&mut stream, &args, &present[index].path, &result);
+                }
+                results.push((index, result));
+            },
+        );
+        written?;
+        results.sort_unstable_by_key(|(index, _)| *index);
+        for ((_, result), worktree) in results.into_iter().zip(present) {
+            match result {
+                Ok(result) => {
+                    classes.insert(worktree.path.clone(), result.class);
+                    if let Some(reference) = result.containing_ref {
+                        contained_refs.insert(worktree.path.clone(), reference);
                     }
+                    if result.stale_wip {
+                        stale_wip.insert(worktree.path.clone(), true);
+                    }
+                    branches.push((worktree.path, worktree.branch, result.tip));
+                    facts.push(result.facts);
                 }
-            } else {
-                skipped.push((worktree.path, "missing".to_string()));
+                Err(reason) => skipped.push((worktree.path, reason)),
             }
-            continue;
-        }
-        if !args.merged && args.merged_into.is_none() {
-            continue;
-        }
-        let gathered = gather_candidate(Path::new(&worktree.path), || {
-            let tip = branch_tips.get(&worktree.branch).cloned();
-            let provider_sandbox = !matches!(
-                crate::provider_git::bound_offline(cfg, &worktree.path),
-                Ok(crate::provider_git::OfflineBinding::Unbound)
-            );
-            let merged_tip = merged_branches.get(&worktree.branch);
-            let merged = tip.as_ref().is_some_and(|tip| merged_tip == Some(tip));
-            let mut class = if tip.as_deref() == Some(target.as_str()) {
-                MergeClass::Empty
-            } else if merged {
-                MergeClass::Ancestor
-            } else {
-                match tip.as_deref() {
-                    Some(tip) => classify_branch_from_tips(
-                        Path::new(&worktree.path),
-                        tip,
-                        &target,
-                        false,
-                        Some(false),
-                    ),
-                    None => MergeClass::Unknown,
-                }
-            };
-            let containing_ref = if args.contained {
-                tip.as_deref()
-                    .and_then(|tip| contained_by_refs(&root, tip, &containment_refs))
-            } else {
-                None
-            };
-            if containing_ref.is_some() {
-                class = MergeClass::Contained;
-            }
-            let held_by_session = db.has_cleanup_dispatch(&worktree.path)?;
-            let merged_into = tip
-                .as_ref()
-                .is_some_and(|tip| merged_into_branches.get(&worktree.branch) == Some(tip));
-            let mut facts = facts_for_tips(
-                &worktree.path,
-                &worktree.branch,
-                &target,
-                &root,
-                provider_sandbox,
-                args.cherry,
-                args.contained,
-                args.ignore_thegn_metadata,
-                class,
-                tip.clone(),
-                &target,
-                merged,
-                merged
-                    || merged_into
-                    || (args.cherry
-                        && matches!(class, MergeClass::PatchEquivalent | MergeClass::Empty))
-                    || (args.contained && class == MergeClass::Contained),
-            )?;
-            facts.merged_into_any = merged_into;
-            if args.merged_into.is_some() {
-                facts.ancestor_of_target = false;
-                facts.patch_equivalent = false;
-                facts.empty = false;
-                if !facts.merged_into_any {
-                    class = MergeClass::Unique;
-                }
-            }
-            facts.is_target_branch |= protected_branches
-                .iter()
-                .any(|protected| branch_name(protected) == worktree.branch);
-            if facts.merged_into_any {
-                class = MergeClass::Ancestor;
-            }
-            add_live_holds(&db, &worktree.path, &mut facts)?;
-            facts.held_by_session = held_by_session;
-            facts.is_target_branch =
-                facts.is_target_branch || target_branches.contains(&worktree.branch);
-            let old_dirty = args.wip
-                && args.stale_days.is_some_and(|days| {
-                    worktree.created_at > 0
-                        && now.saturating_sub(worktree.created_at as u64)
-                            >= days.saturating_mul(86_400)
-                })
-                && facts.dirty_path.is_some();
-            if old_dirty {
-                facts.tree_clean = true;
-                stale_wip.insert(worktree.path.clone(), true);
-            }
-            Ok::<_, anyhow::Error>((tip, facts, class, containing_ref))
-        });
-        match gathered {
-            Ok((tip, worktree_facts, class, containing_ref)) => {
-                classes.insert(worktree.path.clone(), class);
-                if let Some(reference) = containing_ref {
-                    contained_refs.insert(worktree.path.clone(), reference);
-                }
-                branches.push((worktree.path, worktree.branch, tip));
-                facts.push(worktree_facts);
-            }
-            Err(reason) => skipped.push((worktree.path, reason)),
         }
     }
     if args.missing {
@@ -1190,7 +1816,7 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
             if row.repo_root != root_s {
                 continue;
             }
-            if let Some(reason) = missing_row_skip_reason(cfg, &row) {
+            if let Some(reason) = missing_row_skip_reason(cfg, &db, &row) {
                 skipped.push((row.worktree, reason.into()));
             } else if confirmed_absent(Path::new(&row.worktree))
                 && !missing_rows
@@ -1215,8 +1841,8 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
 
     let mut failed: Vec<(String, String)> = Vec::new();
     let mut removed = 0usize;
-    let mut retained_branches = HashMap::<String, String>::new();
-    let mut removed_sizes = HashMap::<String, u64>::new();
+    let retained_branches = RefCell::new(HashMap::<String, String>::new());
+    let removed_sizes = RefCell::new(HashMap::<String, u64>::new());
     if args.apply {
         let tips: HashMap<String, Option<String>> = branches
             .iter()
@@ -1228,244 +1854,227 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
             .collect();
         let apply_total = plan.len() + missing_rows.len();
         thegn_core::msg::info(&format!("Applying prune to {apply_total} plan entries..."));
-        let out = apply_plan_with_options(
-            &plan,
-            &tips,
-            &branch_of,
-            cfg,
-            &target,
-            target_ref.as_deref(),
-            &root,
-            &db,
-            ApplyOptions {
-                cherry_enabled: args.cherry,
-                contained_enabled: args.contained,
-                ignore_thegn_metadata: args.ignore_thegn_metadata,
-                wip_enabled: args.wip,
-                stale_wip: &stale_wip,
-                delete_branch_enabled: args.delete_branch,
-                merged_into_only: args.merged_into.is_some(),
-                merged_into_targets: &merged_into_targets,
-                protected_branches: &protected_branches,
-            },
-            &mut |path, del| {
-                let branch = branch_of.get(path).copied().unwrap_or_default();
-                let planned_tip = tips.get(path).cloned().flatten();
-                let revalidate = || -> std::result::Result<(), String> {
-                    let dir = Path::new(path);
-                    let current_target =
-                        resolve_commit(&root, &target_name).map_err(|error| error.to_string())?;
-                    let current_bases = merged_into_names
-                        .iter()
-                        .map(|name| resolve_commit(&root, name))
-                        .collect::<Result<Vec<_>>>()
-                        .map_err(|error| error.to_string())?;
-                    if current_target != target || current_bases != merged_into_targets {
-                        return Err("a protected comparison base moved since planning".into());
-                    }
-                    if let Some(reason) = thegn_core::worktree::removal_refusal(&root, dir) {
-                        return Err(reason);
-                    }
-                    if !matches!(
-                        crate::provider_git::bound_offline(cfg, path),
-                        Ok(crate::provider_git::OfflineBinding::Unbound)
-                    ) {
-                        return Err("provider sandbox binding appeared before teardown".into());
-                    }
-                    let live_head = GitLoc::Local(dir.to_path_buf())
-                        .git_text(&["symbolic-ref", "-q", "HEAD"])
-                        .map_err(|error| error.to_string())?;
-                    let live_root = GitLoc::Local(dir.to_path_buf())
-                        .git_text(&["rev-parse", "--show-toplevel"])
-                        .map_err(|error| error.to_string())?;
-                    if live_head != format!("refs/heads/{branch}")
-                        || Path::new(&live_root).canonicalize().ok() != dir.canonicalize().ok()
-                        || common_git_dir(dir).ok() != common_git_dir(&root).ok()
-                        || branch_tip(dir, branch).map_err(|error| error.to_string())?
-                            != planned_tip
-                    {
-                        return Err(
-                            "checkout identity or branch tip changed before teardown".into()
-                        );
-                    }
-                    let mut fresh = facts_for_with_contained(
-                        path,
-                        branch,
-                        &target,
-                        &root,
-                        false,
-                        args.cherry,
-                        args.contained,
-                        args.ignore_thegn_metadata,
-                    )
+        let mut remove = |path: &str, del: bool| -> Result<()> {
+            let branch = branch_of.get(path).copied().unwrap_or_default();
+            let planned_tip = tips.get(path).cloned().flatten();
+            let revalidate = || -> std::result::Result<(), String> {
+                let dir = Path::new(path);
+                let current_target =
+                    resolve_commit(&root, &target_name).map_err(|error| error.to_string())?;
+                let current_bases = merged_into_names
+                    .iter()
+                    .map(|name| resolve_commit(&root, name))
+                    .collect::<Result<Vec<_>>>()
                     .map_err(|error| error.to_string())?;
-                    fresh.merged_into_any = planned_tip
-                        .as_deref()
-                        .is_some_and(|tip| merged_into_any(dir, tip, &merged_into_targets));
-                    fresh.is_target_branch |= protected_branches
-                        .iter()
-                        .any(|protected| branch_name(protected) == branch);
-                    if args.merged_into.is_some() {
-                        fresh.ancestor_of_target = false;
-                        fresh.patch_equivalent = false;
-                        fresh.empty = false;
-                    }
-                    add_live_holds(&db, path, &mut fresh).map_err(|error| error.to_string())?;
-                    fresh.held_by_session = db
-                        .has_cleanup_dispatch(path)
-                        .map_err(|error| error.to_string())?;
-                    if !matches!(wt_prune::decide(&fresh), PruneDecision::Remove { .. }) {
-                        return Err(
-                            "worktree became dirty, held, or outside the protected lines".into(),
-                        );
-                    }
-                    Ok(())
-                };
-                let workspace = util::slugify(&thegn_core::repo::repo_name_from_path(&root));
-                let size_bytes = thegn_core::disk::measure_worktree(Path::new(path)).total_bytes;
-                let (removed, message) = crate::worktree_lifecycle::destroy_one_checked(
-                    cfg,
-                    &root,
-                    Path::new(path),
+                if current_target != target || current_bases != merged_into_targets {
+                    return Err("a protected comparison base moved since planning".into());
+                }
+                if let Some(reason) = thegn_core::worktree::removal_refusal(&root, dir) {
+                    return Err(reason);
+                }
+                if !matches!(
+                    crate::provider_git::bound_offline(cfg, path),
+                    Ok(crate::provider_git::OfflineBinding::Unbound)
+                ) {
+                    return Err("provider sandbox binding appeared before teardown".into());
+                }
+                let live_head = GitLoc::Local(dir.to_path_buf())
+                    .git_text(&["symbolic-ref", "-q", "HEAD"])
+                    .map_err(|error| error.to_string())?;
+                let live_root = GitLoc::Local(dir.to_path_buf())
+                    .git_text(&["rev-parse", "--show-toplevel"])
+                    .map_err(|error| error.to_string())?;
+                if live_head != format!("refs/heads/{branch}")
+                    || Path::new(&live_root).canonicalize().ok() != dir.canonicalize().ok()
+                    || common_git_dir(dir).ok() != common_git_dir(&root).ok()
+                    || branch_tip(dir, branch).map_err(|error| error.to_string())? != planned_tip
+                {
+                    return Err("checkout identity or branch tip changed before teardown".into());
+                }
+                let mut fresh = facts_for_with_contained(
+                    path,
                     branch,
-                    &workspace,
+                    &target,
+                    &root,
                     false,
-                    false,
-                    thegn_core::hooks::HookExecutionMode::User,
-                    Some(&db),
-                    &revalidate,
-                    Some(&|| {
-                        revalidate()?;
-                        let status = read_status(&GitLoc::Local(Path::new(path).to_path_buf()))
-                            .map_err(|error| error.to_string())?;
-                        let gitlinks = GitLoc::Local(Path::new(path).to_path_buf())
-                            .git_text(&["ls-files", "--stage", "-z", "--"])
-                            .map_err(|error| error.to_string())?;
-                        if has_gitlink_entry(&gitlinks) {
-                            return Err(
-                                "uninspected gitlinks appeared immediately before worktree teardown"
-                                    .into(),
-                            );
-                        }
-                        if wt_prune::only_thegn_dirt(&status, args.ignore_thegn_metadata) {
-                            remove_thegn_metadata(path).map_err(|error| error.to_string())?;
-                        } else if wt_prune::status_dirty_path(&status, args.ignore_thegn_metadata)
-                            .is_some()
-                        {
-                            return Err("worktree became dirty before metadata cleanup".into());
-                        }
-                        thegn_core::worktree::remove_detailed_no_force(&root, Path::new(path))
-                    }),
-                    None,
-                );
-                anyhow::ensure!(removed, "{message}");
-                removed_sizes.insert(path.to_string(), size_bytes);
-                if del {
-                    let latest_protected_tips = protected_branches
-                        .iter()
-                        .map(|reference| resolve_commit(&root, reference))
-                        .collect::<Result<Vec<_>>>();
-                    if latest_protected_tips.as_ref().ok() != Some(&protected_line_tips) {
-                        retained_branches.insert(
-                            path.to_string(),
-                            "protected branch tip moved or could not be resolved".into(),
-                        );
-                    } else if !planned_tip.as_deref().is_some_and(|tip| {
-                        protected_line_tips
-                            .iter()
-                            .any(|base| util::git_is_ancestor(&root, tip, base) == Some(true))
-                    }) {
-                        retained_branches.insert(
-                            path.to_string(),
-                            "branch tip is not contained in a protected comparison line".into(),
-                        );
-                    } else if branch_tip(&root, branch).ok().flatten() != planned_tip {
-                        retained_branches.insert(
-                            path.to_string(),
-                            "branch tip moved after worktree removal".into(),
-                        );
-                    } else if let Err(error) =
-                        thegn_core::worktree::delete_branch_if_merged(&root, branch)
-                    {
-                        retained_branches.insert(path.to_string(), error);
-                    }
+                    args.cherry,
+                    args.contained,
+                    args.ignore_thegn_metadata,
+                )
+                .map_err(|error| error.to_string())?;
+                fresh.merged_into_any = planned_tip
+                    .as_deref()
+                    .is_some_and(|tip| merged_into_any(dir, tip, &merged_into_targets));
+                fresh.is_target_branch |= protected_branches
+                    .iter()
+                    .any(|protected| branch_name(protected) == branch);
+                if args.merged_into.is_some() {
+                    fresh.ancestor_of_target = false;
+                    fresh.patch_equivalent = false;
+                    fresh.empty = false;
+                }
+                add_live_holds(&db, path, &mut fresh).map_err(|error| error.to_string())?;
+                fresh.held_by_session = db
+                    .has_cleanup_dispatch(path)
+                    .map_err(|error| error.to_string())?;
+                if !matches!(wt_prune::decide(&fresh), PruneDecision::Remove { .. }) {
+                    return Err(
+                        "worktree became dirty, held, or outside the protected lines".into(),
+                    );
                 }
                 Ok(())
-            },
-        );
-        removed = out.removed;
-        skipped.extend(out.skipped);
-        failed = out.failed;
+            };
+            let workspace = util::slugify(&thegn_core::repo::repo_name_from_path(&root));
+            let size_bytes = thegn_core::disk::measure_worktree(Path::new(path)).total_bytes;
+            let (removed, message) = crate::worktree_lifecycle::destroy_one_checked(
+                cfg,
+                &root,
+                Path::new(path),
+                branch,
+                &workspace,
+                false,
+                false,
+                thegn_core::hooks::HookExecutionMode::User,
+                Some(&db),
+                &revalidate,
+                Some(&|| {
+                    revalidate()?;
+                    let status = read_status(&GitLoc::Local(Path::new(path).to_path_buf()))
+                        .map_err(|error| error.to_string())?;
+                    let gitlinks = GitLoc::Local(Path::new(path).to_path_buf())
+                        .git_text(&["ls-files", "--stage", "-z", "--"])
+                        .map_err(|error| error.to_string())?;
+                    if has_gitlink_entry(&gitlinks) {
+                        return Err(
+                            "uninspected gitlinks appeared immediately before worktree teardown"
+                                .into(),
+                        );
+                    }
+                    if wt_prune::only_thegn_dirt(&status, args.ignore_thegn_metadata) {
+                        remove_thegn_metadata(path).map_err(|error| error.to_string())?;
+                    } else if wt_prune::status_dirty_path(&status, args.ignore_thegn_metadata)
+                        .is_some()
+                    {
+                        return Err("worktree became dirty before metadata cleanup".into());
+                    }
+                    thegn_core::worktree::remove_detailed_no_force(&root, Path::new(path))
+                }),
+                None,
+            );
+            anyhow::ensure!(removed, "{message}");
+            removed_sizes
+                .borrow_mut()
+                .insert(path.to_string(), size_bytes);
+            if del {
+                let latest_protected_tips = protected_branches
+                    .iter()
+                    .map(|reference| resolve_commit(&root, reference))
+                    .collect::<Result<Vec<_>>>();
+                if latest_protected_tips.as_ref().ok() != Some(&protected_line_tips) {
+                    retained_branches.borrow_mut().insert(
+                        path.to_string(),
+                        "protected branch tip moved or could not be resolved".into(),
+                    );
+                } else if !planned_tip.as_deref().is_some_and(|tip| {
+                    protected_line_tips
+                        .iter()
+                        .any(|base| util::git_is_ancestor(&root, tip, base) == Some(true))
+                }) {
+                    retained_branches.borrow_mut().insert(
+                        path.to_string(),
+                        "branch tip is not contained in a protected comparison line".into(),
+                    );
+                } else if branch_tip(&root, branch).ok().flatten() != planned_tip {
+                    retained_branches.borrow_mut().insert(
+                        path.to_string(),
+                        "branch tip moved after worktree removal".into(),
+                    );
+                } else if let Err(error) =
+                    thegn_core::worktree::delete_branch_if_merged(&root, branch)
+                {
+                    retained_branches
+                        .borrow_mut()
+                        .insert(path.to_string(), error);
+                }
+            }
+            Ok(())
+        };
+        // One entry at a time, so each removal is reported once it is settled.
+        for (index, entry) in plan.iter().enumerate() {
+            let out = apply_plan_with_options(
+                std::slice::from_ref(entry),
+                &tips,
+                &branch_of,
+                cfg,
+                &target,
+                target_ref.as_deref(),
+                &root,
+                &db,
+                ApplyOptions {
+                    cherry_enabled: args.cherry,
+                    contained_enabled: args.contained,
+                    ignore_thegn_metadata: args.ignore_thegn_metadata,
+                    wip_enabled: args.wip,
+                    stale_wip: &stale_wip,
+                    delete_branch_enabled: args.delete_branch,
+                    merged_into_only: args.merged_into.is_some(),
+                    merged_into_targets: &merged_into_targets,
+                    protected_branches: &protected_branches,
+                },
+                &mut remove,
+            );
+            removed += out.removed;
+            let path = &entry.0;
+            if matches!(entry.1, PruneDecision::Remove { .. }) {
+                let row = removal_row(
+                    &args,
+                    effective_action(path, true, &out.skipped, &out.failed),
+                    row_action_reason(path, &out.skipped, &out.failed),
+                    classes.get(path).copied().unwrap_or(MergeClass::Unknown),
+                    contained_refs.get(path).map(String::as_str),
+                    stale_wip.contains_key(path),
+                    retained_branches.borrow().get(path).map(String::as_str),
+                    removed_sizes.borrow().get(path).copied(),
+                );
+                stream.worktree(path, row)?;
+            }
+            skipped.extend(out.skipped);
+            failed.extend(out.failed);
+            report_apply_progress(index + 1, apply_total);
+        }
         for (index, row) in missing_rows.iter().enumerate() {
             match remove_missing_row(&db, row, cfg) {
                 Ok(()) => removed += 1,
                 Err(error) => failed.push((row.worktree.clone(), format!("{error:#}"))),
             }
-            let progress = plan.len() + index + 1;
-            if progress.is_multiple_of(25) || progress == apply_total {
-                thegn_core::msg::info(&format!("Processed {progress}/{apply_total} prune entries"));
-            }
+            stream.missing_row(&row.worktree, true, &skipped, &failed)?;
+            report_apply_progress(plan.len() + index + 1, apply_total);
+        }
+    } else {
+        for row in &missing_rows {
+            stream.missing_row(&row.worktree, false, &skipped, &failed)?;
         }
     }
+    let retained_branches = retained_branches.into_inner();
+    let removed_sizes = removed_sizes.into_inner();
     skipped.sort_by(|left, right| left.0.cmp(&right.0));
     skipped.dedup_by(|left, right| left.0 == right.0);
     let kept = kept + skipped.len();
 
     if args.json {
-        let mut items: Vec<serde_json::Value> = plan
-            .iter()
-            .map(|(path, d)| match d {
-                PruneDecision::Remove { .. } => serde_json::json!({
-                    "path": path, "action": effective_action(path, args.apply, removed, &skipped, &failed), "delete_branch": args.delete_branch && !stale_wip.contains_key(path),
-                    "branch_retained": retained_branches.get(path),
-                    "size_bytes": removed_sizes.get(path),
-                    "class": classes.get(path).copied().unwrap_or(MergeClass::Unknown).code(),
-                    "reason": row_action_reason(path, &skipped, &failed).map(str::to_owned).unwrap_or_else(|| {
-                        if stale_wip.contains_key(path) {
-                            "stale dirty worktree; preserve as WIP commit".to_string()
-                        } else if let Some(reference) = contained_refs.get(path) {
-                            format!("contained by {reference}")
-                        } else {
-                            "merged".to_string()
-                        }
-                    }),
-                }),
-                PruneDecision::Keep(r) => serde_json::json!({
-                    "path": path, "action": "keep", "reason": r.code(),
-                    "dirty_path": dirty_paths.get(path),
-                    "class": classes.get(path).copied().unwrap_or(MergeClass::Unknown).code(),
-                }),
-            })
-            .chain(missing_rows.iter().map(|row| {
-                serde_json::json!({
-                    "path": row.worktree,
-                    "action": effective_action(&row.worktree, args.apply, removed, &skipped, &failed),
-                    "reason": row_action_reason(&row.worktree, &skipped, &failed).unwrap_or("missing local worktree folder"),
-                    "delete_branch": false
-                })
-            }))
-            .collect();
-        items.extend(
-            skipped
-                .iter()
-                .filter(|(path, _)| {
-                    !plan.iter().any(|(candidate, _)| candidate == path)
-                        && !missing_rows.iter().any(|candidate| candidate.worktree == *path)
-                })
-                .map(|(path, reason)| {
-                    serde_json::json!({"path":path,"action":"keep","reason":reason})
-                }),
-        );
-        let out = serde_json::json!({
+        // Every path not decided above, such as a kept `--missing` row.
+        for (path, reason) in &skipped {
+            stream.kept(path, reason)?;
+        }
+        super::emit_json(&serde_json::json!({
+            "type": "summary",
             "target": target,
             "applied": args.apply,
             "removed": removed,
             "kept": kept,
-            "skipped": skipped.iter().map(|(p, e)| serde_json::json!({"path": p, "reason": e})).collect::<Vec<_>>(),
-            "failed": failed.iter().map(|(p, e)| serde_json::json!({"path": p, "error": e})).collect::<Vec<_>>(),
-            "worktrees": items,
-        });
-        super::emit_json(&out)?;
+            "skipped": skipped.len(),
+            "failed": failed.len(),
+        }))?;
     } else {
         for (path, d) in &plan {
             let class = classes.get(path).copied().unwrap_or(MergeClass::Unknown);
@@ -1577,7 +2186,7 @@ fn remove_missing_row(db: &Db, row: &thegn_core::models::WorktreeRow, cfg: &Conf
         "worktree row identity changed since planning"
     );
     anyhow::ensure!(
-        missing_row_skip_reason(cfg, &current).is_none(),
+        missing_row_skip_reason(cfg, db, &current).is_none(),
         "worktree became provider-bound since planning"
     );
     anyhow::ensure!(
@@ -1628,7 +2237,6 @@ fn row_action_reason<'a>(
 fn effective_action(
     path: &str,
     apply: bool,
-    _removed: usize,
     skipped: &[(String, String)],
     failed: &[(String, String)],
 ) -> &'static str {
@@ -1645,13 +2253,14 @@ fn effective_action(
 
 fn missing_row_skip_reason(
     cfg: &Config,
+    db: &Db,
     row: &thegn_core::models::WorktreeRow,
 ) -> Option<&'static str> {
     if GitLoc::from_db(&row.worktree, Some(&row.location)).is_remote() {
         return Some("provider or remote worktree; sandbox kept");
     }
     if !matches!(
-        crate::provider_git::bound_offline(cfg, &row.worktree),
+        crate::provider_git::bound_offline_in(cfg, db, &row.worktree),
         Ok(crate::provider_git::OfflineBinding::Unbound)
     ) {
         return Some("provider or remote worktree; sandbox kept");
@@ -1746,12 +2355,7 @@ fn apply_plan_with_options(
         protected_branches,
     } = options;
     let mut out = Applied::default();
-    let progress = std::cell::Cell::new(0usize);
     for (path, decision) in plan {
-        let _progress = ApplyProgress {
-            progress: &progress,
-            total: plan.len(),
-        };
         if !matches!(decision, PruneDecision::Remove { .. }) {
             continue;
         }
@@ -2040,19 +2644,6 @@ fn apply_plan_with_options(
         }
     }
     out
-}
-
-struct ApplyProgress<'a> {
-    progress: &'a std::cell::Cell<usize>,
-    total: usize,
-}
-
-impl Drop for ApplyProgress<'_> {
-    fn drop(&mut self) {
-        let progress = self.progress.get() + 1;
-        self.progress.set(progress);
-        report_apply_progress(progress, self.total);
-    }
 }
 
 fn report_apply_progress(progress: usize, total: usize) {
@@ -2446,6 +3037,169 @@ mod tests {
         ));
     }
 
+    fn commit_file(dir: &Path, name: &str, text: &str) {
+        std::fs::write(dir.join(name), text).unwrap();
+        git(dir, &["add", name]);
+        git(dir, &["commit", "-q", "-m", name]);
+    }
+
+    /// The shared walk must agree with the per-branch Git comparison, and must
+    /// never itself claim a branch is patch-equivalent.
+    #[test]
+    fn shared_target_walk_agrees_with_per_branch_comparison() {
+        let repo = repo();
+        let dir = repo.path();
+        commit_file(dir, "shared", "base\n");
+        let on_new_branch = |branch: &str| git(dir, &["switch", "-q", "-c", branch, "main"]);
+        on_new_branch("new-file");
+        commit_file(dir, "only-here", "x\n");
+        on_new_branch("same-path-other-change");
+        commit_file(dir, "shared", "lane\n");
+        on_new_branch("picked");
+        commit_file(dir, "picked-file", "picked\n");
+        on_new_branch("squashed");
+        commit_file(dir, "squash-a", "a\n");
+        commit_file(dir, "squash-b", "b\n");
+        on_new_branch("empty-commit");
+        git(dir, &["commit", "--allow-empty", "-q", "-m", "nothing"]);
+        git(dir, &["switch", "-q", "--orphan", "unrelated"]);
+        // Same (empty) tree as `root`, a merged ref, but no shared history.
+        git(dir, &["commit", "--allow-empty", "-q", "-m", "island"]);
+        git(dir, &["branch", "root", "main~1"]);
+        // The target goes on: an integration branch later superseded, the
+        // picked commit, the squash, and an edit of the shared file.
+        git(dir, &["switch", "-q", "main"]);
+        git(dir, &["switch", "-q", "-c", "integration"]);
+        git(dir, &["cherry-pick", "--allow-empty", "new-file"]);
+        git(dir, &["commit", "--amend", "-q", "-m", "integrated"]);
+        git(dir, &["switch", "-q", "main"]);
+        git(dir, &["merge", "--no-ff", "-q", "integration"]);
+        commit_file(dir, "only-here", "superseded\n");
+        git(dir, &["cherry-pick", "picked"]);
+        git(dir, &["merge", "--squash", "-q", "squashed"]);
+        git(dir, &["commit", "-q", "-m", "squash"]);
+        commit_file(dir, "shared", "target\n");
+        // A lane whose history includes a merge of the target.
+        git(dir, &["switch", "-q", "-c", "synced", "new-file"]);
+        git(dir, &["merge", "-q", "-s", "ours", "-m", "sync", "main~1"]);
+
+        let target = resolve_commit(dir, "main").unwrap();
+        let expected = [
+            ("new-file", None, MergeClass::PatchEquivalent, true),
+            ("same-path-other-change", None, MergeClass::Unique, false),
+            ("picked", None, MergeClass::PatchEquivalent, true),
+            ("squashed", None, MergeClass::Unique, true),
+            (
+                "empty-commit",
+                Some(MergeClass::Unique),
+                MergeClass::Unique,
+                true,
+            ),
+            (
+                "unrelated",
+                Some(MergeClass::Unknown),
+                MergeClass::Unknown,
+                false,
+            ),
+        ];
+        let tips: Vec<String> = expected
+            .iter()
+            .map(|(branch, ..)| *branch)
+            .chain(["synced"])
+            .map(|branch| branch_tip(dir, branch).unwrap().unwrap())
+            .collect();
+        let tips: Vec<&str> = tips.iter().map(String::as_str).collect();
+        let inventory = containment_inventory(dir, &target, "main");
+        assert_eq!(inventory.refs[0].name, "main");
+        let trees: HashMap<String, String> = head_refs(dir, &[])
+            .unwrap()
+            .into_iter()
+            .map(|head| (head.commit, head.tree))
+            .collect();
+        // With and without the unrelated branch, which has no fork point.
+        for skipped in [None, Some(5)] {
+            let walked: Vec<&str> = tips
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| Some(*index) != skipped)
+                .map(|(_, tip)| *tip)
+                .collect();
+            let walk = TargetWalk::read(dir, &target, &walked).unwrap();
+            assert!(walk.target_is_bounded);
+            for tip in &walked {
+                let exact = classify_branch_from_tips(dir, tip, &target, false, Some(false));
+                let quick = walk.classify(tip);
+                assert_ne!(quick, Some(MergeClass::PatchEquivalent));
+                assert!(quick.is_none_or(|quick| quick == exact), "{tip}: {quick:?}");
+                let one_by_one = inventory
+                    .refs
+                    .iter()
+                    .any(|r| merged_tree(dir, &r.commit, tip).as_ref() == Some(&r.tree));
+                let shared = walk.containing_ref(dir, tip, &trees[*tip], &inventory.refs);
+                assert_eq!(shared.is_some(), one_by_one, "{tip}: {shared:?}");
+            }
+            for (index, (branch, quick, exact, contained)) in expected.iter().enumerate() {
+                if Some(index) == skipped {
+                    continue;
+                }
+                let tip = tips[index];
+                assert!(quick.is_none() || walk.classify(tip) == *quick, "{branch}");
+                assert_eq!(classify_branch(dir, branch, &target), *exact, "{branch}");
+                let shared = walk.containing_ref(dir, tip, &trees[tip], &inventory.refs);
+                assert_eq!(shared.is_some(), *contained, "{branch}: {shared:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn batched_merge_trees_match_single_merges_and_survive_conflicts() {
+        let repo = repo();
+        let dir = repo.path();
+        commit_file(dir, "f", "base\n");
+        for branch in ["lane", "conflicting", "clean"] {
+            git(dir, &["switch", "-q", "-c", branch, "main"]);
+            commit_file(dir, if branch == "clean" { "g" } else { "f" }, branch);
+        }
+        let tip = branch_tip(dir, "lane").unwrap().unwrap();
+        let heads = head_refs(dir, &[]).unwrap();
+        let refs: Vec<&ContainmentRef> = heads.iter().collect();
+        let batched = merged_trees(dir, &refs, &tip).expect("Git supports merge-tree --stdin");
+        let single: Vec<_> = refs
+            .iter()
+            .map(|candidate| merged_tree(dir, &candidate.commit, &tip))
+            .collect();
+        assert_eq!(batched, single);
+        assert_eq!(batched.iter().filter(|tree| tree.is_none()).count(), 1);
+        assert_eq!(parse_merged_trees("1\0abc\0", 1), None);
+        assert_eq!(parse_merged_trees("1\0abc\0\0", 2), None);
+    }
+
+    #[test]
+    fn worktrees_are_inspected_concurrently_by_a_bounded_pool() {
+        assert_eq!(inspect_workers(0), 0);
+        assert_eq!(inspect_workers(1), 1);
+        assert!((1..=MAX_INSPECT_WORKERS).contains(&inspect_workers(5000)));
+        // Three workers each wait for the other two: this only returns if they
+        // really run at the same time.
+        let barrier = std::sync::Barrier::new(3);
+        let items: Vec<usize> = (0..30).collect();
+        let mut seen = Vec::new();
+        inspect_in_parallel(
+            &items,
+            vec![0usize; 3],
+            |handled, item| {
+                if *handled == 0 {
+                    barrier.wait();
+                }
+                *handled += 1;
+                item * 2
+            },
+            |index, doubled| seen.push((index, doubled)),
+        );
+        seen.sort_unstable();
+        assert_eq!(seen, (0..30).map(|i| (i, i * 2)).collect::<Vec<_>>());
+    }
+
     #[test]
     fn contained_branch_is_recognized_by_its_merged_tree() {
         let main = repo();
@@ -2563,6 +3317,7 @@ mod tests {
                 &target,
                 false,
                 true,
+                &crate::platform::proc::CwdSnapshot::capture(),
             )
             .unwrap();
             facts.is_primary = false;
@@ -3643,7 +4398,7 @@ mod tests {
         };
 
         assert_eq!(
-            missing_row_skip_reason(&Config::default(), &row),
+            missing_row_skip_reason(&Config::default(), &Db::open_memory().unwrap(), &row),
             Some("provider or remote worktree; sandbox kept")
         );
     }

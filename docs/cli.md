@@ -327,6 +327,19 @@ keep their worktrees. Only `.thegn/` metadata dirt is disposable: apply removes 
 directory after checking its canonical path is inside the worktree, then removes
 the worktree without force.
 
+Worktrees are inspected in parallel, and progress goes to stderr. `--json` writes
+NDJSON as results arrive, in no particular path order. Each worktree gets one line:
+
+```json
+{"type":"worktree","path":"/w/a","action":"remove","class":"ancestor","reason":"merged","delete_branch":false,"branch_retained":null,"size_bytes":null}
+{"type":"worktree","path":"/w/b","action":"keep","class":"unique","reason":"not-merged","dirty_path":null}
+```
+
+`action` is `remove` (dry run), `removed`, `failed` or `keep`. The last line is
+`{"type":"summary","target":…,"applied":…,"removed":…,"kept":…,"skipped":…,"failed":…}`,
+where the last four are counts. If a run is interrupted, the lines already
+written stay valid and the summary line is missing.
+
 `wt new --batch FILE` creates one lane for each non-comment, non-blank line in
 the file. Each line is `<name>` or `<name> <base>`; a per-line base overrides
 the shared `--base`. The complete file is validated before the first checkout.
@@ -657,7 +670,8 @@ workers without trusted typed exit evidence are parked for human review), `agent
 model / env keys / permission count of every entry and pipeline stage), and
 `wt new --json` (`{branch, path, root, base}`). Treat the shapes as a stable
 API. (Two pre-existing surfaces keep their historical shapes: `notify list
---json` is NDJSON, `doctor --json` is one object.) A few list surfaces are
+--json` is NDJSON, `doctor --json` is one object. `wt prune --json` is NDJSON so
+that an interrupted run keeps its results.) A few list surfaces are
 text-only today — `zone list`, `mcp list`, and `theme list` have no `--json`.
 
 `merge list --json` rows add a `claim` object (`null` when unclaimed) and a
