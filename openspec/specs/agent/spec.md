@@ -1588,6 +1588,28 @@ preserve a more specific refusal object when one has already been selected.
 - THEN stdout contains exactly one `agent_run_failed` object and the command
   exits nonzero
 
+### Requirement: Agent CLI preflights follow the selected backend
+
+For a worktree on a provider sandbox, `agent run` SHALL probe the CLI of the
+selected backend's harness, or the role's own command when no backend is
+selected. A missing CLI SHALL print a warning and SHALL NOT block the first
+launch. Before a quota retry, and after its credential check, `agent run` SHALL
+repeat the SSH and provider CLI preflights for the next backend. A missing CLI
+SHALL skip the retry with a warning and preserve the first session's result; an
+inconclusive probe SHALL NOT skip it.
+
+#### Scenario: Backend switches the harness
+
+- **WHEN** a role with command `pi` launches on a provider sandbox with a
+  selected `claude` backend
+- **THEN** the preflight probes `claude`, not `pi`
+
+#### Scenario: Quota retry backend has no CLI
+
+- **WHEN** a quota exit selects a next backend whose CLI is missing from the
+  execution environment
+- **THEN** no retry session opens and the first session's result is reported
+
 ### Requirement: Pipeline issue handoffs are writable in local bwrap
 
 `thegn issue handoff THE-123` SHALL return the current worktree's canonical
