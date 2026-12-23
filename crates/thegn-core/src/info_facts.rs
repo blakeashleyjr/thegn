@@ -687,9 +687,12 @@ pub fn worktree_fields(
             Source::Database,
         ),
     });
-    match crate::worktree::default_branch_checked(repo_root) {
+    // Probed once: a failed probe is not memoized, so asking again for the
+    // measured git facts would spawn git a second time.
+    let base = crate::worktree::default_branch_checked(repo_root);
+    match &base {
         Ok(base) => fields.push(Field::value(keys::WORKTREE_BASE, "Base", base, Source::Git)),
-        Err(error) => fields.push(Field::unknown(keys::WORKTREE_BASE, "Base", error)),
+        Err(error) => fields.push(Field::unknown(keys::WORKTREE_BASE, "Base", error.clone())),
     }
     let local = matches!(GitLoc::from_db(&wt, Some(&row.location)), GitLoc::Local(_));
     if let Some(facts) = &live.git {
@@ -699,7 +702,6 @@ pub fn worktree_fields(
             live.git_source.clone().unwrap_or(Source::Git),
         );
     } else if live.read_git && local {
-        let base = crate::worktree::default_branch_checked(repo_root);
         add_measured_git_fields(
             &mut fields,
             git_facts(base.as_deref().map_err(Clone::clone), worktree),
@@ -1458,6 +1460,66 @@ mod tests {
             shown(keys::WORKTREE_AHEAD_UPSTREAM),
             crate::info_model::Shown::Unknown(_)
         ));
+    }
+
+    #[test]
+    fn measured_git_facts_reuse_the_failed_default_branch_probe() {
+        // A failed default-branch probe is not memoized, so probing it again
+        // for the measured git facts spawned git a second time. Count only
+        // this thread's Git commands so parallel tests cannot disturb it.
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        committed_repo(wt.path());
+        let db = crate::db::Db::open_memory().unwrap();
+        let root_path = root.path().to_string_lossy().into_owned();
+        let wt_path = wt.path().to_string_lossy().into_owned();
+        db.put_worktree(&wt_path, &root_path, &wt_path, "main", None, None)
+            .unwrap();
+        let spawns = |read_git: bool| {
+            let before = crate::util::thread_git_spawn_count();
+            let fields = worktree_fields(
+                &db,
+                root.path(),
+                wt.path(),
+                &LiveFacts {
+                    read_git,
+                    ..LiveFacts::default()
+                },
+                0,
+            );
+            (crate::util::thread_git_spawn_count() - before, fields)
+        };
+        let (without_git, fields) = spawns(false);
+        assert_eq!(
+            without_git, 1,
+            "a failed default-branch probe runs exactly one git command"
+        );
+        let base = fields
+            .iter()
+            .find(|field| field.key == keys::WORKTREE_BASE)
+            .unwrap();
+        assert!(
+            matches!(base.shown, crate::info_model::Shown::Unknown(_)),
+            "fixture must make the probe fail: {:?}",
+            base.shown
+        );
+        let (with_git, _) = spawns(true);
+        let before = crate::util::thread_git_spawn_count();
+        drop(git_facts(Err("no base".to_string()), wt.path()));
+        let measured = crate::util::thread_git_spawn_count() - before;
+        assert_eq!(
+            measured, 2,
+            "measured facts run the status and upstream probes"
+        );
+        assert_eq!(
+            with_git,
+            without_git + measured,
+            "reading git ran {with_git} commands; expected one probe plus the facts"
+        );
+        assert_eq!(
+            with_git, 3,
+            "one failed base probe plus two measured git facts"
+        );
     }
 
     #[test]

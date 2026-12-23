@@ -1553,6 +1553,8 @@ fn git_cmd_inner(
     // standard `Command` API directly (`output`, `status`, or `spawn`). Count
     // here so those paths share the same budget as the bounded Git runners.
     GIT_SPAWNS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    THREAD_GIT_SPAWNS.with(|count| count.set(count.get() + 1));
     crate::git_spawn_stats::record_at(args, caller);
     let mut c = Command::new(git_program());
     c.arg("-C").arg(dir);
@@ -2736,6 +2738,19 @@ pub fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
 }
 
 static GIT_SPAWNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static THREAD_GIT_SPAWNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of Git launches requested on the current thread. Test-only, so a
+/// regression can count its own probes without interference from parallel
+/// tests sharing the process-global counter.
+#[cfg(test)]
+pub(crate) fn thread_git_spawn_count() -> u64 {
+    THREAD_GIT_SPAWNS.with(|count| count.get())
+}
 
 /// Number of Git launches requested through core's shared command entry point.
 ///

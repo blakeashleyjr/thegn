@@ -174,9 +174,15 @@ impl std::error::Error for WireError {}
 
 /// Streaming frame decoder: feed arbitrary byte chunks (split at any boundary)
 /// and drain whole [`Wire`] frames. Holds the partial trailing frame between calls.
+///
+/// Consumed frames advance a read offset instead of shifting the buffer, so
+/// draining many small frames from one large push stays linear; the consumed
+/// prefix is dropped once, on the next [`push`](Self::push).
 #[derive(Debug, Default)]
 pub struct WireDecoder {
     buf: Vec<u8>,
+    /// Start of the first unconsumed byte in `buf`.
+    start: usize,
 }
 
 impl WireDecoder {
@@ -186,25 +192,34 @@ impl WireDecoder {
 
     /// Append freshly-read bytes. Pair with [`next_frame`](Self::next_frame).
     pub fn push(&mut self, bytes: &[u8]) {
+        if self.start > 0 {
+            self.buf.drain(..self.start);
+            self.start = 0;
+        }
         self.buf.extend_from_slice(bytes);
     }
 
     /// Pop the next complete frame, or `Ok(None)` if more bytes are needed.
     pub fn next_frame(&mut self) -> Result<Option<Wire>, WireError> {
-        if self.buf.len() < 5 {
+        let pending = &self.buf[self.start..];
+        if pending.len() < 5 {
             return Ok(None);
         }
-        let tag = self.buf[0];
-        let len = u32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]) as usize;
+        let tag = pending[0];
+        let len = u32::from_be_bytes([pending[1], pending[2], pending[3], pending[4]]) as usize;
         if len > MAX_WIRE_PAYLOAD {
             return Err(WireError::PayloadTooLarge(len));
         }
         let total = 5 + len;
-        if self.buf.len() < total {
+        if pending.len() < total {
             return Ok(None);
         }
-        let payload = self.buf[5..total].to_vec();
-        self.buf.drain(..total);
+        let payload = pending[5..total].to_vec();
+        self.start += total;
+        if self.start == self.buf.len() {
+            self.buf.clear();
+            self.start = 0;
+        }
         let w = match tag {
             T_HELLO => Wire::Hello(
                 serde_json::from_slice(&payload).map_err(|_| WireError::BadPayload(T_HELLO))?,
@@ -315,6 +330,59 @@ mod tests {
                 Wire::Close
             ]
         );
+    }
+
+    #[test]
+    fn consuming_a_frame_does_not_shift_the_unread_bytes() {
+        // Shifting the remainder after every frame made a burst of N small
+        // frames cost O(N^2) byte moves.
+        let mut bytes = Vec::new();
+        for _ in 0..3 {
+            bytes.extend(encode(&Wire::Close).unwrap());
+        }
+        let mut d = WireDecoder::new();
+        d.push(&bytes);
+        assert_eq!(d.next_frame().unwrap(), Some(Wire::Close));
+        assert_eq!(d.buf.len(), bytes.len(), "unread bytes were moved");
+        assert_eq!(d.start, 5);
+        // The consumed prefix is released by the next push, so the buffer
+        // never holds more than the unread bytes plus one push.
+        d.push(&encode(&Wire::Exit(3)).unwrap());
+        assert_eq!(d.start, 0);
+        assert_eq!(d.buf.len(), 2 * 5 + 9);
+        assert_eq!(
+            d.drain().unwrap(),
+            vec![Wire::Close, Wire::Close, Wire::Exit(3)]
+        );
+        assert!(d.buf.is_empty() && d.start == 0);
+    }
+
+    #[test]
+    fn a_large_burst_of_small_frames_drains_every_frame() {
+        // Structural coverage of a 4 MiB burst; linear behavior comes from the
+        // offset mechanism asserted by consuming_a_frame_does_not_shift_the_unread_bytes.
+        let frame = encode(&Wire::Close).unwrap();
+        let count = (4 << 20) / frame.len();
+        let bytes = frame.repeat(count);
+        let mut d = WireDecoder::new();
+        d.push(&bytes);
+        let mut seen = 0usize;
+        while let Some(w) = d.next_frame().unwrap() {
+            assert_eq!(w, Wire::Close);
+            seen += 1;
+        }
+        assert_eq!(seen, count);
+        assert!(d.buf.is_empty() && d.start == 0);
+    }
+
+    #[test]
+    fn errors_after_partial_consumption_read_the_unread_frame() {
+        let mut bytes = encode(&Wire::Close).unwrap();
+        bytes.extend_from_slice(&[99, 0, 0, 0, 0]);
+        let mut d = WireDecoder::new();
+        d.push(&bytes);
+        assert_eq!(d.next_frame(), Ok(Some(Wire::Close)));
+        assert_eq!(d.next_frame(), Err(WireError::UnknownTag(99)));
     }
 
     #[test]
