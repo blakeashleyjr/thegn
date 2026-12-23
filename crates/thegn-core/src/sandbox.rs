@@ -1618,9 +1618,9 @@ pub enum HostnameRulesPolicy {
     Refuse,
 }
 
-/// SD-3 (THE-799, owner decision O14 still open): hostname lists warn as
-/// unenforced and the launch proceeds. Flip to `Refuse` for the audit design;
-/// one line.
+/// SD-3 (THE-799, owner decision O14): hostname lists warn as unenforced and
+/// the launch proceeds, until the WS04 egress allowlist exists. Flip to
+/// `Refuse` for the fail-closed design; one line.
 pub const HOSTNAME_RULES: HostnameRulesPolicy = HostnameRulesPolicy::WarnUnenforced;
 
 /// Whether a placement lowers `network_allow`/`network_block` to a provider
