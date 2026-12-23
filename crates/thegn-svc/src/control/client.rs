@@ -1058,7 +1058,13 @@ impl ControlClient {
                     })
                     .await?;
                 drop(snapshot_tx);
-                send_request(stream, method, path, self.token(), body, connect, max).await
+                // The Iroh listener has no Host policy; name it as the
+                // WebSocket paths do.
+                let peer = RequestPeer {
+                    host: "thegn-iroh",
+                    token: self.token(),
+                };
+                send_request(stream, method, path, peer, body, connect, max).await
             }
         }
     }
@@ -1138,13 +1144,16 @@ impl ControlClient {
                     stream,
                     "GET",
                     "/v1/me",
-                    self.token(),
+                    RequestPeer {
+                        host: "thegn-iroh",
+                        token: self.token(),
+                    },
                     None,
                     connect,
                     self.body_cap(false),
                 )
                 .await?;
-                drop(snapshot_tx.send(()));
+                let _ = snapshot_tx.send(());
                 let path = path_rx.await.ok().flatten();
                 Ok((status, value, path))
             },
@@ -3084,6 +3093,7 @@ async fn iroh_control_stream(
     tokio::sync::oneshot::Sender<()>,
     tokio::sync::oneshot::Receiver<Option<ControlPath>>,
 )> {
+    use iroh::TransportAddr;
     use iroh::endpoint::presets::Minimal;
 
     let mut dialable = 0usize;
@@ -3174,12 +3184,15 @@ async fn iroh_control_stream(
             _ = tokio::io::copy(&mut recv, &mut client_write) => {}
         }
         if snapshot_rx.await.is_ok() {
-            let paths = connection.paths();
-            let path = selected_control_path(
-                paths
-                    .iter()
-                    .map(|path| (path.is_selected(), path.remote_addr())),
-            );
+            // A path's address borrows the path, which borrows the list:
+            // copy them out before choosing.
+            let paths: Vec<_> = connection
+                .paths()
+                .iter()
+                .map(|path| (path.is_selected(), path.remote_addr().clone()))
+                .collect();
+            let path =
+                selected_control_path(paths.iter().map(|(selected, addr)| (*selected, addr)));
             let _ = path_tx.send(path);
         }
         connection.close(0u32.into(), b"request complete");
@@ -3190,7 +3203,7 @@ async fn iroh_control_stream(
 
 #[cfg(feature = "iroh")]
 fn selected_control_path<'a>(
-    paths: impl Iterator<Item = (bool, &'a iroh::TransportAddr)>,
+    mut paths: impl Iterator<Item = (bool, &'a iroh::TransportAddr)>,
 ) -> Option<ControlPath> {
     let (_, address) = paths.find(|(selected, _)| *selected)?;
     match address {
