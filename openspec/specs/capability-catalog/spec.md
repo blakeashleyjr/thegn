@@ -132,15 +132,23 @@ The host SHALL construct embedded app tabs from a static `APP_BUILDERS` registry
 `thegn api coverage` SHALL print, per surface, the counts of implemented,
 stub, excused and declared capabilities plus the list of excused pairs with
 their reasons, computed from the catalog and the surfaces' own implementation
-tables by pure `thegn-proto` catalog logic; `thegn doctor` SHALL print a one-line
-summary (cells implemented / declared, gap count). The command is local
-introspection like `thegn api list` and requires no daemon.
+tables by pure `thegn-proto` catalog logic; `thegn` doctor SHALL print a one-line
+summary (cells implemented / declared, gap count). The JSON coverage document
+SHALL also report the current counts of the `api-bypass`, `frontend-db`,
+`frontend-git`, `cli-direct-connect`, `gui-direct-io` and `gui-route-literal`
+dogfooding ratchets. The command is local introspection like `thegn api list`
+and requires no daemon.
 
 #### Scenario: The ledger reflects the tables
 
 - **WHEN** `thegn api coverage` runs
 - **THEN** each surface's counts equal what the per-surface coverage tests
   compute, and every excused pair is listed with its recorded reason
+
+#### Scenario: Dogfooding ratchets are visible
+
+- **WHEN** `thegn api coverage --json` runs
+- **THEN** it includes a count for each dogfooding ratchet
 
 ### Requirement: Proxy control operations are catalog rows
 

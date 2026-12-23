@@ -295,9 +295,10 @@ fn cmd_from(spec: &crate::agent::LaunchSpec) -> anyhow::Result<std::process::Com
     if let Some(cwd) = &spec.cwd {
         cmd.current_dir(cwd);
     }
-    for (key, value) in &spec.env {
-        cmd.env(key, value);
-    }
+    // Built from scratch: curated host infrastructure, the selected instance
+    // and the launch's own overlay; never the wake process's whole environment.
+    cmd.env_clear();
+    cmd.envs(crate::cmd::instance::clean_command_env(&spec.argv, &spec.env));
     for var in thegn_core::util::GIT_ENV_VARS {
         cmd.env_remove(var);
     }
@@ -380,6 +381,39 @@ mod tests {
             ..spec
         };
         assert!(cmd_from(&empty).is_err());
+    }
+
+    #[test]
+    fn cmd_from_builds_the_lead_environment_without_stale_instance_routing() {
+        let spec = crate::agent::LaunchSpec {
+            argv: vec!["bwrap".into(), "--".into(), "true".into()],
+            cwd: None,
+            env: vec![
+                ("THEGN_ROUTE_TOKEN".into(), "poison".into()),
+                ("THEGN_DIR".into(), "/stale".into()),
+                ("XDG_CONFIG_HOME".into(), "/stale".into()),
+                ("THEGN_SESSION_ID".into(), "lead-1".into()),
+            ],
+            secret_env_file: None,
+            backend: "bwrap".into(),
+            warnings: Vec::new(),
+            degraded: false,
+            remote: false,
+            provider_sandbox: false,
+        };
+        let cmd = cmd_from(&spec).unwrap();
+        let envs: Vec<_> = cmd.get_envs().collect();
+        for stale in ["THEGN_ROUTE_TOKEN", "THEGN_DIR", "XDG_CONFIG_HOME"] {
+            assert!(
+                !envs.iter().any(|(k, v)| *k == stale && v.is_some()),
+                "{stale} must not reach the Lead"
+            );
+        }
+        assert!(
+            envs.iter()
+                .any(|(k, v)| *k == "THEGN_SESSION_ID" && *v == Some("lead-1".as_ref())),
+            "fresh launch context survives"
+        );
     }
 
     #[test]

@@ -9,16 +9,24 @@ D wave. D1 (THE-3246) is the precursor slice.
 
 ## Phase 1 — `SessionHandle` seam (pure refactor, no behavior change)
 
-- [ ] 1.1 Add `crates/thegn-host/src/session_handle.rs`: `SessionHandle` trait
+- [x] 1.1 Add `crates/thegn-host/src/session_handle.rs`: `SessionHandle` trait
       (`split`/`close_pane`/`add_tab`/`close_tab`/`open_pane`,
       `snapshot() -> SessionModel`, `subscribe()`), plus a `LocalSession` impl wrapping today's `Session` +
-      `center.rs` mutators, behavior-identical.
-- [ ] 1.2 Route `run.rs`'s ~30 structural-mutation `Action::*` sites through the
+      `center.rs` mutators, behavior-identical. Landed by THE-111;
+      `subscribe()` is deferred to Phase 2, where a daemon subscription first
+      consumes it.
+- [x] 1.2 Route `run.rs`'s ~30 structural-mutation `Action::*` sites through the
       handle; keep focus, zoom and shown group/tab selection local; pane _bytes_
       stay on the existing `PaneEvent → emulator → dirty_panes` path (never
-      through the handle).
-- [ ] 1.3 Verify `render_plan` invariant tests unchanged; add a test that a
-      handle-routed split still yields a Full frame.
+      through the handle). Finished by THE-3246 (click focus, move pane to
+      adjacent tab, new tab, promote pin); the remaining free helpers that take
+      `&mut Session` are pinned in `test/session-structural-ratchet.txt`.
+- [x] 1.3 Verify `render_plan` invariant tests unchanged; add a test that a
+      handle-routed split still yields a Full frame
+      (`session_handle::tests::handle_routed_split_plans_a_full_frame`).
+- [x] 1.5 Add a shrink-only per-file count ratchet on direct structural session
+      mutation outside the handle
+      (`session_structural_ratchet_tests.rs`, `test/session-structural-ratchet.txt`).
 - [x] 1.4 Route TUI split dispatch and stack-member focus through typed
       host-local `SessionOp` variants. The focus variant remains local and is
       never sent through `session.apply`. This is a narrow migration seam; the `SessionHandle` extraction and GUI/daemon adapters
