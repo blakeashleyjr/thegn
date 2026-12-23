@@ -10,6 +10,13 @@ use crate::util;
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params, params_from_iter};
 
+/// SQL predicate matching a pending approval request row
+/// (`agent_attention` whose source ref starts with
+/// [`crate::approval_request::SOURCE_PREFIX`]). Bulk clears exclude it so a
+/// "mark all read" can never drop a gate decision (THE-4040). A test pins the
+/// literal to `SOURCE_PREFIX`.
+const PENDING_APPROVAL_ROW: &str = "(kind='agent_attention' AND issue_id LIKE 'approval:%')";
+
 /// Admission refused because the dispatch roster already contains its maximum
 /// number of active rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -480,7 +487,9 @@ impl NotificationStore for Db {
 
     fn mark_kind_read_for_worktree(&self, kind: &str, worktree_path: &str) -> Result<usize> {
         Ok(self.conn().execute(
-            "UPDATE notifications SET read=1 WHERE kind=?1 AND worktree_path=?2 AND read=0 AND NOT (kind='agent_attention' AND issue_id LIKE 'approval:%')",
+            &format!(
+                "UPDATE notifications SET read=1 WHERE kind=?1 AND worktree_path=?2 AND read=0 AND NOT {PENDING_APPROVAL_ROW}"
+            ),
             params![kind, worktree_path],
         )?)
     }
@@ -497,7 +506,9 @@ impl NotificationStore for Db {
     /// `approvals.resolve`/`answer` retire it (THE-4040).
     fn mark_all_notifications_read(&self) -> Result<()> {
         self.conn().execute(
-            "UPDATE notifications SET read=1 WHERE read IS NOT 1 AND NOT (kind='agent_attention' AND issue_id LIKE 'approval:%')",
+            &format!(
+                "UPDATE notifications SET read=1 WHERE read IS NOT 1 AND NOT {PENDING_APPROVAL_ROW}"
+            ),
             [],
         )?;
         Ok(())
@@ -535,7 +546,7 @@ impl NotificationStore for Db {
             .join(",");
         arms.push(format!("worktree_path NOT IN ({ph})"));
         let sql = format!(
-            "UPDATE notifications SET read=1 WHERE read IS NOT 1 AND NOT (kind='agent_attention' AND issue_id LIKE 'approval:%') AND ({})",
+            "UPDATE notifications SET read=1 WHERE read IS NOT 1 AND NOT {PENDING_APPROVAL_ROW} AND ({})",
             arms.join("\n    OR ")
         );
         let binds = repo_paths.iter().chain(all_known.iter());
@@ -546,7 +557,9 @@ impl NotificationStore for Db {
 
     fn mark_notifications_read_for_worktree(&self, worktree_path: &str) -> Result<()> {
         self.conn().execute(
-            "UPDATE notifications SET read=1 WHERE worktree_path=?1 AND read IS NOT 1 AND NOT (kind='agent_attention' AND issue_id LIKE 'approval:%')",
+            &format!(
+                "UPDATE notifications SET read=1 WHERE worktree_path=?1 AND read IS NOT 1 AND NOT {PENDING_APPROVAL_ROW}"
+            ),
             params![worktree_path],
         )?;
         Ok(())
@@ -582,9 +595,14 @@ impl NotificationStore for Db {
             .execute("DELETE FROM notifications WHERE id=?1", params![id])?)
     }
 
+    /// Delete every notification except unread pending approval requests, which
+    /// survive (only resolving or granting the approval retires them). Returns
+    /// the number of rows deleted.
     fn delete_all_notifications(&self) -> Result<usize> {
         Ok(self.conn().execute(
-            "DELETE FROM notifications WHERE NOT (kind='agent_attention' AND issue_id LIKE 'approval:%' AND read IS NOT 1)",
+            &format!(
+                "DELETE FROM notifications WHERE NOT ({PENDING_APPROVAL_ROW} AND read IS NOT 1)"
+            ),
             [],
         )?)
     }
@@ -1965,6 +1983,48 @@ mod tests {
     }
 
     #[test]
+    fn pending_approval_predicate_matches_the_request_prefix() {
+        assert!(
+            PENDING_APPROVAL_ROW.contains(&format!(
+                "'{}%'",
+                crate::approval_request::SOURCE_PREFIX
+            ))
+        );
+    }
+
+    #[test]
+    fn granting_an_approval_retires_its_request_row_only() {
+        let db = Db::open_memory().unwrap();
+        let sha = "a".repeat(40);
+        let other = "b".repeat(40);
+        let mine = format!("approval:linear:THE-1:land@{sha}");
+        let theirs = format!("approval:linear:THE-1:land@{other}");
+        db.put_notification("agent_attention", &mine, "approve?", "/wt/a")
+            .unwrap();
+        db.put_notification("agent_attention", &theirs, "approve?", "/wt/a")
+            .unwrap();
+        // An abbreviated, upper-case sha still names the first request.
+        db.grant_approval(&crate::pipeline_approval::Approval {
+            issue_id: "linear:THE-1".into(),
+            stage: "land".into(),
+            commit_sha: "AAAAAAAA".into(),
+            approver: "me".into(),
+            note: None,
+            granted_at_ms: 1,
+            expires_at_ms: None,
+            revoked_at_ms: None,
+        })
+        .unwrap();
+        let unread: Vec<String> = db
+            .get_unread_notifications()
+            .unwrap()
+            .into_iter()
+            .map(|n| n.source_ref)
+            .collect();
+        assert_eq!(unread, vec![theirs]);
+    }
+
+    #[test]
     fn bulk_clears_leave_a_pending_approval_unread() {
         let db = Db::open_memory().unwrap();
         let sha = "a".repeat(40);
@@ -1991,6 +2051,10 @@ mod tests {
         db.mark_notifications_read_scoped(&[], &[]).unwrap();
         assert_eq!(pending(&db), 1);
         db.mark_notifications_read_scoped(&["/wt/a".to_string()], &["/wt/a".to_string()])
+            .unwrap();
+        assert_eq!(pending(&db), 1);
+        // Non-empty `all_known` that excludes `/wt/a`: exercises the NOT IN arm.
+        db.mark_notifications_read_scoped(&[], &["/wt/other".to_string()])
             .unwrap();
         assert_eq!(pending(&db), 1);
         db.delete_all_notifications().unwrap();
