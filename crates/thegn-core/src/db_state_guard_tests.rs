@@ -63,6 +63,20 @@ fn read_only_open_does_not_trigger_the_write_guard() {
 }
 
 #[test]
+fn open_existing_write_at_refuses_test_write_under_real_state() {
+    let isolated = isolated_state();
+    let state = isolated.state_home();
+    let path = state.join("thegn/probe.db");
+    let outcome = std::panic::catch_unwind(|| Db::open_existing_write_at(&path));
+
+    assert_guard_panic(outcome, &path);
+    assert!(
+        !state.join("thegn").exists(),
+        "the guard must run before touching the state directory"
+    );
+}
+
+#[test]
 fn open_at_allows_a_distinct_path() {
     let isolated = isolated_state();
     let path = isolated.root().join("elsewhere/x.db");

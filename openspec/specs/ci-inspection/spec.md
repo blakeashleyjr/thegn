@@ -245,7 +245,10 @@ it MUST resolve run detail before the cache lookup; failed or incomplete
 identity resolution is a cache miss, and the detail and log fetch MUST use the
 same provider and context snapshot. A cache miss for an in-flight or uncached
 job MAY fall through to a live provider fetch on the TUI/CLI paths; retention
-MUST evict oldest-run logs per worktree so the table stays bounded.
+MUST evict oldest-run logs per worktree so the table stays bounded. Completed
+ingestion state SHALL be scoped to the worktree's provider context and
+invalidated when a context switch purges its cached logs, so one provider
+context never suppresses ingestion for another or for an unknown context.
 
 #### Scenario: A run fails and its log is cached once
 
@@ -266,6 +269,13 @@ MUST evict oldest-run logs per worktree so the table stays bounded.
 - **WHEN** logs for more than `log_cache_runs` failed runs of one worktree
   have been cached
 - **THEN** the oldest runs' log rows are evicted on write
+
+#### Scenario: A provider-context switch reopens completed ingestion
+
+- **WHEN** a failed run's logs were fully ingested under one provider context
+  and a later run-cache write for a different context purges those logs
+- **THEN** a subsequent refresh fetches and caches the failing job logs under
+  the new context, including when the context later switches back
 
 ### Requirement: CI detail log drills report bounded results honestly
 
@@ -401,6 +411,20 @@ indication that lines were redacted and/or the tail truncated.
 - **THEN** it does so via the redaction chokepoint (pinned by a test that no
   other writer exists)
 
+#### Scenario: An escaped quote does not end a quoted credential
+
+- **WHEN** a fetched log contains a quoted credential assignment whose value
+  includes a backslash-escaped quote delimiter
+- **THEN** batch and streaming redaction mask the value through the unescaped
+  closing quote, leaving no suffix in cached or served text
+
+#### Scenario: Quoted credential state spans successive assignments on one line
+
+- **WHEN** a streamed line closes one quoted credential assignment and opens
+  another that continues on the next line
+- **THEN** the continuation is redacted before tail eviction, so evicting the
+  opening line cannot expose the continuation in the retained log or cache
+
 ### Requirement: Terminal-facing provider text uses the shared sanitizer
 
 CI run names, branch names, titles, errors, job names, and detail metadata SHALL
@@ -494,7 +518,13 @@ updates a single notification for the candidate and spends nothing, except
 that a duplicate claim exits silently and a cached-context mismatch leaves an
 existing candidate notification unchanged. Candidate identity includes the
 worktree, run, job, head SHA, provider attempt when known, and known provider
-context. Each admitted run spends exactly one attempt of the row's budget
+context. A worktree whose recorded location cannot be read or whose non-local
+descriptor is unrecognised MUST hold the handoff, automatic or human-authorized,
+before any provider resolution, claim or agent dispatch, and MUST NOT be
+treated as local. The fix action MUST be offered only
+by a `pr_queue_needs_human` notification whose message ends with the
+evidence-ready wording, so a hold that embeds a provider-chosen job name never
+offers it. Each admitted run spends exactly one attempt of the row's budget
 (shared with the PR queue's own agent runs) under the row's PR-agent lease, and
 a candidate with the same identity is never dispatched twice. The prompt
 excerpt MUST come from the redacted cache, never a fresh fetch, and the shell

@@ -188,12 +188,13 @@ pub fn measure_tree(path: &Path) -> DiskUsage {
 /// once the owner is provably gone. A bare lane without it stays `unknown`.
 pub const LANE_OWNER_FILE: &str = ".thegn-lane-owner";
 
-/// Largest owner marker accepted or published, including the trailing newline.
-///
-/// Covers the longest supported platform path even when JSON escaping expands
-/// its characters to six bytes each (up to 32K UTF-16 units on Windows or
-/// `PATH_MAX` bytes on Unix), plus the fixed fields and pretty-print layout.
-const MAX_LANE_OWNER_BYTES: u64 = 256 * 1024;
+/// Largest owner marker [`read_lane_owner`] accepts and [`write_lane_owner`]
+/// publishes. A genuine marker is one absolute path written twice plus two
+/// timestamps. A 32,767 UTF-16 unit Windows path can expand to six bytes per
+/// unit when JSON-escaped, so two copies plus framing fit under this bound.
+/// The writer enforces the same limit, so it cannot publish a marker the reader
+/// refuses.
+const MAX_LANE_OWNER_BYTES: u64 = 512 * 1024;
 
 /// Who created a bare build lane, and when it was last used.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -213,7 +214,7 @@ pub struct LaneOwner {
 /// `Ok(None)` means there is no marker. `Err` means one is present but cannot
 /// be read as a regular file or parsed, which callers must treat as no proof.
 pub fn read_lane_owner(lane: &Path) -> Result<Option<LaneOwner>, String> {
-    read_lane_owner_checked(lane, || {})
+    read_lane_owner_checked(lane, || {}, || {})
 }
 
 #[cfg(test)]
@@ -221,19 +222,37 @@ fn read_lane_owner_with_hook(
     lane: &Path,
     after_open: impl FnOnce(),
 ) -> Result<Option<LaneOwner>, String> {
-    read_lane_owner_checked(lane, after_open)
+    read_lane_owner_checked(lane, || {}, after_open)
+}
+
+#[cfg(test)]
+fn read_lane_owner_with_metadata_hook(
+    lane: &Path,
+    after_metadata_check: impl FnOnce(),
+) -> Result<Option<LaneOwner>, String> {
+    read_lane_owner_checked(lane, after_metadata_check, || {})
 }
 
 fn read_lane_owner_checked(
     lane: &Path,
+    after_metadata_check: impl FnOnce(),
     after_open: impl FnOnce(),
 ) -> Result<Option<LaneOwner>, String> {
     let path = lane.join(LANE_OWNER_FILE);
-    let file = match crate::fsperm::open_regular_file_nofollow(&path) {
-        Ok(file) => file,
+    match std::fs::symlink_metadata(&path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(format!("{}: {err}", path.display())),
-    };
+        Ok(meta) if !meta.is_file() => {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
+        Ok(_) => {}
+    }
+    // The marker is untrusted input: a lane inside a checkout is writable by
+    // that checkout's sandbox. Open no-follow and read only the checked file
+    // descriptor, so a path swap cannot redirect the bytes we parse.
+    after_metadata_check();
+    let file = crate::fsperm::open_regular_file_nofollow(&path)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
     after_open();
     let mut bytes = Vec::new();
     file.take(MAX_LANE_OWNER_BYTES + 1)
@@ -241,7 +260,7 @@ fn read_lane_owner_checked(
         .map_err(|err| format!("{}: {err}", path.display()))?;
     if bytes.len() as u64 > MAX_LANE_OWNER_BYTES {
         return Err(format!(
-            "{} exceeds the {MAX_LANE_OWNER_BYTES}-byte limit",
+            "{} exceeds the {MAX_LANE_OWNER_BYTES}-byte owner marker limit",
             path.display()
         ));
     }
@@ -263,7 +282,7 @@ pub fn write_lane_owner(lane: &Path, owner: &LaneOwner) -> std::io::Result<()> {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(
-                "lane owner marker is {} bytes, exceeding the {MAX_LANE_OWNER_BYTES}-byte limit",
+                "lane owner marker exceeds the {MAX_LANE_OWNER_BYTES}-byte limit ({} bytes)",
                 body.len()
             ),
         ));
@@ -453,6 +472,128 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn lane_owner_marker_read_is_bounded_and_round_trips() {
+        // An in-checkout lane is writable by the checkout's sandbox, so the
+        // marker is untrusted input to the host's pane-launch path.
+        let dir = temp_dir("lane-owner");
+        assert_eq!(read_lane_owner(&dir), Ok(None));
+        let owner = LaneOwner {
+            creator_path: "/work/repo".into(),
+            worktree_id: "/work/repo".into(),
+            created_at: 1,
+            last_used_at: 2,
+        };
+        write_lane_owner(&dir, &owner).unwrap();
+        assert_eq!(read_lane_owner(&dir), Ok(Some(owner)));
+
+        // An oversized (here sparse) marker is refused, not read into memory.
+        let marker = dir.join(LANE_OWNER_FILE);
+        let file = std::fs::File::create(&marker).unwrap();
+        file.set_len(MAX_LANE_OWNER_BYTES + 1).unwrap();
+        drop(file);
+        let error = read_lane_owner(&dir).unwrap_err();
+        assert!(error.contains("owner marker limit"), "{error}");
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An owner whose pretty JSON plus the trailing newline is exactly
+    /// `MAX_LANE_OWNER_BYTES`. Adding `a` characters to `creator_path` grows
+    /// the serialized form by one byte each, so the length is exact rather than
+    /// depending on the JSON layout.
+    fn owner_at_marker_limit() -> LaneOwner {
+        let target = MAX_LANE_OWNER_BYTES as usize;
+        let empty = LaneOwner {
+            creator_path: String::new(),
+            worktree_id: String::new(),
+            created_at: 1,
+            last_used_at: 2,
+        };
+        let base = serde_json::to_string_pretty(&empty).unwrap().len() + 1;
+        assert!(target > base);
+        LaneOwner {
+            creator_path: "a".repeat(target - base),
+            ..empty
+        }
+    }
+
+    #[test]
+    fn lane_owner_marker_limit_is_the_same_for_reading_and_writing() {
+        let dir = temp_dir("lane-owner-limit");
+        let marker = dir.join(LANE_OWNER_FILE);
+        let at_limit = owner_at_marker_limit();
+
+        write_lane_owner(&dir, &at_limit).unwrap();
+        assert_eq!(
+            std::fs::metadata(&marker).unwrap().len(),
+            MAX_LANE_OWNER_BYTES
+        );
+        assert_eq!(read_lane_owner(&dir), Ok(Some(at_limit.clone())));
+
+        // One more serialized byte is refused before publication, and the
+        // marker already there survives untouched.
+        let over_limit = LaneOwner {
+            creator_path: format!("{}a", at_limit.creator_path),
+            ..at_limit.clone()
+        };
+        let error = write_lane_owner(&dir, &over_limit).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            error.to_string().contains("owner marker exceeds"),
+            "{error}"
+        );
+        assert_eq!(read_lane_owner(&dir), Ok(Some(at_limit.clone())));
+
+        // The reader refuses the same boundary when the over-limit bytes are
+        // valid JSON rather than the sparse file the test above plants.
+        let mut over = serde_json::to_string(&at_limit).unwrap();
+        assert!(over.len() < MAX_LANE_OWNER_BYTES as usize + 1);
+        over.push_str(&" ".repeat(MAX_LANE_OWNER_BYTES as usize + 1 - over.len()));
+        std::fs::write(&marker, over).unwrap();
+        let error = read_lane_owner(&dir).unwrap_err();
+        assert!(error.contains("owner marker limit"), "{error}");
+
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lane_owner_marker_swapped_for_a_symlink_after_the_regular_file_check_is_refused() {
+        let dir = temp_dir("lane-owner-swap");
+        let owner = LaneOwner {
+            creator_path: "/work/repo".into(),
+            worktree_id: "/work/repo".into(),
+            created_at: 1,
+            last_used_at: 2,
+        };
+        let marker = dir.join(LANE_OWNER_FILE);
+        write_lane_owner(&dir, &owner).unwrap();
+        let decoy = dir.join("decoy.json");
+        std::fs::write(&decoy, std::fs::read(&marker).unwrap()).unwrap();
+
+        let probe = dir.join("probe-link");
+        if crate::fsperm::create_symlink(&decoy, &probe, false).is_err() {
+            // No unprivileged symlinks on this platform; fsperm's own tests
+            // cover the helper's no-follow rejection.
+            // best-effort: test cleanup: scratch removal must never fail the test
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        std::fs::remove_file(&probe).unwrap();
+
+        let result = read_lane_owner_with_metadata_hook(&dir, || {
+            // The regular-file check has passed; replace the marker with a
+            // symlink to valid owner JSON before the no-follow open.
+            std::fs::remove_file(&marker).unwrap();
+            crate::fsperm::create_symlink(&decoy, &marker, false).unwrap();
+        });
+        assert!(result.is_err(), "{result:?}");
+
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

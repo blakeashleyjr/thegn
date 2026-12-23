@@ -49,6 +49,14 @@ thread_local! {
 static DEFAULT_NET_ICON: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| thegn_core::config::StatsConfig::default().net_icon);
 
+#[cfg(test)]
+thread_local! {
+    /// Per-thread counts of the two layout passes a frame must run only once:
+    /// tab-chip layouts and statusbar right-cluster builds.
+    static TAB_CHIP_LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STATUSBAR_ITEM_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn resolve_slots(p: &theme::Palette) -> [ColorAttribute; S::COUNT] {
     S::ALL.map(|s| theme_color(slot_rgb(p, s)))
 }
@@ -217,7 +225,7 @@ pub fn draw_text_bold(
         termwiz::cell::Intensity::Bold,
     )));
     let safe_text = crate::chrome_text::chrome_safe_text(text);
-    let clipped: String = crate::seg::take_cols(&safe_text, max_cols).to_string();
+    let clipped: String = crate::chrome_text::take_painted_cols(&safe_text, max_cols).to_string();
     surface.add_change(Change::Text(clipped));
     surface.add_change(Change::Attribute(AttributeChange::Intensity(
         termwiz::cell::Intensity::Normal,
@@ -242,7 +250,7 @@ pub fn draw_text(
     surface.add_change(Change::Attribute(AttributeChange::Foreground(fg)));
     surface.add_change(Change::Attribute(AttributeChange::Background(bg)));
     let safe_text = crate::chrome_text::chrome_safe_text(text);
-    let clipped: String = crate::seg::take_cols(&safe_text, max_cols).to_string();
+    let clipped: String = crate::chrome_text::take_painted_cols(&safe_text, max_cols).to_string();
     surface.add_change(Change::Text(clipped));
 }
 
@@ -1119,6 +1127,8 @@ struct TabStripChip {
 /// Lay out tab chips within `available` cells. Display strings and widths are
 /// kept together so painting and pointer geometry use identical cell math.
 fn layout_tab_chips(titles: &[String], active: usize, available: usize) -> Vec<TabStripChip> {
+    #[cfg(test)]
+    TAB_CHIP_LAYOUTS.with(|n| n.set(n.get() + 1));
     if titles.is_empty() || available == 0 {
         return Vec::new();
     }
@@ -1480,11 +1490,11 @@ fn strip_chip_layout(model: &FrameModel, strip: Rect) -> Vec<TabStripChip> {
         && let Some((ws, leaf)) = worktree_parts(model)
     {
         if !ws.is_empty() {
-            x += UnicodeWidthStr::width(ws.as_str()) + 3; // "WS ▸ "
+            x += crate::chrome_text::painted_cells(ws.as_str()) + 3; // "WS ▸ "
         }
-        x += UnicodeWidthStr::width(leaf.as_str()); // "leaf"
+        x += crate::chrome_text::painted_cells(leaf.as_str()); // "leaf"
         if let Some(badge) = issue_badge(model) {
-            x += UnicodeWidthStr::width(badge.as_str());
+            x += crate::chrome_text::painted_cells(badge.as_str());
         }
         x += 2; // gap
     }
@@ -1507,32 +1517,42 @@ fn worktree_label_fits_tab_reservation(model: &FrameModel, strip: Rect, end: usi
     let mut label_width = if ws.is_empty() {
         0
     } else {
-        UnicodeWidthStr::width(ws.as_str()) + 3
+        crate::chrome_text::painted_cells(ws.as_str()) + 3
     };
-    label_width += UnicodeWidthStr::width(leaf.as_str()) + 2;
+    label_width += crate::chrome_text::painted_cells(leaf.as_str()) + 2;
     if let Some(badge) = issue_badge(model) {
-        label_width += UnicodeWidthStr::width(badge.as_str());
+        label_width += crate::chrome_text::painted_cells(badge.as_str());
     }
     let available = end.saturating_sub(strip.x + 1);
     label_width.saturating_add(3) <= available
 }
 
 fn build_tab_chip_row(model: &FrameModel, strip: Rect) -> crate::element::ChipRow {
+    tab_chip_row(model, strip, &strip_chip_layout(model, strip))
+}
+
+/// The chip row for an already computed `strip_chip_layout`, so the painter
+/// lays the strip out once per frame instead of once for the origin and again
+/// for the row.
+fn tab_chip_row(
+    model: &FrameModel,
+    strip: Rect,
+    chips: &[TabStripChip],
+) -> crate::element::ChipRow {
     use crate::element::{ChipRow, ElementAction};
     use crate::seg::{Tok, seg};
 
-    let chips = strip_chip_layout(model, strip);
     let start = chips.first().map(|chip| chip.x).unwrap_or_else(|| {
         let mut x = strip.x + 1;
         if worktree_label_fits_tab_reservation(model, strip, strip_chip_end(model, strip))
             && let Some((ws, leaf)) = worktree_parts(model)
         {
             if !ws.is_empty() {
-                x += UnicodeWidthStr::width(ws.as_str()) + 3;
+                x += crate::chrome_text::painted_cells(ws.as_str()) + 3;
             }
-            x += UnicodeWidthStr::width(leaf.as_str());
+            x += crate::chrome_text::painted_cells(leaf.as_str());
             if let Some(badge) = issue_badge(model) {
-                x += UnicodeWidthStr::width(badge.as_str());
+                x += crate::chrome_text::painted_cells(badge.as_str());
             }
             x += 2;
         }
@@ -2153,7 +2173,7 @@ fn draw_center_tabs(surface: &mut Surface, strip: Rect, model: &FrameModel) {
                 bg,
                 chips_end.saturating_sub(x),
             );
-            x += UnicodeWidthStr::width(ws.as_str());
+            x += crate::chrome_text::painted_cells(ws.as_str());
             draw_text(
                 surface,
                 x,
@@ -2174,12 +2194,12 @@ fn draw_center_tabs(surface: &mut Surface, strip: Rect, model: &FrameModel) {
             bg,
             chips_end.saturating_sub(x),
         );
-        x += UnicodeWidthStr::width(leaf.as_str());
+        x += crate::chrome_text::painted_cells(leaf.as_str());
         // Issue badge: the first linked issue's number next to the active
         // worktree name. `strip_chip_layout` reserves these cells.
         if let Some(badge) = issue_badge(model) {
             let avail = chips_end.saturating_sub(x);
-            if avail >= UnicodeWidthStr::width(badge.as_str()) {
+            if avail >= crate::chrome_text::painted_cells(badge.as_str()) {
                 draw_text(surface, x, strip.y, &badge, col(S::Accent), bg, avail);
             }
         }
@@ -2188,14 +2208,17 @@ fn draw_center_tabs(surface: &mut Surface, strip: Rect, model: &FrameModel) {
     // The chips render as padded pills: the active tab in the focus color on
     // a raised focus tint, inactive tabs quiet on a raised surface — easy to
     // scan, clearly grouped, clearly clickable.
-    if let Some(first) = strip_chip_layout(model, strip).first() {
-        let row = build_tab_chip_row(model, strip);
+    // `chips_end` is `strip_chip_end`: the env cluster's left edge, or the pin
+    // strip's start when there is no cluster.
+    let chips = strip_chip_layout(model, strip);
+    if let Some(first) = chips.first() {
+        let (line, _hits) = tab_chip_row(model, strip, &chips).into_parts();
         crate::seg::draw_line(
             surface,
             first.x,
             strip.y,
-            strip_chip_end(model, strip).saturating_sub(first.x),
-            &row.line(),
+            chips_end.saturating_sub(first.x),
+            &line,
             crate::seg::Tok::Slot(S::Bg1),
         );
     }
@@ -2797,6 +2820,8 @@ pub fn bottombar_widget(id: &str, model: &FrameModel) -> Option<MastheadWidget> 
 /// [`statusbar_item_spans`] (mouse + popup anchoring), so they can never drift.
 pub fn statusbar_items(model: &FrameModel) -> Vec<(BarItemId, Vec<crate::seg::Seg>)> {
     use crate::seg::{Seg, Tok, seg};
+    #[cfg(test)]
+    STATUSBAR_ITEM_BUILDS.with(|n| n.set(n.get() + 1));
     let mut items: Vec<(BarItemId, Vec<Seg>)> = Vec::new();
 
     // Config widgets (PR / tests / LOC / disk / transient status). `mq` is a
@@ -3117,13 +3142,23 @@ pub fn statusbar_items_fitted(
     crate::statusbar_fit::fit(statusbar_items(model), avail)
 }
 
+/// Whether [`draw_statusbar`] paints a persistent banner (state-DB schema
+/// refusal or a degraded configuration) in place of both item clusters. The
+/// hit-test span builders consult it so nothing unpainted stays clickable.
+pub(crate) fn statusbar_banner_shown(model: &FrameModel) -> bool {
+    model.state_db.schema_refused() || model.config_banner.is_some()
+}
+
 /// The statusbar right-cluster items' absolute `(id, Rect)` spans for the given
 /// statusbar rect — mouse hit-testing and detail-popup anchoring. Mirrors
 /// [`draw_statusbar`]'s right-alignment (the cluster hugs the right edge), so a
 /// hit/anchor lands exactly where the item is painted.
+///
+/// Empty while a persistent banner owns the bar: the items are not painted
+/// then, so a click on the banner text must not resolve to one of them.
 pub fn statusbar_item_spans(model: &FrameModel, rect: Rect) -> Vec<(BarItemId, Rect)> {
     use crate::seg::seg_width;
-    if rect.rows == 0 || rect.cols == 0 {
+    if rect.rows == 0 || rect.cols == 0 || statusbar_banner_shown(model) {
         return Vec::new();
     }
     let items = statusbar_items_fitted(model, rect.cols);
@@ -3157,8 +3192,12 @@ pub fn statusbar_item_spans(model: &FrameModel, rect: Rect) -> Vec<(BarItemId, R
 pub fn statusbar_left_budget(model: &FrameModel, rect: Rect) -> usize {
     use crate::seg::seg_width;
     let (r, _) = statusbar_right_layout(&statusbar_items_fitted(model, rect.cols), None);
-    let rl = seg_width(&r);
-    rect.cols.saturating_sub(rl + usize::from(rl > 0))
+    left_budget_for_right_width(rect.cols, seg_width(&r))
+}
+
+/// The left budget for a right cluster already laid out to `right_w` cells.
+fn left_budget_for_right_width(cols: usize, right_w: usize) -> usize {
+    cols.saturating_sub(right_w + usize::from(right_w > 0))
 }
 
 /// The bottom widget bar: the `?` help chip + mode chip + `[bars] bottom_left`
@@ -3225,12 +3264,16 @@ pub fn draw_statusbar(surface: &mut Surface, rect: Rect, model: &FrameModel) {
     // Cells the left cluster gets once the right wins its space — mirrors
     // `Line::split`'s math so keyhints can be trimmed at whole-binding
     // boundaries here instead of being cut mid-chord by the generic ellipsis.
-    let (l, _spans) = crate::statusbar_left::left_layout(model, statusbar_left_budget(model, rect));
+    // Derived from the cluster just laid out (the selection highlight recolors
+    // without changing width) rather than `statusbar_left_budget`, which would
+    // rebuild and refit every item a second time on each frame.
+    let right_w = crate::seg::seg_width(&r);
+    let (l, _spans) =
+        crate::statusbar_left::left_layout(model, left_budget_for_right_width(rect.cols, right_w));
 
     // Plugin segments render into the free gap between the two clusters, so
     // remember the cluster widths before `Line::split` consumes the segs.
     let left_w = crate::seg::seg_width(&l);
-    let right_w = crate::seg::seg_width(&r);
 
     draw_line(
         surface,
@@ -3507,6 +3550,54 @@ fn draw_panel_hints(surface: &mut Surface, rect: Rect, title: &str, pairs: &[(St
     }
 }
 
+/// Whether [`draw_panel`] painted the accordion frame (and the Lead footer)
+/// rather than the cold-switch skeleton or a panel error. The hit tests below
+/// resolve against that frame, so they must miss while it is not on screen.
+pub(crate) fn panel_frame_painted(model: &FrameModel) -> bool {
+    !model.panel_pending && model.panel_error.is_none()
+}
+
+/// What a wheel event over the panel should do, resolved from the painted
+/// frame. The event loop dispatches each variant: `Consume` swallows the
+/// gesture while the frame shows the skeleton or an error, `Preview` scrolls
+/// the open inline file preview, `Git` applies the git-family column route,
+/// and `Legacy` falls through to section/row scrolling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PanelWheelRoute {
+    Consume,
+    Preview,
+    Git(crate::panel::gitui::GitWheel),
+    Legacy,
+}
+
+/// Resolve a wheel event over the panel at `(x, y)`. The frame-painted guard
+/// comes first so a hidden frame swallows the wheel instead of letting a
+/// missing column fall through to legacy section scrolling.
+pub(crate) fn panel_wheel_route(
+    model: &FrameModel,
+    ui: &crate::panel::PanelUi,
+    rect: Rect,
+    x: usize,
+    y: usize,
+) -> PanelWheelRoute {
+    if !panel_frame_painted(model) {
+        return PanelWheelRoute::Consume;
+    }
+    if ui.open == crate::panel::Section::Files && ui.file_preview.is_some() {
+        return PanelWheelRoute::Preview;
+    }
+    if ui.open.is_git_family() {
+        let col = panel_column_at(model, ui, rect, x, y);
+        let body = panel_body_rect(model, rect);
+        let has_detail_scroll = crate::panel::sections::scroll_extent(
+            ui.open, model, ui, body.cols, body.rows,
+        )
+        .is_some_and(|ext| !ext.owns_nav);
+        return PanelWheelRoute::Git(ui.git.wheel_route(col, has_detail_scroll));
+    }
+    PanelWheelRoute::Legacy
+}
+
 /// The `(absolute row y, hit)` targets of the rendered panel — the exact
 /// `build_panel` pass the renderer painted, so a click resolves against what
 /// is actually on screen. Pure; the mouse path calls it on demand.
@@ -3536,6 +3627,9 @@ pub fn panel_hit_at(
     x: usize,
     y: usize,
 ) -> Option<crate::panel::PanelHit> {
+    if !panel_frame_painted(model) {
+        return None;
+    }
     let foot = lead_foot(model, rect);
     let body = panel_body(rect, &foot);
     let row = y.checked_sub(rect.y)?;
@@ -3571,6 +3665,9 @@ pub fn panel_column_at(
     x: usize,
     y: usize,
 ) -> Option<crate::panel::frame::PanelColumn> {
+    if !panel_frame_painted(model) {
+        return None;
+    }
     let foot = lead_foot(model, rect);
     let body = panel_body(rect, &foot);
     let frame =
@@ -3598,6 +3695,9 @@ pub fn panel_drill_drag_hit(
     x: usize,
     y: usize,
 ) -> Option<(usize, crate::panel::gitui::DragOverflow)> {
+    if !panel_frame_painted(model) {
+        return None;
+    }
     let foot = lead_foot(model, rect);
     let body = panel_body(rect, &foot);
     let frame =
@@ -3689,6 +3789,9 @@ pub fn panel_rail_hit(
     x: usize,
     y: usize,
 ) -> Option<crate::panel::Section> {
+    if !panel_frame_painted(model) {
+        return None;
+    }
     let foot = lead_foot(model, rect);
     let body = panel_body(rect, &foot);
     let frame =
@@ -3715,7 +3818,7 @@ pub fn panel_tab_hit(
     y: usize,
 ) -> Option<crate::panel::PanelTab> {
     // Tab bar is always row 0 of the panel frame.
-    if y != rect.y {
+    if y != rect.y || !panel_frame_painted(model) {
         return None;
     }
     let foot = lead_foot(model, rect);
@@ -3862,6 +3965,77 @@ pub fn draw_drawer(
     // paints the content. The drawer divider is drawn by draw_columns_frame.
 }
 
+/// Split a shell-quoted command line as emitted by `PaneCmd::display` into
+/// logical words, honoring single quotes, double quotes and backslash escapes
+/// so a credential value wrapped in quotes stays one argument for redaction.
+fn relaunch_shell_words(cmd: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = cmd.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            '\'' => {
+                in_word = true;
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        break;
+                    }
+                    word.push(c);
+                }
+            }
+            '"' => {
+                in_word = true;
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => break,
+                        '\\' => {
+                            if let Some(escaped) = chars.next() {
+                                word.push(escaped);
+                            }
+                        }
+                        other => word.push(other),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                if let Some(escaped) = chars.next() {
+                    word.push(escaped);
+                }
+            }
+            other => {
+                in_word = true;
+                word.push(other);
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    words
+}
+
+/// Redact credential-shaped arguments for the relaunch overlay only; the pane
+/// keeps the original shell-ready line so Enter still replays it unchanged.
+fn redacted_relaunch_command(cmd: &str) -> String {
+    let words = relaunch_shell_words(cmd);
+    if words.is_empty() {
+        return thegn_core::log_redact::redact_text_line(cmd);
+    }
+    let redacted: Vec<String> = thegn_core::log_redact::redact_argv(&words)
+        .into_iter()
+        .map(|word| thegn_core::log_redact::redact_text_line(&word))
+        .collect();
+    thegn_core::util::sh_join(&redacted)
+}
+
 /// Compose a multi-pane tab: lay the `center` tree out within `chrome.center`
 /// with every pane's 1-cell frame ring reserved, paint each visible pane's
 /// content (resolved via `lookup`), draw the frames (focused ring in the
@@ -3869,12 +4043,14 @@ pub fn draw_drawer(
 #[allow(clippy::too_many_arguments)]
 /// Draw the relaunch prompt for a pane along the bottom row of its content rect:
 /// `↻ <cmd> — Enter to relaunch · Esc to dismiss`. Painted over live content
-/// (a resurrected shell) or a crash husk; cleared once the user acts.
+/// (a resurrected shell) or a crash husk; cleared once the user acts. The
+/// displayed command is redacted; the stored relaunch command is not.
 fn draw_relaunch_overlay(surface: &mut Surface, content: Rect, cmd: &str) {
     if content.rows == 0 || content.cols < 4 {
         return;
     }
     let y = content.y + content.rows - 1;
+    let cmd = redacted_relaunch_command(cmd);
     let bar = format!(" \u{21bb} {cmd} \u{2014} Enter to relaunch \u{00b7} Esc to dismiss ");
     let row = Rect {
         x: content.x,

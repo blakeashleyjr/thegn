@@ -104,7 +104,7 @@ fn scrape_one(
         },
     }?;
     let samples = parse_metrics(&body);
-    Ok(filter_samples(&samples, &target.metrics, &target.labels)
+    Ok(filter_samples(samples, &target.metrics, &target.labels)
         .into_iter()
         .map(|sample| MetricSampleView {
             name: sample.name,
