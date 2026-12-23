@@ -30,6 +30,10 @@ pub(super) struct FakeApi {
     pub(super) run_stopped: Mutex<u32>,
     /// `set_network_policy` fails this many times before succeeding.
     pub(super) policy_fails: Mutex<u32>,
+    /// Pause one policy request until released by a test.
+    pub(super) policy_pause: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// Signal that a paused policy request reached its gate.
+    pub(super) policy_waiting: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// `run_detached` answers SessionStopped this many times before succeeding.
     pub(super) detached_stopped: Mutex<u32>,
     /// `interactive` answers SessionStopped this many times before succeeding.
@@ -234,6 +238,43 @@ impl Api for FakeApi {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.record(format!("policy {name}"));
+            let pause = self.policy_pause.lock().unwrap().take();
+            if let Some(pause) = pause {
+                if let Some(waiting) = self.policy_waiting.lock().unwrap().clone() {
+                    waiting.add_permits(1);
+                }
+                pause.notified().await;
+            }
+            {
+                let mut left = self.policy_fails.lock().unwrap();
+                if *left > 0 {
+                    *left -= 1;
+                    bail!("fake: policy PUT rate limited (429)");
+                }
+            }
+            self.policies
+                .lock()
+                .unwrap()
+                .insert(name.to_string(), body.clone());
+            Ok(())
+        })
+    }
+
+    fn set_session_network_policy<'a>(
+        &'a self,
+        name: &'a str,
+        session: &'a str,
+        body: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.record(format!("policy {name} session {session}"));
+            let pause = self.policy_pause.lock().unwrap().take();
+            if let Some(pause) = pause {
+                if let Some(waiting) = self.policy_waiting.lock().unwrap().clone() {
+                    waiting.add_permits(1);
+                }
+                pause.notified().await;
+            }
             {
                 let mut left = self.policy_fails.lock().unwrap();
                 if *left > 0 {
@@ -2369,7 +2410,7 @@ async fn failed_resume_policy_put_is_retried_by_the_next_session_for() {
 }
 
 #[tokio::test]
-async fn running_session_without_a_resume_issues_no_policy_put() {
+async fn running_unknown_session_gets_policy_once_then_reuses_confirmation() {
     let _state = thegn_core::testenv::IsolatedState::new();
     let ledger = tempfile::tempdir().unwrap();
     let fake = Arc::new(FakeApi::default());
@@ -2382,5 +2423,69 @@ async fn running_session_without_a_resume_issues_no_policy_put() {
         assert_eq!(p.session_for(NAME, Wake::Allow).await.unwrap(), "sess_1");
     }
     assert_eq!(fake.count("resume"), 0, "{:?}", fake.calls());
-    assert_eq!(fake.count("policy"), 0, "{:?}", fake.calls());
+    assert_eq!(fake.count("policy"), 1, "{:?}", fake.calls());
+}
+
+#[tokio::test]
+async fn changed_running_session_gets_a_new_policy_put() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    fake.gets.lock().unwrap().extend([
+        Some(view(NAME, SessionStatus::Running, Some("sess_1"))),
+        Some(view(NAME, SessionStatus::Running, Some("sess_2"))),
+    ]);
+    let p = provider(&fake, ledger.path(), 2);
+
+    assert_eq!(p.session_for(NAME, Wake::Allow).await.unwrap(), "sess_1");
+    assert_eq!(p.session_for(NAME, Wake::Allow).await.unwrap(), "sess_2");
+    assert_eq!(fake.count("policy"), 2, "{:?}", fake.calls());
+}
+
+#[tokio::test]
+async fn fresh_provider_reapplies_policy_to_an_existing_running_session() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    fake.gets
+        .lock()
+        .unwrap()
+        .push_back(Some(view(NAME, SessionStatus::Running, Some("sess_1"))));
+    *fake.policy_fails.lock().unwrap() = 1;
+    let first = provider(&fake, ledger.path(), 2);
+    assert!(first.session_for(NAME, Wake::Allow).await.is_err());
+
+    let retry = provider(&fake, ledger.path(), 2);
+    assert_eq!(retry.session_for(NAME, Wake::Allow).await.unwrap(), "sess_1");
+    assert_eq!(fake.count("policy"), 2, "{:?}", fake.calls());
+}
+
+#[tokio::test]
+async fn older_policy_success_does_not_confirm_a_replacement_session() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    fake.gets.lock().unwrap().extend([
+        Some(view(NAME, SessionStatus::Running, Some("sess_a"))),
+        Some(view(NAME, SessionStatus::Running, Some("sess_b"))),
+    ]);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let waiting = Arc::new(tokio::sync::Semaphore::new(0));
+    *fake.policy_pause.lock().unwrap() = Some(gate.clone());
+    *fake.policy_waiting.lock().unwrap() = Some(waiting.clone());
+    *fake.policy_fails.lock().unwrap() = 1;
+    let p = Arc::new(provider(&fake, ledger.path(), 2));
+
+    let first_provider = p.clone();
+    let first = tokio::spawn(async move {
+        first_provider.session_for(NAME, Wake::Allow).await
+    });
+    waiting.acquire().await.unwrap().forget();
+
+    assert!(p.session_for(NAME, Wake::Allow).await.is_err());
+    gate.notify_one();
+    assert_eq!(first.await.unwrap().unwrap(), "sess_a");
+
+    assert_eq!(p.session_for(NAME, Wake::Allow).await.unwrap(), "sess_b");
+    assert_eq!(fake.count("policy"), 3, "{:?}", fake.calls());
 }

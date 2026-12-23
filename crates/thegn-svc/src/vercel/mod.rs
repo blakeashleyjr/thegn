@@ -140,6 +140,12 @@ trait Api: Send + Sync {
         name: &'a str,
         body: &'a serde_json::Value,
     ) -> BoxFuture<'a, Result<()>>;
+    fn set_session_network_policy<'a>(
+        &'a self,
+        name: &'a str,
+        session: &'a str,
+        body: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<()>>;
     fn run_wait<'a>(
         &'a self,
         session: &'a str,
@@ -232,6 +238,16 @@ impl Api for client::VercelClient {
         body: &'a serde_json::Value,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(client::VercelClient::set_network_policy(self, name, body))
+    }
+    fn set_session_network_policy<'a>(
+        &'a self,
+        _name: &'a str,
+        session: &'a str,
+        body: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(client::VercelClient::set_session_network_policy(
+            self, session, body,
+        ))
     }
     fn run_wait<'a>(
         &'a self,
@@ -531,10 +547,9 @@ pub struct VercelProvider {
     expiry: Mutex<HashMap<String, (String, i64)>>,
     /// name -> the network rules last applied by this process.
     policies: Mutex<HashMap<String, Vec<PolicyRule>>>,
-    /// Sandboxes whose last resume has not yet had the configured egress policy
-    /// applied. Kept apart from `sessions` because `forget_session` runs on
-    /// every resume and must not drop the debt.
-    egress_owed: Mutex<HashSet<String>>,
+    /// name -> session id whose configured egress policy was confirmed. The
+    /// session id matters because policy requests target one running session.
+    egress_applied: Mutex<HashMap<String, String>>,
     /// The ledger directory (`None` ⇒ `registry::dir()`).
     ledger_dir: Option<PathBuf>,
     poll: Duration,
@@ -576,7 +591,7 @@ impl VercelProvider {
             sessions: Mutex::new(HashMap::new()),
             expiry: Mutex::new(HashMap::new()),
             policies: Mutex::new(HashMap::new()),
-            egress_owed: Mutex::new(HashSet::new()),
+            egress_applied: Mutex::new(HashMap::new()),
             ledger_dir: None,
             poll: POLL_INTERVAL,
             destroy_budget: DESTROY_CONFIRM_BUDGET,
@@ -757,6 +772,7 @@ impl VercelProvider {
     fn forget_session(&self, name: &str) {
         self.sessions.lock().unwrap().remove(name);
         self.expiry.lock().unwrap().remove(name);
+        self.egress_applied.lock().unwrap().remove(name);
     }
 
     /// Whether a session-scoped request was refused because the session stopped
@@ -781,7 +797,7 @@ impl VercelProvider {
             match view.status {
                 SessionStatus::Running => {
                     if let Some(session) = view.session_id.as_deref() {
-                        self.apply_owed_egress(name).await?;
+                        self.apply_egress_for_session(name, session).await?;
                         self.remember_session(name, session, resumed);
                         return Ok(session.to_string());
                     }
@@ -794,9 +810,8 @@ impl VercelProvider {
                     }
                     if !resumed {
                         resumed = true;
-                        // Recorded before the resume, so no later failure can
-                        // leave a running sandbox without the debt.
-                        self.egress_owed.lock().unwrap().insert(name.to_string());
+                        // `forget_session` invalidates prior policy confirmation,
+                        // even if the control plane reuses its session id.
                         self.forget_session(name);
                         let view =
                             self.api().get(name, true).await?.ok_or_else(|| {
@@ -805,7 +820,7 @@ impl VercelProvider {
                         if view.status == SessionStatus::Running
                             && let Some(session) = view.session_id.as_deref()
                         {
-                            self.apply_owed_egress(name).await?;
+                            self.apply_egress_for_session(name, session).await?;
                             self.remember_session(name, session, true);
                             return Ok(session.to_string());
                         }
@@ -829,23 +844,32 @@ impl VercelProvider {
     /// that just resumed, so a resumed session never runs on a stale policy. A
     /// failure is an error: the sandbox is not handed out, and the next
     /// `session_for` on this provider tries again until the policy is applied.
-    async fn apply_configured_egress(&self, name: &str) -> Result<()> {
+    async fn apply_configured_egress(&self, name: &str, session: &str) -> Result<()> {
         let body = api::network_policy_body(&self.spec.egress);
         self.api()
-            .set_network_policy(name, &body)
+            .set_session_network_policy(name, session, &body)
             .await
             .context("vercel: applying the egress policy on resume failed")?;
         Ok(())
     }
 
-    /// Apply the configured egress policy if a resume still owes it. The debt is
-    /// cleared only once the provider accepted the policy.
-    async fn apply_owed_egress(&self, name: &str) -> Result<()> {
-        if !self.egress_owed.lock().unwrap().contains(name) {
+    /// Apply the configured egress policy unless this exact session id has
+    /// already been confirmed. Confirmation is recorded only after success.
+    async fn apply_egress_for_session(&self, name: &str, session: &str) -> Result<()> {
+        if self
+            .egress_applied
+            .lock()
+            .unwrap()
+            .get(name)
+            .is_some_and(|confirmed| confirmed == session)
+        {
             return Ok(());
         }
-        self.apply_configured_egress(name).await?;
-        self.egress_owed.lock().unwrap().remove(name);
+        self.apply_configured_egress(name, session).await?;
+        self.egress_applied
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), session.to_string());
         Ok(())
     }
 
@@ -1114,7 +1138,7 @@ impl VercelProvider {
         }
         self.forget_session(name);
         self.policies.lock().unwrap().remove(name);
-        self.egress_owed.lock().unwrap().remove(name);
+        self.egress_applied.lock().unwrap().remove(name);
         let snapshot_cleanup = async {
             let (snapshots, complete) = self.api().snapshots_for(name).await?;
             let mut failed = 0usize;
@@ -1521,6 +1545,10 @@ impl VercelProvider {
             && let Some(session) = created.session_id.as_deref()
         {
             self.remember_session(&name, session, true);
+            self.egress_applied
+                .lock()
+                .unwrap()
+                .insert(name.clone(), session.to_string());
         }
 
         // 6. The handle rides the `vercel-exec` self-bridge.
