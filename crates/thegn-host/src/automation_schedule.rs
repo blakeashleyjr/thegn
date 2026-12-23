@@ -139,7 +139,13 @@ fn load_rules(cfg: &Config) -> Vec<(String, Schedule)> {
 }
 
 async fn reload() -> Vec<(String, Schedule)> {
-    let Some(cfg) = CONFIG.lock().expect("schedule config lock").clone() else {
+    reload_from(&CONFIG).await
+}
+
+/// `reload` over an explicit config slot, so a test drives the same read the
+/// running task does without touching the global `CONFIG`.
+async fn reload_from(slot: &Mutex<Option<Arc<Config>>>) -> Vec<(String, Schedule)> {
+    let Some(cfg) = slot.lock().expect("schedule config lock").clone() else {
         return Vec::new();
     };
     tokio::task::spawn_blocking(move || load_rules(&cfg))
@@ -395,11 +401,13 @@ mod tests {
     }
 
     /// THE-4109: a `schedule_due` rule added by a reload gets a due time.
-    #[test]
-    fn a_reloaded_schedule_rule_gets_a_due_time() {
+    /// Fails without the fix: the slot would keep the rule-less boot config.
+    #[tokio::test]
+    async fn a_reloaded_schedule_rule_gets_a_due_time() {
         use thegn_core::config_automations::{AutomationActionConfig, AutomationRuleConfig};
         let _state = crate::testenv::IsolatedState::new();
-        assert!(load_rules(&Config::default()).is_empty());
+        let slot = Mutex::new(Some(Arc::new(Config::default())));
+        assert!(reload_from(&slot).await.is_empty());
         let mut cfg = Config::default();
         cfg.automations.enabled = true;
         cfg.automations.rules.push(AutomationRuleConfig {
@@ -413,7 +421,8 @@ mod tests {
             },
             ..AutomationRuleConfig::default()
         });
-        let rules = load_rules(&cfg);
+        assert!(replace_config(&slot, Arc::new(cfg)));
+        let rules = reload_from(&slot).await;
         assert_eq!(rules.len(), 1);
         let now = 1_700_000_000_i64;
         let next = compute_next(&rules, now, now);

@@ -521,7 +521,7 @@ fn scheduler_changes_flags_merge_queue_and_automations() {
 }
 
 #[test]
-fn an_in_process_service_reload_does_not_rearm_schedulers() {
+fn only_follow_schedulers_marks_a_service() {
     let state = IsolatedState::new();
     let svc = service(&state, Config::default());
     assert!(

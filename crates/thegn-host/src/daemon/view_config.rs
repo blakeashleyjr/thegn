@@ -100,6 +100,8 @@ pub(crate) struct SchedulerChanges {
 /// Which scheduler inputs differ between two configurations. Pure.
 pub(crate) fn scheduler_changes(old: &Config, new: &Config) -> SchedulerChanges {
     SchedulerChanges {
+        // Deliberately broad: any edit re-reads the scheduler inputs. That is
+        // cheap and cannot miss a section a scheduler starts to read.
         any: differs(old, new),
         automations: old.effective_automations() != new.effective_automations()
             || crate::lead::enabled(old) != crate::lead::enabled(new)
