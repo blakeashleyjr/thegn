@@ -391,7 +391,10 @@ pub(crate) fn toggle_change_selection(
         return;
     }
     // Never select past the visible file rows (a collapsed incoming file).
-    if i > visible_files {
+    // Without entities there is no footer row at `visible_files`, so that
+    // index is past the visible files too (a stale cursor left on a footer
+    // that a refresh removed).
+    if i >= visible_files {
         return;
     }
     if panel_ui.chg_sel == Some(i) {
@@ -859,6 +862,59 @@ mod tests {
             true,
         ));
         assert_eq!(selected_preview_target(&ui, &model), None);
+    }
+
+    #[test]
+    fn footer_index_without_entities_never_selects_a_hidden_incoming_row() {
+        use crate::platform::sound_process::test_support;
+        if !test_support::UNIX {
+            return;
+        }
+        // Resting width with a live merge: one local row is visible and the
+        // incoming row is collapsed under the divider. With no semantic
+        // footer, index `visible_files` (a stale cursor left on a footer a
+        // refresh removed) must not select the hidden incoming row.
+        let mut model = FrameModel::default();
+        model.panel.changes.push(crate::panel::ChangeRow {
+            path: "local.rs".into(),
+            ..Default::default()
+        });
+        model.panel.changes.push(crate::panel::ChangeRow {
+            path: "incoming.rs".into(),
+            incoming: true,
+            stage: crate::panel::Stage::Untracked,
+            ..Default::default()
+        });
+        let visible = crate::panel::visible_change_files(&model.panel, false);
+        assert_eq!(visible, 1);
+        assert!(model.panel.entities.is_none());
+        let mut ui = crate::panel::PanelUi::default();
+        let session = crate::session::Session::default();
+        let mut hunk_inflight = PreviewOwners::default();
+        let mut submodule_inflight = PreviewOwners::default();
+        let (hunk_tx, _hunk_rx) = tokio::sync::mpsc::channel(1);
+        let (submodule_tx, _submodule_rx) = tokio::sync::mpsc::channel(1);
+        let (waker, _fixture) = test_support::test_waker();
+
+        super::toggle_change_selection(
+            visible,
+            visible,
+            &mut ui,
+            &model,
+            &session,
+            &mut hunk_inflight,
+            &hunk_tx,
+            &mut submodule_inflight,
+            &submodule_tx,
+            &waker,
+            0,
+        );
+
+        assert_eq!(
+            ui.chg_sel, None,
+            "the collapsed incoming row stays unselected"
+        );
+        assert!(!ui.impact_open, "there is no footer to toggle");
     }
 
     #[test]

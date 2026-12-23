@@ -132,3 +132,36 @@ symbolic name SHALL be reported as `HEAD`.
 
 - **WHEN** a capture artifact is non-empty
 - **THEN** the trailer reports its name, byte count, and SHA-256 digest
+
+### Requirement: Local snapshot reads tolerate only in-flight publication aliases
+
+The local snapshot store SHALL reject snapshot files that are not owner-owned,
+private regular files, and SHALL reject files with unrelated hard links. A
+published local snapshot file SHALL remain readable while its only extra link
+is the exact staging alias for that file: a sibling named `.tmp-<name>-<32
+lowercase hexadecimal digits>` with the same device, inode, and link count of
+two, created by the local publisher between hard-linking its staging file and
+unlinking that staging name. Listing a snapshot prefix SHALL skip stray
+non-directory entries and directories whose names are not valid snapshot IDs
+with a warning, while continuing to refuse symlinked entries.
+
+#### Scenario: Reading a snapshot with an interrupted local publication
+
+- **WHEN** a published local snapshot file and its manifest each have an exact
+  staging alias sibling left by a publisher interrupted between link and unlink
+- **THEN** reads of the manifest and artifact succeed and the snapshot remains
+  listed for its key
+
+#### Scenario: Refusing an unrelated hard link
+
+- **WHEN** a snapshot file has a second link outside the snapshot directory, a
+  malformed or overlapping staging name, or more than one staging link
+- **THEN** reading the snapshot file fails with a multiple-link error
+
+#### Scenario: Skipping invalid snapshot directory names
+
+- **WHEN** a snapshot prefix contains a directory whose name is not UTF-8 or
+  is not a valid snapshot ID component
+- **THEN** listing skips that directory with a warning and still returns valid
+  snapshots
+- **AND** a symlinked entry in the prefix still fails listing

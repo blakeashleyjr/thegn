@@ -30,6 +30,12 @@ fn redacted_text(text: &str, max: usize) -> String {
     clean(&scrubbed, max)
 }
 
+/// A state-database read that failed: never shown as unset or not measured,
+/// which would claim a fact the read could not establish.
+fn state_db_unknown(key: &str, label: &str, error: &anyhow::Error) -> Field {
+    Field::unknown(key, label, format!("state db read failed: {error}")).warned()
+}
+
 fn contains_path(root: &Path, path: &Path) -> bool {
     if same_path(root, path) || path.starts_with(root) {
         return true;
@@ -681,9 +687,12 @@ pub fn worktree_fields(
             Source::Database,
         ),
     });
-    match crate::worktree::default_branch_checked(repo_root) {
+    // Probed once: a failed probe is not memoized, so asking again for the
+    // measured git facts would spawn git a second time.
+    let base = crate::worktree::default_branch_checked(repo_root);
+    match &base {
         Ok(base) => fields.push(Field::value(keys::WORKTREE_BASE, "Base", base, Source::Git)),
-        Err(error) => fields.push(Field::unknown(keys::WORKTREE_BASE, "Base", error)),
+        Err(error) => fields.push(Field::unknown(keys::WORKTREE_BASE, "Base", error.clone())),
     }
     let local = matches!(GitLoc::from_db(&wt, Some(&row.location)), GitLoc::Local(_));
     if let Some(facts) = &live.git {
@@ -693,7 +702,6 @@ pub fn worktree_fields(
             live.git_source.clone().unwrap_or(Source::Git),
         );
     } else if live.read_git && local {
-        let base = crate::worktree::default_branch_checked(repo_root);
         add_measured_git_fields(
             &mut fields,
             git_facts(base.as_deref().map_err(Clone::clone), worktree),
@@ -801,65 +809,78 @@ pub fn worktree_fields(
             .warned(),
         ),
     }
-    if let Ok(dispatches) = db.list_dispatches() {
-        let active = dispatches
-            .into_iter()
-            .filter(|dispatch| dispatch.worktree_path == wt && dispatch.status.is_active())
-            .map(|dispatch| {
-                format!(
-                    "{} {} {} {}",
-                    dispatch.issue_id,
-                    dispatch.stage.unwrap_or_default(),
-                    dispatch.agent_name,
-                    dispatch.status.as_str()
+    match db.list_dispatches() {
+        Ok(dispatches) => {
+            let active = dispatches
+                .into_iter()
+                .filter(|dispatch| dispatch.worktree_path == wt && dispatch.status.is_active())
+                .map(|dispatch| {
+                    format!(
+                        "{} {} {} {}",
+                        dispatch.issue_id,
+                        dispatch.stage.unwrap_or_default(),
+                        dispatch.agent_name,
+                        dispatch.status.as_str()
+                    )
+                })
+                .collect::<Vec<_>>();
+            fields.push(if active.is_empty() {
+                Field::unset(keys::WORKTREE_DISPATCH, "Dispatch", Source::Database)
+            } else {
+                Field::value(
+                    keys::WORKTREE_DISPATCH,
+                    "Dispatch",
+                    active.join("; "),
+                    Source::Database,
                 )
-            })
-            .collect::<Vec<_>>();
-        fields.push(if active.is_empty() {
-            Field::unset(keys::WORKTREE_DISPATCH, "Dispatch", Source::Database)
-        } else {
-            Field::value(
-                keys::WORKTREE_DISPATCH,
-                "Dispatch",
-                active.join("; "),
-                Source::Database,
-            )
-        });
+            });
+        }
+        Err(error) => fields.push(state_db_unknown(
+            keys::WORKTREE_DISPATCH,
+            "Dispatch",
+            &error,
+        )),
     }
     fields.push(live.pipeline_stage.as_ref().map_or_else(
         || Field::not_measured(keys::WORKTREE_STAGE, "Stage"),
         |value| Field::value(keys::WORKTREE_STAGE, "Stage", value, Source::Sidebar),
     ));
-    if let Ok(Some(queue)) = db
+    match db
         .list_merge_queue()
         .map(|rows| rows.into_iter().find(|queue| queue.worktree == wt))
     {
-        let has_error = queue.error_detail.is_some();
-        let value = match queue.error_detail.as_deref() {
-            Some(error) => format!(
-                "{} → {}: {}",
-                queue.status,
-                queue.target_branch,
-                redacted_text(error, 120)
-            ),
-            None => format!("{} → {}", queue.status, queue.target_branch),
-        };
-        let mut field = Field::value(
-            keys::WORKTREE_MERGE_QUEUE,
-            "Merge queue",
-            value,
-            Source::Database,
-        );
-        if has_error {
-            field = field.warned();
+        Ok(Some(queue)) => {
+            let has_error = queue.error_detail.is_some();
+            let value = match queue.error_detail.as_deref() {
+                Some(error) => format!(
+                    "{} → {}: {}",
+                    queue.status,
+                    queue.target_branch,
+                    redacted_text(error, 120)
+                ),
+                None => format!("{} → {}", queue.status, queue.target_branch),
+            };
+            let mut field = Field::value(
+                keys::WORKTREE_MERGE_QUEUE,
+                "Merge queue",
+                value,
+                Source::Database,
+            );
+            if has_error {
+                field = field.warned();
+            }
+            fields.push(field);
         }
-        fields.push(field);
-    } else {
-        fields.push(Field::unset(
+        Ok(None) => fields.push(Field::unset(
             keys::WORKTREE_MERGE_QUEUE,
             "Merge queue",
             Source::Database,
-        ));
+        )),
+        Err(error) => fields.push(state_db_unknown(
+            keys::WORKTREE_MERGE_QUEUE,
+            "Merge queue",
+            &error,
+        )),
     }
     match db.get_worktree_disk(&wt) {
         Ok(Some((size, _, fetched_at))) => fields.push(Field::value(
@@ -1024,15 +1045,17 @@ pub fn overrides(
             Source::Repo(candidate.path.display().to_string()),
         ));
     }
-    if let Some(path) = wt
-        && let Ok(Some(zone)) = db.zone_of_worktree(&path)
-    {
-        fields.push(Field::value(
-            keys::OVERRIDE_ZONE,
-            "Zone",
-            zone.name.clone(),
-            Source::Zone(zone.name),
-        ));
+    if let Some(path) = wt {
+        match db.zone_of_worktree(&path) {
+            Ok(Some(zone)) => fields.push(Field::value(
+                keys::OVERRIDE_ZONE,
+                "Zone",
+                zone.name.clone(),
+                Source::Zone(zone.name),
+            )),
+            Ok(None) => {}
+            Err(error) => fields.push(state_db_unknown(keys::OVERRIDE_ZONE, "Zone", &error)),
+        }
     }
     fields
 }
@@ -1440,6 +1463,66 @@ mod tests {
     }
 
     #[test]
+    fn measured_git_facts_reuse_the_failed_default_branch_probe() {
+        // A failed default-branch probe is not memoized, so probing it again
+        // for the measured git facts spawned git a second time. Count only
+        // this thread's Git commands so parallel tests cannot disturb it.
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        committed_repo(wt.path());
+        let db = crate::db::Db::open_memory().unwrap();
+        let root_path = root.path().to_string_lossy().into_owned();
+        let wt_path = wt.path().to_string_lossy().into_owned();
+        db.put_worktree(&wt_path, &root_path, &wt_path, "main", None, None)
+            .unwrap();
+        let spawns = |read_git: bool| {
+            let before = crate::util::thread_git_spawn_count();
+            let fields = worktree_fields(
+                &db,
+                root.path(),
+                wt.path(),
+                &LiveFacts {
+                    read_git,
+                    ..LiveFacts::default()
+                },
+                0,
+            );
+            (crate::util::thread_git_spawn_count() - before, fields)
+        };
+        let (without_git, fields) = spawns(false);
+        assert_eq!(
+            without_git, 1,
+            "a failed default-branch probe runs exactly one git command"
+        );
+        let base = fields
+            .iter()
+            .find(|field| field.key == keys::WORKTREE_BASE)
+            .unwrap();
+        assert!(
+            matches!(base.shown, crate::info_model::Shown::Unknown(_)),
+            "fixture must make the probe fail: {:?}",
+            base.shown
+        );
+        let (with_git, _) = spawns(true);
+        let before = crate::util::thread_git_spawn_count();
+        drop(git_facts(Err("no base".to_string()), wt.path()));
+        let measured = crate::util::thread_git_spawn_count() - before;
+        assert_eq!(
+            measured, 2,
+            "measured facts run the status and upstream probes"
+        );
+        assert_eq!(
+            with_git,
+            without_git + measured,
+            "reading git ran {with_git} commands; expected one probe plus the facts"
+        );
+        assert_eq!(
+            with_git, 3,
+            "one failed base probe plus two measured git facts"
+        );
+    }
+
+    #[test]
     fn workspace_identity_scrubs_origin_credentials() {
         let dir = tempfile::tempdir().unwrap();
         git(dir.path(), &["init", "-q", "-b", "main"]);
@@ -1629,6 +1712,54 @@ mod tests {
         assert_unknown_warned(
             &overrides(&Config::default(), &db, Path::new("/repo"), None),
             keys::OVERRIDE_WORKSPACE_ENV,
+        );
+    }
+
+    #[test]
+    fn queue_dispatch_and_zone_read_errors_are_unknown() {
+        let assert_unknown_warned = |fields: &[Field], key: &str| {
+            let field = fields
+                .iter()
+                .find(|field| field.key == key)
+                .unwrap_or_else(|| panic!("{key}: field missing"));
+            assert!(
+                matches!(field.shown, crate::info_model::Shown::Unknown(ref why) if why.starts_with("state db read failed: ")),
+                "{key}: expected unknown state db read failure, got {:?}",
+                field.shown
+            );
+            assert!(field.warn, "{key}: should be warned");
+        };
+
+        let db = crate::db::Db::open_memory().unwrap();
+        db.put_worktree("repo/a", "/repo", "/repo/a", "a", None, None)
+            .unwrap();
+        db.conn()
+            .execute_batch("DROP TABLE agent_dispatches; DROP TABLE merge_queue;")
+            .unwrap();
+        let fields = worktree_fields(
+            &db,
+            Path::new("/repo"),
+            Path::new("/repo/a"),
+            &LiveFacts::default(),
+            0,
+        );
+        for key in [keys::WORKTREE_DISPATCH, keys::WORKTREE_MERGE_QUEUE] {
+            assert_unknown_warned(&fields, key);
+        }
+
+        let db = crate::db::Db::open_memory().unwrap();
+        db.put_workspace("/repo", "Repo", "repo").unwrap();
+        db.put_worktree("repo/a", "/repo", "/repo/a", "a", None, None)
+            .unwrap();
+        db.conn().execute_batch("DROP TABLE zones").unwrap();
+        assert_unknown_warned(
+            &overrides(
+                &Config::default(),
+                &db,
+                Path::new("/repo"),
+                Some(Path::new("/repo/a")),
+            ),
+            keys::OVERRIDE_ZONE,
         );
     }
 

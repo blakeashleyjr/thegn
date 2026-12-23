@@ -292,13 +292,55 @@ pub fn resolve_drawer_cwd(
             };
             if cwd == "~" {
                 Ok(home.to_path_buf())
-            } else if let Some(rest) = cwd.strip_prefix("~/") {
-                Ok(home.join(rest))
+            } else if let Some(suffix) = home_relative_suffix(cwd) {
+                // Recheck the suffix before joining: `Path::join` replaces the
+                // base with a rooted or drive-qualified argument.
+                validate_home_relative_suffix(suffix)?;
+                Ok(if suffix.is_empty() {
+                    home.to_path_buf()
+                } else {
+                    home.join(suffix)
+                })
             } else {
                 Ok(PathBuf::from(cwd))
             }
         }
     }
+}
+
+fn is_drawer_path_separator(ch: char) -> bool {
+    ch == '/' || (cfg!(windows) && ch == '\\')
+}
+
+/// Return the suffix after a `~` home prefix, trimming repeated separators.
+/// Backslashes are ordinary filename characters outside Windows.
+fn home_relative_suffix(cwd: &str) -> Option<&str> {
+    if cwd == "~" {
+        return Some("");
+    }
+    let rest = cwd.strip_prefix('~')?;
+    let first = rest.chars().next()?;
+    if !is_drawer_path_separator(first) {
+        return None;
+    }
+    Some(rest[first.len_utf8()..].trim_start_matches(is_drawer_path_separator))
+}
+
+fn validate_home_relative_suffix(suffix: &str) -> Result<(), String> {
+    let path = Path::new(suffix);
+    // A leading root or drive/UNC prefix would make `Path::join` discard the
+    // home directory, notably on Windows where both `/` and `\` separate.
+    let rooted = path.is_absolute()
+        || path.has_root()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::Prefix(_)));
+    if rooted {
+        return Err(
+            "global drawer_cwd home-relative path must not be absolute or drive-qualified".into(),
+        );
+    }
+    Ok(())
 }
 
 /// Validate a drawer cwd according to its scope. No filesystem access occurs.
@@ -328,8 +370,11 @@ pub fn validate_drawer_cwd(scope: DrawerScope, cwd: &str) -> Result<(), String> 
             }
         }
         DrawerScope::Global => {
-            if !(Path::new(cwd).is_absolute() || cwd == "~" || cwd.starts_with("~/")) {
-                return Err("global drawer_cwd must be absolute or start with `~`".into());
+            if !Path::new(cwd).is_absolute() {
+                let suffix = home_relative_suffix(cwd).ok_or_else(|| {
+                    "global drawer_cwd must be absolute or start with `~`".to_string()
+                })?;
+                validate_home_relative_suffix(suffix)?;
             }
         }
     }
@@ -462,6 +507,91 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cwd, PathBuf::from("/home/user/.db"));
+    }
+
+    #[test]
+    fn global_home_cwd_with_repeated_separators_stays_under_home() {
+        let resolve = |cwd: &str| {
+            resolve_drawer_cwd(
+                DrawerScope::Global,
+                Some(cwd),
+                Path::new("/worktree"),
+                Path::new("/home/user"),
+            )
+            .unwrap()
+        };
+        assert_eq!(resolve("~//db"), PathBuf::from("/home/user/db"));
+        assert_eq!(resolve("~///etc/x"), PathBuf::from("/home/user/etc/x"));
+        assert_eq!(resolve("~/"), PathBuf::from("/home/user"));
+        assert_eq!(resolve("~//"), PathBuf::from("/home/user"));
+    }
+
+    #[test]
+    fn global_home_cwd_rejects_windows_absolute_and_drive_prefixes() {
+        if !crate::testenv::require_or_skip("Windows path semantics", cfg!(windows)) {
+            return;
+        }
+        let home = Path::new(r"C:\Users\user");
+        for cwd in [
+            r"~/D:/tools",
+            r"~//D:/tools",
+            r"~/\D:/tools",
+            r"~//\D:/tools",
+            r"~/C:tools",
+            r"~\D:tools",
+        ] {
+            assert!(
+                validate_drawer_cwd(DrawerScope::Global, cwd).is_err(),
+                "{cwd}"
+            );
+            assert!(
+                resolve_drawer_cwd(
+                    DrawerScope::Global,
+                    Some(cwd),
+                    Path::new(r"C:\worktree"),
+                    home,
+                )
+                .is_err(),
+                "{cwd}"
+            );
+        }
+        let resolve = |cwd: &str| {
+            resolve_drawer_cwd(
+                DrawerScope::Global,
+                Some(cwd),
+                Path::new(r"C:\worktree"),
+                home,
+            )
+            .unwrap()
+        };
+        assert_eq!(resolve(r"~//tools"), PathBuf::from(r"C:\Users\user\tools"));
+        assert_eq!(resolve(r"~/\tools"), PathBuf::from(r"C:\Users\user\tools"));
+        assert_eq!(resolve(r"~//\tools\sub"), PathBuf::from(r"C:\Users\user\tools\sub"));
+        assert_eq!(resolve(r"~\tools"), PathBuf::from(r"C:\Users\user\tools"));
+        assert_eq!(resolve("~/"), home.to_path_buf());
+        assert_eq!(resolve("~//"), home.to_path_buf());
+    }
+
+    #[test]
+    #[allow(clippy::join_absolute_paths)]
+    fn unix_home_cwd_treats_backslashes_as_filename_characters() {
+        if !crate::testenv::require_or_skip("Unix path semantics", !cfg!(windows)) {
+            return;
+        }
+        let home = Path::new("/home/user");
+        let resolve = |cwd: &str| {
+            resolve_drawer_cwd(
+                DrawerScope::Global,
+                Some(cwd),
+                Path::new("/worktree"),
+                home,
+            )
+            .unwrap()
+        };
+        assert_eq!(resolve(r"~/\tools"), home.join(r"\tools"));
+        assert_eq!(resolve(r"~/a\b"), home.join(r"a\b"));
+        assert_eq!(resolve(r"~//a\b"), home.join(r"a\b"));
+        assert!(validate_drawer_cwd(DrawerScope::Global, r"~\tools").is_err());
     }
 
     #[test]

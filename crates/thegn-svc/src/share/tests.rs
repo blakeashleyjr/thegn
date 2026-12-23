@@ -872,9 +872,7 @@ fn concurrent_share_state_creation_waits_out_a_staged_publisher() {
 
 // ── frp ─────────────────────────────────────────────────────────────────────
 
-#[test]
-fn frp_https_materializes_toml_and_derives_subdomain_url() {
-    unsafe { std::env::remove_var("FRP_TOKEN") };
+fn frp_empty_token_https_fixture() {
     let frp = FrpConfig {
         server_addr: "frps.example.com".into(),
         subdomain_host: "share.example.com".into(),
@@ -902,6 +900,21 @@ fn frp_https_materializes_toml_and_derives_subdomain_url() {
     assert!(toml.contains("localPort = 3000"));
     assert!(toml.contains("subdomain = \"app-feat-3000\""));
     assert!(!toml.contains("auth.token")); // unset token → omitted
+}
+
+#[test]
+fn frp_https_materializes_toml_and_derives_subdomain_url() {
+    frp_empty_token_https_fixture();
+}
+
+#[test]
+fn frp_empty_token_fixture_preserves_ambient_token() {
+    let _env = thegn_core::testenv::EnvGuard::set(&[("FRP_TOKEN", "sentinel-frp-token")]);
+    frp_empty_token_https_fixture();
+    assert_eq!(
+        std::env::var("FRP_TOKEN").as_deref(),
+        Ok("sentinel-frp-token")
+    );
 }
 
 #[test]
@@ -2041,10 +2054,33 @@ fn stop_handle_is_idempotent_and_never_signals_a_reaped_child() {
 #[cfg(unix)]
 #[test]
 fn spawned_client_sees_only_allowlisted_env() {
+    use std::os::unix::ffi::OsStrExt;
+
     let temp = tempfile::tempdir().expect("temporary client directory");
     let script_path = temp.path().join("fake-client");
     let dump_path = temp.path().join("environment.txt");
-    let script = "#!/bin/sh\nenv > \"$1\"\nprintf 'listening at fake.example:4123\\n'\nsleep 2\n";
+    let fifo_path = temp.path().join("ready.fifo");
+    let fifo = std::ffi::CString::new(fifo_path.as_os_str().as_bytes())
+        .expect("FIFO path has no nul byte");
+    // SAFETY: `fifo` is a valid nul-terminated path and the mode is a valid
+    // permission mask for the FIFO fixture.
+    let rc = unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) };
+    assert_eq!(
+        rc,
+        0,
+        "create readiness FIFO: {}",
+        std::io::Error::last_os_error()
+    );
+    // Keep the write side open so `cat` blocks after emitting the marker;
+    // dropping it closes the FIFO and makes an orphaned reader exit.
+    let mut readiness = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo_path)
+        .expect("open readiness FIFO");
+    std::io::Write::write_all(&mut readiness, b"listening at fake.example:4123\n")
+        .expect("buffer readiness marker");
+    let script = "#!/bin/sh\nenv > \"$1\"\nexec cat \"$2\"\n";
     std::fs::write(&script_path, script).expect("write fake client");
 
     let plan = SharePlan {
@@ -2052,6 +2088,7 @@ fn spawned_client_sees_only_allowlisted_env() {
         args: vec![
             script_path.to_string_lossy().into_owned(),
             dump_path.to_string_lossy().into_owned(),
+            fifo_path.to_string_lossy().into_owned(),
         ],
         env: vec![
             ("RUST_LOG".into(), "info".into()),
@@ -2081,8 +2118,12 @@ fn spawned_client_sees_only_allowlisted_env() {
         ProcessGrouping::Foreground,
     )
     .expect("start fake client");
+    let report = running.stop_verified();
+    drop(readiness);
     let dumped_env = std::fs::read_to_string(&dump_path).expect("read child environment");
 
+    assert_eq!(report.outcome, StopOutcome::Terminated);
+    assert_eq!(report.leaked_readers, 0);
     assert!(
         dumped_env
             .lines()
@@ -2110,7 +2151,6 @@ fn spawned_client_sees_only_allowlisted_env() {
             "unexpected child environment key: {key}"
         );
     }
-    running.stop();
 }
 
 #[cfg(unix)]

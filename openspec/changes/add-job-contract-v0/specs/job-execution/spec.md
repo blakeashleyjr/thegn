@@ -16,7 +16,7 @@ The submission parser SHALL validate the version, reject unknown execution field
 
 #### Scenario: Out-of-policy limits and degenerate paths
 
-- **WHEN** a job asks for a run or step timeout above 168 hours or more than 1024 shards, names a guest path that is blank, padded with whitespace, contains a control character, exceeds 1024 bytes (or a component above 255 bytes), or contains a blank, `.` or `..` component, gives a name, label, image, flake or cache key containing a control character, gives a cache restore key containing a `${` expression or a control character, or gives a cache key whose `${hash(...)}` names a directory-marked path ending in `/`
+- **WHEN** a job asks for a run or step timeout above 168 hours or more than 1024 shards, names a guest path that is blank, padded with whitespace, contains a control character, exceeds 1024 bytes (or a component above 255 bytes), or contains a blank, `.` or `..` component, gives a name, label, image, flake or cache key containing a control character, gives a cache restore key containing a `${` expression or a control character, gives a cache key whose `${hash(...)}` names a directory-marked path ending in `/`, or gives a cache key whose `${hash(...)}` file argument contains `$`, `{`, `}`, `(` or `)` (such as a nested `${` expression)
 - **THEN** submission fails before placement
 
 #### Scenario: Unsafe artifact paths in a result

@@ -21,6 +21,37 @@ silently skipped and reported as success.
 - **WHEN** a provider file's read size differs from its listed size
 - **THEN** pull-back fails and retains its retry record
 
+### Requirement: Provider pull-back preserves ordinary permissions and clears special bits (HUNT2-sec-core-51)
+
+On Unix, provider pull-back replacing an existing regular file SHALL keep only
+that file's ordinary `0777` permission bits and SHALL clear setuid, setgid and
+sticky bits, including when the replacement payload is empty. The replacement
+SHALL be staged in a temporary file created with owner-only permissions and
+the final mode SHALL be applied only after the payload has been written, so
+another local user cannot open the temporary file before the destination's
+mode is restored. A new destination SHALL keep the mode that ordinary file
+creation would receive under the current umask.
+
+#### Scenario: Replacing a file with special mode bits
+
+- **WHEN** pull-back replaces an existing regular file that carries setuid,
+  setgid or sticky bits
+- **THEN** the published file keeps only its `0777` bits and none of the
+  special bits
+
+#### Scenario: A replacement is staged owner-only under a permissive umask
+
+- **WHEN** pull-back replaces an existing file in a traversable directory
+  under a permissive umask
+- **THEN** the temporary staging file is created owner-only and the preserved
+  mode is applied only after the payload is written
+
+#### Scenario: A new destination keeps the umask-based mode
+
+- **WHEN** pull-back creates a file that did not exist before
+- **THEN** the published file has the mode ordinary creation under the
+  current umask would give it
+
 ### Requirement: Provider sync admits only representable local paths
 
 Before uploading any file, provider sync SHALL validate every local path
