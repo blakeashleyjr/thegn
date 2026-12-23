@@ -84,13 +84,17 @@ enum SandboxBackend {
 /// mask and the fail-closed platform sandbox; only the command, caller id and the
 /// process wrapper differ.
 pub(crate) enum LeadMode<'a> {
-    Interactive { group: &'a str, tab: usize },
-    Headless { prompt: &'a str },
+    Interactive {
+        group: &'a str,
+        tab: usize,
+    },
+    /// `caller` is this turn's own caller id and token label
+    /// (`lead::mcp::wake_caller`); the wake path revokes it once the turn ends.
+    Headless {
+        prompt: &'a str,
+        caller: &'a str,
+    },
 }
-
-/// The caller id (and token label) of a headless Lead turn. The wake path
-/// revokes this label's token once the turn ends.
-pub(crate) const HEADLESS_CALLER: &str = "lead:wake/0";
 
 /// A built Lead launch. A headless launch may own a prompt file under the
 /// notes dir, removed when this is dropped (after the run is reaped).
@@ -129,8 +133,13 @@ pub(crate) fn launch_spec(
 /// quoting and prompt-file transport `agent_run` uses (the prompt file lives
 /// under the notes dir), under the very same sandbox plan as a tab. Keep the
 /// returned value alive until the process is reaped: it owns the prompt file.
-pub(crate) fn headless_spec(cfg: &Config, prompt: &str) -> anyhow::Result<LeadLaunch> {
-    launch_spec_with(cfg, LeadMode::Headless { prompt }, &real_host(cfg))
+/// `caller` labels this turn's token and must be unique to the turn.
+pub(crate) fn headless_spec(
+    cfg: &Config,
+    prompt: &str,
+    caller: &str,
+) -> anyhow::Result<LeadLaunch> {
+    launch_spec_with(cfg, LeadMode::Headless { prompt, caller }, &real_host(cfg))
 }
 
 fn real_host(cfg: &Config) -> LeadHost<'static> {
@@ -298,7 +307,7 @@ fn launch_spec_with(
     crate::lead::skill::seed(cfg, &notes)?;
     let caller = match &mode {
         LeadMode::Interactive { group, tab } => crate::lead::mcp::tab_caller(group, *tab),
-        LeadMode::Headless { .. } => HEADLESS_CALLER.to_string(),
+        LeadMode::Headless { caller, .. } => (*caller).to_string(),
     };
     // Only this Lead's own MCP file is re-exposed from the control dir, never
     // another tab's (or the wake turn's) token.
@@ -314,7 +323,7 @@ fn launch_spec_with(
                 .map_err(|e| anyhow::anyhow!("[lead] agent: {e}"))?,
             None,
         ),
-        LeadMode::Headless { prompt } => {
+        LeadMode::Headless { prompt, .. } => {
             let template = eff
                 .headless_template()
                 .map_err(|e| anyhow::anyhow!("[lead] agent: {e}"))?;
@@ -1686,7 +1695,14 @@ mod tests {
     }
 
     fn headless(fx: &Fixture, prompt: &str, bwrap: bool) -> anyhow::Result<LeadLaunch> {
-        run_mode(fx, LeadMode::Headless { prompt }, bwrap, vec![], vec![])
+        let caller = "lead:wake/t1";
+        run_mode(
+            fx,
+            LeadMode::Headless { prompt, caller },
+            bwrap,
+            vec![],
+            vec![],
+        )
     }
 
     #[test]
@@ -1818,7 +1834,10 @@ mod tests {
         let tab = run(&fx, true, vec![], vec![sock_dir.clone()]).unwrap();
         let wake = run_mode(
             &fx,
-            LeadMode::Headless { prompt: "go" },
+            LeadMode::Headless {
+                prompt: "go",
+                caller: "lead:wake/t1",
+            },
             true,
             vec![],
             vec![sock_dir.clone()],
@@ -1863,7 +1882,7 @@ mod tests {
         assert!(
             wake.env
                 .iter()
-                .any(|(k, v)| k == "THEGN_CALLER" && v == HEADLESS_CALLER)
+                .any(|(k, v)| k == "THEGN_CALLER" && v == "lead:wake/t1")
         );
     }
 

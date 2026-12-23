@@ -31,8 +31,8 @@ impl SealKeySource for EnvSealKeySource {
     fn read_key(&self) -> Result<Vec<u8>> {
         let key = std::env::var_os(&self.0)
             .with_context(|| format!("seal key environment variable {} is unavailable", self.0))?;
-        // This source must be read during single-threaded startup. The caller
-        // is responsible for installing it before any thread is started.
+        // SAFETY: install() runs in run_main before the first thread (the credential-audit writer
+        // is started after profile reroot; see install_credential_audit_sink in main.rs).
         unsafe { std::env::remove_var(&self.0) };
         let key = key.into_string().map_err(|_| {
             anyhow::anyhow!("seal key environment variable {} is not UTF-8", self.0)
@@ -219,6 +219,11 @@ pub(crate) fn key_material() -> std::result::Result<&'static [u8], &'static str>
 
 pub(crate) fn enabled() -> bool {
     matches!(SEAL_KEY.get(), Some(Some(_)))
+}
+
+/// Whether startup has run `install` (with or without a configured source).
+pub(crate) fn installed() -> bool {
+    SEAL_KEY.get().is_some()
 }
 
 pub(crate) fn is_sealed_entry(bytes: &[u8]) -> bool {

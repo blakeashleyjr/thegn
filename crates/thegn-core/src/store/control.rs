@@ -233,4 +233,7 @@ pub trait ControlStore: super::IdempotencyStore {
     /// `bound_peer` is still NULL. Returns `Ok(false)` for a missing, revoked,
     /// non-token or already-bound row; it never overwrites a bound peer.
     fn bind_pairing_peer(&self, pairing_id: &str, peer: &str) -> Result<bool>;
+    /// Whether a live token row (approved, unrevoked, unexpired at `now_ms`) is bound to
+    /// iroh endpoint `peer` (THE-4101).
+    fn has_live_bound_peer(&self, peer: &str, now_ms: i64) -> Result<bool>;
 }
