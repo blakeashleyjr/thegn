@@ -295,9 +295,16 @@ pub fn summarize<'a>(states: impl IntoIterator<Item = &'a CiState>) -> CiSummary
 /// wins as the representative: showing red while a sibling is green is a far
 /// smaller error than showing green while a sibling is red.
 pub fn latest_per_workflow(runs: &[CiRun]) -> Vec<&CiRun> {
+    latest_per_workflow_where(runs, |_| true)
+}
+
+/// [`latest_per_workflow`] over only the runs `keep` accepts: the filter is
+/// applied *before* choosing each workflow's representative, so a newer run
+/// that is filtered out cannot hide an older kept run of the same workflow.
+pub fn latest_per_workflow_where(runs: &[CiRun], keep: impl Fn(&CiRun) -> bool) -> Vec<&CiRun> {
     let mut out: Vec<&CiRun> = Vec::new();
     let mut idx: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for r in runs {
+    for r in runs.iter().filter(|r| keep(r)) {
         match idx.get(r.workflow_key()) {
             None => {
                 idx.insert(r.workflow_key(), out.len());
