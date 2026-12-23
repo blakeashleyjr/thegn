@@ -811,7 +811,8 @@ pub fn summary(section: Section, model: &crate::chrome::FrameModel) -> Vec<Seg> 
         Section::Keys => vec![seg(g2(), "?")],
         Section::Help => vec![seg(g2(), model.chord("help").to_string())],
         Section::Mine => {
-            let rows = &model.panel.my_work;
+            let rows =
+                my_work::visible_rows(model, crate::panel::scope::pipeline_lane().as_deref());
             if rows.is_empty() {
                 vec![seg(g2(), "clear")]
             } else {
@@ -3003,6 +3004,33 @@ mod spec {
                 .count()
                 < rows.len()
         );
+    }
+
+    /// Tasks carry no lane identity, so standalone Jobs keeps listing the specs
+    /// its keys act on while a pipeline lane is selected.
+    #[test]
+    fn jobs_ignores_a_selected_lane_when_open_standalone() {
+        let m = model();
+        for width in [PanelWidth::Normal, PanelWidth::Half, PanelWidth::Full] {
+            let u = ui(width, Section::Jobs);
+            let rows = content(
+                Section::Jobs,
+                &SectionCtx {
+                    pipeline_lane: Some("THE-ISO-1".into()),
+                    model: &m,
+                    ui: &u,
+                    cols: 80,
+                    rows: 30,
+                },
+            );
+            let rendered = text(&rows);
+            assert!(rendered.contains(&m.panel.task_specs[0].name), "{rendered}");
+            assert!(!rendered.contains("no task run is linked to this lane"));
+            assert!(
+                rows.iter()
+                    .any(|row| matches!(row.hit, Some(PanelHit::Row(Section::Jobs, 0))))
+            );
+        }
     }
 
     #[test]

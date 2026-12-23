@@ -73,24 +73,26 @@ fn kind_hue(kind: WorkKind) -> crate::seg::Tok {
     }
 }
 
-/// The feed in display order — the single source of truth shared by the
-/// renderer and the Enter handler so cursor indices line up.
+/// The whole feed in display order, before any lane scope. Cursor lookups go
+/// through [`visible_rows`], which is what the section renders.
 pub fn ordered_rows(panel: &crate::panel::PanelData) -> Vec<WorkRow> {
     let mut rows = panel.my_work.clone();
     thegn_core::work::sort_rows(&mut rows);
     rows
 }
 
-pub fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
-    let cols = ctx.cols;
-    let mut rows_data = ordered_rows(&ctx.model.panel);
-    if let Some(paths) = super::pipeline::selected_worktree_paths(ctx) {
-        rows_data.retain(|row| {
+/// The rows Mine displays: `ordered_rows` narrowed to the selected pipeline
+/// lane. Render, summary and every key handler index this list so the cursor
+/// and the acted-on row agree.
+pub fn visible_rows(model: &crate::chrome::FrameModel, lane: Option<&str>) -> Vec<WorkRow> {
+    let mut rows = ordered_rows(&model.panel);
+    if let Some(paths) = super::pipeline::lane_worktree_paths(model, lane) {
+        rows.retain(|row| {
             row.worktree_path
                 .as_deref()
                 .is_some_and(|path| paths.contains(&crate::sidebar_pipeline::path_identity(path)))
                 || row.issue_id.as_deref().is_some_and(|issue_id| {
-                    ctx.pipeline_lane.as_deref().is_some_and(|key| {
+                    lane.is_some_and(|key| {
                         issue_id.eq_ignore_ascii_case(key)
                             || issue_id
                                 .rsplit(':')
@@ -100,6 +102,12 @@ pub fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
                 })
         });
     }
+    rows
+}
+
+pub fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
+    let cols = ctx.cols;
+    let rows_data = visible_rows(ctx.model, ctx.pipeline_lane.as_deref());
     let shared = thegn_core::issue::ids_shared_across_accounts(
         rows_data
             .iter()
@@ -308,6 +316,52 @@ mod spec {
         let ordered = ordered_rows(&panel);
         assert_eq!(ordered[0].group, WorkGroup::ReviewRequested);
         assert_eq!(ordered[1].number, "ABC-1"); // higher urgency first within group
+    }
+
+    #[test]
+    fn visible_rows_narrows_to_the_selected_lane() {
+        let mut model = crate::chrome::FrameModel::default();
+        let mut a = row(WorkGroup::Assigned, "ABC-1", 9);
+        a.worktree_path = Some("/wt/a".into());
+        let mut b = row(WorkGroup::Assigned, "ABC-2", 1);
+        b.worktree_path = Some("/wt/b".into());
+        model.panel.my_work = vec![a, b];
+        model.dispatches.rows = vec![thegn_core::issue::AgentDispatch {
+            id: 1,
+            issue_id: "THE-ISO-1".into(),
+            worktree_path: "/wt/b".into(),
+            agent_name: "worker".into(),
+            dispatched_at_ms: 1_000,
+            status: thegn_core::issue::AgentDispatchStatus::Running,
+            stage: Some("code".into()),
+            parent_id: None,
+            session_id: None,
+            artifact_path: None,
+            note: None,
+            chunk_path: None,
+            report: None,
+            exit_code: None,
+            exited_at_ms: None,
+        }];
+        model.dispatches.lanes = crate::sidebar_pipeline::lanes(&model.dispatches.rows);
+        let numbers = |rows: Vec<WorkRow>| rows.into_iter().map(|r| r.number).collect::<Vec<_>>();
+
+        assert_eq!(numbers(visible_rows(&model, None)), ["ABC-1", "ABC-2"]);
+        assert_eq!(numbers(visible_rows(&model, Some("THE-ISO-1"))), ["ABC-2"]);
+
+        let ui = crate::panel::PanelUi::default();
+        let rendered = format!(
+            "{:?}",
+            content(&SectionCtx {
+                model: &model,
+                ui: &ui,
+                pipeline_lane: Some("THE-ISO-1".into()),
+                cols: 80,
+                rows: 30,
+            })
+        );
+        assert!(rendered.contains("ABC-2"));
+        assert!(!rendered.contains("ABC-1"));
     }
 
     #[test]

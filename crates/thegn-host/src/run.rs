@@ -27956,8 +27956,9 @@ async fn event_loop<T: Terminal>(
                                         Section::Commits | Section::Branches | Section::Stash => {}
                                         Section::Mine => {
                                             let rows =
-                                                crate::panel::sections::my_work::ordered_rows(
-                                                    &model.panel,
+                                                crate::panel::sections::my_work::visible_rows(
+                                                    &model,
+                                                    crate::panel::scope::pipeline_lane().as_deref(),
                                                 );
                                             let groups: Vec<(String, usize)> = session
                                                 .worktrees
@@ -29580,7 +29581,10 @@ async fn event_loop<T: Terminal>(
                         }
                         // -- my work: open URL, refresh the cross-repo feed ---
                         (Section::Mine, KeyCode::Char('o')) => {
-                            let rows = crate::panel::sections::my_work::ordered_rows(&model.panel);
+                            let rows = crate::panel::sections::my_work::visible_rows(
+                                &model,
+                                crate::panel::scope::pipeline_lane().as_deref(),
+                            );
                             if let Some(row) = rows.get(panel_ui.cursor)
                                 && !row.url.is_empty()
                             {
