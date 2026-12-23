@@ -159,38 +159,36 @@ pub(crate) fn merge_lists(
     let any_success =
         status.is_ok() || log.as_ref().is_some_and(|result| result.is_ok()) || incoming.is_ok();
     let log_requested = log.is_some();
-    let (mut status, status_unavailable) = match status {
+    let (status, status_unavailable) = match status {
         Ok(value) => (value, false),
         Err(()) => (prior.status.clone(), true),
     };
-    let (mut log, log_unavailable) = match log {
+    let (log, log_unavailable) = match log {
         Some(Ok(value)) => (value, false),
         Some(Err(())) => (prior.log.clone(), true),
         None => (Vec::new(), false),
     };
-    let (mut incoming, incoming_unavailable) = match incoming {
+    let (incoming, incoming_unavailable) = match incoming {
         Ok(value) => (value, false),
         Err(()) => (prior.incoming.clone(), true),
     };
-    status.truncate(MAX_STATUS_ROWS);
-    log.truncate(MAX_LOG_ROWS);
-    if incoming.len() > MAX_INCOMING_ROWS {
-        incoming = incoming.into_iter().take(MAX_INCOMING_ROWS).collect();
-    }
     if any_success {
         map.evict_for(path);
     }
     if any_success {
+        // The row bounds apply to the RETAINED copy only: a successful live
+        // read is returned whole, so a large worktree's change list, conflict
+        // count and incoming tags are never silently cut.
         {
             let row = map.entries.entry(path.to_string()).or_default();
             if !status_unavailable {
-                row.status.clone_from(&status);
+                row.status = status.iter().take(MAX_STATUS_ROWS).cloned().collect();
             }
             if log_requested && !log_unavailable {
-                row.log.clone_from(&log);
+                row.log = log.iter().take(MAX_LOG_ROWS).cloned().collect();
             }
             if !incoming_unavailable {
-                row.incoming.clone_from(&incoming);
+                row.incoming = incoming.iter().take(MAX_INCOMING_ROWS).cloned().collect();
             }
         }
         map.touch(path);
@@ -513,6 +511,26 @@ mod tests {
         let failed = merge_lists(p, Ok(Vec::new()), None, Err(()));
         assert!(failed.incoming.contains("src/incoming.rs"));
         assert!(failed.incoming_unavailable);
+    }
+
+    #[test]
+    fn successful_large_list_reads_are_returned_whole_and_retained_bounded() {
+        let _guard = isolated_caches();
+        let p = "successful_large_list_reads_are_returned_whole_and_retained_bounded";
+        let rows: Vec<FileStatus> = (0..MAX_STATUS_ROWS + 5)
+            .map(|index| status(&format!("src/f{index}.rs")))
+            .collect();
+        let incoming: HashSet<String> = (0..MAX_INCOMING_ROWS + 5)
+            .map(|index| format!("src/in{index}.rs"))
+            .collect();
+        let merged = merge_lists(p, Ok(rows.clone()), None, Ok(incoming.clone()));
+        assert_eq!(merged.status.len(), rows.len(), "live status rows were cut");
+        assert_eq!(merged.incoming, incoming, "live incoming tags were cut");
+
+        let map = list_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let retained = &map.entries[p];
+        assert_eq!(retained.status.len(), MAX_STATUS_ROWS);
+        assert_eq!(retained.incoming.len(), MAX_INCOMING_ROWS);
     }
 
     #[test]
