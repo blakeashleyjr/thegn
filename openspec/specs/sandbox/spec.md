@@ -364,15 +364,17 @@ values consumed by their options, including `sudo -u/-g/-C`, `nice -n`, and
 
 ### Requirement: Runtime exposure warnings resolve host paths
 
-`config validate` SHALL resolve mount host paths and `$XDG_RUNTIME_DIR` through
-symlinks, with lexical normalization when paths cannot be fully resolved,
-before checking whether a mount exposes the runtime directory.
+`config validate` and `thegn env show` SHALL resolve mount host paths,
+`$XDG_RUNTIME_DIR` and home through symlinks, with lexical normalization when
+paths cannot be fully resolved, before checking whether a mount exposes the
+runtime directory or makes `~/.claude-profiles` writable.
 
 #### Scenario: A mount reaches the runtime directory through a symlink
 
 - **WHEN** a configured mount source is a symlink to an ancestor of
   `$XDG_RUNTIME_DIR`
-- **THEN** `config validate` warns that the mount exposes the runtime directory
+- **THEN** `config validate` and `thegn env show` warn that the mount exposes
+  the runtime directory
 
 ### Requirement: User namespace status does not report cache contention
 
