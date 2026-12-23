@@ -4221,6 +4221,7 @@ mod tests {
         let entries = r.tool_entries();
         for cap in [
             "approvals.redeem",
+            "approvals.answer",
             "automations.halt",
             "mcp_proxy.profile_env",
         ] {

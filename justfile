@@ -138,9 +138,12 @@ quick pkg="":
 # use; the C build scripts use the mingw-w64 cc the dev shells wire via
 # CC_x86_64_pc_windows_gnu. The msvc truth gate is the opt-in `windows` CI job.
 #
+# The wasm32 and aarch64-linux-android legs typecheck the crates shared with the
+# graphical and Android clients (`check-wasm`, `check-android`).
+#
 # EACH LEG SKIPS LOUDLY when its toolchain is absent rather than failing, so the
 # recipe (and therefore `just ci`) is runnable on a Mac, where there is no mingw
-# cross-cc. On CI both legs are present, so nothing is silently skipped there.
+# cross-cc. On CI every leg is present, so nothing is silently skipped there.
 check-cross:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -180,6 +183,30 @@ check-cross:
     # The browser leg: the crates shared with the graphical client must build
     # for wasm32 (see `check-wasm`). Same skip-loudly rule as the legs above.
     just check-wasm
+    # The Android leg: the crates the Android client links (see `check-android`).
+    just check-android
+
+# Typecheck the crates the Android client links for aarch64-linux-android
+# (THE-3212). Check only: no NDK, because thegn-client's WebSocket is TLS-free
+# (no ring). Skips loudly without cargo, rustc or the target's rust-std.
+check-android:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
+      echo "check-android: SKIP — cargo/rustc not on PATH; use 'nix develop'." >&2
+      exit 0
+    fi
+    rustlib="$(rustc --print sysroot)/lib/rustlib"
+    if [ ! -d "$rustlib/aarch64-linux-android" ]; then
+      echo "check-android: SKIP aarch64-linux-android — no rust-std for that target." >&2
+      echo "  Use 'nix develop' — the flake toolchain declares it." >&2
+      exit 0
+    fi
+    cargo check --target aarch64-linux-android -p thegn-proto -p thegn-term -p thegn-client
+
+# Regression check for check-android's skip, exact cargo invocation and failure paths.
+check-android-test:
+    bash test/check-android-test.sh
 
 # Typecheck the crates a browser client links for wasm32-unknown-unknown. The
 # list is PORTABLE_CRATES in crates/thegn-core/tests/crate_boundaries.rs
@@ -405,6 +432,8 @@ ratchet-update:
     RATCHET_UPDATE=1 bash test/ratchet.sh gui-route-literal '{{gui_route_literal_pat}}' {{gui_route_literal_paths}}
     RATCHET_UPDATE=1 bash test/ratchet.sh cli-direct-connect '{{cli_direct_connect_pat}}' {{cli_direct_connect_paths}}
     RATCHET_UPDATE=1 bash test/ratchet.sh shared-frontend-io '{{shared_frontend_io_pat}}' {{shared_frontend_io_paths}}
+    RATCHET_UPDATE=1 RATCHET_EXEMPT='{{policy_const_exempt}}' bash test/ratchet.sh --count policy-const '{{policy_const_pat}}' {{policy_const_paths}}
+    bash test/policy-floors.sh --update crates gui
     RATCHET_UPDATE=1 bash test/ratchet.sh i18n-literal 'jump|type to filter|matches|dismiss|offline|VIM NORMAL|VIM INSERT|NORMAL|EMACS|LOC|New terminal|New folder|Move to folder' crates/thegn-host/src/chrome.rs crates/thegn-host/src/statusbar_left.rs crates/thegn-host/src/statusbar_badges.rs crates/thegn-host/src/run.rs crates/thegn-host/src/handlers/status_line.rs crates/thegn-host/src/palette.rs crates/thegn-host/src/keymap_specs.rs
     THEGN_RATCHET_UPDATE=1 cargo test -p thegn-core --test env_overlay_coverage
     THEGN_RATCHET_UPDATE=1 cargo test -p thegn-core --test fsperm_path_write_ratchet
@@ -754,7 +783,9 @@ check-features:
     cargo check -p thegn-host --features profiling
     cargo check -p thegn-host --features iroh
     cargo clippy -p thegn-svc -p thegn-host --features thegn-host/iroh --all-targets -- -D warnings
+    cargo clippy -p thegn-client --features iroh-test-relay --all-targets -- -D warnings
     cargo nextest run -p thegn-svc --features iroh -E 'test(iroh_reach::) | test(/^control::tests::.*(iroh|relay|relay_policy|control_address)/)'
+    cargo nextest run -p thegn-client --features iroh-test-relay -E 'test(iroh_transport::) | test(invitation::) | binary(views_integration) | binary(attach_integration)'
     cargo nextest run -p thegn-host --features iroh --test serve_iroh_relay_process
     cargo check -p tg-kit --features standalone
 
@@ -940,7 +971,16 @@ gui_route_literal_paths := "gui/thegn-gui/src ':!gui/thegn-gui/src/net'"
 cli_direct_connect_pat := 'cmd::session::connect\(|connect_daemon\(|ControlClient::new\('
 cli_direct_connect_paths := "crates/thegn-host/src/cmd ':!crates/thegn-host/src/cmd/session.rs' ':!crates/thegn-host/src/cmd/daemon.rs' ':!*_tests.rs' ':!*/tests.rs'"
 shared_frontend_io_pat := 'rusqlite|std::(fs|process)::|\btokio::|\b(tokio|rusqlite)\s*='
-shared_frontend_io_paths := "crates/thegn-proto/src crates/thegn-ui-core/src crates/thegn-term/src crates/thegn-client/src ':!crates/thegn-client/src/platform/native.rs' ':!crates/thegn-client/src/tests.rs'"
+shared_frontend_io_paths := "crates/thegn-proto/src crates/thegn-ui-core/src crates/thegn-term/src crates/thegn-client/src ':!crates/thegn-client/src/platform/native.rs' ':!crates/thegn-client/src/platform/iroh_transport.rs' ':!crates/thegn-client/src/tests.rs'"
+
+# Policy-constant ratchet inputs (shared by `ratchets` and `ratchet-update`; the
+# rule and tags are in test/policy-const-ratchet.txt). Counts named Duration
+# consts and limit-named integer consts per file; a `// policy: <config key>`,
+# `// mechanism:` or `// floor:` tag exempts one. `// floor:` consts are also
+# listed in docs/help/configuration.md by test/policy-floors.sh.
+policy_const_pat := 'const[[:space:]]+[A-Z][A-Z0-9_]*[[:space:]]*:[[:space:]]*((std::time|core::time|time)::)?Duration([^A-Za-z0-9_]|$)|const[[:space:]]+([A-Z0-9]+_)*(MAX|MIN|LIMIT|CAP|CAPACITY|QUOTA|BUDGET|TIMEOUT|THRESHOLD|CEILING|FLOOR|INTERVAL|DEADLINE|RETRIES|MS|SECS|BYTES)(_[A-Z0-9]+)*[[:space:]]*:[[:space:]]*[ui](8|16|32|64|128|size)([^A-Za-z0-9_]|$)'
+policy_const_exempt := '//[[:space:]]*(policy|mechanism|floor):[[:space:]]*[^[:space:]]'
+policy_const_paths := "crates/thegn-host/src gui/thegn-gui/src crates/thegn-svc/src/control ':!*_tests.rs' ':!*/tests.rs' ':!*/tests/*' ':!*fixture*' ':!*testkit*' ':!*test_support*'"
 
 # --- quality --------------------------------------------------------------
 
@@ -1046,6 +1086,13 @@ ratchets:
     bash test/ratchet.sh gui-route-literal '{{gui_route_literal_pat}}' {{gui_route_literal_paths}}
     bash test/ratchet.sh cli-direct-connect '{{cli_direct_connect_pat}}' {{cli_direct_connect_paths}}
     bash test/ratchet.sh shared-frontend-io '{{shared_frontend_io_pat}}' {{shared_frontend_io_paths}}
+    # Hardcoded timings and limits: no NEW untagged `const X: Duration` or
+    # limit-named integer const in render/daemon/GUI/control code (per-file
+    # counts, shrink-only; rule and tags in test/policy-const-ratchet.txt). The
+    # `// floor:` consts are listed in docs/help/configuration.md, drift-checked.
+    bash test/ratchet-count-test.sh
+    RATCHET_EXEMPT='{{policy_const_exempt}}' bash test/ratchet.sh --count policy-const '{{policy_const_pat}}' {{policy_const_paths}}
+    bash test/policy-floors.sh crates gui
     # NOTE: the host-key policy-chokepoint ratchet (THE-66) is enforced as a Rust
     # test in each crate's `platform_ratchet_tests.rs`
     # (`host_key_literals_stay_in_the_chokepoint`, allowlists
@@ -1091,7 +1138,7 @@ ratchets-all: ratchets
     cargo nextest run -p thegn-metrics -E 'test(/ratchet/)'
     cargo nextest run -p thegn-proc -E 'test(/ratchet/)'
 
-lint: ratchets perf-selftest check-wasm-test
+lint: ratchets perf-selftest check-wasm-test check-android-test
     @for t in treefmt shellcheck yamllint taplo; do command -v "$t" >/dev/null 2>&1 || { echo "lint: '$t' not found — run inside 'nix develop' (or 'direnv allow'); 'just doctor' for details"; exit 1; }; done
     # Formatting gate (treefmt, fail-on-change) — FIRST so drift fails fast before
     # the clippy compile. This is what makes `just lint` (and thus the merge-queue
@@ -1100,6 +1147,8 @@ lint: ratchets perf-selftest check-wasm-test
     # disables treefmt's cache, formats in place, then exits nonzero on any change.
     treefmt --ci
     cargo clippy --workspace --all-targets -- -D warnings
+    # GUI lockfile freshness (its own workspace; never compiled here).
+    just gui-lock-check
     # Every tracked shell script, not a hand-kept list — the list had drifted to
     # 9 of 20 files, silently excluding the user-facing setup-macos.sh and all
     # of scripts/ci/. `git ls-files` keeps new scripts covered by default.
@@ -1170,6 +1219,10 @@ changelog-lint:
 test-changelog-lint:
     python3 -B test/changelog_lint.py --selftest
 
+# THE-3233: keep the GUI aggregate gate's recipe coverage hermetic.
+test-gui-gates:
+    python3 -B -m unittest discover -s test/gui -p 'test_gui_gates.py'
+
 # Format everything via treefmt (rust, nix, bash, toml, yaml, markdown).
 fmt:
     nix fmt
@@ -1182,7 +1235,7 @@ fmt-check:
 # `cargo test`. This recipe is the single source of truth shared by the CI
 # `test` job and the pre-push hook. Doctests are `test-doc` (CI-only) — see
 # the note there.
-_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub
+_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub
     @echo "test shell checks passed"
 
 test: _test-shell
@@ -1505,6 +1558,7 @@ start name="dev": build
       . "$PWD/test/lib/instance.sh"; INST_STATE="$state" inst_restart "$pidfile" $$ || exit 1; exec env \
       "THEGN_ALACRITTY_CONFIG=$PWD/config/alacritty.toml" \
       "XDG_STATE_HOME=$state" \
+      "THEGN_STATE_DIR=$state" \
       "THEGN_NO_MIGRATE=1" \
       "{{bin}}"
 
@@ -1527,6 +1581,7 @@ install-clean: build
     exec env \
       "THEGN_ALACRITTY_CONFIG=$PWD/config/alacritty.toml" \
       "XDG_STATE_HOME=$state" \
+      "THEGN_STATE_DIR=$state" \
       "THEGN_NO_MIGRATE=1" \
       "{{bin}}"
 
@@ -1547,6 +1602,7 @@ start-dev name="dev": build
       . "$PWD/test/lib/instance.sh"; INST_STATE="$state" inst_restart "$pidfile" $$ || exit 1; exec env \
       "THEGN_ALACRITTY_CONFIG=$PWD/config/alacritty.toml" \
       "XDG_STATE_HOME=$state" \
+      "THEGN_STATE_DIR=$state" \
       "THEGN_NO_MIGRATE=1" \
       "THEGN_CHANNEL=dev" \
       "{{bin}}"
@@ -1672,6 +1728,7 @@ start-mq name="dev" gate="cargo build --workspace": build
       . "$PWD/test/lib/instance.sh"; INST_STATE="$state" inst_restart "$pidfile" $$ || exit 1; exec env \
       "THEGN_ALACRITTY_CONFIG=$PWD/config/alacritty.toml" \
       "XDG_STATE_HOME=$state" \
+      "THEGN_STATE_DIR=$state" \
       "THEGN_NO_MIGRATE=1" \
       "{{bin}}" --set merge_queue.enabled=true \
               --set 'merge_queue.gate_command={{gate}}' \
@@ -1708,6 +1765,7 @@ start-term name="dev" backend="": build-profiling (_apply-backend backend)
       'pidfile="$1"; lib="$2"; shift 2; . "$lib"; inst_record "$pidfile" $$ || exit 1; exec env "$@"' \
       sh "$pidfile" "$PWD/test/lib/instance.sh" \
       "XDG_STATE_HOME=$state" \
+      "THEGN_STATE_DIR=$state" \
       "SPRITES_TOKEN=${SPRITES_TOKEN:-}" \
       "THEGN_LOG=info,thegn::frame=debug,thegn::hydrate=debug,thegn::perf=debug" \
       "THEGN_PERF=1" \
@@ -1747,6 +1805,7 @@ start-term-release name="dev" backend="": release-profiling (_apply-backend back
       'pidfile="$1"; errlog="$2"; lib="$3"; shift 3; . "$lib"; inst_record "$pidfile" $$ || exit 1; exec env "$@" 2>"$errlog"' \
       sh "$pidfile" "$logs/stderr.log" "$PWD/test/lib/instance.sh" \
       "XDG_STATE_HOME=$state" \
+      "THEGN_STATE_DIR=$state" \
       "SPRITES_TOKEN=${SPRITES_TOKEN:-}" \
       "RUST_BACKTRACE=full" \
       "THEGN_LOG=debug,thegn=trace,thegn_core=trace,thegn_svc=trace" \
@@ -2227,7 +2286,8 @@ remote-parity *args:
 remote-daily *args:
     bash test/remote-daily.sh "$@"
 
-# ---- gui/ (the GPU client; its own cargo workspace, not part of `just ci`) ----
+# ---- gui/ (the GPU client; its own workspace, not compiled by `just ci`) ----
+# Only `gui-lock-check` runs from `just lint`.
 # See gui/TESTING.md. These compile a wgpu/winit/cosmic-text graph: on the build
 # box (`target/tools/bx run 'just gui-test'`), not on a busy laptop.
 
@@ -2236,6 +2296,11 @@ remote-daily *args:
 # without an adapter (see gui-gpu-test).
 gui-test *args:
     cd gui && cargo test --workspace {{args}}
+
+# Fail when gui/Cargo.lock is stale against gui/ or its shared path crates.
+# Fix: `cd gui && cargo update --workspace`.
+gui-lock-check:
+    cargo metadata --locked --manifest-path gui/Cargo.toml --format-version 1 >/dev/null
 
 # Only the pixel goldens (app + renderer), compare mode. A mismatch writes
 # <name>.actual.png and <name>.diff.png beside the golden; every run copies the
@@ -2268,3 +2333,24 @@ gui-gpu-test *args:
 # (test/gui/wasm-size-budget.txt).
 gui-check-wasm *args:
     test/gui/check-wasm.sh {{args}}
+
+# Clippy for the whole GUI workspace: every target, every feature, warnings denied.
+gui-clippy *args:
+    cd gui && cargo clippy --workspace --all-targets --all-features {{args}} -- -D warnings
+
+# The GUI's one aggregate gate (gui/ is its own workspace, so it is NOT in `just ci`).
+# Linux only (gui-gpu-test needs lavapipe). Run it on the Linux VM.
+# The wasm size budget joins this gate in G8a; this is the type-check part only.
+gui-ci: gui-clippy gui-test gui-golden gui-gpu-test
+    test/gui/check-wasm.sh --no-build
+    @command -v cargo-deny >/dev/null 2>&1 || { echo "gui-ci: 'cargo-deny' not found — run inside 'nix develop' (or 'direnv allow')"; exit 1; }
+    cd gui && cargo deny check
+    just _gui-check-windows
+
+# Compile the GUI's library and binaries for Windows MSVC. Missing std is a failure.
+_gui-check-windows:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rustlib="$(rustc --print sysroot)/lib/rustlib"
+    [ -d "$rustlib/x86_64-pc-windows-msvc" ] || { echo "_gui-check-windows: no rust-std for x86_64-pc-windows-msvc; use nix develop" >&2; exit 1; }
+    cd gui && cargo check --workspace --target x86_64-pc-windows-msvc

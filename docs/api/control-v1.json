@@ -563,6 +563,11 @@
       "path": "/v1/approvals/redeem"
     },
     {
+      "cap": "approvals.answer",
+      "method": "POST",
+      "path": "/v1/approvals/answer"
+    },
+    {
       "cap": "automations.halt",
       "method": "POST",
       "path": "/v1/automations/halt"
@@ -1220,6 +1225,12 @@
     },
     "WorkerApproveRequest": {
       "$ref": "#/definitions/WorkerApproveRequest"
+    },
+    "ApprovalAnswer": {
+      "$ref": "#/definitions/ApprovalAnswer"
+    },
+    "Decision": {
+      "$ref": "#/definitions/Decision"
     }
   },
   "definitions": {
@@ -8055,6 +8066,31 @@
         "allow"
       ],
       "description": "`workers.approve` request (operator only)."
+    },
+    "Decision": {
+      "type": "string",
+      "enum": [
+        "approve",
+        "reject"
+      ]
+    },
+    "ApprovalAnswer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "notification_id": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "decision": {
+          "$ref": "#/definitions/Decision"
+        }
+      },
+      "required": [
+        "notification_id",
+        "decision"
+      ],
+      "description": "`approvals.answer`: answer one pending request named by its notification id."
     }
   }
 }

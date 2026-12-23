@@ -1480,6 +1480,24 @@ mod usage_actions_regressions {
     }
 
     #[test]
+    fn signed_out_codex_row_shows_the_login_note_with_its_home() {
+        let account = AccountUsage::unavailable("codex", "pipeline", "compat")
+            .with_home("/homes/pipeline")
+            .with_reason(thegn_core::usage::UsageReason::SignedOut, "compat");
+        let sections = sections(
+            &UsagePayload {
+                accounts: vec![account],
+                ..Default::default()
+            },
+            None,
+            &cfg(),
+        );
+        assert!(sections.iter().any(|section| matches!(section, Section::Table(table)
+            if matches!(&table.rows[0][2], Cell::Text(note, _)
+                if note == "signed out — run `codex login` (CODEX_HOME=/homes/pipeline)"))));
+    }
+
+    #[test]
     fn stale_windows_are_dim_and_show_their_last_good_age() {
         let now = thegn_core::util::now();
         let mut stale = AccountUsage::unavailable("claude", "Work", "fetch failed");

@@ -219,6 +219,7 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
     ("automations.resume", "{}", "{paused}"),
     // b155 Lead spine.
     ("approvals.redeem", "{nonce, decision}", "{resolved}"),
+    ("approvals.answer", "ApprovalAnswer", "{resolved, issue_id, stage}"),
     ("automations.halt", "{keep_sessions}", "{paused, killed}"),
     // Agent-only cloud worker requests (THE-2878) are registered below;
     // response DTOs still need schema-backed snapshot coverage.
@@ -267,6 +268,54 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
     ("pairings.approve", "—", "{approved}"),
     ("daemon.shutdown", "—", "{shutdown}"),
 ];
+
+/// Routes that sit outside the capability catalog (THE-3969): `(method, path,
+/// request, response)`. `/v1/events/sse` is a second path of the
+/// `events.subscribe` capability, so it has no `API_CALLS` row of its own.
+/// Cells follow the same rules as [`ROUTE_TYPES`]; the pairing HTML page and
+/// the event stream have no JSON body, so they are `—`. `/health` replies
+/// with `{"ok": true}`.
+pub static PUBLIC_ROUTES: &[(&str, &str, &str, &str)] = &[
+    ("GET", "/health", "—", "{ok}"),
+    ("GET", "/pair", "—", "—"),
+    ("POST", "/v1/pair", "PairBody", "PairReply"),
+    ("GET", "/v1/events/sse", "EventsQuery", "—"),
+];
+
+/// Render one request/reply cell for the committed schema: `null` for `—`,
+/// `{"inline": shape}` for an inline JSON shape, otherwise a `$ref` into the
+/// snapshot's `types` (preferred) or `definitions`. `None` when a named type
+/// is in neither map.
+pub fn cell_schema(
+    cell: &str,
+    types: &serde_json::Map<String, serde_json::Value>,
+    definitions: &serde_json::Map<String, serde_json::Value>,
+) -> Option<serde_json::Value> {
+    if cell == "—" {
+        return Some(serde_json::Value::Null);
+    }
+    if cell.starts_with('{') {
+        return Some(serde_json::json!({ "inline": cell }));
+    }
+    let section = if types.contains_key(cell) {
+        "types"
+    } else if definitions.contains_key(cell) {
+        "definitions"
+    } else {
+        return None;
+    };
+    Some(serde_json::json!({ "$ref": format!("#/{section}/{cell}") }))
+}
+
+/// How many [`ROUTE_TYPES`] cells are inline `{...}` shapes rather than a
+/// named wire type.
+pub fn inline_shape_count() -> usize {
+    ROUTE_TYPES
+        .iter()
+        .flat_map(|(_, req, resp)| [req, resp])
+        .filter(|cell| cell.starts_with('{'))
+        .count()
+}
 
 /// The `(request, response)` cells for a capability, if it has a row.
 pub fn route_types_for(cap: &str) -> Option<(&'static str, &'static str)> {
@@ -346,6 +395,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Shrink-only ratchet (THE-3969): replacing an inline shape with a named
+    /// wire type lowers the count, so lower this pin in the same change. A new
+    /// inline string raises the count and fails the test: add a DTO instead.
+    const INLINE_SHAPE_PIN: usize = 112;
+
+    #[test]
+    fn inline_shape_count_is_pinned_and_shrink_only() {
+        let count = inline_shape_count();
+        assert!(
+            count <= INLINE_SHAPE_PIN,
+            "ROUTE_TYPES has {count} inline shapes, pin is {INLINE_SHAPE_PIN}: \
+             add a named DTO to the wire snapshot instead of a new inline string"
+        );
+        assert_eq!(
+            count, INLINE_SHAPE_PIN,
+            "inline shapes shrank to {count}: lower INLINE_SHAPE_PIN to match"
+        );
+    }
+
+    #[test]
+    fn cell_schema_renders_null_inline_and_refs() {
+        let mut types = serde_json::Map::new();
+        types.insert("A".to_owned(), serde_json::json!({}));
+        let mut defs = serde_json::Map::new();
+        defs.insert("B".to_owned(), serde_json::json!({}));
+        assert_eq!(
+            cell_schema("—", &types, &defs),
+            Some(serde_json::Value::Null)
+        );
+        assert_eq!(
+            cell_schema("{x}", &types, &defs),
+            Some(serde_json::json!({ "inline": "{x}" }))
+        );
+        assert_eq!(
+            cell_schema("A", &types, &defs),
+            Some(serde_json::json!({ "$ref": "#/types/A" }))
+        );
+        assert_eq!(
+            cell_schema("B", &types, &defs),
+            Some(serde_json::json!({ "$ref": "#/definitions/B" }))
+        );
+        assert_eq!(cell_schema("C", &types, &defs), None);
     }
 
     #[test]

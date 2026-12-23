@@ -235,6 +235,7 @@ pub fn rule(verb: Verb) -> Rule {
         Verb::WorkersCollect => Rule::AllowIf,
         // b155 (6a, 6f).
         Verb::ApprovalsRedeem => Rule::Refuse(NO_REDEEM),
+        Verb::ApprovalsAnswer => Rule::Refuse(NO_REDEEM),
         Verb::AutomationsHalt => Rule::Refuse(NO_HALT),
         // b155 (THE-2171): landing is never a Lead call. The stage executor
         // enqueues and drains with its own (unconfined) authority after a
@@ -870,6 +871,7 @@ mod tests {
         (Verb::AutomationsPause, Allow),
         (Verb::AutomationsResume, Refuse),
         (Verb::ApprovalsRedeem, Refuse),
+        (Verb::ApprovalsAnswer, Refuse),
         (Verb::AutomationsHalt, Refuse),
         (Verb::McpProxyProfileEnv, AllowIf),
         (Verb::ProducersStatus, Allow),
@@ -993,7 +995,7 @@ mod tests {
 
     #[test]
     fn b155_rows_redeem_and_halt_refused_outward_and_profile_env_daemon_gated() {
-        for verb in [Verb::ApprovalsRedeem, Verb::AutomationsHalt] {
+        for verb in [Verb::ApprovalsRedeem, Verb::ApprovalsAnswer, Verb::AutomationsHalt] {
             let msg = check(verb, &RequestShape::Opaque).unwrap_err().to_string();
             assert!(msg.starts_with(REFUSAL_PREFIX), "{msg}");
         }
