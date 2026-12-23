@@ -1038,7 +1038,11 @@ fn clear_gate(
 /// on `spawn_blocking`, reports its outcome as a [`DriveMsg::Note`] (or
 /// `Done`/`Failed` for a land), and kicks a model refresh.
 pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
-    let row = ctx.model.panel.merge_queue.get(cursor);
+    // The cursor indexes the section's VISIBLE list, which a selected pipeline
+    // lane narrows; indexing the unfiltered queue acted on another branch.
+    let lane = crate::panel::scope::pipeline_lane();
+    let row =
+        crate::panel::sections::merge_queue::row_at_cursor(ctx.model, lane.as_deref(), cursor);
     let action = match row_action_for(key, row.map(|r| r.status.as_str())) {
         Ok(a) => a,
         Err(hint) => {
