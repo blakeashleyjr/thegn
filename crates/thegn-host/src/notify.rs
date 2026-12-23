@@ -874,6 +874,9 @@ mod tests {
         let mut cfg = NotificationsConfig::default();
         cfg.rules.push(NotificationRule {
             kind: Some("calendar_reminder".into()),
+            // Narrow to this test's source: the process-global state is shared
+            // with concurrent calendar reminder tests.
+            source: Some("cal:headless".into()),
             route: Some(vec!["inbox".into(), "toast".into()]),
             ..Default::default()
         });
@@ -894,7 +897,9 @@ mod tests {
         assert!(row.is_some());
         let mut toasts = 0;
         while let Ok(kind) = rx.try_recv() {
-            if matches!(kind, crate::hydrate::RefreshKind::Toast { .. }) {
+            if matches!(&kind, crate::hydrate::RefreshKind::Toast { message, .. }
+                if message.contains("standup now"))
+            {
                 toasts += 1;
             }
         }

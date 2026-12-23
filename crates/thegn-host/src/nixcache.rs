@@ -44,6 +44,9 @@ pub const SANDBOX_PORT: u16 = 8484;
 /// Bound concurrent `nix-store --dump` subprocesses so a burst of substitutions
 /// can't fork-bomb the host. Each held permit rides its NAR stream's lifetime.
 static NAR_SEM: Semaphore = Semaphore::const_new(8);
+/// How long a dump may linger after closing stdout before the stream errors
+/// and the child is killed (dropped), freeing its `NAR_SEM` permit.
+const NAR_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Default)]
 struct CacheTrust {
@@ -432,7 +435,7 @@ async fn nar(
     };
     (
         [(header::CONTENT_TYPE, "application/x-nix-nar")],
-        Body::from_stream(nar_stream(stdout, child, permit)),
+        Body::from_stream(nar_stream(stdout, child, permit, NAR_EXIT_WAIT)),
     )
         .into_response()
 }
@@ -446,6 +449,7 @@ fn nar_stream(
     stdout: tokio::process::ChildStdout,
     child: Child,
     permit: tokio::sync::SemaphorePermit<'static>,
+    exit_wait: std::time::Duration,
 ) -> impl Stream<Item = std::io::Result<Bytes>> + Send + 'static {
     use futures::StreamExt as _;
     futures::stream::unfold(
@@ -454,15 +458,21 @@ fn nar_stream(
             let (mut inner, mut child, permit) = state?;
             match inner.next().await {
                 Some(item) => Some((item, Some((inner, child, permit)))),
-                None => match child.wait().await {
-                    Ok(status) if status.success() => None,
-                    Ok(status) => Some((
+                None => match tokio::time::timeout(exit_wait, child.wait()).await {
+                    Err(_) => Some((
+                        Err(std::io::Error::other(
+                            "nix-store --dump did not exit after closing stdout",
+                        )),
+                        None,
+                    )),
+                    Ok(Ok(status)) if status.success() => None,
+                    Ok(Ok(status)) => Some((
                         Err(std::io::Error::other(format!(
                             "nix-store --dump exited unsuccessfully: {status}"
                         ))),
                         None,
                     )),
-                    Err(error) => Some((Err(error), None)),
+                    Ok(Err(error)) => Some((Err(error), None)),
                 },
             }
         },
@@ -719,6 +729,14 @@ mod tests {
 
     #[cfg(unix)]
     async fn collect_nar(script: &str) -> Vec<std::io::Result<Bytes>> {
+        collect_nar_with(script, NAR_EXIT_WAIT).await
+    }
+
+    #[cfg(unix)]
+    async fn collect_nar_with(
+        script: &str,
+        exit_wait: std::time::Duration,
+    ) -> Vec<std::io::Result<Bytes>> {
         use futures::StreamExt as _;
         let mut child = Command::new("sh")
             .args(["-c", script])
@@ -729,7 +747,7 @@ mod tests {
             .unwrap();
         let stdout = child.stdout.take().unwrap();
         let permit = NAR_SEM.acquire().await.unwrap();
-        nar_stream(stdout, child, permit).collect().await
+        nar_stream(stdout, child, permit, exit_wait).collect().await
     }
 
     /// Regression: the NAR body used to end cleanly at stdout EOF whatever the
@@ -746,6 +764,20 @@ mod tests {
         assert_eq!(data, b"partial");
         let last = items.last().expect("stream yields items");
         assert!(last.is_err(), "a failed dump must end in an error");
+    }
+
+    /// A dump that closes stdout but keeps running must not pin the stream
+    /// (and its `NAR_SEM` permit) forever.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nar_stream_errors_when_the_dump_hangs_after_closing_stdout() {
+        let items = collect_nar_with(
+            "printf partial; exec 1>&-; exec sleep 60",
+            std::time::Duration::from_millis(200),
+        )
+        .await;
+        let last = items.last().expect("stream yields items");
+        assert!(last.is_err(), "a hung dump must end in an error");
     }
 
     #[cfg(unix)]
