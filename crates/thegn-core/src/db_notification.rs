@@ -480,7 +480,7 @@ impl NotificationStore for Db {
 
     fn mark_kind_read_for_worktree(&self, kind: &str, worktree_path: &str) -> Result<usize> {
         Ok(self.conn().execute(
-            "UPDATE notifications SET read=1 WHERE kind=?1 AND worktree_path=?2 AND read=0",
+            "UPDATE notifications SET read=1 WHERE kind=?1 AND worktree_path=?2 AND read=0 AND NOT (kind='agent_attention' AND issue_id LIKE 'approval:%')",
             params![kind, worktree_path],
         )?)
     }
@@ -492,10 +492,14 @@ impl NotificationStore for Db {
         )?)
     }
 
-    /// Mark all notifications as read.
+    /// Mark all notifications as read. A pending approval request
+    /// (`agent_attention` with an `approval:` source ref) is never touched: only
+    /// `approvals.resolve`/`answer` retire it (THE-4040).
     fn mark_all_notifications_read(&self) -> Result<()> {
-        self.conn()
-            .execute("UPDATE notifications SET read=1 WHERE read IS NOT 1", [])?;
+        self.conn().execute(
+            "UPDATE notifications SET read=1 WHERE read IS NOT 1 AND NOT (kind='agent_attention' AND issue_id LIKE 'approval:%')",
+            [],
+        )?;
         Ok(())
     }
 
@@ -531,7 +535,7 @@ impl NotificationStore for Db {
             .join(",");
         arms.push(format!("worktree_path NOT IN ({ph})"));
         let sql = format!(
-            "UPDATE notifications SET read=1 WHERE read IS NOT 1 AND ({})",
+            "UPDATE notifications SET read=1 WHERE read IS NOT 1 AND NOT (kind='agent_attention' AND issue_id LIKE 'approval:%') AND ({})",
             arms.join("\n    OR ")
         );
         let binds = repo_paths.iter().chain(all_known.iter());
@@ -542,7 +546,7 @@ impl NotificationStore for Db {
 
     fn mark_notifications_read_for_worktree(&self, worktree_path: &str) -> Result<()> {
         self.conn().execute(
-            "UPDATE notifications SET read=1 WHERE worktree_path=?1 AND read IS NOT 1",
+            "UPDATE notifications SET read=1 WHERE worktree_path=?1 AND read IS NOT 1 AND NOT (kind='agent_attention' AND issue_id LIKE 'approval:%')",
             params![worktree_path],
         )?;
         Ok(())
@@ -579,7 +583,10 @@ impl NotificationStore for Db {
     }
 
     fn delete_all_notifications(&self) -> Result<usize> {
-        Ok(self.conn().execute("DELETE FROM notifications", [])?)
+        Ok(self.conn().execute(
+            "DELETE FROM notifications WHERE NOT (kind='agent_attention' AND issue_id LIKE 'approval:%' AND read IS NOT 1)",
+            [],
+        )?)
     }
 
     fn put_attention_ack(
@@ -1955,6 +1962,40 @@ mod tests {
             before,
             "marking already-read rows must not write them again"
         );
+    }
+
+    #[test]
+    fn bulk_clears_leave_a_pending_approval_unread() {
+        let db = Db::open_memory().unwrap();
+        let sha = "a".repeat(40);
+        let source = format!("approval:linear:THE-1:land@{sha}");
+        db.put_notification("agent_attention", &source, "approve?", "/wt/a")
+            .unwrap();
+        db.put_notification("status_changed", "THE-2", "b", "/wt/a")
+            .unwrap();
+        let pending = |db: &Db| {
+            db.get_unread_notifications()
+                .unwrap()
+                .into_iter()
+                .filter(|n| n.source_ref == source)
+                .count()
+        };
+
+        db.mark_all_notifications_read().unwrap();
+        assert_eq!(pending(&db), 1);
+        db.mark_notifications_read_for_worktree("/wt/a").unwrap();
+        assert_eq!(pending(&db), 1);
+        db.mark_kind_read_for_worktree("agent_attention", "/wt/a")
+            .unwrap();
+        assert_eq!(pending(&db), 1);
+        db.mark_notifications_read_scoped(&[], &[]).unwrap();
+        assert_eq!(pending(&db), 1);
+        db.mark_notifications_read_scoped(&["/wt/a".to_string()], &["/wt/a".to_string()])
+            .unwrap();
+        assert_eq!(pending(&db), 1);
+        db.delete_all_notifications().unwrap();
+        assert_eq!(pending(&db), 1);
+        assert_eq!(db.get_unread_notifications().unwrap().len(), 1);
     }
 
     #[test]
