@@ -692,6 +692,13 @@ change.
 - **THEN** it is reported as finished, and no validation, transition or finding
   is proposed for it
 
+#### Scenario: A lane in a closed or unrecognized status is left alone
+
+- **WHEN** a roster row's status is a closed lane disposition (landed,
+  superseded, or keep) or an unrecognized stored status
+- **THEN** the supervisor holds the lane, proposing no validation, transition
+  or finding for it
+
 #### Scenario: Deciding twice over unchanged facts decides the same thing
 
 - **WHEN** the supervisor's decision is computed twice over the same recorded

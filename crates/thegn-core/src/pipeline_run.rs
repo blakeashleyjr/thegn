@@ -435,7 +435,10 @@ pub fn verify_report(f: &VerifyFacts) -> VerifyReport {
             refuse(&mut reasons, &mut kinds, kind, reason);
         }
     }
-    if f.worktree_state == Some(WorktreeState::Unknown) {
+    if f.worktree_state == Some(WorktreeState::Unknown)
+        || f.artifact_probe_unknown
+        || f.artifact_snapshot_moved
+    {
         refuse(
             &mut reasons,
             &mut kinds,
@@ -444,21 +447,27 @@ pub fn verify_report(f: &VerifyFacts) -> VerifyReport {
                 .into(),
         );
     }
-    if !f.exists && std::path::Path::new(a).is_absolute() {
+    let plain_relative = !a.is_empty()
+        && std::path::Path::new(a)
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)));
+    if !plain_relative {
         refuse(
             &mut reasons,
             &mut kinds,
             VerifyRefusal::Absent,
-            format!("artifact path must be relative to the worktree (got {a:?})"),
+            format!(
+                "artifact path must be relative to the worktree and stay inside it (got {a:?})"
+            ),
         );
-    } else if !f.exists {
+    } else if !f.exists && !f.artifact_snapshot_moved {
         refuse(
             &mut reasons,
             &mut kinds,
             VerifyRefusal::Absent,
             format!("artifact {a:?} does not exist under the worktree"),
         );
-    } else if !f.tracked {
+    } else if !f.tracked && !f.artifact_probe_unknown && !f.artifact_snapshot_moved {
         refuse(
             &mut reasons,
             &mut kinds,
@@ -1533,6 +1542,81 @@ mod tests {
                 .warnings
                 .iter()
                 .any(|warning| warning.contains("legacy row"))
+        );
+    }
+
+    #[test]
+    fn an_existing_artifact_path_that_is_invalid_or_noncanonical_is_refused() {
+        for invalid in ["/tmp/handoff.md", "../handoff.md", "./handoff.md"] {
+            let mut f = good_stage_facts();
+            f.artifact = Some(invalid.into());
+            f.exists = true;
+            f.tracked = true;
+            let report = verify_report(&f);
+            assert!(!report.ok, "{invalid:?} was accepted: {report:?}");
+            assert!(
+                report.refusals.contains(&VerifyRefusal::Absent),
+                "{report:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_artifact_probe_refuses_as_unobservable_not_uncommitted() {
+        let mut f = good_stage_facts();
+        f.tracked = false;
+        f.artifact_probe_unknown = true;
+        let report = verify_report(&f);
+        assert!(!report.ok);
+        assert!(
+            report.refusals.contains(&VerifyRefusal::WorktreeUnknown),
+            "{report:?}"
+        );
+        assert!(
+            !report.refusals.contains(&VerifyRefusal::Uncommitted),
+            "an unobservable probe must not be reported as an uncommitted artifact: {report:?}"
+        );
+        assert!(
+            !report.reasons.iter().any(|reason| reason.contains("commit it")),
+            "{report:?}"
+        );
+
+        let mut moved = good_stage_facts();
+        moved.artifact_snapshot_moved = true;
+        let moved = verify_report(&moved);
+        assert!(!moved.ok);
+        assert!(
+            moved.refusals.contains(&VerifyRefusal::WorktreeUnknown),
+            "{moved:?}"
+        );
+    }
+
+    #[test]
+    fn a_moved_snapshot_that_saw_no_artifact_refuses_as_unobservable() {
+        let mut f = good_stage_facts();
+        f.exists = false;
+        f.tracked = false;
+        f.artifact_snapshot_moved = true;
+        let report = verify_report(&f);
+        assert!(!report.ok);
+        assert!(
+            report.refusals.contains(&VerifyRefusal::WorktreeUnknown),
+            "{report:?}"
+        );
+        assert!(
+            !report.refusals.contains(&VerifyRefusal::Absent),
+            "a moved snapshot must not be reported as a missing artifact: {report:?}"
+        );
+        assert!(
+            !report.refusals.contains(&VerifyRefusal::Uncommitted),
+            "{report:?}"
+        );
+        assert!(
+            !report
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("does not exist")),
+            "{report:?}"
         );
     }
 
