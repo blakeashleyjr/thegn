@@ -172,9 +172,442 @@ pub fn resolve_instance(name: &str, installed: &InstalledInstances) -> Result<In
     })
 }
 
+/// Variable naming the instance a pane, agent or hook belongs to.
+pub const INSTANCE_NAME_VAR: &str = "THEGN_INSTANCE";
+
+/// Variable that carries [`reassert_snippet`] into a shell. Reserved: never
+/// inherited from a parent launch, always installed fresh.
+pub const REASSERT_VAR: &str = "THEGN_ENV_REASSERT";
+
+/// Variable that carries the user's own `ZDOTDIR` past the zsh integration
+/// directory. Reserved like [`REASSERT_VAR`].
+pub const ZDOTDIR_USER_VAR: &str = "THEGN_ZDOTDIR_USER";
+
+/// The members of [`INSTANCE_VARS`] that are fresh per-launch context (the
+/// daemon-owned session and socket identity, the worktree a launch belongs
+/// to, the hook event) rather than routing to an installation. A launch may
+/// supply these itself; they are never inherited and never reset by the
+/// post-rc restoration.
+pub const LAUNCH_CONTEXT_VARS: &[&str] = &[
+    "THEGN_CONTROL_SOCKET",
+    "THEGN_SESSION_ID",
+    "THEGN_WORKTREE",
+    "THEGN_BRANCH",
+    "THEGN_WORKSPACE",
+    "THEGN_REPO_ROOT",
+    "THEGN_FORKED_FROM",
+    "THEGN_FORK_SCROLLBACK",
+    "THEGN_PROMPT",
+    "THEGN_EVENT",
+];
+
+fn is_reserved_var(key: &str) -> bool {
+    INSTANCE_VARS.contains(&key)
+        || key == INSTANCE_NAME_VAR
+        || key == REASSERT_VAR
+        || key == ZDOTDIR_USER_VAR
+}
+
+fn put(out: &mut Vec<(String, String)>, key: String, value: String) {
+    out.retain(|(existing, _)| *existing != key);
+    out.push((key, value));
+}
+
+/// Compose a child environment: `inherited` (already allowlist-filtered) with
+/// every instance routing variable removed, then the launch's own `overlay`
+/// (routing variables dropped, launch context kept), then the selected
+/// instance's `exports` last so nothing can shadow them.
+pub fn compose_launch_env(
+    inherited: Vec<(String, String)>,
+    overlay: &[(String, String)],
+    exports: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (key, value) in inherited {
+        if !is_reserved_var(&key) {
+            put(&mut out, key, value);
+        }
+    }
+    for (key, value) in overlay {
+        if !is_reserved_var(key) || LAUNCH_CONTEXT_VARS.contains(&key.as_str()) {
+            put(&mut out, key.clone(), value.clone());
+        }
+    }
+    for (key, value) in exports {
+        put(&mut out, key.clone(), value.clone());
+    }
+    out
+}
+
+/// How a launch argv relates to the local installation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchKind {
+    /// A local shell at this argv index, possibly behind benign wrappers.
+    Shell(usize),
+    /// Another local program: it gets the instance environment.
+    Local,
+    /// A remote or confining launcher (ssh, container, sandbox): host paths
+    /// and authority are not exported to it.
+    Isolated,
+}
+
+const SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "fish", "ksh", "mksh"];
+const BENIGN_WRAPPERS: &[&str] = &[
+    "systemd-run",
+    "env",
+    "nice",
+    "ionice",
+    "setsid",
+    "taskset",
+    "prlimit",
+    "timeout",
+    "stdbuf",
+    "nohup",
+];
+const ISOLATING_LAUNCHERS: &[&str] = &[
+    "ssh",
+    "mosh",
+    "mosh-client",
+    "podman",
+    "docker",
+    "bwrap",
+    "firejail",
+    "nsjail",
+    "sandbox-exec",
+    "nsenter",
+    "lxc",
+    "incus",
+    "kubectl",
+    "apptainer",
+    "singularity",
+];
+
+/// Final path component of a program word.
+pub fn program_name(word: &str) -> &str {
+    word.rsplit(['/', '\\']).next().unwrap_or(word)
+}
+
+fn next_operand(argv: &[String], start: usize) -> usize {
+    let mut index = start;
+    while let Some(arg) = argv.get(index) {
+        if matches!(arg.as_str(), "-u" | "-n" | "-c" | "-p" | "-C" | "-S") {
+            index += 2;
+        } else if arg.starts_with('-') || arg.contains('=') {
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    index
+}
+
+/// Classify what `argv` launches, looking through benign wrappers such as
+/// `systemd-run`, `env` and `nice`.
+pub fn classify_launch(argv: &[String]) -> LaunchKind {
+    let mut index = 0;
+    while let Some(word) = argv.get(index) {
+        let name = program_name(word);
+        if ISOLATING_LAUNCHERS.contains(&name) {
+            return LaunchKind::Isolated;
+        }
+        if SHELLS.contains(&name) {
+            return LaunchKind::Shell(index);
+        }
+        if !BENIGN_WRAPPERS.contains(&name) {
+            return LaunchKind::Local;
+        }
+        index = match argv.iter().skip(index + 1).position(|arg| arg == "--") {
+            Some(offset) => index + 1 + offset + 1,
+            None => next_operand(argv, index + 1),
+        };
+    }
+    LaunchKind::Local
+}
+
+fn valid_var_name(key: &str) -> bool {
+    key.bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Routing variables a shell must lose after rc processing: every instance
+/// routing variable the selected instance does not itself set.
+pub fn reassert_unset(exports: &[(String, String)]) -> Vec<&'static str> {
+    INSTANCE_VARS
+        .iter()
+        .copied()
+        .filter(|key| {
+            !LAUNCH_CONTEXT_VARS.contains(key) && !exports.iter().any(|(set, _)| set.as_str() == *key)
+        })
+        .collect()
+}
+
+/// POSIX `sh` text that removes stale routing variables and re-exports
+/// `exports`, once per shell, after rc files (for example home-manager session
+/// vars) have reset them. The once-marker is a shell-local variable (never
+/// exported, so every fresh shell restores again) and is read with `-`, so it
+/// is safe under `set -u`.
+pub fn reassert_snippet(exports: &[(String, String)]) -> String {
+    let mut body = String::new();
+    let unset = reassert_unset(exports);
+    if !unset.is_empty() {
+        body.push_str("unset -v ");
+        body.push_str(&unset.join(" "));
+        body.push_str("; ");
+    }
+    for (key, value) in exports {
+        if !valid_var_name(key) {
+            continue;
+        }
+        let quoted = value.replace('\'', "'\\''");
+        body.push_str(&format!("export {key}='{quoted}'; "));
+    }
+    format!("if [ -z \"${{__thegn_reasserted-}}\" ]; then {body}__thegn_reasserted=1; fi")
+}
+
+/// The same restoration in fish syntax.
+pub fn reassert_fish(exports: &[(String, String)]) -> String {
+    let mut body = String::new();
+    for key in reassert_unset(exports) {
+        body.push_str(&format!("set -e {key}; "));
+    }
+    for (key, value) in exports {
+        if !valid_var_name(key) {
+            continue;
+        }
+        let quoted = value.replace('\\', "\\\\").replace('\'', "\\'");
+        body.push_str(&format!("set -gx {key} '{quoted}'; "));
+    }
+    format!("if not set -q __thegn_reasserted; {body}set -g __thegn_reasserted 1; end")
+}
+
+/// A shell launch rewritten to restore the instance after rc processing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellEntry {
+    pub argv: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// Index of the script operand of a `-c`-style invocation (`-c`, `-lc`, ...).
+fn command_script_index(argv: &[String], start: usize) -> Option<usize> {
+    for (index, arg) in argv.iter().enumerate().skip(start) {
+        let flags = arg.strip_prefix('-')?;
+        if arg == "--" {
+            return None;
+        }
+        if flags.starts_with('-') {
+            continue;
+        }
+        if flags.chars().all(|c| c.is_ascii_alphabetic()) && flags.contains('c') {
+            return (index + 1 < argv.len()).then_some(index + 1);
+        }
+    }
+    None
+}
+
+/// Install the restoration at the shell at `shell_index` of `argv`.
+///
+/// * A command invocation (`sh -lc CMD`, which never shows a prompt) gets the
+///   restoration prepended to its script, which runs after login files.
+/// * Interactive bash prepends it to the inherited `PROMPT_COMMAND`
+///   (`existing_prompt_command`), preserving prompt hooks.
+/// * Interactive zsh points `ZDOTDIR` at `zdotdir`, whose `.zshenv` installs a
+///   first-prompt hook; `user_zdotdir` is the user's own directory.
+/// * Interactive fish runs it as an init command, which fish evaluates after
+///   `config.fish`.
+pub fn shell_entry(
+    argv: &[String],
+    shell_index: usize,
+    exports: &[(String, String)],
+    existing_prompt_command: Option<&str>,
+    zdotdir: Option<&Path>,
+    user_zdotdir: Option<&str>,
+) -> ShellEntry {
+    let posix = reassert_snippet(exports);
+    let name = argv.get(shell_index).map_or("", |word| program_name(word));
+    let mut out = argv.to_vec();
+    let mut env = vec![(REASSERT_VAR.to_owned(), posix.clone())];
+    let args_start = shell_index + 1;
+    if let Some(script) = command_script_index(&out, args_start) {
+        let prefix = if name == "fish" {
+            reassert_fish(exports)
+        } else {
+            posix
+        };
+        out[script] = format!("{prefix}\n{}", out[script]);
+        return ShellEntry { argv: out, env };
+    }
+    match name {
+        "bash" => {
+            let mut hook = String::from("eval \"${THEGN_ENV_REASSERT-}\"");
+            if let Some(previous) = existing_prompt_command.filter(|v| !v.trim().is_empty()) {
+                hook.push('\n');
+                hook.push_str(previous);
+            }
+            env.push(("PROMPT_COMMAND".to_owned(), hook));
+        }
+        "fish" => {
+            out.insert(args_start, reassert_fish(exports));
+            out.insert(args_start, "-C".to_owned());
+        }
+        "zsh" => {
+            if let Some(dir) = zdotdir {
+                env.push(("ZDOTDIR".to_owned(), dir.to_string_lossy().into_owned()));
+                env.push((
+                    ZDOTDIR_USER_VAR.to_owned(),
+                    user_zdotdir.unwrap_or_default().to_owned(),
+                ));
+            }
+        }
+        _ => {}
+    }
+    ShellEntry { argv: out, env }
+}
+
+/// `.zshenv` for the zsh integration directory: restore the user's `ZDOTDIR`,
+/// run their `.zshenv`, then install a one-shot first-prompt restoration (zsh
+/// has no `PROMPT_COMMAND`).
+pub const ZSH_INTEGRATION_ZSHENV: &str = r#"# Generated by thegn: restores the selected instance after rc files.
+ZDOTDIR="${THEGN_ZDOTDIR_USER:-$HOME}"
+[[ -r "$ZDOTDIR/.zshenv" ]] && source "$ZDOTDIR/.zshenv"
+__thegn_reassert_precmd() {
+  eval "${THEGN_ENV_REASSERT-}"
+  precmd_functions=(${precmd_functions:#__thegn_reassert_precmd})
+  unset -f __thegn_reassert_precmd
+}
+precmd_functions=(__thegn_reassert_precmd $precmd_functions)
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pair(key: &str, value: &str) -> (String, String) {
+        (key.to_owned(), value.to_owned())
+    }
+
+    fn get<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        env.iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn argv(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| (*w).to_owned()).collect()
+    }
+
+    #[test]
+    fn composed_env_drops_inherited_and_overlay_routing_but_keeps_launch_context() {
+        let inherited = vec![
+            pair("PATH", "/usr/bin"),
+            pair("THEGN_CONTROL_TOKEN", "secret"),
+            pair("THEGN_ROUTE_TOKEN", "secret"),
+            pair("THEGN_DIR", "/stale"),
+            pair("THEGN_PROFILE", "stale"),
+            pair("XDG_CONFIG_HOME", "/stale"),
+            pair("THEGN_SESSION_ID", "inherited"),
+            pair(REASSERT_VAR, "stale"),
+            pair("LANG", "C"),
+        ];
+        let overlay = vec![
+            pair("THEGN_SESSION_ID", "fresh"),
+            pair("THEGN_CONTROL_SOCKET", "/run/d.sock"),
+            pair("THEGN_CONTROL_ADDR", "stale"),
+            pair("XDG_STATE_HOME", "/stale"),
+            pair("EXTRA", "1"),
+        ];
+        let exports = vec![pair("XDG_STATE_HOME", "/dev/state"), pair("PATH", "/dev/bin")];
+        let env = compose_launch_env(inherited, &overlay, &exports);
+        assert_eq!(get(&env, "THEGN_CONTROL_TOKEN"), None);
+        assert_eq!(get(&env, "THEGN_ROUTE_TOKEN"), None);
+        assert_eq!(get(&env, "THEGN_DIR"), None);
+        assert_eq!(get(&env, "THEGN_PROFILE"), None);
+        assert_eq!(get(&env, "XDG_CONFIG_HOME"), None);
+        assert_eq!(get(&env, "THEGN_CONTROL_ADDR"), None);
+        assert_eq!(get(&env, REASSERT_VAR), None);
+        assert_eq!(get(&env, "THEGN_SESSION_ID"), Some("fresh"));
+        assert_eq!(get(&env, "THEGN_CONTROL_SOCKET"), Some("/run/d.sock"));
+        assert_eq!(get(&env, "XDG_STATE_HOME"), Some("/dev/state"));
+        assert_eq!(get(&env, "PATH"), Some("/dev/bin"));
+        assert_eq!(get(&env, "LANG"), Some("C"));
+        assert_eq!(get(&env, "EXTRA"), Some("1"));
+    }
+
+    #[test]
+    fn launches_are_classified_through_benign_wrappers() {
+        assert_eq!(classify_launch(&argv(&["/bin/bash", "-i"])), LaunchKind::Shell(0));
+        assert_eq!(
+            classify_launch(&argv(&[
+                "systemd-run",
+                "--scope",
+                "-p",
+                "CPUQuota=50%",
+                "--",
+                "zsh",
+                "-i"
+            ])),
+            LaunchKind::Shell(5)
+        );
+        assert_eq!(
+            classify_launch(&argv(&["env", "-u", "GIT_DIR", "bash", "-i"])),
+            LaunchKind::Shell(3)
+        );
+        assert_eq!(classify_launch(&argv(&["claude", "--print"])), LaunchKind::Local);
+        assert_eq!(
+            classify_launch(&argv(&["systemd-run", "--", "bwrap", "--", "bash"])),
+            LaunchKind::Isolated
+        );
+        assert_eq!(classify_launch(&argv(&["ssh", "host"])), LaunchKind::Isolated);
+    }
+
+    #[test]
+    fn reassert_snippet_unsets_stale_routing_quotes_values_and_is_set_u_safe() {
+        let exports = vec![pair("A", "it's"), pair("bad key", "x"), pair("THEGN_DIR", "/d")];
+        let s = reassert_snippet(&exports);
+        assert!(s.contains(r"export A='it'\''s';"), "{s}");
+        assert!(!s.contains("bad key"));
+        assert!(s.contains("${__thegn_reasserted-}"), "{s}");
+        assert!(s.contains("unset -v "), "{s}");
+        assert!(s.contains("THEGN_CONTROL_TOKEN"), "{s}");
+        assert!(!s.contains(" THEGN_DIR "), "an exported key is not unset: {s}");
+        assert!(!s.contains("THEGN_SESSION_ID "), "context is never unset: {s}");
+        assert!(!s.contains("export __thegn_reasserted"), "marker stays local: {s}");
+    }
+
+    #[test]
+    fn shell_entry_prefixes_command_scripts_and_hooks_interactive_shells() {
+        let exports = vec![pair("XDG_STATE_HOME", "/dev/state")];
+        let login = shell_entry(&argv(&["sh", "-lc", "echo hi"]), 0, &exports, None, None, None);
+        assert_eq!(login.argv[..2], argv(&["sh", "-lc"])[..]);
+        assert!(login.argv[2].starts_with("if [ -z "), "{:?}", login.argv);
+        assert!(login.argv[2].ends_with("\necho hi"), "{:?}", login.argv);
+
+        let bash = shell_entry(
+            &argv(&["bash", "-i"]),
+            0,
+            &exports,
+            Some("history -a"),
+            None,
+            None,
+        );
+        assert_eq!(bash.argv, argv(&["bash", "-i"]));
+        let hook = get(&bash.env, "PROMPT_COMMAND").unwrap_or_default();
+        assert!(hook.starts_with("eval \"${THEGN_ENV_REASSERT-}\""), "{hook}");
+        assert!(hook.ends_with("\nhistory -a"), "existing hook kept: {hook}");
+        assert!(get(&bash.env, REASSERT_VAR).is_some());
+
+        let fish = shell_entry(&argv(&["fish", "-i"]), 0, &exports, None, None, None);
+        assert_eq!(fish.argv[..2], argv(&["fish", "-C"])[..]);
+        assert!(fish.argv[2].contains("set -gx XDG_STATE_HOME '/dev/state'"));
+        assert_eq!(fish.argv[3], "-i");
+
+        let zdir = Path::new("/state/zsh");
+        let zsh = shell_entry(&argv(&["zsh", "-i"]), 0, &exports, None, Some(zdir), Some("/home/u"));
+        assert_eq!(get(&zsh.env, "ZDOTDIR"), Some("/state/zsh"));
+        assert_eq!(get(&zsh.env, ZDOTDIR_USER_VAR), Some("/home/u"));
+    }
 
     fn fixture_path(path: &str) -> PathBuf {
         if cfg!(windows) {
