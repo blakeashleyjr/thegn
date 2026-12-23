@@ -173,9 +173,11 @@ impl HostCandidate {
     }
 
     /// Whether `sel` names this candidate (its FQDN or short name, case-folded).
+    /// A fully-qualified selector's trailing root dot (`nuc.tail….ts.net.`, as
+    /// `tailscale status` prints `DNSName`) is ignored, like the stored FQDN's.
     pub fn matches(&self, sel: &str) -> bool {
-        let s = sel.trim();
-        self.fqdn.eq_ignore_ascii_case(s) || self.name.eq_ignore_ascii_case(s)
+        let s = sel.trim().trim_end_matches('.');
+        !s.is_empty() && (self.fqdn.eq_ignore_ascii_case(s) || self.name.eq_ignore_ascii_case(s))
     }
 }
 
@@ -453,14 +455,13 @@ pub fn parse_status_json(bytes: &str) -> Result<TailnetStatus, TailnetParseError
         .collect();
     peers.sort_by(|a, b| a.fqdn.cmp(&b.fqdn).then_with(|| a.node_id.cmp(&b.node_id)));
     let tailnet = raw.current_tailnet;
+    // Normalize BEFORE falling back: an empty/blank top-level field must not
+    // mask the `CurrentTailnet` value.
     let opt = |s: Option<String>| s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let tailnet_name = opt(tailnet.as_ref().and_then(|t| t.name.clone()));
-    let magic_dns_suffix = opt(raw
-        .magic_dns_suffix
-        .or_else(|| tailnet.as_ref().and_then(|t| t.magic_dns_suffix.clone())));
-    let control_url = opt(raw
-        .control_url
-        .or_else(|| tailnet.and_then(|t| t.control_url)));
+    let magic_dns_suffix = opt(raw.magic_dns_suffix)
+        .or_else(|| opt(tailnet.as_ref().and_then(|t| t.magic_dns_suffix.clone())));
+    let control_url = opt(raw.control_url).or_else(|| opt(tailnet.and_then(|t| t.control_url)));
     Ok(TailnetStatus {
         backend_state,
         version: raw.version.unwrap_or_default(),
@@ -484,11 +485,10 @@ pub fn parse_prefs_control_url(bytes: &str) -> Option<String> {
         config: Option<Box<RawPrefs>>,
     }
     let prefs: RawPrefs = serde_json::from_str(bytes).ok()?;
-    prefs
-        .control_url
-        .or_else(|| prefs.config.and_then(|c| c.control_url))
-        .map(|u| u.trim().to_string())
-        .filter(|u| !u.is_empty())
+    // Normalize before falling back, so a blank top-level `ControlURL` does
+    // not mask the nested `Config.ControlURL`.
+    let norm = |u: Option<String>| u.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+    norm(prefs.control_url).or_else(|| norm(prefs.config.and_then(|c| c.control_url)))
 }
 
 /// Filter candidates for display/promotion: drop offline peers when
@@ -570,7 +570,12 @@ pub fn probe_summary(
         });
     }
     // The control URL surfaces headscale deployments; honest when unknown.
-    match control_url.map(str::trim).filter(|u| !u.is_empty()) {
+    // The probe's prefs value wins; the status's own URL is the fallback.
+    let control_url = control_url
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .or(status.control_url.as_deref());
+    match control_url {
         Some(url) => notes.push(match detail {
             IdentityDetail::Full => format!("control URL: {url}"),
             IdentityDetail::Redacted => {
@@ -918,6 +923,60 @@ mod tests {
         assert!(nuc.matches("nuc.tail9a1b2.ts.net"));
         assert!(nuc.matches("  nuc.tail9a1b2.ts.net  "));
         assert!(!nuc.matches("pixel"));
+    }
+
+    #[test]
+    fn candidate_matches_fqdn_with_trailing_root_dot() {
+        // `tailscale status` prints DNSName with the root dot; a user pasting
+        // it into `--promote` must still select the candidate.
+        let st = parse(TAILSCALE_STATUS);
+        let nuc = st.peers.iter().find(|p| p.name == "nuc").unwrap();
+        assert!(nuc.matches("nuc.tail9a1b2.ts.net."));
+        assert!(nuc.matches(" NUC.tail9a1b2.ts.net. "));
+        assert!(!nuc.matches("."), "a bare dot names nothing");
+        assert!(!nuc.matches(""), "an empty selector names nothing");
+    }
+
+    #[test]
+    fn blank_top_level_fields_fall_back_to_current_tailnet() {
+        let st = parse(
+            r#"{ "BackendState": "Running", "MagicDNSSuffix": "", "ControlURL": "  ",
+            "CurrentTailnet": { "Name": "t", "MagicDNSSuffix": "tail1.ts.net",
+                                "ControlURL": "https://hs.example.org" } }"#,
+        );
+        assert_eq!(st.magic_dns_suffix.as_deref(), Some("tail1.ts.net"));
+        assert_eq!(st.control_url.as_deref(), Some("https://hs.example.org"));
+    }
+
+    #[test]
+    fn blank_top_level_prefs_control_url_falls_back_to_config() {
+        assert_eq!(
+            parse_prefs_control_url(
+                r#"{"ControlURL":"","Config":{"ControlURL":"https://n.example"}}"#
+            )
+            .as_deref(),
+            Some("https://n.example")
+        );
+    }
+
+    #[test]
+    fn probe_summary_falls_back_to_the_status_control_url() {
+        // Documented: the prefs URL is authoritative, falling back to any URL
+        // the status itself carried (headscale capture carries one).
+        let st = parse(HEADSCALE_STATUS);
+        let (_, notes) = probe_summary(&st, None, IdentityDetail::Full);
+        let flat = notes.join("\n");
+        assert!(
+            flat.contains("control URL: https://headscale.example.com"),
+            "{flat}"
+        );
+        let (_, notes) = probe_summary(&st, Some("https://prefs.example"), IdentityDetail::Full);
+        let flat = notes.join("\n");
+        assert!(
+            flat.contains("control URL: https://prefs.example"),
+            "{flat}"
+        );
+        assert!(!flat.contains("headscale.example.com"), "{flat}");
     }
 
     #[test]
