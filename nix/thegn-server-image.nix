@@ -52,6 +52,16 @@
   entrypoint = pkgs.writeShellScript "thegn-server-entrypoint" ''
     set -eu
     mkdir -p /data
+    # A volume mounted over /data hides the image layer's chown, and a fresh
+    # volume is root-owned (Fly formats it as root:root 0755). Hand the top
+    # directory to the service user. Never recurse: existing state keeps its
+    # owners and modes.
+    if [ "$(stat -c %u:%g /data)" != "${uid}:${gid}" ]; then
+      if ! chown ${uid}:${gid} /data || ! chmod 0700 /data; then
+        echo "thegn-server: cannot hand /data to ${uid}:${gid}; fix the volume's ownership" >&2
+        exit 1
+      fi
+    fi
     runtime_dir="$(mktemp -d /tmp/thegn-runtime.XXXXXXXX)"
     chown ${uid}:${gid} "$runtime_dir"
     chmod 0700 "$runtime_dir"
