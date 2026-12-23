@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use thegn_core::config::{EnvConfig, EnvProviderConfig, PlacementMode};
@@ -11,6 +12,8 @@ use thegn_core::control::Verb;
 use thegn_core::db::Db;
 use thegn_core::graveyard::Graveyard;
 use thegn_svc::control::{ControlError, LeadCaller};
+use thegn_svc::worker::EventKind;
+use thegn_svc::worker::driver::DriverConfig;
 use thegn_svc::worker::fake::FakeWorkerProvider;
 use thegn_svc::worker::{WorkerLedger, WorkerProvider, WorkerRuntime};
 use tokio::sync::{broadcast, mpsc};
@@ -18,6 +21,7 @@ use tokio::sync::{broadcast, mpsc};
 use crate::daemon::service::DaemonService;
 use crate::daemon::session::IdleTransition;
 use crate::daemon::tombstone::{MAX_TOMBSTONES, TOMBSTONE_TTL_MS};
+use crate::daemon::workers::recover_env;
 
 const ENV: &str = "cloud";
 
@@ -48,7 +52,7 @@ fn config(allow_metered: bool) -> thegn_core::config::Config {
 }
 
 struct Rig {
-    svc: DaemonService,
+    svc: Arc<DaemonService>,
     runtime: WorkerRuntime,
     _profile: tempfile::TempDir,
 }
@@ -64,7 +68,7 @@ fn rig_with_config(provider: FakeWorkerProvider, config: thegn_core::config::Con
         .expect("private profile tempdir");
     let (events, _rx) = broadcast::channel(16);
     let (idle_tx, _idle_rx) = mpsc::unbounded_channel::<IdleTransition>();
-    let svc = DaemonService {
+    let svc = Arc::new(DaemonService {
         daemon_id: "test".into(),
         sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         shared_layouts: Arc::new(Mutex::new(HashMap::new())),
@@ -95,7 +99,7 @@ fn rig_with_config(provider: FakeWorkerProvider, config: thegn_core::config::Con
         endpoint: std::sync::RwLock::new("/tmp/test.sock".into()),
         workers: Default::default(),
         shares: Default::default(),
-    };
+    });
     let provider: Arc<dyn WorkerProvider> = Arc::new(provider);
     let runtime =
         WorkerRuntime::new_for_env(WorkerLedger::in_memory().expect("ledger"), provider, ENV);
@@ -490,4 +494,92 @@ async fn a_lead_drives_only_the_workers_it_spawned() {
     )
     .await
     .expect("the owner may cancel");
+}
+
+/// A provider whose workers stay running, so no driver tick ends them.
+fn steady_provider() -> FakeWorkerProvider {
+    FakeWorkerProvider::new().with_timeline(vec![EventKind::State(
+        thegn_core::worker::WorkerState::Running,
+    )])
+}
+
+fn assert_recovering(result: Result<Value, ControlError>) {
+    match result {
+        Err(ControlError::Unavailable(message)) => {
+            assert!(message.contains("recovering"), "{message}");
+        }
+        other => panic!("expected a recovering refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn acting_verbs_refuse_while_env_recovers() {
+    let wt = worktree();
+    let rig = rig_with(steady_provider(), false);
+    let id = spawn(&rig, wt.path()).await;
+    poll_until(&rig, &id, "running").await;
+    let send = json!({ "id": id, "message": "hello" });
+
+    rig.svc.workers.begin_recovery(ENV);
+    for (verb, body) in [
+        (Verb::WorkersSpawn, spawn_body(wt.path())),
+        (Verb::WorkersSend, send.clone()),
+        (Verb::WorkersInterrupt, json!({ "id": id })),
+        (Verb::WorkersCancel, json!({ "id": id })),
+        (Verb::WorkersCollect, json!({ "id": id })),
+        (
+            Verb::WorkersApprove,
+            json!({ "id": id, "request_id": "r1", "allow": true }),
+        ),
+    ] {
+        assert_recovering(call(&rig, verb, body).await);
+    }
+    // Reads come from the ledger and keep answering.
+    for (verb, body) in [
+        (Verb::WorkersList, json!({})),
+        (Verb::WorkersStatus, json!({ "id": id })),
+        (Verb::WorkersTranscript, json!({ "id": id })),
+    ] {
+        call(&rig, verb, body).await.unwrap();
+    }
+
+    rig.svc.workers.end_recovery(ENV);
+    call(&rig, Verb::WorkersSend, send).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recover_env_clears_recovering_after_slow_inventory() {
+    let wt = worktree();
+    let provider = steady_provider();
+    let rig = rig_with(provider.clone(), false);
+    let id = spawn(&rig, wt.path()).await;
+    poll_until(&rig, &id, "running").await;
+    let send = json!({ "id": id, "message": "hello" });
+    provider.set_inventory_delay(Duration::from_secs(10));
+
+    // As daemon startup does: mark the env, then recover in the background.
+    rig.svc.workers.begin_recovery(ENV);
+    let recovery = tokio::spawn(recover_env(
+        rig.svc.clone(),
+        ENV.to_string(),
+        rig.runtime.clone(),
+        DriverConfig {
+            reconcile_timeout: Duration::from_secs(1),
+            ..DriverConfig::default()
+        },
+    ));
+    assert_recovering(call(&rig, Verb::WorkersSend, send.clone()).await);
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        call(&rig, Verb::WorkersList, json!({})),
+    )
+    .await
+    .expect("reads answer while recovery waits on the provider")
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), recovery)
+        .await
+        .expect("recovery gives up on the slow inventory")
+        .unwrap();
+    call(&rig, Verb::WorkersSend, send).await.unwrap();
 }

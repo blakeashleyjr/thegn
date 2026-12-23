@@ -7,6 +7,10 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A slow cloud worker provider no longer stops the daemon from starting. Until its workers are recovered, commands that act on them ask you to retry.
+
 ## [0.1.0-alpha.183] — 2026-12-19
 
 ### Fixed

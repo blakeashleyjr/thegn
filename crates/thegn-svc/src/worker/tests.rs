@@ -38,6 +38,7 @@ fn fast() -> DriverConfig {
         poll: Duration::from_millis(1),
         backoff_base: Duration::from_millis(1),
         backoff_max: Duration::from_millis(4),
+        reconcile_timeout: Duration::from_secs(5),
     }
 }
 
@@ -299,6 +300,41 @@ async fn crash_window_is_resolved_by_inventory_after_restart() {
         1,
         "no second remote worker was created"
     );
+}
+
+/// THE-4112: a provider whose inventory hangs neither stalls the recovery pass
+/// nor costs the recorded workers their drivers.
+#[tokio::test]
+async fn reattach_all_bounds_a_slow_inventory_and_still_drives_workers() {
+    let fake = FakeWorkerProvider::new();
+    let first = runtime(&fake);
+    let id = first
+        .spawn("build-host-1", spec(), "wt/slow", "abc", "worker:slow")
+        .await
+        .unwrap();
+    fake.set_inventory_delay(Duration::from_secs(10));
+    let restarted = WorkerRuntime::new(first.ledger().clone(), Arc::new(fake.clone()));
+    let config = DriverConfig {
+        reconcile_timeout: Duration::from_millis(200),
+        ..fast()
+    };
+    let handles = tokio::time::timeout(Duration::from_secs(2), reattach_all(&restarted, config))
+        .await
+        .expect("recovery does not wait for the slow inventory")
+        .unwrap();
+    assert_eq!(
+        handles.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+        [&id],
+        "the recorded worker is still driven"
+    );
+    for (_, handle) in handles {
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("driver finishes")
+            .unwrap();
+    }
+    let row = restarted.ledger().get(&id).await.unwrap().unwrap();
+    assert_eq!(row.state, WorkerState::Completed);
 }
 
 /// A restart reattaches every non-terminal worker and leaves terminal ones alone.

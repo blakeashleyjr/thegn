@@ -2053,9 +2053,11 @@ async fn run(
     svc.views
         .bind(Arc::new(views::ServiceBuilder(Arc::downgrade(&svc))));
 
-    // Restore cloud worker drivers from the durable ledger before the daemon
-    // begins accepting normal control traffic. Provider construction is gated
-    // by the resolved channel in provider_factory.
+    // Register cloud worker runtimes; only local work happens here. `body` runs
+    // each recovery pass in the background, since it waits on the provider's
+    // network API. Provider construction is gated by the resolved channel in
+    // provider_factory.
+    let mut pending_recovery = Vec::new();
     for (environment, env_config) in &cfg.env {
         if env_config.placement != thegn_core::config::PlacementMode::AgentOnly {
             continue;
@@ -2092,16 +2094,10 @@ async fn run(
             &cfg.workers,
             env_config.provider.max_active,
         ));
-        if let Err(error) = thegn_svc::worker::driver::reattach_all(
-            &runtime,
-            thegn_svc::worker::driver::DriverConfig::default(),
-        )
-        .await
-        {
-            tracing::warn!(target: "thegn::worker", environment, %error, "worker recovery pass failed");
-        }
         // THE-2878: the `workers.*` verbs act through this runtime.
-        svc.workers.insert(environment.clone(), runtime);
+        svc.workers.begin_recovery(environment);
+        svc.workers.insert(environment.clone(), runtime.clone());
+        pending_recovery.push((environment.clone(), runtime));
     }
 
     // The socket is bound: from here on every exit, including a startup error
@@ -2114,6 +2110,14 @@ async fn run(
         {
             let db = db.lock().expect("daemon db lock");
             db.put_daemon(&daemon_row)?;
+        }
+        for (env, runtime) in pending_recovery {
+            tokio::spawn(workers::recover_env(
+                svc.clone(),
+                env,
+                runtime,
+                Default::default(),
+            ));
         }
         // The resource ceiling has to be published *in this process*: the daemon is
         // spawned detached from `current_exe`, so `main.rs`/`run.rs` publishing it

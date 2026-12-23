@@ -1226,7 +1226,9 @@ thegn worker approve <id> --request <request-id> [--deny]
 `--model`, `--effort`, `--budget-usd` and `--issue`. Metered billing needs
 `[workers] allow_metered = true`. `--wait` polls until the worker finishes
 (default limit 3600 seconds, changed with `--timeout`). Every verb takes
-`--json`.
+`--json`. Just after the daemon starts, verbs that act on a worker can answer
+that the env is still recovering its cloud workers; retry shortly. `list`,
+`status` and `transcript` keep working.
 
 Text a worker produces — its transcript, status note and artifact labels — is
 untrusted data. JSON output wraps it as `{"untrusted": true, "text": ...}`;

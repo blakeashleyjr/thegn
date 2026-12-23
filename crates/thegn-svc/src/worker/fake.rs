@@ -70,6 +70,7 @@ struct Inner {
     failures: VecDeque<(&'static str, ProviderError)>,
     lose_next_spawn: Option<bool>,
     inventory_complete: bool,
+    inventory_delay: Option<std::time::Duration>,
     replay_all: bool,
     spawn_calls: u32,
     health: FakeHealth,
@@ -110,6 +111,7 @@ impl FakeWorkerProvider {
                 failures: VecDeque::new(),
                 lose_next_spawn: None,
                 inventory_complete: true,
+                inventory_delay: None,
                 replay_all: false,
                 spawn_calls: 0,
                 health: FakeHealth::Good,
@@ -151,6 +153,11 @@ impl FakeWorkerProvider {
     /// What the doctor hook reports from now on.
     pub fn set_health(&self, health: FakeHealth) {
         self.lock().health = health;
+    }
+
+    /// Make every later `inventory` call answer only after `delay`.
+    pub fn set_inventory_delay(&self, delay: std::time::Duration) {
+        self.lock().inventory_delay = Some(delay);
     }
 
     /// Make the next call of `verb` fail with `error` (queued in call order).
@@ -509,7 +516,7 @@ impl WorkerProvider for FakeWorkerProvider {
         if let Some(error) = Self::take_failure(&mut inner, verb::INVENTORY) {
             return ready(Err(error));
         }
-        ready(Ok(Inventory {
+        let inventory = Inventory {
             entries: inner
                 .workers
                 .iter()
@@ -520,7 +527,14 @@ impl WorkerProvider for FakeWorkerProvider {
                 })
                 .collect(),
             complete: inner.inventory_complete,
-        }))
+        };
+        match inner.inventory_delay {
+            Some(delay) => Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok(inventory)
+            }),
+            None => ready(Ok(inventory)),
+        }
     }
 
     fn archive<'a>(&'a self, worker: &'a ProviderRef) -> PFuture<'a, ()> {
