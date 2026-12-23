@@ -109,35 +109,57 @@ impl std::fmt::Display for ThemeImportError {
                 write!(f, "theme import is {size} bytes; maximum is {max}")
             }
             Self::InvalidUtf8 => f.write_str("theme import is not UTF-8"),
-            Self::InvalidJson(error) => write!(f, "invalid Gogh JSON: {error}"),
+            Self::InvalidJson(error) => write!(f, "invalid Gogh JSON: {}", untrusted(error, 512)),
             Self::InvalidYaml { line, message } => {
                 write!(f, "invalid Gogh YAML at line {line}: {message}")
             }
             Self::NotAnObject => f.write_str("Gogh import must be an object"),
-            Self::UnknownField(field) => write!(f, "unsupported Gogh field: {field}"),
-            Self::DuplicateField(field) => write!(f, "duplicate Gogh field: {field}"),
-            Self::MissingField(field) => write!(f, "missing Gogh field: {field}"),
-            Self::NonStringField(field) => write!(f, "Gogh field must be a scalar string: {field}"),
-            Self::InvalidVariant(value) => write!(f, "unsupported Gogh variant: {value}"),
+            Self::UnknownField(field) => {
+                write!(f, "unsupported Gogh field: {}", untrusted(field, 64))
+            }
+            Self::DuplicateField(field) => {
+                write!(f, "duplicate Gogh field: {}", untrusted(field, 64))
+            }
+            Self::MissingField(field) => write!(f, "missing Gogh field: {}", untrusted(field, 64)),
+            Self::NonStringField(field) => write!(
+                f,
+                "Gogh field must be a scalar string: {}",
+                untrusted(field, 64)
+            ),
+            Self::InvalidVariant(value) => {
+                write!(f, "unsupported Gogh variant: {}", untrusted(value, 64))
+            }
             Self::VariantMismatch {
                 variant,
                 background,
                 foreground,
             } => write!(
                 f,
-                "Gogh {variant} variant conflicts with background {background} and foreground {foreground}"
+                "Gogh {} variant conflicts with background {} and foreground {}",
+                untrusted(variant, 64),
+                untrusted(background, 64),
+                untrusted(foreground, 64)
             ),
             Self::UnsafeName => {
                 f.write_str("Gogh theme name contains control or non-printing data")
             }
-            Self::InvalidHex { field, value } => {
-                write!(f, "invalid hex color for {field}: {value}")
-            }
+            Self::InvalidHex { field, value } => write!(
+                f,
+                "invalid hex color for {}: {}",
+                untrusted(field, 64),
+                untrusted(value, 64)
+            ),
         }
     }
 }
 
 impl std::error::Error for ThemeImportError {}
+
+/// Error text quotes import input; escape it so no file byte reaches the
+/// terminal as-is (theming spec: "A hostile file cannot reach the terminal").
+fn untrusted(value: &str, max_chars: usize) -> String {
+    crate::theme_user::display_untrusted(value, max_chars, false)
+}
 
 /// Parse a bounded Gogh YAML or JSON document.
 pub fn parse_gogh(input: &[u8]) -> Result<GoghScheme, ThemeImportError> {
@@ -729,6 +751,32 @@ mod tests {
             theme.validate(),
             Err(crate::theme_user::UserThemeError::UnsafeName)
         ));
+    }
+
+    #[test]
+    fn hostile_input_echoed_in_errors_never_reaches_the_terminal_raw() {
+        let input = yaml().replacen(
+            "background: \"#101820\"",
+            "background: \"\\u001b]52;c;SGVsbG8=\\u0007\"",
+            1,
+        );
+        assert_ne!(input, yaml());
+        let errors = [
+            parse_gogh(input.as_bytes()).unwrap_err(),
+            parse_gogh(b"name: x\nbad\x1b[31mkey: y\n").unwrap_err(),
+            parse_gogh(b"{\"\\u001b[2Jkey\": \"y\"}").unwrap_err(),
+            parse_gogh(b"name: x\nvariant: \"\\u001b[5mdark\"\n").unwrap_err(),
+        ];
+        for error in errors {
+            let rendered = error.to_string();
+            assert!(
+                !rendered.chars().any(|c| c.is_control()),
+                "{error:?} rendered raw control text: {rendered:?}"
+            );
+            assert!(rendered.contains("\\u{1b}"), "{rendered:?}");
+        }
+        let long = ThemeImportError::UnknownField("k".repeat(10_000)).to_string();
+        assert!(long.chars().count() < 200, "{}", long.len());
     }
 
     #[test]
