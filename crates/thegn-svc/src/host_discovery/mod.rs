@@ -153,14 +153,15 @@ impl HostDiscovery for TailnetDiscovery {
         let tag = self.cfg.tag_filter.clone();
         // On the blocking pool: a subprocess never stalls the runtime workers.
         crate::seam::blocking(move || {
-            let status = fetch_status(&bin)?;
+            let mut status = fetch_status(&bin)?;
             if !status.backend_state.logged_in() {
                 return Err(DiscoveryError::new(
                     ErrorClass::NotConfigured,
                     logged_out_message(status.backend_state),
                 ));
             }
-            Ok(tailnet::filter_candidates(&status.peers, online_only, &tag))
+            tailnet::retain_candidates(&mut status.peers, online_only, &tag);
+            Ok(status.peers)
         })
     }
 
