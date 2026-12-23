@@ -14,13 +14,14 @@
   gh,
   gdu,
   coreutils,
+  dumbpipe,
   bubblewrap,
   yaziDeps ? [],
   archive,
   src,
   version,
 }: let
-  runtimeDeps = [git fzf gum lazygit yazi delta gh gdu coreutils] ++ yaziDeps;
+  runtimeDeps = [git fzf gum lazygit yazi delta gh gdu coreutils dumbpipe] ++ yaziDeps;
   sandboxDeps = lib.optionals stdenv.hostPlatform.isLinux [bubblewrap];
   sandboxArgs =
     lib.optionalString (sandboxDeps != [])

@@ -141,11 +141,10 @@ const IROH_TAIL_LINES: usize = 8;
 
 /// Where to get `dumbpipe` when it is not on PATH (doctor row + spawn error
 /// share it).
-pub const DUMBPIPE_INSTALL_HINT: &str =
-    concat!(
-        "install dumbpipe (`cargo install dumbpipe`, or ",
-        "`nix profile install nixpkgs#dumbpipe`); the Nix thegn package ships it"
-    );
+pub const DUMBPIPE_INSTALL_HINT: &str = concat!(
+    "install dumbpipe (`cargo install dumbpipe`, or ",
+    "`nix profile install nixpkgs#dumbpipe`); the Nix thegn package ships it"
+);
 
 /// `lower_iroh` with the dumbpipe binary and the listen-address deadline
 /// injectable (tests stand in a fake `dumbpipe`).
@@ -164,15 +163,13 @@ fn lower_iroh_with(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     crate::plugin::proc::set_process_group(&mut command);
-    let mut child = command
-        .spawn()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                format!("iroh: dumbpipe not runnable: {e} — {DUMBPIPE_INSTALL_HINT}")
-            } else {
-                format!("iroh: dumbpipe not runnable: {e}")
-            }
-        })?;
+    let mut child = command.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("iroh: dumbpipe not runnable: {e} — {DUMBPIPE_INSTALL_HINT}")
+        } else {
+            format!("iroh: dumbpipe not runnable: {e}")
+        }
+    })?;
 
     // dumbpipe prints its bound listen address; scrape the port off-thread
     // with a deadline (both streams — versions differ on where it lands). The

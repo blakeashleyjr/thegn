@@ -1639,8 +1639,7 @@ fn dumbpipe_line(path: Option<&str>) -> String {
     match path {
         Some(p) => format!("  dumbpipe       {p} (iroh host reach + peer share)"),
         None => format!(
-            "{}{}",
-            "  NOT READY     dumbpipe not on PATH — `dumbpipe:<ticket>` hosts and iroh peer share will fail; ",
+            "  NOT READY     dumbpipe not on PATH — `dumbpipe:<ticket>` hosts and iroh peer share will fail; {}",
             thegn_svc::host::DUMBPIPE_INSTALL_HINT
         ),
     }
