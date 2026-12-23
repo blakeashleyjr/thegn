@@ -212,6 +212,9 @@ pub enum MenuOutcome {
 /// Keys the menu itself owns; constructors must not hand them out as hotkeys.
 const RESERVED: [char; 3] = ['j', 'k', 'q'];
 
+/// Shown above remote delete choices while sandbox commits are not pulled back.
+const UNPULLED_WARNING: &str = "WARNING: sandbox commits have not been pulled back";
+
 impl MenuOverlay {
     pub fn new(tag: MenuKindTag, title: impl Into<String>, items: Vec<MenuItem>) -> Self {
         Self::new_with_default(tag, title, items, 0)
@@ -250,6 +253,18 @@ impl MenuOverlay {
 
     fn with_body(mut self, body: impl Into<String>) -> Self {
         self.body = Some(body.into());
+        self
+    }
+
+    /// Put the unpulled-commits warning on its own first body row. Appended
+    /// to the end of a one-line body, it was clipped off a normal-width
+    /// terminal by long worktree names or placements, leaving the destructive
+    /// "skip pull-back" choice with no visible warning.
+    fn warn_unpulled(mut self, unpulled: bool) -> Self {
+        if unpulled {
+            let details = self.body.replace(UNPULLED_WARNING.into());
+            self.body_lines = details.into_iter().chain(self.body_lines).collect();
+        }
         self
     }
 
@@ -352,7 +367,12 @@ impl MenuOverlay {
     fn content_cols_for(&self, max_label: usize) -> usize {
         // Terminal cells, not chars: a wide (CJK/emoji) label or branch name
         // occupies two cells per char, and sizing by char count clipped it.
-        let cells = thegn_core::ui_text::text_cells;
+        // Measure the text `seg()` paints: it replaces controls with a
+        // one-cell glyph, so measuring the raw text undercounted zero-width
+        // bidi/format controls and clipped the real content after them.
+        let cells = |text: &str| {
+            thegn_core::ui_text::text_cells(&crate::chrome_text::chrome_safe_text(text))
+        };
         let title = crate::chrome_text::chrome_safe_text(&self.title);
         // `open_layer` paints the title from the left and the menu badge from
         // the right. Keep both complete, with a gap between their padded text.
@@ -395,8 +415,27 @@ impl MenuOverlay {
 
         let action_rows = self.items.len().min(inner.rows);
         let body_capacity = inner.rows.saturating_sub(action_rows);
+        // A short layer may have room for only one body row. Preserve both
+        // the warning and its target details there when the complete text
+        // fits, instead of letting the warning consume the row by itself.
+        let combined_body = if body_capacity == 1
+            && (usize::from(self.body.is_some()) + self.body_lines.len()) > 1
+        {
+            let mut combined = self.body.clone().unwrap_or_default();
+            for line in &self.body_lines {
+                if !combined.is_empty() {
+                    combined.push_str(" · ");
+                }
+                combined.push_str(line);
+            }
+            (thegn_core::ui_text::text_cells(&crate::chrome_text::chrome_safe_text(&combined))
+                <= inner.cols)
+                .then_some(combined)
+        } else {
+            None
+        };
         let mut rendered_body_rows = 0usize;
-        if let Some(body) = &self.body
+        if let Some(body) = combined_body.as_ref().or(self.body.as_ref())
             && rendered_body_rows < body_capacity
         {
             seg::draw_line(
@@ -410,11 +449,13 @@ impl MenuOverlay {
             rendered_body_rows += 1;
         }
 
-        for body in self
-            .body_lines
-            .iter()
-            .take(body_capacity.saturating_sub(rendered_body_rows))
-        {
+        for body in self.body_lines.iter().take(
+            if combined_body.is_some() {
+                0
+            } else {
+                body_capacity.saturating_sub(rendered_body_rows)
+            },
+        ) {
             seg::draw_line(
                 surface,
                 inner.x,
@@ -547,10 +588,7 @@ pub fn delete_remote_worktree_menu(
     } else {
         "delete anyway (ignore blocking hooks; destroy remote checkout)"
     };
-    let mut body = format!("{placements_csv}; the local branch is kept");
-    if unpulled {
-        body.push_str(" · WARNING: sandbox commits have not been pulled back");
-    }
+    let body = format!("{placements_csv}; the local branch is kept");
     MenuOverlay::new_with_default(
         MenuKindTag::Confirm,
         format!("Delete {targets} worktree(s)?"),
@@ -583,6 +621,7 @@ pub fn delete_remote_worktree_menu(
         2,
     )
     .with_body(format!("{body}: {names_csv}"))
+    .warn_unpulled(unpulled)
 }
 
 pub fn delete_remote_worktree_menu_dirty(
@@ -602,10 +641,7 @@ pub fn delete_remote_worktree_menu_dirty(
     } else {
         "delete anyway (ignore blocking hooks; destroy remote checkout)"
     };
-    let mut body = format!("uncommitted work will be LOST in: {dirty_csv}; {placements_csv}");
-    if unpulled {
-        body.push_str(" · WARNING: sandbox commits have not been pulled back");
-    }
+    let body = format!("uncommitted work will be LOST in: {dirty_csv}; {placements_csv}");
     MenuOverlay::new_with_default(
         MenuKindTag::Confirm,
         format!("Delete {dirty} worktree(s) with UNCOMMITTED changes?"),
@@ -638,6 +674,7 @@ pub fn delete_remote_worktree_menu_dirty(
         3,
     )
     .with_body(body)
+    .warn_unpulled(unpulled)
 }
 
 /// The sidebar's unified close-or-delete chooser (`d` / `Delete`): a
@@ -749,10 +786,7 @@ pub fn close_or_delete_remote_menu(
     } else {
         format!("Close or delete {targets} worktrees?")
     };
-    let mut body = format!("{names_csv} · {placements_csv}");
-    if unpulled {
-        body.push_str(" · WARNING: sandbox commits have not been pulled back");
-    }
+    let body = format!("{names_csv} · {placements_csv}");
     MenuOverlay::new_with_default(
         MenuKindTag::Confirm,
         title,
@@ -785,6 +819,7 @@ pub fn close_or_delete_remote_menu(
         0,
     )
     .with_body(body)
+    .warn_unpulled(unpulled)
 }
 
 pub fn close_or_delete_remote_menu_dirty(
@@ -804,10 +839,7 @@ pub fn close_or_delete_remote_menu_dirty(
     } else {
         "delete anyway (ignore blocking hooks; destroy remote checkout)"
     };
-    let mut body = format!("uncommitted work will be LOST in: {dirty_csv}; {placements_csv}");
-    if unpulled {
-        body.push_str(" · WARNING: sandbox commits have not been pulled back");
-    }
+    let body = format!("uncommitted work will be LOST in: {dirty_csv}; {placements_csv}");
     MenuOverlay::new_with_default(
         MenuKindTag::Confirm,
         format!("Delete {dirty} worktree(s) with UNCOMMITTED changes?"),
@@ -840,6 +872,7 @@ pub fn close_or_delete_remote_menu_dirty(
         3,
     )
     .with_body(body)
+    .warn_unpulled(unpulled)
 }
 
 /// The dirty-tree variant of [`close_or_delete_menu`]: preserves the
@@ -2631,6 +2664,101 @@ mod tests {
             rendered.contains("WARNING: sandbox commits have not been pulled back"),
             "{rendered:?}"
         );
+    }
+
+    /// The unpulled-commits warning must survive an 80-column terminal: it
+    /// used to trail names and placement on one body row and was clipped,
+    /// leaving "skip pull-back; destroy sandbox" with no visible warning.
+    #[test]
+    fn remote_delete_unpulled_warning_is_visible_on_a_narrow_terminal() {
+        let names = "app/feature-one, app/feature-two";
+        let placement = "Vercel sandbox sandbox-42, Vercel sandbox sandbox-43";
+        let menus = [
+            delete_remote_worktree_menu(2, names, placement, true, true),
+            delete_remote_worktree_menu_dirty(2, names, placement, true, true),
+            close_or_delete_remote_menu(2, names, placement, true, true),
+            close_or_delete_remote_menu_dirty(2, names, placement, true, true),
+        ];
+        for menu in menus {
+            let mut surface = Surface::new(80, 24);
+            menu.render(
+                &mut surface,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    cols: 80,
+                    rows: 24,
+                },
+            );
+            let rendered = surface.screen_chars_to_string();
+            assert!(
+                rendered.contains(UNPULLED_WARNING),
+                "{}: warning clipped: {rendered}",
+                menu.title
+            );
+            assert_eq!(menu.body(), Some(UNPULLED_WARNING));
+            assert!(
+                menu.body_lines()
+                    .iter()
+                    .any(|line| line.contains("sandbox-42")),
+                "placement details kept: {:?}",
+                menu.body_lines()
+            );
+        }
+        let pulled = close_or_delete_remote_menu(2, names, placement, false, true);
+        assert!(!pulled.body().unwrap_or_default().contains("WARNING"));
+        assert!(pulled.body_lines().is_empty());
+    }
+
+    #[test]
+    fn remote_delete_short_terminal_keeps_warning_and_target_details_visible() {
+        let menus = [
+            delete_remote_worktree_menu(1, "app/x", "Vercel sandbox sb-1", true, true),
+            delete_remote_worktree_menu_dirty(1, "app/x", "Vercel sandbox sb-1", true, true),
+            close_or_delete_remote_menu(1, "app/x", "Vercel sandbox sb-1", true, true),
+            close_or_delete_remote_menu_dirty(1, "app/x", "Vercel sandbox sb-1", true, true),
+        ];
+        for menu in menus {
+            let mut surface = Surface::new(160, 8);
+            menu.render(
+                &mut surface,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    cols: 160,
+                    rows: 8,
+                },
+            );
+            let rendered = surface.screen_chars_to_string();
+            assert!(rendered.contains(UNPULLED_WARNING), "{rendered:?}");
+            assert!(rendered.contains("app/x"), "{rendered:?}");
+            assert!(rendered.contains("Vercel sandbox sb-1"), "{rendered:?}");
+            if menu.title.contains("UNCOMMITTED") {
+                assert!(rendered.contains("uncommitted work will be LOST"), "{rendered:?}");
+            }
+        }
+    }
+
+    /// Bidi/format controls measure zero cells raw but paint as one
+    /// replacement cell each; sizing by the raw text clipped the worktree
+    /// names that followed them out of a delete confirmation.
+    #[test]
+    fn content_cols_measures_sanitized_text_so_controls_cannot_clip_names() {
+        let names = format!("{}, victim-tail", "\u{202e}".repeat(60));
+        let menu = close_or_delete_menu(2, &names);
+        let mut surface = Surface::new(120, 24);
+        menu.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 120,
+                rows: 24,
+            },
+        );
+        let rendered = surface.screen_chars_to_string();
+        assert!(rendered.contains("victim-tail"), "name clipped: {rendered}");
+        assert!(!rendered.contains('\u{202e}'), "{rendered:?}");
     }
 
     #[test]
