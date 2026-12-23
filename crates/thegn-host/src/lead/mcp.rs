@@ -1057,6 +1057,9 @@ mod tests {
         fn bind_pairing_peer(&self, pairing_id: &str, peer: &str) -> anyhow::Result<bool> {
             self.0.bind_pairing_peer(pairing_id, peer)
         }
+        fn has_live_bound_peer(&self, peer: &str, now_ms: i64) -> anyhow::Result<bool> {
+            self.0.has_live_bound_peer(peer, now_ms)
+        }
         fn pending_pairing(
             &self,
             pairing_id: &str,

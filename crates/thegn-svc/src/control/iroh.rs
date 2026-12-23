@@ -33,6 +33,11 @@ const MAX_CONNECTIONS_PER_PEER: usize = 4;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Connections that have not yet passed credential auth (THE-4101). Endpoint ids
+/// are free to mint, so these cannot share the pool with authenticated peers.
+const MAX_PREAUTH_CONNECTIONS: usize = 8;
+/// How long an admitted connection may stay unauthenticated before it is closed (THE-4101).
+const PREAUTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound on waiting for a home relay in the relay-capable modes.
 const RELAY_ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
 const NO_DIRECT_IP: &str =
@@ -229,22 +234,26 @@ pub(super) fn assemble_control_address(
 /// Start a control listener on an already-bound Iroh endpoint. State is
 /// defensively forced to token-only even if the caller passed a local state.
 pub async fn serve(endpoint: iroh::Endpoint, state: ControlState) -> Result<()> {
-    serve_with_header_timeout(endpoint, state, HEADER_READ_TIMEOUT).await
+    serve_with_header_timeout(endpoint, state, HEADER_READ_TIMEOUT, PREAUTH_TIMEOUT).await
 }
 
 async fn serve_with_header_timeout(
     endpoint: iroh::Endpoint,
     mut state: ControlState,
     header_read_timeout: Duration,
+    preauth_timeout: Duration,
 ) -> Result<()> {
     state.local_admin = false;
     state.daemon_euid = None;
+    let store = Arc::clone(&state.store);
     let app = router(state);
     let mut listener = IrohControlListener::with_limits(
         endpoint,
         MAX_DIRECT_CONNECTIONS,
         HANDSHAKE_TIMEOUT,
         header_read_timeout,
+        preauth_timeout,
+        Some(store),
     );
     let mut connections = tokio::task::JoinSet::new();
     loop {
@@ -265,8 +274,10 @@ async fn serve_connection(
 ) {
     use tower::ServiceExt;
 
+    let promotion = io.promotion.clone();
     let service = hyper::service::service_fn(move |mut request: hyper::Request<hyper::body::Incoming>| {
         request.extensions_mut().insert(axum::extract::ConnectInfo(info.clone()));
+        request.extensions_mut().insert(promotion.clone());
         app.clone().oneshot(request)
     });
     let mut builder = hyper::server::conn::http1::Builder::new();
@@ -310,6 +321,63 @@ impl PeerSlots {
 
 struct PeerSlot { slots: PeerSlots, peer: iroh::EndpointId }
 
+/// Set once any request on this QUIC connection passes credential auth (THE-4101).
+#[derive(Clone, Default)]
+pub(super) struct IrohPromotion(Arc<PromotionInner>);
+
+#[derive(Default)]
+struct PromotionInner {
+    promoted: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl IrohPromotion {
+    pub(super) fn promote(&self) {
+        if !self.0.promoted.swap(true, Ordering::AcqRel) {
+            self.0.notify.notify_one();
+        }
+    }
+
+    fn is_promoted(&self) -> bool {
+        self.0.promoted.load(Ordering::Acquire)
+    }
+
+    /// Resolves once promoted. `notify_one` stores a permit, so a promotion
+    /// that lands before this is polled is not lost; there is one waiter.
+    async fn promoted(&self) {
+        while !self.is_promoted() {
+            self.0.notify.notified().await;
+        }
+    }
+}
+
+/// Whether `peer` is the bound peer of a live token row. Fails closed: any
+/// store or join error counts as "not bound".
+async fn is_bound_peer(
+    store: Option<&Arc<Mutex<dyn thegn_core::store::ControlStore + Send>>>,
+    peer: &iroh::EndpointId,
+) -> bool {
+    let Some(store) = store else { return false };
+    let store = Arc::clone(store);
+    let peer = peer.to_string();
+    let lookup = tokio::task::spawn_blocking(move || {
+        let store = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        store.has_live_bound_peer(&peer, super::http::now_ms())
+    })
+    .await;
+    match lookup {
+        Ok(Ok(bound)) => bound,
+        Ok(Err(error)) => {
+            tracing::debug!(target: "thegn::control", %error, "Iroh bound-peer lookup failed");
+            false
+        }
+        Err(error) => {
+            tracing::debug!(target: "thegn::control", %error, "Iroh bound-peer lookup did not finish");
+            false
+        }
+    }
+}
+
 impl Drop for PeerSlot {
     fn drop(&mut self) {
         let mut counts = self.slots.counts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -332,6 +400,8 @@ impl IrohControlListener {
             MAX_DIRECT_CONNECTIONS,
             HANDSHAKE_TIMEOUT,
             CONNECTION_IDLE_TIMEOUT,
+            PREAUTH_TIMEOUT,
+            None,
         )
     }
 
@@ -340,10 +410,13 @@ impl IrohControlListener {
         max_connections: usize,
         handshake_timeout: Duration,
         idle_timeout: Duration,
+        preauth_timeout: Duration,
+        store: Option<Arc<Mutex<dyn thegn_core::store::ControlStore + Send>>>,
     ) -> Self {
         let (tx, rx) = mpsc::channel(MAX_BIDI_STREAMS);
         let accept_task = tokio::spawn(async move {
             let connection_permits = Arc::new(Semaphore::new(max_connections));
+            let preauth_permits = Arc::new(Semaphore::new(MAX_PREAUTH_CONNECTIONS));
             let peers = PeerSlots::new(MAX_CONNECTIONS_PER_PEER);
             let mut pending = tokio::task::JoinSet::new();
             loop {
@@ -359,6 +432,8 @@ impl IrohControlListener {
                         };
                         let tx = tx.clone();
                         let peers = peers.clone();
+                        let preauth_permits = preauth_permits.clone();
+                        let store = store.clone();
                         pending.spawn(async move {
                             let _connection_permit = permit;
                             let stream_permits =
@@ -385,12 +460,23 @@ impl IrohControlListener {
                                 connection.close(1u32.into(), b"too many connections from this peer");
                                 return;
                             };
+                            let promotion = IrohPromotion::default();
+                            let preauth = match preauth_permits.clone().try_acquire_owned() {
+                                Ok(permit) => Some(permit),
+                                Err(_) if is_bound_peer(store.as_ref(), &remote).await => None,
+                                Err(_) => {
+                                    tracing::debug!(target: "thegn::control", peer = %remote, "Iroh control pre-auth connection limit reached");
+                                    connection.close(2u32.into(), b"too many unauthenticated connections");
+                                    return;
+                                }
+                            };
                             let peer = remote.to_string();
                             let mut first_stream = true;
                             let active_streams = std::sync::Arc::new(AtomicUsize::new(0));
                             let stream_closed = std::sync::Arc::new(tokio::sync::Notify::new());
                             let idle_since = std::sync::Arc::new(std::sync::Mutex::new(None));
                             let mut idle_deadline = None;
+                            let serve_streams = async {
                             'connection: loop {
                                 let accepted = if first_stream {
                                     match tokio::time::timeout(
@@ -493,6 +579,7 @@ impl IrohControlListener {
                                     stream_closed: stream_closed.clone(),
                                     idle_since: idle_since.clone(),
                                     stream_permit: Some(stream_permit),
+                                    promotion: promotion.clone(),
                                 };
                                 let info = IpcConnectInfo {
                                     endpoint: format!("iroh:{peer}"),
@@ -505,6 +592,30 @@ impl IrohControlListener {
                                     );
                                     break;
                                 }
+                            }
+                            };
+                            // Until a request passes credential auth the connection
+                            // holds a pre-auth permit and has a hard deadline. A bound
+                            // peer that skipped the pool has no deadline.
+                            let preauth_watch = async {
+                                match preauth {
+                                    Some(permit) => tokio::select! {
+                                        _ = promotion.promoted() => {
+                                            drop(permit);
+                                            std::future::pending::<()>().await;
+                                        }
+                                        _ = tokio::time::sleep(preauth_timeout) => {}
+                                    },
+                                    None => std::future::pending::<()>().await,
+                                }
+                            };
+                            let timed_out = tokio::select! {
+                                _ = serve_streams => false,
+                                _ = preauth_watch => true,
+                            };
+                            if timed_out {
+                                tracing::debug!(target: "thegn::control", peer = %remote, "Iroh control connection not authenticated in time");
+                                connection.close(2u32.into(), b"unauthenticated control connection");
                             }
                         });
                     }
@@ -533,6 +644,7 @@ struct QuicControlIo {
     stream_closed: std::sync::Arc<tokio::sync::Notify>,
     idle_since: std::sync::Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
     stream_permit: Option<OwnedSemaphorePermit>,
+    promotion: IrohPromotion,
 }
 
 impl Drop for QuicControlIo {
@@ -748,6 +860,8 @@ mod tests {
             1,
             Duration::from_millis(60),
             Duration::from_millis(60),
+            Duration::from_secs(60),
+            None,
         );
         let client = iroh::Endpoint::builder(Minimal)
             .alpns(vec![CONTROL_ALPN.to_vec()])
@@ -985,16 +1099,54 @@ mod tests {
     /// Start a listener on a fresh direct endpoint and return its address.
     async fn start_listener(
         header_read_timeout: Duration,
-    ) -> (iroh::EndpointAddr, tokio::task::JoinHandle<Result<()>>) {
+        preauth_timeout: Duration,
+    ) -> (
+        iroh::EndpointAddr,
+        tokio::task::JoinHandle<Result<()>>,
+        super::super::tests::Rig,
+    ) {
         let rig = super::super::tests::rig(false);
         let endpoint = bind_direct([9; 32]).await.unwrap();
         let address = direct_address(&endpoint).unwrap();
         let server = tokio::spawn(serve_with_header_timeout(
             endpoint,
-            rig.state,
+            rig.state.clone(),
             header_read_timeout,
+            preauth_timeout,
         ));
-        (address, server)
+        (address, server, rig)
+    }
+
+    /// A control token whose `bound_peer` is `peer`.
+    fn bound_token(rig: &super::super::tests::Rig, peer: &iroh::EndpointId) -> String {
+        use thegn_core::control::{ScopeSet, TokenKind};
+        use thegn_core::store::ControlStore;
+
+        let mut m = super::super::auth::mint(
+            TokenKind::Control,
+            ScopeSet::parse("read"),
+            "test",
+            None,
+            None,
+            1_000,
+        );
+        m.row.bound_peer = Some(peer.to_string());
+        rig.db.lock().unwrap().put_pairing(&m.row).unwrap();
+        m.token
+    }
+
+    fn me_request(bearer: &str) -> Vec<u8> {
+        format!(
+            "GET /v1/me HTTP/1.1\r\nHost: thegn-daemon\r\nAuthorization: Bearer {bearer}\r\n\r\n"
+        )
+        .into_bytes()
+    }
+
+    fn close_reason(error: iroh::endpoint::ConnectionError) -> Vec<u8> {
+        match error {
+            iroh::endpoint::ConnectionError::ApplicationClosed(close) => close.reason.to_vec(),
+            other => panic!("unexpected close: {other:?}"),
+        }
     }
 
     /// Open a connection with one stream that has sent `head` (QUIC only
@@ -1053,7 +1205,8 @@ mod tests {
     /// other peers are still served.
     #[tokio::test]
     async fn one_peer_cannot_hold_more_than_its_connection_share() {
-        let (address, server) = start_listener(Duration::from_secs(60)).await;
+        let (address, server, _rig) =
+            start_listener(Duration::from_secs(60), Duration::from_secs(60)).await;
         let hog = raw_peer(3).await;
         let mut held = Vec::new();
         for _ in 0..MAX_CONNECTIONS_PER_PEER {
@@ -1111,7 +1264,8 @@ mod tests {
     /// keep-alive idle is disconnected after the header-read timeout.
     #[tokio::test]
     async fn idle_keep_alive_connection_is_closed_after_the_header_timeout() {
-        let (address, server) = start_listener(Duration::from_millis(300)).await;
+        let (address, server, _rig) =
+            start_listener(Duration::from_millis(300), Duration::from_secs(60)).await;
         let peer = raw_peer(5).await;
         let (connection, _send, mut recv) = open_with(&peer, &address, FULL_REQUEST).await;
         let reply = read_response_head(&mut recv).await;
@@ -1133,7 +1287,8 @@ mod tests {
     /// the multiplexing lane grants bounded bidirectional stream credit.
     #[tokio::test]
     async fn connection_allows_bounded_bidi_but_no_unidirectional_streams() {
-        let (address, server) = start_listener(Duration::from_secs(60)).await;
+        let (address, server, _rig) =
+            start_listener(Duration::from_secs(60), Duration::from_secs(60)).await;
         let peer = raw_peer(6).await;
         let (connection, _send, _recv) = open_with(&peer, &address, PARTIAL_HEAD).await;
         let second = tokio::time::timeout(Duration::from_millis(500), connection.open_bi()).await;
@@ -1144,6 +1299,101 @@ mod tests {
             unidirectional.is_err(),
             "a unidirectional stream must wait for credit the listener never grants"
         );
+        server.abort();
+        peer.close().await;
+    }
+
+    /// THE-4101: free endpoint ids cannot exhaust the pre-auth pool and lock
+    /// out a client whose endpoint id is bound to a live token.
+    #[tokio::test]
+    async fn unbound_peers_cannot_starve_a_bound_client() {
+        let (address, server, rig) =
+            start_listener(Duration::from_secs(60), Duration::from_millis(500)).await;
+        let mut attackers = Vec::new();
+        let mut held = Vec::new();
+        for i in 0..40u8 {
+            let peer = raw_peer(100 + i).await;
+            let connected = tokio::time::timeout(WAIT, async {
+                let connection = peer.connect(address.clone(), CONTROL_ALPN).await.ok()?;
+                let (mut send, recv) = connection.open_bi().await.ok()?;
+                send.write_all(PARTIAL_HEAD).await.ok()?;
+                Some((connection, send, recv))
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(connection) = connected {
+                held.push(connection);
+            }
+            attackers.push(peer);
+        }
+
+        let bound = raw_peer(200).await;
+        let token = bound_token(&rig, &bound.id());
+        let (connection, _send, mut recv) =
+            open_with(&bound, &address, &me_request(&token)).await;
+        let reply = read_response_head(&mut recv).await;
+        assert!(reply.starts_with("HTTP/1.1 200"), "bound client reply: {reply}");
+
+        for (connection, _, _) in &held {
+            // A connection refused at admission may report the close at
+            // once; both close reasons are the pre-auth ones.
+            let reason = close_reason(
+                tokio::time::timeout(WAIT, connection.closed())
+                    .await
+                    .expect("a silent connection must be closed"),
+            );
+            assert!(
+                reason == b"too many unauthenticated connections"
+                    || reason == b"unauthenticated control connection",
+                "unexpected close reason: {}",
+                String::from_utf8_lossy(&reason)
+            );
+        }
+        drop(connection);
+        server.abort();
+        bound.close().await;
+        for peer in attackers {
+            peer.close().await;
+        }
+    }
+
+    /// THE-4101: one request that passes credential auth promotes the whole
+    /// connection past the pre-auth deadline.
+    #[tokio::test]
+    async fn authenticated_connection_outlives_the_preauth_deadline() {
+        let (address, server, rig) =
+            start_listener(Duration::from_secs(60), Duration::from_millis(300)).await;
+        let token = super::super::tests::token(&rig, "read");
+        let peer = raw_peer(7).await;
+        let (connection, _send, mut recv) = open_with(&peer, &address, &me_request(&token)).await;
+        let reply = read_response_head(&mut recv).await;
+        assert!(reply.starts_with("HTTP/1.1 200"), "first reply: {reply}");
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        send.write_all(&me_request(&token)).await.unwrap();
+        let reply = read_response_head(&mut recv).await;
+        assert!(reply.starts_with("HTTP/1.1 200"), "second reply: {reply}");
+        server.abort();
+        peer.close().await;
+    }
+
+    /// THE-4101: an unauthenticated `/health` request does not promote.
+    #[tokio::test]
+    async fn unauthenticated_connection_closes_at_the_preauth_deadline() {
+        let (address, server, _rig) =
+            start_listener(Duration::from_secs(60), Duration::from_millis(300)).await;
+        let peer = raw_peer(8).await;
+        let (connection, _send, mut recv) = open_with(&peer, &address, FULL_REQUEST).await;
+        let reply = read_response_head(&mut recv).await;
+        assert!(reply.starts_with("HTTP/1.1 200"), "health reply: {reply}");
+        let reason = close_reason(
+            tokio::time::timeout(WAIT, connection.closed())
+                .await
+                .expect("the unauthenticated connection must be closed"),
+        );
+        assert_eq!(reason, b"unauthenticated control connection");
         server.abort();
         peer.close().await;
     }
