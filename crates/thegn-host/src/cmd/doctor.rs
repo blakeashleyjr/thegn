@@ -3620,8 +3620,10 @@ mod worktree_cleanup_tests {
         let custom = dir.path().join("custom-wt");
         let checkout = custom.join("tab");
         std::fs::create_dir_all(&checkout).unwrap();
-        let mut cfg = Config::default();
-        cfg.worktrees_dir = custom.to_string_lossy().into_owned();
+        let cfg = Config {
+            worktrees_dir: custom.to_string_lossy().into_owned(),
+            ..Config::default()
+        };
         let db = thegn_core::db::Db::open_memory().unwrap();
         db.put_worktree(
             "other/tab",
