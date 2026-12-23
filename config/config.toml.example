@@ -5673,6 +5673,10 @@ heartbeat_secs = 10
 #                                     #   the lane is never skipped on size)
 # # defaults = { temperature = 0.2 }  # request-body params merged in for keys the
 #                                     #   caller left unset (caller values always win)
+# # defaults = { max_tokens = 32768 } # output floor for upstreams with a tiny default
+#                                     #   limit (e.g. DeepSeek); applied only when the
+#                                     #   caller sent neither max_tokens nor
+#                                     #   max_completion_tokens
 # # subscription = true               # flat-rate lane: accounts every request at $0
 #
 # [[model_proxy.providers]]
