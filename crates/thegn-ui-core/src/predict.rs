@@ -91,8 +91,10 @@ pub struct Predictor {
 
 /// Latency floor (ms) below which local echo is imperceptible, so we don't
 /// bother predicting (avoids any glitch risk on a fast/local link).
+// policy: keep the local echo latency floor shared by both frontends.
 pub const PREDICT_MIN_SRTT_MS: f64 = 50.0;
 /// An un-echoed burst older than this is dropped on the next no-op output.
+// mechanism: expire an un-echoed prediction after a bounded interval.
 pub const PREDICT_STALE_MS: u64 = 2000;
 
 impl Predictor {

@@ -248,7 +248,6 @@ crates/thegn-host/src/plugins.rs 8
 crates/thegn-host/src/plugins/feed_hub.rs 1
 crates/thegn-host/src/plugins/inbox.rs 4
 crates/thegn-host/src/pr_agent_lease.rs 2
-crates/thegn-host/src/predict.rs 1
 crates/thegn-host/src/preview.rs 4
 crates/thegn-host/src/preview_fetch.rs 6
 crates/thegn-host/src/preview_jobs.rs 3

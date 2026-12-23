@@ -297,7 +297,7 @@ impl PaneTerm {
     /// Returns whether the overlay changed (the caller damages the pane).
     pub fn predict_input(&self, bytes: &[u8]) -> bool {
         let now = self.predict_now_ms();
-        let mut emu = self.lock();
+        let emu = self.lock();
         let mut p = locked(&self.predict);
         if bytes == [0x7f] || bytes == [0x08] {
             let had = !p.is_empty();
