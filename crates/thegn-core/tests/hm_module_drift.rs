@@ -37,8 +37,6 @@ const OMITTED: &[(&str, &str)] = &[
     ("accounts", "coding-agent accounts are not exposed"),
     ("pins", "workspace pin state is not exposed"),
     ("tasks", "task definitions are not exposed"),
-    ("workflow", "workflow selection and pause policy are run policy, not exposed"),
-    ("workflows", "workflow charts are not exposed in Home Manager"),
     ("worktree_templates", "worktree templates are not exposed"),
     ("presets", "launch presets are not exposed"),
     ("git_commands", "custom git commands are not exposed"),
@@ -137,11 +135,6 @@ const OMITTED: &[(&str, &str)] = &[
     ("autopilot", "autopilot policy is not exposed"),
     ("jobs", "selected job runner is not exposed"),
     ("pipeline", "pipeline definitions are not exposed"),
-    (
-        "workflow",
-        "workflow selection and pause policy are not exposed",
-    ),
-    ("workflows", "workflow chart definitions are not exposed"),
     ("skills", "skill configuration is not exposed"),
     ("media.mpd.password", "credentials are not exposed"),
     ("voice", "voice input is not exposed"),
@@ -154,6 +147,10 @@ const OMITTED: &[(&str, &str)] = &[
     (
         "usage.hidden",
         "session-facing account visibility preference is not exposed",
+    ),
+    (
+        "usage.codex_homes",
+        "extra Codex credential home paths are not exposed",
     ),
     (
         "usage.accounts",
@@ -1746,6 +1743,8 @@ fn hm_usage_and_tailnet_keys_are_rendered_and_rest_dispositioned() {
     for path in [
         "usage.enabled",
         "usage.statusbar",
+        "usage.statusbar_window",
+        "usage.statusbar_account",
         "usage.discover_profiles",
         "usage.token_rollups",
         "usage.history_days",

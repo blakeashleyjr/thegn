@@ -921,9 +921,13 @@ pub(crate) fn load_or_seed_session_with_db(
     let cwd_str = cwd.to_string_lossy().into_owned();
     // One DB handle for both the workspace lookup and the resurrect below —
     // every `open` re-runs pragmas + migration checks, so don't repeat it.
-    // `XDG_STATE_HOME` selects the explicit DB in test/bench scenarios.
-    let db = if let Ok(state_home) = std::env::var("XDG_STATE_HOME") {
-        let path = std::path::Path::new(&state_home).join("thegn/thegn.db");
+    // An explicit state root selects the DB in test/bench scenarios. The path
+    // comes from the effective state root, so an instance-owned
+    // `THEGN_STATE_DIR` outranks a shell-exported `XDG_STATE_HOME` (THE-4034).
+    let db = if std::env::var_os("XDG_STATE_HOME").is_some()
+        || std::env::var_os(thegn_core::util::THEGN_STATE_DIR_ENV).is_some()
+    {
+        let path = thegn_core::util::xdg_state_home().join("thegn/thegn.db");
         thegn_core::db::Db::open_at(&path)
     } else {
         thegn_core::db::Db::open()

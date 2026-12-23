@@ -98,6 +98,11 @@ warned about, but canonical writes and generated references emit only the
 project spellings. Tracker-owned `workspace_id`, `workspace_slug`, and
 `project_id` keys are unrelated and remain unchanged.
 
+The former `[workflow]` and `[workflows.<name>]` tables were removed: nothing
+ran them. A config that still has them loads with one warning and both tables
+ignored; delete them, and use `[[pipeline.stages]]` (see [[lead]]) for the
+agent-stage chart.
+
 The file is watched, and every key has a reload class. Most display
 settings apply live: the sidebar, theme, bars, weather, calendar, panel,
 keys, voice and LSP. Notification routing and push sinks, `[[plugins]]`
@@ -722,6 +727,16 @@ thegn keys validate      # chord conflicts; exits non-zero, so it fits a hook
 thegn keys hints --zone sidebar   # what that zone's hint strip renders
 ```
 
+Static config warnings (an unreachable pipeline stage, a duplicate preset, a
+retired `[observe]` or `[llm_proxy]` section) do not print on every command;
+`THEGN_LOG=debug` shows them. `thegn config doctor` (the same check as
+`thegn config validate`) lists each one with the file that raised it until it
+is fixed. In the app, a refused trusted `[project.<key>]` block that stops the
+PR or merge queue is toasted once per session (one toast even with both queues
+on), and stays in the notification inbox, with the checkout and the fix, until
+the block is fixed. `config doctor` also lists every checkout the queues
+recorded as refused, from any directory.
+
 Custom Git command hotkeys in `[[git_commands]]` should avoid `j`, `k` and `q`,
 in either case: those keys move through or cancel the custom-command menu.
 `thegn config validate` warns about them; the command remains available by
@@ -885,7 +900,7 @@ silently not applied: `[accounts]`, `[actions]`, `[[agents]]`, `[apps]`,
 `[pr_queue]`, `[presets]`, `[profiles]`, `[project.<slug>]`, `[remote]`,
 `[sandbox]` (including nested tables), `[secrets]`, `[serve]`, `[share]`, `[skills]`,
 `[stats]`, `[tasks]`, `[[tools]]`, `[toolchain]`, `[usage]`, `[voice]`, `[watch]`,
-`[weather]`, `[workers]`, `[workflow]`, `[workflows.<name>]`,
+`[weather]`, `[workers]`,
 `[workspace.<slug>]` (the legacy spelling),
 `[worktree_templates]`, and `[zone.*]`. The per-project overlay
 `[project.<slug>]` (also written `[workspace.<slug>]`, which is normalized to

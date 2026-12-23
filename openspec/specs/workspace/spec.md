@@ -1041,6 +1041,8 @@ row. It SHALL ignore untracked `.thegn/` files only when
 `--ignore-thegn-metadata` is supplied; tracked metadata changes SHALL remain
 dirty. Before removing such metadata, apply mode SHALL verify its path remains
 inside the worktree and SHALL invoke Git worktree removal without force.
+It SHALL keep a worktree held by an active dispatch or agent session and report
+the reason as `in-flight`.
 `--merged-into A,B` SHALL compare exact candidate tips with the resolved base
 tips and treat a branch as merged when its tip is an ancestor of either selected
 base. Apply mode SHALL re-resolve selected bases and recheck checkout identity,

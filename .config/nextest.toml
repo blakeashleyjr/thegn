@@ -17,7 +17,7 @@ experimental = ["setup-scripts"]
 command = [
   "sh",
   "-c",
-  "{ find \"${TMPDIR:-/tmp}\" -maxdepth 1 -name 'thegn-nextest-state.*' -mmin +1440 -exec rm -rf {} + 2>/dev/null || true; }; d=$(mktemp -d \"${TMPDIR:-/tmp}/thegn-nextest-state.XXXXXX\") && printf '[user]\\n  name = thegn test\\n  email = test@thegn.invalid\\n[init]\\n  defaultBranch = main\\n' > \"$d/gitconfig\" && printf 'XDG_STATE_HOME=%s\\nTHEGN_SANDBOX_BACKEND=none\\nRUST_MIN_STACK=8388608\\nGIT_CONFIG_GLOBAL=%s/gitconfig\\nGIT_CONFIG_NOSYSTEM=1\\nGIT_TERMINAL_PROMPT=0\\n' \"$d\" \"$d\" >> \"$NEXTEST_ENV\"",
+  "{ find \"${TMPDIR:-/tmp}\" -maxdepth 1 -name 'thegn-nextest-state.*' -mmin +1440 -exec rm -rf {} + 2>/dev/null || true; }; d=$(mktemp -d \"${TMPDIR:-/tmp}/thegn-nextest-state.XXXXXX\") && printf '[user]\\n  name = thegn test\\n  email = test@thegn.invalid\\n[init]\\n  defaultBranch = main\\n' > \"$d/gitconfig\" && printf 'XDG_STATE_HOME=%s\\nTHEGN_STATE_DIR=%s\\nTHEGN_SANDBOX_BACKEND=none\\nRUST_MIN_STACK=8388608\\nGIT_CONFIG_GLOBAL=%s/gitconfig\\nGIT_CONFIG_NOSYSTEM=1\\nGIT_TERMINAL_PROMPT=0\\n' \"$d\" \"$d\" \"$d\" >> \"$NEXTEST_ENV\"",
 ]
 
 # RUST_MIN_STACK: debug-build clap parsing of the full `thegn` command tree

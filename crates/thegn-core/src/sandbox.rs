@@ -57,16 +57,21 @@ pub(crate) const RUN_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const PULL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Run `argv` for its exit status with a hard deadline, stdio discarded.
-/// `None` on spawn failure or timeout (the child is killed and reaped) — for
-/// callers, indistinguishable from "this backend doesn't work", which is
-/// exactly the degradation the chain wants.
-pub(crate) fn status_with_timeout(argv: &[String], timeout: Duration) -> Option<bool> {
+/// A typed process error on spawn, timeout, cancellation, output limit, wait or
+/// read failure. Soft probe callers can treat any error as backend unavailability.
+pub(crate) fn status_with_timeout(
+    argv: &[String],
+    timeout: Duration,
+) -> Result<bool, thegn_proc::ProcError> {
     output_with_timeout(argv, timeout).map(|(ok, _)| ok)
 }
 
-/// Like [`status_with_timeout`] but also captures stdout. Returns
-/// `(success, stdout)` or `None` on spawn failure or timeout.
-pub(crate) fn output_with_timeout(argv: &[String], timeout: Duration) -> Option<(bool, String)> {
+/// Like `status_with_timeout` but also captures stdout. Returns
+/// `(success, stdout)` or a typed process error.
+pub(crate) fn output_with_timeout(
+    argv: &[String],
+    timeout: Duration,
+) -> Result<(bool, String), thegn_proc::ProcError> {
     proc::run_bounded(
         argv,
         timeout,
@@ -80,17 +85,19 @@ pub(crate) fn output_with_timeout(argv: &[String], timeout: Duration) -> Option<
 
 /// Run `argv` and return its **stderr**, whether or not it succeeded.
 ///
-/// [`output_with_timeout`] pipes stdout and sends stderr to `/dev/null`, which is
+/// `output_with_timeout` pipes stdout and sends stderr to `/dev/null`, which is
 /// right for the control-plane probes it serves (they are parsed for their
 /// output, and a failure is just a `false`). Container *create* is the one call
 /// where the diagnosis lives entirely in stderr: `podman run` exits 125 with a
 /// single line naming the bind it refused, and discarding it is what left users
 /// with a bare `could not start podman container '<name>'`.
 ///
-/// Returns `None` only if the process could not be spawned or hit the deadline —
-/// the same three-state shape as its sibling, so a timeout is never mistaken for
-/// a clean run.
-pub(crate) fn stderr_with_timeout(argv: &[String], timeout: Duration) -> Option<(bool, String)> {
+/// Returns a typed error if the process could not be spawned, hit its deadline,
+/// exceeded the output cap or failed supervision or capture.
+pub(crate) fn stderr_with_timeout(
+    argv: &[String],
+    timeout: Duration,
+) -> Result<(bool, String), thegn_proc::ProcError> {
     proc::run_bounded(
         argv,
         timeout,
@@ -106,7 +113,7 @@ pub(crate) fn stderr_with_timeout(argv: &[String], timeout: Duration) -> Option<
 pub(crate) fn output_and_stderr_with_timeout(
     argv: &[String],
     timeout: Duration,
-) -> Option<(bool, String, String)> {
+) -> Result<(bool, String, String), thegn_proc::ProcError> {
     proc::run_bounded(
         argv,
         timeout,
@@ -125,7 +132,7 @@ fn stderr_with_timeout_stdin(
     argv: &[String],
     timeout: Duration,
     input: Vec<u8>,
-) -> Option<(bool, String)> {
+) -> Result<(bool, String), thegn_proc::ProcError> {
     let redactions: Vec<String> = String::from_utf8_lossy(&input)
         .lines()
         .filter_map(|line| line.split_once('=').map(|(_, value)| value.to_string()))
@@ -2397,7 +2404,8 @@ fn remote_ensure_real_dir(
             stderr: None,
         },
     )
-    .into_stdout()?;
+    .into_stdout()
+    .ok()?;
     if !success {
         return None;
     }
@@ -3762,7 +3770,7 @@ fn docker_resolves_to_podman() -> bool {
     let mut argv = backend_prefix(Backend::Docker);
     argv.push("--version".into());
     output_with_timeout(&argv, PROBE_TIMEOUT)
-        .is_some_and(|(ok, stdout)| ok && stdout.to_ascii_lowercase().contains("podman"))
+        .is_ok_and(|(ok, stdout)| ok && stdout.to_ascii_lowercase().contains("podman"))
 }
 
 fn running_containers_with(
@@ -4292,11 +4300,11 @@ fn container_inspect_presence(spec: &SandboxSpec) -> Option<bool> {
     }
     let full = spec.placement.control_argv(&inspect);
     match output_and_stderr_with_timeout(&full, PROBE_TIMEOUT) {
-        Some((true, _, _)) => Some(true),
-        Some((false, _, stderr)) if inspect_reports_missing_container(spec.backend, &stderr) => {
+        Ok((true, _, _)) => Some(true),
+        Ok((false, _, stderr)) if inspect_reports_missing_container(spec.backend, &stderr) => {
             Some(false)
         }
-        Some((false, _, _)) | None => None,
+        Ok((false, _, _)) | Err(_) => None,
     }
 }
 
@@ -4389,7 +4397,7 @@ fn container_owner(spec: &SandboxSpec) -> OwnerVerdict {
     }
     let argv = owner_label_probe_argv(spec);
     let probe = if spec.placement.is_local() {
-        output_with_timeout(&argv, PROBE_TIMEOUT)
+        output_with_timeout(&argv, PROBE_TIMEOUT).ok()
     } else {
         output_control_owned(spec, &argv, PROBE_TIMEOUT)
     };
@@ -4455,8 +4463,9 @@ fn container_status_for_create(spec: &SandboxSpec, after_create: bool) -> (bool,
         // `parse_apple_inspect`. Ask it in its own dialect and parse the JSON.
         if spec.backend == Backend::Apple {
             argv.extend(["inspect".into(), spec.name.clone()]);
-            let Some((ok, stdout)) = output_with_timeout(&argv, PROBE_TIMEOUT) else {
-                return (false, false); // timed out
+            let (ok, stdout) = match output_with_timeout(&argv, PROBE_TIMEOUT) {
+                Ok(result) => result,
+                Err(_) => return (false, false),
             };
             if !ok && stdout.is_empty() {
                 return (false, false); // container doesn't exist
@@ -4484,8 +4493,8 @@ fn container_status_for_create(spec: &SandboxSpec, after_create: bool) -> (bool,
             spec.name.clone(),
         ]);
         let (ok, stdout) = match output_with_timeout(&argv, PROBE_TIMEOUT) {
-            Some(r) => r,
-            None => return (false, false), // timed out
+            Ok(result) => result,
+            Err(_) => return (false, false),
         };
         if !ok && stdout.is_empty() {
             return (false, false); // container doesn't exist
@@ -4504,11 +4513,11 @@ fn container_status_for_create(spec: &SandboxSpec, after_create: bool) -> (bool,
         }
         let image_argv = image_id_argv(spec);
         match output_with_timeout(&image_argv, PROBE_TIMEOUT) {
-            Some((true, expected_image)) => (
+            Ok((true, expected_image)) => (
                 true,
                 image_reusable(container_image.as_deref(), Some(expected_image.as_str())),
             ),
-            Some((false, _)) | None => (true, false),
+            Ok((false, _)) | Err(_) => (true, false),
         }
     } else {
         // Remote: run the same inspect command over SSH to verify mounts.
@@ -4741,7 +4750,7 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
             } else {
                 REMOTE_PROBE_TIMEOUT
             };
-            output_and_stderr_with_timeout(&full, timeout)
+            output_and_stderr_with_timeout(&full, timeout).ok()
         };
         crate::sandbox_volume_owner::claim_volumes(spec, &util::xdg_state_home(), &mut runner)
             .map_err(anyhow::Error::new)?;
@@ -4770,7 +4779,10 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
         None => stderr_with_timeout(&argv, RUN_TIMEOUT),
     };
     cleanup_oci_env_file(&envfile_dir, envfile.as_deref());
-    let create_err = create_result.map(|(_, e)| e).unwrap_or_default();
+    let create_err = match create_result {
+        Ok((_, stderr)) => stderr,
+        Err(error) => format!("container create process failed: {error}"),
+    };
     // Don't trust the exit code of `podman run -d`: on NixOS with broken
     // --userns keep-id, crun exits 0 but leaves the container in "created"
     // state. Verify it is actually running before declaring success.
@@ -7723,7 +7735,7 @@ pub(crate) fn run_local_output(prefix: &[String], args: &[&str]) -> Option<Strin
     // deadline).
     let mut argv: Vec<String> = prefix.to_vec();
     argv.extend(args.iter().map(|a| a.to_string()));
-    let (ok, stdout) = output_with_timeout(&argv, PROBE_TIMEOUT)?;
+    let (ok, stdout) = output_with_timeout(&argv, PROBE_TIMEOUT).ok()?;
     ok.then_some(stdout)
 }
 
@@ -7739,7 +7751,7 @@ pub(crate) fn run_control_owned(
 
 fn run_control_t_owned(placement: &Placement, argv: &[String], timeout: Duration) -> Option<bool> {
     let argv = placement.control_argv(argv);
-    status_with_timeout(&argv, timeout)
+    status_with_timeout(&argv, timeout).ok()
 }
 
 /// Like [`run_control_t_owned`] but also captures stdout. Wraps argv through the
@@ -7750,7 +7762,7 @@ fn output_control_owned(
     timeout: Duration,
 ) -> Option<(bool, String)> {
     let full: Vec<String> = spec.placement.control_argv(argv);
-    output_with_timeout(&full, timeout)
+    output_with_timeout(&full, timeout).ok()
 }
 
 /// Local uid/gid via `id` (no libc dep). None if `id` is unavailable.
@@ -8068,8 +8080,9 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
         // spawn_blocking task, so a wedged runtime must not pin it forever.
         let mut ps = backend_prefix(backend);
         ps.extend(list.iter().map(|s| (*s).to_string()));
-        let Some((ok, stdout)) = output_with_timeout(&ps, PROBE_TIMEOUT) else {
-            continue;
+        let (ok, stdout) = match output_with_timeout(&ps, PROBE_TIMEOUT) {
+            Ok(result) => result,
+            Err(_) => continue,
         };
         if !ok {
             continue;
@@ -8082,14 +8095,14 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
         let mine = crate::sandbox_manage::gc_owned_list_argv(backend, &identity).and_then(|argv| {
             let mut command = backend_prefix(backend);
             command.extend(argv);
-            output_with_timeout(&command, PROBE_TIMEOUT)
+            output_with_timeout(&command, PROBE_TIMEOUT).ok()
                 .filter(|(ok, _)| *ok)
                 .map(|(_, stdout)| parse_container_list(backend, &stdout))
         });
         let labelled = crate::sandbox_manage::gc_labelled_list_argv(backend).and_then(|argv| {
             let mut command = backend_prefix(backend);
             command.extend(argv);
-            output_with_timeout(&command, PROBE_TIMEOUT)
+            output_with_timeout(&command, PROBE_TIMEOUT).ok()
                 .filter(|(ok, _)| *ok)
                 .map(|(_, stdout)| parse_container_list(backend, &stdout))
         });
@@ -8107,7 +8120,7 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
             crate::sandbox_manage::refine_gc_plan(plan, db_worktrees, &mut |name| {
                 let mut command = backend_prefix(backend);
                 command.extend(crate::sandbox_manage::gc_label_probe_argv(name));
-                output_with_timeout(&command, PROBE_TIMEOUT)
+                output_with_timeout(&command, PROBE_TIMEOUT).ok()
                     .filter(|(ok, _)| *ok)
                     .map(|(_, stdout)| {
                         let mut lines = stdout.lines();
@@ -8136,7 +8149,7 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
         |backend, orphan| {
             let mut rm = backend_prefix(backend);
             rm.extend(["rm".into(), "-f".into(), orphan.to_string()]);
-            status_with_timeout(&rm, PROBE_TIMEOUT) == Some(true)
+            status_with_timeout(&rm, PROBE_TIMEOUT) == Ok(true)
         },
     );
     if swept_vpn_staging > 0 {
@@ -8277,7 +8290,7 @@ pub fn prune_local(kinds: PruneKinds, execute: bool) -> PruneReport {
         |backend, sub| {
             let mut a = backend_prefix(backend);
             a.extend(sub);
-            status_with_timeout(&a, PROBE_TIMEOUT) == Some(true)
+            status_with_timeout(&a, PROBE_TIMEOUT) == Ok(true)
         },
     )
 }

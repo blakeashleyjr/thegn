@@ -34,6 +34,7 @@ pub fn ambient_state_roots() -> &'static [std::path::PathBuf] {
             std::env::var_os("XDG_STATE_HOME").as_deref(),
             std::env::var_os("NEXTEST").is_some(),
             &std::env::temp_dir(),
+            std::env::var_os(crate::util::THEGN_STATE_DIR_ENV).as_deref(),
         )
     })
 }
@@ -44,8 +45,17 @@ fn ambient_roots_from(
     state_home: Option<&std::ffi::OsStr>,
     nextest: bool,
     temp: &std::path::Path,
+    owned_state: Option<&std::ffi::OsStr>,
 ) -> Vec<std::path::PathBuf> {
     let mut roots = Vec::new();
+    // An instance-owned root (`THEGN_STATE_DIR`) outranks XDG, so it is the live
+    // state a test could reach from a selected dev shell (THE-4034).
+    if let Some(owned) = owned_state.filter(|value| !value.is_empty()) {
+        let owned = std::path::PathBuf::from(owned);
+        if !owned.starts_with(temp) {
+            roots.push(owned);
+        }
+    }
     if let Some(home) = home.filter(|value| !value.is_empty()) {
         roots.push(std::path::PathBuf::from(home).join(".local/state"));
     }
@@ -366,6 +376,9 @@ pub fn state_env_for(os: HostOs, root: &Path) -> Vec<(&'static str, PathBuf)> {
             ("USERPROFILE", root.to_path_buf()),
             ("APPDATA", root.join("AppData").join("Roaming")),
             ("LOCALAPPDATA", root.join("AppData").join("Local")),
+            // Empty is ignored by the resolver, so an inherited instance root
+            // cannot outrank the isolated one (THE-4034).
+            (crate::util::THEGN_STATE_DIR_ENV, PathBuf::new()),
         ],
         // XDG_STATE_HOME deliberately lives OUTSIDE `$HOME/.local/state`: the THE-744
         // guard treats `$HOME/.local/state` as the real state root, so an isolated
@@ -374,6 +387,7 @@ pub fn state_env_for(os: HostOs, root: &Path) -> Vec<(&'static str, PathBuf)> {
             ("HOME", root.to_path_buf()),
             ("XDG_CONFIG_HOME", root.join(".config")),
             ("XDG_STATE_HOME", root.join("state")),
+            (crate::util::THEGN_STATE_DIR_ENV, PathBuf::new()),
         ],
     }
 }
@@ -388,6 +402,7 @@ pub fn state_env_all(root: &Path) -> Vec<(&'static str, PathBuf)> {
         ("USERPROFILE", root.to_path_buf()),
         ("APPDATA", root.join("AppData").join("Roaming")),
         ("LOCALAPPDATA", root.join("AppData").join("Local")),
+        (crate::util::THEGN_STATE_DIR_ENV, PathBuf::new()),
     ]
 }
 
@@ -572,9 +587,35 @@ mod tests {
                 Some(OsStr::new("/home/user")),
                 None,
                 false,
-                Path::new("/tmp")
+                Path::new("/tmp"),
+                None
             ),
             [PathBuf::from("/home/user/.local/state")]
+        );
+    }
+
+    #[test]
+    fn ambient_roots_include_instance_owned_state_dir_outside_temp() {
+        // Even under nextest and with XDG pointing at a scratch dir.
+        assert_eq!(
+            ambient_roots_from(
+                None,
+                Some(OsStr::new("/tmp/scratch")),
+                true,
+                Path::new("/tmp"),
+                Some(OsStr::new("/home/user/.thegn-devel/state"))
+            ),
+            [PathBuf::from("/home/user/.thegn-devel/state")]
+        );
+        assert!(
+            ambient_roots_from(
+                None,
+                None,
+                false,
+                Path::new("/tmp"),
+                Some(OsStr::new("/tmp/isolated"))
+            )
+            .is_empty()
         );
     }
 
@@ -585,7 +626,8 @@ mod tests {
                 None,
                 Some(OsStr::new("/var/state")),
                 false,
-                Path::new("/tmp")
+                Path::new("/tmp"),
+                None
             ),
             [PathBuf::from("/var/state")]
         );
@@ -598,7 +640,8 @@ mod tests {
                 None,
                 Some(OsStr::new("/tmp/test-state")),
                 false,
-                Path::new("/tmp")
+                Path::new("/tmp"),
+                None
             )
             .is_empty()
         );
@@ -611,7 +654,8 @@ mod tests {
                 None,
                 Some(OsStr::new("/var/state")),
                 true,
-                Path::new("/tmp")
+                Path::new("/tmp"),
+                None
             )
             .is_empty()
         );
@@ -712,6 +756,12 @@ mod tests {
         assert!(state.state_home().starts_with(state.root()));
         assert!(state.config_home().starts_with(state.root()));
         assert!(state.thegn_dir().starts_with(state.root()));
+        // An inherited instance-owned root is blanked, so XDG decides.
+        assert!(
+            std::env::var_os("THEGN_STATE_DIR")
+                .unwrap_or_default()
+                .is_empty()
+        );
     }
 
     #[test]

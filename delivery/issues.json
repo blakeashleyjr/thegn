@@ -2784,6 +2784,13 @@
       "changes": [
         "gui-client-iroh-transport"
       ]
+    },
+    {
+      "issue": "THE-4033",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "select-installed-instance"
+      ]
     }
   ]
 }

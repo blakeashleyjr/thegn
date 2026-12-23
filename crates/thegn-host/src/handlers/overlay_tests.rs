@@ -700,6 +700,12 @@ fn tab_drag_capture_owns_pane_release_and_ends_before_the_next_click() {
 }
 
 #[test]
+fn shift_bypasses_mouse_reporting_pane_for_host_selection() {
+    assert!(!should_forward_to_pane(true, true, false));
+    assert!(should_forward_to_pane(true, false, false));
+}
+
+#[test]
 fn forwarded_pane_capture_keeps_drag_and_release_with_the_pressed_pane() {
     let first = crate::compositor::Rect {
         x: 2,
