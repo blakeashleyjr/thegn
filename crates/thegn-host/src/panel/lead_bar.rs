@@ -305,6 +305,7 @@ fn single_line(
         seg(Tok::Slot(S::Dim), "LEAD").bold(),
         sp(1),
         seg(mark_tok, mark),
+        sp(1),
     ];
     let prefix_width = seg::seg_width(&out);
     let chip_width = chip
@@ -454,6 +455,26 @@ mod tests {
             chip.contains(crate::caps::active_glyphs().attention),
             "{chip:?}"
         );
+    }
+
+    /// Regression: the one-row footer painted the state word flush against
+    /// the mark (" LEAD oidle" in ASCII), unlike the two- and three-row
+    /// status line, which separates them with a space.
+    #[test]
+    fn single_row_footer_separates_mark_from_state_word() {
+        with_unicode(UnicodeLevel::Ascii, || {
+            let g = crate::caps::active_glyphs();
+            for (state, mark) in [
+                (LeadState::Idle, g.dot_hollow),
+                (LeadState::Working, g.dot_filled),
+                (LeadState::WaitingOnYou, g.attention),
+            ] {
+                let foot = footer(&bar(state, Some(0)), 44, 12, "Alt i");
+                let line = text(&foot.rows[0].line);
+                let expected = format!(" LEAD {mark} {}", state.word());
+                assert!(line.starts_with(&expected), "{line:?}");
+            }
+        });
     }
 
     #[test]
