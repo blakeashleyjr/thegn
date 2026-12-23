@@ -23,10 +23,12 @@ lane; a non-2xx body SHALL be truncated for classification rather than failed.
 OpenAI Chat Completions and Anthropic Messages SHALL accept the attribution key
 from `Authorization: Bearer` or `x-api-key`, verify its host HMAC signature and
 expiry, and reject missing, invalid, or expired keys before budget evaluation
-or upstream dispatch. The usage-snapshot endpoint (`POST /usage`) SHALL apply
-the same key check and MUST reject a missing, invalid, or expired key with HTTP
-401 without changing the snapshot, because a push replaces the whole snapshot
-that usage-aware ordering reads. The host SHALL mint keys for opted-in launches
+or upstream dispatch. The usage-snapshot endpoint (`POST /usage`) SHALL accept
+only the host usage-push token, derived from the host secret under its own HMAC
+domain and never injected into an agent environment. It MUST reject a missing
+or invalid token with HTTP 401 and a valid inference attribution key with HTTP
+403, in both cases without changing the snapshot, because a push replaces the
+process-wide snapshot that usage-aware ordering reads for every caller. The host SHALL mint keys for opted-in launches
 only after a challenge response proves the listener's HMAC identity and
 matching identity protocol version. These keys establish the current caller
 attribution boundary; issuer, audience, session revocation, and provenance
@@ -46,11 +48,20 @@ access control boundary and backend-specific evidence.
   malformed, incorrectly signed, or expired key
 - **THEN** the proxy rejects it and does not dispatch to a provider
 
-#### Scenario: An unauthenticated usage push is refused
+#### Scenario: A usage push without valid push credentials is refused
 
-- **WHEN** a process posts a usage snapshot without a valid attribution key
+- **WHEN** a process posts a usage snapshot with a missing or invalid
+  usage-push token
 - **THEN** the proxy answers HTTP 401 and lane ordering keeps the previous
   snapshot
+
+#### Scenario: An agent key cannot replace the usage snapshot
+
+- **WHEN** a caller presents a valid, unexpired inference attribution key to
+  `POST /usage`
+- **THEN** the proxy answers HTTP 403 and the usage snapshot is unchanged
+
+The usage-push token MUST NOT be accepted as an inference attribution key.
 
 #### Scenario: Host refuses an untrusted or incompatible listener
 

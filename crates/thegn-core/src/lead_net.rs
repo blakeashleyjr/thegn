@@ -23,9 +23,12 @@ pub enum Decision {
 }
 
 /// Refuse loopback, unspecified (all of 0.0.0.0/8), link-local, private,
-/// unique-local, and carrier-grade NAT destinations, including an IPv4 one
-/// embedded in an IPv4-mapped, IPv4-compatible or NAT64 (64:ff9b::/96) IPv6
-/// address. Every resolved address must pass, so a
+/// unique-local, site-local and carrier-grade NAT destinations, including an
+/// IPv4 one embedded in an IPv4-mapped, IPv4-compatible, NAT64 (64:ff9b::/96)
+/// or 6to4 (2002::/16) IPv6 address. The local-use NAT64 prefix
+/// (64:ff9b:1::/48), whose IPv4 position depends on the deployment's prefix
+/// length, and Teredo (2001::/32), which tunnels to an arbitrary IPv4
+/// address, are refused outright. Every resolved address must pass, so a
 /// mixed public/private DNS answer cannot bypass the boundary. This explicit
 /// denylist does not prove that an allowed address is globally routable.
 pub fn decide(_host: &str, resolved_addrs: &[IpAddr], port: u16) -> Decision {
@@ -56,6 +59,20 @@ fn is_public(addr: IpAddr) -> bool {
                 return is_public(IpAddr::V4(mapped));
             }
             let segments = ip.segments();
+            // The local-use NAT64 prefix (64:ff9b:1::/48, RFC 8215) may embed
+            // its IPv4 address at any RFC 6052 prefix length, and a Teredo
+            // address (2001::/32) reaches an IPv4 address of its own choosing
+            // through a relay: neither can be judged, so neither is allowed.
+            if segments[..3] == [0x64, 0xff9b, 1] || segments[..2] == [0x2001, 0] {
+                return false;
+            }
+            // A 6to4 address (2002::/16, RFC 3056) is routed to the IPv4
+            // address in its second and third segments.
+            if segments[0] == 0x2002 {
+                let [a, b] = segments[1].to_be_bytes();
+                let [c, d] = segments[2].to_be_bytes();
+                return is_public(IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d)));
+            }
             // An IPv4 address embedded in the NAT64 well-known prefix
             // (64:ff9b::/96, RFC 6052) or the deprecated IPv4-compatible
             // form (::/96) is judged as that IPv4 address: on a NAT64 or
@@ -69,7 +86,10 @@ fn is_public(addr: IpAddr) -> bool {
             !(ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_unique_local()
-                || (segments[0] & 0xffc0 == 0xfe80))
+                || (segments[0] & 0xffc0 == 0xfe80)
+                // Deprecated site-local (fec0::/10, RFC 3879), still routed
+                // as private space on networks that kept it.
+                || (segments[0] & 0xffc0 == 0xfec0))
         }
     }
 }
@@ -145,6 +165,48 @@ mod tests {
             decide("example.test", &[ip("64:ff9b::8.8.8.8")], 443),
             Decision::Allow
         );
+    }
+
+    #[test]
+    fn refuses_tunnel_and_local_use_translation_prefixes() {
+        for addr in [
+            // Local-use NAT64 (RFC 8215): /96 and /64 embeddings of 10.0.0.1,
+            // and a public-looking one, all refused.
+            "64:ff9b:1::10.0.0.1",
+            "64:ff9b:1:0:a:0:100:0",
+            "64:ff9b:1::8.8.8.8",
+            // Teredo, whose client half is an obfuscated arbitrary IPv4.
+            "2001:0:4136:e378:8000:63bf:f5ff:fffe",
+            "2001::1",
+            // 6to4 carrying a non-public IPv4 address.
+            "2002:a00:1::1",
+            "2002:7f00:1::",
+            "2002:c0a8:101::1",
+            "2002:a9fe:a9fe::1",
+            "2002:6440:1::1",
+            // Deprecated site-local.
+            "fec0::1",
+            "feff:ffff::1",
+        ] {
+            assert_eq!(
+                decide("example.test", &[ip(addr)], 443),
+                Decision::Refuse(Refusal::NonPublicAddress),
+                "{addr}"
+            );
+        }
+        // 6to4 carrying a public IPv4 address is judged as that address.
+        assert_eq!(
+            decide("example.test", &[ip("2002:808:808::1")], 443),
+            Decision::Allow
+        );
+        // Neighbours of the refused prefixes stay allowed.
+        for addr in ["64:ff9b:2::1", "2001:4860:4860::8888", "2003::1"] {
+            assert_eq!(
+                decide("example.test", &[ip(addr)], 443),
+                Decision::Allow,
+                "{addr}"
+            );
+        }
     }
 
     #[test]

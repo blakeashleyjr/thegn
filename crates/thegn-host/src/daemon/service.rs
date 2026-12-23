@@ -537,6 +537,9 @@ pub(crate) struct DaemonService {
     pub endpoint: std::sync::RwLock<String>,
     /// Agent-only cloud worker runtimes and Lead ownership (THE-2878).
     pub workers: super::workers::WorkerRegistry,
+    /// Shares and forwards the service supervises, so they outlive every
+    /// client (THE-3715).
+    pub shares: super::share_service::ShareService,
 }
 
 impl DaemonService {
@@ -948,6 +951,7 @@ impl DaemonService {
         self.accepting
             .store(false, std::sync::atomic::Ordering::Release);
         self.seatbelt_log.shutdown().await;
+        self.shares.shutdown(&self.db).await;
         // Registration holds this lock across session publication and task
         // insertion, so the shutdown snapshot cannot miss an in-flight actor.
         let mut registered_tasks = self.actor_tasks.lock().await;
@@ -1970,6 +1974,7 @@ impl DaemonService {
         &self,
         rx: &mut broadcast::Receiver<Arc<EventFrame>>,
         session: &str,
+        exit_result: Option<Arc<std::sync::Mutex<Option<Option<i32>>>>>,
     ) -> WaitOutcome {
         loop {
             match rx.recv().await {
@@ -1987,7 +1992,21 @@ impl DaemonService {
                         };
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                // A lag may have skipped this session's exit frame, and a
+                // corpse sends no other. Check the retained result first so
+                // an evicted tombstone does not lose the code, then
+                // level-check (THE-3646).
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if let Some(out) = exit_result
+                        .as_deref()
+                        .and_then(Self::retained_exit)
+                    {
+                        return out;
+                    }
+                    if let Some(out) = self.exit_level_check(session).await {
+                        return out;
+                    }
+                }
                 Err(broadcast::error::RecvError::Closed) => {
                     return self.exited_after_live(session).await;
                 }
@@ -2106,6 +2125,21 @@ impl DaemonService {
                 "worktree not registered with thegn: {wt}"
             )))
         }
+    }
+
+    /// Resolve an accepted local worktree alias to its registered key. Remote
+    /// identifiers stay opaque and are returned unchanged.
+    pub(crate) async fn canonical_worktree(&self, wt: &str) -> ControlResult<String> {
+        let requested = wt.to_owned();
+        self.with_db(move |db| {
+            use thegn_core::store::WorkspaceStore;
+            let rows = db.worktrees()?;
+            Ok(registered_local_worktree(&rows, &requested, |path| {
+                std::fs::canonicalize(path).unwrap_or_else(|_| std::path::PathBuf::from(path))
+            }))
+        })
+        .await
+        .map(|resolved| resolved.unwrap_or_else(|| wt.to_owned()))
     }
 
     /// The tree id of `worktree`'s staged index, for the panel's git section
@@ -2408,8 +2442,37 @@ struct IssueListAccountPosition {
     pages_read: usize,
 }
 
-static ISSUE_LIST_CURSOR_STATES: std::sync::OnceLock<Mutex<HashMap<String, IssueListCursor>>> =
+const ISSUE_LIST_CURSOR_STATE_CAP: usize = 4096;
+
+/// Live cursor states keyed by token, each with its issue sequence number so
+/// the cap evicts the oldest token rather than an arbitrary one.
+type IssueListCursorStates = HashMap<String, (u64, IssueListCursor)>;
+
+static ISSUE_LIST_CURSOR_STATES: std::sync::OnceLock<Mutex<IssueListCursorStates>> =
     std::sync::OnceLock::new();
+static ISSUE_LIST_CURSOR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Insert `state` under `token`, first evicting the lowest-sequence (oldest)
+/// entries until there is room under `cap`.
+fn insert_issue_list_cursor_state<T>(
+    states: &mut HashMap<String, (u64, T)>,
+    token: String,
+    seq: u64,
+    state: T,
+    cap: usize,
+) {
+    while !states.is_empty() && states.len() >= cap {
+        let Some(oldest) = states
+            .iter()
+            .min_by_key(|(_, (seq, _))| *seq)
+            .map(|(token, _)| token.clone())
+        else {
+            break;
+        };
+        states.remove(&oldest);
+    }
+    states.insert(token, (seq, state));
+}
 
 fn issue_list_cursor_encode(cursor: &IssueListCursor) -> ControlResult<String> {
     let mut random = [0_u8; 24];
@@ -2419,12 +2482,14 @@ fn issue_list_cursor_encode(cursor: &IssueListCursor) -> ControlResult<String> {
     let mut states = states
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if states.len() >= 4096
-        && let Some(oldest) = states.keys().next().cloned()
-    {
-        states.remove(&oldest);
-    }
-    states.insert(token.clone(), cursor.clone());
+    let seq = ISSUE_LIST_CURSOR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    insert_issue_list_cursor_state(
+        &mut states,
+        token.clone(),
+        seq,
+        cursor.clone(),
+        ISSUE_LIST_CURSOR_STATE_CAP,
+    );
     Ok(token)
 }
 
@@ -2444,8 +2509,15 @@ fn issue_list_cursor_decode(token: &str) -> ControlResult<IssueListCursor> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(token)
-        .cloned()
+        .map(|(_, state)| state.clone())
         .ok_or_else(invalid)
+}
+
+/// Move at most `max` rows off the front of a cursor buffer. The rest stay
+/// buffered, so the next page's cursor still carries them.
+fn take_buffered_issues<T>(buffered: &mut Vec<T>, max: usize) -> Vec<T> {
+    let take = max.min(buffered.len());
+    buffered.drain(..take).collect()
 }
 
 fn normalized_issue_list_filters(
@@ -4132,6 +4204,9 @@ impl ControlApi for DaemonService {
                     e.meta.info(&live, lease)
                 })
                 .collect();
+            // The actor buries its tombstone before it leaves the live table,
+            // so an id can briefly be in both maps; live is the fresher row.
+            let live_ids: std::collections::HashSet<String> = sessions.keys().cloned().collect();
             drop(sessions);
             // Recently-finished sessions belong in the roster too: a supervisor
             // asking "which of my workers are done?" must not have to race the
@@ -4140,7 +4215,12 @@ impl ControlApi for DaemonService {
             let now = now_ms();
             let mut tombs = self.tombs.lock().await;
             tombs.sweep(now);
-            out.extend(tombs.iter(now).map(|(_, t)| t.info()));
+            out.extend(
+                tombs
+                    .iter(now)
+                    .filter(|(id, _)| !live_ids.contains(*id))
+                    .map(|(_, t)| t.info()),
+            );
             drop(tombs);
             out.sort_by_key(|s| s.created_at_ms);
             Ok(out)
@@ -4868,7 +4948,8 @@ impl ControlApi for DaemonService {
                     if sent.is_err() {
                         // If the tombstone is not visible yet, wait for the
                         // actor's exit frame; publication follows the tombstone.
-                        let feed = self.exited_after_live_feed(&mut rx, session);
+                        let feed =
+                            self.exited_after_live_feed(&mut rx, session, exit_result.clone());
                         return Ok(with_timeout(feed, timeout_ms, "output_matches").await);
                     }
 
@@ -4893,7 +4974,14 @@ impl ControlApi for DaemonService {
                             // exit frame only if it is not visible yet.
                             Err(_) => match self.tombstone(session).await {
                                 Some(t) => Self::exited_outcome(&t),
-                                None => self.exited_after_live_feed(&mut rx, session).await,
+                                None => {
+                                    self.exited_after_live_feed(
+                                        &mut rx,
+                                        session,
+                                        exit_result.clone(),
+                                    )
+                                    .await
+                                }
                             },
                         }
                     };
@@ -6058,6 +6146,15 @@ impl ControlApi for DaemonService {
         Box::pin(super::lead_caps::approvals::resolve(self, req))
     }
 
+    fn approvals_answer(
+        &self,
+        req: serde_json::Value,
+        approver: String,
+        allowed_worktrees: Vec<String>,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        Box::pin(super::lead_caps::approvals::answer(self, req, approver, allowed_worktrees))
+    }
+
     fn merge_drain(
         &self,
         req: serde_json::Value,
@@ -6296,7 +6393,7 @@ impl ControlApi for DaemonService {
             } else {
                 filter.limit
             };
-            let mut issues: Vec<_> = state.buffered.drain(..).take(limit).collect();
+            let mut issues = take_buffered_issues(&mut state.buffered, limit);
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
             let mut provider_reads = 0usize;
             let mut unsupported_accounts = 0usize;
@@ -6414,7 +6511,7 @@ impl ControlApi for DaemonService {
                     }
                 }
                 let remaining = limit.saturating_sub(issues.len());
-                issues.extend(state.buffered.drain(..).take(remaining));
+                issues.extend(take_buffered_issues(&mut state.buffered, remaining));
             }
             if has_linear_filter && issues.is_empty() && unsupported_accounts == accounts.len() {
                 return Err(issue_router_control_error(
@@ -7421,6 +7518,13 @@ impl ControlApi for DaemonService {
         Box::pin(self.native_bindings_set(req))
     }
 
+    fn connections_act(
+        &self,
+        req: thegn_svc::control::ConnectionActionReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::BindingsReply>> {
+        Box::pin(self.native_connections_act(req))
+    }
+
     fn workspaces_list(
         &self,
     ) -> BoxFuture<'_, ControlResult<Vec<thegn_svc::control::WorkspaceInfo>>> {
@@ -7467,6 +7571,34 @@ impl ControlApi for DaemonService {
         req: thegn_svc::control::PoolTargetReq,
     ) -> BoxFuture<'_, ControlResult<thegn_svc::control::PoolTargetReply>> {
         Box::pin(self.native_pool_target_adjust(req))
+    }
+
+    fn shares_start(
+        &self,
+        req: thegn_svc::control::ShareStartReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::ShareStartReply>> {
+        Box::pin(self.native_shares_start(req))
+    }
+
+    fn shares_stop(
+        &self,
+        req: thegn_svc::control::ShareStopReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::ShareStopReply>> {
+        Box::pin(self.native_shares_stop(req))
+    }
+
+    fn forwards_add(
+        &self,
+        req: thegn_svc::control::ForwardAddReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::ForwardAddReply>> {
+        Box::pin(self.native_forwards_add(req))
+    }
+
+    fn forwards_remove(
+        &self,
+        req: thegn_svc::control::ForwardRemoveReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::ForwardRemoveReply>> {
+        Box::pin(self.native_forwards_remove(req))
     }
 
     fn notify_mark_read(
@@ -10963,6 +11095,37 @@ pub(crate) mod tests {
         assert!(issue_list_cursor_decode(&"x".repeat(ISSUE_LIST_CURSOR_MAX_BYTES + 1)).is_err());
     }
 
+    /// The cursor cap used to evict `HashMap::keys().next()`, an arbitrary
+    /// entry, so a token issued a moment ago could vanish while older ones
+    /// survived. It must evict the oldest.
+    #[test]
+    fn issue_list_cursor_cap_evicts_the_oldest_token() {
+        let mut states: HashMap<String, (u64, &str)> = HashMap::new();
+        for seq in 0..64_u64 {
+            insert_issue_list_cursor_state(&mut states, format!("token-{seq}"), seq, "state", 8);
+            assert!(states.len() <= 8);
+        }
+        let mut kept: Vec<u64> = states.values().map(|(seq, _)| *seq).collect();
+        kept.sort_unstable();
+        assert_eq!(kept, (56..64).collect::<Vec<_>>());
+        assert!(states.contains_key("token-63"));
+        assert!(!states.contains_key("token-55"));
+    }
+
+    /// A provider page larger than the room left in this reply used to be
+    /// drained whole with only `remaining` rows kept, so the excess vanished
+    /// instead of riding the cursor to the next page.
+    #[test]
+    fn take_buffered_issues_keeps_rows_past_the_limit_buffered() {
+        let mut buffered = vec![1, 2, 3, 4, 5];
+        assert_eq!(take_buffered_issues(&mut buffered, 2), vec![1, 2]);
+        assert_eq!(buffered, vec![3, 4, 5]);
+        assert_eq!(take_buffered_issues(&mut buffered, 0), Vec::<i32>::new());
+        assert_eq!(buffered, vec![3, 4, 5]);
+        assert_eq!(take_buffered_issues(&mut buffered, 10), vec![3, 4, 5]);
+        assert!(buffered.is_empty());
+    }
+
     #[test]
     fn issues_list_cursor_filters_ignore_order_and_limit_but_keep_filter_values() {
         let first = thegn_core::issue::IssueFilter {
@@ -12085,6 +12248,7 @@ esac
             )),
             endpoint: std::sync::RwLock::new("/run/test.sock".into()),
             workers: Default::default(),
+            shares: Default::default(),
         };
         (svc, rx)
     }
@@ -13799,6 +13963,127 @@ esac
             Some(7),
             "the retained terminal code is reported"
         );
+        assert!(
+            svc.tombstone("s1").await.is_none(),
+            "the graveyard evicted the target"
+        );
+        assert!(
+            svc.sessions.lock().await.contains_key("s1"),
+            "the live entry remains"
+        );
+    }
+
+    /// During actor teardown a session is in the live table and the graveyard
+    /// at once; the roster must list it once, as live, not twice.
+    #[tokio::test]
+    async fn list_sessions_lists_a_session_in_teardown_once_as_live() {
+        let (svc, _rx) = service(0);
+        let (msg_tx, _msg_rx) = mpsc::channel(4);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s1".into(), fake_live_entry(msg_tx, "s1"));
+        svc.tombs.lock().await.insert(
+            "s1".into(),
+            super::super::tombstone::tests::tomb("s1", Some(0)),
+            now_ms(),
+        );
+        svc.tombs.lock().await.insert(
+            "s2".into(),
+            super::super::tombstone::tests::tomb("s2", Some(0)),
+            now_ms(),
+        );
+        let listed = svc.list_sessions().await.expect("list sessions");
+        let s1: Vec<_> = listed.iter().filter(|info| info.id == "s1").collect();
+        assert_eq!(s1.len(), 1, "one row per session id: {listed:?}");
+        assert_eq!(s1[0].exited_at_ms, None, "the live row wins");
+        assert!(
+            listed
+                .iter()
+                .any(|info| info.id == "s2" && info.exited_at_ms.is_some()),
+            "an exited session is still listed"
+        );
+    }
+
+    /// THE-3646: the output-match fallback that waits for the exit frame after
+    /// the actor dropped its matcher used to `continue` on a lag, so a skipped
+    /// `SessionExit` left it blocked until the timeout (forever without one).
+    #[tokio::test]
+    async fn the_exit_frame_fallback_resolves_when_the_feed_lags_past_the_exit() {
+        let capacity = 4;
+        let (svc, rx) =
+            service_with_feed_capacity(0, thegn_core::config::Config::default(), capacity);
+        drop(rx);
+        let (msg_tx, mut msg_rx) = mpsc::channel(4);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s1".into(), fake_live_entry(msg_tx, "s1"));
+        let mut rx = svc.events.subscribe();
+        msg_rx.close();
+        svc.tombs.lock().await.insert(
+            "s1".into(),
+            super::super::tombstone::tests::tomb("s1", Some(5)),
+            now_ms(),
+        );
+        svc.emit(EventFrame::SessionExit {
+            session: "s1".into(),
+            code: Some(5),
+        });
+        for _ in 0..capacity * 4 {
+            svc.emit(EventFrame::Sessions);
+        }
+
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            svc.exited_after_live_feed(&mut rx, "s1", None),
+        )
+        .await
+        .expect("a lagged fallback must not block past the dropped exit frame");
+        assert!(out.matched);
+        assert_eq!(out.condition, "exited");
+        assert_eq!(out.exit_code, Some(5));
+    }
+
+    /// THE-3646: if the exit frame is skipped, the tombstone is later evicted
+    /// from the graveyard, and the closed live entry remains in `sessions`, the
+    /// output-match fallback still resolves with the retained exit code.
+    #[tokio::test]
+    async fn an_output_match_wait_resolves_from_the_retained_exit_when_the_tombstone_is_evicted() {
+        let capacity = 4;
+        let (svc, rx) =
+            service_with_feed_capacity(0, thegn_core::config::Config::default(), capacity);
+        drop(rx);
+        let svc = Arc::new(svc);
+        let (msg_tx, mut msg_rx) = mpsc::channel(4);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s1".into(), fake_live_entry(msg_tx, "s1"));
+        let actor_svc = Arc::clone(&svc);
+        let actor = tokio::spawn(async move {
+            let Some(SessionMsg::WatchOutput { reply, .. }) = msg_rx.recv().await else {
+                panic!("the wait must register a matcher");
+            };
+            die_under_a_flood(&actor_svc, &mut msg_rx, "s1", Some(9), capacity * 4).await;
+            drop(reply);
+        });
+
+        let waiter = park_wait(
+            &svc,
+            "s1",
+            WaitCondition::OutputMatches {
+                regex: "NEVER".into(),
+            },
+        )
+        .await;
+        assert!(!waiter.is_finished(), "the session is still live");
+        actor.await.expect("actor drains the matcher");
+
+        let out = waiter.await.expect("join").expect("wait resolves");
+        assert!(out.matched, "the lagged waiter must not time out");
+        assert_eq!(out.condition, "exited");
+        assert_eq!(out.exit_code, Some(9));
         assert!(
             svc.tombstone("s1").await.is_none(),
             "the graveyard evicted the target"

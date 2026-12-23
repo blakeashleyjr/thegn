@@ -95,6 +95,26 @@ fn transp_free_event_still_fires_its_reminder() {
 }
 
 #[test]
+fn repeated_identical_lead_times_fire_once_per_occurrence() {
+    // A bounded feed payload can repeat one VALARM thousands of times. The
+    // due vector must carry one reminder per distinct due lead, not clone the
+    // event payload for every duplicate.
+    let mut mins = vec![60; 5_000];
+    mins.push(70);
+    let events = [ev("flood", 10, 30, &mins)];
+    let hit = due(
+        &events,
+        UTC,
+        &[],
+        at(2026, 8, 21, 9, 15),
+        at(2026, 8, 21, 9, 35),
+    );
+    assert_eq!(hit.len(), 2);
+    let triggers: Vec<u32> = hit.iter().map(|d| d.trigger_mins).collect();
+    assert_eq!(triggers, vec![60, 70]);
+}
+
+#[test]
 fn an_event_with_several_lead_times_fires_each_once() {
     let events = [ev("review", 15, 0, &[60, 10])];
     let hour = due(

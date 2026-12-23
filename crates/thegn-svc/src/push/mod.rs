@@ -175,7 +175,9 @@ pub fn provider_for_sink(cfg: &PushSinkConfig) -> Option<Box<dyn PushProvider>> 
                 sinks: Vec::new(),
                 inbox: Default::default(),
             };
-            Some(Box::new(ntfy::NtfyPublisher::new(&legacy)))
+            ntfy::NtfyPublisher::new(&legacy)
+                .ok()
+                .map(|p| Box::new(p) as Box<dyn PushProvider>)
         }
         PushKind::Webhook => webhook::WebhookPublisher::new(cfg)
             .ok()
@@ -210,7 +212,7 @@ pub fn probe_sink(cfg: &PushSinkConfig) -> ProbeReport {
     }
     let (secret, url_ok) = match cfg.kind {
         PushKind::Ntfy => (
-            true,
+            cfg.resolve_token().is_ok(),
             !cfg.server.trim().is_empty() && !cfg.topic.trim().is_empty(),
         ),
         PushKind::Webhook | PushKind::Discord | PushKind::Slack => {
@@ -372,6 +374,60 @@ mod tests {
         assert!(provider_for(&cfg).is_some(), "ntfy configured");
         cfg.kind = PushKind::Gotify; // reserved
         assert!(provider_for(&cfg).is_none(), "reserved ⇒ no provider");
+    }
+
+    #[test]
+    fn unresolved_ntfy_token_ref_builds_no_provider_but_public_topic_does() {
+        let public = PushConfig {
+            topic: "alerts".into(),
+            ..Default::default()
+        };
+        assert!(provider_for(&public).is_some(), "public topic stays usable");
+
+        let unresolved = PushConfig {
+            topic: "alerts".into(),
+            token: "env:THEGN_NTFY_TOKEN_UNSET_4417".into(),
+            ..Default::default()
+        };
+        assert!(
+            provider_for(&unresolved).is_none(),
+            "an unresolved token ref must fail closed instead of publishing unauthenticated"
+        );
+        let report = probe_sink(&unresolved.effective_sinks()[0]);
+        assert!(report.availability.is_unavailable());
+    }
+
+    #[test]
+    fn unresolved_named_ntfy_sink_has_no_provider() {
+        let sink = PushSinkConfig {
+            name: "phone".into(),
+            kind: PushKind::Ntfy,
+            topic: "alerts".into(),
+            token: "env:THEGN_NTFY_TOKEN_UNSET_4418".into(),
+            ..Default::default()
+        };
+        assert!(provider_for_sink(&sink).is_none());
+        let report = probe_sink(&sink);
+        assert!(report.availability.is_unavailable());
+        assert!(format!("{report:?}").contains("secret: missing"));
+    }
+
+    #[test]
+    fn refused_ntfy_secret_file_builds_no_provider() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ntfy-token");
+        std::fs::write(&path, "token").expect("write");
+        match thegn_core::fsperm::set_mode_for_test(&path, 0o644) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => return,
+            Err(error) => panic!("could not set fixture mode: {error}"),
+        }
+        let cfg = PushConfig {
+            topic: "alerts".into(),
+            token: format!("file:{}", path.display()),
+            ..Default::default()
+        };
+        assert!(provider_for(&cfg).is_none());
     }
 
     #[test]

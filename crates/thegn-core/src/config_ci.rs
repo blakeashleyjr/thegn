@@ -166,12 +166,30 @@ impl CiConfig {
 }
 
 /// `[ci.gitlab]` — GitLab CI. `host` empty ⇒ gitlab.com; set it for self-hosted.
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct GitLabCiConfig {
     pub host: String,
     /// API token. Use `"env:GITLAB_TOKEN"` to read from the environment.
     pub token: String,
+}
+
+impl std::fmt::Debug for GitLabCiConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The token may be a literal credential; keep Debug (and therefore any
+        // `Config` Debug) from becoming a secret disclosure path.
+        f.debug_struct("GitLabCiConfig")
+            .field("host", &self.host)
+            .field(
+                "token",
+                &if self.token.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .finish()
+    }
 }
 
 impl Default for GitLabCiConfig {
@@ -257,5 +275,34 @@ mod tests {
                 .any(|error| error == "ci.log_tail_lines: must be greater than zero")
         );
         assert!(!errors.iter().any(|error| error == &expected));
+    }
+
+    #[test]
+    fn gitlab_ci_config_debug_redacts_token() {
+        let cfg = CiConfig {
+            gitlab: GitLabCiConfig {
+                host: "gitlab.example".into(),
+                token: "glpat-debug-sentinel".into(),
+            },
+            ..CiConfig::default()
+        };
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("glpat-debug-sentinel"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(debug.contains("gitlab.example"), "{debug}");
+        assert_eq!(
+            format!("{:?}", GitLabCiConfig::default()),
+            "GitLabCiConfig { host: \"\", token: \"<redacted>\" }"
+        );
+        assert_eq!(
+            format!(
+                "{:?}",
+                GitLabCiConfig {
+                    host: String::new(),
+                    token: String::new(),
+                }
+            ),
+            "GitLabCiConfig { host: \"\", token: \"\" }"
+        );
     }
 }

@@ -223,19 +223,20 @@ fn literal_scan(
     if needle.is_empty() {
         return out;
     }
+    // Compare windows in place: this runs on every line of every walked file,
+    // so it must not copy (or case-fold into) a fresh buffer per line.
     let hay_bytes = line.as_bytes();
-    let (hay_cmp, needle_cmp): (Vec<u8>, Vec<u8>) = if case_sensitive {
-        (hay_bytes.to_vec(), needle.as_bytes().to_vec())
-    } else {
-        (
-            hay_bytes.iter().map(|b| b.to_ascii_lowercase()).collect(),
-            needle.bytes().map(|b| b.to_ascii_lowercase()).collect(),
-        )
-    };
-    let nlen = needle_cmp.len();
+    let needle_bytes = needle.as_bytes();
+    let nlen = needle_bytes.len();
     let mut i = 0usize;
-    while i + nlen <= hay_cmp.len() {
-        if hay_cmp[i..i + nlen] == needle_cmp[..] {
+    while i + nlen <= hay_bytes.len() {
+        let window = &hay_bytes[i..i + nlen];
+        let hit = if case_sensitive {
+            window == needle_bytes
+        } else {
+            window.eq_ignore_ascii_case(needle_bytes)
+        };
+        if hit {
             let start = i;
             let end = i + nlen;
             // The comparison is byte-wise; a match on a UTF-8 boundary is only
@@ -451,12 +452,20 @@ fn utf8_len(first: u8) -> usize {
 
 /// The line as it would read *after* replacing one match's span — the "after"
 /// half of the before/after preview. No filesystem touch.
+///
+/// A hit from [`scan_content_capped`] keeps full-line offsets but a clipped
+/// `line_text`: a span that ends past the clip renders without a tail, and one
+/// that starts past it leaves the shown text unchanged.
 pub fn render_after_line(m: &Match, template: &str, mode: SearchMode) -> String {
+    let Some(head) = m.line_text.get(..m.byte_start) else {
+        return m.line_text.clone();
+    };
+    let tail = m.line_text.get(m.byte_end..).unwrap_or("");
     let repl = render_replacement(&m.captures, template, mode);
     let mut s = String::with_capacity(m.line_text.len());
-    s.push_str(&m.line_text[..m.byte_start]);
+    s.push_str(head);
     s.push_str(&repl);
-    s.push_str(&m.line_text[m.byte_end..]);
+    s.push_str(tail);
     s
 }
 
@@ -569,15 +578,16 @@ pub struct SpanEdit {
     pub byte_end: usize,
     /// Length of the file snapshot used to validate this structural span.
     pub snapshot_len: usize,
-    /// [`fnv1a_64`] of `original[byte_start..byte_end]` at scan time.
+    /// [`fnv1a_64`] of the provider's matched text at scan time.
     pub content_hash: u64,
     pub replacement: String,
 }
 
 impl SpanEdit {
     /// Build a span edit from a structural match with a computed replacement,
-    /// snapshotting the current span bytes for drift detection. Returns `None`
-    /// when the match carries no replacement or the span is out of range.
+    /// snapshotting the provider's matched text for drift detection. Returns
+    /// `None` when the match carries no replacement, its matched text does not
+    /// cover the reported span, or the span is out of range.
     pub fn from_structural(original: &str, m: &StructuralMatch) -> Option<SpanEdit> {
         let repl = m.replacement.clone()?;
         if m.byte_end > original.len() || m.byte_start > m.byte_end {
@@ -586,11 +596,17 @@ impl SpanEdit {
         if !original.is_char_boundary(m.byte_start) || !original.is_char_boundary(m.byte_end) {
             return None;
         }
+        // Hash the text the provider matched, not the reread bytes: an
+        // intervening same-length edit must not become its own snapshot and
+        // then be overwritten. The matched text must exactly cover the span.
+        if m.text.len() != m.byte_end - m.byte_start {
+            return None;
+        }
         Some(SpanEdit {
             byte_start: m.byte_start,
             byte_end: m.byte_end,
             snapshot_len: original.len(),
-            content_hash: fnv1a_64(&original.as_bytes()[m.byte_start..m.byte_end]),
+            content_hash: fnv1a_64(m.text.as_bytes()),
             replacement: repl,
         })
     }
@@ -761,6 +777,10 @@ fn glob_match_with_evaluations(pattern: &str, path: &str) -> (bool, usize) {
 }
 
 fn glob_match_inner(pat: &[u8], txt: &[u8], evaluations: &mut usize) -> bool {
+    fn is_boundary(bytes: &[u8], i: usize) -> bool {
+        i == bytes.len() || (bytes[i] & 0xc0) != 0x80
+    }
+
     fn match_from(
         pat: &[u8],
         txt: &[u8],
@@ -780,6 +800,12 @@ fn glob_match_inner(pat: &[u8], txt: &[u8], evaluations: &mut usize) -> bool {
             }
             match pat[pi] {
                 b'*' => {
+                    // Wildcards only start and stop on UTF-8 character
+                    // boundaries; a `?` must never be handed a continuation
+                    // byte (paths are valid UTF-8 from `&str`).
+                    if !is_boundary(txt, ti) {
+                        break false;
+                    }
                     let double = pi + 1 < pat.len() && pat[pi + 1] == b'*';
                     let mut after = pi + 1;
                     while after < pat.len() && pat[after] == b'*' {
@@ -792,20 +818,24 @@ fn glob_match_inner(pat: &[u8], txt: &[u8], evaluations: &mut usize) -> bool {
                         (tail.first() == Some(&b'/')
                             && match_from(pat, txt, after + 1, ti, memo, evaluations))
                             || (ti..=txt.len())
+                                .filter(|&k| is_boundary(txt, k))
                                 .any(|k| match_from(pat, txt, after, k, memo, evaluations))
                     } else {
                         (ti..=txt.len())
                             .take_while(|&k| k == ti || txt[k - 1] != b'/')
+                            .filter(|&k| is_boundary(txt, k))
                             .any(|k| match_from(pat, txt, after, k, memo, evaluations))
                     };
                     break matched;
                 }
                 b'?' => {
-                    if ti >= txt.len() || txt[ti] == b'/' {
+                    if ti >= txt.len() || txt[ti] == b'/' || !is_boundary(txt, ti) {
                         break false;
                     }
+                    // One character, not one byte: step over a whole UTF-8
+                    // sequence (paths reach here from `&str`).
                     pi += 1;
-                    ti += 1;
+                    ti = (ti + utf8_len(txt[ti])).min(txt.len());
                 }
                 c => {
                     if ti >= txt.len() || txt[ti] != c {
@@ -990,8 +1020,15 @@ pub fn parse_ast_grep_json(bytes: &[u8], limit: usize) -> Result<Vec<StructuralM
             continue;
         }
         // ast-grep reports 0-based lines; present 1-based to match the textual
-        // tier. A missing position defaults to line 1.
-        let line = range.start.map(|p| p.line + 1).unwrap_or(1);
+        // tier. A missing position defaults to line 1; a line that would
+        // overflow one-based numbering is a malformed entry and is skipped.
+        let line = match range.start {
+            Some(pos) => match pos.line.checked_add(1) {
+                Some(line) => line,
+                None => continue,
+            },
+            None => 1,
+        };
         out.push(StructuralMatch {
             path: r.file,
             line,
@@ -1111,6 +1148,81 @@ mod tests {
         );
     }
 
+    /// The fold-both-then-compare scan `literal_scan` used before it compared
+    /// windows in place; kept as the reference the in-place scan must equal.
+    fn folded_reference_scan(line: &str, needle: &str, sensitive: bool, word: bool) -> Vec<usize> {
+        let fold = |s: &str| -> Vec<u8> {
+            if sensitive {
+                s.as_bytes().to_vec()
+            } else {
+                s.bytes().map(|b| b.to_ascii_lowercase()).collect()
+            }
+        };
+        let (hay, pat, raw) = (fold(line), fold(needle), line.as_bytes());
+        let mut out = Vec::new();
+        let mut i = 0;
+        while !pat.is_empty() && i + pat.len() <= hay.len() {
+            let end = i + pat.len();
+            let word_ok = !word
+                || ((i == 0 || !is_word_byte(raw[i - 1]))
+                    && (end >= raw.len() || !is_word_byte(raw[end])));
+            if hay[i..end] == pat[..]
+                && line.is_char_boundary(i)
+                && line.is_char_boundary(end)
+                && word_ok
+            {
+                out.push(i);
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn literal_in_place_scan_matches_folded_reference() {
+        let lines = [
+            "Foo foo FOO fOo",
+            "foofoo_foo foo-foo",
+            "café CAFÉ Café cafe",
+            "aaaa",
+            "",
+            "ÉéÉ x é",
+            "tab\tFoo\r",
+        ];
+        let needles = ["foo", "FOO", "caf", "é", "aa", "x", "Foo\r", "café"];
+        for line in lines {
+            for needle in needles {
+                for sensitive in [false, true] {
+                    for word in [false, true] {
+                        let spec = SearchSpec {
+                            query: needle.into(),
+                            mode: SearchMode::Literal,
+                            case_sensitive: sensitive,
+                            whole_word: word,
+                        };
+                        let starts: Vec<usize> = Matcher::build(&spec)
+                            .unwrap()
+                            .scan_line(line)
+                            .iter()
+                            .map(|hit| {
+                                assert_eq!(&line[hit.start..hit.end], hit.captures[0]);
+                                assert_eq!(hit.end - hit.start, needle.len());
+                                hit.start
+                            })
+                            .collect();
+                        assert_eq!(
+                            starts,
+                            folded_reference_scan(line, needle, sensitive, word),
+                            "line {line:?} needle {needle:?} sensitive {sensitive} word {word}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn literal_mode_help_documents_ascii_case_and_word_boundaries() {
         // Compare across the formatter's line wrapping.
@@ -1121,6 +1233,27 @@ mod tests {
         assert!(help.contains("Literal mode folds ASCII letters only"));
         assert!(help.contains("Literal whole-word boundaries always use ASCII `\\w` characters"));
         assert!(help.contains("regardless of the case option"));
+    }
+
+    #[test]
+    fn headless_help_documents_the_search_scope_policy() {
+        // Compare across the formatter's line wrapping.
+        let help = include_str!("../../../docs/help/search-replace.md")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let query = crate::control::required_scope(crate::control::Verb::SearchQuery);
+        let replace = crate::control::required_scope(crate::control::Verb::SearchReplace);
+        assert_eq!(query, crate::control::Scope::Read);
+        assert_eq!(replace, crate::control::Scope::Git);
+        assert!(
+            help.contains(&format!(
+                "`search.query` needs the {} scope; `search.replace` needs the {} scope.",
+                query.as_str(),
+                replace.as_str()
+            )),
+            "docs/help/search-replace.md disagrees with required_scope"
+        );
     }
 
     // ── regex matcher ───────────────────────────────────────────────────────
@@ -1273,6 +1406,25 @@ mod tests {
         assert_eq!(hits[0].byte_start, line.len() - "needle".len());
         assert_eq!(clip_to_boundary("é", 1), "");
         assert_eq!(clip_to_boundary("abc", 10), "abc");
+    }
+
+    #[test]
+    fn after_line_of_a_clipped_hit_does_not_panic() {
+        let line = format!("{}needle tail", "y".repeat(40));
+        let m = Matcher::build(&lit("needle")).unwrap();
+        // The span lies wholly past the 8-byte clip: the shown text is kept.
+        let past = scan_content_capped("f", &line, &m, 0, 8);
+        assert_eq!(
+            render_after_line(&past[0], "pin", SearchMode::Literal),
+            "yyyyyyyy"
+        );
+        // The span starts inside the clip and ends past it: no tail.
+        let straddle = scan_content_capped("f", &line, &m, 0, 43);
+        assert_eq!(straddle[0].line_text.len(), 43);
+        assert_eq!(
+            render_after_line(&straddle[0], "pin", SearchMode::Literal),
+            format!("{}pin", "y".repeat(40))
+        );
     }
 
     // ── apply: bottom-up, drift, byte-identity ──────────────────────────────
@@ -1515,6 +1667,26 @@ mod tests {
     }
 
     #[test]
+    fn structural_span_detects_same_length_intervening_edit() {
+        let provider = StructuralMatch {
+            path: "a.rs".into(),
+            line: 1,
+            byte_start: 0,
+            byte_end: 3,
+            text: "foo".into(),
+            replacement: Some("bar".into()),
+        };
+        // The file changed from `foo` to `baz` after the provider scan but
+        // before the CLI reread and apply.
+        let edit = SpanEdit::from_structural("baz", &provider).unwrap();
+        let out = apply_span_edits("baz", &[edit]);
+        assert_eq!(out.content, "baz");
+        assert_eq!(out.applied, 0);
+        assert_eq!(out.skipped_drift, 1);
+        assert_eq!(out.skipped_invalid, 0);
+    }
+
+    #[test]
     fn span_edit_from_structural() {
         let original = "hello world";
         let m = StructuralMatch {
@@ -1534,9 +1706,15 @@ mod tests {
             ..m.clone()
         };
         assert!(SpanEdit::from_structural(original, &m2).is_none());
-        // Out-of-range span ⇒ None.
-        let m3 = StructuralMatch { byte_end: 999, ..m };
+        // Matched text not covering the reported span ⇒ None.
+        let m3 = StructuralMatch {
+            text: "hell".into(),
+            ..m.clone()
+        };
         assert!(SpanEdit::from_structural(original, &m3).is_none());
+        // Out-of-range span ⇒ None.
+        let m4 = StructuralMatch { byte_end: 999, ..m };
+        assert!(SpanEdit::from_structural(original, &m4).is_none());
     }
 
     // ── apply report ────────────────────────────────────────────────────────
@@ -1584,7 +1762,18 @@ mod tests {
         assert!(!glob_match("a/**/b", "a/x/y/c"));
         assert!(glob_match("a?c", "abc"));
         assert!(!glob_match("a?c", "a/c"));
+        // `?` is one character, even a multi-byte one.
+        assert!(glob_match("a?c", "aéc"));
+        assert!(glob_match("src/?.rs", "src/ü.rs"));
+        assert!(!glob_match("a?c", "aééc"));
         assert!(!glob_match("*.rs", "src/main.py"));
+        // Wildcard backtracking stays on character boundaries and never lets
+        // `?` step across a `/` inside a multi-byte character's continuation.
+        assert!(!glob_match("src/*?b", "src/é/xyb"));
+        assert!(!glob_match("src/**?ZZ", "src/éab/ZZ"));
+        // Positive mixed `*`/`?` and `**`/`?` matches still consume whole chars.
+        assert!(glob_match("src/*?b", "src/éüb"));
+        assert!(glob_match("src/**/?b", "src/a/üb"));
     }
 
     #[test]
@@ -1705,6 +1894,19 @@ mod tests {
         let ms = parse_ast_grep_json(json, 0).unwrap();
         assert_eq!(ms.len(), 1);
         assert_eq!(ms[0].path, "b");
+    }
+
+    #[test]
+    fn parse_sg_json_skips_line_number_overflow() {
+        let json = r#"[
+          {"file":"a.rs","text":"x","range":{"byteOffset":{"start":0,"end":1},"start":{"line":MAX_LINE}}},
+          {"file":"b.rs","text":"y","range":{"byteOffset":{"start":0,"end":1},"start":{"line":0}}}
+        ]"#
+        .replace("MAX_LINE", &usize::MAX.to_string());
+        let ms = parse_ast_grep_json(json.as_bytes(), 0).unwrap();
+        assert_eq!(ms.len(), 1);
+        assert_eq!(ms[0].path, "b.rs");
+        assert_eq!(ms[0].line, 1);
     }
 
     #[test]

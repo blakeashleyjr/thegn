@@ -995,3 +995,95 @@ fn x_ticks_with_zero_stride_leave_left_cell_blank_and_keep_now_marker() {
         caps::glyph(Glyph::NowMarker).chars().next().unwrap()
     );
 }
+
+fn row_chars(grid: &CellGrid, width: usize) -> Vec<char> {
+    (0..width).map(|x| grid.get(x, 0).unwrap().ch).collect()
+}
+
+#[test]
+fn put_clipped_measures_joined_emoji_by_grid_cells() {
+    // "👩‍🔬" is one 2-cell glyph to `UnicodeWidthStr` but two 2-cell grid
+    // chars, so "👩‍🔬abc" needs 7 cells. In 6 it must clip with an ellipsis
+    // instead of silently dropping "bc".
+    caps::test_override::with_unicode(UnicodeLevel::Full, || {
+        let mark = caps::glyph(Glyph::Ellipsis).chars().next().unwrap();
+        let mut grid = CellGrid::new(6, 1);
+        let mut view = grid.view(Rect::full(6, 1));
+        let used = grid::put_clipped(&mut view, 0, 0, "👩‍🔬abc", 6, CellStyle::default());
+        assert_eq!(used, 6);
+        assert_eq!(row_chars(&grid, 6), ['👩', '\0', '🔬', '\0', 'a', mark]);
+    });
+}
+
+#[test]
+fn panel_badge_is_sized_by_grid_cells_for_joined_emoji() {
+    // The joined glyph is 2 cells to `UnicodeWidthStr` but 4 grid cells, so the
+    // badge must start at column 6 and the title must clip before it.
+    caps::test_override::with_unicode(UnicodeLevel::Full, || {
+        let mark = caps::glyph(Glyph::Ellipsis).chars().next().unwrap();
+        let corner = caps::glyph(Glyph::BoxRoundTr).chars().next().unwrap();
+        let mut grid = CellGrid::new(12, 3);
+        let _body = panel::panel(&mut grid, Rect::full(12, 3), "title", Some("👩‍🔬"));
+        let row = row_chars(&grid, 12);
+        assert_eq!(row[6..10], ['👩', '\0', '🔬', '\0']);
+        assert_eq!(row[2..5], ['t', 'i', mark]);
+        assert_eq!(row[11], corner);
+    });
+}
+
+#[test]
+fn put_clipped_skips_zero_width_chars_like_put_str() {
+    // A zero-width char before the clip point must not occupy a cell of its own.
+    caps::test_override::with_unicode(UnicodeLevel::Ascii, || {
+        let mut grid = CellGrid::new(2, 1);
+        let mut view = grid.view(Rect::full(2, 1));
+        let used = grid::put_clipped(&mut view, 0, 0, "\u{200b}abc", 2, CellStyle::default());
+        assert_eq!(used, 0);
+        assert_eq!(row_chars(&grid, 2), [' ', ' ']);
+    });
+}
+
+#[test]
+fn table_right_align_pads_by_grid_cells_for_joined_emoji() {
+    let cols = [table::Col {
+        title: "n",
+        width: 6,
+        align: table::Align::Right,
+        unit: None,
+    }];
+    let values = [table::TableCell::Text("👩‍🔬")];
+    let rows: [&[table::TableCell<'_>]; 1] = [&values];
+    let mut grid = CellGrid::new(6, 2);
+    table::draw(
+        &mut grid,
+        Rect::full(6, 2),
+        &table::TableSpec {
+            cols: &cols,
+            rows: &rows,
+            offset: 0,
+            visible: 1,
+            sort: None,
+            selected: None,
+            fmt: NumFmt::default(),
+        },
+    );
+    let row = (0..6)
+        .map(|x| grid.get(x, 1).unwrap().ch)
+        .collect::<Vec<_>>();
+    assert_eq!(row, [' ', ' ', '👩', '\0', '🔬', '\0']);
+}
+
+#[test]
+fn legend_truncation_counts_joined_emoji_by_grid_cells() {
+    // The label is 3 cells to `UnicodeWidthStr` but 5 grid cells; a width
+    // sized for 3 must show the ellipsis rather than a silently cut label.
+    caps::test_override::with_unicode(UnicodeLevel::Full, || {
+        let entries = [legend::LegendSwatch::series("👩‍🔬x", SeriesRole::CpuUser)];
+        let width = grid::display_width(caps::glyph(Glyph::LegendSwatch)) + 1 + 3;
+        let mut grid = CellGrid::new(width, 1);
+        legend::draw(&mut grid, Rect::full(width, 1), &entries);
+        let mark = caps::glyph(Glyph::Ellipsis).chars().next().unwrap();
+        assert_eq!(grid.get(width - 1, 0).unwrap().ch, mark);
+        assert!(!row_chars(&grid, width).contains(&'👩'));
+    });
+}

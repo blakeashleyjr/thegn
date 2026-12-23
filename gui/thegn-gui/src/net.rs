@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use thegn_client::SessionInfo;
-pub use thegn_proto::control_dto::{BindingSetReq, BindingsReply};
+pub use thegn_proto::control_dto::{BindingSetReq, BindingsReply, ConnectionActionReq};
 use thegn_proto::control_dto::{
     GitDiffAgainst, GitDiffFileBody, GitDiffReply, GitStageHunk, GitStageTarget, GitSyncOp,
 };
@@ -915,6 +915,8 @@ pub enum NetCmd {
     BindingsList { worktree: String, req: u64 },
     /// Apply one selected binding.
     BindingsSet { body: BindingSetReq, req: u64 },
+    /// Apply one confirmed account or agent-access control (`connections.act`).
+    ConnectionAct { body: ConnectionActionReq, req: u64 },
     /// Fetch the selected check's bounded log using the existing CI route.
     ReviewLogs {
         worktree: String,
@@ -987,6 +989,11 @@ pub enum NetEvent {
     },
     /// Result of `bindings.set`.
     BindingsSet {
+        req: u64,
+        result: Result<BindingsReply, String>,
+    },
+    /// Result of `connections.act`: the fresh listing.
+    ConnectionAct {
         req: u64,
         result: Result<BindingsReply, String>,
     },

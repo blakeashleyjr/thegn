@@ -252,8 +252,9 @@ impl Cache {
                     .unwrap_or_default()
                     >= Duration::from_secs(86_400)
             });
+        let mut maintenance_error = None;
         if due {
-            run(
+            match run(
                 &self.gitdir,
                 &[
                     "--git-dir",
@@ -264,12 +265,21 @@ impl Cache {
                     "gc",
                 ],
                 Duration::from_secs(60),
-            )?;
-            std::fs::write(stamp, b"gc\n")?;
+            ) {
+                Ok(_) => {
+                    if let Err(error) = std::fs::write(&stamp, b"gc\n") {
+                        maintenance_error = Some(error.into());
+                    }
+                }
+                Err(error) => maintenance_error = Some(error),
+            }
         }
         let rr_cache = self.gitdir.join("rr-cache");
         prune_rerere_entries_with(&rr_cache, remove_entry);
-        Ok(())
+        match maintenance_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 
@@ -577,7 +587,15 @@ pub(super) fn train_merge(
     if scratch.verify().is_err()
         || !super::git_fence::ok(
             repo_root,
-            &["worktree", "add", "--detach", &path_s, parent1],
+            &[
+                "-c",
+                "worktree.useRelativePaths=false",
+                "worktree",
+                "add",
+                "--detach",
+                &path_s,
+                parent1,
+            ],
         )
     {
         super::cleanup_failed_scratch_add(repo_root, scratch);

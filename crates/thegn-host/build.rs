@@ -1,31 +1,48 @@
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-// A hook may export repository selectors for a different checkout. Every
-// metadata query must use the same scrubbed environment as the identity query.
-#[allow(clippy::disallowed_methods)]
-fn git(args: &[&str]) -> Option<String> {
-    let mut command = std::process::Command::new("git");
-    for (key, _) in std::env::vars_os() {
-        // Windows environment names are case-insensitive, so scrub every case
-        // spelling of a Git selector rather than only the uppercase form.
-        if key
-            .to_string_lossy()
-            .get(..4)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("GIT_"))
-        {
-            command.env_remove(key);
-        }
-    }
-    command.env("GIT_CONFIG_NOSYSTEM", "1");
-    command.env("GIT_CONFIG_GLOBAL", "/dev/null");
-    command.env("GIT_NO_REPLACE_OBJECTS", "1");
-    let output = command.args(args).output().ok()?;
-    output.status.success().then_some(())?;
-    Some(String::from_utf8(output.stdout).ok()?.trim().to_owned())
+/// Git runner with the repository-selector scrub computed once (THE-3818).
+///
+/// A hook may export repository selectors for a different checkout. Every
+/// metadata query must use the same scrubbed environment as the identity query.
+struct Git {
+    scrubbed: Vec<OsString>,
 }
 
-fn git_path(name: &str) -> Option<PathBuf> {
-    git(&["rev-parse", "--path-format=absolute", "--git-path", name]).map(PathBuf::from)
+impl Git {
+    fn new() -> Self {
+        let scrubbed = std::env::vars_os()
+            .map(|(key, _)| key)
+            // Windows environment names are case-insensitive, so scrub every case
+            // spelling of a Git selector rather than only the uppercase form.
+            .filter(|key| {
+                key.to_string_lossy()
+                    .get(..4)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("GIT_"))
+            })
+            .collect();
+        Self { scrubbed }
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn run(&self, args: &[&str]) -> Option<String> {
+        let mut command = std::process::Command::new("git");
+        for key in &self.scrubbed {
+            command.env_remove(key);
+        }
+        command.env("GIT_CONFIG_NOSYSTEM", "1");
+        command.env("GIT_CONFIG_GLOBAL", "/dev/null");
+        command.env("GIT_NO_REPLACE_OBJECTS", "1");
+        let output = command.args(args).output().ok()?;
+        output.status.success().then_some(())?;
+        let stdout = String::from_utf8(output.stdout).ok()?;
+        // Preserve significant whitespace (a Git directory may end in a space).
+        Some(
+            stdout
+                .trim_end_matches(['\r', '\n'])
+                .to_owned(),
+        )
+    }
 }
 
 #[allow(clippy::disallowed_macros)]
@@ -43,13 +60,33 @@ fn watch(path: &Path) {
     }
 }
 
-fn watch_git_identity() {
-    if let Some(head) = git_path("HEAD") {
-        watch(&head);
+fn watch_git_identity(git: &Git) {
+    // Resolve the reference first so its path can join the batched query and
+    // Git itself resolves branch, per-worktree and non-branch refs alike.
+    let reference = git.run(&["symbolic-ref", "-q", "HEAD"]);
+    let mut args = vec![
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "HEAD",
+        "--git-path",
+        "packed-refs",
+    ];
+    if let Some(reference) = reference.as_deref() {
+        args.push("--git-path");
+        args.push(reference);
     }
-    if let Some(reference) = git(&["symbolic-ref", "-q", "HEAD"])
-        && let Some(path) = git_path(&reference)
-    {
+    // One `rev-parse` resolves every path we need, for ordinary and linked
+    // worktrees alike; output lines follow argument order.
+    let Some(paths) = git.run(&args) else {
+        return;
+    };
+    let mut lines = paths.lines().map(PathBuf::from);
+    let (Some(head), Some(packed)) = (lines.next(), lines.next()) else {
+        return;
+    };
+    watch(&head);
+    if let Some(path) = lines.next() {
         // A packed ref has no loose file. Watch the nearest existing refs
         // directory for its creation, without watching objects/logs/index.
         let mut existing = path.as_path();
@@ -61,9 +98,7 @@ fn watch_git_identity() {
         }
         watch(existing);
     }
-    if let Some(packed) = git_path("packed-refs") {
-        watch(&packed);
-    }
+    watch(&packed);
 }
 
 fn main() {
@@ -105,12 +140,17 @@ fn main() {
         // thegn-core, which a build script cannot depend on): building from
         // inside a git hook — the merge-queue fold gate does exactly that —
         // exports GIT_DIR/GIT_WORK_TREE and would stamp the OUTER repo's sha.
-        let sha = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_default();
+        // `--short` puts rev-parse in verify mode, so the sha cannot share the
+        // path query below; the scrubbed environment is still built once.
+        let git = Git::new();
+        let sha = git
+            .run(&["rev-parse", "--short", "HEAD"])
+            .unwrap_or_default();
         println!("cargo:rustc-env=THEGN_GIT_SHA={sha}");
 
         // Resolve Git paths for both ordinary and linked worktrees (THE-575).
         println!("cargo:rerun-if-changed=src");
         println!("cargo:rerun-if-changed=build.rs");
-        watch_git_identity();
+        watch_git_identity(&git);
     }
 }

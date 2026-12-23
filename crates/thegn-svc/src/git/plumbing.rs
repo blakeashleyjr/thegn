@@ -122,6 +122,37 @@ fn is_object_id(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// A ref name a plumbing ref update may write or verify: a safe operand that is
+/// fully qualified under `refs/`. `git update-ref` resolves any other name
+/// against the top of the gitdir, so `HEAD` would move whichever branch is
+/// checked out and names such as `ORIG_HEAD`, `MERGE_HEAD` or `packed-refs`
+/// address gitdir files that are not branches at all.
+fn qualified_ref(name: &str) -> Result<&str> {
+    let name = op::revision(name)?;
+    anyhow::ensure!(
+        name.starts_with("refs/"),
+        "refusing ref update: {name:?} is not a fully-qualified ref under refs/"
+    );
+    Ok(name)
+}
+
+/// Refuse a symbolic ref before a CAS starts. This preflight gives a clear
+/// error; the no-deref update itself remains the atomic fence, so replacing the
+/// ref with a symbolic one after this check cannot advance its referent.
+fn ensure_direct_ref(loc: &GitLoc, name: &str) -> Result<()> {
+    let (code, _out, stderr) = run_status(loc, &["symbolic-ref", "--quiet", name])?;
+    match code {
+        0 => anyhow::bail!(
+            "refusing ref update: {name} is a symbolic ref; only direct refs are updated"
+        ),
+        1 => Ok(()),
+        _ => anyhow::bail!(
+            "refusing ref update: could not check whether {name} is symbolic: {}",
+            stderr.trim()
+        ),
+    }
+}
+
 /// Parse a command that must return exactly one object id, optionally followed
 /// by Git's conventional final line feed.
 fn parse_object_id_output(stdout: &str, command: &str) -> Result<String> {
@@ -459,6 +490,9 @@ pub trait PlumbingOps: GitBackend {
         // `--no-show-signature`: an ambient `log.showSignature` prints the
         // signer's verification text on stdout ahead of each signed commit,
         // which would corrupt the NUL framing below.
+        // The trailing `--` pins the range as a revision: without it git falls
+        // back to reading an unresolvable range as a pathspec when a worktree
+        // file has that name, and lists `HEAD`'s history instead of failing.
         let out = super::run_text_strict(
             loc,
             &[
@@ -468,6 +502,7 @@ pub trait PlumbingOps: GitBackend {
                 "-z",
                 &format!("--format={fmt}"),
                 &range,
+                "--",
             ],
         )?;
         parse_commit_metas(&out)
@@ -505,8 +540,10 @@ pub trait PlumbingOps: GitBackend {
         new: &str,
         old: &str,
     ) -> Result<CasOutcome> {
-        let (name, new, old) = (op::revision(name)?, op::revision(new)?, op::revision(old)?);
-        let (code, _out, stderr) = run_status(loc, &["update-ref", name, new, old])?;
+        let (name, new, old) = (qualified_ref(name)?, op::revision(new)?, op::revision(old)?);
+        ensure_direct_ref(loc, name)?;
+        let (code, _out, stderr) =
+            run_status(loc, &["update-ref", "--no-deref", name, new, old])?;
         if code == 0 {
             return Ok(CasOutcome::Advanced);
         }
@@ -528,17 +565,31 @@ pub trait PlumbingOps: GitBackend {
         old: &str,
         sources: &[(String, String)],
     ) -> Result<CasOutcome> {
-        let target = op::revision(target)?;
+        let target = qualified_ref(target)?;
+        // Refuse an unqualified source before anything is resolved or written.
+        for (name, _) in sources {
+            qualified_ref(name)?;
+        }
         // Resolve revision expressions once so a failed transaction can
         // distinguish our requested value from an unrelated target move.
         let new = self.rev_parse(loc, new)?;
         let old = op::revision(old)?;
+        ensure_direct_ref(loc, target)?;
+        for (name, _) in sources {
+            ensure_direct_ref(loc, name)?;
+        }
         let mut transaction = String::from("start\n");
         for (name, oid) in sources {
-            let name = op::revision(name)?;
+            let name = qualified_ref(name)?;
             let oid = op::revision(oid)?;
-            writeln!(transaction, "verify {name} {oid}").expect("writing to String cannot fail");
+            // A plain `verify` follows symbolic refs. A no-deref self-update
+            // atomically checks the resolved oid and makes a raced-in symbolic
+            // source a direct ref at that oid, never advancing its referent.
+            writeln!(transaction, "option no-deref").expect("writing to String cannot fail");
+            writeln!(transaction, "update {name} {oid} {oid}")
+                .expect("writing to String cannot fail");
         }
+        writeln!(transaction, "option no-deref").expect("writing to String cannot fail");
         writeln!(transaction, "update {target} {new} {old}\nprepare\ncommit")
             .expect("writing to String cannot fail");
         let args = fenced(loc, &["update-ref", "--stdin"]);
@@ -646,6 +697,11 @@ pub trait PlumbingOps: GitBackend {
         // pseudo-ref path; revision parsing could instead resolve a branch or
         // tag with the same name in the shared repository.
         ensure_no_sequencer_operation(loc)?;
+        // `write-tree` omits intent-to-add entries and encodes no index flags,
+        // so restore the exact index file rather than a tree on failure.
+        let index_backup = loc
+            .read_git_path_checked("index")
+            .context("could not capture the pre-snapshot index state; refusing to stage changes")?;
         let index_tree = run_w(loc, &[], &fenced(loc, &["write-tree"])).context(
             "could not capture the index tree before snapshot; refusing to stage changes",
         )?;
@@ -660,13 +716,20 @@ pub trait PlumbingOps: GitBackend {
         })();
         match snapshot {
             Ok(tip) => Ok(tip),
-            Err(snapshot_error) => match run_w(loc, &[], &fenced(loc, &["read-tree", index_tree]))
-            {
-                Ok(_) => Err(snapshot_error),
-                Err(restore_error) => Err(snapshot_error.context(format!(
-                    "restoring pre-snapshot index tree {index_tree} also failed ({restore_error:#}); the index may still have snapshot changes staged"
-                ))),
-            },
+            Err(snapshot_error) => {
+                let restore = if let Some(bytes) = index_backup.as_deref() {
+                    loc.write_git_path("index", bytes)
+                        .map_err(anyhow::Error::from)
+                } else {
+                    run_w(loc, &[], &fenced(loc, &["read-tree", index_tree])).map(|_| ())
+                };
+                match restore {
+                    Ok(()) => Err(snapshot_error),
+                    Err(restore_error) => Err(snapshot_error.context(format!(
+                        "restoring pre-snapshot index ({index_tree}) also failed ({restore_error:#}); the index may still have snapshot changes staged"
+                    ))),
+                }
+            }
         }
     }
 }
@@ -1094,6 +1157,156 @@ mod tests {
         assert_eq!(commits[0].oid, signed);
         assert_eq!(commits[0].parent, base);
         assert_eq!(commits[0].message, "signed\n\n");
+    }
+
+    /// Regression: `git log <range>` without a trailing `--` reads a range it
+    /// cannot resolve as a pathspec when a file of that name exists, so a
+    /// missing base returned `HEAD`'s unrelated history as the replay list.
+    #[test]
+    fn commits_never_reads_an_unresolvable_range_as_a_pathspec() {
+        let repo = TestRepo::new("plumb-commits-pathspec");
+        ident(&repo.dir);
+        repo.commit_file("base.txt", "base\n", "base");
+        // A tracked file named exactly like the range `commits` builds.
+        repo.commit_file("gone..HEAD", "decoy\n", "decoy named like a range");
+        let loc = repo.loc();
+        assert!(CliGit.rev_parse(&loc, "gone").is_err());
+
+        let listed = CliGit.commits(&loc, "gone", "HEAD");
+        assert!(
+            listed.is_err(),
+            "an unresolvable base must fail, not list path history: {listed:?}"
+        );
+    }
+
+    /// Regression: the CAS ref updates accepted any revision-shaped name, so
+    /// `HEAD` was dereferenced and moved the checked-out branch.
+    #[test]
+    fn ref_updates_refuse_names_outside_the_refs_namespace() {
+        let repo = TestRepo::new("plumb-cas-unqualified");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "one\n", "c0");
+        let older = repo.head();
+        repo.commit_file("g.txt", "two\n", "c1");
+        let tip = repo.head();
+        git_in(&repo.dir, &["branch", "side"]);
+        let loc = repo.loc();
+
+        for name in ["HEAD", "ORIG_HEAD", "main", "packed-refs"] {
+            assert!(
+                CliGit
+                    .update_ref_cas_outcome(&loc, name, &older, &tip)
+                    .is_err(),
+                "{name}"
+            );
+            assert!(
+                CliGit.update_ref_cas(&loc, name, &older, &tip).is_err(),
+                "{name}"
+            );
+            assert!(
+                CliGit
+                    .update_ref_cas_with_sources(&loc, name, &older, &tip, &[])
+                    .is_err(),
+                "{name}"
+            );
+        }
+        // An unqualified source is refused before the target is touched.
+        assert!(
+            CliGit
+                .update_ref_cas_with_sources(
+                    &loc,
+                    "refs/heads/main",
+                    &older,
+                    &tip,
+                    &[("HEAD".into(), tip.clone())],
+                )
+                .is_err()
+        );
+        assert_eq!(repo.out(&["rev-parse", "refs/heads/main"]), tip);
+        assert_eq!(repo.out(&["rev-parse", "refs/heads/side"]), tip);
+        assert!(!repo.dir.join(".git/ORIG_HEAD").exists());
+    }
+
+    /// Regression: fully qualified symbolic refs passed the namespace check and
+    /// `update-ref` dereferenced them, so a CAS on `refs/heads/alias` advanced
+    /// the protected ref it pointed at.
+    #[test]
+    fn cas_ref_updates_refuse_symbolic_targets_without_advancing_referent() {
+        let repo = TestRepo::new("plumb-cas-symref-target");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "one\n", "c0");
+        let old = repo.head();
+        repo.commit_file("g.txt", "two\n", "c1");
+        let new = repo.head();
+        let loc = repo.loc();
+        git_in(&repo.dir, &["update-ref", "refs/heads/victim", &old]);
+        git_in(
+            &repo.dir,
+            &["symbolic-ref", "refs/heads/alias", "refs/heads/victim"],
+        );
+
+        assert!(
+            CliGit
+                .update_ref_cas_outcome(&loc, "refs/heads/alias", &new, &old)
+                .is_err()
+        );
+        assert!(
+            CliGit
+                .update_ref_cas(&loc, "refs/heads/alias", &new, &old)
+                .is_err()
+        );
+        assert!(
+            CliGit
+                .update_ref_cas_with_sources(&loc, "refs/heads/alias", &new, &old, &[])
+                .is_err()
+        );
+
+        assert_eq!(repo.out(&["rev-parse", "refs/heads/victim"]), old);
+        assert_eq!(
+            repo.out(&["symbolic-ref", "refs/heads/alias"]),
+            "refs/heads/victim"
+        );
+        assert_eq!(repo.out(&["rev-parse", "refs/heads/alias"]), old);
+    }
+
+    /// Regression: the fenced transaction's source `verify` followed a
+    /// symbolic source, accepting a lane alias to another ref whose oid matched
+    /// the captured tip instead of refusing the symbolic source itself.
+    #[test]
+    fn fenced_ref_update_refuses_symbolic_source() {
+        let repo = TestRepo::new("plumb-cas-symref-source");
+        ident(&repo.dir);
+        repo.commit_file("base.txt", "base\n", "base");
+        let base = repo.head();
+        repo.commit_file("next.txt", "next\n", "next");
+        let next = repo.head();
+        git_in(&repo.dir, &["update-ref", "refs/heads/main", &base]);
+        git_in(&repo.dir, &["update-ref", "refs/heads/victim", &base]);
+        git_in(
+            &repo.dir,
+            &["symbolic-ref", "refs/heads/alias", "refs/heads/victim"],
+        );
+        let loc = repo.loc();
+
+        let error = CliGit
+            .update_ref_cas_with_sources(
+                &loc,
+                "refs/heads/main",
+                &next,
+                &base,
+                &[("refs/heads/alias".into(), base.clone())],
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("symbolic ref"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(repo.out(&["rev-parse", "refs/heads/main"]), base);
+        assert_eq!(repo.out(&["rev-parse", "refs/heads/victim"]), base);
+        assert_eq!(
+            repo.out(&["symbolic-ref", "refs/heads/alias"]),
+            "refs/heads/victim"
+        );
     }
 
     #[test]
@@ -1640,6 +1853,34 @@ mod tests {
 
         assert_eq!(repo.head(), head_before);
         assert_eq!(repo.out(&["status", "--porcelain"]), "M  f.txt\n M g.txt");
+    }
+
+    #[test]
+    fn snapshot_commit_failure_preserves_intent_to_add_entries() {
+        let repo = TestRepo::new("plumb-snap-restore-ita");
+        ident(&repo.dir);
+        git_in(&repo.dir, &["config", "commit.gpgsign", "false"]);
+        repo.commit_file("f.txt", "seed\n", "seed");
+        let loc = repo.loc();
+
+        std::fs::write(repo.dir.join("new.txt"), "new line\n").unwrap();
+        git_in(&repo.dir, &["add", "-N", "new.txt"]);
+        git_in(&repo.dir, &["config", "commit.gpgsign", "true"]);
+        git_in(&repo.dir, &["config", "gpg.program", "false"]);
+        let head_before = repo.head();
+        let index_before = repo.out(&["ls-files", "--stage"]);
+        assert!(index_before.contains("new.txt"), "{index_before}");
+        assert_eq!(repo.out(&["status", "--porcelain"]), " A new.txt");
+
+        assert!(
+            CliGit
+                .snapshot_worktree(&loc, "snap ita failure", false)
+                .is_err()
+        );
+
+        assert_eq!(repo.head(), head_before);
+        assert_eq!(repo.out(&["ls-files", "--stage"]), index_before);
+        assert_eq!(repo.out(&["status", "--porcelain"]), " A new.txt");
     }
 
     #[test]

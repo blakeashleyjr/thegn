@@ -102,7 +102,10 @@ pub fn drain_logs(
         }
         took = true;
         let records = slice.len() - usize::from(has_gap_marker);
-        dirty |= apply_log_slice(rows, first_seq, slice, visible);
+        // Append only; the retention trim runs once below. Trimming per chunk
+        // shifted the whole ~LOG_RETAIN ring once per LOG_CHUNK records, up to
+        // `max_records / LOG_CHUNK` full memmoves per loop iteration.
+        dirty |= append_log_slice(rows, slice, visible);
         applied += records;
         if applied >= budget.max_records
             || now().saturating_duration_since(started) >= budget.deadline
@@ -110,6 +113,7 @@ pub fn drain_logs(
             break;
         }
     }
+    retain_newest_logs(rows, first_seq);
     LogDrain {
         applied,
         took,
@@ -130,23 +134,45 @@ pub fn is_render_noise(log: &ParsedLog) -> bool {
 
 /// Apply one bounded log slice to display storage, retaining the newest rows.
 /// Returns whether visible Logs received a non-render-noise row to repaint.
+/// The loop uses [`drain_logs`], which trims once per drain instead.
+#[cfg(test)]
 pub fn apply_log_slice(
     rows: &mut Vec<ParsedLog>,
     first_seq: &mut u64,
     slice: Vec<ParsedLog>,
     visible: bool,
 ) -> bool {
+    let dirty = append_log_slice(rows, slice, visible);
+    retain_newest_logs(rows, first_seq);
+    dirty
+}
+
+/// Append a slice without trimming; returns the same dirty signal as
+/// `apply_log_slice`. Callers must follow with `retain_newest_logs`.
+fn append_log_slice(rows: &mut Vec<ParsedLog>, slice: Vec<ParsedLog>, visible: bool) -> bool {
     if slice.is_empty() {
         return false;
     }
     let dirty = visible && slice.iter().any(|log| !is_render_noise(log));
     rows.extend(slice);
+    dirty
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Retention trims that actually dropped rows on this thread (test probe).
+    static LOG_TRIMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Drop the oldest rows beyond [`LOG_RETAIN`], advancing `first_seq`.
+fn retain_newest_logs(rows: &mut Vec<ParsedLog>, first_seq: &mut u64) {
     if rows.len() > LOG_RETAIN {
         let overflow = rows.len() - LOG_RETAIN;
         rows.drain(0..overflow);
         *first_seq += overflow as u64;
+        #[cfg(test)]
+        LOG_TRIMS.with(|trims| trims.set(trims.get() + 1));
     }
-    dirty
 }
 
 /// Stash high-water: stop receiving from the PTY channel once this many bytes
@@ -562,6 +588,40 @@ mod tests {
         assert_eq!(result.applied, log_budget(false).max_records);
         assert_eq!(rows.len(), log_budget(false).max_records);
         assert!(result.backlog);
+    }
+
+    #[test]
+    fn full_ring_drain_trims_once_per_iteration_not_per_chunk() {
+        // A full Logs ring plus a flood: the drain applies several LOG_CHUNK
+        // slices, but must shift the ~LOG_RETAIN-row ring only once.
+        let mut rows: Vec<_> = (0..LOG_RETAIN)
+            .map(|index| record(&format!("old-{index}")))
+            .collect();
+        let mut first_seq = 0;
+        let ingress = LogIngress::new();
+        ingress.push(
+            (0..300)
+                .map(|index| record(&format!("record-{index}")))
+                .collect(),
+        );
+        LOG_TRIMS.with(|trims| trims.set(0));
+        let fixed = Instant::now();
+        let result = drain_logs(
+            &ingress,
+            &mut rows,
+            &mut first_seq,
+            log_budget(false),
+            true,
+            || fixed,
+        );
+        assert_eq!(result.applied, 256);
+        assert!(result.dirty);
+        assert_eq!(LOG_TRIMS.with(std::cell::Cell::get), 1);
+        // Retention semantics are unchanged: newest LOG_RETAIN rows, in order.
+        assert_eq!(rows.len(), LOG_RETAIN);
+        assert_eq!(first_seq, 256);
+        assert_eq!(rows[0].message, "old-256");
+        assert_eq!(rows[LOG_RETAIN - 1].message, "record-255");
     }
 
     #[test]

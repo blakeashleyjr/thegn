@@ -1072,6 +1072,13 @@
       ]
     },
     {
+      "issue": "THE-2427",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "add-worktree-resource-reader"
+      ]
+    },
+    {
       "issue": "THE-2436",
       "project": "Client API & Remote Access",
       "changes": [
@@ -1097,6 +1104,13 @@
       "project": "Agent & Workflow Platform",
       "changes": [
         "add-scm-workflow-customization"
+      ]
+    },
+    {
+      "issue": "THE-2437",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "the-2437-private-forwards"
       ]
     },
     {
@@ -1199,6 +1213,13 @@
       "project": "Client API & Remote Access",
       "changes": [
         "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-2524",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "the-2524-connections-view"
       ]
     },
     {
@@ -2093,6 +2114,20 @@
       ]
     },
     {
+      "issue": "THE-3137",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "the-3137-pair-direct-qr"
+      ]
+    },
+    {
+      "issue": "THE-3139",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-relay-capable-iroh-control"
+      ]
+    },
+    {
       "issue": "THE-3141",
       "project": "Client API & Remote Access",
       "changes": [
@@ -2128,13 +2163,6 @@
       ]
     },
     {
-      "issue": "THE-3150",
-      "project": "Client API & Remote Access",
-      "changes": [
-        "expire-device-tokens"
-      ]
-    },
-    {
       "issue": "THE-3149",
       "project": "Client API & Remote Access",
       "changes": [
@@ -2142,10 +2170,31 @@
       ]
     },
     {
+      "issue": "THE-3150",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "expire-device-tokens"
+      ]
+    },
+    {
+      "issue": "THE-3152",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "device-me-policy-summary"
+      ]
+    },
+    {
       "issue": "THE-3192",
       "project": "Client API & Remote Access",
       "changes": [
         "add-session-input-idempotency"
+      ]
+    },
+    {
+      "issue": "THE-3194",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "device-approvals-answer"
       ]
     },
     {
@@ -2675,6 +2724,12 @@
       ]
     },
     {
+      "issue": "THE-3665",
+      "project": "Workspace Product & Observability",
+      "changes": [],
+      "no_spec_rationale": "Already implemented in the lane base by 0a15825c5b, eaa2e9d075, and db54523f0b; this lane adds no implementation or spec change."
+    },
+    {
       "issue": "THE-3687",
       "project": "Client API & Remote Access",
       "changes": [
@@ -2693,6 +2748,34 @@
       "project": "Client API & Remote Access",
       "changes": [
         "harden-remote-sprites-journey"
+      ]
+    },
+    {
+      "issue": "THE-3895",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "add-bridge-remote-git-owner"
+      ]
+    },
+    {
+      "issue": "THE-3721",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "the-3721-server-operations"
+      ]
+    },
+    {
+      "issue": "THE-3728",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "gui-client-iroh-transport"
+      ]
+    },
+    {
+      "issue": "THE-3970",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "gui-client-iroh-transport"
       ]
     },
     {

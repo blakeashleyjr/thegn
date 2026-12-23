@@ -61,6 +61,10 @@ pub struct ResolvedEnv {
     /// binding or an account pointer). Non-empty means the result may be missing
     /// the identity the user bound; launches gate on it.
     pub unreadable: Vec<String>,
+    /// Managed HOME paths resolved during composition for bundles that needed
+    /// one (managed HOME or dotfiles). Reused by `dotfile_targets` so it does
+    /// not rescan the bundle table or re-hash inherited chains.
+    pub(crate) managed_homes: BTreeMap<String, Option<std::path::PathBuf>>,
 }
 
 impl ResolvedEnv {
@@ -490,61 +494,94 @@ fn fold_cred_dir(
     overrides.insert(home_env.to_string(), dir.to_string());
 }
 
+/// Batch resolver for managed HOME paths, sharing the slug-collision scan and
+/// each bundle's serialized generation across the names it resolves. The
+/// display prefix and digest are unchanged from the single-name calculation.
+struct ManagedHomes<'a> {
+    cfg: &'a Config,
+    slug_counts: std::collections::HashMap<String, usize>,
+    generations: std::collections::HashMap<String, Option<Vec<u8>>>,
+    bundles: std::path::PathBuf,
+}
+
+impl<'a> ManagedHomes<'a> {
+    fn new(cfg: &'a Config) -> Self {
+        let mut slug_counts = std::collections::HashMap::new();
+        for name in cfg.bundle.keys() {
+            *slug_counts.entry(util::slugify(name)).or_insert(0) += 1;
+        }
+        Self {
+            cfg,
+            slug_counts,
+            generations: std::collections::HashMap::new(),
+            bundles: util::xdg_state_home().join("thegn").join("bundles"),
+        }
+    }
+
+    /// Resolve a managed HOME under a versioned identity derived from the exact
+    /// bundle name, owning zone, and serialized bundle generation. The display
+    /// prefix is readable; the digest is the path identity. Legacy slug homes
+    /// are deliberately left untouched because their owner cannot be proven.
+    fn resolve(&mut self, bundle_name: &str) -> Option<std::path::PathBuf> {
+        let slug = util::slugify(bundle_name);
+        if slug.is_empty()
+            || slug.len() > 255
+            || self.slug_counts.get(&slug).copied().unwrap_or(0) > 1
+        {
+            return None;
+        }
+        let cfg = self.cfg;
+        let bundle = cfg.bundle.get(bundle_name)?;
+        let mut chain = Vec::new();
+        collect_chain(cfg, bundle_name, &mut HashSet::new(), &mut chain);
+        use sha2::{Digest, Sha256};
+        let mut identity = Sha256::new();
+        identity.update(b"thegn-managed-bundle-home-v1\0");
+        identity.update(bundle_name.as_bytes());
+        identity.update([0]);
+        identity.update(bundle.zone.as_bytes());
+        identity.update([0]);
+        for member in chain {
+            let generation = self.generations.entry(member.clone()).or_insert_with(|| {
+                let inherited = cfg.bundle.get(&member)?;
+                let mut bytes = Vec::new();
+                bytes.extend_from_slice(member.as_bytes());
+                bytes.push(0);
+                bytes.extend_from_slice(&serde_json::to_vec(inherited).ok()?);
+                if !inherited.identity.is_empty() {
+                    bytes.extend_from_slice(
+                        &serde_json::to_vec(cfg.identities.get(&inherited.identity)?).ok()?,
+                    );
+                }
+                bytes.push(0);
+                Some(bytes)
+            });
+            identity.update(generation.as_deref()?);
+        }
+        let digest = util::hex_lower(identity.finalize());
+        let prefix = &slug[..slug.len().min(40)];
+        let component = format!("v1-{prefix}-{}", &digest[..32]);
+        let legacy = self.bundles.join(&slug);
+        match std::fs::symlink_metadata(&legacy) {
+            Ok(_) => return None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        Some(
+            self.bundles
+                .join(".thegn-managed-v1")
+                .join(component)
+                .join("home"),
+        )
+    }
+}
+
 /// Resolve a managed HOME under a versioned identity derived from the exact
 /// bundle name, owning zone, and serialized bundle generation. The display
 /// prefix is readable; the digest is the path identity. Legacy slug homes are
 /// deliberately left untouched because their owner cannot be proven.
 pub fn managed_home_checked(cfg: &Config, bundle_name: &str) -> Option<std::path::PathBuf> {
-    let slug = util::slugify(bundle_name);
-    if slug.is_empty()
-        || slug.len() > 255
-        || cfg
-            .bundle
-            .keys()
-            .any(|other| other != bundle_name && util::slugify(other) == slug)
-    {
-        return None;
-    }
-    let bundle = cfg.bundle.get(bundle_name)?;
-    let mut effective_generation = Vec::new();
-    let mut chain = Vec::new();
-    collect_chain(cfg, bundle_name, &mut HashSet::new(), &mut chain);
-    for member in chain {
-        effective_generation.extend_from_slice(member.as_bytes());
-        effective_generation.push(0);
-        let inherited = &cfg.bundle[&member];
-        effective_generation.extend_from_slice(&serde_json::to_vec(inherited).ok()?);
-        if !inherited.identity.is_empty() {
-            effective_generation.extend_from_slice(
-                &serde_json::to_vec(cfg.identities.get(&inherited.identity)?).ok()?,
-            );
-        }
-        effective_generation.push(0);
-    }
-    use sha2::{Digest, Sha256};
-    let mut identity = Sha256::new();
-    identity.update(b"thegn-managed-bundle-home-v1\0");
-    identity.update(bundle_name.as_bytes());
-    identity.update([0]);
-    identity.update(bundle.zone.as_bytes());
-    identity.update([0]);
-    identity.update(effective_generation);
-    let digest = util::hex_lower(identity.finalize());
-    let prefix = &slug[..slug.len().min(40)];
-    let component = format!("v1-{prefix}-{}", &digest[..32]);
-    let bundles = util::xdg_state_home().join("thegn").join("bundles");
-    let legacy = bundles.join(&slug);
-    match std::fs::symlink_metadata(&legacy) {
-        Ok(_) => return None,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return None,
-    }
-    Some(
-        bundles
-            .join(".thegn-managed-v1")
-            .join(component)
-            .join("home"),
-    )
+    ManagedHomes::new(cfg).resolve(bundle_name)
 }
 
 /// Dotfile effects for exactly the bundles authorized by composition.
@@ -552,12 +589,19 @@ pub fn dotfile_targets(
     cfg: &Config,
     resolved: &ResolvedEnv,
 ) -> Vec<(crate::config::DotfilesSpec, std::path::PathBuf)> {
+    let mut managed: Option<ManagedHomes<'_>> = None;
     resolved
         .authorized
         .iter()
         .filter_map(|name| {
             let spec = cfg.bundle.get(name)?.dotfiles.as_ref()?;
-            let Some(home) = managed_home_checked(cfg, name) else {
+            let home = match resolved.managed_homes.get(name) {
+                Some(home) => home.clone(),
+                None => managed
+                    .get_or_insert_with(|| ManagedHomes::new(cfg))
+                    .resolve(name),
+            };
+            let Some(home) = home else {
                 crate::msg::warn(&format!(
                     "bundle: dotfiles HOME for {name:?} is ambiguous or invalid; skipped"
                 ));
@@ -679,13 +723,24 @@ fn compose_inner(
             ..ResolvedEnv::default()
         };
     }
+    let mut managed = ManagedHomes::new(cfg);
+    let mut managed_homes: BTreeMap<String, Option<std::path::PathBuf>> = BTreeMap::new();
     for name in &order {
-        if cfg
-            .bundle
-            .get(name)
-            .is_some_and(|bundle| bundle.home == "managed")
-            && managed_home_checked(cfg, name).is_none()
-        {
+        let Some(bundle) = cfg.bundle.get(name) else {
+            continue;
+        };
+        // Admission and HOME preparation apply only to bundles this worktree
+        // can compose. A foreign zone's managed HOME must not block launch.
+        if !crate::zone::bundle_visible(&bundle.zone, &worktree_zone) {
+            continue;
+        }
+        let needs_admission = bundle.home == "managed";
+        let needs_dotfiles = bundle.dotfiles.is_some();
+        if !needs_admission && !needs_dotfiles {
+            continue;
+        }
+        let home = managed.resolve(name);
+        if needs_admission && home.is_none() {
             return ResolvedEnv {
                 unreadable: vec![format!(
                     "bundle admission failed: managed HOME for {name:?} has an ambiguous legacy owner or invalid identity"
@@ -693,6 +748,7 @@ fn compose_inner(
                 ..ResolvedEnv::default()
             };
         }
+        managed_homes.insert(name.clone(), home);
     }
 
     let mut overrides: BTreeMap<String, String> = BTreeMap::new();
@@ -747,6 +803,7 @@ fn compose_inner(
             db,
             name,
             b,
+            managed_homes.get(name).and_then(|home| home.as_deref()),
             allow_secrets,
             &mut overrides,
             &mut mounts,
@@ -829,9 +886,9 @@ fn compose_inner(
     // `dotenv = true`, the worktree `.env` has been allow-listed by content
     // hash, and per-key it (a) is not credential-shaped and (b) does not
     // override a bundle-set value. Fills gaps only.
-    if order
+    if authorized
         .iter()
-        .any(|n| !denied.iter().any(|(d, _)| d == n) && cfg.bundle.get(n).is_some_and(|b| b.dotenv))
+        .any(|n| cfg.bundle.get(n).is_some_and(|b| b.dotenv))
     {
         fold_dotenv(db, worktree, &mut overrides);
     }
@@ -845,6 +902,7 @@ fn compose_inner(
         denied,
         authorized,
         unreadable,
+        managed_homes,
     }
 }
 
@@ -857,6 +915,7 @@ fn fold_bundle(
     db: &Db,
     name: &str,
     b: &Bundle,
+    managed_home: Option<&std::path::Path>,
     allow_secrets: bool,
     overrides: &mut BTreeMap<String, String>,
     mounts: &mut Vec<Mount>,
@@ -915,7 +974,7 @@ fn fold_bundle(
     // HOME (materialized separately); `"<path>"` at an explicit dir.
     if !b.home.is_empty() {
         let home = if b.home == "managed" {
-            match managed_home_checked(cfg, name) {
+            match managed_home {
                 Some(home) => home.to_string_lossy().into_owned(),
                 None => {
                     crate::msg::warn(&format!(
@@ -2730,6 +2789,110 @@ mod tests {
     }
 
     #[test]
+    fn composed_managed_homes_are_reused_for_dotfile_targets() {
+        let state = tempfile::tempdir().unwrap();
+        let state_path = state.path().to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvGuard::set(&[("XDG_STATE_HOME", &state_path)]);
+        let db = Db::open_memory().unwrap();
+        let spec = crate::config::DotfilesSpec {
+            source: "/templates".into(),
+            ..Default::default()
+        };
+        let mut cfg = Config::default();
+        cfg.bundle.insert(
+            "base".into(),
+            Bundle {
+                home: "managed".into(),
+                dotfiles: Some(spec.clone()),
+                ..Bundle::default()
+            },
+        );
+        cfg.bundle.insert(
+            "leaf".into(),
+            Bundle {
+                extends: vec!["base".into()],
+                home: "managed".into(),
+                dotfiles: Some(spec),
+                ..Bundle::default()
+            },
+        );
+        set_active(&db, Bind::Global, "/wt", None, "leaf").unwrap();
+
+        let resolved = compose(&cfg, &db, "/wt", None, None);
+        let base_home = managed_home_checked(&cfg, "base").unwrap();
+        let leaf_home = managed_home_checked(&cfg, "leaf").unwrap();
+        assert_ne!(base_home, leaf_home);
+        let base_s = base_home.to_string_lossy().into_owned();
+        let leaf_s = leaf_home.to_string_lossy().into_owned();
+        assert_eq!(get(&resolved.overrides, "HOME"), Some(leaf_s.as_str()));
+        assert!(resolved.ensure_dirs.iter().any(|d| d == &base_s));
+        assert!(resolved.ensure_dirs.iter().any(|d| d == &leaf_s));
+        assert!(resolved.mounts.iter().any(|m| m.dest == base_s));
+        assert!(resolved.mounts.iter().any(|m| m.dest == leaf_s));
+
+        let targets = dotfile_targets(&cfg, &resolved);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].1, base_home);
+        assert_eq!(targets[1].1, leaf_home);
+
+        // dotfile_targets consumes the composition snapshot instead of
+        // re-resolving each authorized HOME against a changed bundle table.
+        cfg.bundle.insert("base!".into(), Bundle::default());
+        cfg.bundle.insert("leaf!".into(), Bundle::default());
+        let cached = dotfile_targets(&cfg, &resolved);
+        assert_eq!(cached.len(), 2);
+        assert_eq!(cached[0].1, base_home);
+        assert_eq!(cached[1].1, leaf_home);
+    }
+
+    #[test]
+    fn composed_managed_chain_refuses_existing_legacy_parent_home() {
+        let state = tempfile::tempdir().unwrap();
+        let state_path = state.path().to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvGuard::set(&[("XDG_STATE_HOME", &state_path)]);
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.bundle.insert(
+            "base".into(),
+            Bundle {
+                home: "managed".into(),
+                ..Bundle::default()
+            },
+        );
+        cfg.bundle.insert(
+            "leaf".into(),
+            Bundle {
+                extends: vec!["base".into()],
+                home: "managed".into(),
+                ..Bundle::default()
+            },
+        );
+        let legacy = util::xdg_state_home()
+            .join("thegn")
+            .join("bundles")
+            .join(util::slugify("base"))
+            .join("home");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("keep"), b"legacy owner data").unwrap();
+        set_active(&db, Bind::Global, "/wt", None, "leaf").unwrap();
+
+        let resolved = compose(&cfg, &db, "/wt", None, None);
+        assert!(
+            resolved
+                .unreadable
+                .iter()
+                .any(|error| error.contains("managed HOME"))
+        );
+        assert!(resolved.authorized.is_empty());
+        assert!(resolved.overrides.is_empty());
+        assert!(dotfile_targets(&cfg, &resolved).is_empty());
+        assert_eq!(
+            std::fs::read(legacy.join("keep")).unwrap(),
+            b"legacy owner data"
+        );
+    }
+
+    #[test]
     fn namespaced_home_does_not_overwrite_version_shaped_legacy_slug() {
         let state = tempfile::tempdir().unwrap();
         let state_path = state.path().to_string_lossy().into_owned();
@@ -3448,6 +3611,50 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok(); // best-effort: test cleanup: scratch removal must never fail the test
     }
 
+    #[test]
+    fn denied_foreign_dotenv_bundle_does_not_fold_worktree_env() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = root.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        std::fs::write(wt.join(".env"), "EDITOR=vim\n").unwrap();
+        let wt_s = wt.to_string_lossy().into_owned();
+
+        let mut foreign = zoned_bundle("clientA", "A_KEY", "secret");
+        foreign.dotenv = true;
+        let (db, cfg) = zoned_setup(
+            &[("foreign", foreign)],
+            "/repo",
+            &wt_s,
+            Some("clientB"),
+        );
+        set_active(&db, Bind::Worktree, &wt_s, Some("repo"), "foreign").unwrap();
+        let content = std::fs::read_to_string(wt.join(".env")).unwrap();
+        allow_dotenv(&db, &wt.join(".env").to_string_lossy(), &content).unwrap();
+
+        let resolved = compose(&cfg, &db, &wt_s, Some("repo"), None);
+        assert_eq!(
+            resolved.denied,
+            vec![("foreign".to_string(), "clientA".to_string())]
+        );
+        assert!(resolved.authorized.is_empty());
+        assert_eq!(get(&resolved.overrides, "EDITOR"), None);
+
+        // The same allow-listed .env folds once an authorized bundle opts in.
+        let mut visible = bundle_with_env(&[]);
+        visible.dotenv = true;
+        let (db, cfg) = zoned_setup(
+            &[("visible", visible)],
+            "/repo",
+            &wt_s,
+            Some("clientB"),
+        );
+        set_active(&db, Bind::Worktree, &wt_s, Some("repo"), "visible").unwrap();
+        allow_dotenv(&db, &wt.join(".env").to_string_lossy(), &content).unwrap();
+        let resolved = compose(&cfg, &db, &wt_s, Some("repo"), None);
+        assert_eq!(resolved.authorized, vec!["visible"]);
+        assert_eq!(get(&resolved.overrides, "EDITOR"), Some("vim"));
+    }
+
     /// Regression: `.env` was read with `read_to_string` before the allow-list
     /// check, so a locally created FIFO (or a symlink to `/dev/zero`) hung or
     /// exhausted memory on every launch in that worktree.
@@ -3660,6 +3867,68 @@ mod tests {
         );
         assert!(r.authorized.is_empty());
         assert!(dotfile_targets(&cfg, &r).is_empty());
+    }
+
+    #[test]
+    fn zone_denied_managed_home_bundle_does_not_block_launch() {
+        let state = tempfile::tempdir().unwrap();
+        let state_path = state.path().to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvGuard::set(&[("XDG_STATE_HOME", &state_path)]);
+
+        let mut foreign = zoned_bundle("clientA", "A_KEY", "secret");
+        foreign.home = "managed".into();
+        let (db, cfg) = zoned_setup(
+            &[
+                ("a-secrets", foreign),
+                ("shared", bundle_with_env(&[("EDITOR", "vim")])),
+            ],
+            "/repo",
+            "/repo/wt",
+            Some("clientB"),
+        );
+        let legacy = util::xdg_state_home()
+            .join("thegn")
+            .join("bundles")
+            .join(util::slugify("a-secrets"))
+            .join("home");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("keep"), b"legacy owner data").unwrap();
+
+        set_active(&db, Bind::Global, "/repo/wt", Some("repo"), "a-secrets").unwrap();
+        set_active(&db, Bind::Worktree, "/repo/wt", Some("repo"), "shared").unwrap();
+
+        let r = compose(&cfg, &db, "/repo/wt", Some("repo"), None);
+        assert!(
+            r.unreadable.is_empty(),
+            "foreign denial must not fail admission: {:?}",
+            r.unreadable
+        );
+        assert_eq!(
+            r.denied,
+            vec![("a-secrets".to_string(), "clientA".to_string())]
+        );
+        assert_eq!(get(&r.overrides, "A_KEY"), None);
+        assert_eq!(get(&r.overrides, "EDITOR"), Some("vim"));
+        assert_eq!(
+            std::fs::read(legacy.join("keep")).unwrap(),
+            b"legacy owner data"
+        );
+
+        // The owning zone still refuses the ambiguous legacy HOME and keeps
+        // the legacy data untouched.
+        let a = db.create_zone("clientA", 1).unwrap();
+        db.assign_workspace_zone("/repo", Some(a)).unwrap();
+        let r = compose(&cfg, &db, "/repo/wt", Some("repo"), None);
+        assert!(
+            r.unreadable
+                .iter()
+                .any(|error| error.contains("managed HOME for \"a-secrets\""))
+        );
+        assert!(get(&r.overrides, "A_KEY").is_none());
+        assert_eq!(
+            std::fs::read(legacy.join("keep")).unwrap(),
+            b"legacy owner data"
+        );
     }
 
     // --- decoupled identities: per-tool credential resolution ----------------

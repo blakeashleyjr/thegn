@@ -24,12 +24,14 @@ pub(crate) mod cr1_rows;
 pub(crate) mod cr2_rows;
 pub(crate) mod fork;
 mod git_facts_watch;
+mod health;
 pub(crate) mod in_process;
 pub(crate) mod inbox;
 pub(crate) mod info_rows;
 pub(crate) mod launch_catalog;
 pub(crate) mod lead_caps;
 pub(crate) mod native_actions;
+pub(crate) mod native_connections;
 pub(crate) mod native_rows;
 pub(crate) mod pipeline_reaper;
 pub(crate) mod pipeline_retry;
@@ -37,11 +39,13 @@ pub(crate) mod plugins_status;
 pub(crate) mod pr_queue_rows;
 pub(crate) mod producers;
 pub(crate) mod pty_diagnostics;
+pub(crate) mod queue_workers;
 pub(crate) mod record;
 pub(crate) mod seatbelt_log;
 pub(crate) mod search_rows;
 pub(crate) mod service;
 pub(crate) mod session;
+pub(crate) mod share_service;
 pub(crate) mod stage_executor;
 pub(crate) mod stage_land;
 pub(crate) mod stage_launch;
@@ -55,6 +59,7 @@ pub(crate) mod view_db_watch;
 pub(crate) mod view_metrics;
 pub(crate) mod view_notifications;
 pub(crate) mod view_pipeline;
+pub(crate) mod view_plugins;
 pub(crate) mod view_review;
 pub(crate) mod view_shares;
 pub(crate) mod view_usage;
@@ -1597,12 +1602,28 @@ fn device_token_secs(cfg: &Config) -> (u64, u64) {
     )
 }
 
-fn configured_browser_bundle_dir(configured: &str) -> Result<Option<PathBuf>> {
-    if configured.trim().is_empty() {
-        return Ok(None);
-    }
-    let path = std::fs::canonicalize(configured)
-        .with_context(|| format!("serve.browser_bundle_dir cannot be opened: {configured}"))
+/// Environment variable the server image uses to supply its packaged browser
+/// bundle as a fallback: it applies only when `serve.browser_bundle_dir` is
+/// empty, so configuration (including the `off` disable value) always wins.
+const PACKAGED_BROWSER_BUNDLE_ENV: &str = "THEGN_SERVE_PACKAGED_BROWSER_BUNDLE_DIR";
+
+/// Pick the browser bundle directory: an explicit `serve.browser_bundle_dir`
+/// wins, `off` disables serving, and an empty value falls back to the packaged
+/// bundle (if any). Whichever path is selected must exist as a directory.
+fn configured_browser_bundle_dir(
+    configured: &str,
+    packaged: Option<&str>,
+) -> Result<Option<PathBuf>> {
+    let selected = match configured.trim() {
+        "" => match packaged.filter(|path| !path.trim().is_empty()) {
+            Some(path) => path,
+            None => return Ok(None),
+        },
+        value if value.eq_ignore_ascii_case("off") => return Ok(None),
+        _ => configured,
+    };
+    let path = std::fs::canonicalize(selected)
+        .with_context(|| format!("serve.browser_bundle_dir cannot be opened: {selected}"))
         .map_err(|error| error.context("thegn-refusal:browser-bundle-open"))?;
     let metadata = std::fs::metadata(&path)
         .with_context(|| format!("inspect serve.browser_bundle_dir: {}", path.display()))?;
@@ -1683,14 +1704,18 @@ fn direct_control_secret() -> Result<[u8; 32]> {
 /// owns the socket.
 pub(crate) fn run_blocking(cfg: &Config, socket_override: Option<PathBuf>) -> Result<()> {
     let rt = daemon_runtime()?;
-    rt.block_on(run(cfg, socket_override, None))
+    let result = rt.block_on(run(cfg, socket_override, None));
+    rt.shutdown_timeout(std::time::Duration::from_secs(1));
+    result
 }
 
 /// Entry point for `thegn serve` (foreground): the daemon runtime + a TCP
 /// listener (HTTP/WS + gRPC, bearer-token auth) + a printed pairing URL.
 pub(crate) fn serve_blocking(cfg: &Config, opts: ServeOpts) -> Result<()> {
     let rt = daemon_runtime()?;
-    rt.block_on(run(cfg, None, Some(opts)))
+    let result = rt.block_on(run(cfg, None, Some(opts)));
+    rt.shutdown_timeout(std::time::Duration::from_secs(1));
+    result
 }
 
 fn validate_startup_socket_path(
@@ -1769,7 +1794,15 @@ async fn run(
         .map_err(anyhow::Error::msg)
         .context("invalid remote control transport")?;
     let browser_bundle_dir = if serve.is_some() {
-        configured_browser_bundle_dir(&cfg.serve.browser_bundle_dir)?
+        configured_browser_bundle_dir(
+            &cfg.serve.browser_bundle_dir,
+            std::env::var(PACKAGED_BROWSER_BUNDLE_ENV).ok().as_deref(),
+        )?
+    } else {
+        None
+    };
+    let health_bind = if serve.is_some() {
+        cfg.serve.health_bind_addr().map_err(anyhow::Error::msg)?
     } else {
         None
     };
@@ -2015,6 +2048,7 @@ async fn run(
         profile_root: thegn_core::profile::active().root,
         endpoint: std::sync::RwLock::new(ep.display()),
         workers: Default::default(),
+        shares: Default::default(),
     });
     // The view publisher builds topics through the service it lives in.
     svc.views
@@ -2119,7 +2153,11 @@ async fn run(
         if let Some(window) = idle_exit_window(cfg.daemon.idle_exit_secs, serve.is_some()) {
             tokio::spawn(idle_exit_loop(svc.clone(), shutdown.clone(), window));
         }
-        tokio::spawn(server_maintenance(cfg.clone(), shutdown.clone()));
+        tokio::spawn(server_maintenance(
+            cfg.clone(),
+            shutdown.clone(),
+            queue_workers::WorkerCtx::of(&svc),
+        ));
         if serve.is_some() {
             tokio::spawn(server_calendar_reminders(cfg.clone(), shutdown.clone()));
         }
@@ -2159,8 +2197,9 @@ async fn run(
         // the supervisor off or no `[[pipeline.stages]]` (idle invariant).
         crate::daemon::stage_executor::install(svc.clone(), Arc::new(cfg.clone()));
         // Headless producers (THE-2208): `install` returns at once unless
-        // `[daemon] headless_producers` is on AND a rule or queue needs one.
-        crate::daemon::producers::install(svc.clone(), Arc::new(cfg.clone()));
+        // `[daemon] headless_producers` is on AND a rule or queue needs one. A
+        // server also drives an enabled PR queue (THE-3713): it has no UI to.
+        crate::daemon::producers::install(svc.clone(), Arc::new(cfg.clone()), serve.is_some());
         // Answered approvals fire their effects through this handle (b155).
         approval_effects::install(&svc);
         // Lead tool surface (THE-2172): hand the event sender to the opt-in Notice
@@ -2289,10 +2328,28 @@ async fn run(
             let tcp_app = thegn_svc::control::http::normalize_assembled_router(tcp_app);
             let tcp_app = thegn_svc::control::http::apply_host_policy(tcp_app, tcp_host_policy);
             #[cfg(feature = "iroh")]
+            let mut relay_probe = health::probe(health::Check::disabled);
+            #[cfg(not(feature = "iroh"))]
+            let relay_probe = health::probe(health::Check::disabled);
+            #[cfg(feature = "iroh")]
             if let Some(policy) = iroh_policy {
                 let endpoint =
                     thegn_svc::control::iroh::bind_control(direct_control_secret()?, &policy)
                         .await?;
+                let relay_configured = policy != thegn_svc::control::iroh::RelayPolicy::Disabled;
+                let health_endpoint = endpoint.clone();
+                relay_probe = health::probe(move || {
+                    if !relay_configured {
+                        return health::Check::disabled();
+                    }
+                    use iroh::Watcher as _;
+                    let mut watcher = health_endpoint.home_relay_status();
+                    if watcher.get().iter().any(|status| status.is_connected()) {
+                        health::Check::ready()
+                    } else {
+                        health::Check::failed("configured Iroh relay is not connected")
+                    }
+                });
                 let address = thegn_svc::control::iroh::control_address(&endpoint, &policy).await?;
                 let addresses: Vec<String> = address.ip_addrs().map(ToString::to_string).collect();
                 let relay_urls: Vec<String> =
@@ -2336,6 +2393,61 @@ async fn run(
                         }
                     }
                 });
+            }
+            if let Some(health_bind) = health_bind {
+                let db_probe = {
+                    let db = db.clone();
+                    health::probe(move || {
+                        let db = match db.lock() {
+                            Ok(db) => db,
+                            Err(_) => {
+                                return health::Check::failed("state database lock is poisoned");
+                            }
+                        };
+                        match db.data_version() {
+                            Ok(_) => health::Check::ready(),
+                            Err(error) => health::Check::failed(format!(
+                                "state database query failed: {error}"
+                            )),
+                        }
+                    })
+                };
+                let daemon_probe = {
+                    let svc = svc.clone();
+                    let shutdown = shutdown.clone();
+                    health::probe(move || {
+                        if shutdown.is_cancelled() {
+                            return health::Check::failed("serve is shutting down");
+                        }
+                        if !svc.accepting.load(std::sync::atomic::Ordering::Acquire) {
+                            return health::Check::failed("daemon is not accepting sessions");
+                        }
+                        health::Check::ready()
+                    })
+                };
+                let health_listener = tokio::net::TcpListener::bind(health_bind)
+                    .await
+                    .with_context(|| format!("bind serve.health_bind {health_bind}"))?;
+                let health_actual = health_listener
+                    .local_addr()
+                    .context("serve health local_addr")?;
+                let health_app = health::router(health::HealthState::new(
+                    db_probe,
+                    daemon_probe,
+                    relay_probe,
+                ));
+                let shutdown_health = shutdown.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = axum::serve(health_listener, health_app)
+                        .with_graceful_shutdown(shutdown_health.cancelled_owned())
+                        .await
+                    {
+                        tracing::warn!(target: "thegn::daemon", %error, "serve health listener exited");
+                    }
+                });
+                thegn_core::outln!(
+                    "health probe listening on {health_actual} (GET /health, /ready)"
+                );
             }
             let shutdown_tcp = shutdown.clone();
             tokio::spawn(async move {
@@ -2470,6 +2582,22 @@ async fn with_daemon_teardown(
     // coordinator call ensures they share the same actor/process teardown as
     // the shutdown RPC before registry/lease state is retired.
     svc.shutdown_sessions().await;
+    // The service's merge-queue workers (THE-3713) saw the cancel through
+    // their probe; give a running gate or fold a bounded time to stop.
+    match tokio::task::spawn_blocking(|| {
+        queue_workers::wait_idle(std::time::Duration::from_secs(10))
+    })
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!(
+            target: "thegn::daemon",
+            "a merge-queue worker was still running at shutdown; its queue row keeps the transient status"
+        ),
+        Err(error) => {
+            tracing::debug!(target: "thegn::daemon", %error, "merge-queue worker wait failed")
+        }
+    }
     // Give back the headless producer leases (THE-2208) so a UI resumes
     // polling at once instead of after the TTL. A no-op when not installed.
     let _ = tokio::task::spawn_blocking(crate::daemon::producers::release_all).await; // best-effort: lease: an unreleased lease lapses after its TTL
@@ -2697,12 +2825,19 @@ fn effective_lease_grace_secs(configured_secs: u64, serve_mode: bool) -> u64 {
 
 /// Provider maintenance normally starts from UI hydration. A server has no UI,
 /// so it owns the same self-throttled passes while its listener is running.
+///
+/// The merged-worktree sweep rides the same tick (THE-3713): with no UI there
+/// is no launch to trigger it, so the daemon collects landed worktrees whose
+/// grace period is up. It skips the tick that fires at startup, which a UI
+/// launching alongside covers with its own launch sweep.
 async fn server_maintenance(
     cfg: Config,
     shutdown: tokio_util::sync::CancellationToken,
+    queue_workers: queue_workers::WorkerCtx,
 ) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut startup_tick = true;
     let mut disk_tick = tokio::time::interval(std::time::Duration::from_secs(
         cfg.disk.scan_interval_secs.max(1),
     ));
@@ -2716,12 +2851,16 @@ async fn server_maintenance(
             _ = shutdown.cancelled() => return,
             _ = tick.tick() => {
                 let pass_cfg = cfg.clone();
+                let sweep = (!std::mem::take(&mut startup_tick)).then(|| queue_workers.clone());
                 let pass = tokio::task::spawn_blocking(move || {
                     crate::vps_reaper::tick(&pass_cfg);
                     crate::fly_reaper::tick(&pass_cfg);
                     crate::vercel_reaper::tick(&pass_cfg);
                     crate::sprites_reaper::tick(&pass_cfg);
                     crate::worker_reaper::tick(&pass_cfg);
+                    if let Some(ctx) = sweep {
+                        queue_workers::sweep_due(&ctx);
+                    }
                 }).await;
                 if let Err(error) = pass {
                     tracing::warn!(target: "thegn::daemon", %error, "provider maintenance worker failed");
@@ -2763,7 +2902,7 @@ async fn server_calendar_reminders(
         tokio::select! {
             _ = shutdown.cancelled() => return,
             _ = tick.tick() => {
-                if !cfg.calendar.reminders_enabled || cfg.calendar.active_accounts().is_empty() {
+                if !cfg.calendar.reminders_enabled || !cfg.calendar.has_active_accounts() {
                     last_checked_ms = chrono::Utc::now().timestamp_millis();
                     continue;
                 }
@@ -2982,7 +3121,7 @@ async fn idle_exit_loop(
         let busy = opened_since_sample
             || daemon_busy(
                 svc.sessions.lock().await.len(),
-                schedule_or_producer_armed(),
+                schedule_or_producer_armed() || svc.shares.holds_daemon(),
             );
         if busy {
             idle_since = None;
@@ -3012,7 +3151,8 @@ async fn close_admission_if_idle(svc: &DaemonService, seen_opens: u64) -> bool {
     let sessions = svc.sessions.lock().await;
     let still_idle = sessions.is_empty()
         && svc.session_opens.load(std::sync::atomic::Ordering::Acquire) == seen_opens
-        && !schedule_or_producer_armed();
+        && !schedule_or_producer_armed()
+        && !svc.shares.holds_daemon();
     if still_idle {
         svc.accepting
             .store(false, std::sync::atomic::Ordering::Release);
@@ -3020,8 +3160,9 @@ async fn close_admission_if_idle(svc: &DaemonService, seen_opens: u64) -> bool {
     still_idle
 }
 
-/// The idle-exit predicate: live sessions, an armed automation schedule, or
-/// an armed headless producer.
+/// The idle-exit predicate: live sessions, an armed automation schedule, an
+/// armed headless producer, or a share or forward the service supervises
+/// (exiting would take a published URL down).
 fn daemon_busy(sessions: usize, schedule_or_producer_armed: bool) -> bool {
     sessions > 0 || schedule_or_producer_armed
 }
@@ -3134,6 +3275,38 @@ mod tests {
         let db = Db::open().expect("isolated database");
         assert!(db.daemons().expect("daemon rows").is_empty());
         assert!(db.producer_leases().expect("producer leases").is_empty());
+    }
+
+    #[test]
+    fn browser_bundle_selection_prefers_config_and_honours_off() {
+        let packaged = tempfile::tempdir().unwrap();
+        let own = tempfile::tempdir().unwrap();
+        let packaged_str = packaged.path().to_str().unwrap();
+        let own_str = own.path().to_str().unwrap();
+        let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap();
+
+        // Default: nothing configured -> the packaged fallback is served.
+        assert_eq!(
+            super::configured_browser_bundle_dir("", Some(packaged_str)).unwrap(),
+            Some(canon(packaged.path()))
+        );
+        // No fallback supplied -> serving stays off.
+        assert_eq!(super::configured_browser_bundle_dir("", None).unwrap(), None);
+        // A configured directory beats the fallback.
+        assert_eq!(
+            super::configured_browser_bundle_dir(own_str, Some(packaged_str)).unwrap(),
+            Some(canon(own.path()))
+        );
+        // `off` disables serving even with a fallback.
+        assert_eq!(
+            super::configured_browser_bundle_dir("off", Some(packaged_str)).unwrap(),
+            None
+        );
+        // An invalid configured or packaged path refuses startup.
+        let missing = packaged.path().join("missing");
+        let missing_str = missing.to_str().unwrap();
+        assert!(super::configured_browser_bundle_dir(missing_str, Some(packaged_str)).is_err());
+        assert!(super::configured_browser_bundle_dir("", Some(missing_str)).is_err());
     }
 
     #[tokio::test]

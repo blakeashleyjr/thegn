@@ -343,8 +343,33 @@ pub fn verify_detailed(
     token: &str,
     now_ms: i64,
 ) -> Result<AuthCtx, AuthFailure> {
-    if let Some(ctx) = verify(store, token, now_ms) {
-        return Ok(ctx);
+    verify_detailed_with_lifetime(store, token, now_ms).map(|(ctx, _)| ctx)
+}
+
+/// The lifetime columns of the row a token verified against, as read by that
+/// verification. A request path that holds the store for the whole
+/// authentication passes this to [`slide_lead_expiry_from`],
+/// [`slide_device_expiry_from`] and [`within_device_hard_cap`] instead of
+/// reading the same row again for each of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenLifetime {
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+}
+
+/// [`verify_detailed`] that also returns the verified row's
+/// [`TokenLifetime`], so the caller's expiry slide and hard-cap check need no
+/// second read.
+pub fn verify_detailed_with_lifetime(
+    store: &dyn ControlStore,
+    token: &str,
+    now_ms: i64,
+) -> Result<(AuthCtx, TokenLifetime), AuthFailure> {
+    if let Some(verified) = verify_checked_with_lifetime(store, token, now_ms)
+        .ok()
+        .flatten()
+    {
+        return Ok(verified);
     }
     let Some((TokenKind::Control, parts)) = parse_token(token) else {
         return Err(AuthFailure::Invalid);
@@ -372,6 +397,14 @@ pub fn verify_checked(
     token: &str,
     now_ms: i64,
 ) -> anyhow::Result<Option<AuthCtx>> {
+    Ok(verify_checked_with_lifetime(store, token, now_ms)?.map(|(ctx, _)| ctx))
+}
+
+fn verify_checked_with_lifetime(
+    store: &dyn ControlStore,
+    token: &str,
+    now_ms: i64,
+) -> anyhow::Result<Option<(AuthCtx, TokenLifetime)>> {
     let Some((kind, parts)) = parse_token(token) else {
         return Ok(None);
     };
@@ -412,15 +445,22 @@ pub fn verify_checked(
             })
         }
     };
-    Ok(Some(AuthCtx {
-        lead_confined: device.is_none() && thegn_core::lead_confine::is_lead_label(&row.label),
-        pairing_id: row.pairing_id,
-        label: row.label,
-        scopes: ScopeSet::parse(&row.scope),
-        device,
-        allow_topics: row.allow_topics,
-        admitted: None,
-    }))
+    let lifetime = TokenLifetime {
+        created_at: row.created_at,
+        expires_at: row.expires_at,
+    };
+    Ok(Some((
+        AuthCtx {
+            lead_confined: device.is_none() && thegn_core::lead_confine::is_lead_label(&row.label),
+            pairing_id: row.pairing_id,
+            label: row.label,
+            scopes: ScopeSet::parse(&row.scope),
+            device,
+            allow_topics: row.allow_topics,
+            admitted: None,
+        },
+        lifetime,
+    )))
 }
 
 pub(super) fn is_host_reserved_label(label: &str) -> bool {
@@ -452,7 +492,27 @@ pub fn slide_lead_expiry(store: &dyn ControlStore, ctx: &AuthCtx, now_ms: i64, t
             return;
         }
     };
-    let Some(next) = slid_expiry(row.created_at, row.expires_at, now_ms, ttl_secs) else {
+    let lifetime = TokenLifetime {
+        created_at: row.created_at,
+        expires_at: row.expires_at,
+    };
+    slide_lead_expiry_from(store, ctx, lifetime, now_ms, ttl_secs);
+}
+
+/// [`slide_lead_expiry`] for a caller that verified `ctx` at `now_ms` in the
+/// same store critical section and still holds the row's `lifetime`: it skips
+/// the re-read. The write stays unrevoked-only.
+pub fn slide_lead_expiry_from(
+    store: &dyn ControlStore,
+    ctx: &AuthCtx,
+    lifetime: TokenLifetime,
+    now_ms: i64,
+    ttl_secs: u64,
+) {
+    if !ctx.lead_confined || ttl_secs == 0 || !thegn_core::lead_confine::is_lead_label(&ctx.label) {
+        return;
+    }
+    let Some(next) = slid_expiry(lifetime.created_at, lifetime.expires_at, now_ms, ttl_secs) else {
         return;
     };
     match store.slide_pairing_expiry(&ctx.pairing_id, next) {
@@ -487,18 +547,43 @@ pub fn slide_device_expiry(
             return;
         }
     };
+    let lifetime = TokenLifetime {
+        created_at: row.created_at,
+        expires_at: row.expires_at,
+    };
+    slide_device_expiry_from(store, ctx, lifetime, now_ms, idle_secs, max_secs);
+}
+
+/// [`slide_device_expiry`] for a caller that verified `ctx` at `now_ms` in the
+/// same store critical section and still holds the row's `lifetime`: it skips
+/// the re-read. The write stays unrevoked-only.
+pub fn slide_device_expiry_from(
+    store: &dyn ControlStore,
+    ctx: &AuthCtx,
+    lifetime: TokenLifetime,
+    now_ms: i64,
+    idle_secs: u64,
+    max_secs: u64,
+) {
+    if ctx.device.is_none() || idle_secs == 0 || max_secs == 0 {
+        return;
+    }
     let Some(max_ms) = i64::try_from(max_secs)
         .ok()
         .and_then(|secs| secs.checked_mul(1000))
     else {
         return;
     };
-    let cap = row.created_at.saturating_add(max_ms);
-    let next = match row.expires_at {
+    let cap = lifetime.created_at.saturating_add(max_ms);
+    let next = match lifetime.expires_at {
         Some(expires_at) if expires_at > cap => Some(cap),
-        Some(expires_at) => {
-            slid_expiry_capped(row.created_at, Some(expires_at), now_ms, idle_secs, max_ms)
-        }
+        Some(expires_at) => slid_expiry_capped(
+            lifetime.created_at,
+            Some(expires_at),
+            now_ms,
+            idle_secs,
+            max_ms,
+        ),
         None => {
             let Some(idle_ms) = i64::try_from(idle_secs)
                 .ok()
@@ -509,7 +594,7 @@ pub fn slide_device_expiry(
             Some(
                 now_ms
                     .saturating_add(idle_ms)
-                    .min(row.created_at.saturating_add(max_ms)),
+                    .min(lifetime.created_at.saturating_add(max_ms)),
             )
         }
     };
@@ -704,7 +789,7 @@ pub fn redeem(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use thegn_core::control::Scope;
     use thegn_core::db::Db;
@@ -861,8 +946,23 @@ mod tests {
     }
 
     /// A [`Db`]-backed store whose full-table `pairings()` scan panics, so a
-    /// redeem that still scans every row fails the test (THE-3333).
-    struct NoScanStore(Db);
+    /// redeem that still scans every row fails the test (THE-3333). It also
+    /// counts `pairing_for_auth` reads, for the one-read-per-request tests.
+    pub(crate) struct NoScanStore(Db, std::sync::atomic::AtomicUsize);
+
+    impl NoScanStore {
+        pub(crate) fn new() -> Self {
+            Self::from_db(Db::open_memory().unwrap())
+        }
+
+        pub(crate) fn from_db(db: Db) -> Self {
+            Self(db, std::sync::atomic::AtomicUsize::new(0))
+        }
+
+        pub(crate) fn auth_reads(&self) -> usize {
+            self.1.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
 
     impl ControlStore for NoScanStore {
         fn put_route_credential_rotation(
@@ -977,6 +1077,7 @@ mod tests {
             pairing_id: &str,
             now_ms: i64,
         ) -> anyhow::Result<Option<PairingRow>> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.0.pairing_for_auth(pairing_id, now_ms)
         }
         fn approve_pairing(&self, pairing_id: &str, now_ms: i64) -> anyhow::Result<bool> {
@@ -1055,7 +1156,7 @@ mod tests {
 
     #[test]
     fn redeem_looks_the_code_up_by_id_without_scanning_pairings() {
-        let store = NoScanStore(Db::open_memory().unwrap());
+        let store = NoScanStore::new();
         let code = mint(
             TokenKind::PairingCode,
             ScopeSet::parse("read"),

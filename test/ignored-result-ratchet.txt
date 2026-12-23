@@ -76,7 +76,6 @@ crates/thegn-core/src/db_projects.rs
 crates/thegn-core/src/db.rs
 crates/thegn-core/src/db_tests.rs
 crates/thegn-core/src/db_trust.rs
-crates/thegn-core/src/db_usage.rs
 crates/thegn-core/src/db_zones.rs
 crates/thegn-core/src/devcontainer_overlay.rs
 crates/thegn-core/src/devcontainer.rs
@@ -84,7 +83,6 @@ crates/thegn-core/src/diagnostics.rs
 crates/thegn-core/src/diff_highlight.rs
 crates/thegn-core/src/disk.rs
 crates/thegn-core/src/envplan.rs
-crates/thegn-core/src/event_bus.rs
 crates/thegn-core/src/file_manager/yazi.rs
 crates/thegn-core/src/fsperm.rs
 crates/thegn-core/src/heal.rs

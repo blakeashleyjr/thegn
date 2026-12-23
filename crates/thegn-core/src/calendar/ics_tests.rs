@@ -818,6 +818,35 @@ fn whole_document_history_outside_the_window_is_not_admitted() {
 }
 
 #[test]
+fn out_of_window_history_still_reserves_its_revision_scratch() {
+    let mut doc = String::from("BEGIN:VCALENDAR\r\n");
+    for i in 0..128 {
+        doc.push_str(&vevent(
+            &format!("old{i}"),
+            "DTSTART:20200105T090000Z\r\nDTEND:20200105T100000Z\r\n",
+        ));
+    }
+    doc.push_str("END:VCALENDAR\r\n");
+    let pool = AdmissionPool::new(1_000, 8_192);
+    let mut meter = AdmissionMeter::new(AdmissionBudget::new(1).unwrap(), pool.clone());
+    let mut out = Vec::new();
+    let r = parse_ics_window(
+        &doc,
+        "UTC",
+        Some((d(2026, 8, 1), d(2026, 8, 31))),
+        &mut meter,
+        &mut out,
+    );
+    assert_eq!(
+        r.unwrap_err().limit,
+        AdmissionLimit::GlobalBytes,
+        "out-of-window revisions must stay inside the shared pool"
+    );
+    assert!(out.is_empty());
+    assert_eq!(pool.in_use(), (0, 0), "scratch is released on refusal");
+}
+
+#[test]
 fn anything_that_can_reach_the_window_is_admitted() {
     let doc = [
         // An open-ended weekly series from years ago.
@@ -931,4 +960,73 @@ fn epoch_last_modified_wins_over_a_nonzero_dtstamp() {
     let evs = parse_ics(input, "UTC");
     assert_eq!(evs.len(), 1);
     assert_eq!(evs[0].updated_at_ms, 0);
+}
+
+#[test]
+fn an_override_moved_out_of_the_window_still_suppresses_its_original_slot() {
+    // The 12 Oct instance of a weekly series was rescheduled to 20 Nov. A
+    // window over October must still admit the override: it is the only
+    // record that the 12 Oct slot no longer holds the meeting.
+    let doc = "BEGIN:VCALENDAR\n\
+BEGIN:VEVENT\nUID:weekly\nSUMMARY:Sync\nDTSTART:20261005T090000Z\nDTEND:20261005T093000Z\nRRULE:FREQ=WEEKLY\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:weekly\nSUMMARY:Sync (moved)\nRECURRENCE-ID:20261012T090000Z\nDTSTART:20261120T090000Z\nDTEND:20261120T093000Z\nEND:VEVENT\n\
+END:VCALENDAR";
+    let from = NaiveDate::from_ymd_opt(2026, 10, 5).unwrap();
+    let to = NaiveDate::from_ymd_opt(2026, 10, 18).unwrap();
+    let mut meter = AdmissionMeter::isolated(AdmissionBudget::default());
+    let mut out = Vec::new();
+    parse_ics_window(doc, "UTC", Some((from, to)), &mut meter, &mut out).unwrap();
+    let expanded = crate::calendar::expand_calendar(&out, from, to, chrono_tz::UTC).unwrap();
+    let days: Vec<NaiveDate> = expanded.by_date.keys().copied().collect();
+    assert_eq!(days, vec![from], "the moved 12 Oct slot must stay empty");
+}
+
+#[test]
+fn an_override_moved_out_of_the_window_counts_toward_budget_and_shows_at_destination() {
+    let doc = "BEGIN:VCALENDAR\n\
+BEGIN:VEVENT\nUID:weekly\nSUMMARY:Sync\nDTSTART:20261005T090000Z\nDTEND:20261005T093000Z\nRRULE:FREQ=WEEKLY\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:weekly\nSUMMARY:Sync (moved)\nRECURRENCE-ID:20261012T090000Z\nDTSTART:20261120T090000Z\nDTEND:20261120T093000Z\nEND:VEVENT\n\
+END:VCALENDAR";
+    let from = d(2026, 10, 5);
+    let to = d(2026, 10, 18);
+    let mut meter = AdmissionMeter::isolated(AdmissionBudget::new(2).unwrap());
+    let mut out = Vec::new();
+    parse_ics_window(doc, "UTC", Some((from, to)), &mut meter, &mut out).unwrap();
+    assert_eq!(out.len(), 2, "master plus moved override admitted");
+    assert_eq!(meter.records(), 2, "the moved override consumes budget");
+    let destination = d(2026, 11, 20);
+    let expanded =
+        crate::calendar::expand_calendar(&out, destination, destination, chrono_tz::UTC).unwrap();
+    assert_eq!(
+        expanded.occurrences.len(),
+        1,
+        "the moved override is visible in its destination month"
+    );
+
+    let mut tight = AdmissionMeter::isolated(AdmissionBudget::new(1).unwrap());
+    let mut tight_out = Vec::new();
+    let err = parse_ics_window(doc, "UTC", Some((from, to)), &mut tight, &mut tight_out)
+        .expect_err("the override makes the second record exceed a one-event budget");
+    assert_eq!(err.limit, AdmissionLimit::AccountRecords);
+}
+
+#[test]
+fn an_override_of_a_long_original_occurrence_is_admitted_for_the_late_days() {
+    // The master runs Oct 5-10, so its Oct 12 instance occupies Oct 12-17.
+    // Querying Oct 16 alone must still admit the override moved to Nov 20:
+    // the expansion looks back by the master's duration and would otherwise
+    // generate the ghost Oct 12 instance on Oct 16.
+    let doc = "BEGIN:VCALENDAR\n\
+BEGIN:VEVENT\nUID:weekly-long\nSUMMARY:Sync\nDTSTART;VALUE=DATE:20261005\nDTEND;VALUE=DATE:20261011\nRRULE:FREQ=WEEKLY\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:weekly-long\nSUMMARY:Sync (moved)\nRECURRENCE-ID;VALUE=DATE:20261012\nDTSTART;VALUE=DATE:20261120\nDTEND;VALUE=DATE:20261126\nEND:VEVENT\n\
+END:VCALENDAR";
+    let from = d(2026, 10, 16);
+    let mut meter = AdmissionMeter::isolated(AdmissionBudget::default());
+    let mut out = Vec::new();
+    parse_ics_window(doc, "UTC", Some((from, from)), &mut meter, &mut out).unwrap();
+    let expanded = crate::calendar::expand_calendar(&out, from, from, chrono_tz::UTC).unwrap();
+    assert!(
+        expanded.by_date.is_empty(),
+        "the long 12 Oct instance must stay suppressed on 16 Oct"
+    );
 }

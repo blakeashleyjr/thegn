@@ -16,9 +16,13 @@ use serde_json::Value;
 /// location are kept ours-first. Deletions and reordered base text fail closed.
 pub fn union(base: &str, ours: &str, theirs: &str) -> Result<String, String> {
     fn split(text: &str) -> Vec<&str> {
+        if text.is_empty() {
+            return Vec::new();
+        }
         let text = text.strip_suffix('\n').unwrap_or(text);
         if text.is_empty() {
-            Vec::new()
+            // The input was a single newline: one blank line, not an empty file.
+            vec![""]
         } else {
             text.split('\n').collect()
         }
@@ -51,10 +55,10 @@ pub fn union(base: &str, ours: &str, theirs: &str) -> Result<String, String> {
             output.push(base_lines[index]);
         }
     }
+    let trailing_newline = !output.is_empty()
+        && (base.ends_with('\n') || ours.ends_with('\n') || theirs.ends_with('\n'));
     let mut result = output.join("\n");
-    if (base.ends_with('\n') || ours.ends_with('\n') || theirs.ends_with('\n'))
-        && !result.is_empty()
-    {
+    if trailing_newline {
         result.push('\n');
     }
     Ok(result)
@@ -367,10 +371,10 @@ fn merge_arrays(
         for entry in values {
             let identity = identity_for(entry, identity_key)?;
             let id = canonical_value(&identity);
+            order.push(id.clone());
             if target.insert(id, entry).is_some() {
                 return Err("JSON array has duplicate configured identities".to_string());
             }
-            order.push(canonical_value(&identity));
         }
     }
     for entry in base {
@@ -438,13 +442,14 @@ fn merge_arrays(
                 "JSON array entry has invalid issue-number sort key {key:?}"
             ));
         }
-        merged.sort_by(|left, right| {
-            if sort_order == Some("issue-number") {
-                issue_number(left, key).cmp(&issue_number(right, key))
-            } else {
-                sort_value(left, key).cmp(&sort_value(right, key))
-            }
-        });
+        // Extract each entry's key once: `sort_value` serializes, so computing
+        // it inside the comparator re-serialized both sides on every one of
+        // the O(n log n) comparisons. Both sorts are stable, like `sort_by`.
+        if sort_order == Some("issue-number") {
+            merged.sort_by_cached_key(|entry| issue_number(entry, key));
+        } else {
+            merged.sort_by_cached_key(|entry| sort_value(entry, key));
+        }
     }
     Ok(merged)
 }
@@ -554,7 +559,16 @@ fn value_at_dotted_key<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
 }
 
 fn canonical_value(value: &Value) -> String {
+    #[cfg(test)]
+    CANONICAL_CALLS.with(|calls| calls.set(calls.get() + 1));
     serde_json::to_string(value).unwrap_or_else(|_| value.to_string())
+}
+
+// Test-only count of `canonical_value` serializations on this thread, so a
+// test can pin that a merge serializes each entry a bounded number of times.
+#[cfg(test)]
+thread_local! {
+    static CANONICAL_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -916,6 +930,42 @@ mod tests {
     }
 
     #[test]
+    fn sorted_union_serializes_each_entry_a_linear_number_of_times() {
+        // Regression: the sort comparator called `sort_value` (a JSON
+        // serialization) for both sides of every comparison, and each side's
+        // identity was serialized twice, so a sorted merge did O(n log n)
+        // serializations instead of O(n). Pin a linear bound.
+        const N: usize = 512;
+        // A scrambled permutation (337 is odd, so coprime to 512), so the sort
+        // cannot shortcut through one long presorted or reversed run.
+        let ours_entries = (0..N)
+            .map(|index| (index * 337) % N)
+            .map(|index| serde_json::json!({"id": format!("e{index:04}")}))
+            .collect::<Vec<_>>();
+        let ours = serde_json::to_string(&ours_entries).expect("ours serializes");
+        super::CANONICAL_CALLS.with(|calls| calls.set(0));
+        let merged = json_array_union("[]", &ours, "[]", Some("id"), Some("id"))
+            .expect("sorted union merges");
+        let calls = super::CANONICAL_CALLS.with(std::cell::Cell::get);
+        // One identity per entry plus one sort key per merged entry.
+        assert!(
+            calls <= 2 * N,
+            "{calls} serializations for {N} entries: the sort is not O(n)"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&merged).expect("result parses");
+        let ids = parsed
+            .as_array()
+            .expect("array result")
+            .iter()
+            .map(|entry| entry["id"].as_str().expect("string id").to_owned())
+            .collect::<Vec<_>>();
+        let mut sorted = ids.clone();
+        sorted.sort();
+        assert_eq!(ids, sorted, "entries are sorted by the configured key");
+        assert_eq!(ids.len(), N);
+    }
+
+    #[test]
     fn large_distinct_registry_uses_indexed_identity_union() {
         let base_entries = (0..2_000)
             .map(|index| serde_json::json!({"id": index, "value": "base"}))
@@ -939,6 +989,17 @@ mod tests {
             union("base\n", "base\nours\n", "base\ntheirs\n").expect("union succeeds"),
             "base\nours\ntheirs\n"
         );
+    }
+
+    #[test]
+    fn text_union_treats_a_single_newline_as_one_blank_line() {
+        assert_eq!(union("\n", "\n", "\n").expect("unchanged blank line"), "\n");
+        assert!(
+            union("\n", "\n", "x\n").is_err(),
+            "deleting the shared blank line must fail closed"
+        );
+        assert_eq!(union("", "\n", "").expect("added blank line"), "\n");
+        assert_eq!(union("\n", "\n", "\nx\n").expect("append after blank line"), "\nx\n");
     }
 
     #[test]

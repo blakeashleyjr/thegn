@@ -941,8 +941,11 @@ fn team_tag(data: &crate::panel::PanelData, ui: &crate::panel::PanelUi) -> Strin
 
 fn empty_rows(configured: bool, load: &DocLoad, has_rows: bool) -> Vec<PanelRow> {
     if configured {
+        // Loaded rows but an empty view means the text query, project filter
+        // or team scope hid every one of them: say so rather than claiming
+        // the tracker has nothing open.
         let message = if has_rows {
-            "no open issues".to_string()
+            "no issues match the current filters".to_string()
         } else {
             match load {
                 DocLoad::Pending => "loading issues…".to_string(),
@@ -1318,6 +1321,56 @@ mod tests {
             .collect::<Vec<_>>()
             .join("");
         assert!(header.contains("partial: work"));
+    }
+
+    #[test]
+    fn filtered_out_rows_are_not_reported_as_no_open_issues() {
+        for (width, cols) in [
+            (crate::layout::PanelWidth::Normal, 39),
+            (crate::layout::PanelWidth::Half, 75),
+            (crate::layout::PanelWidth::Full, 150),
+        ] {
+            let model = crate::chrome::FrameModel {
+                panel: crate::panel::PanelData {
+                    issues_configured: true,
+                    tracker_load: crate::panel::gitui::DocLoad::Ready,
+                    ..panel_with(vec![Issue {
+                        provider: "kaneo".into(),
+                        account: Some("work".into()),
+                        ..issue("APP-1", IssuePriority::High, IssueStatus::Todo, "proj-a")
+                    }])
+                },
+                ..Default::default()
+            };
+            let ui = crate::panel::PanelUi {
+                open: Section::Issues,
+                width,
+                issues_project_filter: Some(("work".into(), "proj-b".into())),
+                ..Default::default()
+            };
+            let ctx = SectionCtx {
+                pipeline_lane: None,
+                model: &model,
+                ui: &ui,
+                cols,
+                rows: 20,
+            };
+            let text = content(&ctx)
+                .iter()
+                .flat_map(|row| match &row.line {
+                    Line::Segs(segs) => segs.iter().map(|s| s.text.clone()).collect::<Vec<_>>(),
+                    Line::Split { l, r } | Line::SplitMinLeft { l, r, .. } => {
+                        l.iter().chain(r).map(|s| s.text.clone()).collect()
+                    }
+                    Line::Blank | Line::Fill { .. } => Vec::new(),
+                })
+                .collect::<String>();
+            assert!(!text.contains("no open issues"), "{width:?}: {text}");
+            assert!(
+                text.contains("no issues match the current filters"),
+                "{width:?}: {text}"
+            );
+        }
     }
 
     #[test]

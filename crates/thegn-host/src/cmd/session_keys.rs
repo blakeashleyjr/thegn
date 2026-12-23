@@ -85,15 +85,19 @@ pub(crate) fn encode_keys(keys: &[KeySpec], app_cursor: bool) -> Result<Vec<u8>>
 }
 
 /// `text` wrapped in ESC[200~ … ESC[201~ when the pane enabled bracketed paste;
-/// refuses text that contains ESC[201~ (it would end the paste early).
+/// refuses text that contains the bracketed-paste end marker, either as
+/// `ESC[201~` or its 8-bit C1 CSI spelling `U+009B` + `201~` (either would end
+/// the paste early). The bracketed payload also strips controls through the
+/// shared paste sanitizer, like the compositor paste path.
 pub(crate) fn paste_bytes(text: &str, bracketed: bool) -> Result<Vec<u8>> {
-    if text.contains("\x1b[201~") {
+    if text.contains("\x1b[201~") || text.contains("\u{9b}201~") {
         bail!("paste text contains the bracketed-paste end marker")
     }
     if bracketed {
-        let mut bytes = Vec::with_capacity(text.len() + 12);
+        let payload = thegn_term::input::sanitize_paste(text, true);
+        let mut bytes = Vec::with_capacity(payload.len() + 12);
         bytes.extend_from_slice(b"\x1b[200~");
-        bytes.extend_from_slice(text.as_bytes());
+        bytes.extend_from_slice(payload.as_bytes());
         bytes.extend_from_slice(b"\x1b[201~");
         Ok(bytes)
     } else {
@@ -117,11 +121,22 @@ fn strip_title_controls(title: String) -> String {
     title.chars().filter(|c| !c.is_control()).collect()
 }
 
+/// Bound daemon-supplied snapshot geometry to the shared PTY limits before
+/// sizing an emulator, so a hostile or broken daemon cannot force a huge
+/// allocation with a tiny response.
+fn bounded_screen_geometry(rows: u16, cols: u16) -> (u16, u16) {
+    (
+        rows.clamp(1, thegn_svc::control::MAX_PTY_ROWS),
+        cols.clamp(1, thegn_svc::control::MAX_PTY_COLS),
+    )
+}
+
 /// Replay the snapshot's ANSI repaint into an emulator and read back its modes.
 pub(crate) fn screen_modes(rows: u16, cols: u16, ansi: &[u8]) -> ScreenModes {
     use crate::emulator::{MouseMode, PaneEmulator};
 
-    let mut emulator = crate::emulator::AlacrittyEmulator::new(rows.max(1), cols.max(1), 0);
+    let (rows, cols) = bounded_screen_geometry(rows, cols);
+    let mut emulator = crate::emulator::AlacrittyEmulator::new(rows, cols, 0);
     emulator.advance(ansi);
     let (cursor_row, cursor_col) = emulator.cursor();
     let (mouse_mode, sgr_mouse) = emulator.mouse_mode();
@@ -178,6 +193,34 @@ impl StableClock {
     }
 }
 
+/// Last rendered screen keyed by the emulator's actual rendering inputs:
+/// geometry and ANSI bytes. Snapshot `seq` is an output-chunk counter, not a
+/// render version: a resize changes the grid without incrementing it, and ANSI
+/// bytes can change at the same `seq`, so neither alone identifies the render.
+#[derive(Default)]
+struct ScreenCache {
+    key: Option<(u16, u16, Vec<u8>)>,
+    text: String,
+}
+
+impl ScreenCache {
+    fn text(&mut self, rows: u16, cols: u16, ansi: &[u8]) -> &str {
+        let unchanged = self
+            .key
+            .as_ref()
+            .is_some_and(|(cached_rows, cached_cols, cached_ansi)| {
+                *cached_rows == rows
+                    && *cached_cols == cols
+                    && cached_ansi.as_slice() == ansi
+            });
+        if !unchanged {
+            self.text = super::snapshot_text(rows, cols, ansi);
+            self.key = Some((rows, cols, ansi.to_vec()));
+        }
+        &self.text
+    }
+}
+
 /// Poll `client.snapshot` every 100 ms until the condition holds or the timeout passes.
 pub(crate) async fn wait_screen(
     client: &thegn_svc::control::client::ControlClient,
@@ -198,13 +241,14 @@ pub(crate) async fn wait_screen(
         since: started,
     };
     let mut last_seq: Option<u64> = None;
+    let mut screen = ScreenCache::default();
 
     loop {
         let (seq, rows, cols, ansi) = client.snapshot(session).await?;
         let matched = match wait {
             ScreenWait::Matches(regex) => {
-                let text = super::snapshot_text(rows, cols, &ansi);
-                regex.is_match(&text)
+                let text = screen.text(rows, cols, &ansi);
+                regex.is_match(text)
             }
             ScreenWait::Stable(need) => stable.observe(seq, Instant::now(), *need),
         };
@@ -281,6 +325,14 @@ mod tests {
             [0x03]
         );
         assert_eq!(
+            encode_keys(&[parse_key("ctrl+d").unwrap()], false).unwrap(),
+            [0x04]
+        );
+        assert_eq!(
+            encode_keys(&[parse_key("esc").unwrap()], false).unwrap(),
+            b"\x1b"
+        );
+        assert_eq!(
             encode_keys(&[parse_key("shift+tab").unwrap()], false).unwrap(),
             b"\x1b[Z"
         );
@@ -303,6 +355,36 @@ mod tests {
     fn paste_refuses_an_embedded_end_marker() {
         assert!(paste_bytes("before\x1b[201~after", false).is_err());
         assert!(paste_bytes("before\x1b[201~after", true).is_err());
+    }
+
+    #[test]
+    fn paste_refuses_a_c1_csi_end_marker() {
+        assert!(paste_bytes("before\u{9b}201~after", false).is_err());
+        assert!(paste_bytes("before\u{9b}201~after", true).is_err());
+    }
+
+    #[test]
+    fn bracketed_paste_strips_terminal_controls() {
+        let bytes = paste_bytes("a\x1b[31mb\u{9b}2Jc", true).unwrap();
+        assert_eq!(bytes, b"\x1b[200~a[31mb2Jc\x1b[201~");
+        assert_eq!(paste_bytes("a\x1b[31mb", false).unwrap(), b"a\x1b[31mb");
+        assert_eq!(
+            paste_bytes("a\x1b[200~b", true).unwrap(),
+            b"\x1b[200~ab\x1b[201~"
+        );
+        assert_eq!(
+            paste_bytes("a\x1b[200~b", false).unwrap(),
+            b"a\x1b[200~b"
+        );
+    }
+
+    #[test]
+    fn screen_modes_bounds_daemon_geometry() {
+        assert_eq!(super::bounded_screen_geometry(0, 0), (1, 1));
+        assert_eq!(
+            super::bounded_screen_geometry(u16::MAX, u16::MAX),
+            (thegn_svc::control::MAX_PTY_ROWS, thegn_svc::control::MAX_PTY_COLS)
+        );
     }
 
     #[test]
@@ -358,6 +440,35 @@ mod tests {
         ));
         assert!(parse_screen_wait("exited").unwrap().is_none());
         assert!(parse_screen_wait("stable:x").is_err());
+    }
+
+    #[test]
+    fn screen_cache_renders_changed_snapshot_inputs_at_same_seq() {
+        let one = b"\x1b[H\x1b[2Jone";
+        let two = b"\x1b[H\x1b[2Jtwo";
+        let mut cache = ScreenCache::default();
+        // Two rows keep the empty second row, and rows join with a newline.
+        assert_eq!(cache.text(2, 20, one), "one\n");
+        // ANSI bytes can change at the same geometry and chunk seq.
+        assert_eq!(cache.text(2, 20, two), "two\n");
+        // A resize changes the grid at the same chunk seq.
+        assert_eq!(cache.text(3, 20, two), "two\n\n");
+        // Returning across an intervening resize renders the current inputs.
+        assert_eq!(cache.text(2, 20, one), "one\n");
+    }
+
+    #[test]
+    fn screen_cache_reuses_an_identical_snapshot() {
+        let ansi = b"\x1b[H\x1b[2Jone";
+        let mut cache = ScreenCache::default();
+        assert_eq!(cache.text(2, 20, ansi), "one\n");
+        let (_, counts) = crate::proc_workload_alloc::measure(|| {
+            assert_eq!(cache.text(2, 20, ansi), "one\n");
+        });
+        assert_eq!(
+            counts.allocation_calls, 0,
+            "an identical snapshot must reuse the cached render"
+        );
     }
 
     #[test]

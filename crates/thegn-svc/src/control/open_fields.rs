@@ -34,10 +34,12 @@
 //! Owners after WS00: each field's owner item adds the `OpenSpec` field, maps it
 //! in `OpenSpecSecurity::security_fields`, echoes its name from the daemon's open
 //! handler, and adds the test `older_daemon_<field>_refused`: `env_scrub`
-//! (WS02-P4-15), `egress_lease` (WS04-P2-09), `shell` (WS09-P5-05).
+//! (WS02-P4-15), `egress_lease` (WS04-P2-09), `shell` (WS09-P5-05), and
+//! `secret_env_file_path` (daemon-owned env-file cleanup).
 //!
-//! Known bypasses of rule 2 today (harmless while no security field exists;
-//! the first owner above to add a field must close every one before it ships):
+//! Known bypasses of rule 2 today (none of these paths can carry an `OpenSpec`
+//! security field today; a path that starts accepting one must route its reply
+//! through [`check_honoured`] before the field reaches it):
 //!
 //! - [`ControlClient::split`](super::client::ControlClient::split),
 //!   [`ControlClient::fork`](super::client::ControlClient::fork) and
@@ -47,14 +49,11 @@
 //!   `OpenSpec` from the client today, so there is nothing to echo yet; a field
 //!   that reaches one of these paths must route its reply through the same
 //!   refusal as `open`.
-//! - `thegn api call sessions.open` goes through
-//!   [`ControlClient::call_raw`](super::client::ControlClient::call_raw), which
-//!   POSTs `/v1/sessions` directly and never runs [`check_honoured`].
 //! - The gRPC `SessionInfo` (`proto/thegn/control/v1/control.proto`) has no
-//!   `honoured` field, so a gRPC open reply cannot carry the echo at all.
+//!   `honoured` field and `OpenSessionRequest` has no security-field member, so
+//!   a gRPC open cannot carry a security field today.
 
 /// A security-relevant `OpenSpec` extension, named by its `OpenSpec` field.
-/// Stub (WS00-P1-11): no such field exists on `OpenSpec` yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OpenField {
     /// `env_scrub` (WS02-P4-15): the backend's env removal/clearing.
@@ -88,9 +87,7 @@ impl OpenField {
 }
 
 /// The security-relevant fields an [`OpenSpec`](super::OpenSpec) sets, which the
-/// daemon must echo in the open reply's `honoured`. Always empty until the
-/// first such field lands; its owner (WS02-P4-15, WS04-P2-09, WS09-P5-05) adds
-/// the mapping in the impl below.
+/// daemon must echo in the open reply's `honoured`.
 ///
 /// An extension trait rather than an inherent `impl OpenSpec`: `OpenSpec` now
 /// lives in `thegn-proto` and `OpenField` here, so an inherent impl would break
@@ -320,6 +317,10 @@ mod tests {
                 "known session creator ControlClient::{name} must remain documented"
             );
         }
+        assert!(
+            !bypasses.contains("ControlClient::call_raw"),
+            "ControlClient::call_raw must keep routing sessions.open through check_honoured"
+        );
         let mut creators = Vec::new();
         for line in client.lines() {
             let line = line.trim();

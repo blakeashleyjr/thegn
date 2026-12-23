@@ -177,8 +177,9 @@ fn describe_body(
     )
 }
 
-/// The set predicate fields as `key=value`, joined by ` and `; `always` when
-/// none is set. Free text is flagged rather than shown.
+/// The set predicate fields as `key="value"`, joined by ` and `; `always` when
+/// none is set. Values are quoted and escaped so a literal value cannot
+/// impersonate another selector, and free text is flagged rather than shown.
 fn predicate_summary<P: serde::Serialize>(p: &P) -> String {
     let Ok(serde_json::Value::Object(fields)) = serde_json::to_value(p) else {
         return "?".into();
@@ -194,7 +195,7 @@ fn predicate_summary<P: serde::Serialize>(p: &P) -> String {
                     serde_json::Value::String(s) => s,
                     other => other.to_string(),
                 };
-                format!("{key}={}", clean(&shown, 64))
+                format!("{key}={}", quoted_selector(&shown, 64))
             }
         })
         .collect();
@@ -206,12 +207,43 @@ fn predicate_summary<P: serde::Serialize>(p: &P) -> String {
     }
 }
 
-/// At most `max` characters of `s`, control characters replaced by spaces.
+/// A quoted selector value with quotes, backslashes and control characters
+/// escaped; values longer than `max` characters carry a visible truncation
+/// marker.
+fn quoted_selector(s: &str, max: usize) -> String {
+    let mut chars = s.chars();
+    let mut out = String::from("\"");
+    for c in chars.by_ref().take(max) {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    if chars.next().is_some() {
+        out.push_str(" (truncated)");
+    }
+    out
+}
+
+/// At most `max` characters of `s`, control characters replaced by spaces,
+/// with a visible truncation marker when characters were dropped.
 fn clean(s: &str, max: usize) -> String {
-    s.chars()
+    let mut chars = s.chars();
+    let mut out: String = chars
+        .by_ref()
         .take(max)
         .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
+        .collect();
+    if chars.next().is_some() {
+        out.push_str(" (truncated)");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -310,8 +342,8 @@ mod tests {
         assert_eq!(
             describe(&db, "lead:start", &sha).as_deref(),
             Some(
-                "Arm Lead rule lead:start: when issue_matched if label=auto and project=core \
-                 then pipeline.start code at merge"
+                "Arm Lead rule lead:start: when issue_matched if label=\"auto\" and \
+                 project=\"core\" then pipeline.start code at merge"
             )
         );
         // A forged or stale digest, or an unknown rule, has no description.
@@ -364,11 +396,51 @@ mod tests {
         };
         assert_eq!(
             predicate_summary(&p),
-            "branch=tg/ x and message_regex=<free text>"
+            "branch=\"tg/\\nx\" and message_regex=<free text>"
         );
         assert_eq!(
             predicate_summary(&thegn_core::automation::AutomationPredicate::default()),
             "always"
+        );
+    }
+
+    #[test]
+    fn predicate_summary_quotes_escapes_and_marks_truncation() {
+        use thegn_core::automation::AutomationPredicate;
+        // A literal label containing selector syntax must not read like two
+        // selectors (`label=auto and project=core`).
+        let literal = AutomationPredicate {
+            label: Some("auto and project=core".into()),
+            ..Default::default()
+        };
+        let split = AutomationPredicate {
+            label: Some("auto".into()),
+            project: Some("core".into()),
+            ..Default::default()
+        };
+        assert_eq!(predicate_summary(&literal), "label=\"auto and project=core\"");
+        assert_eq!(
+            predicate_summary(&split),
+            "label=\"auto\" and project=\"core\""
+        );
+        assert_ne!(predicate_summary(&literal), predicate_summary(&split));
+
+        let quoted = AutomationPredicate {
+            label: Some("x\" and project=\"core".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            predicate_summary(&quoted),
+            "label=\"x\\\" and project=\\\"core\""
+        );
+
+        let truncated = AutomationPredicate {
+            branch: Some("a".repeat(65)),
+            ..Default::default()
+        };
+        assert_eq!(
+            predicate_summary(&truncated),
+            format!("branch=\"{}\" (truncated)", "a".repeat(64))
         );
     }
 }

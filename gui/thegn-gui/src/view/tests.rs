@@ -867,6 +867,15 @@ fn long_sidebar_virtualization_keeps_keyboard_menu_and_accessibility_reachable()
     let template = worktrees[0].clone();
     let root = format!("{}/zzzz-registered", template.repo_root);
     let prefix = format!("{root}/registered");
+    let scrolled_path = format!("{prefix}-120");
+    let mut detail = crate::sidebar_state::SidebarDetail::default();
+    detail.worktrees.push(crate::sidebar_state::WorktreeDetail {
+        path: scrolled_path.clone(),
+        dirty: 7,
+        tier: crate::sidebar_state::Tier::Blocked,
+        ..Default::default()
+    });
+    r.app.update(UiEvent::Net(NetEvent::sidebar(detail.clone())));
     for i in 0..240 {
         let mut row = template.clone();
         row.id = format!("registered-{i}");
@@ -880,6 +889,12 @@ fn long_sidebar_virtualization_keeps_keyboard_menu_and_accessibility_reachable()
 
     let last = r.app.rows.len() - 1;
     let last_key = r.app.rows[last].key.clone();
+    let scrolled_index = r
+        .app
+        .rows
+        .iter()
+        .position(|row| row.key == crate::model::RowKey::Worktree(scrolled_path.clone()))
+        .expect("the daemon roster row exists");
     let hit_map = r.app.hit_map().lock().clone();
     let painted = hit_map
         .zone(12)
@@ -889,6 +904,19 @@ fn long_sidebar_virtualization_keeps_keyboard_menu_and_accessibility_reachable()
         .filter(|region| matches!(region.hit, Hit::SidebarRow(_)))
         .count();
     assert!(painted < r.app.rows.len(), "the list is virtualized");
+    assert!(
+        painted <= 32,
+        "initial row regions stay viewport/overscan bounded: {painted}"
+    );
+    assert!(
+        !hit_map
+            .zone(12)
+            .unwrap()
+            .regions
+            .iter()
+            .any(|region| region.hit == Hit::SidebarRow(scrolled_index)),
+        "the later daemon row starts outside the built window"
+    );
 
     // The screen-reader tree includes off-window rows under the visible tree
     // and keeps their stable key identity when they enter the painted window.
@@ -929,8 +957,73 @@ fn long_sidebar_virtualization_keeps_keyboard_menu_and_accessibility_reachable()
         r.app.update(UiEvent::FramePresented);
     }
     r.frame();
-    let (rects, _) = crate::layout::sidebar_rows(&r.app.rows, r.app.layout().sidebar.unwrap(), 1.0);
-    let row = rects[last];
+    let selected_before_scroll = r.app.selected.clone();
+    let original_worktrees = r.app.worktrees.clone();
+    let side = r.app.layout().sidebar.unwrap();
+    let list = crate::layout::sidebar_list(side, 1.0);
+    let (rects, _) = crate::layout::sidebar_rows(&r.app.rows, side, 1.0);
+    let scrolled_row = rects[scrolled_index];
+    let delta = (scrolled_row.y - list.y).max(1.0);
+    r.app.update(UiEvent::PointerMoved {
+        x: side.x + 40.0,
+        y: list.y + list.h / 2.0,
+    });
+    r.frame();
+    r.app.update(UiEvent::Wheel {
+        dx: 0.0,
+        dy: -delta,
+        pixels: true,
+    });
+    r.frame();
+    assert!(r.app.scroll > 0.0, "the wheel moved the sidebar viewport");
+    assert_eq!(
+        r.app.selected, selected_before_scroll,
+        "wheel scrolling preserves the selected RowKey"
+    );
+    assert_eq!(
+        r.app.worktrees,
+        original_worktrees,
+        "scrolling preserves the daemon roster"
+    );
+    assert_eq!(
+        r.app.sb.detail.as_ref(),
+        Some(&detail),
+        "scrolling preserves daemon sidebar detail"
+    );
+    let projected = r
+        .app
+        .rows
+        .iter()
+        .find(|row| row.key == crate::model::RowKey::Worktree(scrolled_path.clone()));
+    assert!(matches!(
+        projected.map(|row| &row.kind),
+        Some(crate::model::RowKind::Worktree { badges, .. })
+            if badges.dirty == 7 && badges.tier == crate::sidebar_state::Tier::Blocked
+    ), "daemon detail remains projected onto the scrolled worktree row");
+
+    let scrolled_hit_map = r.app.hit_map().lock().clone();
+    let scrolled_regions = &scrolled_hit_map.zone(12).unwrap().regions;
+    let scrolled_painted = scrolled_regions
+        .iter()
+        .filter(|region| matches!(region.hit, Hit::SidebarRow(_)))
+        .count();
+    assert!(
+        scrolled_painted <= 32,
+        "scrolled row regions stay viewport/overscan bounded: {scrolled_painted}"
+    );
+    assert!(
+        scrolled_painted < r.app.rows.len(),
+        "scrolling builds only a window of rows"
+    );
+    assert!(
+        scrolled_regions
+            .iter()
+            .any(|region| region.hit == Hit::SidebarRow(scrolled_index)),
+        "the scrolled daemon row replaced the initial built window"
+    );
+
+    let (rects, _) = crate::layout::sidebar_rows(&r.app.rows, side, 1.0);
+    let row = rects[scrolled_index];
     let y = row.y - r.app.scroll + row.h / 2.0;
     let x = row.x + row.w / 2.0;
     r.app.update(UiEvent::PointerMoved { x, y });
@@ -940,7 +1033,20 @@ fn long_sidebar_virtualization_keeps_keyboard_menu_and_accessibility_reachable()
     });
     assert!(
         r.app.menu.is_some(),
-        "the virtualized tail row opens its menu"
+        "the virtualized scrolled row opens its menu"
+    );
+    assert_eq!(
+        r.app.selected.as_ref(),
+        Some(&crate::model::RowKey::Worktree(scrolled_path.clone())),
+        "right-click selects the row under the pointer"
+    );
+    assert!(
+        r.app.menu.as_ref().is_some_and(|menu| menu.items.iter().any(|item| {
+            item.label == "Copy path"
+                && item.action
+                    == crate::app::menu::MenuAction::Ui(UiAction::CopyWorktreePath)
+        })),
+        "the context menu targets the intended scrolled worktree"
     );
 }
 

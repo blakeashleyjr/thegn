@@ -52,6 +52,37 @@ being advertised. The rehearsal record MUST name artifact identity, exact
 install/launch commands, terminal/font/config diagnostics, and recovery or
 uninstall behavior.
 
+The shared packaging consumer SHALL verify the release-manifest attestation for
+the pinned repository and release workflow, bind the manifest to the requested
+tag and source commit, verify the selected target archive against the signed
+manifest, and stage the binary with its release identity and SHA-256 metadata.
+It MUST NOT expose a binary when attestation, release identity, target archive,
+archive size, or archive digest verification fails.
+
+The staged release metadata SHALL use schema version 1 and identify its context
+as `release`. Linux installer and Nix batteries launchers SHALL expose the
+installed executable path, release metadata path when available, context, and
+reinstall command through `THEGN_BATTERIES_BINARY`,
+`THEGN_BATTERIES_RELEASE_METADATA`, `THEGN_BATTERIES_CONTEXT`, and
+`THEGN_BATTERIES_REINSTALL`. Each launcher SHALL implement
+`--batteries-info`, printing a JSON descriptor with schema version, context,
+binary path, optional release metadata path, and reinstall command before it
+tries to launch the packaged binary. The command SHALL work when the binary or
+metadata is missing. Source installs SHALL persist the descriptor separately
+from the verified release metadata. A source reinstall SHALL remove stale
+release metadata and report `development`. A version 1 release record without
+`context` SHALL be interpreted as `release`; an explicitly different context
+is invalid. Source-built Nix batteries SHALL identify their context as
+`development`.
+
+#### Scenario: A packaging consumer stages only the verified target binary
+
+- **WHEN** a consumer requests a target using a pinned repository, workflow,
+  tag, and source commit
+- **THEN** it verifies the manifest attestation and signed target archive before
+  staging the binary and writing release identity and binary digest metadata
+- **AND** it leaves no staged binary when any identity or archive check fails
+
 #### Scenario: A rendered artifact is not yet supported
 
 - **WHEN** an artifact builds but has no recorded clean-host rehearsal

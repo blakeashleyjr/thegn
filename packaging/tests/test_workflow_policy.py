@@ -3711,5 +3711,11 @@ class WorkflowPolicyTests(unittest.TestCase):
                             self.assertIsNone(pattern.search(line), f"metadata interpreter: {line}")
 
 
+    def test_ci_validates_the_fly_server_recipe(self) -> None:
+        steps = read_workflow("ci.yml")["jobs"]["lint"]["steps"]
+        scripts = "\n".join(step.get("run", "") for step in steps)
+        self.assertIn("config validate", scripts)
+        self.assertIn("packaging/fly-server/fly.toml", scripts)
+
 if __name__ == "__main__":
     unittest.main()

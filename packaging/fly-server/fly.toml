@@ -1,0 +1,55 @@
+# Fly.io recipe for the host-neutral thegn server image (RT-30).
+#
+# This app intentionally declares no [[services]] or [http_service] and allocates
+# no public IP addresses. Clients reach the machine over private 6PN or a
+# tailnet, and the top-level [checks] entries probe it over 6PN.
+#
+# Required one-time provisioning (see docs/nix-packages.md):
+#   fly apps create thegn-server
+#   fly volumes create thegn_data --region iad --size 40 \
+#     --snapshot-retention 14 --app thegn-server
+#   fly secrets set SPRITES_TOKEN=... THEGN_SEAL_KEY=... --app thegn-server
+#   fly deploy --config packaging/fly-server/fly.toml \
+#     --image registry.fly.io/thegn-server:<release-tag> --app thegn-server
+#
+# The sealed-store key source is the Fly secret THEGN_SEAL_KEY, selected in
+# /data/.config/thegn/config.toml as [secrets] key_source =
+# "env:THEGN_SEAL_KEY".
+app = "thegn-server"
+primary_region = "iad"
+kill_signal = "SIGTERM"
+kill_timeout = "30s"
+
+[build]
+image = "registry.fly.io/thegn-server:replace-with-release-tag"
+
+[mounts]
+source = "thegn_data"
+destination = "/data"
+initial_size = "40gb"
+snapshot_retention = 14
+
+[[restart]]
+policy = "always"
+
+[[vm]]
+size = "shared-cpu-2x"
+memory = "4gb"
+
+[checks.health]
+type = "http"
+port = 8080
+method = "GET"
+path = "/health"
+interval = "30s"
+timeout = "5s"
+grace_period = "20s"
+
+[checks.ready]
+type = "http"
+port = 8080
+method = "GET"
+path = "/ready"
+interval = "30s"
+timeout = "5s"
+grace_period = "30s"

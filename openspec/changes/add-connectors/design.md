@@ -33,10 +33,63 @@ stdin/stdout have no remote sync path.
 
 The mux wire protocol is version 2. It uses bounded frames and per-channel
 flow control; OPEN is optimistic, with the server's reply confirming the
-accepted open. Window sizing remains the measured choice recorded by
-WS09-P0-04. Forward and copy operations use typed requests and do not expose
-arbitrary shell interpolation.
+accepted open. The initial per-channel credit window is 64 KiB (65536 bytes),
+the smallest tested window that met the echo p99 criterion in all five runs.
+Forward and copy operations use typed requests and do not expose arbitrary
+shell interpolation.
 
 ## Spike results
 
-WS09-P0-04 records the measured mux window and optimistic OPEN result here.
+WS09-P0-04 measured a minimal wire-v2-shaped mux over one `ssh -T localhost`
+exec carrying eight logical channels. The agent used a FIFO stdout writer; one
+channel flooded 16 KiB DATA frames while seven channels sent 64-byte echo
+requests. Echo channels took 400 samples each per phase, with a jittered
+5–7 ms gap, and each configuration ran five times. The control used eight SSH
+sessions through one ControlMaster, with seven `stdbuf -o0 cat` sessions and
+one `yes` session.
+
+Measurements ran on a shared cloud VM with 4 vCPUs (Intel Xeon @ 2.10 GHz),
+16 GB RAM, Ubuntu 24.04, Linux 6.18.44, and OpenSSH_9.6p1 client and sshd.
+SSH used ed25519 key login over localhost loopback; this was a release build.
+The VM's CPUs ran the benchmark, SSH, sshd, and the agent concurrently, so CPU
+contention is part of the results. WAN behavior was not measured. Values are
+advisory (B9); p50 and p99 are medians of the five per-run percentiles.
+
+| Configuration | Idle p50 | Idle p99 | Flood p50 | Flood p99 | Flood/idle p99 ratio (range) | Runs meeting <=2x | Flood throughput (range) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mux, 64 KiB | 350 us | 1374 us | 273 us | 1120 us | 0.82 (0.57–1.63) | 5/5 | 190 MB/s (155–194) |
+| Mux, 256 KiB | 355 us | 1344 us | 448 us | 1672 us | 1.24 (0.89–1.47) | 5/5 | 387 MB/s (368–390) |
+| Mux, 1024 KiB | 342 us | 1246 us | 1370 us | 3891 us | 3.31 (2.01–4.24) | 0/5 | 536 MB/s (492–551) |
+| ControlMaster, 8 SSH sessions | 320 us | 1224 us | 467 us | 4742 us | 3.92 (2.11–5.77) | 0/5 | 523 MB/s (510–556) |
+
+Both 64 and 256 KiB met the p99 bar in all five runs; 1024 KiB and the
+ControlMaster case did not. Applying the smallest-passing-window rule selects
+64 KiB. The smaller window also reduced echo p50 under flood as the window
+decreased (1370 us at 1024 KiB, 448 us at 256 KiB, and 273 us at 64 KiB),
+while its measured flood throughput was about half the 256 KiB result.
+
+Agent VmHWM after each eight-channel run was 2.65–2.72 MB at 64 KiB,
+2.82–2.94 MB at 256 KiB, and 3.39–3.46 MB at 1024 KiB. These are observed
+process high-water marks from a single busy flood channel, not a measurement
+of memory per channel. They do not establish a per-channel memory bound or
+include a direct measurement of optimistic OPEN buffering. The protocol's
+intended initial credit bound is 64 KiB per channel; the spike's unary pending
+DATA used an unbounded `channel::<Vec<u8>>()`, so these measurements do not
+verify that implementation bound for optimistic OPEN.
+
+Unary measurements used 128-byte requests and responses, 300 sequential
+requests per run, five runs, a 256 KiB window, and no flood. The table gives
+the median of the per-run p50 and p99 values:
+
+| Handler | OPEN_OK before DATA p50 / p99 | Optimistic DATA-before-OPEN_OK p50 / p99 | p50 delta |
+| --- | ---: | ---: | ---: |
+| Null handler (echo once) | 980 / 2398 us | 699 / 2567 us | -281 us (-29%) |
+| Spawn `cat` | 1923 / 3691 us | 1952 / 3514 us | +29 us |
+
+For comparison, one ControlMaster SSH session per request (spawn `cat`, 100
+requests) measured 10240 us p50 and 14644 us p99. On this loopback setup,
+skipping the OPEN_OK wait improved null-handler p50 by 281 us, while spawn
+handler p50 increased by 29 us and showed no clear improvement. The measured
+protocol benefit is avoiding the OPEN_OK wait; the latency results are
+advisory loopback measurements. A full network RTT saving for every handler
+on a WAN was not measured and is not claimed here.

@@ -46,8 +46,9 @@ const T_CLOSE: u8 = 4;
 const T_STDOUT: u8 = 5;
 const T_EXIT: u8 = 6;
 
-/// The agent's opening handshake: proves which sandbox is calling home.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The agent's opening handshake: proves which sandbox is calling home. Its
+/// `Debug` masks the token, so a logged frame never carries the credential.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     /// The per-sandbox auth token minted by the compositor at provision time.
     pub token: String,
@@ -56,9 +57,20 @@ pub struct Hello {
     pub sandbox: String,
 }
 
+impl std::fmt::Debug for Hello {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hello")
+            .field("token", &crate::redact::PLACEHOLDER)
+            .field("sandbox", &self.sandbox)
+            .finish()
+    }
+}
+
 /// What the compositor asks the agent to run on an exec stream (mirrors the
-/// transport-blind `ExecSpec` the pane machinery already consumes).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// transport-blind `ExecSpec` the pane machinery already consumes). Its `Debug`
+/// prints only the argument count and environment variable names, since
+/// credential grants travel in argv and env values.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecReq {
     /// Command + args (e.g. the login shell).
     pub argv: Vec<String>,
@@ -70,6 +82,20 @@ pub struct ExecReq {
     pub env: Vec<(String, String)>,
     /// Working directory inside the sandbox; `None` ⇒ the sandbox default.
     pub cwd: Option<String>,
+}
+
+impl std::fmt::Debug for ExecReq {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let env_keys: Vec<&str> = self.env.iter().map(|(key, _)| key.as_str()).collect();
+        f.debug_struct("ExecReq")
+            .field("argv_len", &self.argv.len())
+            .field("tty", &self.tty)
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .field("env_keys", &env_keys)
+            .field("cwd", &self.cwd)
+            .finish()
+    }
 }
 
 /// One decoded frame. Direction is by convention (see the module doc): `Hello`,
@@ -174,9 +200,15 @@ impl std::error::Error for WireError {}
 
 /// Streaming frame decoder: feed arbitrary byte chunks (split at any boundary)
 /// and drain whole [`Wire`] frames. Holds the partial trailing frame between calls.
+///
+/// Consumed frames advance a read offset instead of shifting the buffer, so
+/// draining many small frames from one large push stays linear; the consumed
+/// prefix is dropped once, on the next [`push`](Self::push).
 #[derive(Debug, Default)]
 pub struct WireDecoder {
     buf: Vec<u8>,
+    /// Start of the first unconsumed byte in `buf`.
+    start: usize,
 }
 
 impl WireDecoder {
@@ -186,25 +218,34 @@ impl WireDecoder {
 
     /// Append freshly-read bytes. Pair with [`next_frame`](Self::next_frame).
     pub fn push(&mut self, bytes: &[u8]) {
+        if self.start > 0 {
+            self.buf.drain(..self.start);
+            self.start = 0;
+        }
         self.buf.extend_from_slice(bytes);
     }
 
     /// Pop the next complete frame, or `Ok(None)` if more bytes are needed.
     pub fn next_frame(&mut self) -> Result<Option<Wire>, WireError> {
-        if self.buf.len() < 5 {
+        let pending = &self.buf[self.start..];
+        if pending.len() < 5 {
             return Ok(None);
         }
-        let tag = self.buf[0];
-        let len = u32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]) as usize;
+        let tag = pending[0];
+        let len = u32::from_be_bytes([pending[1], pending[2], pending[3], pending[4]]) as usize;
         if len > MAX_WIRE_PAYLOAD {
             return Err(WireError::PayloadTooLarge(len));
         }
         let total = 5 + len;
-        if self.buf.len() < total {
+        if pending.len() < total {
             return Ok(None);
         }
-        let payload = self.buf[5..total].to_vec();
-        self.buf.drain(..total);
+        let payload = pending[5..total].to_vec();
+        self.start += total;
+        if self.start == self.buf.len() {
+            self.buf.clear();
+            self.start = 0;
+        }
         let w = match tag {
             T_HELLO => Wire::Hello(
                 serde_json::from_slice(&payload).map_err(|_| WireError::BadPayload(T_HELLO))?,
@@ -285,6 +326,44 @@ mod tests {
     }
 
     #[test]
+    fn debug_output_never_carries_the_token_or_secret_env() {
+        let hello = Wire::Hello(Hello {
+            token: "tgi_s3cr3t".into(),
+            sandbox: "wt-abc".into(),
+        });
+        let shown = format!("{hello:?}");
+        assert!(!shown.contains("tgi_s3cr3t"), "{shown}");
+        assert!(shown.contains("wt-abc"), "{shown}");
+
+        let exec = Wire::Exec(ExecReq {
+            argv: vec![
+                "/bin/sh".into(),
+                "-lc".into(),
+                "curl -H 'Authorization: Bearer fixture-secret' https://example.invalid".into(),
+            ],
+            tty: true,
+            cols: 80,
+            rows: 24,
+            env: vec![
+                ("GITHUB_TOKEN".into(), "ghp_s3cr3t".into()),
+                (
+                    "NIX_CONFIG".into(),
+                    "access-tokens = github.com=ghp_nix_s3cr3t".into(),
+                ),
+                ("TERM".into(), "xterm".into()),
+            ],
+            cwd: Some("/work".into()),
+        });
+        let shown = format!("{exec:?}");
+        assert!(!shown.contains("ghp_s3cr3t"), "{shown}");
+        assert!(!shown.contains("ghp_nix_s3cr3t"), "{shown}");
+        assert!(!shown.contains("fixture-secret"), "{shown}");
+        assert!(!shown.contains("xterm"), "{shown}");
+        assert!(shown.contains("TERM"), "{shown}");
+        assert!(shown.contains("NIX_CONFIG"), "{shown}");
+    }
+
+    #[test]
     fn decodes_across_arbitrary_chunk_boundaries() {
         let mut bytes = encode(&Wire::Stdout(b"hello ".to_vec())).unwrap();
         bytes.extend(encode(&Wire::Exit(0)).unwrap());
@@ -315,6 +394,59 @@ mod tests {
                 Wire::Close
             ]
         );
+    }
+
+    #[test]
+    fn consuming_a_frame_does_not_shift_the_unread_bytes() {
+        // Shifting the remainder after every frame made a burst of N small
+        // frames cost O(N^2) byte moves.
+        let mut bytes = Vec::new();
+        for _ in 0..3 {
+            bytes.extend(encode(&Wire::Close).unwrap());
+        }
+        let mut d = WireDecoder::new();
+        d.push(&bytes);
+        assert_eq!(d.next_frame().unwrap(), Some(Wire::Close));
+        assert_eq!(d.buf.len(), bytes.len(), "unread bytes were moved");
+        assert_eq!(d.start, 5);
+        // The consumed prefix is released by the next push, so the buffer
+        // never holds more than the unread bytes plus one push.
+        d.push(&encode(&Wire::Exit(3)).unwrap());
+        assert_eq!(d.start, 0);
+        assert_eq!(d.buf.len(), 2 * 5 + 9);
+        assert_eq!(
+            d.drain().unwrap(),
+            vec![Wire::Close, Wire::Close, Wire::Exit(3)]
+        );
+        assert!(d.buf.is_empty() && d.start == 0);
+    }
+
+    #[test]
+    fn a_large_burst_of_small_frames_drains_every_frame() {
+        // Structural coverage of a 4 MiB burst; linear behavior comes from the
+        // offset mechanism asserted by consuming_a_frame_does_not_shift_the_unread_bytes.
+        let frame = encode(&Wire::Close).unwrap();
+        let count = (4 << 20) / frame.len();
+        let bytes = frame.repeat(count);
+        let mut d = WireDecoder::new();
+        d.push(&bytes);
+        let mut seen = 0usize;
+        while let Some(w) = d.next_frame().unwrap() {
+            assert_eq!(w, Wire::Close);
+            seen += 1;
+        }
+        assert_eq!(seen, count);
+        assert!(d.buf.is_empty() && d.start == 0);
+    }
+
+    #[test]
+    fn errors_after_partial_consumption_read_the_unread_frame() {
+        let mut bytes = encode(&Wire::Close).unwrap();
+        bytes.extend_from_slice(&[99, 0, 0, 0, 0]);
+        let mut d = WireDecoder::new();
+        d.push(&bytes);
+        assert_eq!(d.next_frame(), Ok(Some(Wire::Close)));
+        assert_eq!(d.next_frame(), Err(WireError::UnknownTag(99)));
     }
 
     #[test]

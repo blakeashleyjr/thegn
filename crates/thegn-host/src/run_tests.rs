@@ -308,36 +308,6 @@ fn forget_worker_removes_only_confirmed_local_rows_and_preserves_branches() {
 }
 
 #[test]
-fn focused_project_removal_refusal_cannot_schedule_active_project_removal() {
-    use crate::sidebar::{RowKind, SidebarRow};
-    let model = FrameModel {
-        sidebar_workspaces: vec![(
-            "terminals".into(),
-            "terminals".into(),
-            "repo".into(),
-            "/projects/terminals".into(),
-        )],
-        sidebar_rows: vec![
-            SidebarRow::base(RowKind::Workspace, 0, "terminals", "terminals"),
-            SidebarRow::base(RowKind::SectionHeading, 0, "TERMINALS", "terminals"),
-            SidebarRow::base(RowKind::EmptyHint, 1, "No terminals", "terminals"),
-        ],
-        ..Default::default()
-    };
-    for cursor in [1, 2] {
-        let sb = crate::handlers::sidebar_persist::SidebarState {
-            focused: true,
-            cursor,
-            ..Default::default()
-        };
-        assert!(matches!(
-            focused_sidebar_project_removal(&sb, &model),
-            Some(Err(()))
-        ));
-    }
-}
-
-#[test]
 fn rollback_confirmation_requires_the_bound_visible_worktree() {
     let worktree_a = std::path::Path::new("/worktrees/a");
     let worktree_b = std::path::Path::new("/worktrees/b");
@@ -1079,6 +1049,23 @@ fn a_yank_is_remembered_by_the_client_prefs_but_the_clipboard_register_is_not() 
     // volatile clipboard register never persists.
     assert_eq!(saved.get(thegn_core::registers::DEFAULT), Some("clip"));
     assert_eq!(saved.get(thegn_core::registers::CLIPBOARD), None);
+    crate::client_prefs::reset_for_test();
+}
+
+#[test]
+fn a_nonpersisted_yank_moves_the_payload_into_the_default_register() {
+    crate::client_prefs::reset_for_test();
+    let mut registers = thegn_core::registers::Registers::new();
+    let payload = String::from("a nonempty yank payload");
+    let original = payload.as_ptr();
+
+    store_yank(&mut registers, thegn_core::registers::DEFAULT, payload, false);
+
+    let stored = registers
+        .get(thegn_core::registers::DEFAULT)
+        .expect("default register holds the yank");
+    assert_eq!(stored.as_ptr(), original);
+    assert!(crate::client_prefs::snapshot().registers.pairs().is_empty());
     crate::client_prefs::reset_for_test();
 }
 
@@ -5622,31 +5609,6 @@ fn cold_request_changes_nothing_until_apply() {
     assert_eq!(session.worktrees, original_worktrees);
     assert!(!need_relayout);
     assert!(!clear_on_next_frame);
-}
-
-/// Removing the last project must leave thegn on the splash, not quit; only
-/// closing the last worktree of a still-present project quits.
-#[test]
-fn removing_the_last_project_does_not_quit() {
-    use crate::workspace_switch_prep::{AfterSwitch, PendingSwitch, SwitchRequestSpec};
-    let idle = PendingSwitch::default();
-    let mut loading = PendingSwitch::default();
-    loading.begin(SwitchRequestSpec {
-        target: "/r/next".into(),
-        group: None,
-        after: AfterSwitch::default(),
-    });
-    // Project removed (id cleared): splash, with or without a landing switch.
-    let removed = crate::session::Session::default();
-    assert!(!super::session_closed_last_worktree(&removed, &idle));
-    assert!(!super::session_closed_last_worktree(&removed, &loading));
-    // Last worktree closed inside a live project: quit.
-    let closed = crate::session::Session {
-        id: "/r/app".into(),
-        ..Default::default()
-    };
-    assert!(super::session_closed_last_worktree(&closed, &idle));
-    assert!(!super::session_closed_last_worktree(&closed, &loading));
 }
 
 #[test]

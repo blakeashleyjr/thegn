@@ -333,13 +333,28 @@ pub fn repo_overlay_mount_warnings(body: &str, format: OverlayFormat) -> Vec<Str
 /// using the tolerant repo-overlay loader, while validation callers get all syntax,
 /// unknown-key, enum, and type diagnostics without format-specific branches.
 pub fn validate_repo_overlay(body: &str, format: OverlayFormat) -> Vec<RepoOverlayDiagnostic> {
+    if let Err(failure) = parse_repo_config_located(body, format)
+        && failure.kind == "syntax error"
+    {
+        return vec![RepoOverlayDiagnostic {
+            format,
+            path: String::new(),
+            message: failure.to_string(),
+        }];
+    }
     let value = match parse_overlay_value(body, format) {
         Ok(value) => value,
-        Err(error) => {
+        Err(_) => {
+            // `parse_repo_config_located` already caught syntax errors above;
+            // keep this fallback value-free and located too.
+            let failure = RepoParseFailure {
+                position: overlay_syntax_position(body, format),
+                kind: "syntax error",
+            };
             return vec![RepoOverlayDiagnostic {
                 format,
                 path: String::new(),
-                message: format!("syntax error: {error}"),
+                message: failure.to_string(),
             }];
         }
     };
@@ -353,28 +368,46 @@ pub fn validate_repo_overlay(body: &str, format: OverlayFormat) -> Vec<RepoOverl
                 message: diagnostic.message,
             })
             .collect();
-    if let Ok(overlay) = parse_repo_config(body, format)
-        && let Some(dnd) = overlay.notifications.dnd
-    {
+    if let Ok(overlay) = parse_repo_config(body, format) {
         diagnostics.extend(
-            crate::config_validate::invalid_dnd_window_warnings(
-                "notifications.dnd.windows",
-                &dnd.windows,
-            )
-            .into_iter()
-            .map(|message| {
-                let (path, message) = message
-                    .split_once(" = ")
-                    .map_or((String::new(), message.clone()), |(path, detail)| {
-                        (path.to_string(), detail.to_string())
-                    });
-                RepoOverlayDiagnostic {
-                    format,
-                    path,
-                    message,
-                }
-            }),
+            overlay
+                .notifications
+                .validate_rules("notifications.rules")
+                .into_iter()
+                .map(|message| {
+                    let (path, message) = message
+                        .split_once(" = ")
+                        .map_or((String::new(), message.clone()), |(path, detail)| {
+                            (path.to_string(), detail.to_string())
+                        });
+                    RepoOverlayDiagnostic {
+                        format,
+                        path,
+                        message,
+                    }
+                }),
         );
+        if let Some(dnd) = overlay.notifications.dnd {
+            diagnostics.extend(
+                crate::config_validate::invalid_dnd_window_warnings(
+                    "notifications.dnd.windows",
+                    &dnd.windows,
+                )
+                .into_iter()
+                .map(|message| {
+                    let (path, message) = message
+                        .split_once(" = ")
+                        .map_or((String::new(), message.clone()), |(path, detail)| {
+                            (path.to_string(), detail.to_string())
+                        });
+                    RepoOverlayDiagnostic {
+                        format,
+                        path,
+                        message,
+                    }
+                }),
+            );
+        }
     }
     diagnostics
 }
@@ -529,11 +562,11 @@ pub fn repo_overlay_parse_error(repo_root: &Path) -> Option<RepoOverlayParseErro
         });
     }
     let candidate = discovery.selected()?;
-    parse_repo_config(&candidate.body, candidate.format)
+    parse_repo_config_located(&candidate.body, candidate.format)
         .err()
-        .map(|error| RepoOverlayParseError {
+        .map(|failure| RepoOverlayParseError {
             path: candidate.path.clone(),
-            error,
+            error: failure.to_string(),
             selected_env: lenient_env_selector(&candidate.body, candidate.format),
         })
 }
@@ -548,13 +581,141 @@ fn overlay_precedence(path: &Path) -> usize {
     }
 }
 
-/// Best-effort extraction of a top-level `env = "VALUE"` or `env: VALUE`
-/// selector from malformed overlay text.
+/// Consume a JSON string token after its opening quote and return the raw
+/// quoted substring, or `None` when the token is unterminated.
+fn json_string_token(chars: &mut std::str::Chars<'_>) -> Option<String> {
+    let mut raw = String::from("\"");
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                raw.push('"');
+                return Some(raw);
+            }
+            '\\' => {
+                raw.push('\\');
+                raw.push(chars.next()?);
+            }
+            _ => raw.push(c),
+        }
+    }
+    None
+}
+
+/// Best-effort extraction of a top-level `"env": "VALUE"` selector from
+/// malformed JSON overlay text: the first string member named `env` of the
+/// root object. Members of nested objects and arrays are not the selector.
+fn lenient_json_env_selector(text: &str) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Start,
+        Key,
+        Colon,
+        Value,
+        AfterValue,
+        Closed,
+    }
+
+    let mut state = State::Start;
+    let mut depth = 0usize;
+    // Whether the root member whose value is being read is named `env`.
+    let mut key_is_env = false;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if state == State::Closed {
+            break;
+        }
+        if depth > 1 {
+            match c {
+                '"' => {
+                    if json_string_token(&mut chars).is_none() {
+                        return String::new();
+                    }
+                }
+                '{' | '[' => depth += 1,
+                '}' | ']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 1 {
+                        state = State::AfterValue;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match state {
+            State::Start => {
+                if !c.is_whitespace() {
+                    if c != '{' {
+                        return String::new();
+                    }
+                    depth = 1;
+                    state = State::Key;
+                }
+            }
+            State::Key => match c {
+                c if c.is_whitespace() || c == ',' => {}
+                '}' => state = State::Closed,
+                '"' => {
+                    let Some(raw) = json_string_token(&mut chars) else {
+                        return String::new();
+                    };
+                    let decoded: String = serde_json::from_str(&raw).unwrap_or_default();
+                    key_is_env = decoded == "env";
+                    state = State::Colon;
+                }
+                _ => {}
+            },
+            State::Colon => match c {
+                c if c.is_whitespace() => {}
+                ':' => state = State::Value,
+                _ => {}
+            },
+            State::Value => match c {
+                c if c.is_whitespace() => {}
+                '"' => {
+                    let Some(raw) = json_string_token(&mut chars) else {
+                        return String::new();
+                    };
+                    let decoded: String = serde_json::from_str(&raw).unwrap_or_default();
+                    if key_is_env {
+                        let value = decoded.trim();
+                        if !value.is_empty() {
+                            return value.to_string();
+                        }
+                    }
+                    key_is_env = false;
+                    state = State::AfterValue;
+                }
+                '{' | '[' => depth += 1,
+                '}' => state = State::Closed,
+                _ => state = State::AfterValue,
+            },
+            State::AfterValue => match c {
+                c if c.is_whitespace() => {}
+                ',' => {
+                    key_is_env = false;
+                    state = State::Key;
+                }
+                '}' => state = State::Closed,
+                _ => {}
+            },
+            State::Closed => {}
+        }
+    }
+    String::new()
+}
+
+/// Best-effort extraction of a top-level `env = "VALUE"`, `env: VALUE` or
+/// JSON `"env": "VALUE"` selector from malformed overlay text.
 ///
 /// Only top-level keys count: a TOML `env =` after the first `[table]`
-/// header, or a YAML `env:` more indented than the document's root mapping,
-/// belongs to a nested table. A trailing `# comment` is not part of the value.
+/// header, a YAML `env:` more indented than the document's root mapping, or a
+/// JSON `"env"` member of a nested object belongs to a nested table. A
+/// trailing `# comment` is not part of the value.
 pub(crate) fn lenient_env_selector(text: &str, format: OverlayFormat) -> String {
+    if format == OverlayFormat::Json {
+        return lenient_json_env_selector(text);
+    }
     let mut in_toml_table = false;
     let yaml_root_indent = (format == OverlayFormat::Yaml)
         .then(|| {
@@ -658,8 +819,41 @@ mod tests {
             assert_eq!(errors.len(), 1, "{format}: {errors:?}");
             assert_eq!(errors[0].format, format);
             assert!(errors[0].path.is_empty());
-            assert!(errors[0].message.starts_with("syntax error:"));
+            assert!(errors[0].message.starts_with("syntax error"));
         }
+    }
+
+    #[test]
+    fn validation_does_not_echo_malformed_overlay_source_text() {
+        let body = "env = \"sprites\"\ntoken = \"OVERLAY_SENTINEL\" trailing\n";
+        let errors = validate_repo_overlay(body, OverlayFormat::Toml);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].path.is_empty());
+        assert!(
+            errors[0].message.contains("syntax error at line 2, column"),
+            "{errors:?}"
+        );
+        assert!(!errors[0].to_string().contains("OVERLAY_SENTINEL"), "{errors:?}");
+    }
+
+    #[test]
+    fn public_parse_error_does_not_echo_malformed_overlay_source_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".thegn.toml");
+        std::fs::write(
+            &path,
+            "env = \"sprites\"\ntoken = \"OVERLAY_SENTINEL\" trailing\n",
+        )
+        .unwrap();
+
+        let error = repo_overlay_parse_error(dir.path()).unwrap();
+        assert_eq!(error.path, path);
+        assert_eq!(error.selected_env, "sprites");
+        assert!(
+            error.error.contains("syntax error at line 2, column"),
+            "{error:?}"
+        );
+        assert!(!error.error.contains("OVERLAY_SENTINEL"), "{error:?}");
     }
 
     #[test]
@@ -1124,6 +1318,74 @@ mod tests {
     }
 
     #[test]
+    fn lenient_env_selector_recovers_a_top_level_json_env() {
+        for (body, expected) in [
+            (r#"{"env":"sprites","sandbox":}"#, "sprites"),
+            (
+                "{\n  \"sandbox\": {\"env\": \"nested\"},\n  \"env\" : \"bigbox\",\n",
+                "bigbox",
+            ),
+            // Nested members, array elements and string values are not the selector.
+            (r#"{"sandbox":{"env":"nested"},"hooks":}"#, ""),
+            (r#"[{"env":"nested"}"#, ""),
+            (r#" ["env":"sprites"] "#, ""),
+            (r#"{"devcontainer":"env","x":"y" "#, ""),
+            (r#"{"devcontainer":"env": "sprites"}"#, ""),
+            (r#"{"env":{"sprites":{}},"sandbox":}"#, ""),
+            (r#"{"env":"unterminated"#, ""),
+        ] {
+            assert_eq!(
+                lenient_env_selector(body, OverlayFormat::Json),
+                expected,
+                "{body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_overlay_parse_error_recovers_the_env_of_a_malformed_json_overlay() {
+        // A malformed `.thegn.json` used to report an empty `selected_env`, so
+        // the host never halted on the dropped non-local env selection.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".thegn.json"),
+            r#"{"env": "sprites", "sandbox": }"#,
+        )
+        .unwrap();
+        let error = repo_overlay_parse_error(dir.path()).expect("a malformed overlay");
+        assert_eq!(error.selected_env, "sprites");
+    }
+
+    #[test]
+    fn repo_overlay_parse_error_recovers_escaped_json_env_selectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".thegn.json");
+        for body in [
+            r#"{"\u0065nv":"sprites","sandbox":}"#,
+            r#"{"env":"spr\u0069tes","sandbox":}"#,
+        ] {
+            std::fs::write(&path, body).unwrap();
+            let error = repo_overlay_parse_error(dir.path()).expect("a malformed overlay");
+            assert_eq!(error.selected_env, "sprites", "{body:?}");
+        }
+    }
+
+    #[test]
+    fn repo_overlay_parse_error_keeps_a_schema_error_value_free() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".thegn.json"),
+            r#"{"env":"sprites","sandbox":"SECRET_SENTINEL"}"#,
+        )
+        .unwrap();
+        let error = repo_overlay_parse_error(dir.path()).expect("a schema-invalid overlay");
+        assert_eq!(error.selected_env, "sprites");
+        assert!(error.error.contains("schema error"), "{}", error.error);
+        assert!(error.error.contains("line 1, column"), "{}", error.error);
+        assert!(!error.error.contains("SECRET_SENTINEL"), "{}", error.error);
+    }
+
+    #[test]
     fn repo_overlay_parse_error_recovers_indented_yaml_and_triple_quoted_toml_env() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -1215,5 +1477,33 @@ mod tests {
                     .all(|warning| !warning.contains("/data:/data:ro"))
             );
         }
+    }
+
+    #[test]
+    fn repo_overlay_rule_priority_typos_are_reported() {
+        let diagnostics = validate_repo_overlay(
+            r#"[[notifications.rules]]
+min_priority = "allert"
+drop = true
+[[notifications.rules]]
+set_priority = "urgent"
+"#,
+            OverlayFormat::Toml,
+        );
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.path == "notifications.rules[0].min_priority"
+                    && diagnostic.message.contains("\"allert\"")
+            }),
+            "{diagnostics:?}"
+        );
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.path == "notifications.rules[1].set_priority"
+                    && diagnostic.message.contains("\"urgent\"")
+            }),
+            "{diagnostics:?}"
+        );
     }
 }

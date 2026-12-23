@@ -453,6 +453,8 @@ pub struct BisectState {
 /// Malformed terms, object ids, or ref rows are errors; no partial state is
 /// returned. Non-empty `refs_out` must end with `\n`; otherwise it is
 /// rejected as truncated.
+/// `refs_out` is held to the same whole-output and per-field byte caps as
+/// every other parser here.
 ///
 /// Under refs/bisect the ref names are `<bad-term>`, `<good-term>-<sha>` and
 /// `skip-<sha>` (skip is always "skip", even with custom terms). Depending on
@@ -463,6 +465,23 @@ pub fn parse_bisect(
     terms: Option<&str>,
     head: &str,
 ) -> anyhow::Result<BisectState> {
+    parse_bisect_with_limits(
+        refs_out,
+        terms,
+        head,
+        MAX_GIT_OUTPUT_BYTES,
+        MAX_GIT_FIELD_BYTES,
+    )
+}
+
+fn parse_bisect_with_limits(
+    refs_out: &str,
+    terms: Option<&str>,
+    head: &str,
+    max_output: usize,
+    max_field: usize,
+) -> anyhow::Result<BisectState> {
+    check_limits(refs_out, max_output, max_field, true)?;
     // BISECT_TERMS is two lines: the bad term first, the good term second
     // (write_terms() in git's bisect.c writes them in that order).
     let (bad_term, good_term) = if let Some(terms) = terms {
@@ -2124,6 +2143,31 @@ mod tests {
         let mid = tag_row(1).replace("rel/\u{e9}-1", &"x".repeat(200));
         let input = format!("{}{}{}", rows[0], mid, rows[2]);
         assert_field_over_cap(&input, parse_tags_with_limits);
+    }
+
+    #[test]
+    fn caps_bisect_exact_and_over() {
+        let head = "f".repeat(40);
+        let parse = |input: &str, max_output: usize, max_field: usize| {
+            parse_bisect_with_limits(input, None, &head, max_output, max_field)
+                .map(|state| state.good)
+        };
+        let many = bisect_row_list(3).concat();
+        assert_caps_edges(&many, true, parse);
+        let one = bisect_row_list(1).concat();
+        assert_caps_edges(&one, true, parse);
+    }
+
+    #[test]
+    fn caps_bisect_field_over_the_real_cap_fails_whole_parse() {
+        // `refs/bisect` output comes back through the write runner, so the
+        // parser itself must bound it like every other ref parser does.
+        let head = "f".repeat(40);
+        let sha = "a".repeat(40);
+        let long = "x".repeat(MAX_GIT_FIELD_BYTES);
+        let refs = format!("bisect/skip-{long}{US}{sha}\n");
+        let error = parse_bisect(&refs, None, &head).unwrap_err().to_string();
+        assert!(error.contains("per-field cap"), "{error}");
     }
 
     #[test]

@@ -817,9 +817,21 @@ fn open_cast_writer(
     stamp: i64,
 ) -> io::Result<CastWriter<BufWriter<std::fs::File>>> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    crate::platform::restrict_dir_owner_only(dir);
-    let file = crate::platform::create_private_file(path)?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "recording path has no file name",
+            )
+        })?;
+    // Establish owner-only permissions on the directory before any terminal
+    // content is published, then create the cast exclusively through the
+    // retained directory handle so a replaced path cannot redirect the write.
+    thegn_core::fsperm::ensure_private_dir(dir)?;
+    let directory = thegn_core::fsperm::open_private_dir(dir)?;
+    let file = directory.create_owner_only_exclusive(name)?;
     let mut header = Header::new(cols, rows);
     header.timestamp = Some(stamp / 1000);
     header.term = Some("thegn".to_string());
@@ -1123,6 +1135,69 @@ mod tests {
             },
             ..Config::default()
         }
+    }
+
+    #[test]
+    fn recordings_tighten_a_shared_directory_and_create_private_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("casts");
+        std::fs::create_dir(&dir).unwrap();
+        match thegn_core::fsperm::set_mode_for_test(&dir, 0o777) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {}
+            Err(error) => panic!("fixture mode: {error}"),
+        }
+        let mut cfg = Config::default();
+        cfg.recording.dir = dir.to_string_lossy().into_owned();
+        let mut rec = Recorder::start("sess-shared", 80, 24, &cfg).expect("start");
+        rec.feed(b"secret-token");
+        let fin = rec.finish();
+        assert!(fin.truncated.is_none());
+        if let Some(mode) = thegn_core::fsperm::mode_bits(&dir).unwrap() {
+            assert_eq!(mode, 0o700, "recordings directory must be owner-only");
+        }
+        if let Some(mode) = thegn_core::fsperm::mode_bits(&fin.path).unwrap() {
+            assert_eq!(mode, 0o600, "cast file must be owner-only");
+        }
+    }
+
+    #[test]
+    fn hostile_recording_directory_link_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let victim = tmp.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        match thegn_core::fsperm::set_mode_for_test(&victim, 0o755) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {}
+            Err(error) => panic!("fixture mode: {error}"),
+        }
+        let link = tmp.path().join("casts");
+        if let Err(error) = thegn_core::fsperm::create_symlink(&victim, &link, true) {
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) {
+                return;
+            }
+            panic!("fixture symlink: {error}");
+        }
+        let mut cfg = Config::default();
+        cfg.recording.dir = link.to_string_lossy().into_owned();
+        let mut rec = Recorder::start("sess-link", 80, 24, &cfg).expect("worker starts");
+        rec.feed(b"secret-token");
+        let fin = rec.finish();
+        assert!(
+            fin.truncated.is_some(),
+            "recording through a directory symlink must fail"
+        );
+        if let Some(mode) = thegn_core::fsperm::mode_bits(&victim).unwrap() {
+            assert_eq!(mode, 0o755, "symlink target permissions must not change");
+        }
+        assert_eq!(
+            std::fs::read_dir(&victim).unwrap().count(),
+            0,
+            "no cast may be written through the symlink"
+        );
     }
 
     #[test]

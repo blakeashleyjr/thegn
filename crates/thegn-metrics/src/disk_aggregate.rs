@@ -32,6 +32,28 @@ pub(crate) fn sum_physical(buf: &[u8], names: &[String]) -> (u64, u64) {
 }
 
 #[cfg(target_os = "linux")]
+fn diskstats_index<'a, P>(
+    buf: &'a [u8],
+    mut parse: P,
+) -> std::collections::BTreeMap<&'a [u8], (u64, u64)>
+where
+    P: FnMut(&'a [u8]) -> Option<(&'a [u8], u64, u64)>,
+{
+    let mut index = std::collections::BTreeMap::new();
+    for line in buf.split(|byte| *byte == b'\n') {
+        if let Some((name, sectors_read, sectors_written)) = parse(line) {
+            index.entry(name).or_insert_with(|| {
+                (
+                    sectors_read.saturating_mul(512),
+                    sectors_written.saturating_mul(512),
+                )
+            });
+        }
+    }
+    index
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) use crate::collect::linux::disk_topology::physical_disks;
 
 #[cfg(any(target_os = "linux", test))]
@@ -208,6 +230,7 @@ impl DiskAggregate {
         if slow && Self::read_file(&mut self.mountinfo, &mut self.mount_buf) {
             let text = String::from_utf8_lossy(&self.mount_buf);
             let groups = probe_mount_groups(group_mounts(parse_mountinfo(&text)), &mut self.probe);
+            let diskstats = diskstats_index(&self.disk_buf, parse_diskstats_line);
             let mut disks = Vec::with_capacity(groups.len());
             let mut seen_volume_keys = std::collections::BTreeSet::new();
             let mut seen_device_names = std::collections::BTreeSet::new();
@@ -226,13 +249,9 @@ impl DiskAggregate {
                     self.volume_devices.insert(cache_key, (block.clone(), kind));
                     (block, kind)
                 };
-                let block_io = block.as_ref().and_then(|name| {
-                    self.disk_buf.split(|b| *b == b'\n').find_map(|line| {
-                        parse_diskstats_line(line)
-                            .filter(|(disk, _, _)| *disk == name.as_bytes())
-                            .map(|(_, r, w)| (r.saturating_mul(512), w.saturating_mul(512)))
-                    })
-                });
+                let block_io = block
+                    .as_ref()
+                    .and_then(|name| diskstats.get(name.as_bytes()).copied());
                 let io_rate = block
                     .as_ref()
                     .and_then(|name| {
@@ -313,6 +332,24 @@ mod tests {
             sum_physical(stats, &physical_disks(root.path())),
             (40 * 512, 60 * 512)
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn diskstats_index_parses_each_row_once_and_keeps_first_valid_row() {
+        let stats: &[u8] = b"8 0 sda 1 0 10 0 1 0 20 0 0 0 0\n\
+                            bad line\n\
+                            8 0 sda 1 0 99 0 1 0 99 0 0 0 0\n\
+                            259 0 nvme0n1 1 0 3 0 1 0 4 0 0 0 0\n";
+        let mut parses = 0;
+        let index = diskstats_index(stats, |line| {
+            parses += 1;
+            parse_diskstats_line(line)
+        });
+        assert_eq!(parses, stats.split(|byte| *byte == b'\n').count());
+        assert_eq!(index.len(), 2);
+        assert_eq!(index.get(&b"sda"[..]), Some(&(10 * 512, 20 * 512)));
+        assert_eq!(index.get(&b"nvme0n1"[..]), Some(&(3 * 512, 4 * 512)));
     }
 
     #[test]

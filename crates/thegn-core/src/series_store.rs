@@ -387,7 +387,16 @@ impl SeriesStore {
         if selected && s.class == Class::C {
             let mut promoted = Series::new(key, Class::B);
             promoted.last_push_ms = s.last_push_ms;
-            promoted.first_push_ms = s.first_push_ms;
+            // Only the C ring's last `C_LEN` seconds survive promotion, so the
+            // promoted history begins there. Carrying an older first push
+            // would make `covered_secs` and `read` claim up to an hour of
+            // history that is nothing but NaN filler.
+            promoted.first_push_ms = match s.open_second {
+                Some(end_second) => s
+                    .first_push_ms
+                    .max(end_second.saturating_sub((C_LEN - 1) as u64) * T0_MS),
+                None => s.first_push_ms,
+            };
             promoted.revision = s.revision;
             promoted.open_second = s.open_second;
             promoted.open_value = s.open_value;
@@ -825,6 +834,34 @@ mod tests {
                 assert_eq!(row.max, expected_max);
             }
         }
+    }
+
+    /// Regression: promotion copied the C series' first push verbatim, so a
+    /// C series that had lived 1000s reported 1000s of coverage once promoted
+    /// even though only its last `C_LEN` seconds were carried over, and T0/T1
+    /// reads padded the front with hundreds of NaN rows for lost history.
+    #[test]
+    fn promotion_covers_only_the_carried_over_history() {
+        let mut store = SeriesStore::new();
+        let id = store.intern(key(12), Class::C).unwrap();
+        for second in 0..1_000_u64 {
+            assert!(store.push(id, second * 1_000, second as f32));
+        }
+        assert_eq!(store.covered_secs(id, 999_000), Some(C_LEN as u32));
+        let id = store.select(key(12), true).unwrap();
+        assert_eq!(
+            store.covered_secs(id, 999_000),
+            Some(C_LEN as u32),
+            "promotion must not invent history the C ring never kept"
+        );
+        let mut out = SeriesBuf::default();
+        assert!(store.read(id, Tier::T0, 0, 999_000, &mut out));
+        assert_eq!(out.rows.len(), C_LEN);
+        assert_eq!(out.rows.first().map(|row| row.mean), Some(880.0));
+        assert!(out.rows.iter().all(|row| row.mean.is_finite()));
+        assert!(store.read(id, Tier::T1, 0, 999_000, &mut out));
+        assert_eq!(out.rows.first().map(|row| row.at_ms), Some(880_000));
+        assert!(out.rows.iter().all(|row| row.mean.is_finite()));
     }
 
     #[test]

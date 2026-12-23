@@ -65,7 +65,7 @@ impl FeatureRef {
 }
 
 /// Parse an OCI feature ref into (registry, repository, tag). A ref whose first
-/// path segment has no `.`/`:` (i.e. no registry host) defaults to `ghcr.io`.
+/// path segment has no `.`/`:` and is not `localhost` defaults to `ghcr.io`.
 pub fn parse_ref(id: &str) -> FeatureRef {
     // Strip a `@sha256:…` digest if present (pin by digest → treat as the tag).
     let (body, digest) = match id.split_once('@') {
@@ -76,7 +76,7 @@ pub fn parse_ref(id: &str) -> FeatureRef {
     let has_registry = first_slash
         .map(|i| {
             let head = &body[..i];
-            head.contains('.') || head.contains(':')
+            head.contains('.') || head.contains(':') || head == "localhost"
         })
         .unwrap_or(false);
     let (registry, rest) = if has_registry {
@@ -182,7 +182,13 @@ pub fn option_env_name(opt: &str) -> String {
 /// `_REMOTE_USER`/`_CONTAINER_USER` (features personalize for it).
 pub fn install_script(f: &Feature, remote_user: &str) -> String {
     let r = parse_ref(&f.id);
-    let ref_full = format!("{}/{}:{}", r.registry, r.repository, r.tag);
+    // A digest pin is stored in `tag` as `sha256:…`; OCI references select a
+    // digest with `@`, not `:` (a tag cannot contain a colon).
+    let ref_full = if r.tag.contains(':') {
+        format!("{}/{}@{}", r.registry, r.repository, r.tag)
+    } else {
+        format!("{}/{}:{}", r.registry, r.repository, r.tag)
+    };
 
     // Header defines the shell vars + option/standard env; the fixed body (a
     // plain string, so its literal `{}` regex braces need no escaping) reads
@@ -316,10 +322,29 @@ mod tests {
     }
 
     #[test]
+    fn parse_ref_treats_bare_localhost_as_registry() {
+        let r = parse_ref("localhost/team/feat:2");
+        assert_eq!(r.registry, "localhost");
+        assert_eq!(r.repository, "team/feat");
+        assert_eq!(r.tag, "2");
+    }
+
+    #[test]
     fn parse_ref_digest_pin() {
         let r = parse_ref("ghcr.io/x/y@sha256:abc");
         assert_eq!(r.repository, "x/y");
         assert_eq!(r.tag, "sha256:abc");
+    }
+
+    #[test]
+    fn install_script_keeps_digest_selector_for_pinned_feature() {
+        let f = Feature {
+            id: "ghcr.io/x/y@sha256:abc".into(),
+            options: BTreeMap::new(),
+        };
+        let script = install_script(&f, "root");
+        assert!(script.contains("_tg_ref=ghcr.io/x/y@sha256:abc"), "{script}");
+        assert!(!script.contains("_tg_ref=ghcr.io/x/y:sha256:abc"), "{script}");
     }
 
     #[test]

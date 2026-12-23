@@ -109,7 +109,10 @@ fn header_rows_reserving(
             branch_l.push(seg(tok(Hue::Green), format!(" ⇡{ahead}")));
         }
         if behind > 0 {
-            branch_l.push(seg(tok(Hue::Red), format!("⇣{behind}")));
+            // `⇡N⇣M` reads as one chip; a lone `⇣M` still needs the gap the
+            // `⇡` segment would have carried, or it glues onto the branch.
+            let gap = if ahead > 0 { "" } else { " " };
+            branch_l.push(seg(tok(Hue::Red), format!("{gap}⇣{behind}")));
         }
     }
     if stale {
@@ -367,6 +370,34 @@ fn header_with_flow_chips(
         *r = new_r;
     }
     header
+}
+
+/// Clip `s` to at most `max` display cells keeping its TAIL behind a leading
+/// `…` (the mirror of `clip_end`), for input fields whose newest text is at
+/// the end. Empty when `max` cannot fit the ellipsis plus a glyph.
+fn clip_start(s: &str, max: usize) -> String {
+    // Measure what `seg()` will paint: sanitizing can widen zero-width text.
+    let s = crate::chrome_text::chrome_safe_text(s);
+    if crate::seg::cells(&s) <= max {
+        return s.into_owned();
+    }
+    if max < 2 {
+        return String::new();
+    }
+    // One linear walk from the end over whole grapheme clusters, so a
+    // discarded glyph never leaves its combining marks on the ellipsis.
+    let clusters: Vec<&str> = finl_unicode::grapheme_clusters::Graphemes::new(&s).collect();
+    let mut used = 0usize;
+    let mut start = clusters.len();
+    while start > 0 {
+        let w = crate::seg::cells(clusters[start - 1]);
+        if used + w > max - 1 {
+            break;
+        }
+        used += w;
+        start -= 1;
+    }
+    format!("…{}", clusters[start..].concat())
 }
 
 /// Indent a content line by 2 cells (tight section-content inset).
@@ -727,14 +758,35 @@ pub fn build_panel(
             left.push(seg(Tok::Slot(S::Ghost), "seat"));
         }
         let right = if section == crate::panel::Section::Help {
+            // A Split row lets its right side win, so an unbounded query
+            // pushed the section label off the row and `cut` dropped the
+            // typed tail and the `_` cursor. Fit the field beside the label
+            // (one gap + the trailing pad) and keep the query's tail.
+            let field = cols.saturating_sub(crate::seg::seg_width(&left) + 2);
             let (text, tok) = if ui.help.searching {
-                (format!("/ {}_", ui.help.query), Tok::Slot(S::Accent))
+                let text = if field >= 3 {
+                    format!("/ {}_", clip_start(&ui.help.query, field - 3))
+                } else if field >= 1 {
+                    "_".to_string()
+                } else {
+                    String::new()
+                };
+                (text, Tok::Slot(S::Accent))
             } else if ui.help.query.is_empty() {
-                ("/ Search help".to_string(), Tok::Slot(S::Ghost))
+                (clip_end("/ Search help", field), Tok::Slot(S::Ghost))
             } else {
-                (format!("/ {}", ui.help.query), Tok::Slot(S::Text))
+                let text = if field >= 2 {
+                    format!("/ {}", clip_start(&ui.help.query, field - 2))
+                } else {
+                    String::new()
+                };
+                (text, Tok::Slot(S::Text))
             };
-            vec![seg(tok, text), sp(1)]
+            if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![seg(tok, text), sp(1)]
+            }
         } else if out.len() < rows {
             let mut r = sections::summary(section, model);
             r.push(sp(1));
@@ -781,8 +833,12 @@ pub fn build_panel(
                 cursor_source.is_some_and(|cursor| r.hit == Some(PanelHit::Row(ui.open, cursor)))
             });
             let (start, shown, window_above) = cursor_window(cursor_pos, shown);
-            let above = window_above || start > 0;
             let below = content_raw.len().saturating_sub(start + shown);
+            // A one-row window scrolled past the head has no row of its own
+            // for the indicator; it may only take the slot reserved for
+            // "+N more" when nothing is hidden below. Otherwise the body
+            // outgrew its grant and pushed the sections beneath off the panel.
+            let above = window_above || (start > 0 && more.is_some() && below == 0);
             if above {
                 let indicator = PanelRow::plain(Line::segs(vec![
                     sp(4),
@@ -2561,5 +2617,144 @@ mod tests {
             "{rendered}"
         );
         assert!(frame.rows.len() <= 7, "{rendered}");
+    }
+
+    #[test]
+    fn scrolled_narrow_accordion_window_keeps_the_sections_below() {
+        let paths: Vec<String> = ["a.rs", "b.rs", "c.rs", "d.rs"]
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        let model = model_with(PanelData {
+            file_tree: crate::panel::build_file_tree(&paths),
+            ..Default::default()
+        });
+        // 8 rows grant the open body one row, 9 rows grant two (one of which
+        // is reserved for "+N more"); a cursor below the head scrolls both.
+        for (rows, cursor) in [(8, 2), (8, 3), (9, 1), (9, 2)] {
+            let ui = PanelUi {
+                width: crate::layout::PanelWidth::Normal,
+                tab: crate::panel::PanelTab::Git,
+                open: Section::Files,
+                cursor,
+                row_mode: true,
+                order: vec![Section::Files, Section::Changes],
+                ..Default::default()
+            };
+            let frame = build_panel(&model, &ui, 44, rows, true);
+            let rendered = frame
+                .rows
+                .iter()
+                .map(|row| text_of(&row.line))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                frame
+                    .rows
+                    .iter()
+                    .any(|r| r.hit == Some(PanelHit::Row(Section::Files, cursor))),
+                "rows={rows} cursor={cursor}:\n{rendered}"
+            );
+            assert!(
+                frame
+                    .rows
+                    .iter()
+                    .any(|r| r.hit == Some(PanelHit::OpenSection(Section::Changes))),
+                "the section below the open body was pushed off the panel \
+                 (rows={rows} cursor={cursor}):\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn behind_only_divergence_is_separated_from_the_branch_name() {
+        let panel = crate::panel::PanelData {
+            branch: "main".into(),
+            ahead_behind: Some((0, 3)),
+            ..Default::default()
+        };
+        let (t, _) = branch_row(panel, 80);
+        assert!(t.contains("main ⇣3"), "{t}");
+        assert!(!t.contains("main⇣3"), "{t}");
+    }
+
+    #[test]
+    fn long_help_query_keeps_its_typed_tail_and_the_section_label() {
+        let model = FrameModel::default();
+        let query = format!("{}tail", "x".repeat(80));
+        for searching in [true, false] {
+            let ui = PanelUi {
+                open: crate::panel::Section::Help,
+                tab: PanelTab::Help,
+                help: crate::panel::HelpPanelState {
+                    query: query.clone(),
+                    searching,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let cols = 44;
+            let frame = build_panel(&model, &ui, cols, 24, true);
+            let row = frame
+                .rows
+                .iter()
+                .find(|row| row.hit == Some(PanelHit::OpenSection(crate::panel::Section::Help)))
+                .expect("Help section header");
+            let (Line::Split { l, r } | Line::SplitMinLeft { l, r, .. }) = &row.line else {
+                panic!("Help header should be a split row");
+            };
+            let right = r.iter().map(|seg| seg.text.as_str()).collect::<String>();
+            let expected_tail = if searching { "tail_" } else { "tail" };
+            assert!(right.trim_end().ends_with(expected_tail), "{right}");
+            // Right wins a Split row: it must leave the label and a gap.
+            assert!(
+                crate::seg::seg_width(l) + 1 + crate::seg::seg_width(r) <= cols,
+                "searching={searching}: {right}"
+            );
+        }
+    }
+
+    #[test]
+    fn clip_start_measures_sanitized_text_and_keeps_grapheme_boundaries() {
+        let q = format!("{}tail", "\u{200B}".repeat(40));
+        let clipped = clip_start(&q, 10);
+        let painted = seg(Tok::Slot(S::Text), clipped.clone());
+        assert!(crate::seg::seg_width(&[painted]) <= 10, "{clipped}");
+        assert!(clipped.ends_with("tail"), "{clipped}");
+        assert_eq!(clip_start("xxx界\u{301}a", 3), "…a");
+    }
+
+    #[test]
+    fn help_header_fits_small_widths_and_empty_queries() {
+        for (cols, searching) in [(10usize, true), (10, false), (18, false), (18, true)] {
+            let model = model_with(PanelData::default());
+            let ui = PanelUi {
+                open: crate::panel::Section::Help,
+                tab: PanelTab::Help,
+                help: crate::panel::HelpPanelState {
+                    searching,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let frame = build_panel(&model, &ui, cols, 24, true);
+            let row = frame
+                .rows
+                .iter()
+                .find(|row| row.hit == Some(PanelHit::OpenSection(crate::panel::Section::Help)))
+                .expect("Help section header");
+            let (Line::Split { l, r } | Line::SplitMinLeft { l, r, .. }) = &row.line else {
+                panic!("Help header should be a split row");
+            };
+            let label = l.iter().map(|seg| seg.text.as_str()).collect::<String>();
+            assert!(label.to_lowercase().contains("help"), "cols={cols}: {label:?}");
+            let right = r.iter().map(|seg| seg.text.as_str()).collect::<String>();
+            if !r.is_empty() {
+                assert!(
+                    crate::seg::seg_width(l) + 1 + crate::seg::seg_width(r) <= cols,
+                    "cols={cols} searching={searching}: {label:?} {right:?}"
+                );
+            }
+        }
     }
 }

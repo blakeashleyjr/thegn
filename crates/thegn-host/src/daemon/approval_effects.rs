@@ -156,11 +156,13 @@ pub(crate) fn describe(db: &Db, issue: &str, stage: &str, sha: &str) -> String {
 
 /// A lane approval is trusted when the roster has a dispatch row for that
 /// issue at that stage (the executor raised it); its text names the land.
+///
+/// Hydration calls this once per approval row in the inbox, so it asks an
+/// indexed existence probe rather than loading the whole roster (with its
+/// report and note bodies) per row.
 fn lane_description(db: &Db, issue: &str, stage: &str, sha7: &str) -> Option<String> {
-    use thegn_core::store::NotificationStore;
-    let rows = db.list_dispatches().ok()?;
-    rows.iter()
-        .any(|row| row.issue_id == issue && row.stage.as_deref() == Some(stage))
+    db.has_dispatch_for_issue_stage(issue, stage)
+        .ok()?
         .then(|| format!("land {issue} after stage {stage} @ {sha7}"))
 }
 
@@ -250,6 +252,46 @@ mod tests {
             chunk_path: None,
         })
         .unwrap();
+        assert_eq!(
+            describe(&db, "linear:THE-1", "coder", "abcdef0123"),
+            "land linear:THE-1 after stage coder @ abcdef0"
+        );
+        // The roster row vouches only for its own issue and stage.
+        assert_eq!(
+            describe(&db, "linear:THE-1", "review", "abcdef0123"),
+            "unverified request: linear:THE-1 review @ abcdef0"
+        );
+        assert_eq!(
+            describe(&db, "linear:THE-2", "coder", "abcdef0123"),
+            "unverified request: linear:THE-2 coder @ abcdef0"
+        );
+    }
+
+    #[test]
+    fn describe_probes_the_roster_without_decoding_other_reports() {
+        use thegn_core::store::NotificationStore;
+        let db = Db::open_memory().unwrap();
+        for (issue, worktree) in [("linear:THE-1", "/wt/lane"), ("linear:THE-2", "/wt/other")] {
+            db.put_agent_dispatch(thegn_core::issue::NewDispatch {
+                issue_id: issue,
+                worktree_path: worktree,
+                agent_name: "codex",
+                stage: Some("coder"),
+                parent_id: None,
+                session_id: None,
+                artifact_path: None,
+                chunk_path: None,
+            })
+            .unwrap();
+        }
+        // A report BLOB on another row fails a whole-roster read (`report` is
+        // decoded as `Option<String>`); the existence probe never reads it.
+        db.conn_for_test()
+            .execute(
+                "UPDATE agent_dispatches SET report = X'FF' WHERE issue_id = 'linear:THE-2'",
+                [],
+            )
+            .unwrap();
         assert_eq!(
             describe(&db, "linear:THE-1", "coder", "abcdef0123"),
             "land linear:THE-1 after stage coder @ abcdef0"

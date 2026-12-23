@@ -230,7 +230,8 @@ fn the_registry_marks_time_driven_and_user_level_topics() {
             "weather",
             "usage",
             "calendar",
-            "containers"
+            "containers",
+            "plugins"
         ]
     );
     assert_eq!(
@@ -241,7 +242,8 @@ fn the_registry_marks_time_driven_and_user_level_topics() {
             "usage",
             "notifications",
             "calendar",
-            "shares"
+            "shares",
+            "plugins"
         ]
     );
 }

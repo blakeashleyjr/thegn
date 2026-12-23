@@ -14,9 +14,19 @@ pub enum GatingRow<'a> {
     Unfinished(&'a AgentDispatch),
     /// The newest applicable row has a status this build cannot interpret.
     Unrecognized(&'a AgentDispatch),
+    /// Pipeline rows exist, but every one ended failed, abandoned or
+    /// superseded. Carries the newest such row. This is not a legacy worktree:
+    /// no stage ever finished, so there is nothing a trusted gate could cover.
+    NoFinishedRow(&'a AgentDispatch),
 }
 
-/// Select the newest pipeline row, ignoring failed and abandoned history.
+/// Select the newest pipeline row, skipping failed, abandoned and superseded
+/// history when an applicable row exists.
+///
+/// Failed, abandoned and superseded rows do not control admission while any
+/// other row does. When every pipeline row ended unsuccessfully, the result is
+/// [`GatingRow::NoFinishedRow`], never [`GatingRow::None`], so failing a stage
+/// cannot turn a gated worktree back into an ungated legacy one.
 pub fn gating_row(rows_newest_first: &[AgentDispatch]) -> GatingRow<'_> {
     for row in rows_newest_first {
         match row.status {
@@ -37,7 +47,9 @@ pub fn gating_row(rows_newest_first: &[AgentDispatch]) -> GatingRow<'_> {
             AgentDispatchStatus::Unknown => return GatingRow::Unrecognized(row),
         }
     }
-    GatingRow::None
+    rows_newest_first
+        .first()
+        .map_or(GatingRow::None, GatingRow::NoFinishedRow)
 }
 
 /// Typed refusal to enqueue a worktree whose newest pipeline row is not trusted.
@@ -138,9 +150,33 @@ mod tests {
                 (0, GatingRow::Unfinished(found)) => assert_eq!(found.status, status),
                 (1, GatingRow::Finished(found)) => assert_eq!(found.status, status),
                 (3, GatingRow::Unrecognized(found)) => assert_eq!(found.status, status),
-                (2, GatingRow::None) => {}
+                (2, GatingRow::NoFinishedRow(found)) => {
+                    // The newest row (index 0) is reported, not the probe.
+                    assert_eq!(found.status, AgentDispatchStatus::Failed);
+                }
                 (expected, actual) => panic!("unexpected classification {expected}: {actual:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn only_failed_or_abandoned_rows_never_read_as_an_ungated_worktree() {
+        // Regression: a worktree whose every pipeline row failed (the reaper
+        // marks uncommitted work failed on its own) used to select
+        // `GatingRow::None`, the legacy no-pipeline answer, so merge admission
+        // skipped the trusted gate entirely. The old land path still refused
+        // attestation reuse and fell back to the normal gate.
+        assert_eq!(gating_row(&[]), GatingRow::None);
+        let rows = [
+            dispatch(AgentDispatchStatus::Failed, "/wt", Some("code"), Some("a")),
+            dispatch(AgentDispatchStatus::Abandoned, "/wt", Some("code"), None),
+            dispatch(AgentDispatchStatus::Superseded, "/wt", Some("plan"), None),
+        ];
+        match gating_row(&rows) {
+            GatingRow::NoFinishedRow(found) => {
+                assert_eq!(found.status, AgentDispatchStatus::Failed);
+            }
+            other => panic!("all-unsuccessful history must stay gated: {other:?}"),
         }
     }
 
@@ -246,6 +282,33 @@ mod tests {
             db.pipeline_worktree_paths().unwrap(),
             ["/wt/./a", "/wt/a", "/wt/b", "/wt/legacy"]
         );
+        let legacy_rows = db
+            .pipeline_rows_for_worktree_paths(&["/wt/legacy"])
+            .unwrap();
+        assert_eq!(legacy_rows.len(), 1);
+        assert_eq!(legacy_rows[0].id, legacy_id);
+    }
+
+    #[test]
+    fn pipeline_rows_for_worktree_paths_keep_incomplete_typed_stage_identity() {
+        let db = Db::open_memory().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO agent_dispatches \
+                   (issue_id,worktree_path,agent_name,dispatched_at_ms,status,stage,artifact_path,dispatch_kind) \
+                 VALUES ('linear:THE-1204-typed','/wt/typed','fixture',1,'running',NULL,NULL,'stage')",
+                [],
+            )
+            .unwrap();
+        let rows = db
+            .pipeline_rows_for_worktree_paths(&["/wt/typed"])
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, AgentDispatchStatus::Running);
+        assert!(matches!(
+            gating_row(&rows),
+            GatingRow::Unfinished(found) if found.id == rows[0].id
+        ));
     }
 
     #[test]

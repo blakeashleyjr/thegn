@@ -229,3 +229,76 @@ still bypasses the API SHALL be listed in a shrink-only allowlist.
 - **WHEN** the terminal UI and the graphical client show the same worktree's
   panel
 - **THEN** both render the same published view at the same revision
+
+### Requirement: The service owns the shares and forwards it starts
+
+A share started with `shares.start` and a forward added with `forwards.add`
+SHALL be supervised by the service, not by the client that asked. Closing every
+client SHALL leave them running, and a daemon that supervises one SHALL NOT
+idle-exit. `shares.start` and `forwards.add` SHALL require admin scope;
+`shares.stop` and `forwards.remove` SHALL require write scope; a Lead-confined
+caller SHALL be refused all four. The verbs SHALL act only on what the service
+supervises: `shares.start` SHALL refuse a port that already has a record the
+service does not supervise, and `shares.stop` SHALL leave such a record alone.
+A share row the service brings up SHALL name the service process as its owner,
+so that a terminal UI's restore does not start a second tunnel for it. The
+`shares` topic SHALL list a service share from the moment it starts, with its
+state, provider and whether the service owns it.
+
+#### Scenario: Every client disconnects
+
+- **WHEN** a client starts a share through `shares.start`, the share comes up,
+  and every client then disconnects
+- **THEN** the tunnel keeps running, its row stays `up` with the service as
+  owner, and the daemon does not idle-exit
+
+#### Scenario: The port belongs to another owner
+
+- **WHEN** `shares.start` names a port whose share row was written by a
+  terminal UI or by `thegn share start`
+- **THEN** the call is refused with `conflict`, nothing is started and the row
+  is unchanged
+
+#### Scenario: The service stops
+
+- **WHEN** a daemon supervising an `up` share shuts down
+- **THEN** it stops the tunnel client and removes its forward rows, and the
+  share row stays recorded so the next owner's restore brings it back
+
+### Requirement: Plugin status segments are published as a view topic
+
+The service SHALL own the resident plugin runtime and publish a `plugins`
+topic (`plugins.v1`) carrying the runtime's per-plugin counters and status-bar
+segments in drawing order. The runtime SHALL start from service configuration,
+continue while UI clients disconnect, and stop only with service shutdown or a
+service configuration restart. It SHALL publish segments in the same bounded
+snapshot as counters; the snapshot SHALL stay within its byte bound by
+dropping segments before counters. The topic SHALL report whether the
+publishing runtime is live and SHALL carry no segments once it is not. The
+topic SHALL be user-level, its body SHALL NOT change with the runtime's
+heartbeat alone, and its filesystem watcher SHALL exist only while at least
+one topic subscriber is attached.
+
+#### Scenario: A plugin updates its status-bar segment
+
+- **WHEN** a resident plugin changes its status-bar text while a client holds
+  the `plugins` topic
+- **THEN** the client receives a new body with that segment's text
+
+#### Scenario: Plugins start before any UI attaches
+
+- **WHEN** the daemon starts with a resident plugin configured and no UI has
+  subscribed to `plugins`
+- **THEN** the service starts the plugin, publishes its status segment, and
+  continues to publish segment changes after all UI clients disconnect
+
+#### Scenario: The service shuts down
+
+- **WHEN** the service shuts down
+- **THEN** the topic reports `live: false`, keeps the last counters and carries
+  no segments
+
+#### Scenario: A remote token has no topic grant
+
+- **WHEN** a paired device without `--allow-topic plugins` asks for the topic
+- **THEN** it is refused with `forbidden_topic`

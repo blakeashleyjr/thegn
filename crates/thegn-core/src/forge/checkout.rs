@@ -99,16 +99,16 @@ fn scope_for_branch(
     }
 
     let origin = remote_identity(loc, "origin", false, "origin repository", transient)?;
-    let base_remote = configured_remote(loc, &format!("branch.{branch}.remote"), transient)
-        .map(|remote| local_remote(&remote))
+    let branch_remote = configured_remote(loc, &format!("branch.{branch}.remote"), transient);
+    let base_remote = branch_remote
+        .as_deref()
+        .map(local_remote)
         .unwrap_or_else(|| "origin".to_string());
     let base = remote_identity(loc, &base_remote, false, "base repository", transient)?;
 
-    let push_remote = configured_remote(loc, &format!("branch.{branch}.pushRemote"), transient)
-        .or_else(|| configured_remote(loc, "remote.pushDefault", transient))
-        .or_else(|| configured_remote(loc, &format!("branch.{branch}.remote"), transient))
-        .map(|remote| local_remote(&remote))
-        .unwrap_or_else(|| "origin".to_string());
+    let push_remote = push_remote_name(branch, branch_remote, |key| {
+        configured_remote(loc, key, transient)
+    });
     let head = remote_identity(loc, &push_remote, true, "push repository", transient)?;
 
     if !origin.host.eq_ignore_ascii_case(&base.host)
@@ -139,6 +139,23 @@ fn configured_remote(loc: &GitLoc, key: &str, transient: &std::cell::Cell<bool>)
         .status
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// The push remote for `branch`: `branch.<b>.pushRemote`, then
+/// `remote.pushDefault`, then the already-read `branch.<b>.remote`, then
+/// `origin`. `lookup` reads one git config key; the merge remote is passed in
+/// rather than looked up again, because every lookup forks `git` (an SSH round
+/// trip for a remote worktree, whose scope is not memoised).
+fn push_remote_name(
+    branch: &str,
+    branch_remote: Option<String>,
+    mut lookup: impl FnMut(&str) -> Option<String>,
+) -> String {
+    lookup(&format!("branch.{branch}.pushRemote"))
+        .or_else(|| lookup("remote.pushDefault"))
+        .or(branch_remote)
+        .map(|remote| local_remote(&remote))
+        .unwrap_or_else(|| "origin".to_string())
 }
 
 fn local_remote(remote: &str) -> String {
@@ -218,7 +235,7 @@ fn has_control(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ForgeCheckoutScope, checkout_scope, local_remote};
+    use super::{ForgeCheckoutScope, checkout_scope, local_remote, push_remote_name};
     use crate::forge::model::ForgeRepoIdentity;
     use crate::remote::GitLoc;
     use std::path::Path;
@@ -255,6 +272,35 @@ mod tests {
     fn local_branch_remote_maps_to_origin() {
         assert_eq!(local_remote("."), "origin");
         assert_eq!(local_remote("upstream"), "upstream");
+    }
+
+    /// Push-remote resolution reuses the merge remote already read for the
+    /// base instead of forking `git config --get branch.<b>.remote` a second
+    /// time, while keeping git's precedence.
+    #[test]
+    fn push_remote_reuses_branch_remote_without_a_second_lookup() {
+        let mut asked: Vec<String> = Vec::new();
+        let push = push_remote_name("topic", Some("upstream".into()), |key| {
+            asked.push(key.to_string());
+            None
+        });
+        assert_eq!(push, "upstream");
+        assert_eq!(
+            asked,
+            ["branch.topic.pushRemote", "remote.pushDefault"],
+            "branch.topic.remote must not be looked up again"
+        );
+
+        // Precedence: pushRemote, then pushDefault, then the merge remote.
+        let push = push_remote_name("topic", Some("upstream".into()), |key| {
+            (key == "remote.pushDefault").then(|| "fork".to_string())
+        });
+        assert_eq!(push, "fork");
+        let push = push_remote_name("topic", Some("upstream".into()), |key| {
+            (key == "branch.topic.pushRemote").then(|| ".".to_string())
+        });
+        assert_eq!(push, "origin", "a local `.` push remote maps to origin");
+        assert_eq!(push_remote_name("topic", None, |_| None), "origin");
     }
 
     #[test]

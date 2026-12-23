@@ -6,7 +6,7 @@
 
 use axum::{
     body::{Body, to_bytes},
-    extract::State,
+    extract::{MatchedPath, State},
     http::{HeaderName, HeaderValue, Request, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -16,6 +16,7 @@ use std::sync::OnceLock;
 
 use thegn_core::{
     control::required_scope,
+    control_audit::AuditOutcome,
     idempotency::{
         BeginOutcome, IdempotencyKey, IdempotencyRecord, IdempotencyState, ReplyDisposition,
         StoredResponse, begin_in, classify_reply, complete_in, fingerprint, release_in,
@@ -112,12 +113,21 @@ pub(super) async fn middleware(
 ) -> Response {
     let path = request.uri().path().to_owned();
     let query = request.uri().query().unwrap_or_default().to_owned();
-    let Some(route) = super::routes::route_row_for_request(request.method().as_str(), &path) else {
+    // Axum inserts `MatchedPath` before the method router runs, so this names
+    // the template of the handler the request will reach. A path the router
+    // did not match has no template and reaches the fallback unclaimed.
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .and_then(|matched| {
+            super::routes::route_row_for_template(request.method().as_str(), matched.as_str())
+        });
+    let Some(route) = route else {
         return next.run(request).await;
     };
     // Session input and anything else main's in-memory store owns is left to
     // its handler; see `routes::durable_idempotency` for the boundary.
-    if !route.idempotent_by_key || !super::routes::durable_idempotency(route.capability) {
+    if !route.durable_idempotency {
         return next.run(request).await;
     }
     let key = {
@@ -177,16 +187,27 @@ pub(super) async fn middleware(
         }
         let Ok(action) = serde_json::from_slice::<super::ActionInvokeReq>(&body) else {
             if let Err(error) = ctx.require(required_scope(request_cap.verb)) {
+                http::audit(&ctx, request_cap.verb, &path, AuditOutcome::NoScope);
                 return error.into_response();
             }
             let request = Request::from_parts(parts, Body::from(body));
             return next.run(request).await;
         };
-        if let Err(error) = super::action_authz::authorize_invoke(&ctx, &action, &mut |_, _, _| {})
-        {
+        if let Err(error) = super::action_authz::authorize_invoke(
+            &ctx,
+            &action,
+            &mut |verb, target, outcome| {
+                // The handler audits success itself; this middleware only
+                // records a refusal it short-circuits before the handler runs.
+                if outcome != AuditOutcome::Ok {
+                    http::audit(&ctx, verb, target, outcome);
+                }
+            },
+        ) {
             return error.into_response();
         }
     } else if let Err(error) = ctx.require(required_scope(request_cap.verb)) {
+        http::audit(&ctx, request_cap.verb, &path, AuditOutcome::NoScope);
         return error.into_response();
     }
     let identity = IdempotencyKey {

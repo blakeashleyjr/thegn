@@ -91,9 +91,14 @@ past the first window still revises the task.
 
 Each create/revision SHALL capture the current configured `[pr_queue] agent`
 role and resolved review prompt, using `TaskKind::PrReview` validation and
-THE-27's bounded thread formatter. Only after the upsert is durable, thegn SHALL
-emit a bounded event named `pr.thread_unresolved` containing the source key,
-source revision, PR/thread identity, anchor, head, role, prompt, and worktree.
+THE-27's bounded thread formatter. The stored prompt SHALL stay within 48 KiB
+of UTF-8 bytes: remote metadata SHALL be bounded before interpolation, the
+formatter's balanced feedback and thread location plus the template's trailing
+rules SHALL remain intact, and an oversized template expansion SHALL omit or
+close data frames rather than expose partial framing. Only after the upsert is
+durable, thegn SHALL emit a bounded event named `pr.thread_unresolved`
+containing the source key, source revision, PR/thread identity, anchor, head,
+role, prompt, and worktree.
 
 #### Scenario: A reply revises one task rather than duplicating it
 
@@ -102,6 +107,14 @@ source revision, PR/thread identity, anchor, head, role, prompt, and worktree.
 - **THEN** its source revision and bounded prompt are updated on the same task
   id, the task becomes queued if it was parked, and no second source row is
   created
+
+#### Scenario: Oversized remote review text stays bounded and framed
+
+- **WHEN** multibyte PR metadata and review comments, or an oversized custom
+  prompt template, expand the rendered review prompt past 48 KiB of UTF-8 bytes
+- **THEN** the stored and emitted prompt stays within 48 KiB, metadata is
+  bounded before interpolation, the thread location and trailing rules survive,
+  and every review data frame remains balanced
 
 #### Scenario: A reopened thread is re-tasked
 
@@ -331,6 +344,15 @@ Machine-readable `overview.get`, `notifications.list`, and
 code SHALL come from trusted hold state, not from forge-supplied check names or
 job names in display text.
 
+Where config names `[pr_queue] agent_isolation_floor` or
+`agent_on_floor_miss`, production admission SHALL reject unknown values. A
+tolerant load that skips admission SHALL warn and fail closed: an unknown floor
+becomes `guest-kernel`, the strictest class, and an unknown miss policy becomes
+`fail`. In a per-repo PR-queue overlay, an absent key or an explicit `null`
+inherits the base policy, while a present unknown string fails closed the same
+way. Known spellings, including an explicit `off` floor or `degrade` miss
+policy, remain honoured.
+
 #### Scenario: Unsupported PR dispatch is held before queue accounting
 
 - **WHEN** a PR conflict or failed-CI dispatch needs a headless agent on an
@@ -351,6 +373,20 @@ job names in display text.
 - **WHEN** a queued pull request is blocked on CI, an agent is configured, and the
   agent pushes a fix
 - **THEN** the next refresh sees green checks and the entry leaves the blocked state
+
+#### Scenario: Unknown PR-agent floor and miss policy fail closed
+
+- **WHEN** a tolerant load sets `agent_isolation_floor` to an unknown value
+  such as `"shared_kernel"`, or `agent_on_floor_miss` to an unknown value such
+  as `"warn"`, in the global block or a per-repo overlay
+- **THEN** it warns and uses `guest-kernel` for the floor and `fail` for the
+  miss policy, never the enum defaults `off` and `degrade`
+
+#### Scenario: A null or absent overlay floor inherits the base policy
+
+- **WHEN** a per-repo `[project.<slug>.pr_queue]` overlay omits the floor or
+  miss policy, or sets it to `null`
+- **THEN** the base `[pr_queue]` floor and miss policy remain in force
 
 #### Scenario: An entry with no worktree cannot be fixed by an agent
 
@@ -461,6 +497,26 @@ notifications or status text.
 - **THEN** the queue reports it under `queued`, leaves it pending confirmation,
   and does not count it as merged or as a generic direct request
 
+#### Scenario: A follow-up read that omits the PR head is classified by the operation result
+
+- **WHEN** a direct or auto-merge request succeeds and the follow-up read omits
+  the PR head (empty `headRefOid`)
+- **THEN** the queue reports the direct request as requested or the auto-merge as
+  armed, not as stale, queued, or merged
+- **WHEN** a direct or auto-merge request is definitively refused and the
+  follow-up read omits the PR head
+- **THEN** the outcome is reported as rejected
+- **WHEN** the operation result is ambiguous and the follow-up read omits the PR
+  head
+- **THEN** the outcome is reported as unknown
+- **WHEN** the follow-up read reports merge state `QUEUED` without reporting
+  the reviewed head
+- **THEN** the queue does not report server-queue acceptance and classifies the
+  request from the operation result
+- **WHEN** the follow-up read reports the PR `MERGED` but omits the head, or both
+  the expected and observed heads are empty
+- **THEN** the outcome is reported as unknown rather than confirmed
+
 #### Scenario: A pull request closed during the merge request is recorded closed
 
 - **WHEN** a direct or auto-merge request returns and the follow-up read of the
@@ -524,6 +580,21 @@ feature is disabled.
 - **WHEN** `[pr_queue] enabled` is false
 - **THEN** the command refuses with guidance, no polling occurs, and the panel
   section, badge, and palette actions are hidden
+
+#### Scenario: Adding from the UI honours the repository's queue policy
+
+- **WHEN** a user queues the current worktree's pull request from the UI in a
+  repository whose resolved `[pr_queue]` turns the queue off, or whose trusted
+  workspace overlay is refused
+- **THEN** the UI reports the refusal and queues nothing, as `pr queue add` and
+  the daemon's `pr_queue.add` do
+
+#### Scenario: A refresh pass that dies still ends
+
+- **WHEN** a UI refresh pass's worker ends without reporting a result (for
+  example, it panics)
+- **THEN** the UI receives a failed result and clears its refresh latch, so the
+  ticker and a manual refresh can start the next pass
 
 #### Scenario: A failed mutation does not end an active refresh
 

@@ -115,6 +115,11 @@ verbs have no permitted modes, even when their wire vocabulary is decodable.
 - **WHEN** help calls a reserved extension point wired
 - **THEN** the contract drift test fails naming that extension point
 
+The typed rejection kind and support state SHALL flow through the shared
+admission result consumed by `plugin check`. A rejected contribution makes its
+enabled plugin non-startable, including when its manifest also contains an
+otherwise accepted contribution.
+
 ### Requirement: Non-UI adapter vocabulary stays explicitly deferred
 
 `Automation`, `HarnessAdapter`, `ProgramAdapter`, `CiProvider`, and
@@ -133,6 +138,31 @@ resource, and trust boundary, and conformance fixtures.
 - **WHEN** a plugin manifest requests any of the five deferred adapter contribution points
 - **THEN** decoding preserves the wire value, negotiation records a typed rejected contribution, and `plugin check` reports it unsupported before adapter activation
 - **AND** no adapter callback, scope, or adapter-specific resource is started
+
+### Requirement: Adapter dispositions and the capability matrix are generated
+
+Each non-UI adapter point SHALL have exactly one machine-readable disposition
+(`adopt`, `defer`, or `remove`) naming its owner issue, declared capability,
+host-call scopes, reason, lifecycle and resources, and trust boundary. Only an
+`adopt` disposition MAY pair with a wired support row, and a non-adopted
+disposition MUST NOT claim host-call scopes, modes, or callbacks. Negotiation
+SHALL classify every rejection with a typed kind; a contribution for a
+non-wired or unknown point SHALL be classified `Unsupported` with its support
+state. The committed schema snapshot SHALL carry the dispositions as
+`x-thegn-adapter-dispositions`, and the developer guide's extension-point
+matrix (including the API version that introduced each wire name) and
+disposition table SHALL be generated from the same tables and drift-gated by
+the plugin API wire test.
+
+#### Scenario: A disposition changes without regeneration
+
+- **WHEN** a support row or adapter disposition changes but the developer guide or schema snapshot is not regenerated
+- **THEN** the plugin API wire test fails and names the drifted table
+
+#### Scenario: A deferred adapter is checked
+
+- **WHEN** `plugin check` or negotiation sees a contribution for a deferred adapter point
+- **THEN** the rejection kind is `Unsupported` with state `reserved` and the reported problem names the point as unsupported
 
 ### Requirement: Plugin API v0.3 is additive over v0.2
 
@@ -222,10 +252,11 @@ plugin's own directory and program (read-only), its private state directory
 (read-write) and the paths named by its `fs:/path` / `fs:rw:/path`
 capabilities bound back; a private network
 namespace unless it declares `network:any`; and its own PID namespace and
-session, dying with its launcher. For bwrap, a relative configured `cwd`
-SHALL resolve against the host working directory; the sandbox SHALL start the
-plugin in that directory and bind the resolved plugin start directory
-read-only. Admission and launch SHALL refuse such a plugin, naming the missing
+session, dying with its launcher. For a config-declared plugin, a relative
+configured `cwd` SHALL resolve against the host working directory; bwrap
+SHALL start the plugin in that directory and bind the resolved plugin start
+directory read-only, while sandbox-exec SHALL start there without adding a
+Seatbelt path grant. Admission and launch SHALL refuse such a plugin, naming the missing
 piece and the `trusted_native = true` escape hatch,
 when no sandbox backend is usable on the host or when it declares a capability
 the sandbox cannot enforce (a
@@ -237,17 +268,30 @@ manifest SHALL NOT grant trust.
 
 #### Scenario: bwrap resolves a relative plugin cwd
 
-- **WHEN** a sandboxed plugin configures a relative `cwd`
+- **WHEN** a config-declared sandboxed plugin configures a relative `cwd`
 - **THEN** bwrap resolves it against the host working directory and starts the
   plugin in the resolved directory
 - **AND** the resolved plugin start directory is bound read-only
+
+#### Scenario: sandbox-exec starts in a relative plugin cwd
+
+- **WHEN** a config-declared sandboxed plugin configures a relative `cwd`
+- **THEN** sandbox-exec starts the plugin in that directory resolved against
+  the host working directory
+- **AND** the relative `cwd` does not become an extra Seatbelt path grant
+- **AND** a resolved `cwd` overlapping a hidden control or private directory
+  is refused before launch
 
 For sandboxed plugins, manifest environment variables SHALL be applied only
 inside the operating-system sandbox. The outer launcher SHALL receive only the
 fixed ambient environment allowlist; Linux bwrap and macOS Seatbelt SHALL start
 a helper inside containment that applies manifest values before executing the
 plugin. Sandboxed manifests SHALL reject `LD_*` and `DYLD_*` environment keys
-because they configure dynamic loaders.
+because they configure dynamic loaders. The repo-targeting Git variables
+(`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`,
+`GIT_NAMESPACE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`)
+and `SSH_AUTH_SOCK` SHALL be removed from a sandboxed launch even when the
+manifest configures them.
 
 Every own path (the effective cwd, plugin directory and resolved program)
 SHALL be refused when it overlaps a hidden control or private directory or a

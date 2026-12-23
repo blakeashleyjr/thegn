@@ -153,9 +153,11 @@ pub(crate) fn context_hints_with_layers(
             .contexts
             .contains(&thegn_core::keymap::Context::Global)
             || action.contexts.contains(&focus_context))
-            && seen.insert(action.hint.clone())
             && !action.hint.is_empty()
             && let Some(chord) = action.chords.first()
+            // Claim the hint only once the action can actually be shown: an
+            // unbound action must not hide a bound one sharing its hint.
+            && seen.insert(action.hint.clone())
         {
             // `to_hint` (hyphenated) — the same rendering the cheatsheet, help
             // page and `thegn keys list` use, so a chord reads the same everywhere.
@@ -187,7 +189,17 @@ pub fn key_hint(key: &Key) -> String {
     }
     let base = match key.code {
         KeyCode::Char(' ') => "Space".to_string(),
-        KeyCode::Char(c) => c.to_string(),
+        // A bound control/invisible char (ESC, CSI, ZWSP, RLO…) is shown as its
+        // code point: the hint reaches border titles that do not strip C0/C1,
+        // so a raw char there would be written to the outer terminal.
+        KeyCode::Char(c) => {
+            let s = c.to_string();
+            if crate::chrome_text::chrome_safe_text(&s) == s.as_str() {
+                s
+            } else {
+                format!("U+{:04X}", c as u32)
+            }
+        }
         KeyCode::Enter => "↵".to_string(),
         KeyCode::Escape => "Esc".to_string(),
         KeyCode::Tab => "Tab".to_string(),
@@ -407,9 +419,14 @@ pub fn handle_which_key_key(
 ) -> WhichKeyKey {
     // SHIFT is fine (uppercase chars); CTRL/ALT/SUPER means it's a real chord.
     let plain_mods = (k.modifiers & !Modifiers::SHIFT) == Modifiers::NONE;
+    // A bound `/` continuation wins: it must still run as an accelerator, so
+    // plain mode only claims `/` for the filter when the exact incoming key
+    // has no continuation row of its own.
+    let incoming = Key::modified(k.key, k.modifiers);
+    let slash_bound = continuation_binds(rows, &incoming);
     match filter {
         None => match k.key {
-            KeyCode::Char('/') if plain_mods => {
+            KeyCode::Char('/') if plain_mods && !slash_bound => {
                 *filter = Some(WhichKeyFilter::new(rows));
                 WhichKeyKey::Redraw
             }
@@ -445,6 +462,28 @@ pub fn handle_which_key_key(
             }
             _ => WhichKeyKey::Ignore,
         },
+    }
+}
+
+/// Whether the normalized incoming key is bound to one of the popup's
+/// continuation rows.
+fn continuation_binds(rows: &[WhichKeyRow], key: &Key) -> bool {
+    rows.iter().any(|row| &row.key == key)
+}
+
+/// Whether an unmodified `/` opens the filter for these rows: false when a
+/// continuation row binds the exact unmodified slash key.
+pub(crate) fn slash_opens_filter(rows: &[WhichKeyRow]) -> bool {
+    !continuation_binds(rows, &Key::char('/'))
+}
+
+/// The status-bar text shown while a prefix is pending, omitting the `/ to
+/// filter` affordance when an unmodified `/` is a bound continuation.
+pub(crate) fn pending_status(mode: crate::keymap::Mode, rows: &[WhichKeyRow]) -> String {
+    if slash_opens_filter(rows) {
+        format!("{} mode   next key…  (/ to filter)", mode.as_str())
+    } else {
+        format!("{} mode   next key…", mode.as_str())
     }
 }
 
@@ -545,14 +584,19 @@ pub fn render_which_key(surface: &mut Surface, screen: Rect, view: &WhichKeyView
                 format!("{} matches", f.matches.len()),
             )],
         ),
-        None => Line::segs(vec![
-            seg(Tok::Slot(S::Ghost2), "/"),
-            seg(Tok::Slot(S::Ghost), " filter  "),
-            seg(Tok::Slot(S::Ghost2), "↵"),
-            seg(Tok::Slot(S::Ghost), " run  "),
-            seg(Tok::Slot(S::Ghost2), "esc"),
-            seg(Tok::Slot(S::Ghost), " dismiss"),
-        ]),
+        // No `↵ run` here: plain mode has no selection, so Enter is not
+        // claimed and would fall through to the focused pane. The `/ filter`
+        // affordance is omitted when `/` itself is a bound continuation.
+        None => {
+            let mut footer: Vec<Seg> = Vec::new();
+            if slash_opens_filter(view.rows) {
+                footer.push(seg(Tok::Slot(S::Ghost2), "/"));
+                footer.push(seg(Tok::Slot(S::Ghost), " filter  "));
+            }
+            footer.push(seg(Tok::Slot(S::Ghost2), "esc"));
+            footer.push(seg(Tok::Slot(S::Ghost), " dismiss"));
+            Line::segs(footer)
+        }
     };
     body.push((footer, panel));
 
@@ -665,6 +709,39 @@ mod tests {
         }
     }
 
+    /// The unbound core-only `close-tab` shares the hint `tabs` with a custom
+    /// action bound by the host. It must not claim the hint and hide the
+    /// dispatchable binding from the statusbar.
+    #[test]
+    fn unbound_action_does_not_hide_bound_action_with_same_hint() {
+        use crate::focus::{FocusState, Zone};
+        let cfg: thegn_core::config::Config = toml::from_str(
+            "[[actions]]\nname = \"tabs-jump\"\nkey = \"Ctrl Alt 0\"\nhint = \"tabs\"\nrun = \"true\"\n",
+        )
+        .unwrap();
+        let hints = context_hints(
+            &FocusState {
+                zone: Zone::Center,
+                ..Default::default()
+            },
+            &crate::panel::PanelUi::default(),
+            &cfg,
+        );
+        assert!(
+            hints
+                .iter()
+                .any(|(chord, label)| label == "tabs" && chord == "Ctrl-Alt-0"),
+            "bound custom action hint missing: {hints:?}"
+        );
+        // The advertised chord is dispatchable by the live host keymap.
+        let mut keymap = crate::keymap::default_keymap_for(&cfg, None, None);
+        let chord_key = Key::modified(KeyCode::Char('0'), Modifiers::CTRL | Modifiers::ALT);
+        assert_eq!(
+            keymap.dispatch(crate::keymap::Mode::Normal, chord_key),
+            crate::sequence::MatchResult::Matched(crate::keymap::Action::Custom(0)),
+        );
+    }
+
     #[test]
     fn key_hint_formats_modifiers_and_specials() {
         assert_eq!(key_hint(&Key::ctrl('x')), "Ctrl-x");
@@ -673,6 +750,59 @@ mod tests {
         assert_eq!(
             key_hint(&Key::modified(KeyCode::Char('w'), Modifiers::ALT)),
             "Alt-w"
+        );
+    }
+
+    /// `parse_chord` accepts any single non-whitespace char as a key, so a
+    /// config (including an untrusted repo overlay) can bind a C0/C1 control
+    /// such as ESC or CSI. Its hint must never carry the raw control: the
+    /// which-key title reaches the terminal through `draw_border_title`, which
+    /// only strips bidi controls, so a raw ESC/CSI there is escape injection.
+    #[test]
+    fn key_hint_never_emits_raw_control_characters() {
+        for c in [
+            '\u{1b}', '\u{9b}', '\u{7}', '\u{7f}', '\u{200b}', '\u{202e}',
+        ] {
+            let hint = key_hint(&Key::modified(KeyCode::Char(c), Modifiers::CTRL));
+            assert!(
+                crate::chrome_text::chrome_safe_text(&hint) == hint.as_str(),
+                "unsafe char in hint {hint:?}"
+            );
+            assert_eq!(hint, format!("Ctrl-U+{:04X}", c as u32));
+        }
+        // Ordinary printable keys keep their literal rendering.
+        assert_eq!(key_hint(&Key::char('é')), "é");
+    }
+
+    #[test]
+    fn which_key_title_from_control_prefix_paints_no_escape() {
+        let rows = media_rows();
+        let prefix = key_hint(&Key::modified(KeyCode::Char('\u{9b}'), Modifiers::CTRL));
+        // `run.rs` builds the which-key prefix with `key_hint(&input_key)`.
+        let view = WhichKeyView {
+            prefix: &prefix,
+            rows: &rows,
+            filter: None,
+        };
+        let mut s = Surface::new(80, 24);
+        render_which_key(
+            &mut s,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+            &view,
+        );
+        let text = s.screen_chars_to_string();
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "raw control painted: {text:?}"
+        );
+        assert!(
+            text.contains("Ctrl-U+009B"),
+            "escaped prefix shown: {text:?}"
         );
     }
 
@@ -771,6 +901,69 @@ mod tests {
         assert!(filter.is_some());
     }
 
+    /// A sequence bound to `prefix /` must still run: plain mode used to claim
+    /// `/` for the filter unconditionally, making that binding unreachable.
+    #[test]
+    fn plain_mode_lets_a_bound_slash_continuation_through() {
+        let rows = build_rows(
+            &[
+                (Key::char('m'), crate::keymap::Action::MediaPlayPause),
+                (Key::char('/'), crate::keymap::Action::MediaNext),
+            ],
+            &[],
+        );
+        let mut filter = None;
+        assert_eq!(
+            handle_which_key_key(&kev(KeyCode::Char('/')), &rows, &mut filter),
+            WhichKeyKey::Ignore
+        );
+        assert!(filter.is_none(), "bound `/` must not open the filter");
+    }
+
+    #[test]
+    fn plain_mode_matches_slash_continuation_modifiers_exactly() {
+        let shifted_slash = Key::modified(KeyCode::Char('/'), Modifiers::SHIFT);
+        let shifted_event = termwiz::input::KeyEvent {
+            key: KeyCode::Char('/'),
+            modifiers: Modifiers::SHIFT,
+        };
+        // A `Shift-/` continuation must not block the unmodified `/` filter.
+        let shifted_rows = build_rows(
+            &[
+                (Key::char('m'), crate::keymap::Action::MediaPlayPause),
+                (shifted_slash.clone(), crate::keymap::Action::MediaNext),
+            ],
+            &[],
+        );
+        let mut filter = None;
+        assert_eq!(
+            handle_which_key_key(&kev(KeyCode::Char('/')), &shifted_rows, &mut filter),
+            WhichKeyKey::Redraw
+        );
+        assert!(filter.is_some(), "unmodified `/` opens the filter");
+        // The exact shifted continuation still runs when Shift is held.
+        let mut filter = None;
+        assert_eq!(
+            handle_which_key_key(&shifted_event, &shifted_rows, &mut filter),
+            WhichKeyKey::Ignore
+        );
+        assert!(filter.is_none(), "bound Shift-/ must not open the filter");
+        // Conversely, a plain `/` row does not claim a `Shift-/` event.
+        let plain_rows = build_rows(
+            &[
+                (Key::char('m'), crate::keymap::Action::MediaPlayPause),
+                (Key::char('/'), crate::keymap::Action::MediaNext),
+            ],
+            &[],
+        );
+        let mut filter = None;
+        assert_eq!(
+            handle_which_key_key(&shifted_event, &plain_rows, &mut filter),
+            WhichKeyKey::Redraw
+        );
+        assert!(filter.is_some(), "shifted slash does not match a plain row");
+    }
+
     #[test]
     fn filter_mode_edits_runs_and_exits() {
         let rows = media_rows();
@@ -818,6 +1011,81 @@ mod tests {
         assert!(text.contains("media play pause"), "label shown");
         assert!(text.contains("keys"), "badge shown");
         assert!(text.contains("filter"), "footer hint shown");
+        // Plain mode has no selection and does not claim Enter (it falls
+        // through to the pane), so the footer must not advertise `↵ run`.
+        assert!(
+            !text.contains('↵'),
+            "plain footer must not offer ↵: {text:?}"
+        );
+    }
+
+    #[test]
+    fn plain_popup_and_pending_status_drop_filter_hint_when_slash_is_bound() {
+        let free_rows = media_rows();
+        let bound_rows = build_rows(
+            &[
+                (Key::char('m'), crate::keymap::Action::MediaPlayPause),
+                (Key::char('/'), crate::keymap::Action::MediaNext),
+            ],
+            &[],
+        );
+        let render = |rows: &[WhichKeyRow]| {
+            let view = WhichKeyView {
+                prefix: "Alt-m",
+                rows,
+                filter: None,
+            };
+            let mut s = Surface::new(80, 24);
+            render_which_key(
+                &mut s,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    cols: 80,
+                    rows: 24,
+                },
+                &view,
+            );
+            s.screen_chars_to_string()
+        };
+
+        let free = render(&free_rows);
+        assert!(free.contains("/ filter"), "free `/` advertised: {free:?}");
+        let bound = render(&bound_rows);
+        assert!(
+            !bound.contains("filter"),
+            "bound `/` must not be advertised as filter: {bound:?}"
+        );
+        assert!(bound.contains("dismiss"), "esc still advertised: {bound:?}");
+
+        let mode = crate::keymap::Mode::Normal;
+        assert!(
+            pending_status(mode, &free_rows).contains("(/ to filter)"),
+            "free `/` shown in pending status"
+        );
+        assert!(
+            !pending_status(mode, &bound_rows).contains("filter"),
+            "bound `/` omitted from pending status"
+        );
+
+        // Reproduce the configured `Alt m /` continuation from the live keymap.
+        let cfg: thegn_core::config::Config =
+            toml::from_str("[keybinds]\nmedia-next = \"Alt m /\"\n").unwrap();
+        let mut keymap = crate::keymap::default_keymap_for(&cfg, None, None);
+        let pending_key = Key::modified(KeyCode::Char('m'), Modifiers::ALT);
+        assert_eq!(
+            keymap.dispatch(mode, pending_key),
+            crate::sequence::MatchResult::Pending
+        );
+        let configured = build_rows(&keymap.pending_continuations(mode), keymap.custom_actions());
+        assert!(
+            configured.iter().any(|r| r.key == Key::char('/')),
+            "configured `/` continuation is listed"
+        );
+        assert!(
+            !pending_status(mode, &configured).contains("filter"),
+            "configured `/` continuation hides the pending filter hint"
+        );
     }
 
     #[test]

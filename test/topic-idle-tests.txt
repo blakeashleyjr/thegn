@@ -17,3 +17,4 @@ calendar
 pipeline
 shares
 containers
+plugins

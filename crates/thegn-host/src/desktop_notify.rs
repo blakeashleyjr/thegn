@@ -180,7 +180,9 @@ where
                         target: "thegn::desktop_notify",
                         "desktop helper deadline elapsed; attempting termination"
                     );
-                    if let Err(error) = child.terminate_and_wait() {
+                    if let Err(error) = child.terminate_and_wait()
+                        && !cleanup_failed_after_reap(&child, &error)
+                    {
                         drop(rx);
                         quarantine(child, error);
                         return false;
@@ -645,6 +647,61 @@ mod tests {
         assert!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
         drop(worker);
         assert_eq!(launches.load(Ordering::Relaxed), 2);
+    }
+
+    /// The overdue-helper path must treat a group-signal failure on a child
+    /// that was nevertheless reaped like the normal-exit path does: keep
+    /// dispatching. Quarantining here returned `false`, so `DISPATCHER_LIVE`
+    /// was never released and every later desktop notification was lost.
+    #[cfg(unix)]
+    #[test]
+    fn overdue_helper_group_signal_failure_after_reap_keeps_dispatching() {
+        let (tx, rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let (launched_tx, launched_rx) = mpsc::channel();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_attempts = Arc::clone(&attempts);
+        let worker = std::thread::spawn(move || {
+            let result = run_dispatcher_with(
+                rx,
+                true,
+                NotificationUrgency::Low,
+                Arc::new(AtomicBool::new(false)),
+                Duration::from_millis(100),
+                move |_| {
+                    let attempt = worker_attempts.fetch_add(1, Ordering::Relaxed);
+                    let mut command = Command::new("/bin/sh");
+                    if attempt == 0 {
+                        command.args(["-c", "exec sleep 30"]);
+                    } else {
+                        command.args(["-c", "exit 0"]);
+                    }
+                    let mut child = crate::platform::DesktopChild::spawn(&mut command).unwrap();
+                    if attempt == 0 {
+                        child.inject_group_cleanup_error_for_test();
+                    }
+                    let _ = launched_tx.send(());
+                    Some(child)
+                },
+            );
+            let _ = done_tx.send(result);
+        });
+        let notification = DesktopNotification {
+            title: "overdue".into(),
+            body: "group signal fails after reap".into(),
+            urgency: NotificationUrgency::Normal,
+            worktree: "/wt".into(),
+        };
+        tx.send(notification.clone()).unwrap();
+        tx.send(notification).unwrap();
+        launched_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        launched_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the dispatcher must launch the next helper after a reaped overdue one");
+        drop(tx);
+        assert!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        drop(worker);
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
     }
 
     /// A failed helper launch releases the active slot so a later notification

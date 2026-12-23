@@ -518,6 +518,12 @@ PATH="$fakebin:$PATH" HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HO
   echo "reinstall did not retain installer ownership markers" >&2
   exit 1
 }
+[[ $(<"$tmp/bin/tg-tui") == *'THEGN_BATTERIES_CONTEXT=development'* &&
+  $(<"$tmp/bin/tg-tui") == *"THEGN_BATTERIES_BINARY=$tmp/bin/thegn"* &&
+  $(<"$tmp/bin/tg-tui") == *'THEGN_BATTERIES_REINSTALL="./install.sh"'* ]] || {
+  echo "source installer wrapper did not identify its development context and recovery command" >&2
+  exit 1
+}
 
 # Existing installation identity comes from its wrapper, not a possibly stale
 # staged release binary (which may differ after a build or target reclaim).
@@ -645,7 +651,7 @@ test_sha256() {
     shasum -a 256 "$1" | cut -d ' ' -f 1
   fi
 }
-for artifact in "$tmp/bin/thegn" "$tmp/bin/tg-tui" "$tmp/bin/tg"; do
+for artifact in "$tmp/bin/thegn" "$tmp/bin/tg-tui" "$tmp/bin/tg" "$tmp/data/thegn/batteries-runtime.json"; do
   artifact_hash="$(test_sha256 "$artifact")"
   grep -Fqx -- "$artifact_hash$(printf '\t')$artifact" "$manifest" || {
     echo "manifest does not contain the installed hash and path for $artifact" >&2
@@ -685,6 +691,12 @@ fi
 [[ $(<"$tmp/link-dry.out") == *"is a symlink"* ]] || {
   echo "dry-run symlink refusal did not name the conflict" >&2
   cat "$tmp/link-dry.out" >&2
+  exit 1
+}
+source_info="$($tmp/bin/tg-tui --batteries-info)"
+[[ $source_info == *'"context": "development"'* &&
+  $source_info == *"$tmp/bin/thegn"* && $source_info == *'"release_metadata": null'* ]] || {
+  echo "source launcher discovery did not report the development install" >&2
   exit 1
 }
 if PATH="$fakebin:$PATH" HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/link-config" XDG_DATA_HOME="$tmp/link-data" \
@@ -832,6 +844,7 @@ import sys
 binary = pathlib.Path(sys.argv[1])
 pathlib.Path(sys.argv[2]).write_text(json.dumps({
     "schema_version": 1,
+    "context": "release",
     "tag": "v1.2.3",
     "target": "x86_64-unknown-linux-gnu",
     "binary": "thegn",
@@ -866,6 +879,41 @@ PY
     cat "$tmp/tampered-metadata.out" >&2
     exit 1
   }
+  python3 - "$tmp/release-metadata.json" "$tmp/wrong-context.json" <<'PY'
+import json
+import pathlib
+import sys
+record = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+record["context"] = "development"
+pathlib.Path(sys.argv[2]).write_text(json.dumps(record), encoding="utf-8")
+PY
+  wrong_context_status=0
+  PATH="$fakebin:$PATH" HOME="$tmp/wrong-context-home" \
+    "$install_repo/install.sh" --verified-binary "$tmp/verified-thegn" \
+    --release-metadata "$tmp/wrong-context.json" "$tmp/wrong-context/bin" \
+    >"$tmp/wrong-context.out" 2>&1 || wrong_context_status=$?
+  [[ $wrong_context_status == 1 && $(<"$tmp/wrong-context.out") == *"mismatched metadata"* &&
+    ! -e $tmp/wrong-context/bin ]] || {
+    echo "installer accepted an explicitly non-release record as release metadata" >&2
+    exit 1
+  }
+  python3 - "$tmp/release-metadata.json" "$tmp/legacy-release-metadata.json" <<'PY'
+import json
+import pathlib
+import sys
+record = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+record.pop("context")
+pathlib.Path(sys.argv[2]).write_text(json.dumps(record), encoding="utf-8")
+PY
+  PATH="$fakebin:$PATH" HOME="$tmp/legacy-home" XDG_CONFIG_HOME="$tmp/legacy-config" \
+    XDG_DATA_HOME="$tmp/legacy-data" "$install_repo/install.sh" \
+    --verified-binary "$tmp/verified-thegn" --release-metadata "$tmp/legacy-release-metadata.json" \
+    "$tmp/legacy-install/bin" >"$tmp/legacy-install.out"
+  legacy_info="$($tmp/legacy-install/bin/tg-tui --batteries-info)"
+  [[ $legacy_info == *'"context": "release"'* ]] || {
+    echo "installer did not normalize a legacy version 1 record to release context" >&2
+    exit 1
+  }
   mkdir -p "$tmp/verified-bin"
   cat >"$tmp/verified-bin/cargo" <<'EOF'
 #!/usr/bin/env sh
@@ -891,6 +939,45 @@ EOF
   [[ -f $tmp/verified-data/thegn/release-metadata.json &&
     $(<"$tmp/verified-data/thegn/release-metadata.json") == *'"binary_sha256"'* ]] || {
     echo "verified-binary install did not persist release metadata for doctor" >&2
+    exit 1
+  }
+  cmp -s "$tmp/release-metadata.json" "$tmp/verified-data/thegn/release-metadata.json" || {
+    echo "installer did not persist the complete staged release record" >&2
+    exit 1
+  }
+  python3 - "$tmp/verified-data/thegn/release-metadata.json" "$tmp/verified-install/bin/thegn" <<'PY'
+import hashlib
+import json
+import pathlib
+import sys
+record = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert record["binary_sha256"] == hashlib.sha256(pathlib.Path(sys.argv[2]).read_bytes()).hexdigest()
+PY
+  [[ $(<"$tmp/verified-install/bin/tg-tui") == *'THEGN_BATTERIES_CONTEXT=release'* &&
+    $(<"$tmp/verified-install/bin/tg-tui") == *"THEGN_BATTERIES_BINARY=$tmp/verified-install/bin/thegn"* &&
+    $(<"$tmp/verified-install/bin/tg-tui") == *"THEGN_BATTERIES_RELEASE_METADATA=$tmp/verified-data/thegn/release-metadata.json"* &&
+    $(<"$tmp/verified-install/bin/tg-tui") == *'THEGN_BATTERIES_REINSTALL="nix run github:blakeashleyjr/thegn#batteries-release"'* ]] || {
+    echo "verified installer wrapper did not persist the runtime discovery contract" >&2
+    exit 1
+  }
+  info="$($tmp/verified-install/bin/tg-tui --batteries-info)"
+  [[ $info == *'"context": "release"'* && $info == *"$tmp/verified-install/bin/thegn"* &&
+    $info == *"$tmp/verified-data/thegn/release-metadata.json"* && $info == *'batteries-release'* ]] || {
+    echo "launcher discovery did not report release metadata and recovery information" >&2
+    exit 1
+  }
+  rm "$tmp/verified-data/thegn/release-metadata.json"
+  info="$($tmp/verified-install/bin/tg-tui --batteries-info)"
+  [[ $info == *'"context": "release"'* && $info == *'"release_metadata":'* &&
+    $info == *'batteries-release'* ]] || {
+    echo "installer wrapper lost recovery information when release metadata was removed" >&2
+    exit 1
+  }
+  rm "$tmp/verified-install/bin/thegn"
+  info="$($tmp/verified-install/bin/tg-tui --batteries-info)"
+  [[ $info == *'"context": "release"'* && $info == *"$tmp/verified-install/bin/thegn"* &&
+    $info == *'batteries-release'* ]] || {
+    echo "installer wrapper lost executable discovery or recovery information after binary removal" >&2
     exit 1
   }
 

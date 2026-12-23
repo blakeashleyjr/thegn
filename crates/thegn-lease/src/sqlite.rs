@@ -200,18 +200,26 @@ impl CommandQueue {
             .collect::<Result<Vec<_>, _>>()?
         };
         let mut claimed = Vec::with_capacity(ids.len());
-        for (run, prior, deadline) in ids {
-            let epoch = prior.checked_add(1).ok_or(QueueError::Invalid)?;
-            let expiry = now.saturating_add(ttl_ms as u64).min(deadline as u64);
-            let expiry_sql = sqlite_integer(expiry)?;
-            tx.execute("UPDATE command_queue SET state='leased',epoch=?2 WHERE run_id=?1 AND state='queued'", params![run, epoch])?;
-            tx.execute("INSERT INTO command_attempt(run_id,epoch,worker_id,state,expires_ms) VALUES(?1,?2,?3,'leased',?4)", params![run, epoch, worker_id, expiry_sql])?;
-            claimed.push(QueuedAttempt {
-                run_id: run,
-                worker_id: worker_id.to_owned(),
-                epoch: epoch as u64,
-                expires_at_ms: expiry,
-            });
+        {
+            let mut update = tx.prepare(
+                "UPDATE command_queue SET state='leased',epoch=?2 WHERE run_id=?1 AND state='queued'",
+            )?;
+            let mut insert = tx.prepare(
+                "INSERT INTO command_attempt(run_id,epoch,worker_id,state,expires_ms) VALUES(?1,?2,?3,'leased',?4)",
+            )?;
+            for (run, prior, deadline) in ids {
+                let epoch = prior.checked_add(1).ok_or(QueueError::Invalid)?;
+                let expiry = now.saturating_add(ttl_ms as u64).min(deadline as u64);
+                let expiry_sql = sqlite_integer(expiry)?;
+                update.execute(params![run, epoch])?;
+                insert.execute(params![run, epoch, worker_id, expiry_sql])?;
+                claimed.push(QueuedAttempt {
+                    run_id: run,
+                    worker_id: worker_id.to_owned(),
+                    epoch: epoch as u64,
+                    expires_at_ms: expiry,
+                });
+            }
         }
         tx.commit()?;
         Ok(claimed)
@@ -464,6 +472,7 @@ impl CommandQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use std::{
         sync::{
             Arc,
@@ -1153,6 +1162,54 @@ mod tests {
                 assert!(matches!(result, Err(QueueError::Fenced)));
             }
         }
+    }
+
+    #[test]
+    fn sqlite_claim_prepares_attempt_statements_once_per_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(1));
+        let mut store = queue(&path, now);
+        for i in 0..MAX_CLAIMS {
+            store
+                .admit(
+                    &format!("run-{i:02}"),
+                    &format!("key-{i:02}"),
+                    "digest",
+                    1_000,
+                )
+                .unwrap();
+        }
+        let updates = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inserts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (update_count, insert_count) = (updates.clone(), inserts.clone());
+        store
+            .conn
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                match ctx.action {
+                    AuthAction::Update {
+                        table_name: "command_queue",
+                        column_name: "epoch",
+                    } => update_count.fetch_add(1, Ordering::SeqCst),
+                    AuthAction::Insert {
+                        table_name: "command_attempt",
+                    } => insert_count.fetch_add(1, Ordering::SeqCst),
+                    _ => 0,
+                };
+                Authorization::Allow
+            }))
+            .unwrap();
+
+        let claimed = store.claim("worker", MAX_CLAIMS, 10).unwrap();
+
+        assert_eq!(claimed.len(), MAX_CLAIMS);
+        for (i, attempt) in claimed.iter().enumerate() {
+            assert_eq!(attempt.run_id, format!("run-{i:02}"));
+            assert_eq!(attempt.epoch, 1);
+            assert_eq!(attempt.expires_at_ms, 11);
+        }
+        assert_eq!(updates.load(Ordering::SeqCst), 1);
+        assert_eq!(inserts.load(Ordering::SeqCst), 1);
     }
 
     #[test]

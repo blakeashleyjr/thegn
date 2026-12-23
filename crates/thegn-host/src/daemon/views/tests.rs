@@ -296,6 +296,8 @@ async fn with_no_subscriber_nothing_runs_at_all() {
     hub.poke(&TopicId::Containers);
     hub.poke(&TopicId::Panel("/w".into()));
     hub.poke(&TopicId::Config);
+    hub.poke(&TopicId::Shares);
+    hub.poke(&TopicId::Plugins);
     note_output(Some("/w"), None);
     advance_by(Duration::from_secs(60)).await;
     assert_eq!(builder.builds(), 0);
@@ -1732,6 +1734,11 @@ fn the_registry_serves_every_known_topic_kind_once() {
     // The service host's container estate is workspace data on a timer.
     let containers = spec_for(&TopicId::Containers).unwrap();
     assert!(!containers.user_level && containers.time_driven);
+    let plugins = spec_for(&TopicId::Plugins).unwrap();
+    assert!(
+        plugins.user_level && plugins.time_driven,
+        "segment text is personal; the liveness re-check is a timer"
+    );
     let review = spec_for(&panel_section("/w", PanelSection::Review)).unwrap();
     assert!(review.time_driven);
     assert_eq!(review.pacing.min_interval, Duration::from_secs(60));
@@ -1749,6 +1756,7 @@ fn the_registry_serves_every_known_topic_kind_once() {
             "pipeline.v1".to_owned(),
             "shares.v1".to_owned(),
             "containers.v1".to_owned(),
+            "plugins.v1".to_owned(),
             "observer-readonly".to_owned(),
             // Added by the native-client work: attach input acknowledgements
             // and replayable mutations.

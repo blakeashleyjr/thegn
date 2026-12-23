@@ -1084,9 +1084,8 @@ fn counts_toward_cap(record: &VpsRecord, scope: ReserveScope, account: &str) -> 
         matches!(scope, ReserveScope::Provider(provider) if record.provider != provider);
     let other_account =
         !account.is_empty() && !record.account.is_empty() && record.account != account;
-    !other_provider
-        && !other_account
-        && !(record.provider == "sprites" && record.state == "disowned")
+    let disowned_sprite = record.provider == "sprites" && record.state == "disowned";
+    !(other_provider || other_account || disowned_sprite)
 }
 
 fn occupied_at(
@@ -1107,7 +1106,9 @@ fn occupied_at(
         let stem = Path::new(&file_name)
             .file_stem()
             .and_then(|stem| stem.to_str());
-        if stem == excluded_name {
+        // A non-UTF-8 stem is `None`; it must never match an absent exclusion,
+        // or an unreadable record would silently stop counting.
+        if excluded_name.is_some() && stem == excluded_name {
             continue;
         }
         let other_record = if matches!(scope, ReserveScope::Provider(_)) || !account.is_empty() {
@@ -2909,6 +2910,36 @@ mod tests {
         let record = rec("a", "creating");
         reserve_at(dir, &record, 1, ReserveScope::All).unwrap();
         assert_eq!(list_at(dir), vec![record]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_utf8_record_names_count_as_occupied() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write_at(dir, &rec("valid", "creating")).unwrap();
+        std::fs::write(
+            dir.join(std::ffi::OsStr::from_bytes(b"\xff.json")),
+            b"{not json",
+        )
+        .unwrap();
+
+        for scope in [ReserveScope::All, ReserveScope::Provider("hetzner")] {
+            let result = reserve_at(dir, &rec("blocked", "creating"), 2, scope);
+            assert!(
+                matches!(
+                    &result,
+                    Err(ReserveError::AtCap {
+                        occupied: 2,
+                        cap: 2
+                    })
+                ),
+                "unexpected reservation result: {result:?}"
+            );
+        }
+        assert!(read_at(dir, "blocked").is_none());
     }
 
     #[test]

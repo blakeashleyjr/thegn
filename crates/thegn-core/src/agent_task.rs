@@ -406,6 +406,88 @@ pub fn render_prompt(template: &str, vars: &TaskVars) -> Result<String, Template
     render(template, vars, false)
 }
 
+/// Render a prompt while retaining at most `max_bytes`, reporting the full
+/// rendered byte length. Produces the same text as
+/// `bound_text(&render_prompt(...), max_bytes)` without materializing an
+/// oversized intermediate when a template repeats a large binding.
+pub(crate) fn render_prompt_capped(
+    template: &str,
+    vars: &TaskVars,
+    max_bytes: usize,
+) -> Result<(String, usize), TemplateError> {
+    let pieces = parse(template)?;
+    let mut total = 0usize;
+    for piece in &pieces {
+        total = total.saturating_add(piece_value(piece, vars)?.len());
+    }
+    if total <= max_bytes {
+        let mut out = String::with_capacity(total);
+        for piece in &pieces {
+            out.push_str(piece_value(piece, vars)?);
+        }
+        return Ok((out, total));
+    }
+    if max_bytes == 0 {
+        return Ok((String::new(), total));
+    }
+    let marker = if TEXT_OMISSION_MARKER.len() <= max_bytes {
+        TEXT_OMISSION_MARKER
+    } else {
+        ""
+    };
+    let content_budget = max_bytes - marker.len();
+    let head_budget = content_budget / 2;
+    let tail_budget = content_budget - head_budget;
+    let mut head = String::with_capacity(head_budget);
+    for piece in &pieces {
+        let remaining = head_budget - head.len();
+        if remaining == 0 {
+            break;
+        }
+        let value = piece_value(piece, vars)?;
+        if value.len() <= remaining {
+            head.push_str(value);
+        } else {
+            let cut = floor_char_boundary(value, remaining);
+            head.push_str(&value[..cut]);
+            break;
+        }
+    }
+    let mut tail_parts: Vec<&str> = Vec::new();
+    let mut remaining = tail_budget;
+    for piece in pieces.iter().rev() {
+        if remaining == 0 {
+            break;
+        }
+        let value = piece_value(piece, vars)?;
+        if value.len() <= remaining {
+            tail_parts.push(value);
+            remaining -= value.len();
+        } else {
+            let start = ceil_char_boundary(value, value.len() - remaining);
+            tail_parts.push(&value[start..]);
+            remaining = 0;
+        }
+    }
+    let mut out = String::with_capacity(max_bytes);
+    out.push_str(&head);
+    out.push_str(marker);
+    for part in tail_parts.iter().rev() {
+        out.push_str(part);
+    }
+    Ok((out, total))
+}
+
+fn piece_value<'a>(piece: &'a Piece, vars: &'a TaskVars) -> Result<&'a str, TemplateError> {
+    match piece {
+        Piece::Lit(text) => Ok(text.as_str()),
+        Piece::Var(name) => vars.get(name).ok_or_else(|| TemplateError::UnknownVar {
+            name: name.clone(),
+            valid: vars.names().into_iter().map(String::from).collect(),
+        }),
+    }
+}
+
 /// Render an agent task prompt and cap aggregate output while preserving
 /// head/tail context.
 pub fn render_task_prompt(template: &str, vars: &TaskVars) -> Result<String, TemplateError> {
@@ -2429,6 +2511,22 @@ mod tests {
         assert!(rendered.contains("task data omitted"));
         assert!(rendered.starts_with("界"));
         assert!(rendered.ends_with("界"));
+    }
+
+    #[test]
+    fn render_prompt_capped_matches_bound_text_for_every_cap() {
+        let vars = TaskVars::new()
+            .set("a", "界".repeat(40))
+            .set("b", "tail");
+        for template in ["{a}", "{a}{b}", "x{{a}}y{a}", "hello"] {
+            let full = render_prompt(template, &vars).unwrap();
+            for max in [0usize, 1, 4, 12, 32, 100, 1000] {
+                let expected = bound_text(&full, max);
+                let (rendered, total) = render_prompt_capped(template, &vars, max).unwrap();
+                assert_eq!(total, full.len(), "{template:?} max={max}");
+                assert_eq!(rendered, expected, "{template:?} max={max}");
+            }
+        }
     }
 
     #[test]

@@ -230,10 +230,12 @@ pub fn weekday_headers(week_start: Weekday, style: WeekdayStyle) -> [&'static st
 
 /// Number of days in a month, leap years included.
 pub fn days_in_month(year: i32, month: u32) -> Option<u32> {
-    let first = NaiveDate::from_ymd_opt(year, month, 1)?;
-    let next = next_month(year, month)?;
-    let next_first = NaiveDate::from_ymd_opt(next.0, next.1, 1)?;
-    Some((next_first - first).num_days() as u32)
+    // Probe the month's own last day rather than measuring to the 1st of the
+    // next month: the final representable month has no next month, and would
+    // otherwise report no length at all.
+    (28..=31)
+        .rev()
+        .find(|day| NaiveDate::from_ymd_opt(year, month, *day).is_some())
 }
 
 /// The first and last date of a month.

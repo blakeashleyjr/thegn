@@ -351,6 +351,8 @@ fn spawn_worker_inner(
                     let disk_changed = disk_every_slots != next.disk_every_slots;
                     let loc_changed = loc_every_slots != next.loc_every_slots;
                     let fleet_changed = fleet_every_slots != next.fleet_every_slots;
+                    let clock_changed = clock_period_secs.load(Ordering::Relaxed)
+                        != next.clock_period_secs.load(Ordering::Relaxed);
                     let rearm = |old: u64, new: u64, tick: u64| {
                         (old != new).then_some(tick.saturating_add(new))
                     };
@@ -426,7 +428,14 @@ fn spawn_worker_inner(
                     if fleet_changed {
                         fleet_after = fleet_every.map(|n| ticks.saturating_add(n)).unwrap_or(0);
                     }
-                    last_clock_unit = clock_unit(&clock_period_secs, io.now_secs());
+                    // Units of a different period are not comparable, so a
+                    // new period re-bases. An unchanged period keeps the last
+                    // observed unit: re-basing it here would swallow a display
+                    // boundary crossed since the previous slot (a stale
+                    // minute for up to a whole period after any reload).
+                    if clock_changed {
+                        last_clock_unit = clock_unit(&clock_period_secs, io.now_secs());
+                    }
                     active_generation = generation;
                 }
             }

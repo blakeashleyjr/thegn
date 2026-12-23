@@ -43,3 +43,26 @@ explicit network-denied error. Container startup failures, missing markers,
 timeouts, listener failures, and missing host addressing are inconclusive.
 The positive/negative decision must be reviewed against all per-case rows; a
 nonzero command exit by itself is never evidence of isolation.
+
+## Seatbelt primitives (WS05-P0-06)
+
+`cases/seatbelt-primitives.sh` holds the hand-written `sandbox-exec -p` probes
+for the 19 Seatbelt cornerstone cases (V-SB, V-PTY, V-PATH-03, V-HOME, V-UNIX-01,
+V-NET-01/06, V-VIO-01, V-NEST-02, V-LOG-01). It uses the same JSON-lines runner
+and redaction as the OCI cases. Run it from an interactive terminal, with a
+second terminal tab open, on macOS 26.x Apple silicon and on macOS 15, and once
+more as a non-admin user:
+
+```sh
+bash test/macos/cases/seatbelt-primitives.sh "$HOME/spike-evidence/WS05-P0-06-$(sw_vers -productVersion)-$(date +%F-%H%M%S)"
+```
+
+Attack rows (another terminal's tty, a unix listener outside the grant, a
+deny-all network, firmlink spellings, the private-HOME canaries) run the same
+command unsandboxed first. Their `-verdict` line is `pass` only when that
+control worked and the sandboxed run was denied; a failed control or a timeout
+is `inconclusive`, never a pass. The final line lists any V-PTY-07 or V-UNIX-01
+failure as a blocker to raise at once. The script never prints the contents of
+a real user file: the real `~/.ssh`, global preferences and `log show` are
+probed with their output discarded or counted. The host's LAN address used by
+V-NET-06 is redacted from the JSONL and kept in the private output directory.

@@ -152,17 +152,67 @@ fn pick_runtime(
     Err(anyhow!(message))
 }
 
-/// Probe every likely runtime once and pick the one that holds `container`.
-pub fn resolve_container_runtime(container: &str) -> Result<(Vec<String>, BTreeSet<u16>)> {
-    let command = ss_probe_cmd();
-    let outcomes = likely_runtimes()
+type ProbeWork = Box<dyn FnOnce() -> Reach + Send + 'static>;
+
+/// Ask every runtime at the same time and return the answers in `runtimes`
+/// order. Each probe is a bounded subprocess, so probing in turn makes the
+/// detector wait for the sum of the runtimes' answers (a hung daemon costs its
+/// whole timeout before the next runtime is even asked) where waiting for the
+/// slowest one is enough.
+fn probe_runtimes<P>(runtimes: Vec<OciRuntime>, probe: P) -> Vec<(OciRuntime, Reach)>
+where
+    P: Fn(&OciRuntime) -> Reach + Send + Sync + 'static,
+{
+    probe_runtimes_with(runtimes, probe, |name, work| {
+        thegn_core::thread_name::try_spawn_named(name, work)
+    })
+}
+
+fn probe_runtimes_with<P>(
+    runtimes: Vec<OciRuntime>,
+    probe: P,
+    spawn: impl Fn(&'static str, ProbeWork) -> std::io::Result<std::thread::JoinHandle<Reach>>,
+) -> Vec<(OciRuntime, Reach)>
+where
+    P: Fn(&OciRuntime) -> Reach + Send + Sync + 'static,
+{
+    let probe = std::sync::Arc::new(probe);
+    let mut workers = Vec::with_capacity(runtimes.len());
+    for runtime in runtimes {
+        let probe = std::sync::Arc::clone(&probe);
+        let claimed = runtime.clone();
+        let work: ProbeWork = Box::new(move || probe(&claimed));
+        // A refused thread fails closed for this runtime instead of unwinding
+        // the detector; the other workers still start and are all joined below.
+        let handle = spawn("thegn-fwd-probe", work);
+        workers.push((runtime, handle));
+    }
+    workers
         .into_iter()
-        .map(|runtime| {
-            let reach = classify_probe(exec_in(&runtime, container, &command));
+        .map(|(runtime, handle)| {
+            let reach = match handle {
+                Ok(handle) => handle
+                    .join()
+                    .unwrap_or_else(|_| Reach::Unknown("runtime probe panicked".to_string())),
+                Err(error) => Reach::Unknown(format!(
+                    "runtime probe thread failed to start: {error}"
+                )),
+            };
             (runtime, reach)
         })
-        .collect();
-    pick_runtime(container, outcomes)
+        .collect()
+}
+
+/// Probe every likely runtime once, concurrently, and pick the one that holds
+/// `container`.
+pub fn resolve_container_runtime(container: &str) -> Result<(Vec<String>, BTreeSet<u16>)> {
+    let container = container.to_string();
+    let probe_container = container.clone();
+    let command = ss_probe_cmd();
+    let outcomes = probe_runtimes(likely_runtimes(), move |runtime| {
+        classify_probe(exec_in(runtime, &probe_container, &command))
+    });
+    pick_runtime(&container, outcomes)
 }
 
 /// Probe ports through the already-resolved runtime prefix only.
@@ -199,8 +249,13 @@ pub fn exec_bridge_argv(rt_prefix: &[String], container: &str, port: u16) -> Vec
 /// exists, not by its exit status: socat exits non-zero when a bridged
 /// connection ends with a reset, and an `||` chain would then open a second,
 /// unrequested connection to the same port through `nc`.
+///
+/// socat runs without `-d0`: releases before 1.8 (still what Debian 12 and
+/// Ubuntu 22.04 images install) reject that option with a usage error and
+/// exit 1, which would end every bridged connection before it dialled. Its
+/// diagnostics are discarded through the stderr redirect instead.
 fn bridge_script(port: u16) -> String {
     format!(
-        "if command -v socat >/dev/null 2>&1; then socat -d0 STDIO TCP:127.0.0.1:{port} 2>/dev/null; status=$?; if [ \"$status\" -eq 126 ] || [ \"$status\" -eq 127 ]; then exec nc 127.0.0.1 {port}; fi; exit \"$status\"; else exec nc 127.0.0.1 {port}; fi"
+        "if command -v socat >/dev/null 2>&1; then socat STDIO TCP:127.0.0.1:{port} 2>/dev/null; status=$?; if [ \"$status\" -eq 126 ] || [ \"$status\" -eq 127 ]; then exec nc 127.0.0.1 {port}; fi; exit \"$status\"; else exec nc 127.0.0.1 {port}; fi"
     )
 }

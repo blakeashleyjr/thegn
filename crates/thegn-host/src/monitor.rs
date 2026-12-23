@@ -1203,8 +1203,9 @@ impl MonitorOverlay {
         //     never change what the key then means.
         // (b) A pending remove arm is consumed before the two sub-modes see
         //     input, so every event except a plain Containers-tab x ends it.
-        // (c) The two sub-modes own every key while active, so a `/` filter or
-        //     a y/n confirmation is never half-swallowed by global handlers.
+        // (c) The two sub-modes own every unmodified key while active, so a `/`
+        //     filter or a y/n confirmation is never half-swallowed by global
+        //     handlers. Modifier chords are resolved first, below.
         self.notice = None;
         // Only an unmodified x on the Containers tab can complete a pending
         // remove confirmation. Consume the arm for every other event, including
@@ -1215,16 +1216,16 @@ impl MonitorOverlay {
         {
             self.remove_armed = None;
         }
-        if self.filtering {
-            return self.filter_key(key);
-        }
-        if self.confirm.is_some() {
-            return self.confirm_key(key);
-        }
         // Alt/Super chords belong to the compositor, not to us — and that means
         // HANDING THEM BACK, not swallowing them. Checked before CTRL so a
         // `Ctrl Alt …` chord (the monitor's own open chord among them) passes
         // too, which is what lets the opening chord toggle the modal shut.
+        //
+        // Both modifier arms run BEFORE the sub-modes: those match bare
+        // characters without looking at modifiers, so a chord reaching them
+        // was read as its letter. `Ctrl-C` in the signal menu sent SIGCONT
+        // (`c`) instead of getting the user out, `Ctrl-Y` confirmed a pending
+        // KILL, and a filter swallowed `Ctrl-W` as a typed `w`.
         if mods.intersects(Modifiers::ALT | Modifiers::SUPER) {
             return MonitorOutcome::Passthrough;
         }
@@ -1237,6 +1238,12 @@ impl MonitorOverlay {
                 KeyCode::Char('g' | 'G') => MonitorOutcome::Passthrough,
                 _ => MonitorOutcome::Pending,
             };
+        }
+        if self.filtering {
+            return self.filter_key(key);
+        }
+        if self.confirm.is_some() {
+            return self.confirm_key(key);
         }
         if crate::input::is_escape_key(key) {
             // An applied filter is the most local active state: Esc clears it
@@ -1364,16 +1371,18 @@ impl MonitorOverlay {
             // the viewport; on a graph tab there is no cursor, so they move the
             // viewport directly. `End` used to move the viewport and leave `sel`
             // behind, which is how the two drifted apart.
+            // An empty list has no cursor either, so it scrolls like a graph
+            // tab — the same split `nav` makes for the other movement keys.
             KeyCode::Home => {
                 self.sel = 0;
                 self.follow = true;
-                if !self.is_list_tab() {
+                if !self.has_row_cursor() {
                     self.scroll[self.tab.index()] = 0;
                 }
                 MonitorOutcome::Pending
             }
             KeyCode::End | KeyCode::Char('G') => {
-                if self.is_list_tab() {
+                if self.has_row_cursor() {
                     self.sel = self.row_len().saturating_sub(1);
                     self.follow = true;
                 } else {
@@ -1419,14 +1428,19 @@ impl MonitorOverlay {
     fn nav(&mut self, delta: isize) {
         // Clamp at BOTH ends against the list's own row count — a cursor past
         // the last row would act on nothing, or on a row that scrolled away.
-        let len = self.row_len();
-        if self.is_list_tab() && len > 0 {
-            let max = len.saturating_sub(1) as isize;
+        if self.has_row_cursor() {
+            let max = self.row_len().saturating_sub(1) as isize;
             self.sel = (self.sel as isize + delta).clamp(0, max) as usize;
             self.follow = true;
             return;
         }
         self.scroll_by(delta);
+    }
+
+    /// Whether the movement keys drive a row cursor rather than the viewport:
+    /// a list tab that currently has at least one row.
+    fn has_row_cursor(&self) -> bool {
+        self.is_list_tab() && self.row_len() > 0
     }
 
     /// Filter-input sub-mode: edit `self.filter`, or leave it. Every key is

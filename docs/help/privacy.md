@@ -177,7 +177,11 @@ persist_registers = true` opts in to keeping it across restarts; turning it
   API key for this feature.
 - **Cover art — `[media] show_art = true`:** when the Now-Playing panel receives
   an HTTP(S) artwork URL from a media player, thegn fetches the image off the UI
-  loop with bounded size and address and redirect checks.
+  loop with bounded size and address and redirect checks. A `file://` URL or an
+  absolute path is read from disk instead, only when it resolves to a regular
+  file under the system temporary directory, `$XDG_RUNTIME_DIR`,
+  `$XDG_CACHE_HOME` (or `~/.cache`) or `~/Music`; symlinks that lead elsewhere
+  are refused. Local artwork is read only on Linux; other platforms refuse it.
   `[media] enabled = false` turns media off.
 
 ### Only if you enable or run it

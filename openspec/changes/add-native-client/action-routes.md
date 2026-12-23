@@ -23,8 +23,8 @@ with the helper or picker commit it calls. The machine-readable twin is
 | ---------------- | ------- |
 | `Local`          | 59      |
 | `Session`        | 51      |
-| `Catalog`        | 27      |
-| `CatalogMissing` | 17      |
+| `Catalog`        | 29      |
+| `CatalogMissing` | 15      |
 | `HostOnly`       | 16      |
 | **Total**        | **170** |
 
@@ -64,8 +64,8 @@ covers three different things:
 | ---------------- | ----------- | ------- |
 | `Local`          | 51          | 59      |
 | `Session`        | 49          | 51      |
-| `Catalog`        | 27          | 27      |
-| `CatalogMissing` | 1           | 17      |
+| `Catalog`        | 27          | 29      |
+| `CatalogMissing` | 1           | 15      |
 | `HostOnly`       | 8           | 16      |
 | **Total**        | **136**     | **170** |
 
@@ -347,6 +347,8 @@ The reasons:
 | `open-info`                  | Info screen                          | `info.get`                      | 27460: `detail::info::target_for` + `detail::info::spawn` → `cmd::info::gather`, now also the daemon's `info.get` (same `InfoReport`; redacted for a caller that is not admin) |
 | `pr-queue-add`               | PR queue: watch this PR              | `pr_queue.add`                  | 26413: `pr_queue::spawn_add` → `queue_pr` (also the daemon's `pr_queue.add`)                                                                                                   |
 | `pr-queue-refresh`           | PR queue: refresh now                | `pr_queue.refresh`              | 26426: `pr_queue::spawn_drive`; the daemon's `pr_queue.refresh` starts the producer's own headless pass                                                                        |
+| `share-worktree-port`        | Share worktree port                  | `shares.start`                  | 26491: `share_panel::begin_share_port` prompt; the daemon's `shares.start` starts the tunnel on the service's own `ShareSupervisor`, so the share outlives every client        |
+| `stop-worktree-share`        | Stop worktree shares                 | `shares.stop`                   | 26498: `host::stop_worktree_share`; the daemon's `shares.stop` stops the shares the service supervises and deletes their rows                                                  |
 
 ## CatalogMissing
 
@@ -364,30 +366,28 @@ The reasons:
 | `merge-drain`           | Merge queue: drain (agent autopilot)                 | `merge.drain`             | 26663: `merge_queue::dispatch_drain` → agent-autopilot drain off-loop                                                                                                                                                                                                       |
 | `save-layout`           | Save layout as…                                      | `layouts.save`            | 27272 → commit 20160: `db.put_layout(name, spec_json)`                                                                                                                                                                                                                      |
 | `pr-review-task-handle` | PR review task: handle queued                        | `pr_queue.handle_review`  | 26451: picks a queued review task; `pr_queue::spawn_handle` → `review_task_handoff::handle`                                                                                                                                                                                 |
-| `share-worktree-port`   | Share worktree port                                  | `shares.start`            | 26491: `share_panel::begin_share_port` prompt; commit starts a tunnel on the UI-owned `ShareSupervisor`                                                                                                                                                                     |
-| `stop-worktree-share`   | Stop worktree shares                                 | `shares.stop`             | 26498: `host::stop_worktree_share` → `share_supervisor.stop` + DB row deletes                                                                                                                                                                                               |
 | `jump-lead`             | Jump to the Lead                                     | `lead.open`               | 29622 → `jump_lead!` (8902): `lead::group::jump` reads `[lead]` and the setup facts (bubblewrap, daemon Lead listener, login), then opens the guided setup menu, activates the Lead terminal group, or writes the `lead` terminal registry row and pushes the group _(low)_ |
 | `retry-pullbacks`       | Retry failed pull-backs                              | `env.sync_retry`          | 27045: `cmd::env_sync_retry::spawn_retry` reads the provider sync journal and pulls retained sandbox data back into worktrees off-loop; never tears a sandbox down                                                                                                          |
 
 ## HostOnly
 
-| Action id               | Label                                 | Target | Evidence                                                                                                                     |
-| ----------------------- | ------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------- |
-| `redraw`                | Redraw screen                         | -      | 27252: `full_repaint = true` — heals the outer terminal's diff baseline                                                      |
-| `switch-profile`        | Switch profile                        | -      | 25980: profile palette; pick 21810 spawns a new terminal window running `thegn` on that profile                              |
-| `toggle-corner`         | Toggle corner overlay (video)         | -      | 26057: spawns the corner pin and relays kitty graphics to the outer terminal (`writer.try_submit_oob`)                       |
-| `plugin-app-drafts`     | Plugin app: draft recovery            | -      | 25451: `plugin_apps::command_active(&mut app_host, …)` — plugin app tabs run in the UI process _(low)_                       |
-| `plugin-app-requests`   | Plugin app: request recovery          | -      | 25451: `plugin_apps::command_active(&mut app_host, …)` — plugin app tabs run in the UI process _(low)_                       |
-| `media-chapter-next`    | Media: Next chapter (video)           | -      | `App::dispatch` sends `MediaCommand::ChapterNext`; the native media worker gates `chapter_next` on `MediaCaps::chapters` |
-| `media-chapter-prev`    | Media: Previous chapter (video)       | -      | `App::dispatch` sends `MediaCommand::ChapterPrev`; the native media worker gates `chapter_prev` on `MediaCaps::chapters` |
+| Action id               | Label                                 | Target | Evidence                                                                                                                       |
+| ----------------------- | ------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------ |
+| `redraw`                | Redraw screen                         | -      | 27252: `full_repaint = true` — heals the outer terminal's diff baseline                                                        |
+| `switch-profile`        | Switch profile                        | -      | 25980: profile palette; pick 21810 spawns a new terminal window running `thegn` on that profile                                |
+| `toggle-corner`         | Toggle corner overlay (video)         | -      | 26057: spawns the corner pin and relays kitty graphics to the outer terminal (`writer.try_submit_oob`)                         |
+| `plugin-app-drafts`     | Plugin app: draft recovery            | -      | 25451: `plugin_apps::command_active(&mut app_host, …)` — plugin app tabs run in the UI process _(low)_                         |
+| `plugin-app-requests`   | Plugin app: request recovery          | -      | 25451: `plugin_apps::command_active(&mut app_host, …)` — plugin app tabs run in the UI process _(low)_                         |
+| `media-chapter-next`    | Media: Next chapter (video)           | -      | `App::dispatch` sends `MediaCommand::ChapterNext`; the native media worker gates `chapter_next` on `MediaCaps::chapters`       |
+| `media-chapter-prev`    | Media: Previous chapter (video)       | -      | `App::dispatch` sends `MediaCommand::ChapterPrev`; the native media worker gates `chapter_prev` on `MediaCaps::chapters`       |
 | `media-fullscreen`      | Media: Toggle fullscreen (video)      | -      | `App::dispatch` sends `MediaCommand::Fullscreen`; the native media worker gates `toggle_fullscreen` on `MediaCaps::fullscreen` |
-| `media-select-playlist` | Media: Select playlist…               | -      | Registered in the GUI; picker and activation implementation pending review |
-| `media-select-player`   | Media: Select player…                 | -      | Registered in the GUI; picker and retained selection implementation pending review |
-| `voice-toggle`          | Voice: toggle recording               | -      | 25459: `voice::toggle` — host microphone capture, transcript pasted into the pane _(low)_                                    |
-| `voice-cancel`          | Voice: cancel recording/transcription | -      | 25469: `voice::cancel` _(low)_                                                                                               |
-| `toggle-recorder`       | Toggle GUI composed-view recorder     | -      | `gui/thegn-gui/src/app.rs` dispatches locally to `shell::toggle_recorder`; native `recorder.rs` writes the composed GUI cast |
-| `notify-dnd-toggle`     | Notifications: Toggle do-not-disturb  | -      | 28621: `notify_state.toggle_dnd()` — the delivering process's routing override; no daemon producer reads it (lane V1)        |
-| `notify-mode-cycle`     | Notifications: Cycle routing mode     | -      | 28629: `notify_state.cycle_mode()` — the delivering process's routing mode; no daemon producer reads it (lane V1)            |
+| `media-select-playlist` | Media: Select playlist…               | -      | Registered in the GUI; picker and activation implementation pending review                                                     |
+| `media-select-player`   | Media: Select player…                 | -      | Registered in the GUI; picker and retained selection implementation pending review                                             |
+| `voice-toggle`          | Voice: toggle recording               | -      | 25459: `voice::toggle` — host microphone capture, transcript pasted into the pane _(low)_                                      |
+| `voice-cancel`          | Voice: cancel recording/transcription | -      | 25469: `voice::cancel` _(low)_                                                                                                 |
+| `toggle-recorder`       | Toggle GUI composed-view recorder     | -      | `gui/thegn-gui/src/app.rs` dispatches locally to `shell::toggle_recorder`; native `recorder.rs` writes the composed GUI cast   |
+| `notify-dnd-toggle`     | Notifications: Toggle do-not-disturb  | -      | 28621: `notify_state.toggle_dnd()` — the delivering process's routing override; no daemon producer reads it (lane V1)          |
+| `notify-mode-cycle`     | Notifications: Cycle routing mode     | -      | 28629: `notify_state.cycle_mode()` — the delivering process's routing mode; no daemon producer reads it (lane V1)              |
 
 ## (a) Proposed `SessionOp`
 
@@ -500,8 +500,8 @@ by calling it. Scope uses the existing `control::Scope` levels.
 | `pr_queue.add`                                       | write | `handlers::pr_queue::spawn_add`                                                                                                                                             | 1: `pr-queue-add`                                       |
 | `pr_queue.refresh`                                   | write | `handlers::pr_queue::spawn_drive`                                                                                                                                           | 1: `pr-queue-refresh`                                   |
 | `pr_queue.handle_review`                             | exec  | `handlers::pr_queue::spawn_handle` → `review_task_handoff::handle`                                                                                                          | 1: `pr-review-task-handle`                              |
-| `shares.start`                                       | admin | `share::ShareSupervisor` (UI-process owned today; exposes a port publicly)                                                                                                  | 1: `share-worktree-port`                                |
-| `shares.stop`                                        | write | `handlers::host::stop_worktree_share` (444)                                                                                                                                 | 1: `stop-worktree-share`                                |
+| `shares.start`                                       | admin | `daemon::share_service` (`DaemonService::native_shares_start`): the service's own `share::ShareSupervisor`; exposes a port publicly                                         | 1: `share-worktree-port`                                |
+| `shares.stop`                                        | write | `daemon::share_service` (`DaemonService::native_shares_stop`); the terminal UI's own shares still stop through `handlers::host::stop_worktree_share`                        | 1: `stop-worktree-share`                                |
 | `environments.create`                                | admin | `cmd/env.rs` `create_env` (280): config write + secret backend                                                                                                              | 1: `new-environment`                                    |
 | `config.set`                                         | admin | `thegn_core::config_write::{set_key, set_string_array, upsert_host, upsert_forge, upsert_issue_account}` via `handlers::onboarding`                                         | 1: `setup-wizard`                                       |
 | `toolchain.install`                                  | exec  | `mise_provider::install`                                                                                                                                                    | 1: `toolchain-install`                                  |
@@ -511,6 +511,18 @@ by calling it. Scope uses the existing `control::Scope` levels.
 | `lead.open`                                          | exec  | `lead::group::jump` and `lead::setup` (the setup probe, the `lead` terminal registry row, the group push); refused to a Lead-confined caller, as every Lead-opening verb is | 1: `jump-lead`                                          |
 | `info.get`                                           | read  | `detail::info::target_for` and `cmd::info` (`thegn_core::info_model::InfoReport`, schema 1, the same report `thegn info --json` prints)                                     | 1: `open-info`                                          |
 | `env.sync_retry`                                     | exec  | `cmd::env_sync_retry::retry_failed` (reads `thegn_svc::sync_journal`, pulls back, never destroys a sandbox)                                                                 | 1: `retry-pullbacks`                                    |
+
+**Landed (THE-3715).** `shares.start`, `shares.stop`, `forwards.add` and
+`forwards.remove` are catalog rows on HTTP and CLI, backed by supervisors the
+service owns (`daemon::share_service`). A share or forward started through them
+stays up after every client has gone, and a daemon holding one does not
+idle-exit. That moved `share-worktree-port` and `stop-worktree-share` from
+`CatalogMissing` to `Catalog`. The terminal UI still starts its own shares on
+its own supervisor; a row it owns is refused by `shares.start` (`conflict`) and
+left alone by `shares.stop`, and the service's rows carry the service process
+as owner so the terminal UI's startup restore leaves them alone. Forwards have
+no native action (the terminal UI's detector adds them), so `forwards.*` has no
+action row.
 
 **Landed (lane K, batch 1).** `git.sync`, `git.diff`, `bindings.list`,
 `bindings.set`, `workspaces.list`, `workspaces.add`, `workspaces.remove`,

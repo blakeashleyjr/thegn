@@ -163,6 +163,9 @@ pub static ROUTES: &[Route] = &[
     route("/v1/bindings", &["bindings.list", "bindings.set"], || {
         get(http::bindings_list).post(http::bindings_set)
     }),
+    route("/v1/connections/act", &["connections.act"], || {
+        post(http::connections_act)
+    }),
     route("/v1/pool/target", &["pool.target_adjust"], || {
         post(http::pool_target_adjust)
     }),
@@ -236,6 +239,18 @@ pub static ROUTES: &[Route] = &[
     route("/v1/pr_queue/refresh", &["pr_queue.refresh"], || {
         post(http::pr_queue_refresh)
     }),
+    route("/v1/shares/start", &["shares.start"], || {
+        post(http::shares_start)
+    }),
+    route("/v1/shares/stop", &["shares.stop"], || {
+        post(http::shares_stop)
+    }),
+    route("/v1/forwards/add", &["forwards.add"], || {
+        post(http::forwards_add)
+    }),
+    route("/v1/forwards/remove", &["forwards.remove"], || {
+        post(http::forwards_remove)
+    }),
     route("/v1/info", &["info.get"], || get(http::info_get)),
     route("/v1/ci/runs", &["ci.runs"], || get(http_ci::ci_runs)),
     route("/v1/ci/logs", &["ci.logs"], || get(http_ci::ci_logs)),
@@ -303,6 +318,9 @@ pub static ROUTES: &[Route] = &[
     // b155 Lead spine.
     route("/v1/approvals/redeem", &["approvals.redeem"], || {
         post(http_lead::approvals_redeem)
+    }),
+    route("/v1/approvals/answer", &["approvals.answer"], || {
+        post(http_lead::approvals_answer)
     }),
     route("/v1/automations/halt", &["automations.halt"], || {
         post(http_lead::automations_halt)
@@ -442,6 +460,7 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
     ("workspaces.remove", "POST", "/v1/workspaces/remove"),
     ("bindings.list", "GET", "/v1/bindings"),
     ("bindings.set", "POST", "/v1/bindings"),
+    ("connections.act", "POST", "/v1/connections/act"),
     ("pool.target_adjust", "POST", "/v1/pool/target"),
     ("notify.mark_read", "POST", "/v1/notify/read"),
     ("notify.mark_all_read", "POST", "/v1/notify/read-all"),
@@ -477,6 +496,10 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
     ("pr_queue.list", "GET", "/v1/pr_queue"),
     ("pr_queue.add", "POST", "/v1/pr_queue/add"),
     ("pr_queue.refresh", "POST", "/v1/pr_queue/refresh"),
+    ("shares.start", "POST", "/v1/shares/start"),
+    ("shares.stop", "POST", "/v1/shares/stop"),
+    ("forwards.add", "POST", "/v1/forwards/add"),
+    ("forwards.remove", "POST", "/v1/forwards/remove"),
     ("info.get", "GET", "/v1/info"),
     ("placement.inspect", "POST", "/v1/placement/inspect"),
     ("ci.runs", "GET", "/v1/ci/runs"),
@@ -505,6 +528,7 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
     ("automations.pause", "POST", "/v1/automations/pause"),
     ("automations.resume", "POST", "/v1/automations/resume"),
     ("approvals.redeem", "POST", "/v1/approvals/redeem"),
+    ("approvals.answer", "POST", "/v1/approvals/answer"),
     ("automations.halt", "POST", "/v1/automations/halt"),
     // Agent-only cloud workers (THE-2878).
     ("workers.spawn", "POST", "/v1/workers/spawn"),
@@ -530,29 +554,63 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
 ];
 
 /// Published per-capability route metadata used by the idempotency adapter.
-/// The flag is read from the reviewed TSV so route classification cannot drift
-/// from the mutation contract.
+/// The flags are read from the reviewed TSV so route classification cannot
+/// drift from the mutation contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RouteRow {
     pub capability: &'static str,
     pub method: &'static str,
     pub path: &'static str,
     pub idempotent_by_key: bool,
+    /// [`durable_idempotency`] for `capability`: the key is claimed in the
+    /// durable table by the HTTP adapter.
+    pub durable_idempotency: bool,
 }
 
-pub(super) fn route_row_for_request(method: &str, path: &str) -> Option<RouteRow> {
-    API_CALLS
-        .iter()
-        .find_map(|&(capability, route_method, template)| {
-            (route_method == method && path_matches(template, path)).then(|| RouteRow {
+/// One [`RouteRow`] per [`API_CALLS`] row, in the same order, built once. The
+/// idempotency adapter resolves EVERY request through this table, so the
+/// catalog lookups behind the two flags must not be repeated per request.
+fn route_rows() -> &'static [RouteRow] {
+    static ROWS: std::sync::OnceLock<Vec<RouteRow>> = std::sync::OnceLock::new();
+    ROWS.get_or_init(|| {
+        API_CALLS
+            .iter()
+            .map(|&(capability, method, path)| RouteRow {
                 capability,
-                method: route_method,
-                path: template,
+                method,
+                path,
                 idempotent_by_key: idempotent_by_key(capability),
+                durable_idempotency: durable_idempotency(capability),
             })
-        })
+            .collect()
+    })
 }
 
+#[cfg(test)]
+pub(super) fn route_row_for_request(method: &str, path: &str) -> Option<RouteRow> {
+    route_rows()
+        .iter()
+        .find(|row| row.method == method && path_matches(row.path, path))
+        .copied()
+}
+
+/// Resolve the capability for a route Axum actually matched.
+///
+/// `template` is the router's `MatchedPath` (for example
+/// `/v1/sessions/{s}/split`), not the raw request path. Resolving by the
+/// router's own template classifies exactly the handler Axum selected: an
+/// empty interior parameter (`POST /v1/sessions//split`, which matchit accepts
+/// as an empty `{s}`) still takes the by-key path, while a path Axum did not
+/// route (a trailing slash or a doubled literal segment) has no matched
+/// template and never claims a key.
+pub(super) fn route_row_for_template(method: &str, template: &str) -> Option<RouteRow> {
+    route_rows()
+        .iter()
+        .find(|row| row.method == method && row.path == template)
+        .copied()
+}
+
+#[cfg(test)]
 fn path_matches(template: &str, path: &str) -> bool {
     let template = template.split('/').filter(|s| !s.is_empty());
     let path = path.split('/').filter(|s| !s.is_empty());
@@ -602,9 +660,13 @@ pub(super) fn durable_idempotency(capability: &str) -> bool {
 pub(crate) fn verb_idempotent_by_key(verb: thegn_core::control::Verb) -> bool {
     use std::collections::HashSet;
     use std::sync::OnceLock;
-    static BY_KEY: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    use thegn_core::control::Verb;
+    // Keyed by `Verb`, not by its `Debug` name: this runs per gRPC call and
+    // behind every HTTP capability check, and must not format a `String` to
+    // answer. The TSV names are resolved against `Verb::ALL` once.
+    static BY_KEY: OnceLock<HashSet<Verb>> = OnceLock::new();
     let by_key = BY_KEY.get_or_init(|| {
-        include_str!("../../../../test/mutating-verbs.tsv")
+        let names: HashSet<&'static str> = include_str!("../../../../test/mutating-verbs.tsv")
             .lines()
             .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
             .filter_map(|line| {
@@ -612,9 +674,14 @@ pub(crate) fn verb_idempotent_by_key(verb: thegn_core::control::Verb) -> bool {
                 let verb = columns.next()?;
                 (columns.nth(3)? == "by-key").then_some(verb)
             })
+            .collect();
+        Verb::ALL
+            .iter()
+            .copied()
+            .filter(|verb| names.contains(format!("{verb:?}").as_str()))
             .collect()
     });
-    by_key.contains(format!("{verb:?}").as_str())
+    by_key.contains(&verb)
 }
 
 /// The `(method, path)` for a capability, if it is generically callable.
@@ -1190,8 +1257,75 @@ mod tests {
                 row.0
             );
         }
-        assert!(path_matches("/v1/sessions/{s}", "/v1/sessions/s-1"));
-        assert!(!path_matches("/v1/sessions/{s}", "/v1/sessions/s-1/input"));
+    }
+
+    #[test]
+    fn route_resolution_and_idempotency_flags_do_not_allocate_per_request() {
+        use crate::bridge::test_alloc::measure;
+        // The idempotency adapter resolves every HTTP request here, and gRPC
+        // asks the verb question per call. Warm the one-time tables, then the
+        // steady state must be allocation-free: no `Debug`-formatted verb name
+        // per lookup.
+        let warm = route_row_for_request("POST", "/v1/sessions/s-1/input");
+        assert!(verb_idempotent_by_key(thegn_core::control::Verb::SendInput));
+        let (rows, counts) = measure(|| {
+            [
+                route_row_for_request("POST", "/v1/sessions/s-1/input"),
+                route_row_for_request("GET", "/v1/git/status"),
+                route_row_for_request("POST", "/v1/worktrees"),
+                route_row_for_request("GET", "/v1/nope"),
+            ]
+        });
+        assert_eq!(counts.requested_bytes, 0, "route resolution allocated");
+        assert_eq!(rows[0], warm);
+        assert_eq!(rows[3], None);
+        let (flags, counts) = measure(|| {
+            (
+                verb_idempotent_by_key(thegn_core::control::Verb::SendInput),
+                idempotent_by_key("worktrees.create"),
+                durable_idempotency("sessions.input"),
+                durable_idempotency("git.status"),
+            )
+        });
+        assert_eq!(counts.requested_bytes, 0, "idempotency flags allocated");
+        assert_eq!(flags, (true, true, false, false));
+    }
+
+    #[test]
+    fn cached_route_rows_match_the_per_capability_idempotency_policy() {
+        // The cached table must answer exactly what the uncached policy
+        // functions answer, row for row and in `API_CALLS` order.
+        assert_eq!(route_rows().len(), API_CALLS.len());
+        for (row, (capability, method, path)) in route_rows().iter().zip(API_CALLS) {
+            assert_eq!(
+                (row.capability, row.method, row.path),
+                (*capability, *method, *path)
+            );
+            assert_eq!(row.idempotent_by_key, idempotent_by_key(capability));
+            assert_eq!(row.durable_idempotency, durable_idempotency(capability));
+            assert!(
+                !row.durable_idempotency || row.idempotent_by_key,
+                "{capability}: durable implies by-key"
+            );
+        }
+        // The verb set is the TSV's `by-key` rows, resolved by name.
+        let by_key: std::collections::HashSet<&str> =
+            include_str!("../../../../test/mutating-verbs.tsv")
+                .lines()
+                .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+                .filter_map(|line| {
+                    let mut columns = line.split('\t');
+                    let verb = columns.next()?;
+                    (columns.nth(3)? == "by-key").then_some(verb)
+                })
+                .collect();
+        let mut resolved = 0;
+        for verb in thegn_core::control::Verb::ALL {
+            let expected = by_key.contains(format!("{verb:?}").as_str());
+            assert_eq!(verb_idempotent_by_key(*verb), expected, "{verb:?}");
+            resolved += usize::from(expected);
+        }
+        assert_eq!(resolved, by_key.len(), "a by-key TSV row names no Verb");
     }
 
     #[test]
@@ -1208,33 +1342,50 @@ mod tests {
 
     #[test]
     fn every_route_resolves_to_its_own_capability_for_the_idempotency_adapter() {
-        // The adapter finds a request's capability by `(method, path)` against
-        // the route table with `{param}` wildcards. A literal route that a
-        // wildcard route listed earlier would shadow (`/v1/x/open` vs
-        // `/v1/x/{id}`) would be classified as the wrong capability, and a
-        // by-key verb could slip past the adapter or a read be claimed. Every
-        // template, with each placeholder filled by a plausible id, must
-        // resolve to exactly itself.
+        // The adapter resolves a request by the router's `MatchedPath`
+        // template. Every published template must resolve to exactly itself.
         for (capability, method, template) in API_CALLS {
-            let path = template
-                .split('/')
-                .map(|part| {
-                    if part.starts_with('{') && part.ends_with('}') {
-                        "id-1"
-                    } else {
-                        part
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("/");
-            let resolved = route_row_for_request(method, &path)
-                .unwrap_or_else(|| panic!("{method} {path} resolves to no capability"));
+            let resolved = route_row_for_template(method, template)
+                .unwrap_or_else(|| panic!("{method} {template} resolves to no capability"));
             assert_eq!(
                 (resolved.capability, resolved.path),
                 (*capability, *template),
-                "{method} {path} was claimed by another route"
+                "{method} {template} was claimed by another route"
             );
         }
+    }
+
+    #[test]
+    fn idempotency_adapter_resolves_only_registered_templates() {
+        // The adapter looks up the router's `MatchedPath` template, never a
+        // raw request path. A concrete path (including one with an empty
+        // interior parameter that the router accepts) is not a template, and
+        // an unserved path has no matched template at all.
+        for (method, value) in [
+            ("POST", "/v1/worktrees/"),
+            ("POST", "//v1/worktrees"),
+            ("POST", "/v1//worktrees"),
+            ("POST", "v1/worktrees"),
+            ("POST", "/v1/sessions/s-1/split"),
+            ("POST", "/v1/sessions//split"),
+            ("POST", "/v1/issues//comment"),
+        ] {
+            assert_eq!(
+                route_row_for_template(method, value),
+                None,
+                "{method} {value} is not a registered template"
+            );
+        }
+        let row = route_row_for_template("POST", "/v1/worktrees").unwrap();
+        assert_eq!(row.capability, "worktrees.create");
+        let row = route_row_for_template("POST", "/v1/sessions/{s}/split").unwrap();
+        assert_eq!(row.capability, "sessions.split");
+        let row = route_row_for_template("POST", "/v1/issues/{id}/comment").unwrap();
+        assert_eq!(row.capability, "issues.comment");
+        assert_eq!(
+            route_row_for_template("GET", "/v1/sessions/{s}/split"),
+            None
+        );
     }
 
     #[test]

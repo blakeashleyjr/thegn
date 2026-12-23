@@ -118,7 +118,7 @@ impl Invitation {
     }
 
     pub fn qr_text(&self) -> Result<String, String> {
-        let encoded = format!("{QR_PREFIX}{}", URL_SAFE_NO_PAD.encode(self.encode()?));
+        let encoded = format!("{QR_PREFIX}{}", self.encode()?);
         if encoded.len() > MAX_INVITATION_BYTES {
             return Err("invitation QR text exceeds 4 KiB".into());
         }
@@ -132,20 +132,24 @@ impl Invitation {
         let input = input.trim_ascii();
         let decoded;
         let json = if input.starts_with(QR_PREFIX.as_bytes()) {
-            let encoded = &input[QR_PREFIX.len()..];
-            let padded = GeneralPurpose::new(
-                &base64::alphabet::URL_SAFE,
-                GeneralPurposeConfig::new()
-                    .with_decode_padding_mode(DecodePaddingMode::Indifferent),
-            );
-            decoded = URL_SAFE_NO_PAD
-                .decode(encoded)
-                .or_else(|_| padded.decode(encoded))
-                .map_err(|_| "invitation QR text is not valid base64url".to_owned())?;
-            if decoded.len() > MAX_INVITATION_BYTES {
-                return Err("invitation exceeds 4 KiB".into());
+            let payload = &input[QR_PREFIX.len()..];
+            if payload.starts_with(b"{") {
+                payload
+            } else {
+                let padded = GeneralPurpose::new(
+                    &base64::alphabet::URL_SAFE,
+                    GeneralPurposeConfig::new()
+                        .with_decode_padding_mode(DecodePaddingMode::Indifferent),
+                );
+                decoded = URL_SAFE_NO_PAD
+                    .decode(payload)
+                    .or_else(|_| padded.decode(payload))
+                    .map_err(|_| "invitation QR text is not valid base64url".to_owned())?;
+                if decoded.len() > MAX_INVITATION_BYTES {
+                    return Err("invitation exceeds 4 KiB".into());
+                }
+                decoded.as_slice()
             }
-            decoded.as_slice()
         } else {
             input
         };
@@ -308,12 +312,22 @@ mod tests {
         let invite = v2();
         let qr = invite.qr_text().unwrap();
         assert!(qr.starts_with(QR_PREFIX));
-        assert!(
-            qr[QR_PREFIX.len()..]
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        );
+        assert_eq!(&qr[QR_PREFIX.len()..], invite.encode().unwrap().as_str());
         assert_eq!(Invitation::parse(qr.as_bytes()).unwrap(), invite);
+        assert_eq!(
+            Invitation::parse(format!("{qr}\n").as_bytes()).unwrap(),
+            invite
+        );
+    }
+
+    #[test]
+    fn legacy_base64url_qr_text_still_parses() {
+        let invite = v2();
+        let unpadded = format!(
+            "{QR_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(invite.encode().unwrap())
+        );
+        assert_eq!(Invitation::parse(unpadded.as_bytes()).unwrap(), invite);
         let mut padded_json = invite.encode().unwrap();
         let padded_encoded = loop {
             let encoded = base64::engine::general_purpose::URL_SAFE.encode(&padded_json);
@@ -325,10 +339,6 @@ mod tests {
         let padded = format!("{QR_PREFIX}{padded_encoded}");
         assert!(padded.ends_with('='));
         assert_eq!(Invitation::parse(padded.as_bytes()).unwrap(), invite);
-        assert_eq!(
-            Invitation::parse(format!("{qr}\n").as_bytes()).unwrap(),
-            invite
-        );
     }
 
     #[test]
@@ -389,10 +399,7 @@ mod tests {
         assert!(invite.encode().unwrap().contains("tgc1_x"));
         assert_eq!(
             invite.qr_text().unwrap(),
-            format!(
-                "{QR_PREFIX}{}",
-                URL_SAFE_NO_PAD.encode(invite.encode().unwrap())
-            )
+            format!("{QR_PREFIX}{}", invite.encode().unwrap())
         );
     }
 }

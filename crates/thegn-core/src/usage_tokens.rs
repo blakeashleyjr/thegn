@@ -19,6 +19,7 @@
 //!    This parser reads only the top-level counters and never descends.
 
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 /// One bucket's token counters. Claude reports cache reads and cache writes
@@ -83,8 +84,15 @@ impl TokenRollup {
             (&mut self.by_model, model),
             (&mut self.by_project, project),
         ] {
-            if !key.is_empty() {
-                map.entry(key.to_string()).or_default().add(t);
+            if key.is_empty() {
+                continue;
+            }
+            // Look up by `&str` first: `entry` needs an owned key, and a
+            // transcript has a handful of buckets but many thousands of
+            // records, so allocating the key per record is almost all waste.
+            match map.get_mut(key) {
+                Some(bucket) => bucket.add(t),
+                None => map.entry(key.to_string()).or_default().add(t),
             }
         }
     }
@@ -123,36 +131,54 @@ impl TokenRollup {
 }
 
 fn top(map: &BTreeMap<String, TranscriptTokens>, n: usize) -> Vec<(String, TranscriptTokens)> {
-    let mut v: Vec<(String, TranscriptTokens)> = map.iter().map(|(k, t)| (k.clone(), *t)).collect();
+    // Rank borrowed entries and clone only the `n` keys kept: this runs on
+    // the render path, and the map can hold far more buckets than are shown.
+    let mut v: Vec<(&String, &TranscriptTokens)> = map.iter().collect();
     // Descending by size, then by key: without the tiebreak two equal buckets
     // could swap places between polls and flicker.
-    v.sort_by(|a, b| b.1.total().cmp(&a.1.total()).then(a.0.cmp(&b.0)));
-    v.truncate(n);
-    v
+    v.sort_by(|a, b| b.1.total().cmp(&a.1.total()).then(a.0.cmp(b.0)));
+    v.into_iter()
+        .take(n)
+        .map(|(k, t)| (k.clone(), *t))
+        .collect()
 }
 
 // --- line shape -------------------------------------------------------------
 
+// String fields borrow from the line (`Cow` falls back to an owned copy only
+// when the JSON string holds an escape). Most transcript lines carry no usage
+// at all, and owning these fields cost several allocations per such line.
 #[derive(Debug, Deserialize)]
-struct Line {
-    #[serde(default, rename = "requestId")]
-    request_id: Option<String>,
-    #[serde(default)]
-    uuid: Option<String>,
-    #[serde(default)]
-    timestamp: Option<String>,
-    #[serde(default)]
-    cwd: Option<String>,
-    #[serde(default)]
-    message: Option<Message>,
+struct Line<'a> {
+    #[serde(default, borrow, deserialize_with = "opt_cow", rename = "requestId")]
+    request_id: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "opt_cow")]
+    uuid: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "opt_cow")]
+    timestamp: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "opt_cow")]
+    cwd: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    message: Option<Message<'a>>,
+}
+
+/// `Option<Cow<str>>` alone always deserializes owned: serde borrows only for a
+/// field typed exactly `Cow<str>`. The newtype puts the `Cow` in that position.
+fn opt_cow<'de, D>(d: D) -> Result<Option<Cow<'de, str>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct Borrowed<'a>(#[serde(borrow)] Cow<'a, str>);
+    Ok(Option::<Borrowed<'de>>::deserialize(d)?.map(|b| b.0))
 }
 
 #[derive(Debug, Deserialize)]
-struct Message {
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    model: Option<String>,
+struct Message<'a> {
+    #[serde(default, borrow, deserialize_with = "opt_cow")]
+    id: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "opt_cow")]
+    model: Option<Cow<'a, str>>,
     #[serde(default)]
     usage: Option<Usage>,
 }
@@ -182,35 +208,43 @@ struct OutputDetails {
 /// The `YYYY-MM-DD` prefix of an ISO-8601 stamp. Deliberately a slice rather
 /// than a parse: the day bucket needs no calendar arithmetic, and a chrono
 /// dependency here would drag a clock into a pure module.
-fn day_of(ts: &str) -> String {
+fn day_of(ts: &str) -> &str {
     match ts.len() >= 10 && ts.is_char_boundary(10) {
-        true => ts[..10].to_string(),
-        false => String::new(),
+        true => &ts[..10],
+        false => "",
     }
 }
 
 /// The project bucket for a record: the working directory's last path segment,
 /// falling back to the caller's `default_project` (the transcript's own
 /// directory name) when the record carries no `cwd`.
-fn project_of(cwd: Option<&str>, default_project: &str) -> String {
+fn project_of<'a>(cwd: Option<&'a str>, default_project: &'a str) -> &'a str {
     cwd.and_then(|c| {
         c.trim_end_matches(['/', '\\'])
             .rsplit(['/', '\\'])
             .next()
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
     })
-    .unwrap_or_else(|| default_project.to_string())
+    .unwrap_or(default_project)
 }
 
 /// The dedup identity of a record. `requestId` is the API request; pairing it
 /// with the message id (as ccusage does) also separates two responses that a
 /// harness reported under one request. Records with neither can't be deduped
 /// and are counted once each.
-fn dedup_key(l: &Line, msg: &Message) -> Option<String> {
+fn dedup_key(l: &Line<'_>, msg: &Message<'_>) -> Option<String> {
     match (l.request_id.as_deref(), msg.id.as_deref()) {
-        (None, None) => l.uuid.clone(),
-        (r, m) => Some(format!("{}|{}", r.unwrap_or("-"), m.unwrap_or("-"))),
+        (None, None) => l.uuid.as_deref().map(str::to_string),
+        (r, m) => {
+            // Sized up front: `format!` under-reserves here and reallocates,
+            // and this runs once per counted record.
+            let (r, m) = (r.unwrap_or("-"), m.unwrap_or("-"));
+            let mut key = String::with_capacity(r.len() + 1 + m.len());
+            key.push_str(r);
+            key.push('|');
+            key.push_str(m);
+            Some(key)
+        }
     }
 }
 
@@ -267,9 +301,9 @@ pub fn fold_transcript(
             continue; // streaming re-emit of a response already counted
         }
         acc.record(
-            &l.timestamp.as_deref().map(day_of).unwrap_or_default(),
+            l.timestamp.as_deref().map(day_of).unwrap_or_default(),
             msg.model.as_deref().unwrap_or_default(),
-            &project_of(l.cwd.as_deref(), default_project),
+            project_of(l.cwd.as_deref(), default_project),
             &t,
         );
     }
@@ -475,6 +509,22 @@ mod tests {
         let r = fold(&[zero, &record("r1", "m1", 10, 20)]);
         assert_eq!(r.records, 1);
         assert_eq!(r.total.input, 10);
+    }
+
+    #[test]
+    fn escaped_strings_still_bucket_and_dedup() {
+        // Fields are borrowed from the line where possible; a JSON escape
+        // forces an owned copy, and that path must bucket exactly the same.
+        let line = r#"{"requestId":"r\u0031","timestamp":"2026-08-22T00:00:00Z","cwd":"C:\\src\\th\u00e9gn",
+            "message":{"id":"m1","model":"claude-\"q\"","usage":{"input_tokens":4,"output_tokens":1}}}"#
+            .replace('\n', "");
+        let plain = r#"{"requestId":"r1","message":{"id":"m1","usage":{"input_tokens":4,"output_tokens":1}}}"#;
+        let r = fold(&[&line, plain]);
+        // `r\u0031` is `r1`: the unescaped id dedups against the plain line.
+        assert_eq!(r.records, 1);
+        assert_eq!(r.by_project.keys().collect::<Vec<_>>(), ["th\u{e9}gn"]);
+        assert_eq!(r.by_model.keys().collect::<Vec<_>>(), ["claude-\"q\""]);
+        assert_eq!(r.by_day.keys().collect::<Vec<_>>(), ["2026-08-22"]);
     }
 
     #[test]

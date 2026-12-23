@@ -66,6 +66,15 @@ fn strict_frame_decoder_accepts_only_canonical_rpc_frames() {
             FrameReject::Member,
         ),
         (r#"{"id":1,"id":2,"result":0}"#, FrameReject::Member),
+        (
+            r#"{"id":7,"result":1,"params":{}}"#,
+            FrameReject::Member,
+        ),
+        (
+            r#"{"id":7,"error":{"code":"invalid","message":"bad"},"params":null}"#,
+            FrameReject::Member,
+        ),
+        (r#"{"id":7,"error":null}"#, FrameReject::ResponseArms),
         (r#"{"method":"x","id":null}"#, FrameReject::Id),
         (r#"{"method":"x","id":-1}"#, FrameReject::Id),
         (r#"{"method":"x","id":"1"}"#, FrameReject::Id),
@@ -76,6 +85,29 @@ fn strict_frame_decoder_accepts_only_canonical_rpc_frames() {
     for (text, expected) in rejected {
         assert_eq!(decode_frame(text).unwrap_err(), expected, "frame {text:?}");
     }
+}
+
+#[test]
+fn canonical_message_and_result_frames_avoid_a_second_deserialization() {
+    use thegn_core::plugin_api::Frame;
+
+    reset_second_pass_decodes_for_test();
+    let message = decode_frame(r#"{"id":9,"method":"x","params":{"a":1}}"#).unwrap();
+    assert!(matches!(message, Frame::Message(_)));
+    let response = decode_frame(r#"{"id":10,"result":{"a":1}}"#).unwrap();
+    assert!(matches!(response, Frame::Response(_)));
+    assert_eq!(
+        second_pass_decodes_for_test(),
+        0,
+        "a message or result must be built without re-deserializing the Value tree"
+    );
+    let error = decode_frame(r#"{"id":11,"error":{"code":"invalid","message":"bad"}}"#).unwrap();
+    assert!(matches!(error, Frame::Response(_)));
+    assert_eq!(
+        second_pass_decodes_for_test(),
+        1,
+        "only an error member still uses the derived deserializer"
+    );
 }
 
 #[test]
@@ -95,6 +127,65 @@ fn frame_depth_is_bounded_before_json_materialization() {
     );
     assert!(json_depth_exceeds(&over_limit, MAX_FRAME_DEPTH));
     assert!(matches!(decode_frame(&over_limit), Err(FrameReject::Depth)));
+}
+
+/// The deepest widget tree `AppView::validate` accepts, as the SDK frames it.
+fn deepest_valid_app_update() -> String {
+    use thegn_core::plugin_app::{AppView, SplitChild, Widget};
+
+    let mut root = Widget::Text {
+        id: "leaf".into(),
+        title: String::new(),
+        text: "valid".into(),
+    };
+    for n in 0..12 {
+        root = Widget::WeightedSplit {
+            id: format!("split-{n}"),
+            vertical: false,
+            children: vec![SplitChild {
+                widget: Box::new(root),
+                weight: 1,
+                min_size: 1,
+            }],
+        };
+    }
+    let view = AppView {
+        state_scope: "test".into(),
+        revision: 1,
+        status: String::new(),
+        root,
+    };
+    view.validate().unwrap();
+    serde_json::json!({"method":"update","params":{"surface":"test.workspace","app":view}})
+        .to_string()
+}
+
+#[test]
+fn deepest_valid_app_view_passes_the_host_frame_decoder() {
+    use thegn_core::plugin_app::AppView;
+
+    let text = deepest_valid_app_update();
+    // Envelope, params, app, then three containers per weighted split, then the leaf.
+    assert!(json_depth_exceeds(&text, 39));
+    assert!(!json_depth_exceeds(&text, 40));
+
+    let Ok(Frame::Message(message)) = decode_frame(&text) else {
+        panic!("host rejected the deepest valid app update");
+    };
+    assert_eq!(message.method, "update");
+    let view: AppView = serde_json::from_value(message.params["app"].clone()).unwrap();
+    view.validate().unwrap();
+}
+
+#[test]
+fn host_frame_depth_matches_the_plugin_sdk() {
+    // The SDK is deliberately not a dependency of any workspace member, so pin
+    // its literal here: a frame it can write must be one the host can read.
+    let sdk = include_str!("../../../thegn-plugin-sdk/src/canonical.rs");
+    assert!(
+        sdk.contains(&format!("json_depth_exceeds(text, {MAX_FRAME_DEPTH})")),
+        "plugin SDK frame depth no longer matches MAX_FRAME_DEPTH"
+    );
 }
 
 #[test]
@@ -276,6 +367,36 @@ fn inherited_git_state_is_scrubbed() {
     let out = run(r#"echo "{\"method\":\"v\",\"params\":{\"g\":\"${GIT_DIR:-unset}\"}}""#).unwrap();
     unsafe { std::env::remove_var("GIT_DIR") };
     assert_eq!(out.messages[0].params["g"], "unset");
+}
+
+#[test]
+fn every_repo_targeting_git_env_var_is_scrubbed() {
+    // Configured env entries reach the child through `env`, bypassing the
+    // untrusted ambient allowlist; every repo-targeting variable must still be
+    // removed so a plugin's git cannot be aimed at thegn's repo.
+    let mut env = BTreeMap::new();
+    for var in thegn_core::util::GIT_ENV_VARS {
+        env.insert(var.to_string(), "/nonexistent/git-state".to_string());
+    }
+    let out = spawn_ndjson(
+        &sh(
+            r#"printf '{"method":"v","params":{"dir":"%s","index":"%s","work":"%s","common":"%s","ns":"%s","objects":"%s","alternates":"%s"}}\n' "${GIT_DIR:-unset}" "${GIT_INDEX_FILE:-unset}" "${GIT_WORK_TREE:-unset}" "${GIT_COMMON_DIR:-unset}" "${GIT_NAMESPACE:-unset}" "${GIT_OBJECT_DIRECTORY:-unset}" "${GIT_ALTERNATE_OBJECT_DIRECTORIES:-unset}""#,
+        ),
+        &env,
+        None,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert_eq!(out.messages.len(), 1, "junk: {:?}", out.junk);
+    let params = out.messages[0].params.as_object().expect("object params");
+    assert_eq!(params.len(), 7);
+    for (name, value) in params {
+        assert_eq!(
+            value.as_str(),
+            Some("unset"),
+            "{name} leaked into the plugin environment"
+        );
+    }
 }
 
 #[test]
@@ -497,6 +618,50 @@ fn runner_reports_an_exit_observation_error_as_protocol() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn leader_exit_observation_retries_after_eintr() {
+    let mut child = Command::new("sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !leader_exited_nowait(pid).unwrap() {
+        assert!(std::time::Instant::now() < deadline, "child did not exit");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    inject_test_run_fault(TestRunFault::LeaderExitInterrupted);
+    let observed = leader_exited_nowait(pid);
+    child.wait().unwrap();
+    assert!(observed.unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_group_scan_tolerates_non_utf8_process_names() {
+    let root = tempfile::tempdir().unwrap();
+    let pid_dir = root.path().join("4242");
+    std::fs::create_dir_all(&pid_dir).unwrap();
+    let mut stat = b"4242 (bad".to_vec();
+    stat.push(0xff);
+    stat.extend_from_slice(
+        b"name) S 1 4242 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 123 0 0\n",
+    );
+    std::fs::write(pid_dir.join("stat"), stat).unwrap();
+    assert!(process_group_has_live_members_in(root.path(), 4242).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_group_scan_ignores_malformed_stat_without_closing_parenthesis() {
+    let root = tempfile::tempdir().unwrap();
+    let pid_dir = root.path().join("4242");
+    std::fs::create_dir_all(&pid_dir).unwrap();
+    std::fs::write(pid_dir.join("stat"), b"4242 S 1 1 0 0 0\n").unwrap();
+    assert!(!process_group_has_live_members_in(root.path(), 1).unwrap());
+}
+
 /// THE-3341: a pipe reader that misses its receive margin is a timeout only
 /// when the run's own deadline expired.
 #[test]
@@ -647,6 +812,63 @@ fn shared_framer_accepts_exact_crlf_limit_across_chunks_and_rejects_one_over() {
     assert_eq!(lines.0[0], "x".repeat(MAX_LINE_BYTES));
     assert_eq!(lines.0[1], "after");
     assert!(truncated, "the one-byte-over CRLF record is truncated");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn absent_process_group_skips_the_proc_scan() {
+    // Linux caps PIDs below this value, so no live process group can use it.
+    let absent_pgid = 1_000_000_000u32;
+    // SAFETY: signal 0 only checks whether the process group exists.
+    assert_eq!(unsafe { libc::kill(-(absent_pgid as i32), 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+
+    reset_group_proc_scans_for_test();
+    assert!(!process_group_has_live_members(absent_pgid).unwrap());
+    assert_eq!(
+        group_proc_scans_for_test(),
+        0,
+        "an absent process group must not scan /proc"
+    );
+}
+
+#[test]
+fn blank_lines_at_the_line_limit_are_not_truncation() {
+    #[derive(Default)]
+    struct Count(usize);
+
+    impl NdjsonSink for Count {
+        fn line(&mut self, _text: &str) -> bool {
+            self.0 += 1;
+            true
+        }
+    }
+
+    let line = "{\"method\":\"x\"}\n";
+    let messages = line.repeat(MAX_LINES);
+    let mut framer = OutputFramer::new(Count::default());
+    framer.push(messages.as_bytes());
+    framer.push(b"\n   \n");
+    let (sink, truncated) = framer.finish(true);
+    assert_eq!(sink.0, MAX_LINES);
+    assert!(!truncated, "ignored blank lines are not extra output");
+
+    let mut framer = OutputFramer::new(Count::default());
+    framer.push(messages.as_bytes());
+    framer.push(b"{\"method\":\"y\"}\n");
+    let (sink, truncated) = framer.finish(true);
+    assert_eq!(sink.0, MAX_LINES);
+    assert!(truncated, "a real line past the limit is truncation");
+
+    let mut framer = OutputFramer::new(Count::default());
+    framer.push(messages.as_bytes());
+    framer.push(b"   ");
+    let (sink, truncated) = framer.finish(true);
+    assert_eq!(sink.0, MAX_LINES);
+    assert!(!truncated, "trailing whitespace at EOF is not a record");
 }
 
 #[test]

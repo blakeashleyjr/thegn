@@ -295,9 +295,16 @@ pub fn summarize<'a>(states: impl IntoIterator<Item = &'a CiState>) -> CiSummary
 /// wins as the representative: showing red while a sibling is green is a far
 /// smaller error than showing green while a sibling is red.
 pub fn latest_per_workflow(runs: &[CiRun]) -> Vec<&CiRun> {
+    latest_per_workflow_where(runs, |_| true)
+}
+
+/// [`latest_per_workflow`] over only the runs `keep` accepts: the filter is
+/// applied *before* choosing each workflow's representative, so a newer run
+/// that is filtered out cannot hide an older kept run of the same workflow.
+pub fn latest_per_workflow_where(runs: &[CiRun], keep: impl Fn(&CiRun) -> bool) -> Vec<&CiRun> {
     let mut out: Vec<&CiRun> = Vec::new();
     let mut idx: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for r in runs {
+    for r in runs.iter().filter(|r| keep(r)) {
         match idx.get(r.workflow_key()) {
             None => {
                 idx.insert(r.workflow_key(), out.len());
@@ -370,18 +377,53 @@ pub fn line_is_failure(line: &str) -> bool {
     if l.starts_with("##[error]") {
         return true;
     }
-    let lower = l.to_ascii_lowercase();
-    lower.starts_with("error:")
-        || lower.starts_with("error ")
-        || lower.starts_with("fatal:")
-        || lower.starts_with("failed:")
-        || nonzero_exit_after(&lower, "exit code")
-        || nonzero_exit_after(&lower, "exited with code")
-        || nonzero_exit_after(&lower, "process completed with exit code")
-        || lower.contains("test failed")
-        || lower.contains("build failed")
-        || lower.contains("failures:")
-        || lower.contains("panicked at")
+    starts_with_ascii_case_insensitive(l, "error:")
+        || starts_with_ascii_case_insensitive(l, "error ")
+        || starts_with_ascii_case_insensitive(l, "fatal:")
+        || starts_with_ascii_case_insensitive(l, "failed:")
+        || nonzero_exit_after(l, "exit code")
+        || nonzero_exit_after(l, "exited with code")
+        || nonzero_exit_after(l, "process completed with exit code")
+        || contains_ascii_case_insensitive(l, "test failed")
+        || contains_ascii_case_insensitive(l, "build failed")
+        || reports_failures(l)
+        || contains_ascii_case_insensitive(l, "panicked at")
+}
+
+fn starts_with_ascii_case_insensitive(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|bytes| bytes.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    !needle.is_empty()
+        && haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// True when `failures:` or `errors:` appears as a heading or with anything
+/// but an explicit zero count after it, so a passing summary (`Tests run: 3,
+/// Failures: 0, Errors: 0`, Maven Surefire / JUnit) is not a failure marker.
+fn reports_failures(line: &str) -> bool {
+    ["failures:", "errors:"].into_iter().any(|marker| {
+        let marker_bytes = marker.as_bytes();
+        line.as_bytes()
+            .windows(marker_bytes.len())
+            .enumerate()
+            .any(|(i, window)| {
+                if !window.eq_ignore_ascii_case(marker_bytes) {
+                    return false;
+                }
+                let rest = line[i + marker.len()..].trim_start();
+                let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+                digits == 0 || rest.as_bytes()[..digits].iter().any(|b| *b != b'0')
+            })
+    })
 }
 
 /// True when `phrase` appears in `haystack` immediately followed by a **nonzero**
@@ -392,14 +434,32 @@ pub fn line_is_failure(line: &str) -> bool {
 /// only by accident. A phrase with no parseable trailing integer is not a match
 /// (conservative: avoids a false jump on ambiguous text).
 fn nonzero_exit_after(haystack: &str, phrase: &str) -> bool {
-    haystack.match_indices(phrase).any(|(i, _)| {
-        let rest = haystack[i + phrase.len()..].trim_start();
-        // Signal deaths and Windows NTSTATUS codes print negative
-        // (`exit code -1`, `exit code -1073741819`); any nonzero value counts.
-        let rest = rest.strip_prefix('-').unwrap_or(rest);
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        !digits.is_empty() && digits.bytes().any(|b| b != b'0')
-    })
+    let phrase_bytes = phrase.as_bytes();
+    if phrase_bytes.is_empty() {
+        return false;
+    }
+    haystack
+        .as_bytes()
+        .windows(phrase_bytes.len())
+        .enumerate()
+        .any(|(i, window)| {
+            if !window.eq_ignore_ascii_case(phrase_bytes) {
+                return false;
+            }
+            let rest = haystack[i + phrase.len()..].trim_start();
+            // Signal deaths and Windows NTSTATUS codes print negative
+            // (`exit code -1`, `exit code -1073741819`); any nonzero value counts.
+            let rest = rest.strip_prefix('-').unwrap_or(rest);
+            for byte in rest.bytes() {
+                if !byte.is_ascii_digit() {
+                    break;
+                }
+                if byte != b'0' {
+                    return true;
+                }
+            }
+            false
+        })
 }
 
 // --- dispatchable workflows (trigger, Phase B) ----------------------------
@@ -721,6 +781,45 @@ pub fn detect_ci_configs(repo_root: &Path) -> Vec<CiConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A summary that reports zero failures (Maven Surefire, JUnit) is a
+    /// success line; a bare `failures:` heading or a nonzero count is not.
+    #[test]
+    fn zero_failure_summaries_are_not_failure_lines() {
+        for ok in [
+            "Tests run: 12, Failures: 0, Errors: 0, Skipped: 1",
+            "[INFO] Tests run: 3, Failures: 0",
+            "failures:0",
+            "Failures:   000",
+        ] {
+            assert!(!line_is_failure(ok), "{ok:?}");
+        }
+        for bad in [
+            "failures:",
+            "Tests run: 12, Failures: 2, Errors: 0, Skipped: 1",
+            "Failures: 10",
+            "failures: 0, failures: 3",
+            "failures: test_a, test_b",
+            "[ERROR] Tests run: 1, Failures: 0, Errors: 1, Skipped: 0",
+            "Tests run: 1, Failures: 0, Errors: 2",
+        ] {
+            assert!(line_is_failure(bad), "{bad:?}");
+        }
+        let log = CiLog {
+            text: "Tests run: 1, Failures: 0\nerror: boom\n".into(),
+            truncated: false,
+        };
+        assert_eq!(log.first_failure_line(), Some(1));
+        let error_log = CiLog {
+            text: concat!(
+                "Tests run: 1, Failures: 0, Errors: 0, Skipped: 0\n",
+                "[ERROR] Tests run: 1, Failures: 0, Errors: 1, Skipped: 0\n",
+            )
+            .into(),
+            truncated: false,
+        };
+        assert_eq!(error_log.first_failure_line(), Some(1));
+    }
 
     #[test]
     fn run_cache_keeps_discard_counts_and_reads_legacy_arrays() {

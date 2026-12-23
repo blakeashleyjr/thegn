@@ -44,8 +44,10 @@ headers literally, without turning them into internal page links.
 Every registered help page, including generated pages, SHALL render at 60 and
 100 columns without a panic or a line wider than the requested width. Rendering
 MUST preserve every complete heading and the ordered contents and boundaries
-of code blocks, wrapping long text rather than clipping it. Width checks MUST
-measure the rendered segment runs and repeated fill glyphs. Every rendered
+of code blocks, wrapping long text rather than clipping it. Generated
+keybindings action labels MUST replace control characters with spaces so a
+custom action name cannot split a table row or inject markdown. Width checks
+MUST measure the rendered segment runs and repeated fill glyphs. Every rendered
 internal link MUST resolve to a registered page. Representative index,
 environments and troubleshooting rendered body rows SHALL have golden coverage
 alongside their heading outlines.
@@ -66,6 +68,29 @@ alongside their heading outlines.
 - **AND** the stable config reference omits `[observe]` tables while preserving
   the prose immediately preceding the next table
 
+#### Scenario: Multiline custom action label stays in one generated row
+
+- **WHEN** a configured `[[actions]]` name contains a line break or other
+  control character
+- **THEN** the generated keybindings page replaces each control character with
+  a space and keeps the label inside one intact two-column table row
+
+### Requirement: Help markdown tables preserve escaped endings and block boundaries
+
+Pipe-table parsing SHALL preserve a trailing backslash and a final escaped pipe
+(`\|`) in the last cell. A table SHALL end before any line that opens another
+block, including a blockquote containing a pipe.
+
+#### Scenario: Escaped final pipe and trailing backslash
+
+- **WHEN** a table row's final cell ends with a trailing backslash or an escaped pipe
+- **THEN** the parser keeps the literal backslash or pipe in that cell
+
+#### Scenario: Following block ends a table
+
+- **WHEN** a pipe-containing blockquote immediately follows a table
+- **THEN** the table ends before the blockquote and the quote parses as its own block
+
 ### Requirement: Actions, zones and panel contexts are documented
 
 Every bindable action id SHALL be claimed by some non-generated page's `actions:` list and MUST be mentioned in that page's body (by chord, id or a distinctive label word); every `zone:*` context SHALL be claimed by a page; every `panel:*` context SHALL be claimed or pinned in `test/help-context-ratchet.txt`. The action and prose allowlists (`test/help-ratchet.txt`, `test/help-prose-ratchet.txt`) are shrink-only.
@@ -80,6 +105,28 @@ Every bindable action id SHALL be claimed by some non-generated page's `actions:
 - **WHEN** a page claims an id its body never mentions
 - **THEN** the prose ratchet fails
 
+### Requirement: Help pages drop author comments from rendering and search
+
+Help page bodies SHALL treat a line whose first non-space text is `<!--` as an
+author comment opener. A comment MUST be dropped through the first line
+containing `-->`, or to the end of the body when unclosed, and MUST NOT appear
+in rendered text or help search. A comment line MUST end a paragraph, table or
+list run so an adjacent comment is not consumed as a table row or list
+continuation. Inside a fenced code block, comment text MUST be preserved
+verbatim.
+
+#### Scenario: Standalone and adjacent author comments
+
+- **WHEN** a page has an HTML comment after a paragraph, immediately after a
+  table row, or indented immediately after a list item, or an unclosed comment
+- **THEN** parsing drops the comment text, keeps the table row and list item
+  intact, and the rendered and searched text contains no comment text
+
+#### Scenario: Comment inside fenced code
+
+- **WHEN** an HTML comment appears inside a fenced code block
+- **THEN** the code block preserves it verbatim
+
 ### Requirement: Docked Help exposes corpus search
 
 The docked Help section SHALL show a right-aligned search field in its header.
@@ -87,7 +134,9 @@ Keyboard focus with `/` SHALL search all registered help pages using the same
 search engine and ranker as the F1 overlay. The user SHALL be able to move
 through matches and open a result in the docked panel at its matched section.
 The F1 overlay SHALL also open each body result at its matched section, even
-when multiple headings on the page have the same text.
+when multiple headings on the page have the same text. Pressing Enter in the
+F1 overlay with no matching results SHALL keep search open with the typed query
+intact rather than closing search or discarding the query.
 
 #### Scenario: Search from the docked panel
 
@@ -95,8 +144,20 @@ when multiple headings on the page have the same text.
 - **THEN** the header field accepts a query, displays matching pages, and Enter
   opens the selected match in the docked Help panel
 
+#### Scenario: Overflowing docked Help query
+
+- **WHEN** the docked panel is narrow and the typed query is wider than the header field
+- **THEN** the section label stays visible, the field shows an ellipsis followed by the query's tail and the cursor, and the field shrinks or is omitted before it displaces the label
+
 #### Scenario: F1 overlay search result under a repeated heading
 
 - **WHEN** a body result is under the second of two headings with identical
   text and the user opens it from the F1 overlay
 - **THEN** the overlay scrolls to the second heading
+
+#### Scenario: Enter without search results keeps the query
+
+- **WHEN** the F1 overlay search has no matching results and the user presses
+  Enter
+- **THEN** search stays open with the typed query intact and the current page
+  remains open

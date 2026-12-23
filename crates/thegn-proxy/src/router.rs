@@ -196,12 +196,7 @@ fn ordered_priority(
         RoutingStrategy::CostAware => {
             // Cheapest backend first (stable, so equal-cost ties keep natural
             // order). Subscription/free lanes price to 0 → tried first.
-            let mut idx: Vec<usize> = (0..slots.len()).collect();
-            idx.sort_by(|&a, &b| {
-                slot_cost(prices, &lanes[slots[a][0]])
-                    .total_cmp(&slot_cost(prices, &lanes[slots[b][0]]))
-            });
-            idx
+            order_by_cost(slots.len(), |s| slot_cost(prices, &lanes[slots[s][0]]))
         }
     };
 
@@ -210,6 +205,16 @@ fn ordered_priority(
         .into_iter()
         .flat_map(|s| slots[s].clone())
         .collect()
+}
+
+/// Indices `0..n` ordered cheapest first (stable: equal costs keep natural
+/// order). `cost` runs exactly once per index, never inside the comparator:
+/// pricing a slot is a price-table lookup that allocates.
+fn order_by_cost(n: usize, cost: impl FnMut(usize) -> f64) -> Vec<usize> {
+    let costs: Vec<f64> = (0..n).map(cost).collect();
+    let mut idx: Vec<usize> = (0..n).collect();
+    idx.sort_by(|&a, &b| costs[a].total_cmp(&costs[b]));
+    idx
 }
 
 /// A representative per-request cost for a lane, ordering `CostAware` slots.
@@ -232,16 +237,16 @@ fn rand_start() -> usize {
 
 /// The ordered lane list for one attempt pass over `route`, with upstream-account
 /// pinning and (optionally) usage-aware headroom ordering applied.
-fn attempt_lanes(
+fn attempt_lanes<'a>(
     state: &AppState,
-    route: &Route,
+    route: &'a Route,
     identity: &Identity,
     force_cost: bool,
-) -> Vec<Backend> {
+) -> Vec<&'a Backend> {
     let order = ordered_priority(route, rand_start(), &state.config.price_table, force_cost);
-    let mut lanes: Vec<Backend> = order
+    let mut lanes: Vec<&'a Backend> = order
         .into_iter()
-        .map(|i| route.priority[i].clone())
+        .map(|i| &route.priority[i])
         .collect();
 
     // Usage-aware ordering: deprioritize/skip lanes whose account is near its
@@ -249,32 +254,32 @@ fn attempt_lanes(
     if state.config.usage_aware {
         let used: Vec<Option<f32>> = lanes
             .iter()
-            .map(|b| state.provider_used_percent(provider_base(&b.name)))
+            .map(|b| state.provider_used_percent(provider_base(b.name.as_str())))
             .collect();
         let survivors = usage_order(&used, DEFAULT_WARN_PERCENT, DEFAULT_CRIT_PERCENT);
-        lanes = survivors.into_iter().map(|i| lanes[i].clone()).collect();
+        lanes = survivors.into_iter().map(|i| lanes[i]).collect();
     }
 
     // Upstream-account pinning: the bound provider's lanes lead (stable).
     if let Some(up) = identity.upstream.as_deref() {
-        lanes.sort_by_key(|b| provider_base(&b.name) != up);
+        lanes.sort_by_key(|b| provider_base(b.name.as_str()) != up);
     }
     lanes
 }
 
 /// The deduped union of every OTHER route's backends (skipping tried identities),
 /// for the last-resort tier.
-fn last_resort_lanes(
-    config: &ProxyConfig,
+fn last_resort_lanes<'a>(
+    config: &'a ProxyConfig,
     route_name: &str,
     tried: &HashSet<String>,
-) -> Vec<Backend> {
+) -> Vec<&'a Backend> {
     let mut seen: HashSet<String> = tried.clone();
     let mut out = Vec::new();
     for r in config.routes.iter().filter(|r| r.name != route_name) {
         for b in &r.priority {
             if seen.insert(b.identity()) {
-                out.push(b.clone());
+                out.push(b);
             }
         }
     }
@@ -334,6 +339,25 @@ pub async fn route_nonstreaming(
     }
 }
 
+/// Cools `ident`/`model` after an exhausted response. The clock is read here,
+/// when the response has arrived, not at attempt start: a relative
+/// `Retry-After` or `resets_in_seconds` hint counts from the response, so a
+/// slow attempt must not shorten (or erase) the cooldown it asks for.
+fn mark_exhausted_from_response(
+    state: &AppState,
+    ident: &str,
+    model: &str,
+    reason: &str,
+    body: &[u8],
+    headers: &reqwest::header::HeaderMap,
+) {
+    let now = now_ms();
+    let until = parse_reset_from_body(body, now).or_else(|| retry_after_ms(headers, now));
+    state
+        .health
+        .mark_exhausted(ident, model, reason, until, now);
+}
+
 /// One ordered pass over `lanes` for a non-streaming request.
 #[allow(clippy::too_many_arguments)]
 async fn try_chain(
@@ -341,14 +365,14 @@ async fn try_chain(
     identity: &Identity,
     protocol: &str,
     route: &Route,
-    lanes: &[Backend],
+    lanes: &[&Backend],
     body: &[u8],
     est_tokens: usize,
     started: Instant,
     tried: &mut HashSet<String>,
 ) -> Option<RouteResult> {
     let n = lanes.len();
-    for (pos, backend) in lanes.iter().enumerate() {
+    for (pos, &backend) in lanes.iter().enumerate() {
         let attempt_started = Instant::now();
         let is_last = pos + 1 == n;
         let now = now_ms();
@@ -469,11 +493,14 @@ async fn try_chain(
                 });
             }
             FailKind::Exhausted => {
-                let until = parse_reset_from_body(&resp.body, now)
-                    .or_else(|| retry_after_ms(&resp.headers, now));
-                state
-                    .health
-                    .mark_exhausted(&ident, &backend.model, &reason, until, now);
+                mark_exhausted_from_response(
+                    state,
+                    &ident,
+                    &backend.model,
+                    &reason,
+                    &resp.body,
+                    &resp.headers,
+                );
                 let fallthrough = read_reason.unwrap_or("exhausted");
                 state.metrics.inc_backend_attempt(&ident, fallthrough);
                 state.metrics.inc_fallthrough(&ident, fallthrough);
@@ -555,7 +582,7 @@ async fn try_stream_chain(
     identity: &Identity,
     surface: Surface,
     route: &Route,
-    lanes: &[Backend],
+    lanes: &[&Backend],
     client_model: &str,
     body: &[u8],
     started: Instant,
@@ -565,7 +592,7 @@ async fn try_stream_chain(
     let cfg = state.config.relay;
     let n = lanes.len();
 
-    for (pos, backend) in lanes.iter().enumerate() {
+    for (pos, &backend) in lanes.iter().enumerate() {
         let attempt_started = Instant::now();
         let is_last = pos + 1 == n;
         let now = now_ms();
@@ -658,6 +685,7 @@ async fn try_stream_chain(
                                 )),
                             };
                             let Some(sse) = sse.filter(|sse| !sse.is_empty()) else {
+                                state.metrics.inc_backend_attempt(&ident, "soft_fail");
                                 state.metrics.inc_fallthrough(&ident, "soft_fail");
                                 continue;
                             };
@@ -677,29 +705,29 @@ async fn try_stream_chain(
                                 duration_ms,
                                 None,
                             );
-                            state.metrics.inc_request(&route.name, &ident, "ok");
+                            state.metrics.inc_backend_attempt(&ident, "ok");
+                            state.metrics.inc_request(&route.name, &ident, "ok_stream");
                             drop(permit);
                             return Some(Body::from(sse));
                         }
                         FailKind::Exhausted => {
-                            let until = parse_reset_from_body(&resp.body, now)
-                                .or_else(|| retry_after_ms(&resp.headers, now));
-                            state.health.mark_exhausted(
+                            mark_exhausted_from_response(
+                                state,
                                 &ident,
                                 &backend.model,
                                 &reason,
-                                until,
-                                now,
+                                &resp.body,
+                                &resp.headers,
                             );
-                            state.metrics.inc_fallthrough(
-                                &ident,
-                                read_reason.unwrap_or("exhausted"),
-                            );
+                            let fallthrough = read_reason.unwrap_or("exhausted");
+                            state.metrics.inc_backend_attempt(&ident, fallthrough);
+                            state.metrics.inc_fallthrough(&ident, fallthrough);
                         }
-                        FailKind::Soft => state.metrics.inc_fallthrough(
-                            &ident,
-                            read_reason.unwrap_or("soft_fail"),
-                        ),
+                        FailKind::Soft => {
+                            let fallthrough = read_reason.unwrap_or("soft_fail");
+                            state.metrics.inc_backend_attempt(&ident, fallthrough);
+                            state.metrics.inc_fallthrough(&ident, fallthrough);
+                        }
                     }
                 }
                 Ok(Err(e)) => {
@@ -746,21 +774,24 @@ async fn try_stream_chain(
                 // records exactly one fall-through reason.
                 let (kind, reason) = classify_response(status, &bytes);
                 if kind == FailKind::Exhausted {
-                    let until = parse_reset_from_body(&bytes, now)
-                        .or_else(|| retry_after_ms(&headers, now));
-                    state
-                        .health
-                        .mark_exhausted(&ident, &backend.model, &reason, until, now);
+                    mark_exhausted_from_response(
+                        state,
+                        &ident,
+                        &backend.model,
+                        &reason,
+                        &bytes,
+                        &headers,
+                    );
                 }
                 let fallthrough = match read_error {
                     Some((read_reason, error)) => {
                         tracing::debug!(backend = %ident, %error, "upstream error body read failed");
-                        state.metrics.inc_backend_attempt(&ident, read_reason);
                         read_reason
                     }
                     None if kind == FailKind::Exhausted => "exhausted",
                     None => "soft_fail",
                 };
+                state.metrics.inc_backend_attempt(&ident, fallthrough);
                 state.metrics.inc_fallthrough(&ident, fallthrough);
                 continue;
             }
@@ -862,6 +893,7 @@ async fn try_stream_chain(
         if let Some(body) = commit {
             state.health.record_success(&ident, &backend.model);
             state.set_resolved(&route.name, &ident);
+            state.metrics.inc_backend_attempt(&ident, "ok");
             state.metrics.inc_request(&route.name, &ident, "ok_stream");
             return Some(hold_inflight_permit(body, permit));
         }
@@ -880,7 +912,8 @@ fn hold_inflight_permit(body: Body, permit: thegn_core::proxy::ratelimit::Inflig
 }
 
 /// Records the right health/metrics signal for a pre-commit stream that did not
-/// yield usable output.
+/// yield usable output: one backend attempt and one fall-through, both labelled
+/// with the same reason.
 fn note_stream_fallthrough<S: relay::StreamSink>(
     state: &AppState,
     backend: &Backend,
@@ -898,6 +931,7 @@ fn note_stream_fallthrough<S: relay::StreamSink>(
                 base,
                 now,
             );
+            state.metrics.inc_backend_attempt(ident, "empty");
             state.metrics.inc_fallthrough(ident, "empty");
         }
         Peek::TimedOut => {
@@ -908,10 +942,12 @@ fn note_stream_fallthrough<S: relay::StreamSink>(
                 base,
                 now,
             );
+            state.metrics.inc_backend_attempt(ident, "ttfb");
             state.metrics.inc_fallthrough(ident, "ttfb");
         }
         Peek::Errored(e) => {
             tracing::warn!(backend = %ident, error = %e, "stream pre-commit error");
+            state.metrics.inc_backend_attempt(ident, "network_error");
             state.metrics.inc_fallthrough(ident, "network_error");
         }
         Peek::Commit { .. } => {}
@@ -1629,6 +1665,26 @@ mod tests {
         format!("http://{addr}")
     }
 
+    /// Answers one request with a 429 carrying a relative `Retry-After`, but
+    /// only after `delay`, so the attempt outlasts the hint it returns.
+    async fn slow_rate_limited_server(delay: Duration, retry_after: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(delay).await;
+            let body = br#"{"error":{"message":"rate limited","type":"rate_limit_error"}}"#;
+            let response = format!(
+                "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\nretry-after: {retry_after}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        format!("http://{addr}")
+    }
+
     fn lane(name: &str, key_id: &str, pool: Option<Arc<CredPool>>) -> Backend {
         Backend {
             name: name.into(),
@@ -1679,6 +1735,71 @@ mod tests {
         t
     }
 
+    fn state_with_routes(routes: Vec<Route>, usage_aware: bool) -> SharedState {
+        let config = ProxyConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            routes,
+            relay: crate::relay::RelayConfig::default(),
+            aliases: Default::default(),
+            last_resort: false,
+            usage_aware,
+            auto_tiers: Vec::new(),
+            price_table: prices(),
+            budget: crate::model::BudgetSettings::default(),
+        };
+        let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
+        crate::state::AppState::new(config, db, 0)
+    }
+
+    #[test]
+    fn attempt_lanes_returns_references_to_configured_backends() {
+        let route = route_with(
+            vec![lane_model("openrouter", "pro"), lane_model("codex", "gpt")],
+            RoutingStrategy::CostAware,
+        );
+        let state = state_with_routes(vec![route], false);
+        let route = &state.config.routes[0];
+        let lanes = attempt_lanes(&state, route, &Identity::global(), false);
+        assert_eq!(lanes.len(), 2);
+        assert!(std::ptr::eq(lanes[0], &route.priority[1]));
+        assert!(std::ptr::eq(lanes[1], &route.priority[0]));
+    }
+
+    #[test]
+    fn attempt_lanes_usage_aware_survivors_refer_to_configured_backends() {
+        let route = route_with(
+            vec![
+                lane("alpha", "", None),
+                lane("beta", "", None),
+                lane("gamma", "", None),
+            ],
+            RoutingStrategy::Sequential,
+        );
+        let state = state_with_routes(vec![route], true);
+        state.set_usage_snapshot(
+            [
+                ("alpha".to_string(), 95.0),
+                ("beta".to_string(), 10.0),
+                ("gamma".to_string(), 80.0),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let route = &state.config.routes[0];
+
+        let lanes = attempt_lanes(&state, route, &Identity::global(), false);
+        assert_eq!(lanes.len(), 2);
+        assert!(std::ptr::eq(lanes[0], &route.priority[1]));
+        assert!(std::ptr::eq(lanes[1], &route.priority[2]));
+
+        let mut identity = Identity::global();
+        identity.upstream = Some("gamma".to_string());
+        let lanes = attempt_lanes(&state, route, &identity, false);
+        assert_eq!(lanes.len(), 2);
+        assert!(std::ptr::eq(lanes[0], &route.priority[2]));
+        assert!(std::ptr::eq(lanes[1], &route.priority[1]));
+    }
+
     #[test]
     fn sequential_keeps_natural_order() {
         let route = route_with(
@@ -1696,6 +1817,23 @@ mod tests {
             RoutingStrategy::CostAware,
         );
         assert_eq!(ordered_priority(&route, 0, &prices(), false), vec![1, 0]);
+    }
+
+    #[test]
+    fn cost_order_prices_each_slot_once_and_is_stable() {
+        // THE-3865: the cost must be computed once per slot, not twice per
+        // comparison. Enough slots that a comparator-side lookup would be
+        // called far more than `n` times.
+        let costs = [3.0, 0.0, 2.0, 0.0, 5.0, 1.0, 2.0, 4.0, 0.0, 1.0, 3.0, 2.0];
+        let mut calls = vec![0usize; costs.len()];
+        let order = order_by_cost(costs.len(), |i| {
+            calls[i] += 1;
+            costs[i]
+        });
+        assert_eq!(calls, vec![1; costs.len()]);
+        // Cheapest first; equal costs keep natural order.
+        assert_eq!(order, vec![1, 3, 8, 5, 9, 2, 6, 11, 0, 10, 7, 4]);
+        assert!(order_by_cost(0, |_| unreachable!()).is_empty());
     }
 
     #[test]
@@ -1756,6 +1894,8 @@ mod tests {
         let lanes = last_resort_lanes(&cfg, "standard", &tried);
         let names: Vec<&str> = lanes.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(names, vec!["b", "c"]);
+        assert!(std::ptr::eq(lanes[0], &cfg.routes[1].priority[0]));
+        assert!(std::ptr::eq(lanes[1], &cfg.routes[2].priority[0]));
     }
 
     #[tokio::test]
@@ -2009,6 +2149,109 @@ mod tests {
         );
         assert_eq!(rows[0].outcome, "ok_stream");
         assert_eq!(rows[0].backend, "openai-good");
+    }
+
+    #[tokio::test]
+    async fn streaming_counts_one_backend_attempt_per_lane_outcome() {
+        let mut buffered_soft = lane("anthropic-empty", "", None);
+        buffered_soft.wire = crate::model::Wire::Anthropic;
+        buffered_soft.base_url = status_server(304, b"").await;
+        let mut stream_soft = lane("openai-500", "", None);
+        stream_soft.base_url = status_server(500, b"").await;
+        let mut good = lane("openai-good", "", None);
+        good.base_url = mock_stream_server(Duration::ZERO, true).await;
+        let idents = [
+            buffered_soft.identity(),
+            stream_soft.identity(),
+            good.identity(),
+        ];
+        let route = route_with(
+            vec![buffered_soft, stream_soft, good],
+            RoutingStrategy::Sequential,
+        );
+        let state = proxy_state(crate::relay::RelayConfig::default());
+
+        let outcome = route_streaming(
+            state.clone(),
+            Identity::global(),
+            Surface::OpenAi,
+            &route,
+            "m",
+            br#"{"model":"m","stream":true}"#,
+            false,
+        )
+        .await;
+        let StreamOutcome::Body(body) = outcome else {
+            panic!("the last lane should produce a usable stream");
+        };
+        let chunks = body.into_data_stream().collect::<Vec<_>>().await;
+        assert!(!chunks.is_empty());
+
+        let rendered = state.metrics.render();
+        for (ident, outcome) in [
+            (&idents[0], "soft_fail"),
+            (&idents[1], "exhausted"),
+            (&idents[2], "ok"),
+        ] {
+            let line = format!(
+                "model_proxy_backend_attempts_total{{backend=\"{ident}\",outcome=\"{outcome}\"}} 1"
+            );
+            assert!(rendered.contains(&line), "missing {line} in:\n{rendered}");
+        }
+        assert_eq!(
+            rendered
+                .lines()
+                .filter(|l| l.starts_with("model_proxy_backend_attempts_total{"))
+                .count(),
+            3,
+            "exactly one attempt per tried lane:\n{rendered}"
+        );
+        assert!(rendered.contains(&format!(
+            "backend=\"{}\",outcome=\"ok_stream\"}} 1",
+            idents[2]
+        )));
+    }
+
+    #[tokio::test]
+    async fn buffered_anthropic_stream_success_counts_ok_attempt_and_ok_stream_request() {
+        let mut backend = lane("anthropic", "", None);
+        backend.wire = crate::model::Wire::Anthropic;
+        backend.base_url = oversized_anthropic_receipt_server().await;
+        let ident = backend.identity();
+        let route = streaming_route(backend);
+        let state = proxy_state(crate::relay::RelayConfig::default());
+
+        let outcome = route_streaming(
+            state.clone(),
+            Identity::global(),
+            Surface::Anthropic,
+            &route,
+            "m",
+            br#"{"model":"m","stream":true}"#,
+            false,
+        )
+        .await;
+        assert!(matches!(outcome, StreamOutcome::Body(_)));
+
+        let rendered = state.metrics.render();
+        assert!(
+            rendered.contains(&format!(
+                "model_proxy_backend_attempts_total{{backend=\"{ident}\",outcome=\"ok\"}} 1"
+            )),
+            "{rendered}"
+        );
+        let requests: Vec<&str> = rendered
+            .lines()
+            .filter(|l| l.starts_with("model_proxy_requests_total{"))
+            .collect();
+        assert_eq!(
+            requests,
+            vec![format!(
+                "model_proxy_requests_total{{route=\"{}\",backend=\"{ident}\",outcome=\"ok_stream\"}} 1",
+                route.name
+            )],
+            "{rendered}"
+        );
     }
 
     #[tokio::test]
@@ -2630,6 +2873,87 @@ mod tests {
             .collect();
         assert_eq!(fallthroughs.len(), 1, "{fallthroughs:?}");
         assert!(fallthroughs[0].ends_with(" 1"), "{fallthroughs:?}");
+    }
+
+    // A relative `Retry-After` counts from when the 429 arrives. The upstream
+    // answers after 600ms with `Retry-After: 0.4`; measured from attempt
+    // start the cooldown would already be over when the attempt ends.
+    const SLOW_429_DELAY: Duration = Duration::from_millis(600);
+    const SLOW_429_RETRY_AFTER: &str = "0.4";
+
+    #[tokio::test]
+    async fn slow_buffered_429_cooldown_counts_from_response() {
+        let mut backend = lane("slow-429", "", None);
+        backend.base_url = slow_rate_limited_server(SLOW_429_DELAY, SLOW_429_RETRY_AFTER).await;
+        let ident = backend.identity();
+        let model = backend.model.clone();
+        let route = streaming_route(backend);
+        let state = proxy_state(crate::relay::RelayConfig::default());
+        let result = route_nonstreaming(
+            &state,
+            &Identity::global(),
+            "openai",
+            &route,
+            br#"{"model":"m","messages":[]}"#,
+            false,
+        )
+        .await;
+        assert_eq!(result.status, 503);
+        assert!(
+            state.health.is_exhausted(&ident, &model, now_ms()),
+            "Retry-After must be measured from the response, not attempt start"
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_stream_429_cooldown_counts_from_response() {
+        let mut backend = lane("slow-429-stream", "", None);
+        backend.base_url = slow_rate_limited_server(SLOW_429_DELAY, SLOW_429_RETRY_AFTER).await;
+        let ident = backend.identity();
+        let model = backend.model.clone();
+        let route = streaming_route(backend);
+        let state = proxy_state(crate::relay::RelayConfig::default());
+        let outcome = route_streaming(
+            state.clone(),
+            Identity::global(),
+            Surface::OpenAi,
+            &route,
+            "m",
+            br#"{"model":"m","stream":true}"#,
+            false,
+        )
+        .await;
+        assert!(matches!(outcome, StreamOutcome::Failed));
+        assert!(
+            state.health.is_exhausted(&ident, &model, now_ms()),
+            "Retry-After must be measured from the response, not attempt start"
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_anthropic_stream_429_cooldown_counts_from_response() {
+        let mut backend = lane("slow-429-anthropic", "", None);
+        backend.wire = crate::model::Wire::Anthropic;
+        backend.base_url = slow_rate_limited_server(SLOW_429_DELAY, SLOW_429_RETRY_AFTER).await;
+        let ident = backend.identity();
+        let model = backend.model.clone();
+        let route = streaming_route(backend);
+        let state = proxy_state(crate::relay::RelayConfig::default());
+        let outcome = route_streaming(
+            state.clone(),
+            Identity::global(),
+            Surface::OpenAi,
+            &route,
+            "m",
+            br#"{"model":"m","stream":true}"#,
+            false,
+        )
+        .await;
+        assert!(matches!(outcome, StreamOutcome::Failed));
+        assert!(
+            state.health.is_exhausted(&ident, &model, now_ms()),
+            "Retry-After must be measured from the response, not attempt start"
+        );
     }
 
     #[tokio::test]

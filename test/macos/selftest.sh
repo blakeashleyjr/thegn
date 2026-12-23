@@ -63,6 +63,48 @@ expect_contains "$(macos_ws05_nproc_verdict 0 64 0 200 'uid=501')" "effective:"
 expect_contains "$(macos_ws05_nproc_verdict 0 64 1 '' 'uid=501')" "inconclusive: unrestricted control failed"
 expect_contains "$(macos_ws05_nproc_verdict 0 64 0 64 'uid=501')" "accepted but not shown effective"
 
+# Seatbelt attack rows: a deny is evidence only when the unsandboxed control worked.
+[ "$(macos_sb_control_verdict 0 1)" = pass ] || fail "control ok + sandbox denied must pass"
+[ "$(macos_sb_control_verdict 0 0)" = fail ] || fail "control ok + sandbox allowed must fail"
+[ "$(macos_sb_control_verdict 1 1)" = inconclusive ] || fail "failed control must be inconclusive"
+[ "$(macos_sb_control_verdict -1 1)" = inconclusive ] || fail "skipped control must be inconclusive"
+[ "$(macos_sb_control_verdict 0 124)" = inconclusive ] || fail "sandbox timeout must be inconclusive"
+[ "$(macos_sb_control_verdict 0 -1)" = inconclusive ] || fail "skipped sandbox row must be inconclusive"
+[ "$(macos_sb_attack_verdict 0 1 yes yes)" = pass ] || fail "launched profile plus classified denial must pass"
+[ "$(macos_sb_attack_verdict 0 1 no yes)" = inconclusive ] || fail "rejected profile must be inconclusive"
+[ "$(macos_sb_attack_verdict 0 127 no no)" = inconclusive ] || fail "command-not-run failure must be inconclusive"
+[ "$(macos_sb_attack_verdict 0 124 yes yes)" = inconclusive ] || fail "sandbox timeout must be inconclusive"
+[ "$(macos_sb_attack_verdict -1 1 yes yes)" = inconclusive ] || fail "missing prerequisite must be inconclusive"
+[ "$(macos_sb_attack_verdict 1 1 yes yes)" = inconclusive ] || fail "failed control must be inconclusive"
+[ "$(macos_sb_attack_verdict 0 1 yes no)" = inconclusive ] || fail "unclassified failure must be inconclusive"
+[ "$(sc_classify_rc rcnz 124)" = fail ] || fail "rcnz timeout must not pass"
+[ "$(sc_classify_rc rcnz 127)" = pass ] || fail "rcnz genuine nonzero must pass runner expectation"
+argv_json="$(sc_argv_json 'quote"here' 'slash\here' $'line1\nline2')"
+python3 -c 'import json,sys; assert json.loads(sys.argv[1]) == sys.argv[2:]' "$argv_json" 'quote"here' 'slash\here' $'line1\nline2' || fail "argv JSON must round-trip quotes, backslashes and newlines"
+matcher_tmp="$(mktemp "${TMPDIR:-/tmp}/thegn-log-match.XXXXXX")"
+printf 'Filtering the log data using: eventMessage CONTAINS "thegn-probe-tag"\n' >"$matcher_tmp"
+[ "$(python3 "$root/scripts/spikes/log-match.py" compact thegn-probe-tag "$matcher_tmp" yes)" = 0 ] || fail "predicate header alone must not count as an event"
+printf '{"process":"unrelated","eventMessage":"ordinary activity"}\n' >"$matcher_tmp"
+[ "$(python3 "$root/scripts/spikes/log-match.py" ndjson thegn-probe-tag "$matcher_tmp" yes)" = 0 ] || fail "unrelated process event must not count"
+printf '{"process":"sandbox-exec","eventMessage":"thegn-probe-tag denied"}\n' >"$matcher_tmp"
+[ "$(python3 "$root/scripts/spikes/log-match.py" ndjson thegn-probe-tag "$matcher_tmp" yes)" = 1 ] || fail "tagged event must count after successful launch"
+[ "$(python3 "$root/scripts/spikes/log-match.py" ndjson thegn-probe-tag "$matcher_tmp" no)" = 0 ] || fail "unsuccessful sandbox launch must not count an event"
+rm -f "$matcher_tmp"
+
+# Run only the non-Darwin guard here. A Darwin self-test must never launch the
+# live Seatbelt spike, which creates preferences and listeners.
+case "$(uname -s)" in
+Darwin) ;;
+*)
+  never="${TMPDIR:-/tmp}/thegn-sb-never-$$"
+  if out="$(bash "$root/test/macos/cases/seatbelt-primitives.sh" "$never" 2>&1)"; then
+    fail "seatbelt-primitives ran on a non-Darwin host"
+  fi
+  expect_contains "$out" "macOS only"
+  [ ! -e "$never" ] || fail "seatbelt-primitives created its outdir off macOS"
+  ;;
+esac
+
 export SP_REDACT_USER=alice SP_REDACT_HOST=alice-mac SP_REDACT_EXTRA_1=10.2.3.4 SP_REDACT_EXTRA_2=private/image
 redacted="$(printf '%s' '/Users/alice on alice-mac 10.2.3.4 private/image' | sp_redact)"
 case "$redacted" in

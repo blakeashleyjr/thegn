@@ -436,6 +436,7 @@ mod tests {
             profile_root: profile.path().to_path_buf(),
             endpoint: std::sync::RwLock::new("/tmp/test.sock".into()),
             workers: Default::default(),
+            shares: Default::default(),
         };
         (svc, profile)
     }
@@ -718,6 +719,7 @@ mod tests {
                     thegn_core::util::now_ms(),
                     0,
                     50,
+                    None,
                 )
             })
             .await
@@ -747,6 +749,7 @@ mod tests {
                 thegn_core::util::now_ms(),
                 0,
                 50,
+                None,
             )
         })
         .await
