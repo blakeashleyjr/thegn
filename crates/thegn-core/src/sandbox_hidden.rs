@@ -207,10 +207,29 @@ pub fn standard_hidden_paths_with_env(
         push(target);
     }
 
-    for root in [
-        crate::util::xdg_state_home_for(os, env).join("thegn"),
-        crate::util::xdg_data_home_for(os, env).join("thegn"),
-    ] {
+    let env_home = |key: &str| {
+        env(key).or_else(|| (key == "HOME").then(|| home.as_os_str().to_owned()))
+    };
+    let xdg_env = |key: &str| {
+        if key == crate::util::THEGN_STATE_DIR_ENV {
+            None
+        } else {
+            env_home(key)
+        }
+    };
+    let mut thegn_roots = vec![
+        crate::util::xdg_state_home_for(os, &env_home).join("thegn"),
+        crate::util::xdg_state_home_for(os, &xdg_env).join("thegn"),
+        crate::util::xdg_data_home_for(os, &env_home).join("thegn"),
+    ];
+    if let Some(data_home) = crate::util::instance_root_for(
+        os,
+        &env_home,
+        crate::util::THEGN_DATA_DIR_ENV,
+    ) {
+        thegn_roots.push(data_home.join("thegn"));
+    }
+    for root in thegn_roots {
         hide_thegn_tree(&root, &home_canon, &mut push);
     }
 
@@ -742,6 +761,30 @@ mod tests {
             &env,
         );
         assert!(hidden.contains(&state), "{hidden:?}");
+    }
+
+    #[test]
+    fn instance_and_shell_state_thegn_roots_are_hidden() {
+        let f = fixture();
+        let instance_state = f.home.join("instances/dev/state");
+        let shell_state = f.home.join(".local/state/thegn");
+        std::fs::create_dir_all(&instance_state.join("thegn")).unwrap();
+        std::fs::create_dir_all(&shell_state).unwrap();
+        let env = |key: &str| -> Option<std::ffi::OsString> {
+            (key == "THEGN_STATE_DIR").then(|| instance_state.clone().into_os_string())
+        };
+        let hidden = standard_hidden_paths_with_env(
+            &f.home,
+            HostOs::Linux,
+            &f.worktree,
+            Some(&f.common),
+            None,
+            None,
+            &env,
+        );
+        for path in [instance_state.join("thegn"), shell_state] {
+            assert!(hidden.contains(&path), "{path:?} not hidden: {hidden:?}");
+        }
     }
 
     #[test]
