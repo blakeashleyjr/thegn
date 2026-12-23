@@ -689,6 +689,30 @@ async fn ambiguous_create_with_absent_sandbox_keeps_the_creating_intent() {
     }
 }
 
+/// THE-4153 review: a same-name retry must not overwrite the unresolved
+/// `creating` intent, even with spare capacity, and must not POST again.
+#[tokio::test]
+async fn same_name_retry_preserves_an_unresolved_creating_intent() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    *fake.create.lock().unwrap() = Some(Err("vercel: request timed out".into()));
+    provider(&fake, ledger.path(), 2)
+        .create()
+        .await
+        .unwrap_err();
+    let original = registry::read_at(ledger.path(), NAME).expect("intent kept");
+    assert_eq!(original.state, "creating");
+
+    *fake.create.lock().unwrap() = Some(Err("vercel create failed (400 Bad Request)".into()));
+    provider(&fake, ledger.path(), 2)
+        .create()
+        .await
+        .unwrap_err();
+    assert_eq!(fake.count("create"), 1, "no second POST: {:?}", fake.calls());
+    assert_eq!(registry::read_at(ledger.path(), NAME), Some(original));
+}
+
 #[tokio::test]
 async fn cleanup_never_deletes_an_untagged_sandbox() {
     let _state = thegn_core::testenv::IsolatedState::new();

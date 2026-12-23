@@ -1427,11 +1427,23 @@ impl VercelProvider {
         let reserved_intent = intent.clone();
         let reserve_dir = dir.clone();
         let reserve_result = tokio::task::spawn_blocking(move || {
-            registry::reserve_at(
+            // An unresolved `creating` intent may belong to an ambiguous POST
+            // that has not landed yet: a same-name retry must not overwrite it
+            // (and later retire it) until the reaper has reconciled it.
+            registry::reserve_checked_at(
                 &reserve_dir,
                 &intent,
                 cap,
                 registry::ReserveScope::Provider(LEDGER_PROVIDER),
+                |existing| {
+                    if existing.state == "creating" {
+                        anyhow::bail!(
+                            "an earlier create of {} is unresolved; wait for the reaper to reconcile it before retrying",
+                            existing.name
+                        );
+                    }
+                    Ok(())
+                },
             )
         })
         .await
