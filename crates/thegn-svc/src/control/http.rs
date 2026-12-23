@@ -4760,8 +4760,13 @@ pub fn shipped_limits() -> HelloLimits {
         attach_input_bytes: bytes(MAX_ATTACH_INPUT_BYTES),
         paste_bytes: bytes(super::MAX_PASTE_BYTES),
         ws_tickets_per_pairing: count(ws_ticket::MAX_TICKETS_PER_PAIRING),
+        ws_tickets_total: count(ws_ticket::MAX_LIVE_TICKETS),
+        ws_ticket_ttl_secs: Some((ws_ticket::DEFAULT_TICKET_TTL_MS as u64) / 1_000),
         idempotency_ttl_secs: Some(IDEMPOTENCY_TTL_MS.unsigned_abs() / 1_000),
         idempotency_keys: count(IDEMPOTENCY_ROWS_PER_PRINCIPAL),
+        idempotency_key_min_bytes: count(thegn_core::idempotency::KEY_MIN_LEN),
+        idempotency_key_max_bytes: count(thegn_core::idempotency::KEY_MAX_LEN),
+        idempotency_replay_body_bytes: bytes(thegn_core::idempotency::IDEMPOTENCY_BODY_MAX_BYTES),
         input_idempotency_ttl_secs: Some(idempotency::INPUT_IDEMPOTENCY_TTL.as_secs()),
         input_idempotency_keys: count(idempotency::INPUT_IDEMPOTENCY_CAP),
     }

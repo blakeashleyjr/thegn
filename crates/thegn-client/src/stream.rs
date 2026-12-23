@@ -160,7 +160,7 @@ pub struct StreamSender {
     latest_resize: Arc<Mutex<Option<(u16, u16)>>>,
     input_ttl_ms: Arc<AtomicU64>,
     next_input_seq: Arc<AtomicU64>,
-    /// The connected daemon's `limits.paste_bytes`; 0 when not advertised.
+    /// The connected daemon's `limits.paste_bytes`; `u64::MAX` when absent.
     paste_limit: Arc<AtomicU64>,
     attach: bool,
     views: bool,
@@ -290,7 +290,7 @@ impl StreamSender {
     pub fn send_paste(&self, text: impl Into<String>) -> Result<(), ClientError> {
         let text = text.into();
         let limit = self.paste_limit.load(Ordering::Relaxed);
-        if self.attach && !self.read_only && limit > 0 && text.len() as u64 > limit {
+        if self.attach && !self.read_only && limit != u64::MAX && text.len() as u64 > limit {
             return Err(ClientError::Oversized(format!(
                 "paste of {} bytes exceeds the daemon's {limit} byte limit",
                 text.len()
@@ -454,7 +454,7 @@ impl LiveStream {
         self.input_ack_enabled = hello.supports(thegn_proto::features::FEATURE_INPUT_ACK_V1);
         self.sender
             .paste_limit
-            .store(hello.limits.paste_bytes.unwrap_or(0), Ordering::Relaxed);
+            .store(hello.limits.paste_bytes.unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 
     /// Whether the current connection's daemon advertised `feature`. Check

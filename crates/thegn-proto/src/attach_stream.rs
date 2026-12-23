@@ -1130,8 +1130,8 @@ mod tests {
                         server: "fixture-host thegn 0.1.0".into(),
                         scopes: vec![Scope::Read, Scope::Write],
                         features: vec![],
- limits: Box::default(),
-}),
+                        limits: Box::default(),
+                    }),
                 ),
                 (
                     "hello-features.bin",
@@ -1142,8 +1142,8 @@ mod tests {
                         server: "fixture-host thegn 0.1.0".into(),
                         scopes: vec![Scope::Read],
                         features: vec!["example-feature".into()],
- limits: Box::default(),
-}),
+                        limits: Box::default(),
+                    }),
                 ),
                 (
                     "snapshot.bin",
@@ -1252,8 +1252,8 @@ mod tests {
                         server: "fixture-host thegn 0.1.0".into(),
                         scopes: vec![Scope::Read],
                         features: vec![],
- limits: Box::default(),
-}),
+                        limits: Box::default(),
+                    }),
                 ),
                 // Appended last so every previously published fixture index
                 // remains stable.

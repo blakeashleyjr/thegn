@@ -100,29 +100,52 @@ mod tests {
         }
     }
 
-    /// `(line number, feature)` for every feature literal in the production
-    /// part of `source`: everything before its first `#[cfg(test)]` module.
+    /// `(line number, feature)` for literals outside `#[cfg(test)] mod` blocks.
     fn literals(source: &str) -> Vec<(usize, &'static str)> {
         let lines: Vec<&str> = source.lines().collect();
-        let end = (0..lines.len())
-            .find(|&at| {
-                lines[at].trim() == "#[cfg(test)]"
-                    && lines[at + 1..]
-                        .iter()
-                        .map(|line| line.trim())
-                        .find(|line| !line.starts_with("#["))
-                        .is_some_and(|line| line.starts_with("mod ") && line.ends_with('{'))
-            })
-            .unwrap_or(lines.len());
-        lines[..end]
+        let mut production = Vec::new();
+        let mut at = 0;
+        while at < lines.len() {
+            let test_mod = lines[at].trim() == "#[cfg(test)]"
+                && lines[at + 1..]
+                    .iter()
+                    .map(|line| line.trim())
+                    .find(|line| !line.starts_with("#["))
+                    .is_some_and(|line| line.starts_with("mod ") && line.ends_with('{'));
+            if !test_mod {
+                production.push((at, lines[at]));
+                at += 1;
+                continue;
+            }
+            let open = (at + 1..lines.len())
+                .find(|&line| lines[line].trim().starts_with("mod ") && lines[line].contains('{'))
+                .unwrap_or(at);
+            let mut depth = 0i32;
+            let mut end = open;
+            for line in open..lines.len() {
+                depth += lines[line].chars().filter(|ch| *ch == '{').count() as i32;
+                depth -= lines[line].chars().filter(|ch| *ch == '}').count() as i32;
+                if depth == 0 {
+                    end = line + 1;
+                    break;
+                }
+            }
+            at = end.max(at + 1);
+        }
+        production
             .iter()
-            .enumerate()
             .flat_map(|(at, line)| {
                 ALL.iter()
                     .filter(move |feature| line.contains(&format!("\"{feature}\"")))
                     .map(move |feature| (at + 1, *feature))
             })
             .collect()
+    }
+
+    #[test]
+    fn the_literal_scan_keeps_production_after_test_modules() {
+        let source = "#[cfg(test)]\nmod tests {\nlet a = \"views.v1\";\n}\nlet b = \"search.v1\";";
+        assert_eq!(literals(source), [(5, "search.v1")]);
     }
 
     #[test]
@@ -133,29 +156,22 @@ mod tests {
             .lines()
             .filter(|line| line.starts_with("pub const FEATURE_"))
             .count();
-        assert_eq!(
-            declared,
-            ALL.len(),
-            "every FEATURE_ constant belongs in ALL"
-        );
-    }
-
-    #[test]
-    fn the_literal_scan_stops_at_the_test_module_only() {
-        let source = "#[cfg(test)]\nuse x;\nlet a = \"views.v1\";\n#[cfg(test)]\nmod tests {\n\"search.v1\"\n}";
-        assert_eq!(literals(source), [(3, "views.v1")]);
+        assert_eq!(declared, ALL.len());
     }
 
     #[test]
     fn no_feature_literal_outside_registry() {
-        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut files = Vec::new();
+        let crates = root.join("crates");
         for entry in fs::read_dir(&crates).expect("read crates/") {
             let src = entry.expect("directory entry").path().join("src");
             if src.is_dir() {
                 rust_files(&src, &mut files);
             }
         }
+        let gui = root.join("gui/thegn-gui/src");
+        rust_files(&gui, &mut files);
         assert!(
             files.len() > 100,
             "the scan found only {} files",

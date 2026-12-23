@@ -1632,21 +1632,31 @@ fn a_paste_over_the_advertised_limit_is_refused_locally() {
         // An older daemon advertises nothing, so nothing is refused here.
         let s = attach_with_paste_limits(&[None]).await;
         assert_eq!(s.sender().send_paste("x".repeat(100_000)), Ok(()));
+
+        let s = attach_with_paste_limits(&[Some(0)]).await;
+        assert!(matches!(s.sender().send_paste("x"), Err(ClientError::Oversized(_))));
     });
 }
 
 #[test]
 fn a_reconnect_adopts_the_new_daemons_paste_limit() {
     block_on(async {
-        let mut s = attach_with_paste_limits(&[Some(4), None]).await;
+        let mut s = attach_with_paste_limits(&[Some(4), Some(0)]).await;
         let sender = s.sender();
         assert!(sender.send_paste("hello").is_err());
         let mut greetings = 0;
         while greetings < 2 {
-            if let Some(StreamItem::Frame(EventFrame::Hello(_))) = s.next().await.unwrap() {
+            let item = s
+                .next()
+                .await
+                .unwrap_or_else(|error| panic!("stream failed: {error:?}"));
+            let Some(item) = item else {
+                panic!("stream ended after {greetings} greetings");
+            };
+            if let StreamItem::Frame(EventFrame::Hello(_)) = item {
                 greetings += 1;
             }
         }
-        assert_eq!(sender.send_paste("hello"), Ok(()));
+        assert!(matches!(sender.send_paste("hello"), Err(ClientError::Oversized(_))));
     });
 }

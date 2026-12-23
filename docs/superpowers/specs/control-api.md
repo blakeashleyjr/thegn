@@ -543,8 +543,10 @@ and opt-in `Lagged { missed }`.
 them instead of being refused: `attach_streams_per_pairing`,
 `attach_streams_total`, `feed_streams_per_pairing`, `feed_streams_total`,
 `event_stream_connections`, `request_body_bytes`, `attach_input_bytes`,
-`paste_bytes`, `ws_tickets_per_pairing`, `idempotency_ttl_secs` and
-`idempotency_keys` (per principal), and `input_idempotency_ttl_secs` and
+`paste_bytes`, `ws_tickets_per_pairing`, `ws_tickets_total`,
+`ws_ticket_ttl_secs`, `idempotency_ttl_secs`, `idempotency_keys` (per
+principal), `idempotency_key_min_bytes`, `idempotency_key_max_bytes`,
+`idempotency_replay_body_bytes`, `input_idempotency_ttl_secs` and
 `input_idempotency_keys` (the separate session input store). A missing field, or
 a missing `limits`, means the daemon did not advertise that cap, never that it is
 unlimited. gRPC does not carry `limits`.

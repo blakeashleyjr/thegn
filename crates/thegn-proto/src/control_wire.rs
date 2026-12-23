@@ -129,6 +129,14 @@ where
     Ok(serde_json::from_value(value).ok())
 }
 
+fn lenient_limits<'de, D>(deserializer: D) -> Result<Box<HelloLimits>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(Box::new(serde_json::from_value(value).unwrap_or_default()))
+}
+
 /// The caps a daemon enforces, advertised in [`Hello::limits`] so a client can
 /// respect them instead of learning them by being refused.
 ///
@@ -201,6 +209,20 @@ pub struct HelloLimits {
         deserialize_with = "lenient"
     )]
     pub ws_tickets_per_pairing: Option<u32>,
+    /// Live WebSocket tickets retained by the daemon.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub ws_tickets_total: Option<u32>,
+    /// Lifetime of a WebSocket ticket, in seconds.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub ws_ticket_ttl_secs: Option<u64>,
     /// How long a completed `Idempotency-Key` stays replayable.
     #[serde(
         default,
@@ -215,6 +237,27 @@ pub struct HelloLimits {
         deserialize_with = "lenient"
     )]
     pub idempotency_keys: Option<u32>,
+    /// Shortest accepted HTTP `Idempotency-Key`, in bytes.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub idempotency_key_min_bytes: Option<u32>,
+    /// Longest accepted HTTP `Idempotency-Key`, in bytes.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub idempotency_key_max_bytes: Option<u32>,
+    /// Largest response body retained for idempotent replay.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub idempotency_replay_body_bytes: Option<u64>,
     /// As `idempotency_ttl_secs`, for session input, which has its own
     /// in-memory key store.
     #[serde(
@@ -272,7 +315,11 @@ pub struct Hello {
     /// The caps this daemon enforces, boxed to keep every other frame small.
     /// Additive like `features`: omitted when
     /// empty, and an older daemon advertises none.
-    #[serde(default, skip_serializing_if = "HelloLimits::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "HelloLimits::is_empty",
+        deserialize_with = "lenient_limits"
+    )]
     pub limits: Box<HelloLimits>,
 }
 
@@ -2442,6 +2489,11 @@ mod tests {
         roundtrip(EventFrame::Hello(hello_with(HelloLimits {
             paste_bytes: Some(1 << 20),
             attach_streams_per_pairing: Some(16),
+            ws_tickets_total: Some(1024),
+            ws_ticket_ttl_secs: Some(30),
+            idempotency_key_min_bytes: Some(22),
+            idempotency_key_max_bytes: Some(32),
+            idempotency_replay_body_bytes: Some(64 * 1024),
             ..HelloLimits::default()
         })));
     }
@@ -2465,6 +2517,17 @@ mod tests {
                 ..HelloLimits::default()
             }
         );
+    }
+
+    #[test]
+    fn malformed_outer_limits_default_to_empty() {
+        for value in ["null", "\"broken\"", "7", "false", "[]"] {
+            let json = format!(
+                r#"{{"proto":1,"server":"x","scopes":[],"limits":{value}}}"#
+            );
+            let hello: Hello = serde_json::from_str(&json).unwrap();
+            assert!(hello.limits.is_empty(), "{value}");
+        }
     }
 
     #[test]
