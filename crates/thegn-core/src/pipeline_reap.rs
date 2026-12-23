@@ -75,6 +75,40 @@ pub enum WorkerLiveness {
     Unknown,
 }
 
+/// What a daemon may conclude from the epoch recorded on an active, unexited
+/// run (THE-4042).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpochVerdict {
+    /// Live, hosted by this or another running daemon, or its host is unknown.
+    Keep,
+    /// The calling daemon holds the session and no epoch is recorded yet.
+    Claim,
+    /// The daemon that hosted the run is gone, and its sessions with it.
+    Orphaned,
+}
+
+/// Classify a run by the daemon epoch recorded on it.
+///
+/// A session present in the caller's live set is live whatever the epoch says.
+/// An absent session proves an exit only when the recorded epoch belongs to
+/// neither the caller nor another running daemon: a daemon's sessions cannot
+/// outlive its process. A run without an epoch (from before the column, or
+/// hosted by a UI process) stays unknown and is never treated as gone.
+pub fn classify_epoch(
+    epoch: Option<&str>,
+    own_epoch: &str,
+    live_epochs: &std::collections::HashSet<String>,
+    session_live: bool,
+) -> EpochVerdict {
+    match epoch {
+        None if session_live => EpochVerdict::Claim,
+        Some(epoch) if !session_live && epoch != own_epoch && !live_epochs.contains(epoch) => {
+            EpochVerdict::Orphaned
+        }
+        None | Some(_) => EpochVerdict::Keep,
+    }
+}
+
 /// What the row should become.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReapVerdict {
@@ -347,6 +381,26 @@ mod tests {
             !spawning_is_stale(now + 1, now, SPAWNING_STALE_MS),
             "future stamp"
         );
+    }
+
+    #[test]
+    fn a_foreign_epoch_is_an_exit_only_when_its_daemon_and_session_are_gone() {
+        let others = std::collections::HashSet::from(["sibling".to_string()]);
+        for (epoch, session_live, want) in [
+            (Some("old"), false, EpochVerdict::Orphaned),
+            (Some("old"), true, EpochVerdict::Keep),
+            (Some("sibling"), false, EpochVerdict::Keep),
+            (Some("own"), false, EpochVerdict::Keep),
+            (Some("own"), true, EpochVerdict::Keep),
+            (None, false, EpochVerdict::Keep),
+            (None, true, EpochVerdict::Claim),
+        ] {
+            assert_eq!(
+                classify_epoch(epoch, "own", &others, session_live),
+                want,
+                "{epoch:?} live={session_live}"
+            );
+        }
     }
 
     fn row(id: i64, status: S) -> AgentDispatch {
