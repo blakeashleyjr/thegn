@@ -1,9 +1,0 @@
-fix(worktree): keep rename-state dir owner-only during recovery
-
-Reconcile now re-opens an existing state directory through the private-dir
-helper so it is tightened to 0700 before the journal is read or migrated,
-while the absent-directory probe stays side-effect free. The malformed-journal
-fixture creates the directory explicitly, and a regression test covers a
-non-private directory for successful and failed recovery.
-
-Refs: THE-3882
