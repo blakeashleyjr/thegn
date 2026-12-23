@@ -228,8 +228,7 @@ fn include_paths(text: &str) -> Vec<String> {
     for line in text.lines() {
         let l = line.trim();
         if l.starts_with('[') {
-            let head = l.trim_start_matches('[').to_ascii_lowercase();
-            in_include = head.starts_with("include");
+            in_include = starts_with_ignore_ascii_case(l.trim_start_matches('['), "include");
             // `[include] path = x` on one line.
             if in_include
                 && let Some((_, rest)) = l.split_once(']')
@@ -242,6 +241,25 @@ fn include_paths(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Equivalent to `haystack.to_ascii_lowercase().contains(needle)` for a
+/// lowercase ASCII `needle`, without allocating.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    needle.is_empty()
+        || haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Equivalent to `s.to_ascii_lowercase().starts_with(prefix)` for a lowercase
+/// ASCII `prefix`, without allocating.
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 fn key_value(line: &str, key: &str) -> Option<String> {
@@ -297,18 +315,18 @@ fn push_config(
     }
     // `includeIf "onbranch:..."` depends on the CURRENT branch, which the
     // over-approximation by file list cannot model: bypass.
+    // Scanned in place: this runs for every config file on every origin /
+    // checkout fingerprint (several per hydration tick per worktree), so a
+    // lowercased copy of the file, or of each line, is pure allocation churn.
     if content
         .as_deref()
-        .is_some_and(|c| c.to_ascii_lowercase().contains("onbranch:"))
+        .is_some_and(|c| contains_ignore_ascii_case(c, "onbranch:"))
     {
         return None;
     }
     *conditional |= content.as_deref().is_some_and(|text| {
-        text.lines().any(|line| {
-            line.trim_start()
-                .to_ascii_lowercase()
-                .starts_with("[includeif")
-        })
+        text.lines()
+            .any(|line| starts_with_ignore_ascii_case(line.trim_start(), "[includeif"))
     });
     let includes = content.as_deref().map(include_paths).unwrap_or_default();
     files.push((path.clone(), content.as_deref().map(hash_text)));
@@ -323,7 +341,7 @@ fn push_config(
             home?.join(rest)
         } else if inc.starts_with('~')
             || inc.starts_with("%(prefix)")
-            || inc.to_ascii_lowercase().starts_with(":(optional)")
+            || starts_with_ignore_ascii_case(&inc, ":(optional)")
         {
             // `~user/…`, `%(prefix)/…`, `:(optional)…`: not modelled; a relative
             // reading would make a real include look absent.
@@ -1989,6 +2007,58 @@ mod tests {
             let b = origin_fingerprint(&repo, &env(truthy)).unwrap();
             assert_eq!(a, b, "NOSYSTEM={truthy:?} ignores it");
         }
+    }
+
+    #[test]
+    fn ascii_case_insensitive_scans_match_the_lowercased_forms() {
+        for (hay, needle) in [
+            ("[includeIf \"OnBranch:main\"]", "onbranch:"),
+            ("x onbranch: y", "onbranch:"),
+            ("no branch here", "onbranch:"),
+            ("onbranch", "onbranch:"),
+            ("é ONBRANCH:é", "onbranch:"),
+            ("", "onbranch:"),
+            ("anything", ""),
+        ] {
+            assert_eq!(
+                contains_ignore_ascii_case(hay, needle),
+                hay.to_ascii_lowercase().contains(needle),
+                "{hay:?} / {needle:?}"
+            );
+        }
+        for (s, prefix) in [
+            ("[IncludeIf \"gitdir:/x/\"]", "[includeif"),
+            ("[include]", "[includeif"),
+            ("[INCLUDE]", "include"),
+            (":(Optional)x.cfg", ":(optional)"),
+            ("é[includeif", "[includeif"),
+            ("[inc", "[includeif"),
+            ("", "include"),
+        ] {
+            assert_eq!(
+                starts_with_ignore_ascii_case(s, prefix),
+                s.to_ascii_lowercase().starts_with(prefix),
+                "{s:?} / {prefix:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_case_onbranch_include_still_bypasses() {
+        let base = tmp("onbranch-mixed-case");
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[IncludeIf \"OnBranch:main\"]\n\tpath = extra.cfg\n",
+        )
+        .unwrap();
+        let repo = repo_with_config(&base, "");
+        let env = env_of(&[
+            ("HOME", home.to_str().unwrap()),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ]);
+        assert_eq!(origin_fingerprint(&repo, &env), None);
     }
 
     #[test]
