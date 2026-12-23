@@ -3340,7 +3340,11 @@ fn native_exec_for(
     } else {
         pc.model_credentials
     };
-    let model_grant = thegn_core::provider_credentials::model_grant(kind, model_mode);
+    let model_grant = thegn_core::provider_credentials::model_grant(
+        kind,
+        model_mode,
+        pc.model_credentials_is_explicit(),
+    );
     // Point each agent CLI at the ACTIVE account's uploaded credential home.
     let credentials = match prepare_native_pane_credentials(
         || grant,
@@ -4469,7 +4473,11 @@ fn provision_provider_env_inner_run(
     } else {
         pc.model_credentials
     };
-    let grant = thegn_core::provider_credentials::model_grant(kind, credential_mode);
+    let grant = thegn_core::provider_credentials::model_grant(
+        kind,
+        credential_mode,
+        pc.model_credentials_is_explicit(),
+    );
     let allow_account_uploads = native_grant.uploaded_account && grant.login_files;
     let loc = GitLoc::for_worktree_op(Path::new(worktree), "provider provisioning")
         .map_err(anyhow::Error::msg)?;
@@ -6378,9 +6386,10 @@ fn provision_credential_policy(kind: thegn_core::config::EnvProviderKind) -> (bo
 fn provision_model_env(
     kind: thegn_core::config::EnvProviderKind,
     mode: thegn_core::config::ModelCredentials,
+    explicit: bool,
     env: Vec<(String, String)>,
 ) -> (Vec<(String, String)>, Vec<String>) {
-    let grant = thegn_core::provider_credentials::model_grant(kind, mode);
+    let grant = thegn_core::provider_credentials::model_grant(kind, mode, explicit);
     if grant.env_keys {
         (env, Vec::new())
     } else {
@@ -6616,6 +6625,7 @@ mod credential_policy_tests {
         let (none, names) = provision_model_env(
             EnvProviderKind::Sprites,
             thegn_core::config::ModelCredentials::None,
+            true,
             env.clone(),
         );
         assert_eq!(none, vec![("TERM".into(), "xterm-256color".into())]);
@@ -6624,6 +6634,7 @@ mod credential_policy_tests {
         let (upload, names) = provision_model_env(
             EnvProviderKind::Sprites,
             thegn_core::config::ModelCredentials::Upload,
+            true,
             env,
         );
         assert_eq!(upload.len(), 2);
@@ -6631,6 +6642,30 @@ mod credential_policy_tests {
         let notice = sprites_withheld_notice("remote", &["ANTHROPIC_API_KEY".into()]).unwrap();
         assert!(notice.contains("ANTHROPIC_API_KEY"));
         assert!(!notice.contains("sentinel-b167"));
+    }
+
+    #[test]
+    fn fly_explicit_none_strips_model_env_implicit_keeps_it() {
+        let env = vec![
+            ("TERM".into(), "xterm-256color".into()),
+            ("ANTHROPIC_API_KEY".into(), "sentinel-the4103".into()),
+        ];
+        let (explicit, names) = provision_model_env(
+            EnvProviderKind::Fly,
+            thegn_core::config::ModelCredentials::None,
+            true,
+            env.clone(),
+        );
+        assert_eq!(explicit, vec![("TERM".into(), "xterm-256color".into())]);
+        assert_eq!(names, vec!["ANTHROPIC_API_KEY"]);
+        let (implicit, names) = provision_model_env(
+            EnvProviderKind::Fly,
+            thegn_core::config::ModelCredentials::None,
+            false,
+            env.clone(),
+        );
+        assert_eq!(implicit, env);
+        assert!(names.is_empty());
     }
 }
 
@@ -7174,7 +7209,11 @@ fn provision_provider_repo(
     } else {
         pc.model_credentials
     };
-    let grant = thegn_core::provider_credentials::model_grant(kind, mode);
+    let grant = thegn_core::provider_credentials::model_grant(
+        kind,
+        mode,
+        pc.model_credentials_is_explicit(),
+    );
     let native_account = crate::provider_factory::token_ref(pc).unwrap_or_default();
     let native_grant = thegn_core::provider_credentials::native_pane_grant(
         &pc.provider,

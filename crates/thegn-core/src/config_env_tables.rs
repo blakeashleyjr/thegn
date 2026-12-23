@@ -457,7 +457,9 @@ pub struct EnvProviderConfig {
     pub project_id: String,
     /// Vercel and Sprites: which model credential reaches the sandbox; default
     /// none. `upload` copies the claude/codex login into the sandbox's tmpfs;
-    /// `proxy`/`inject` are refused. Only the user's own config table may set it.
+    /// `proxy`/`inject` are refused. Other providers accept only `none`, which
+    /// withholds model API keys and agent logins when set explicitly. Only the
+    /// user's own config table may set it.
     #[serde(default)]
     pub model_credentials: ModelCredentials,
     /// Whether the user supplied `model_credentials`; an omitted Sprites setting

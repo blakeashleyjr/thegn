@@ -6508,6 +6508,7 @@ fn unset_sprites_headless_withholds_and_names_the_config_key() {
     let grant = thegn_core::provider_credentials::model_grant(
         EnvProviderKind::Sprites,
         ModelCredentials::None,
+        true,
     );
     assert!(!grant.env_keys && !grant.login_files);
     let notice = sprites_withheld_notice(
