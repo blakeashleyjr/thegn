@@ -503,6 +503,11 @@ fn serve(
         cfg.mcp.terminal_search,
     );
     let allowed = without_local_orchestration(allowed_caps, token_addressed);
+    let allowed = if token_addressed {
+        thegn_core::mcp::state::lead_allowed_caps(&allowed)
+    } else {
+        allowed
+    };
     let worktree_scope = Some(worktree.to_string_lossy().into_owned());
     let fetch_worktree = worktree_scope.clone().unwrap_or_default();
     let rt = tokio::runtime::Builder::new_current_thread()

@@ -1803,6 +1803,34 @@ pub const MCP_STATE_CAPS: &[&str] = &[
     "workers.cancel",
 ];
 
+/// Keep only MCP capabilities that the Lead confinement policy permits.
+/// Unknown capability ids fail closed, as do capabilities whose catalog verb
+/// is refused to a Lead.
+pub fn lead_allowed_caps(caps: &[&'static str]) -> Vec<&'static str> {
+    caps.iter()
+        .copied()
+        .filter(|id| {
+            lookup(id).is_some_and(|cap| {
+                !matches!(
+                    crate::lead_confine::rule(cap.verb),
+                    crate::lead_confine::Rule::Refuse(_)
+                )
+            })
+        })
+        .collect()
+}
+
+/// Render the documentation table for capabilities available to a Lead.
+pub fn lead_tool_surface_table() -> String {
+    let mut table = String::from("| Tool |\n| --- |\n");
+    for cap_id in lead_allowed_caps(MCP_STATE_CAPS) {
+        if let Some(cap) = lookup(cap_id) {
+            table.push_str(&format!("| `{}` |\n", cap.id.tool_name()));
+        }
+    }
+    table
+}
+
 /// The injected data fetch: `(capability id, tool arguments) → payload JSON`.
 /// `Err(msg)` becomes a JSON-RPC error (e.g. "daemon not reachable — …").
 /// Arguments have already passed [`validate_args`] against the tool's
@@ -3056,6 +3084,66 @@ mod tests {
         assert_eq!(split["properties"]["rows"]["type"], "integer");
         assert_eq!(split["properties"]["cols"]["type"], "integer");
         assert_eq!(split["properties"].as_object().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn lead_tool_filter_removes_every_refused_capability() {
+        let allowed = lead_allowed_caps(MCP_STATE_CAPS);
+        assert!(!allowed.contains(&"sessions.split"));
+        assert!(!allowed.contains(&"sessions.fork"));
+        assert!(!allowed.contains(&"merge.drain"));
+        assert!(allowed.contains(&"sessions.input"));
+        assert!(allowed.iter().all(|id| {
+            lookup(id).is_some_and(|cap| {
+                !matches!(
+                    crate::lead_confine::rule(cap.verb),
+                    crate::lead_confine::Rule::Refuse(_)
+                )
+            })
+        }));
+
+        let router = StateRouter::new(allowed, |_, _| Ok(json!(null)));
+        let entries = router.tool_entries();
+        let names: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        assert!(!names.contains(&"sessions_split"));
+        assert!(!names.contains(&"sessions_fork"));
+        assert!(names.contains(&"sessions_input"));
+        for name in names {
+            let cap_id = MCP_STATE_CAPS
+                .iter()
+                .find(|id| id.replace('.', "_") == name)
+                .unwrap();
+            let cap = lookup(cap_id).unwrap();
+            assert!(matches!(
+                crate::lead_confine::rule(cap.verb),
+                crate::lead_confine::Rule::Allow | crate::lead_confine::Rule::AllowIf
+            ));
+        }
+    }
+
+    #[test]
+    fn lead_tool_surface_docs_match_the_confinement_filter() {
+        let doc = include_str!("../../../../docs/help/ai-usage.md");
+        let start = doc.find("<!-- lead-tool-surface-start -->").unwrap()
+            + "<!-- lead-tool-surface-start -->\n".len();
+        let end = doc.find("<!-- lead-tool-surface-end -->").unwrap();
+        assert!(start < end);
+        let table = &doc[start..end];
+        assert_eq!(table, lead_tool_surface_table());
+    }
+
+    #[test]
+    fn lead_skill_capabilities_match_authoring_policy() {
+        let skill = include_str!("../../../../extensions/skills/lead/SKILL.md");
+        assert!(skill.starts_with("---\nname: lead\n"));
+        assert!(skill.contains("harnesses: claude\n"));
+        assert!(skill.contains("limited to four actions:"));
+        for action in crate::automation_authoring::LEAD_ALLOWED_ACTIONS {
+            assert!(skill.contains(&format!("`{action}`")), "missing {action}");
+        }
     }
 
     #[test]

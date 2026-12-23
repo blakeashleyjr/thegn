@@ -312,30 +312,71 @@ only. See [[bars]].
 
 ### Lead tool surface
 
-`thegn mcp serve` exposes eleven tools for the Lead, each gated by the scope in
-the table. Every one needs a running daemon. Granting an approval
-(`approvals.resolve`) is admin-only and is never an MCP tool: it stays on the
-HTTP API and `thegn api call`.
+The Lead's MCP tool list is filtered through the confinement table and then
+gated by its granted scopes. Every listed tool needs a running daemon. Granting
+an approval (`approvals.resolve`) is admin-only and is never an MCP tool: it
+stays on the HTTP API and `thegn api call`.
 
-| Tool                 | Scope   | What it does                                                       |
-| -------------------- | ------- | ------------------------------------------------------------------ |
-| `overview_get`       | `read`  | One cross-workspace overview: worktrees, agents, queues, attention |
-| `notifications_list` | `read`  | Notifications filtered by kind, unread state, age and worktree     |
-| `notifications_ack`  | `write` | Mark one notification, a worktree's, or all of them read           |
-| `automations_put`    | `write` | Create or replace a Lead-authored automation rule                  |
-| `automations_rm`     | `write` | Remove a Lead-authored rule (config rules refuse)                  |
-| `automations_enable` | `write` | Enable or disable a Lead-authored rule (config rules refuse)       |
-| `automations_runs`   | `read`  | Recent audited runs of an automation rule                          |
-| `automations_pause`  | `write` | Pause all automation (the kill flag); only you can resume          |
-| `approvals_list`     | `read`  | Approval history and pending approval requests                     |
-| `approvals_request`  | `write` | Ask a human to approve a pipeline stage (never grants)             |
-| `merge_drain`        | `git`   | Start the merge-queue drain for a worktree's repository            |
+<!-- lead-tool-surface-start -->
+| Tool |
+| --- |
+| `fleet_list` |
+| `sessions_list` |
+| `sessions_search` |
+| `worktrees_list` |
+| `worktrees_sandbox_profile` |
+| `folders_assign` |
+| `git_status` |
+| `merge_list` |
+| `pr_status` |
+| `leases_list` |
+| `me` |
+| `ci_runs` |
+| `ci_logs` |
+| `calendar_events` |
+| `calendar_clocks` |
+| `issues_list` |
+| `issues_get` |
+| `issues_update` |
+| `issues_create` |
+| `issues_comment` |
+| `dispatches_list` |
+| `dispatches_put` |
+| `dispatches_set_status` |
+| `agent_sessions` |
+| `sessions_wait` |
+| `sessions_open` |
+| `sessions_input` |
+| `sessions_kill` |
+| `sessions_snapshot` |
+| `semantic_map` |
+| `semantic_blast_radius` |
+| `notify_push` |
+| `automations_list` |
+| `automations_test` |
+| `overview_get` |
+| `producers_status` |
+| `notifications_list` |
+| `notifications_ack` |
+| `automations_put` |
+| `automations_rm` |
+| `automations_enable` |
+| `automations_runs` |
+| `approvals_list` |
+| `approvals_request` |
+| `automations_pause` |
+| `workers_spawn` |
+| `workers_list` |
+| `workers_status` |
+| `workers_transcript` |
+| `workers_send` |
+| `workers_interrupt` |
+| `workers_collect` |
+| `workers_cancel` |
+<!-- lead-tool-surface-end -->
 
-`merge_drain` is gated like `merge_add`: the narrow `merge_add` grant belongs to
-worktree-bound route tokens, so an MCP caller needs `git`. A Lead never gets
-either: it lands only through a rule's land step or an owner approval, so a
-Lead-confined `merge_add` or `merge_drain` is refused whatever its scopes.
-Rules the Lead writes may only notify or open sessions.
+`merge_add` and `merge_drain` are refused to Lead-confined tokens regardless of
+their scopes. Rules the Lead writes may only notify or open sessions.
 
 ### Worktrees and merge queue
 
@@ -413,7 +454,8 @@ Each time a Lead tab starts, thegn does three things:
 `mcp.json` registers two servers:
 
 - `thegn`: `thegn mcp serve`, which reaches the daemon through the Lead
-  listener. `sessions_input` is never enabled.
+  listener. `sessions_input` is listed only when `write` scope and
+  `--allow-session-input` are both enabled.
 - `thegn-lead-hub`: `thegn mcp proxy --profile <[lead] mcp_profile>`. It is
   registered only when that profile names at least one server.
 
