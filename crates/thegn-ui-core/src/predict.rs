@@ -11,15 +11,10 @@
 //! only after server output confirms that an earlier key advanced the cursor.
 //!
 //! This module is the **pure, substrate-free half**: the prediction state machine,
-//! a smoothed round-trip estimator, and the safety-gate decision. The pane wires
-//! keystrokes/output/render to it (see the `predict` design doc). Everything here
+//! a smoothed round-trip estimator, and the safety-gate decision. The TUI
+//! (`thegn-host`'s `pane.rs`) and GUI (`thegn-gui`'s `net.rs` `PaneTerm`) drive it.
+//! Everything here
 //! is deterministic + unit-tested; time is injected (millis) so there's no clock.
-//
-// The pane integration is live: `PtyPane` drives the keystroke/output hooks and
-// the alt-screen/app-mode/prompt-row gates (see `pane.rs`), and `run.rs` paints
-// the overlay + advances the caret just before the frame diff. A couple of
-// diagnostic accessors (srtt_ms, clear) are kept for tuning.
-#![allow(dead_code)]
 
 /// A smoothed round-trip-time estimate (EWMA), in milliseconds. Drives the
 /// latency gate: predicting only helps once the round-trip is actually slow.
@@ -70,7 +65,9 @@ pub struct ScreenState {
     pub app_mode: bool,
     /// The cursor's row and column in the grid.
     pub cursor_row: usize,
+    /// The cursor's column in the grid.
     pub cursor_col: usize,
+    /// The grid's column count.
     pub cols: usize,
 }
 
@@ -95,9 +92,11 @@ pub struct Predictor {
 /// Latency floor (ms) below which local echo is imperceptible, so we don't
 /// bother predicting (avoids any glitch risk on a fast/local link).
 pub const PREDICT_MIN_SRTT_MS: f64 = 50.0;
+/// An un-echoed burst older than this is dropped on the next no-op output.
 pub const PREDICT_STALE_MS: u64 = 2000;
 
 impl Predictor {
+    /// Create an empty predictor with no latency or echo confirmation.
     pub fn new() -> Self {
         Self::default()
     }
@@ -107,6 +106,7 @@ impl Predictor {
         &self.pending
     }
 
+    /// Whether no characters are waiting for an echo.
     pub fn is_empty(&self) -> bool {
         self.pending.is_empty()
     }

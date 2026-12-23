@@ -28,6 +28,7 @@ use thegn_term::events::TermEvent;
 use thegn_term::input::TermModes;
 use thegn_term::rich::RichSnapshot;
 use thegn_ui_core::Waker;
+use thegn_ui_core::predict::{Predictor, ScreenState};
 
 pub use thegn_ui_core::PaneId;
 
@@ -78,6 +79,10 @@ pub use views::{ConfigData, PanelPart, PanelSection, Publisher, StatusSummary, T
 /// methods here that republish, so the slot never goes stale.
 pub struct PaneTerm {
     emu: Mutex<AlacrittyEmulator>,
+    /// Predictive local echo. Lock order: `emu` then `predict`.
+    predict: Mutex<Predictor>,
+    /// Base of the predictor's millisecond clock.
+    predict_clock: web_time::Instant,
     /// Parser-side buffer the next publication is filled into.
     scratch: Mutex<RichSnapshot>,
     shared: Mutex<view::Slot>,
@@ -108,6 +113,8 @@ impl PaneTerm {
         let (rows, cols) = clamp_geometry(rows, cols);
         let term = Arc::new(Self {
             emu: Mutex::new(AlacrittyEmulator::new(rows, cols, SCROLLBACK)),
+            predict: Mutex::new(Predictor::new()),
+            predict_clock: web_time::Instant::now(),
             scratch: Mutex::new(RichSnapshot::default()),
             shared: Mutex::new(view::Slot::default()),
             events: Mutex::new(Vec::new()),
@@ -197,6 +204,7 @@ impl PaneTerm {
         let mut fresh = AlacrittyEmulator::new(rows, cols, SCROLLBACK);
         fresh.advance(bytes);
         let mut emu = self.lock();
+        locked(&self.predict).clear();
         *emu = fresh;
         {
             let mut keys = locked(&self.key_modes);
@@ -212,6 +220,7 @@ impl PaneTerm {
     pub fn resync(&self, rows: u16, cols: u16, bytes: &[u8]) {
         let (rows, cols) = clamp_geometry(rows, cols);
         let mut emu = self.lock();
+        locked(&self.predict).clear();
         emu.apply_snapshot(rows, cols, bytes);
         locked(&self.key_modes).feed(bytes);
         self.commit(&mut emu, true);
@@ -222,6 +231,17 @@ impl PaneTerm {
     pub fn feed(&self, bytes: &[u8]) {
         let mut emu = self.lock();
         emu.advance(bytes);
+        let emu_ref = &*emu;
+        let (r, c) = emu_ref.cursor();
+        let cell = |r: usize, c: usize| {
+            let (r, c) = (u16::try_from(r).ok()?, u16::try_from(c).ok()?);
+            emu_ref.cell(r, c).map(|g| g.text)
+        };
+        locked(&self.predict).on_server_output(
+            self.predict_now_ms(),
+            (r as usize, c as usize),
+            &cell,
+        );
         locked(&self.key_modes).feed(bytes);
         self.unpublished.store(true, Ordering::Release);
     }
@@ -237,6 +257,7 @@ impl PaneTerm {
     pub fn resize(&self, rows: u16, cols: u16) {
         let (rows, cols) = clamp_geometry(rows, cols);
         let mut emu = self.lock();
+        locked(&self.predict).clear();
         emu.resize(rows, cols);
         self.commit(&mut emu, false);
     }
@@ -264,6 +285,71 @@ impl PaneTerm {
     /// The emulator's `(rows, cols)` (a brief lock; never held while drawing).
     pub fn size(&self) -> (u16, u16) {
         self.lock().size()
+    }
+
+    fn predict_now_ms(&self) -> u64 {
+        self.predict_clock.elapsed().as_millis() as u64
+    }
+
+    /// Input bytes were sent: time them and, when the gate is open, extend the
+    /// overlay. Printable text predicts each char; a lone DEL/BS pops one;
+    /// anything else (Enter, control, escape sequences, non-UTF-8) flushes.
+    /// Returns whether the overlay changed (the caller damages the pane).
+    pub fn predict_input(&self, bytes: &[u8]) -> bool {
+        let now = self.predict_now_ms();
+        let mut emu = self.lock();
+        let mut p = locked(&self.predict);
+        if bytes == [0x7f] || bytes == [0x08] {
+            let had = !p.is_empty();
+            p.on_backspace();
+            return had;
+        }
+        if let Ok(text) = std::str::from_utf8(bytes)
+            && text.chars().all(|c| !c.is_control())
+        {
+            let (row, col) = emu.cursor();
+            let (_, cols) = emu.size();
+            let state = ScreenState {
+                alt_screen: emu.alt_screen(),
+                app_mode: emu.application_cursor(),
+                cursor_row: row as usize,
+                cursor_col: col as usize,
+                cols: cols as usize,
+            };
+            let cursor = (state.cursor_row, state.cursor_col);
+            let mut changed = false;
+            for c in text.chars() {
+                if p.should_predict(&state) {
+                    p.on_key(c, now, cursor);
+                    changed = true;
+                } else {
+                    p.note_key(now, cursor, c);
+                }
+            }
+            return changed;
+        }
+        let had = !p.is_empty();
+        p.on_enter();
+        had
+    }
+
+    /// Copy the current predicted characters into `out`, clearing it first.
+    pub fn predicted_into(&self, out: &mut Vec<char>) {
+        out.clear();
+        out.extend_from_slice(locked(&self.predict).pending());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn predict_seed_slow(&self) {
+        self.feed(b"$ a");
+        let emu = self.lock();
+        let (row, col) = emu.cursor();
+        let mut predictor = locked(&self.predict);
+        predictor.on_key('a', 0, (row as usize, col as usize - 1));
+        predictor.on_server_output(320, (row as usize, col as usize), &|r, c| {
+            let (r, c) = (u16::try_from(r).ok()?, u16::try_from(c).ok()?);
+            emu.cell(r, c).map(|cell| cell.text)
+        });
     }
 
     /// Rows scrolled back into history (`0` = live tail).
@@ -1781,5 +1867,62 @@ mod tests {
             (7, true, "Add GUI")
         );
         assert_eq!(p.ci.unwrap_err().kind, PanelErrKind::NotConfigured);
+    }
+
+    #[test]
+    fn predict_input_shows_typed_keys_until_the_echo_lands() {
+        let t = PaneTerm::new(3, 20);
+        t.predict_seed_slow();
+        assert!(t.predict_input(b"ls"));
+        let mut predicted = Vec::new();
+        t.predicted_into(&mut predicted);
+        assert_eq!(predicted, ['l', 's']);
+        t.feed(b"ls");
+        t.predicted_into(&mut predicted);
+        assert!(predicted.is_empty());
+    }
+
+    #[test]
+    fn no_echo_prompt_never_predicts() {
+        let t = PaneTerm::new(3, 20);
+        t.feed(b"Password: ");
+        assert!(!t.predict_input(b"x"));
+        t.feed(b"");
+        assert!(!t.predict_input(b"y"));
+        let mut predicted = Vec::new();
+        t.predicted_into(&mut predicted);
+        assert!(predicted.is_empty());
+    }
+
+    #[test]
+    fn enter_and_control_bytes_flush_backspace_pops() {
+        let t = PaneTerm::new(3, 20);
+        t.predict_seed_slow();
+        assert!(t.predict_input(b"ls"));
+        assert!(t.predict_input(b"\x7f"));
+        let mut predicted = Vec::new();
+        t.predicted_into(&mut predicted);
+        assert_eq!(predicted, ['l']);
+        assert!(t.predict_input(b"\r"));
+        assert!(!t.predict_input(b"\x1b[A"));
+    }
+
+    #[test]
+    fn alt_screen_never_predicts() {
+        let t = PaneTerm::new(3, 20);
+        t.predict_seed_slow();
+        t.feed(b"\x1b[?1049h");
+        assert!(!t.predict_input(b"x"));
+    }
+
+    #[test]
+    fn reset_clears_the_overlay() {
+        let t = PaneTerm::new(3, 20);
+        t.predict_seed_slow();
+        assert!(t.predict_input(b"x"));
+        t.reset(3, 20, b"new");
+        let mut predicted = Vec::new();
+        t.predicted_into(&mut predicted);
+        assert!(predicted.is_empty());
     }
 }

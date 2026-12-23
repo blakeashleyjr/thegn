@@ -221,6 +221,9 @@ pub struct TermGrid {
     scroll: i32,
     blink_on: bool,
     hover: Vec<CellRange>,
+    pred: Vec<char>,
+    pred_at: Option<(u16, u16)>,
+    pred_scratch: Vec<char>,
 }
 
 impl TermGrid {
@@ -261,37 +264,75 @@ impl TermGrid {
                 news = true;
             }
         }
-        if !news {
-            return false;
-        }
-        let now = Facts::of(&self.view.snap, self.view.alt_screen);
-        self.dims_changed = (before.rows, before.cols) != (now.rows, now.cols);
-        let full = matches!(self.view.damage, Damage::Full);
-        self.all = full || self.dims_changed;
-        let rows = now.rows;
-        self.texts.resize_with(rows, RowText::default);
-        self.texts.truncate(rows);
-        if self.all {
-            for r in 0..rows {
-                self.texts[r].fill(&self.view.snap, r);
-            }
-            // Only a full repaint may carry a scroll hint: the renderer then
-            // re-checks every row against its shifted hash.
-            self.scroll = if self.dims_changed {
-                0
-            } else {
-                scroll_delta(before, now)
-            };
-        } else if let Damage::Lines(lines) = &self.view.damage {
-            for l in lines {
-                let r = usize::from(l.row);
-                if r < rows {
+        if news {
+            let now = Facts::of(&self.view.snap, self.view.alt_screen);
+            self.dims_changed = (before.rows, before.cols) != (now.rows, now.cols);
+            let full = matches!(self.view.damage, Damage::Full);
+            self.all = full || self.dims_changed;
+            let rows = now.rows;
+            self.texts.resize_with(rows, RowText::default);
+            self.texts.truncate(rows);
+            if self.all {
+                for r in 0..rows {
                     self.texts[r].fill(&self.view.snap, r);
-                    self.dirty.push(l.row);
+                }
+                // Only a full repaint may carry a scroll hint: the renderer then
+                // re-checks every row against its shifted hash.
+                self.scroll = if self.dims_changed {
+                    0
+                } else {
+                    scroll_delta(before, now)
+                };
+            } else if let Damage::Lines(lines) = &self.view.damage {
+                for l in lines {
+                    let r = usize::from(l.row);
+                    if r < rows {
+                        self.texts[r].fill(&self.view.snap, r);
+                        self.dirty.push(l.row);
+                    }
                 }
             }
         }
-        true
+        term.predicted_into(&mut self.pred_scratch);
+        let old_at = self.pred_at;
+        let old_pred = &self.pred;
+        let snap = &self.view.snap;
+        let next_at = if snap.display_offset != 0
+            || self.view.alt_screen
+            || !snap.cursor_visible
+            || usize::from(snap.cursor.0) >= snap.rows
+            || usize::from(snap.cursor.1) >= snap.cols
+        {
+            None
+        } else {
+            Some(snap.cursor)
+        };
+        let mut next = Vec::new();
+        if let Some((row, col)) = next_at {
+            let room = snap.cols.saturating_sub(usize::from(col));
+            next.extend(
+                self.pred_scratch
+                    .iter()
+                    .copied()
+                    .take(room)
+                    .take_while(|c| c.is_ascii_graphic() || *c == ' '),
+            );
+        }
+        let next_at = (!next.is_empty()).then_some(next_at).flatten();
+        let overlay_changed = old_at != next_at || old_pred != next.as_slice();
+        if overlay_changed {
+            if !self.all {
+                for row in old_at.map(|a| a.0).into_iter().chain(next_at.map(|a| a.0)) {
+                    if !self.dirty.contains(&row) {
+                        self.dirty.push(row);
+                    }
+                }
+                self.dirty.sort_unstable();
+            }
+            self.pred = next;
+            self.pred_at = next_at;
+        }
+        news || overlay_changed
     }
 
     /// The exact text cells consumed by the pane renderer's latest sync.
@@ -393,6 +434,14 @@ impl TermGrid {
     fn rich(&self, row: u16, col: u16) -> &RichCell {
         &self.view.snap.cells[usize::from(row) * self.view.snap.cols + usize::from(col)]
     }
+
+    fn predicted_at(&self, row: u16, col: u16) -> Option<char> {
+        let (pred_row, start) = self.pred_at?;
+        if pred_row != row || col < start {
+            return None;
+        }
+        self.pred.get(usize::from(col - start)).copied()
+    }
 }
 
 fn cursor_shape(s: TermCursorShape) -> CursorShape {
@@ -425,6 +474,17 @@ impl GridSource for TermGrid {
 
     fn cell(&self, row: u16, col: u16) -> Cell<'_> {
         let c = self.rich(row, col);
+        if let Some(ch) = self.predicted_at(row, col) {
+            return Cell {
+                text: ascii_str(ch as u8),
+                fg: self.colors.fg,
+                bg: self.colors.color(c.bg, self.colors.bg),
+                bold: false,
+                italic: false,
+                underline: false,
+                inverse: false,
+            };
+        }
         let text = match self.texts.get(usize::from(row)) {
             Some(t) => t.text_at(usize::from(col), c),
             None => " ",
@@ -441,6 +501,11 @@ impl GridSource for TermGrid {
     }
 
     fn cell_extra(&self, row: u16, col: u16) -> CellExtra<'_> {
+        if self.predicted_at(row, col).is_some() {
+            return CellExtra::default()
+                .with_width(CellWidth::Narrow)
+                .with_dim(true);
+        }
         let c = self.rich(row, col);
         let f = c.flags;
         let width = if f.contains(CellFlags::WIDE) {
@@ -486,6 +551,12 @@ impl GridSource for TermGrid {
         if s.cursor_style.blinking && !self.blink_on {
             return None;
         }
+        let col = if self.pred.is_empty() {
+            col
+        } else {
+            let (_, start) = self.pred_at?;
+            start.saturating_add(self.pred.len() as u16).min(s.cols as u16 - 1)
+        };
         Some(GridCursor {
             row,
             col,
@@ -520,6 +591,44 @@ mod tests {
             RowDamage::Rows(r) => r.to_vec(),
             RowDamage::All => panic!("expected row damage"),
         }
+    }
+
+    fn seed_predictor_slow(t: &PaneTerm) {
+        t.predict_seed_slow();
+    }
+
+    #[test]
+    fn predicted_cells_draw_dimmed_at_the_cursor_and_clear_on_echo() {
+        let p = term(3, 20);
+        seed_predictor_slow(&p);
+        let mut g = grid();
+        g.sync(&p);
+        g.sync(&p);
+        assert!(p.predict_input(b"ls"));
+        assert!(g.sync(&p));
+        assert_eq!(g.cell(0, 3).text, "l");
+        assert!(g.cell_extra(0, 3).dim);
+        assert_eq!(g.cursor().map(|cursor| cursor.col), Some(5));
+        assert!(rows_of(&g).contains(&0));
+
+        fed(&p, b"ls");
+        assert!(g.sync(&p));
+        assert_eq!(g.cell(0, 3).text, "l");
+        assert!(!g.cell_extra(0, 3).dim);
+        assert_eq!(g.cursor().map(|cursor| cursor.col), Some(5));
+    }
+
+    #[test]
+    fn scrolled_back_view_paints_no_prediction() {
+        let p = term(3, 20);
+        let history: String = (0..10).map(|i| format!("line {i}\r\n")).collect();
+        fed(&p, history.as_bytes());
+        seed_predictor_slow(&p);
+        assert!(p.predict_input(b"x"));
+        p.scroll_by(1);
+        let mut g = grid();
+        g.sync(&p);
+        assert_eq!(g.pred_at, None);
     }
 
     #[test]

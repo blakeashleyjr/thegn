@@ -337,6 +337,18 @@
       "summary": "A capability-gated provider-neutral tracker model remains strategic greenfield work."
     },
     {
+      "change": "add-gui-predictive-echo",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4439",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Share the TUI predictive-echo model with the graphical client and render gated dimmed predictions for delayed remote echoes."
+    },
+    {
       "change": "add-host-as-resource",
       "lifecycle": "active",
       "disposition": "strategic-unstarted",
