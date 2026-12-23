@@ -416,6 +416,9 @@ fn live_lanes(db: &thegn_core::db::Db) -> Result<Vec<LaneView>> {
     }
     let mut out = Vec::new();
     for row in rows {
+        if !row.occupies_lane() {
+            continue;
+        }
         let (autonomy, rule) = db.dispatch_automation(row.id)?;
         if let Some(rule) = rule {
             out.push(LaneView {
@@ -813,32 +816,51 @@ mod tests {
     }
 
     #[test]
-    fn lanes_list_only_active_rows_with_a_rule() {
+    fn lanes_list_only_occupied_rows_with_a_rule() {
         use thegn_core::issue::{AgentDispatchStatus, NewDispatch};
         use thegn_core::store::NotificationStore;
         let db = thegn_core::db::Db::open_memory().unwrap();
         assert!(live_lanes(&db).unwrap().is_empty());
-        let put = |issue: &str| {
+        let put = |issue: &str, session: Option<&str>| {
             db.put_agent_dispatch(NewDispatch {
                 issue_id: issue,
                 worktree_path: "/wt",
                 agent_name: "codex",
                 stage: None,
                 parent_id: None,
-                session_id: None,
+                session_id: session,
                 artifact_path: None,
                 chunk_path: None,
             })
             .unwrap()
         };
-        let auto = put("linear:THE-1");
+        let auto = put("linear:THE-1", Some("session-auto"));
         db.set_dispatch_automation(auto, "review", "nightly")
             .unwrap();
-        let _manual = put("linear:THE-2");
-        let finished = put("linear:THE-3");
+        let _manual = put("linear:THE-2", Some("session-manual"));
+        let finished = put("linear:THE-3", None);
         db.set_dispatch_automation(finished, "merge", "nightly")
             .unwrap();
         db.update_dispatch_status(finished, AgentDispatchStatus::Done)
+            .unwrap();
+        let parked = put("linear:THE-4", Some("session-parked"));
+        db.set_dispatch_automation(parked, "review", "nightly")
+            .unwrap();
+        db.update_dispatch_status(parked, AgentDispatchStatus::WaitingHuman)
+            .unwrap();
+        let pr_open = put("linear:THE-6", Some("session-pr-open"));
+        db.set_dispatch_automation(pr_open, "review", "nightly")
+            .unwrap();
+        db.update_dispatch_status(pr_open, AgentDispatchStatus::PrOpen)
+            .unwrap();
+        let exited = put("linear:THE-5", Some("session-exited"));
+        db.set_dispatch_automation(exited, "review", "nightly")
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET exit_code=0 WHERE id=?1",
+                rusqlite::params![exited],
+            )
             .unwrap();
         let lanes = live_lanes(&db).unwrap();
         assert_eq!(lanes.len(), 1, "{lanes:?}");

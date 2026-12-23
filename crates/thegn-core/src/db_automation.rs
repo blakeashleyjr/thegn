@@ -323,7 +323,7 @@ impl AutomationStore for Db {
         let (active, all): (i64, i64) = conn.query_row(
             &format!(
                 "SELECT COUNT(DISTINCT CASE WHEN automation_rule IS NOT NULL THEN issue_id END), \
-                        COUNT(DISTINCT issue_id) \
+                        COUNT(CASE WHEN session_id IS NOT NULL AND session_id <> '' THEN 1 END) \
                  FROM agent_dispatches WHERE {}",
                 occupied_dispatch_sql()
             ),
@@ -1088,6 +1088,12 @@ mod tests {
             None,
             now_ms - 5 * 86_400_000,
         );
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET session_id='auto-1' WHERE id=?1",
+                params![root],
+            )
+            .unwrap();
         budget_dispatch(
             &db,
             "THE-1",
@@ -1096,7 +1102,7 @@ mod tests {
             Some(root),
             now_ms - 1_000,
         );
-        budget_dispatch(
+        let second = budget_dispatch(
             &db,
             "THE-2",
             "queued",
@@ -1104,7 +1110,19 @@ mod tests {
             None,
             now_ms - 3 * 86_400_000,
         );
-        budget_dispatch(&db, "THE-3", "running", None, None, now_ms);
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET session_id='auto-2' WHERE id=?1",
+                params![second],
+            )
+            .unwrap();
+        let manual = budget_dispatch(&db, "THE-3", "running", None, None, now_ms);
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET session_id='manual-1' WHERE id=?1",
+                params![manual],
+            )
+            .unwrap();
         budget_dispatch(&db, "THE-4", "done", Some("r"), Some(root), now_ms - 2_000);
         // An advance older than 24 h is out of the window.
         budget_dispatch(
@@ -1190,6 +1208,29 @@ mod tests {
         assert_eq!(usage.spawns_24h, 3, "pipeline, autopilot and session runs");
     }
 
+    #[test]
+    fn budget_usage_keeps_manual_sessions_visible_beside_reservations() {
+        use crate::store::NotificationStore;
+        let db = Db::open_memory().unwrap();
+        let now_ms: i64 = 10 * 86_400_000;
+        let now = now_ms / 1000;
+        let manual = budget_dispatch(&db, "THE-88", "running", None, None, now_ms);
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET session_id='manual-session' WHERE id=?1",
+                params![manual],
+            )
+            .unwrap();
+        let mut reservation = run("r", "inflight-with-manual", now - 30);
+        reservation.action_cap = "pipeline.start".into();
+        reservation.autonomy = Some("review".into());
+        db.start_automation_run(&reservation).unwrap();
+
+        let usage = db.automation_budget_usage(now_ms).unwrap();
+        assert_eq!(usage.active_lanes, 1, "in-flight reservation");
+        assert_eq!(usage.all_lanes, 1, "manual session stays visible");
+    }
+
     /// Lane counts `(active_lanes, all_lanes)` of a DB holding one row.
     fn lanes_of_one_row(status: &str, rule: Option<&str>, stamps: &str) -> (u32, u32) {
         let db = Db::open_memory().unwrap();
@@ -1221,6 +1262,29 @@ mod tests {
     #[test]
     fn budget_usage_counts_agent_run_row_only_in_all_lanes() {
         assert_eq!(lanes_of_one_row("running", None, "session_id='s2'"), (0, 1));
+    }
+
+    #[test]
+    fn budget_usage_counts_each_occupied_session_and_ignores_missing_ids() {
+        use crate::store::NotificationStore;
+        let db = Db::open_memory().unwrap();
+        for (rule, session) in [
+            (Some("r"), Some("session-a")),
+            (Some("r"), Some("session-b")),
+            (None, None),
+            (None, Some("")),
+        ] {
+            let id = budget_dispatch(&db, "THE-77", "running", rule, None, 10_000);
+            db.conn()
+                .execute(
+                    "UPDATE agent_dispatches SET session_id=?1 WHERE id=?2",
+                    params![session, id],
+                )
+                .unwrap();
+        }
+        let usage = db.automation_budget_usage(10_000).unwrap();
+        assert_eq!(usage.active_lanes, 1, "admission still deduplicates issues");
+        assert_eq!(usage.all_lanes, 2, "two occupied sessions on one issue");
     }
 
     #[test]
@@ -1289,7 +1353,10 @@ mod tests {
                 let id = budget_dispatch(&db, &issue, status.as_str(), None, None, 1_000);
                 db.conn()
                     .execute(
-                        &format!("UPDATE agent_dispatches SET {stamp} WHERE id=?1"),
+                        &format!(
+                            "UPDATE agent_dispatches SET {stamp}, \
+                             session_id='test-session' WHERE id=?1"
+                        ),
                         params![id],
                     )
                     .unwrap();

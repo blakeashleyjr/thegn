@@ -181,10 +181,13 @@ it. Its height follows the panel:
  PROJ-12 review asked 4m              Alt i
 ```
 
-`lanes` is the automation lane budget. `+N` after it counts occupied lanes from
-other launchers, such as `thegn agent run`; those are not budgeted, and the
+`lanes` is the automation lane budget. `all N` after it shows the exact count of
+occupied dispatch rows with nonempty session IDs across all launchers, such as
+`thegn agent run`. Multiple sessions on one issue each count, and rows without
+a session do not. The count can be lower than the budget meter while a lane
+reservation is in flight or an autopilot run is parked before dispatch. The
 suffix is left out where the row has no room for it. `thegn lead status` prints
-the full count as `all lanes`.
+the same count as `all lanes` and lists only occupied automation dispatches.
 
 The state word is the first of these that applies:
 

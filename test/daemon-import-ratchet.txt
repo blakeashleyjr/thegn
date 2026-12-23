@@ -49,7 +49,6 @@ crates/thegn-host/src/cmd/dispatch.rs
 crates/thegn-host/src/cmd/doctor.rs
 crates/thegn-host/src/cmd/doctor_lead.rs
 crates/thegn-host/src/cmd/inbox.rs
-crates/thegn-host/src/cmd/lead.rs
 crates/thegn-host/src/cmd/pair.rs
 crates/thegn-host/src/cmd/repo_forget.rs
 crates/thegn-host/src/cmd/session.rs

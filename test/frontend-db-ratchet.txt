@@ -18,7 +18,6 @@ crates/thegn-host/src/agent_run.rs
 crates/thegn-host/src/agent_teardown.rs
 crates/thegn-host/src/attention_status.rs
 crates/thegn-host/src/automation_arming.rs
-crates/thegn-host/src/automation_budget.rs
 crates/thegn-host/src/automation_events.rs
 crates/thegn-host/src/automation_executor.rs
 crates/thegn-host/src/automation_pipeline.rs
@@ -62,7 +61,6 @@ crates/thegn-host/src/cmd/integrate.rs
 crates/thegn-host/src/cmd/issue.rs
 crates/thegn-host/src/cmd/kaneo.rs
 crates/thegn-host/src/cmd/land.rs
-crates/thegn-host/src/cmd/lead.rs
 crates/thegn-host/src/cmd/list.rs
 crates/thegn-host/src/cmd/map.rs
 crates/thegn-host/src/cmd/merge.rs

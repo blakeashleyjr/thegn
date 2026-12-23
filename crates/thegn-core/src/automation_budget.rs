@@ -21,10 +21,10 @@ pub struct BudgetUsage {
     /// carrying an automation rule, plus in-flight lane-opening runs and
     /// non-terminal issue-autopilot runs (THE-2196).
     pub active_lanes: u32,
-    /// Distinct issues with an occupied dispatch row from ANY launcher
-    /// (automation, `thegn agent run`, the Lead, a manual dispatch). A queued
-    /// or spawning row counts before it has a session. Display only:
-    /// admission budgets `active_lanes`.
+    /// Occupied dispatch rows with a nonempty session ID from ANY launcher
+    /// (automation, `thegn agent run`, the Lead, a manual dispatch). Multiple
+    /// sessions for one issue count separately; rows without a session are not
+    /// part of the live roster. Display only: admission budgets `active_lanes`.
     pub all_lanes: u32,
     /// Automation spawns in the last 24 h.
     pub spawns_24h: u32,

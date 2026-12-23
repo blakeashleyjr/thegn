@@ -287,10 +287,16 @@ max_spawns_per_day = 12   # automation spawns in a rolling 24 h window
   `pipeline.start` or `autopilot.run` run still in flight (a run left
   unfinished by a crash stops holding its lane after six hours, though it
   still counts as a spawn for the 24 h window). Manual dispatches never
-  count; autopilot runs and the Lead's manual spawns do. `thegn lead status`
-  (`all lanes`) and the Lead footer (`+N` after the meter, where it fits) also
-  show occupied lanes from every other launcher, such as `thegn agent run`;
-  those are not budgeted.
+  count; autopilot runs and the Lead's manual spawns do. The shared occupancy
+  rule counts queued, spawning or running dispatches whose worker has neither
+  an exit code nor an exit timestamp. `thegn lead status` (`all lanes`) and the
+  Lead footer (`all N` after the meter, where it fits) show each occupied
+  dispatch row with a nonempty session ID from every launcher, including
+  multiple sessions on one issue. Rows without a session are omitted. In-flight
+  reservations and nonterminal autopilot runs affect the budget meter before
+  they have an occupied dispatch, so the exact all-launcher count can be lower
+  than the meter and is not derived from it. The Lead status roster uses the
+  same occupancy rule and omits parked or exited rows.
 - A spawn is a `pipeline.start`, `sessions.open`, `lead.wake` or `autopilot.run` run that
   succeeded, failed, timed out or is still in flight (a failed or timed-out
   run may still have started something; a `pipeline.start` at `propose` is

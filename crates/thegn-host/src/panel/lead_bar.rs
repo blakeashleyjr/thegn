@@ -88,10 +88,10 @@ pub(crate) fn footer(bar: &LeadBar, cols: usize, rows: usize, jump_chord: &str) 
     let lanes_end = status.len();
     status.extend([sp(2)]);
     status.extend(spawns);
-    if let Some(other) = other_lanes_seg(bar)
-        && seg::seg_width(&status) + seg::seg_width(std::slice::from_ref(&other)) <= cols
+    if let Some(all_lanes) = all_lanes_seg(bar)
+        && seg::seg_width(&status) + seg::seg_width(std::slice::from_ref(&all_lanes)) <= cols
     {
-        status.insert(lanes_end, other);
+        status.insert(lanes_end, all_lanes);
     }
 
     let chip_start = seg::seg_width(&[
@@ -109,7 +109,7 @@ pub(crate) fn footer(bar: &LeadBar, cols: usize, rows: usize, jump_chord: &str) 
         mark_tok,
         seg(word_tok, bar.state.word()),
         lanes_for_single(bar),
-        other_lanes_seg(bar),
+        all_lanes_seg(bar),
         chip_for_single(bar, g),
         cols,
     );
@@ -263,11 +263,12 @@ fn hint_segs(
     out
 }
 
-/// ` +N` after the lanes meter: occupied lanes no automation budget counts.
-/// Callers add it only where the whole row still fits.
-fn other_lanes_seg(bar: &LeadBar) -> Option<Seg> {
-    bar.other_lanes()
-        .map(|n| seg(Tok::Slot(S::Dim), format!(" +{n}")))
+/// ` all N` after the lanes meter: exact occupied dispatch count across all
+/// launchers. Callers add it only where the whole row still fits.
+fn all_lanes_seg(bar: &LeadBar) -> Option<Seg> {
+    bar.all_lanes
+        .filter(|count| *count > 0)
+        .map(|n| seg(Tok::Slot(S::Dim), format!(" all {n}")))
 }
 
 fn lanes_for_single(bar: &LeadBar) -> Vec<Seg> {
@@ -311,7 +312,7 @@ fn single_line(
     mark_tok: Tok,
     word: Seg,
     lanes: Vec<Seg>,
-    other_lanes: Option<Seg>,
+    all_lanes: Option<Seg>,
     chip: Option<Seg>,
     cols: usize,
 ) -> (Vec<Seg>, Option<std::ops::Range<usize>>) {
@@ -350,10 +351,10 @@ fn single_line(
     };
     let used = seg::seg_width(&out);
     out.extend(seg::cut(&lanes, cols.saturating_sub(used)));
-    if let Some(other) = other_lanes
-        && used + seg::seg_width(&lanes) + seg::seg_width(std::slice::from_ref(&other)) <= cols
+    if let Some(all_lanes) = all_lanes
+        && used + seg::seg_width(&lanes) + seg::seg_width(std::slice::from_ref(&all_lanes)) <= cols
     {
-        out.push(other);
+        out.push(all_lanes);
     }
     (out, approvals)
 }
@@ -440,10 +441,17 @@ mod tests {
         assert!(range.start < range.end);
     }
 
-    /// Regression (THE-4047): the footer read `lanes 0/2` while ten lanes
-    /// from `thegn agent run` were running.
+    /// Regression (THE-4047): reservations can make the budget meter larger
+    /// than the occupied dispatch count, so the exact all-launcher count must
+    /// be rendered independently instead of derived by subtraction.
     #[test]
-    fn footer_counts_lanes_from_other_launchers() {
+    fn footer_shows_exact_all_launcher_count_alongside_budget_meter() {
+        let mut reserved = bar(LeadState::Working, Some(0));
+        reserved.lanes = Some(Meter { used: 2, limit: 2 });
+        reserved.all_lanes = Some(1);
+        let line = text(&footer(&reserved, 80, 40, "Alt i").rows[1].line);
+        assert!(line.contains("lanes 2/2 all 1"), "{line:?}");
+
         let mut lead = bar(LeadState::Idle, Some(0));
         lead.lanes = Some(Meter { used: 0, limit: 2 });
         lead.all_lanes = Some(10);
@@ -451,14 +459,14 @@ mod tests {
         for (cols, rows, status) in [(80, 40, 1), (44, 40, 0), (44, 12, 0)] {
             let foot = footer(&lead, cols, rows, "Alt i");
             let line = text(&foot.rows[status].line);
-            assert!(line.contains("lanes 0/2 +10"), "{cols}x{rows}: {line:?}");
+            assert!(line.contains("lanes 0/2 all 10"), "{cols}x{rows}: {line:?}");
         }
         // Too narrow for the suffix: the row is the one without it.
         let with = text(&footer(&lead, 22, 12, "Alt i").rows[0].line);
         for all_lanes in [Some(0), None] {
             lead.all_lanes = all_lanes;
             let line = text(&footer(&lead, 80, 40, "Alt i").rows[1].line);
-            assert!(!line.contains('+'), "{all_lanes:?}: {line:?}");
+            assert!(!line.contains("all "), "{all_lanes:?}: {line:?}");
             assert_eq!(with, text(&footer(&lead, 22, 12, "Alt i").rows[0].line));
         }
     }
