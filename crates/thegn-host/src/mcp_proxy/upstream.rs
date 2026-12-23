@@ -844,7 +844,7 @@ pub(super) mod breaker_timeout_tests {
     }
 
     #[test]
-    #[ignore = "child process fixture for tool_call_timeout_opens_cooldown_at_completion"]
+    #[ignore = "child process fixture for timeout and respawn tests"]
     fn fake_mcp_server() {
         let mode = std::env::var(SERVER_MODE).ok();
         if mode.is_none() {
@@ -868,13 +868,21 @@ pub(super) mod breaker_timeout_tests {
                     "result": { "protocolVersion": "2024-11-05", "capabilities": {},
                                 "serverInfo": { "name": "fixture", "version": "1" } }
                 }),
-                Some("tools/list") if mode.as_deref() == Some("crash-after-call") => serde_json::json!({
-                    "jsonrpc": "2.0", "id": id, "result": { "tools": [{ "name": "echo", "inputSchema": { "type": "object" } }] }
-                }),
+                Some("tools/list") if mode.as_deref() == Some("crash-after-call") => {
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [{
+                                "name": "echo",
+                                "inputSchema": { "type": "object" }
+                            }]
+                        }
+                    })
+                }
                 Some("tools/list") => serde_json::json!({
                     "jsonrpc": "2.0", "id": id, "result": { "tools": [] }
                 }),
-                // Leave calls unanswered so the parent observes a transport timeout.
                 Some("tools/call") if mode.as_deref() == Some("crash-after-call") => {
                     calls += 1;
                     if calls == 2 {
@@ -884,6 +892,7 @@ pub(super) mod breaker_timeout_tests {
                         "jsonrpc": "2.0", "id": id, "result": { "content": [{ "type": "text", "text": "ok" }] }
                     })
                 }
+                // Leave calls unanswered so the parent observes a transport timeout.
                 Some("tools/call") => continue,
                 _ => continue,
             };

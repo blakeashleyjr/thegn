@@ -742,7 +742,7 @@ mod tests {
             vec!["*".into()],
             BreakerConfig {
                 failure_threshold: 1,
-                cooldown_ms: 60,
+                cooldown_ms: 500,
             },
             Duration::from_secs(2),
         )
@@ -771,7 +771,7 @@ mod tests {
         let third = hub.handle(&call(4)).expect("third call response");
         assert!(third["error"]["message"].as_str().unwrap().contains("circuit breaker open"));
 
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(550));
         let fourth = hub.handle(&call(5)).expect("respawned call response");
         assert!(fourth.get("result").is_some(), "{fourth}");
         assert_eq!(hub.handle(&list_request).expect("tools/list response"), before);
