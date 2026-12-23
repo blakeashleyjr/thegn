@@ -33,6 +33,15 @@ The keymap SHALL detect binding conflicts when configuration is loaded.
 - **WHEN** configuration binds the same key to two actions
 - **THEN** the conflict is detected at load
 
+#### Scenario: Reserved terminal chords and first strokes
+
+- **WHEN** configuration binds `Ctrl c`, `Ctrl d` or `Ctrl z`, or a sequence
+  whose first stroke is one of them such as `Ctrl c Ctrl x`
+- **THEN** `thegn keys validate` fails and startup reports a reserved-chord
+  conflict naming the binding
+- **AND** a reserved chord only in a continuation (`Ctrl x Ctrl c`) or a longer
+  chord that merely shares its first letter (`Ctrl Alt c`) is not a conflict
+
 ### Requirement: Bindings layer from presets through workspace overrides
 
 Bindings SHALL layer in order — preset (IDE/vim/emacs) → profile → user
@@ -51,6 +60,8 @@ other actions.
 - **WHEN** the active profile's `[profiles.<name>.keybinds]` rebinds an action
 - **THEN** the hint strip, cheatsheet, `thegn keys list` and `thegn keys validate` show that chord and report the conflicts it creates, applying the layers in the same order as the host keymap
 - **AND** `leader` and `space` are one key in both, so `Ctrl leader` collides with `Ctrl Space`
+- **AND** named-key aliases such as `f1`/`F01` and `esc`/`Escape` resolve to one key in both, so a conflict between them is reported
+- **AND** dashed punctuation bindings such as `Alt-/` and `Ctrl-Alt--` parse to the same chord in both
 
 #### Scenario: Legacy and canonical project action spellings fold into one global row
 

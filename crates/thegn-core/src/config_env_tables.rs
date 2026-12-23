@@ -227,8 +227,9 @@ pub struct EnvK8sConfig {
     pub context: String,
     /// `--namespace` (empty ⇒ default namespace).
     pub namespace: String,
-    /// Target pod name or selector (e.g. `dev-blake`). Required to exec; the
-    /// pod-template spawn lifecycle resolves it when `pod_template` is set.
+    /// Target pod name (e.g. `dev-blake`), optionally written as `pod/<name>`
+    /// or `pods/<name>`. Required to exec; the pod-template spawn lifecycle
+    /// resolves it when `pod_template` is set.
     pub pod: String,
     /// `-c <container>` within the pod (empty ⇒ default container).
     pub container: String,
@@ -241,6 +242,23 @@ pub struct EnvK8sConfig {
 }
 
 impl EnvK8sConfig {
+    pub(crate) fn validate(&self, prefix: &str) -> Vec<String> {
+        let pod = self.pod.trim();
+        if pod.is_empty() {
+            return Vec::new();
+        }
+        let name = pod
+            .strip_prefix("pods/")
+            .or_else(|| pod.strip_prefix("pod/"))
+            .unwrap_or(pod);
+        if !crate::placement::K8sPlacement::valid_pod_name(name) {
+            return vec![format!(
+                "{prefix}.pod must be a valid Kubernetes pod name (optionally as pod/<name> or pods/<name>)"
+            )];
+        }
+        Vec::new()
+    }
+
     pub(crate) fn is_default(&self) -> bool {
         self.kubectl.is_empty()
             && self.context.is_empty()

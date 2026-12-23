@@ -478,8 +478,14 @@ fn plan_one(
     match lane.status {
         AgentDispatchStatus::Failed
         | AgentDispatchStatus::Abandoned
-        | AgentDispatchStatus::Merged => {
+        | AgentDispatchStatus::Merged
+        | AgentDispatchStatus::Landed
+        | AgentDispatchStatus::Superseded
+        | AgentDispatchStatus::Keep => {
             return hold(row, "the row already reached a terminal state");
+        }
+        AgentDispatchStatus::Unknown => {
+            return hold(row, "the row's stored status is not recognized");
         }
         AgentDispatchStatus::WaitingHuman => {
             // Deliberately NOT a hold: a parked row is often parked awaiting
@@ -1807,6 +1813,34 @@ mod tests {
             l.status = status;
             assert_eq!(one(l).token(), "hold", "{status:?} was not left alone");
         }
+    }
+
+    #[test]
+    fn a_closed_lane_disposition_is_left_alone() {
+        for status in [
+            AgentDispatchStatus::Landed,
+            AgentDispatchStatus::Superseded,
+            AgentDispatchStatus::Keep,
+        ] {
+            let mut l = lane("code");
+            l.status = status;
+            let action = one(l);
+            assert_eq!(
+                action.token(),
+                "hold",
+                "{status:?} was validated or acted on: {action:?}"
+            );
+            assert!(!action.is_mutating());
+        }
+    }
+
+    #[test]
+    fn an_unrecognized_status_is_left_alone() {
+        let mut l = lane("code");
+        l.status = AgentDispatchStatus::Unknown;
+        let action = one(l);
+        assert_eq!(action.token(), "hold", "{action:?}");
+        assert!(!action.is_mutating());
     }
 
     #[test]

@@ -1393,6 +1393,9 @@ pub(crate) fn typed_semantic_errors_with_paths(
             ));
             stop!();
         }
+        if env.placement == crate::config::PlacementMode::K8s {
+            batch!(env.k8s.validate(&format!("env.{name}.k8s")));
+        }
         if let Some(builder) = &env.builder {
             if env.placement != crate::config::PlacementMode::Ssh {
                 errs.push(format!(
@@ -3681,6 +3684,25 @@ pre_create = [
         let errs =
             validate_schema_value::<StrictStringDocument>(&serde_json::json!({ "value": false }));
         assert_eq!(errs, ["value: expected string, got boolean"]);
+    }
+
+    #[test]
+    fn k8s_pod_names_are_strict_checked() {
+        for pod in ["tg", "dev-blake", "pod/tg", "pods/tg"] {
+            let body =
+                format!("[env.k]\nplacement = \"k8s\"\n[env.k.k8s]\npod = \"{pod}\"\n");
+            let errors = validate_str(&body);
+            assert!(errors.is_empty(), "{pod}: {errors:?}");
+        }
+        for pod in ["pod/--all", "pods/--all", "--all", "Bad_Name", "a/b"] {
+            let body =
+                format!("[env.k]\nplacement = \"k8s\"\n[env.k.k8s]\npod = \"{pod}\"\n");
+            let errors = validate_str(&body);
+            assert!(
+                errors.iter().any(|e| e.contains("env.k.k8s.pod")),
+                "{pod}: {errors:?}"
+            );
+        }
     }
 
     #[test]

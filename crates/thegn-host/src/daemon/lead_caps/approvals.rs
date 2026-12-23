@@ -25,7 +25,7 @@ use thegn_svc::push::PushMessage;
 const KIND: &str = "agent_attention";
 /// `approvals.list` default and ceiling for both lists.
 const DEFAULT_LIMIT: usize = 50;
-const MAX_LIMIT: usize = 500;
+const MAX_LIMIT: usize = approval_request::MAX_LIST_LIMIT;
 
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +34,8 @@ struct ListRequest {
     limit: Option<usize>,
     #[serde(default)]
     issue_id: Option<String>,
+    #[serde(default)]
+    worktrees: Option<Vec<String>>,
 }
 
 fn ttl_secs(svc: &DaemonService) -> u64 {
@@ -60,10 +62,11 @@ pub(crate) async fn list(svc: &DaemonService, req: serde_json::Value) -> JsonRes
         return Err(ControlError::InvalidArgument("issue_id is too long".into()));
     }
     let ttl = ttl_secs(svc);
+    let worktrees = request.worktrees;
     let (approvals, pending) = svc
         .with_db(move |db| {
             let now = thegn_core::util::now_ms();
-            let fetch = if issue.is_some() { MAX_LIMIT } else { limit };
+            let fetch = if issue.is_some() || worktrees.is_some() { MAX_LIMIT } else { limit };
             let approvals: Vec<ApprovalView> = db
                 .list_approvals(fetch)?
                 .into_iter()
@@ -71,7 +74,7 @@ pub(crate) async fn list(svc: &DaemonService, req: serde_json::Value) -> JsonRes
                 .take(limit)
                 .map(|a| ApprovalView::evaluate(a, now, ttl))
                 .collect();
-            let mut pending = pending_with_ttl(db, now, ttl, fetch)?;
+            let mut pending = pending_with_ttl(db, now, ttl, fetch, worktrees.as_deref())?;
             pending.retain(|p| issue.as_deref().is_none_or(|i| p.issue_id == i));
             pending.truncate(limit);
             Ok((approvals, pending))
@@ -90,7 +93,7 @@ pub(crate) async fn request(svc: &DaemonService, req: serde_json::Value) -> Json
         thegn_core::approval_digest::effect_kind(&request.issue_id, &request.stage),
         thegn_core::approval_digest::EffectKind::Lane
     ) {
-        require_current_lane_head(svc, &request).await?;
+        request.worktree = Some(require_current_lane_head(svc, &request).await?);
     }
     let stored = request.clone();
     let (requested, id) = svc.with_db(move |db| request_in(db, &stored)).await?;
@@ -113,7 +116,7 @@ fn full_commit_id(sha: &str) -> bool {
 async fn require_current_lane_head(
     svc: &DaemonService,
     request: &ApprovalRequest,
-) -> Result<(), ControlError> {
+) -> Result<String, ControlError> {
     let refuse = || {
         ControlError::FailedPrecondition(
             "a land approval request must name the full current head of a lane at that stage"
@@ -141,25 +144,28 @@ async fn require_current_lane_head(
         paths
             .into_iter()
             .map(|p| {
-                thegn_core::remote::GitLoc::Local(std::path::PathBuf::from(p))
+                let head = thegn_core::remote::GitLoc::Local(std::path::PathBuf::from(&p))
                     .git_text(&["rev-parse", "HEAD"])
                     .map(|s| s.trim().to_owned())
-                    .map_err(|_| ())
+                    .map_err(|_| ());
+                (p, head)
             })
-            .collect::<Vec<Result<String, ()>>>()
+            .collect::<Vec<(String, Result<String, ()>)>>()
     })
     .await
     .map_err(|_| refuse())?;
-    if any_head_matches(&heads, &request.commit_sha) {
-        Ok(())
-    } else {
-        Err(refuse())
-    }
+    let mut matched: Vec<String> = heads.into_iter().filter_map(|(path, head)|
+        head.ok().filter(|head| head.eq_ignore_ascii_case(request.commit_sha.trim())).map(|_| path)
+    ).collect();
+    matched.sort();
+    matched.dedup();
+    match matched.as_slice() { [path] => Ok(path.clone()), _ => Err(refuse()) }
 }
 
 /// Does any readable lane head equal `want` exactly (case-insensitive hex)?
 /// An unreadable head (an older dispatch row whose worktree is gone) only
 /// fails to match: it must not refuse a request a live lane's head satisfies.
+#[cfg(test)]
 fn any_head_matches(heads: &[Result<String, ()>], want: &str) -> bool {
     let want = want.trim();
     heads
@@ -312,6 +318,68 @@ pub(crate) async fn resolve(svc: &DaemonService, req: serde_json::Value) -> Json
     encode(&json!({ "resolved": true }))
 }
 
+/// Answer one pending approval by its notification id. The service adapter
+/// supplies the verified device identity as `approver`.
+pub(crate) async fn answer(
+    svc: &DaemonService,
+    req: serde_json::Value,
+    approver: String,
+    allowed_worktrees: Vec<String>,
+) -> JsonResult {
+    let answer: approval_request::ApprovalAnswer = decode(req)?;
+    let stored = answer.clone();
+    let ttl = ttl_secs(svc);
+    let resolved = svc
+        .with_db(move |db| answer_in(db, &stored, &approver, &allowed_worktrees, thegn_core::util::now_ms(), ttl))
+        .await?;
+    let Some(request) = resolved else {
+        return Err(ControlError::NotFound(
+            "already answered or unknown approval".into(),
+        ));
+    };
+    tracing::info!(
+        target: "thegn::approval",
+        notification_id = answer.notification_id,
+        "approval answered from device"
+    );
+    crate::daemon::approval_effects::spawn_on_resolved(request.clone());
+    encode(&json!({
+        "resolved": true,
+        "issue_id": request.issue_id,
+        "stage": request.stage
+    }))
+}
+
+fn answer_in(
+    db: &Db,
+    answer: &approval_request::ApprovalAnswer,
+    approver: &str,
+    allowed_worktrees: &[String],
+    now_ms: i64,
+    ttl_secs: u64,
+) -> anyhow::Result<Option<ApprovalResolve>> {
+    let Some(row) = pending_with_ttl(db, now_ms, ttl_secs, MAX_LIMIT, None)?
+        .into_iter()
+        .find(|row| row.notification_id == answer.notification_id)
+    else {
+        return Ok(None);
+    };
+    if row.worktree.is_empty() || !allowed_worktrees.iter().any(|p| p == &row.worktree) {
+        return Ok(None);
+    }
+    let description = crate::daemon::approval_effects::describe(db, &row.issue_id, &row.stage, &row.commit_sha);
+    if description.starts_with("unverified request") { return Ok(None); }
+    let request = ApprovalResolve {
+        issue_id: row.issue_id,
+        stage: row.stage,
+        commit_sha: row.commit_sha,
+        decision: answer.decision,
+        approver: approver.to_owned(),
+    };
+    resolve_in(db, &request, now_ms)?;
+    Ok(Some(request))
+}
+
 /// The one form every approval key (source ref, grant, phone nonce) is built
 /// from: `validate_ids` accepts either hex case, so lower-case it before any
 /// key is made or matched.
@@ -402,12 +470,10 @@ pub(crate) fn pending_with_ttl(
     now_ms: i64,
     ttl_secs: u64,
     limit: usize,
+    worktrees: Option<&[String]>,
 ) -> anyhow::Result<Vec<PendingApproval>> {
     let mut out: Vec<PendingApproval> = Vec::new();
     for row in unread_requests(db)? {
-        if out.len() >= limit {
-            break;
-        }
         let Some((issue_id, stage, commit_sha)) =
             approval_request::parse_source_ref(&row.source_ref)
         else {
@@ -426,6 +492,8 @@ pub(crate) fn pending_with_ttl(
         if state_for(latest.as_ref(), &commit_sha, now_ms, ttl_secs).is_live() {
             continue;
         }
+        if worktrees.is_some_and(|paths| !paths.iter().any(|path| path == &row.worktree_path)) { continue; }
+        let description = crate::daemon::approval_effects::describe(db, &issue_id, &stage, &commit_sha);
         out.push(PendingApproval {
             issue_id,
             stage,
@@ -435,7 +503,9 @@ pub(crate) fn pending_with_ttl(
             requested_at: row.created_at_ms.saturating_mul(1_000),
             notification_id: row.id,
             message: row.message,
+            description: if description.starts_with("unverified request") { String::new() } else { description },
         });
+        if out.len() >= limit { break; }
     }
     Ok(out)
 }
@@ -545,7 +615,7 @@ mod tests {
     }
 
     fn pending_now(db: &Db) -> Vec<PendingApproval> {
-        pending_with_ttl(db, thegn_core::util::now_ms(), 0, 50).unwrap()
+        pending_with_ttl(db, thegn_core::util::now_ms(), 0, 50, None).unwrap()
     }
 
     #[test]
@@ -612,6 +682,101 @@ mod tests {
         assert_eq!(pending[0].notification_id, id);
         assert_eq!(pending[0].issue_id, "linear:THE-1");
         assert_eq!(pending[0].worktree, "/wt");
+    }
+
+    #[test]
+    fn answer_resolves_the_named_row_with_device_approver() {
+        let db = Db::open_memory().unwrap();
+        let (_, id) = ask(&db, SHA);
+        let request = answer_in(
+            &db,
+            &approval_request::ApprovalAnswer {
+                notification_id: id,
+                decision: Decision::Approve,
+            },
+            "device:p1",
+            &["/wt".into()],
+            2_000,
+            0,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(request.approver, "device:p1");
+        assert_eq!(request.issue_id, "linear:THE-1");
+        assert_eq!(request.stage, "code");
+        assert!(pending_now(&db).is_empty());
+        assert_eq!(
+            db.latest_approval("linear:THE-1", "code")
+                .unwrap()
+                .unwrap()
+                .approver,
+            "device:p1"
+        );
+    }
+
+    #[test]
+    fn answer_unknown_or_answered_id_is_none() {
+        let db = Db::open_memory().unwrap();
+        assert!(answer_in(
+            &db,
+            &approval_request::ApprovalAnswer {
+                notification_id: 1000,
+                decision: Decision::Approve,
+            },
+            "device:p1",
+            &["/wt".into()],
+            2_000,
+            0,
+        )
+        .unwrap()
+        .is_none());
+        let (_, id) = ask(&db, SHA);
+        let answer = approval_request::ApprovalAnswer {
+            notification_id: id,
+            decision: Decision::Reject,
+        };
+        assert!(answer_in(&db, &answer, "device:p1", &["/wt".into()], 2_000, 0).unwrap().is_some());
+        assert!(answer_in(&db, &answer, "device:p1", &["/wt".into()], 2_001, 0).unwrap().is_none());
+    }
+
+    #[test]
+    fn answer_reject_revokes_and_voids_nonces() {
+        let db = Db::open_memory().unwrap();
+        let (_, id) = ask(&db, SHA);
+        db.grant_approval(&Approval {
+            issue_id: "linear:THE-1".into(),
+            stage: "code".into(),
+            commit_sha: SHA.into(),
+            approver: "previous-device".into(),
+            note: None,
+            granted_at_ms: 1_000,
+            expires_at_ms: None,
+            revoked_at_ms: None,
+        })
+        .unwrap();
+        db.put_push_nonce("nonce-hash", "linear:THE-1", "code", SHA, 1_000, 10_000)
+            .unwrap();
+        let result = answer_in(
+            &db,
+            &approval_request::ApprovalAnswer {
+                notification_id: id,
+                decision: Decision::Reject,
+            },
+            "device:p1",
+            &["/wt".into()],
+            2_000,
+            0,
+        )
+        .unwrap();
+        assert!(result.is_some());
+        assert_eq!(db.consume_push_nonce("nonce-hash", 2_001).unwrap(), None);
+        assert_eq!(
+            db.latest_approval("linear:THE-1", "code")
+                .unwrap()
+                .unwrap()
+                .revoked_at_ms,
+            Some(2_000)
+        );
     }
 
     #[test]
@@ -791,7 +956,7 @@ mod tests {
         ask(&db, OTHER);
         assert_eq!(pending_now(&db).len(), 2);
         assert_eq!(
-            pending_with_ttl(&db, thegn_core::util::now_ms(), 0, 1)
+            pending_with_ttl(&db, thegn_core::util::now_ms(), 0, 1, None)
                 .unwrap()
                 .len(),
             1

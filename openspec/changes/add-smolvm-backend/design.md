@@ -53,7 +53,7 @@ issue and must be reflected in the manifest plan before implementation.
 
 ## Requirement ownership
 
-This change only adds the two requirements in `specs/sandbox/spec.md`. It does
+This change only adds the three requirements (the third records O23) in `specs/sandbox/spec.md`. It does
 not modify the existing profile-table requirement. Runtime implementation,
 profile-table changes, and platform verification remain owned by their
 downstream work items.

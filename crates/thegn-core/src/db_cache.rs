@@ -214,8 +214,7 @@ impl CacheStore for Db {
         self.conn().execute(
             r#"INSERT INTO pr_branch_cache(repo_root,json,fetched_at)
                VALUES(?1,?2,?3)
-               ON CONFLICT(repo_root) DO UPDATE SET json=?2, fetched_at=?3
-               WHERE pr_branch_cache.json IS NOT excluded.json"#,
+               ON CONFLICT(repo_root) DO UPDATE SET json=?2, fetched_at=?3"#,
             params![repo_root, json, util::now()],
         )?;
         Ok(())
@@ -795,6 +794,26 @@ mod tests {
     }
 
     #[test]
+    fn put_pr_branch_cache_restamps_an_unchanged_payload() {
+        // `fetched_at` is the feed's age: the TTL gate and the panel's
+        // "(N ago)" tag both read it. A successful re-fetch that returned the
+        // same open-PR list must count as fresh, not keep the first stamp.
+        let db = Db::open_memory().unwrap();
+        db.put_pr_branch_cache("/repo", "[]").unwrap();
+        db.conn()
+            .execute(
+                "UPDATE pr_branch_cache SET fetched_at=100 WHERE repo_root='/repo'",
+                [],
+            )
+            .unwrap();
+
+        db.put_pr_branch_cache("/repo", "[]").unwrap();
+        let (json, at) = db.get_pr_branch_cache("/repo").unwrap().unwrap();
+        assert_eq!(json, "[]");
+        assert!(at > 100, "an unchanged re-fetch must restamp fetched_at");
+    }
+
+    #[test]
     fn put_pr_cache_if_inserts_only_when_absent() {
         let db = Db::open_memory().unwrap();
         assert!(
@@ -996,7 +1015,9 @@ mod tests {
             ("pr_cache", "worktree", "/wt/pr"),
             // ci_runs_cache is excluded: THE-3095 advances its stamp on an
             // identical revalidation (identical_ci_run_revalidation_advances_fetched_at).
-            ("pr_branch_cache", "repo_root", "/repo/pr"),
+            // pr_branch_cache is excluded for the same reason: its stamp is the
+            // feed's TTL and displayed age
+            // (put_pr_branch_cache_restamps_an_unchanged_payload).
             ("issue_cache", "repo_root", "/repo/issues"),
             ("my_work_cache", "scope", "scope-a"),
             ("diff_cache", "worktree", "/wt/diff"),
@@ -1007,7 +1028,6 @@ mod tests {
 
         db.put_pr_cache("/wt/pr", "main", "[]").unwrap();
         db.put_ci_cache("/wt/ci", "main", "[]").unwrap();
-        db.put_pr_branch_cache("/repo/pr", "[]").unwrap();
         db.put_issue_cache("/repo/issues", "linear", "default", "{}")
             .unwrap();
         db.put_my_work_cache("scope-a", "{}").unwrap();
@@ -1027,7 +1047,6 @@ mod tests {
 
         db.put_pr_cache("/wt/pr", "main", "[]").unwrap();
         db.put_ci_cache("/wt/ci", "main", "[]").unwrap();
-        db.put_pr_branch_cache("/repo/pr", "[]").unwrap();
         db.put_issue_cache("/repo/issues", "linear", "default", "{}")
             .unwrap();
         db.put_my_work_cache("scope-a", "{}").unwrap();

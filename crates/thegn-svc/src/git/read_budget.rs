@@ -173,7 +173,7 @@ fn spawn_watchdog(watchdog: Arc<Watchdog>) -> std::io::Result<std::thread::JoinH
     #[cfg(test)]
     {
         if WATCHDOG_SPAWN_FAILURES
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                 remaining.checked_sub(1)
             })
             .is_ok()

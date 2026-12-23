@@ -1166,6 +1166,14 @@ supervisor can always record a lane disposition or bad outcome.
 - **THEN** `set-status done` is refused and the reason names the artifact and
   says to commit it
 
+#### Scenario: An unobservable artifact snapshot refuses completion for retry
+
+- **WHEN** completion verification cannot read an artifact-specific Git probe,
+  or HEAD or the artifact changes while verification collects its facts
+- **THEN** `set-status done` is refused as unobservable and says to retry, and
+  its reasons do not definitively claim the artifact is missing or uncommitted
+  from the invalidated observation
+
 #### Scenario: A row without an artifact is not gated
 
 - **WHEN** a row carries no artifact

@@ -8,7 +8,7 @@ thegn is driven from outside through several doors — the control HTTP/WS API, 
 
 ### Requirement: One host capability catalog
 
-`thegn-core` SHALL define a single `CATALOG` of host capabilities, each with a stable dotted id (`<domain>.<action>`), the control `Verb` whose scope policy governs it, a one-line summary, the set of surfaces it is exposed on (`Http`, `Grpc`, `Cli`, `Mcp`, `Plugin`), the version it appeared in, and an optional deprecation note. The scope required by a capability MUST be `required_scope(verb)` — the catalog never restates policy.
+`thegn-proto` SHALL define a single `CATALOG` of host capabilities in `crates/thegn-proto/src/capability.rs` (re-exported to the daemon as `thegn_core::capability`), each with a stable dotted id that follows the capability id grammar, the control `Verb` whose scope policy governs it, a one-line summary, the set of surfaces it is exposed on (`Http`, `Grpc`, `Cli`, `Mcp`, `Plugin`), the version it appeared in, and an optional deprecation note. The scope required by a capability MUST be `required_scope(verb)` — the catalog never restates policy.
 
 #### Scenario: Every verb has exactly one catalog row
 
@@ -19,6 +19,40 @@ thegn is driven from outside through several doors — the control HTTP/WS API, 
 
 - **WHEN** the catalog tests inspect entries whose required scope is `Admin`
 - **THEN** none of them list `Mcp` or `Plugin` among their surfaces
+
+### Requirement: Capability ids follow one grammar
+
+Every catalog id SHALL have the form `<plural-resource>.<verb>`: exactly one
+`.`, a snake_case resource from the reviewed plural-resource vocabulary in
+`crates/thegn-proto/src/capability.rs` (`sessions`, `worktrees`,
+`notifications`, never `session` or `notify`), and a verb from a closed set.
+The vocabulary is extended only by a deliberate grammar change after reviewing
+that the resource name is plural; a trailing `s` alone does not establish
+plurality (`status`, `process`, and `address` are singular).
+The closed set is the CRUD verbs `list`, `get`, `create`, `update`, `delete`
+plus a named domain-verb allowlist: `attach`, `detach`, `input`, `run`,
+`invoke`, `subscribe`, `search`, `cancel`. Synonyms of the CRUD verbs (`rm`,
+`remove`, `kill`, `stop`, `clear`, `put`, `set`) MUST NOT be used. Growing the
+domain-verb allowlist is a deliberate change to this requirement. A catalog
+unit test SHALL reject any id outside the grammar. Ids that predate the
+grammar SHALL be listed in a shrink-only allowlist inside that test: a new
+violating id fails the catalog test, and an allowlist entry that no longer
+names a violating catalog id also fails, so the list only shrinks. Because ids
+are never renamed in place, an allowlisted id is retired by adding a
+grammatical row and keeping the old id as a deprecated alias until it is
+removed.
+
+#### Scenario: A new id outside the grammar fails the catalog test
+
+- **WHEN** a catalog row is added whose id has no `.`, a singular resource, or
+  a verb outside the closed set, and it is not in the allowlist
+- **THEN** the grammar test fails naming the id and the rule it breaks
+
+#### Scenario: A stale allowlist entry fails the catalog test
+
+- **WHEN** an allowlisted id is removed from the catalog or now satisfies the
+  grammar
+- **THEN** the grammar test fails asking for the entry to be removed
 
 ### Requirement: Each surface covers the catalog or documents the gap
 
@@ -98,7 +132,7 @@ The host SHALL construct embedded app tabs from a static `APP_BUILDERS` registry
 `thegn api coverage` SHALL print, per surface, the counts of implemented,
 stub, excused and declared capabilities plus the list of excused pairs with
 their reasons, computed from the catalog and the surfaces' own implementation
-tables by pure `thegn-core` logic; `thegn doctor` SHALL print a one-line
+tables by pure `thegn-proto` catalog logic; `thegn` doctor SHALL print a one-line
 summary (cells implemented / declared, gap count). The JSON coverage document
 SHALL also report the current counts of the `api-bypass`, `frontend-db`,
 `frontend-git`, `cli-direct-connect`, `gui-direct-io` and `gui-route-literal`

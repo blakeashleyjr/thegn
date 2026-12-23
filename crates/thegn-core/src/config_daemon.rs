@@ -499,8 +499,10 @@ pub struct ServeConfig {
     /// `required_scope` table; there is no cookie/session or second auth path.
     pub cors_origins: Vec<String>,
     /// Optional directory containing the static browser client bundle served
-    /// by `thegn serve`. Empty disables public asset serving. Invalid paths
-    /// refuse startup rather than silently leaving the browser client broken.
+    /// by `thegn serve`. Empty serves nothing, unless the server image supplies
+    /// its packaged bundle as a fallback; `off` disables serving even then.
+    /// Invalid paths refuse startup rather than silently leaving the browser
+    /// client broken.
     pub browser_bundle_dir: String,
     /// Sliding idle window in days for paired-device (phone) tokens.
     pub device_token_idle_days: u32,

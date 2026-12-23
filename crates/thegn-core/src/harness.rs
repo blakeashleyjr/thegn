@@ -527,6 +527,10 @@ struct ShellWord {
     value: String,
 }
 
+fn is_shell_operator(ch: char) -> bool {
+    matches!(ch, '|' | '&' | ';' | '<' | '>' | '(' | ')')
+}
+
 /// Parse shell word boundaries and their literal value while retaining source
 /// spans, so option edits do not reformat prompts or unrelated shell syntax.
 fn shell_words_with_spans(command: &str) -> Vec<ShellWord> {
@@ -536,7 +540,7 @@ fn shell_words_with_spans(command: &str) -> Vec<ShellWord> {
     let mut quote = None;
     let mut escaped = false;
     for (index, ch) in command.char_indices() {
-        if start.is_none() && !ch.is_whitespace() {
+        if start.is_none() && !ch.is_whitespace() && !is_shell_operator(ch) {
             start = Some(index);
         }
         if escaped {
@@ -557,12 +561,19 @@ fn shell_words_with_spans(command: &str) -> Vec<ShellWord> {
         match ch {
             '\'' | '"' => quote = Some(ch),
             '\\' => escaped = true,
-            c if c.is_whitespace() => {
+            c if c.is_whitespace() || is_shell_operator(c) => {
                 if let Some(begin) = start.take() {
                     words.push(ShellWord {
                         start: begin,
                         end: index,
                         value: std::mem::take(&mut value),
+                    });
+                }
+                if is_shell_operator(c) {
+                    words.push(ShellWord {
+                        start: index,
+                        end: index + c.len_utf8(),
+                        value: c.to_string(),
                     });
                 }
             }
@@ -577,6 +588,12 @@ fn shell_words_with_spans(command: &str) -> Vec<ShellWord> {
         });
     }
     words
+}
+
+fn is_sandbox_mode_config(value: &str) -> bool {
+    value
+        .split_once('=')
+        .is_some_and(|(key, _)| key.trim() == "sandbox_mode")
 }
 
 fn codex_provider_sandbox_command(command: &str) -> Option<String> {
@@ -601,26 +618,31 @@ fn codex_provider_sandbox_command(command: &str) -> Option<String> {
                 removals.push((words[index].start, words[index].end));
                 index += 1;
             }
-        } else if word.starts_with("--sandbox=") || word.starts_with("-s=") {
+        } else if word.starts_with("--sandbox=") || (word.starts_with("-s") && word.len() > 2) {
             removals.push((words[index].start, words[index].end));
             index += 1;
         } else if matches!(word, "--approve-for-me" | "--not-so-yolo") {
             auto_review = true;
             removals.push((words[index].start, words[index].end));
             index += 1;
-        } else if word == "-c" {
+        } else if word == "-c" || word == "--config" {
             if let Some(value) = words.get(index + 1) {
-                if value.value.trim_start().starts_with("sandbox_mode")
-                    && value.value.contains('=')
-                {
+                if is_sandbox_mode_config(&value.value) {
                     removals.push((words[index].start, value.end));
                 }
                 index += 2;
             } else {
                 index += 1;
             }
-        } else if word.starts_with("-csandbox_mode=") || word.starts_with("-c=") {
-            removals.push((words[index].start, words[index].end));
+        } else if let Some(attached) = word
+            .strip_prefix("-c")
+            .map(|rest| rest.strip_prefix('=').unwrap_or(rest))
+            .filter(|rest| !rest.is_empty())
+            .or_else(|| word.strip_prefix("--config="))
+        {
+            if is_sandbox_mode_config(attached) {
+                removals.push((words[index].start, words[index].end));
+            }
             index += 1;
         } else if matches!(word, "-m" | "--model" | "-p" | "--profile" | "-C" | "--cd") {
             index += 2;
@@ -1116,6 +1138,71 @@ mod tests {
         assert!(rewritten.contains("approval_policy=\"on-request\""));
         assert!(rewritten.contains("sandbox_mode=\"danger-full-access\""));
         assert!(!rewritten.contains("sandbox_mode=\"workspace-write\""));
+    }
+
+    #[test]
+    fn codex_provider_sandbox_rewrites_config_forms_and_keeps_other_config() {
+        let codex = harness("codex").expect("registered Codex harness");
+        for (command, gone) in [
+            (
+                r#"codex exec --config 'sandbox_mode="read-only"' pwd"#,
+                "read-only",
+            ),
+            (
+                r#"codex exec --config='sandbox_mode="read-only"' pwd"#,
+                "read-only",
+            ),
+            (
+                r#"codex exec -c'sandbox_mode="read-only"' pwd"#,
+                "read-only",
+            ),
+            (
+                r#"codex exec -c='sandbox_mode="read-only"' pwd"#,
+                "read-only",
+            ),
+            ("codex exec -sdanger-full-access pwd", "-sdanger-full-access"),
+        ] {
+            let rewritten = codex
+                .provider_sandbox_command(command)
+                .expect("Codex has provider sandbox policy");
+            assert!(
+                rewritten.contains("-c 'sandbox_mode=\"danger-full-access\"'"),
+                "{command}: {rewritten}"
+            );
+            assert!(!rewritten.contains(gone), "{command}: {rewritten}");
+        }
+
+        let kept = codex
+            .provider_sandbox_command(
+                r#"codex exec -c=model_reasoning_effort=high --config 'approval_policy="never"' pwd"#,
+            )
+            .expect("Codex has provider sandbox policy");
+        assert!(kept.contains("-c=model_reasoning_effort=high"), "{kept}");
+        assert!(
+            kept.contains(r#"--config 'approval_policy="never"'"#),
+            "{kept}"
+        );
+        assert!(
+            kept.contains("-c 'sandbox_mode=\"danger-full-access\"'"),
+            "{kept}"
+        );
+    }
+
+    #[test]
+    fn codex_provider_sandbox_preserves_attached_redirections_and_prompt() {
+        let codex = harness("codex").expect("registered Codex harness");
+        for command in [
+            "codex exec -sread-only>run.log pwd",
+            r#"codex exec --config 'sandbox_mode="read-only"'>run.log pwd"#,
+        ] {
+            let rewritten = codex
+                .provider_sandbox_command(command)
+                .expect("Codex has provider sandbox policy");
+            assert_eq!(
+                rewritten,
+                r#"codex exec -c 'sandbox_mode="danger-full-access"' >run.log pwd"#
+            );
+        }
     }
 
     // --- caps bitset -------------------------------------------------------

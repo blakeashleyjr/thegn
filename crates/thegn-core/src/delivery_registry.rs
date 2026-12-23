@@ -116,6 +116,9 @@ pub fn register(
         let Some(existing) = existing.as_object_mut() else {
             return Err("delivery entry must be an object".into());
         };
+        // An entry now has a verified owner: drop any old untracked rationale,
+        // because the delivery gate rejects an entry carrying both.
+        existing.remove("untracked_rationale");
         let owners = existing
             .get_mut("owners")
             .and_then(Value::as_array_mut)
@@ -849,6 +852,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn registering_an_owner_drops_the_untracked_rationale() {
+        let index = r#"{"schema_version":1,"projects":["Project"],"entries":[{"change":"untracked-change","lifecycle":"active","disposition":"alpha-delivery","owners":[],"untracked_rationale":"Originally recorded without a verified Linear owner.","summary":"An entry recorded without a verified Linear owner."}]}"#;
+        let issues = r#"{"schema_version":1,"scope":"baseline issue inventory for registry tests","issues":[{"issue":"THE-999999999","project":"Project","changes":["untracked-change"]}]}"#;
+        let files = RegistryFiles {
+            index: index.into(),
+            issues: issues.into(),
+        };
+        let registration = Registration {
+            change: "untracked-change",
+            issue: "THE-1000",
+            project: "Project",
+            delivered_at: None,
+            deliver: false,
+        };
+
+        let out = register(&files, &registration, false).expect("register owner");
+        let out_index: Value = serde_json::from_str(&out.index).expect("valid index");
+        let entry = &out_index["entries"][0];
+        assert_eq!(entry["owners"].as_array().unwrap().len(), 1);
+        assert!(
+            entry.get("untracked_rationale").is_none(),
+            "entry kept both owners and untracked_rationale"
+        );
+        let out_issues: Value = serde_json::from_str(&out.issues).expect("valid issues");
+        assert!(
+            out_issues["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["issue"] == "THE-1000"
+                    && row["changes"].as_array().is_some_and(|changes| {
+                        changes
+                            .iter()
+                            .any(|change| change.as_str() == Some("untracked-change"))
+                    }))
+        );
     }
 
     #[test]

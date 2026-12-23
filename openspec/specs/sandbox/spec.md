@@ -3908,12 +3908,16 @@ carrier SHALL remain bounded and SHALL redact every delivered value. Synthetic
 pairs whose values are absent from the host environment (for example
 `THEGN_SANDBOX`) are not secrets and MAY stay inline.
 
-A private env-file SHALL NOT carry a value containing CR or LF: such a secret
-SHALL be omitted with the keys-only warning rather than split into a forged
-record. The systemd `EnvironmentFile` SHALL write every value double-quoted
-with `\`, `"`, `$` and backtick backslash-escaped, so systemd's parser reads
-each value back byte-for-byte (no quote stripping, escape processing or
-whitespace trimming).
+A private env-file SHALL NOT carry a value containing CR or LF, or a name that
+is empty, starts with `#` or `;`, or contains whitespace, a control character
+or `=`: such a secret SHALL be omitted with the keys-only warning rather than
+split into or forge a record. The systemd `EnvironmentFile` SHALL write every
+value double-quoted with `\`, `"`, `$` and backtick backslash-escaped, so
+systemd's parser reads each value back byte-for-byte (no quote stripping,
+escape processing or whitespace trimming). Both its `EnvironmentFile=` path
+and its `ExecStopPost=` cleanup path SHALL be encoded as systemd unit values
+(unquoted when plain, otherwise double-quoted with backslash and quote
+escapes).
 
 The Linux systemd secret-exec helper SHALL read its payload from the explicitly
 assigned descriptor, with a limit of 128 variables and 64 KiB. It SHALL refuse

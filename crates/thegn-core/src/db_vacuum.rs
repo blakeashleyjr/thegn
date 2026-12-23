@@ -401,7 +401,8 @@ impl Db {
         Ok(freed)
     }
 
-    /// Convert a legacy DB. The normal five-second timeout is restored on all paths.
+    /// Convert a legacy DB. The connection's previous busy timeout is restored on
+    /// all paths.
     ///
     /// The in-place `VACUUM` runs under `busy` as its busy timeout. A failure to
     /// truncate the WAL afterwards is logged and does not fail the conversion.
@@ -415,6 +416,7 @@ impl Db {
     /// left unconverted, and the caller should not assume it was.
     pub fn convert_to_incremental(&self, busy: Duration) -> Result<ConvertOutcome> {
         let before = self.space()?;
+        let previous_timeout = connection_busy_timeout_ms(self.conn());
         let conversion = match self.conn().busy_timeout(busy) {
             Err(error) => Err(map_busy(error)),
             Ok(()) => (|| -> Result<DbSpace> {
@@ -429,7 +431,7 @@ impl Db {
                 Ok(after)
             })(),
         };
-        restore_busy_timeout(self.conn());
+        restore_busy_timeout(self.conn(), previous_timeout);
         conversion.map(|after| ConvertOutcome { before, after })
     }
 
@@ -456,8 +458,8 @@ impl Db {
         Ok(usize::try_from(count)?)
     }
 
-    /// Expire old unread failure notifications, prune expired read
-    /// notifications and removed-root rows, then perform the selected step.
+    /// Expire old unread failure notifications, prune expired read notifications
+    /// and removed-root rows, then perform the selected step.
     ///
     /// # Errors
     ///
@@ -526,6 +528,7 @@ impl Db {
     /// `PASSIVE` fallback hits a busy or locked database.
     pub fn checkpoint_truncate(&self) -> Result<bool> {
         let conn = self.conn();
+        let previous_timeout = connection_busy_timeout_ms(conn);
         if let Err(error) = conn.busy_timeout(CHECKPOINT_BUSY) {
             tracing::debug!(%error, "could not shorten the checkpoint busy timeout");
         }
@@ -557,14 +560,27 @@ impl Db {
             }
             Ok(truncated)
         })();
-        restore_busy_timeout(conn);
+        restore_busy_timeout(conn, previous_timeout);
         outcome
     }
 }
 
-fn restore_busy_timeout(conn: &rusqlite::Connection) {
-    if let Err(error) = conn.busy_timeout(Duration::from_millis(5000)) {
-        tracing::debug!(%error, "could not restore the normal database busy timeout");
+fn connection_busy_timeout_ms(conn: &rusqlite::Connection) -> Option<i64> {
+    match conn.query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0)) {
+        Ok(timeout) => Some(timeout),
+        Err(error) => {
+            tracing::debug!(%error, "could not read the database busy timeout");
+            None
+        }
+    }
+}
+
+fn restore_busy_timeout(conn: &rusqlite::Connection, previous_ms: Option<i64>) {
+    let millis = previous_ms
+        .and_then(|timeout| u64::try_from(timeout).ok())
+        .unwrap_or(5000);
+    if let Err(error) = conn.busy_timeout(Duration::from_millis(millis)) {
+        tracing::debug!(%error, "could not restore the database busy timeout");
     }
 }
 
@@ -1076,7 +1092,27 @@ mod tests {
             .unwrap();
         assert!(!db.checkpoint_truncate().unwrap());
         reader.execute_batch("COMMIT").unwrap();
-        restore_busy_timeout(db.conn());
+        restore_busy_timeout(db.conn(), Some(5000));
+    }
+
+    #[test]
+    fn vacuum_helpers_preserve_the_connections_busy_timeout() {
+        let dir = tempfile::Builder::new().tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let db = Db::open_at_with_busy_timeout(&path, Duration::from_millis(1234)).unwrap();
+        db.convert_to_incremental(Duration::from_millis(250))
+            .unwrap();
+        let after_convert: i64 = db
+            .conn()
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(after_convert, 1234);
+        db.checkpoint_truncate().unwrap();
+        let after_checkpoint: i64 = db
+            .conn()
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(after_checkpoint, 1234);
     }
 
     #[test]
@@ -1094,6 +1130,44 @@ mod tests {
             .query_row("SELECT count(*) FROM notifications", [], |row| row.get(0))
             .unwrap();
         assert_eq!(remaining, 1);
+    }
+
+    #[test]
+    fn maintain_expires_week_old_unread_failures_and_prunes_expired_ones() {
+        let (_dir, db) = temp_db();
+        let now = 2_000_000_000;
+        let expired = now - NOTIFICATION_READ_RETENTION_SECS - 1;
+        let stale = now - crate::attention::FAILURE_ATTENTION_TTL_SECS - 1;
+        let recent = now - 60;
+        db.conn()
+            .execute(
+                "INSERT INTO notifications(kind,issue_id,message,created_at_ms,read,worktree_path) \
+                 VALUES('process_failed','expired','m',?1,0,''), \
+                       ('agent_failed','stale','m',?2,0,''), \
+                       ('test_failed','recent','m',?3,0,''), \
+                       ('fixture','other','m',?1,0,'')",
+                params![expired, stale, recent],
+            )
+            .unwrap();
+        let report = db.maintain(now, MaintenanceStep::Nothing).unwrap();
+        assert_eq!(report.pruned_notifications, 1);
+        let mut stmt = db
+            .conn()
+            .prepare("SELECT issue_id, read FROM notifications ORDER BY issue_id")
+            .unwrap();
+        let rows: Vec<(String, i64)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("other".to_owned(), 0),
+                ("recent".to_owned(), 0),
+                ("stale".to_owned(), 1),
+            ]
+        );
     }
 
     #[test]
@@ -1832,8 +1906,8 @@ mod tests {
         db.conn().busy_timeout(Duration::from_millis(10)).unwrap();
         let locker = Connection::open(dir.path().join("state.db")).unwrap();
         locker.execute_batch("BEGIN IMMEDIATE").unwrap();
-        // The initial notification DELETE needs the write lock, so this is a
-        // general busy-classification smoke test. The helper regression below
+        // The initial notification retention write needs the write lock, so this
+        // is a general busy-classification smoke test. The helper regression below
         // specifically exercises the anyhow-wrapped transaction error.
         let result = db.maintain(2_000_000_000, MaintenanceStep::Nothing);
         assert!(matches!(
