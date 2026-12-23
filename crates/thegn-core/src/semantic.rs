@@ -385,7 +385,14 @@ pub const ENTITY_ROW_CAP: usize = 8;
 /// hunk's position. Churn outside any entity is dropped (file-level noise like
 /// imports); the impact view counts entities, not raw lines.
 pub fn entities_for_diff(new_source: &str, lang: Lang, hunks: &[PatchHunk]) -> Vec<EntityChange> {
-    let entities = parse_entities(new_source, lang);
+    entities_for_diff_in(&parse_entities(new_source, lang), hunks)
+}
+
+/// [`entities_for_diff`] over entities the caller already parsed from the *new*
+/// file source with [`parse_entities`]. A caller that needs the file's entity
+/// list as well as the diff attribution uses this so the source is parsed once,
+/// not twice: tree-sitter parsing is the dominant cost for a large file.
+pub fn entities_for_diff_in(entities: &[Entity], hunks: &[PatchHunk]) -> Vec<EntityChange> {
     if entities.is_empty() {
         return Vec::new();
     }
@@ -396,7 +403,7 @@ pub fn entities_for_diff(new_source: &str, lang: Lang, hunks: &[PatchHunk]) -> V
     // unlike the innermost attribution of the churn counters).
     let mut added_lines = std::collections::BTreeSet::new();
     // Find the entity owning a 1-based new-file line (innermost = narrowest).
-    let owner = |line: u32| innermost_containing(&entities, line);
+    let owner = |line: u32| innermost_containing(entities, line);
 
     for h in hunks {
         // Walk the hunk body tracking the new-file line number. Context and Add
@@ -428,7 +435,7 @@ pub fn entities_for_diff(new_source: &str, lang: Lang, hunks: &[PatchHunk]) -> V
     }
 
     entities
-        .into_iter()
+        .iter()
         .zip(acc)
         .filter(|(_, (a, d))| *a > 0 || *d > 0)
         .map(|(e, (added, deleted))| {
@@ -443,7 +450,7 @@ pub fn entities_for_diff(new_source: &str, lang: Lang, hunks: &[PatchHunk]) -> V
             };
             EntityChange {
                 kind: e.kind,
-                name: e.name,
+                name: e.name.clone(),
                 added,
                 deleted,
                 touch,
@@ -1367,6 +1374,52 @@ diff --git a/x.rs b/x.rs
         assert!(msg.contains("kept.rs:"));
         assert!(!msg.contains("skipped.rs"));
         assert!(msg.starts_with("update `g`"));
+    }
+
+    #[test]
+    fn entities_for_diff_in_reuses_parsed_entities() {
+        // A caller holding the parsed entity list attributes the diff without a
+        // second parse, and gets exactly what the parsing entry point returns.
+        let new_source = "\
+fn a() -> i32 {
+    1
+}
+
+fn b() -> i32 {
+    42
+}
+";
+        let diff = "\
+diff --git a/x.rs b/x.rs
+--- a/x.rs
++++ b/x.rs
+@@ -5,3 +5,3 @@ fn b() -> i32 {
+ fn b() -> i32 {
+-    2
++    42
+ }
+";
+        let files = parse_patch(diff);
+        let entities = parse_entities(new_source, Lang::Rust);
+        let reused = entities_for_diff_in(&entities, &files[0].hunks);
+        assert_eq!(
+            reused,
+            entities_for_diff(new_source, Lang::Rust, &files[0].hunks)
+        );
+        assert_eq!(reused.len(), 1, "{reused:?}");
+        assert_eq!(reused[0].name, "b");
+        // The attribution reads only the spans it is given: a hand-built list
+        // (no source at all) attributes the same hunk.
+        let spans = vec![Entity {
+            kind: EntityKind::Function,
+            name: "b".into(),
+            start_line: 5,
+            end_line: 7,
+        }];
+        let by_span = entities_for_diff_in(&spans, &files[0].hunks);
+        assert_eq!(by_span.len(), 1);
+        assert_eq!((by_span[0].added, by_span[0].deleted), (1, 1));
+        assert!(entities_for_diff_in(&[], &files[0].hunks).is_empty());
     }
 
     #[test]
