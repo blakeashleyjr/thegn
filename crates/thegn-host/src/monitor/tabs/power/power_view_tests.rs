@@ -267,6 +267,55 @@ fn short_battery_panel_keeps_draw_and_adapter_rows_visible() {
 }
 
 #[test]
+fn battery_graphs_stay_below_battery_and_adapter_rows() {
+    let mut frame = fixture();
+    let mut second_battery = frame.parts.power_supply.supplies[0].clone();
+    second_battery.name = Arc::from("BAT2");
+    frame.parts.power_supply.supplies.push(second_battery);
+    for name in ["USBC0", "USBC1", "USBC2"] {
+        let mut port = frame.parts.power_supply.supplies[1].clone();
+        port.name = Arc::from(name);
+        port.kind = SupplyKind::Usb;
+        frame.parts.power_supply.supplies.push(port);
+    }
+    let mut model = PowerModel::default();
+    model.absorb_frame(&frame);
+    assert_eq!((model.batteries.len(), model.adapters.len()), (2, 4));
+
+    // Two batteries, draw and four adapters fill nine of the fourteen body
+    // rows; the graphs must shrink into the five rows left below them.
+    let area = Rect::full(80, 16);
+    let placed = crate::monitor::layout::Placed {
+        id: super::BATTERY,
+        rect: area,
+        variant: super::VARIANT[0].kind,
+    };
+    let mut surface = Surface::new(80, 16);
+    PowerView(&model).paint(&mut surface, &placed, area, 0, &[]);
+    let output = text(&mut surface);
+    for adapter in ["ACAD", "USBC0", "USBC1", "USBC2"] {
+        assert!(
+            output.contains(&format!("{adapter} offline")),
+            "{adapter} row is painted over:\n{output}"
+        );
+    }
+    let inner_rows = 14;
+    let graph_rows = super::battery_graph_rows(inner_rows, &model);
+    assert_eq!(graph_rows, 2);
+    assert!(inner_rows - graph_rows * 2 >= 9);
+
+    // No room for even a label and one plot row: no graphs at all.
+    for port in 3..8 {
+        let mut extra = frame.parts.power_supply.supplies[1].clone();
+        extra.name = Arc::from(format!("USBC{port}"));
+        extra.kind = SupplyKind::Usb;
+        frame.parts.power_supply.supplies.push(extra);
+    }
+    model.absorb_frame(&frame);
+    assert_eq!(super::battery_graph_rows(inner_rows, &model), 0);
+}
+
+#[test]
 fn snapshot_sizes_capabilities_demand_and_absent_marks() {
     let mut model = PowerModel::default();
     let mut frame = fixture();
@@ -416,6 +465,30 @@ fn policy_chips_wrap_without_clipping_the_epp_label() {
     assert!(line(0).contains("profile balanced"));
     assert!(line(0).contains("boost on"));
     assert!(line(1).contains("EPP balance_perf"));
+}
+
+#[test]
+fn warming_policy_chips_use_display_width_and_keep_policy_rows_visible() {
+    test_override::with_unicode(UnicodeLevel::Full, || {
+        let model = PowerModel {
+            cpu_policy: vec![CpuPolicy::default()],
+            cpu_freq_health: Health::Warming,
+            ..PowerModel::default()
+        };
+        // "profile …", "boost …" and "EPP …" need 10 + 8 + 6 = 24 cells, so
+        // all three chips fit on the first row of a 26-column panel and the
+        // second row is left for the policy line. Counting the three-byte
+        // ellipsis as three cells wrapped EPP onto that row instead.
+        let mut grid = crate::monitor::kit::grid::CellGrid::new(26, 2);
+        super::paint::paint_policy(&mut grid, Rect::full(26, 2), &model);
+        let line = |row| {
+            (0..26)
+                .map(|col| grid.get(col, row).map_or(' ', |cell| cell.ch))
+                .collect::<String>()
+        };
+        assert!(line(0).contains("EPP"), "row 0: {:?}", line(0));
+        assert!(line(1).contains("policy 0"), "row 1: {:?}", line(1));
+    });
 }
 
 #[test]
