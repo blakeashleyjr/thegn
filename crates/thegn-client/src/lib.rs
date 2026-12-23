@@ -2,7 +2,9 @@
 //!
 //! ```text
 //! Client ──► Transport (trait) ──► platform::native  (tokio: unix socket / TCP + bearer)
-//!   │                         └──► platform::web     (browser: not yet implemented)
+//!   │                         ├──► platform::IrohTransport (`iroh` feature: one Iroh
+//!   │                         │      QUIC connection, a stream per request + bearer)
+//!   │                         └──► platform::web     (browser: fetch + WebSocket)
 //!   └─► LiveStream ── thegn_proto::attach_stream::StreamState (the contract)
 //! ```
 //!

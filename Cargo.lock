@@ -7658,6 +7658,7 @@ dependencies = [
  "base64 0.22.1",
  "futures",
  "getrandom 0.4.4",
+ "iroh",
  "js-sys",
  "libc",
  "send_wrapper",

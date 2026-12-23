@@ -39,9 +39,9 @@ const PING_EVERY: Duration = Duration::from_secs(15);
 /// …and give up when nothing arrives for this long.
 const READ_IDLE: Duration = Duration::from_secs(45);
 
-trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(super) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
-type BoxIo = Box<dyn Io>;
+pub(super) type BoxIo = Box<dyn Io>;
 
 /// Why a plaintext connection to a non-loopback daemon is refused, naming the
 /// opt-in that overrides it. A refusal that did not say how to proceed was the
@@ -157,75 +157,112 @@ impl NativeTransport {
 
     async fn exchange(&self, req: HttpRequest) -> Result<HttpResponse, ClientError> {
         let token = self.checked_token()?;
-        let mut io = self.dial().await?;
-        let bytes = encode_request(&req, &self.host(), token)?;
-        io.write_all(&bytes)
-            .await
-            .map_err(|e| ClientError::Transport(format!("send request: {e}")))?;
-        let mut raw = Vec::new();
-        let cap = self.max_response as u64 + 1;
-        (&mut io)
-            .take(cap)
-            .read_to_end(&mut raw)
-            .await
-            .map_err(|e| ClientError::Transport(format!("read response: {e}")))?;
-        if raw.len() > self.max_response {
-            return Err(ClientError::InvalidResponse(format!(
-                "response exceeds {} bytes",
-                self.max_response
-            )));
-        }
-        decode_response(&raw)
+        let io = self.dial().await?;
+        exchange_over(io, &req, &self.host(), token, self.max_response).await
     }
 
     async fn open_ws(&self, path: String) -> Result<Box<dyn WsConnection>, ClientError> {
         let token = self.checked_token()?;
-        let mut req = tungstenite::http::Request::builder()
-            .method("GET")
-            .uri(format!("ws://{}{path}", self.host()))
-            .header("Host", self.host())
-            .header("Connection", "Upgrade")
-            .header("Upgrade", "websocket")
-            .header("Sec-WebSocket-Version", "13")
-            .header(
-                "Sec-WebSocket-Key",
-                tungstenite::handshake::client::generate_key(),
-            );
-        if let Some(token) = token {
-            req = req.header("Authorization", format!("Bearer {token}"));
-        }
-        let req = req
-            .body(())
-            .map_err(|e| ClientError::Connect(format!("build websocket request: {e}")))?;
+        let req = ws_request(&self.host(), &path, token)?;
         let handshake = async {
             let io = self.dial().await?;
-            tokio_tungstenite::client_async_with_config(req, io, Some(ws_config()))
-                .await
-                .map(|(ws, _)| ws)
-                .map_err(|e| match e {
-                    tungstenite::Error::Http(resp) => ClientError::Http {
-                        status: resp.status().as_u16(),
-                        code: None,
-                        message: resp
-                            .body()
-                            .as_deref()
-                            .map(|b| String::from_utf8_lossy(b).trim().to_string())
-                            .unwrap_or_default(),
-                    },
-                    other => ClientError::Connect(format!("websocket handshake: {other}")),
-                })
+            ws_handshake(req, io).await
         };
         let ws = tokio::time::timeout(self.connect_timeout, handshake)
             .await
             .map_err(|_| {
                 ClientError::Connect(format!("timed out after {:?}", self.connect_timeout))
             })??;
-        let liveness = self.remote().then(|| Liveness {
-            next_ping: Instant::now() + PING_EVERY,
-            idle_deadline: Instant::now() + READ_IDLE,
-        });
-        Ok(Box::new(NativeWs { ws, liveness }))
+        Ok(ws_connection(ws, self.remote()))
     }
+}
+
+/// One `Connection: close` HTTP exchange over an already-connected stream:
+/// write the request, read to EOF (at most `max_response` bytes), decode.
+pub(super) async fn exchange_over(
+    mut io: BoxIo,
+    req: &HttpRequest,
+    host: &str,
+    token: Option<&str>,
+    max_response: usize,
+) -> Result<HttpResponse, ClientError> {
+    let bytes = encode_request(req, host, token)?;
+    io.write_all(&bytes)
+        .await
+        .map_err(|e| ClientError::Transport(format!("send request: {e}")))?;
+    let mut raw = Vec::new();
+    let cap = max_response as u64 + 1;
+    (&mut io)
+        .take(cap)
+        .read_to_end(&mut raw)
+        .await
+        .map_err(|e| ClientError::Transport(format!("read response: {e}")))?;
+    if raw.len() > max_response {
+        return Err(ClientError::InvalidResponse(format!(
+            "response exceeds {max_response} bytes"
+        )));
+    }
+    decode_response(&raw)
+}
+
+/// The WebSocket upgrade request for `path` on `host`, with the bearer token
+/// when there is one (already checked by the caller).
+pub(super) fn ws_request(
+    host: &str,
+    path: &str,
+    token: Option<&str>,
+) -> Result<tungstenite::http::Request<()>, ClientError> {
+    let mut req = tungstenite::http::Request::builder()
+        .method("GET")
+        .uri(format!("ws://{host}{path}"))
+        .header("Host", host)
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header(
+            "Sec-WebSocket-Key",
+            tungstenite::handshake::client::generate_key(),
+        );
+    if let Some(token) = token {
+        req = req.header("Authorization", format!("Bearer {token}"));
+    }
+    req.body(())
+        .map_err(|e| ClientError::Connect(format!("build websocket request: {e}")))
+}
+
+/// Run the client upgrade over `io`. A refused upgrade is the daemon's HTTP
+/// error, not a connect failure.
+pub(super) async fn ws_handshake(
+    req: tungstenite::http::Request<()>,
+    io: BoxIo,
+) -> Result<tokio_tungstenite::WebSocketStream<BoxIo>, ClientError> {
+    tokio_tungstenite::client_async_with_config(req, io, Some(ws_config()))
+        .await
+        .map(|(ws, _)| ws)
+        .map_err(|e| match e {
+            tungstenite::Error::Http(resp) => ClientError::Http {
+                status: resp.status().as_u16(),
+                code: None,
+                message: resp
+                    .body()
+                    .as_deref()
+                    .map(|b| String::from_utf8_lossy(b).trim().to_string())
+                    .unwrap_or_default(),
+            },
+            other => ClientError::Connect(format!("websocket handshake: {other}")),
+        })
+}
+
+/// Wrap an upgraded stream; a `remote` peer is pinged and read-idle bounded.
+pub(super) fn ws_connection(
+    ws: tokio_tungstenite::WebSocketStream<BoxIo>,
+    remote: bool,
+) -> Box<dyn WsConnection> {
+    let liveness = remote.then(|| Liveness {
+        next_ping: Instant::now() + PING_EVERY,
+        idle_deadline: Instant::now() + READ_IDLE,
+    });
+    Box::new(NativeWs { ws, liveness })
 }
 
 async fn dial_tcp(addr: &str) -> Result<BoxIo, ClientError> {
