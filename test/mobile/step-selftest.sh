@@ -9,6 +9,12 @@ trap 'rm -rf "$tmp"' EXIT
 fakehome="$tmp/home"
 mkdir -p "$fakehome" "$tmp/bin" "$tmp/sdk/platforms/android-36" \
   "$tmp/sdk/build-tools/36.0.0" "$tmp/sdk/ndk/28.2.13676358"
+mkdir -p "$fakehome/gui/platform/android"
+cat >"$fakehome/gui/platform/android/build.sh" <<'SH'
+#!/usr/bin/env bash
+printf 'build.sh\n' >>"$LOG"
+SH
+chmod +x "$fakehome/gui/platform/android/build.sh"
 printf 'Pkg.Revision = 28.2.13676358\n' >"$tmp/sdk/ndk/28.2.13676358/source.properties"
 export LOG="$tmp/log"
 export SSH_DEST_LOG="$tmp/ssh-destinations"
@@ -73,6 +79,10 @@ printf 'java %s\n' "$*" >>"$LOG"
 printf 'probe java\n' >>"$MOBILE_ORDER_LOG"
 echo 'openjdk version "21.0.1"' >&2
 SH
+cat >"$tmp/bin/gradle" <<'SH'
+#!/usr/bin/env bash
+printf 'gradle %s\n' "$*" >>"$LOG"
+SH
 chmod +x "$tmp/bin/"*
 
 fail() {
@@ -130,7 +140,8 @@ run nope host=fake >"$tmp/unknown" 2>&1
 rc=$?
 set -e
 [ "$rc" -eq 2 ] || fail "unknown step returned $rc"
-grep -q 'known: doctor rust-check rust-test' "$tmp/unknown" || fail "unknown step omitted known steps"
+grep -q 'known: doctor rust-check rust-test apk-debug' "$tmp/unknown" || \
+  fail "unknown step omitted known steps"
 
 : >"$LOG"
 set +e
@@ -183,6 +194,31 @@ run rust-test host=fake ../x >"$tmp/bad-test-path" 2>&1
 rc=$?
 set -e
 [ "$rc" -eq 2 ] || fail "unsafe rust-test path returned $rc"
+
+: >"$LOG"
+run apk-debug host=fake >"$tmp/apk-debug" 2>&1 || \
+  fail "apk-debug failed: $(cat "$tmp/apk-debug")"
+grep -q '^build.sh$' "$LOG" || fail "apk-debug did not invoke build.sh"
+set +e
+run apk-debug host=fake extra >"$tmp/apk-debug-usage" 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 2 ] || fail "apk-debug extra argument returned $rc"
+
+mkdir -p "$tmp/nogradle"
+for tool in rustc cargo cargo-ndk java dirname; do
+  ln -s "$(command -v "$tool")" "$tmp/nogradle/$tool"
+done
+set +e
+(cd "$fakehome" && FAKE_HOME=$fakehome THEGN_MOBILE_ORDER_LOG="$MOBILE_ORDER_LOG" \
+  PATH="$tmp/nogradle" ANDROID_HOME="$tmp/sdk" \
+  ANDROID_NDK_ROOT="$tmp/sdk/ndk/28.2.13676358" \
+  /bin/bash "$repo/mobile/tools/step.sh" apk-debug) >"$tmp/no-gradle" 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "apk-debug without gradle returned $rc"
+grep -q 'apk-debug needs gradle on PATH' "$tmp/no-gradle" || \
+  fail "apk-debug without gradle reported the wrong error"
 
 : >"$LOG"
 THEGN_MOBILE_FETCH=src/mobile/README.md THEGN_REMOTE_FETCH_DIR="$tmp/fetch" \

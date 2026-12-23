@@ -122,6 +122,13 @@ directory.
 - **THEN** the shared runner copies the regular in-root file to the local
   mobile artifact directory
 
+#### Scenario: Build and fetch the Android debug APK
+
+- **WHEN** a developer runs `step=apk-debug` on a configured Mac
+- **THEN** the pinned mobile shell builds
+  `gui/platform/android/app/build/outputs/apk/debug/app-debug.apk`, which the
+  shared runner can fetch by its path relative to the remote work directory
+
 #### Scenario: Verify the Mac toolchain
 
 - **WHEN** the separate Mac verifier runs the five-version check
