@@ -19,8 +19,9 @@ cargo, so every version in it (iroh 1.6.0 included) matches the root;
 `just test-mobile-tools` checks that. To regenerate it, copy the root
 `Cargo.lock` to `mobile/spike/core/` and run
 `cargo metadata --manifest-path mobile/spike/core/Cargo.toml` (never
-`cargo update`). iroh's default features use the `ring` crypto backend, so the
-Android build needs no cmake.
+`cargo update`). A workspace version bump needs the same regeneration, because
+`release prepare` updates only the root lock. iroh's default features use the
+`ring` crypto backend, so the Android build needs no cmake.
 
 ## API
 

@@ -12,34 +12,37 @@ ROOT = Path(__file__).resolve().parents[2]
 SPIKE = "thegn-mobile-spike-core"
 
 
-def index(lock: dict) -> dict[tuple[str, str], dict]:
-    return {
-        (package["name"], package["version"]): package
-        for package in lock.get("package", [])
-    }
+def identity(package: dict) -> tuple[str, str, str | None]:
+    """Cargo package identity. Path crates have no source."""
+    return (package["name"], package["version"], package.get("source"))
 
 
 def problems_for(root: dict, spike: dict) -> list[str]:
-    root_packages = index(root)
+    root_packages = {identity(entry): entry for entry in root.get("package", [])}
+    root_versions = {key[:2] for key in root_packages}
     problems: list[str] = []
     spike_entry: dict | None = None
-    for (name, version), package in index(spike).items():
+    for package in spike.get("package", []):
+        name, version = package["name"], package["version"]
         if name == SPIKE:
             spike_entry = package
             continue
-        expected = root_packages.get((name, version))
+        expected = root_packages.get(identity(package))
         if expected is None:
-            problems.append(
-                f"{name} {version} is in the spike lock but not the root Cargo.lock; "
-                "regenerate it from the root lock"
-            )
-            continue
-        # Path crates have neither field, in either lock.
-        for field in ("source", "checksum"):
-            if package.get(field) != expected.get(field):
+            if (name, version) in root_versions:
                 problems.append(
-                    f"{name} {version}: {field} differs from the root Cargo.lock"
+                    f"{name} {version}: source differs from the root Cargo.lock"
                 )
+            else:
+                problems.append(
+                    f"{name} {version} is in the spike lock but not the root Cargo.lock; "
+                    "regenerate it from the root lock"
+                )
+        # Path crates have no checksum, in either lock.
+        elif package.get("checksum") != expected.get("checksum"):
+            problems.append(
+                f"{name} {version}: checksum differs from the root Cargo.lock"
+            )
     if spike_entry is None:
         problems.append(f"{SPIKE} is missing from mobile/spike/core/Cargo.lock")
     # A lock that predates the thegn-client dependency can still be a subset of
@@ -121,9 +124,28 @@ def selftest() -> list[str]:
             [f"{SPIKE} is missing from mobile/spike/core/Cargo.lock"],
         ),
     )
+    # One name/version from two sources. The git entry comes first, so an index
+    # keyed on name/version alone would hide it.
+    git_serde = {
+        "name": "serde",
+        "version": "1.0.0",
+        "source": "git+https://example.invalid/serde",
+    }
+    two_sources = {"package": [client, git_serde, serde]}
+    runs = [(name, root, packages, expected) for name, packages, expected in cases]
+    runs += [
+        (
+            "additional_source",
+            root,
+            [client, git_serde, serde, entry],
+            ["serde 1.0.0: source differs from the root Cargo.lock"],
+        ),
+        ("subset_registry_source", two_sources, [client, serde, entry], []),
+        ("subset_git_source", two_sources, [client, git_serde, entry], []),
+    ]
     problems: list[str] = []
-    for name, packages, expected in cases:
-        actual = problems_for(root, {"package": packages})
+    for name, root_lock, packages, expected in runs:
+        actual = problems_for(root_lock, {"package": packages})
         if actual != expected:
             problems.append(f"selftest_{name}: expected {expected}, got {actual}")
     return problems + real_problems()
