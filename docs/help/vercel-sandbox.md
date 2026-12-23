@@ -44,10 +44,12 @@ size = "2"
 - `max_instances` defaults to 2; `max_lifetime_secs` defaults to 24 hours.
 - `max_instances` counts the union of relevant ledger records and
   controller-tagged sandboxes in the account inventory. Stopped sandboxes and
-  tagged orphans both occupy slots. A full local ledger or incomplete provider
-  listing can refuse creation. Set a higher value in `[env.<name>.provider]`
-  to raise the cap; `0` selects the default of 2. This is an instance limit,
-  not a spend cap.
+  tagged orphans both occupy slots. Job sandboxes (`tg-job-*`) count against
+  the same cap as worktree and terminal sandboxes, so with the default of 2,
+  one worktree sandbox and one job attempt fill it. A full local ledger or
+  incomplete provider listing can refuse creation. Set a higher value in
+  `[env.<name>.provider]` to raise the cap; `0` selects the default of 2. This
+  is an instance limit, not a spend cap.
 
 ## What works
 
@@ -394,6 +396,14 @@ the OS mirrors `archive.ubuntu.com`, `security.ubuntu.com`, `ports.ubuntu.com`,
 `deb.debian.org`, `security.debian.org`, `cdn.amazonlinux.com` and
 `dl-cdn.alpinelinux.org`. Add any other host through `egress_allow`; an
 `allow-all` env stays allow-all. Interactive sandboxes are not widened.
+
+Each attempt takes one slot of the env's `max_instances`, the same cap worktree
+and terminal sandboxes use. There is no separate job cap. An attempt is refused
+before anything is created when the cap is full. An attempt whose cleanup is
+`pending` keeps its slot until the job ledger's reconcile confirms the delete;
+the thegn daemon runs that pass when it starts. `thegn env down` does not free
+the slot. To run jobs next to worktree sandboxes, raise `max_instances` in
+`[env.<name>.provider]`.
 
 Each attempt gets its own fresh sandbox, so a fresh sandbox is enough to
 finish. The steps, in order:
