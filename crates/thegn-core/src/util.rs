@@ -88,13 +88,68 @@ pub fn xdg_config_home_for(os: HostOs, env: &dyn Fn(&str) -> Option<OsString>) -
     }
 }
 
+/// Whether `path` is absolute under `os`'s spelling rules, independent of the
+/// platform the code is compiled for: a drive-qualified or UNC path on Windows,
+/// a leading `/` elsewhere (the cross-platform path contract).
+pub fn is_absolute_for(os: HostOs, path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    match os {
+        HostOs::Windows => {
+            matches!(bytes, [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
+                || bytes.starts_with(br"\\")
+        }
+        _ => bytes.first() == Some(&b'/'),
+    }
+}
+
+/// Environment variable the instance resolver sets to the selected instance's
+/// state root. It outranks `XDG_STATE_HOME`, which the user's shell owns and may
+/// re-export to another instance's root (THE-4034).
+pub const THEGN_STATE_DIR_ENV: &str = "THEGN_STATE_DIR";
+
+/// The state root: `THEGN_STATE_DIR` when it is a non-empty absolute path,
+/// otherwise the platform state home (`XDG_STATE_HOME` and its fallbacks).
 pub fn xdg_state_home_for(os: HostOs, env: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
+    if let Some(dir) =
+        env_nonempty(env, THEGN_STATE_DIR_ENV).filter(|dir| is_absolute_for(os, dir))
+    {
+        return dir;
+    }
     match os {
         HostOs::Windows => env_nonempty(env, "LOCALAPPDATA")
             .unwrap_or_else(|| home_for(os, env).join("AppData").join("Local")),
         _ => env_xdg_dir(env, "XDG_STATE_HOME")
             .unwrap_or_else(|| home_for(os, env).join(".local/state")),
     }
+}
+
+/// Environment variable the instance resolver sets to a selected non-default
+/// instance's cache root. It outranks the shell-owned `XDG_CACHE_HOME`.
+pub const THEGN_CACHE_DIR_ENV: &str = "THEGN_CACHE_DIR";
+
+/// Environment variable the instance resolver sets to a selected non-default
+/// instance's data root. It outranks the shell-owned `XDG_DATA_HOME`.
+pub const THEGN_DATA_DIR_ENV: &str = "THEGN_DATA_DIR";
+
+/// The instance-owned root named by `key` when it is a non-empty path that is
+/// absolute under `os`; `None` means "no instance selected here", and the caller
+/// keeps its XDG/default resolution.
+pub fn instance_root_for(
+    os: HostOs,
+    env: &dyn Fn(&str) -> Option<OsString>,
+    key: &str,
+) -> Option<PathBuf> {
+    env_nonempty(env, key).filter(|dir| is_absolute_for(os, dir))
+}
+
+/// The selected instance's cache root (`THEGN_CACHE_DIR`), if any.
+pub fn instance_cache_home() -> Option<PathBuf> {
+    instance_root_for(host_os(), &env_os, THEGN_CACHE_DIR_ENV)
+}
+
+/// The selected instance's data root (`THEGN_DATA_DIR`), if any.
+pub fn instance_data_home() -> Option<PathBuf> {
+    instance_root_for(host_os(), &env_os, THEGN_DATA_DIR_ENV)
 }
 
 pub fn home() -> PathBuf {
@@ -3596,8 +3651,97 @@ mod tests {
     }
 
     #[test]
+    fn thegn_state_dir_beats_xdg_state_home() {
+        let env = |key: &str| match key {
+            "THEGN_STATE_DIR" => Some(OsString::from("/dev/state")),
+            "XDG_STATE_HOME" => Some(OsString::from("/stable/state")),
+            "HOME" => Some(OsString::from("/home/x")),
+            _ => None,
+        };
+        assert_eq!(
+            xdg_state_home_for(HostOs::Linux, &env),
+            PathBuf::from("/dev/state")
+        );
+        // Relative or empty values are ignored; XDG is the unselected fallback.
+        for bad in ["relative/state", ""] {
+            let env = |key: &str| match key {
+                "THEGN_STATE_DIR" => Some(OsString::from(bad)),
+                "XDG_STATE_HOME" => Some(OsString::from("/stable/state")),
+                _ => None,
+            };
+            assert_eq!(
+                xdg_state_home_for(HostOs::Linux, &env),
+                PathBuf::from("/stable/state")
+            );
+        }
+    }
+
+    #[test]
+    fn thegn_state_dir_override_is_validated_per_target_os() {
+        let env = |key: &str| match key {
+            "THEGN_STATE_DIR" => Some(OsString::from(r"C:\dev\state")),
+            "LOCALAPPDATA" => Some(OsString::from(r"C:\stable\local")),
+            "USERPROFILE" => Some(OsString::from(r"C:\Users\x")),
+            _ => None,
+        };
+        assert_eq!(
+            xdg_state_home_for(HostOs::Windows, &env),
+            PathBuf::from(r"C:\dev\state")
+        );
+        for good in [r"C:/dev/state", r"\\host\share\state"] {
+            let env = |key: &str| (key == "THEGN_STATE_DIR").then(|| OsString::from(good));
+            assert_eq!(
+                xdg_state_home_for(HostOs::Windows, &env),
+                PathBuf::from(good)
+            );
+        }
+        // A Unix spelling is not absolute on Windows; LOCALAPPDATA is the fallback.
+        let env = |key: &str| match key {
+            "THEGN_STATE_DIR" => Some(OsString::from("/dev/state")),
+            "LOCALAPPDATA" => Some(OsString::from(r"C:\stable\local")),
+            _ => None,
+        };
+        assert_eq!(
+            xdg_state_home_for(HostOs::Windows, &env),
+            PathBuf::from(r"C:\stable\local")
+        );
+        // A drive-qualified spelling is not absolute on Unix.
+        let env = |key: &str| match key {
+            "THEGN_STATE_DIR" => Some(OsString::from(r"C:\dev\state")),
+            "XDG_STATE_HOME" => Some(OsString::from("/stable/state")),
+            _ => None,
+        };
+        assert_eq!(
+            xdg_state_home_for(HostOs::Linux, &env),
+            PathBuf::from("/stable/state")
+        );
+    }
+
+    #[test]
+    fn instance_cache_and_data_roots_need_a_valid_absolute_override() {
+        let env = |key: &str| match key {
+            "THEGN_CACHE_DIR" => Some(OsString::from("/dev/cache")),
+            "THEGN_DATA_DIR" => Some(OsString::from("relative/data")),
+            "XDG_CACHE_HOME" => Some(OsString::from("/stable/cache")),
+            _ => None,
+        };
+        assert_eq!(
+            instance_root_for(HostOs::Linux, &env, THEGN_CACHE_DIR_ENV),
+            Some(PathBuf::from("/dev/cache"))
+        );
+        assert_eq!(
+            instance_root_for(HostOs::Linux, &env, THEGN_DATA_DIR_ENV),
+            None
+        );
+        assert_eq!(
+            instance_root_for(HostOs::Windows, &env, THEGN_CACHE_DIR_ENV),
+            None
+        );
+    }
+
+    #[test]
     fn xdg_state_home_resolves_without_panicking() {
-        let _env = crate::testenv::EnvGuard::unset(&["XDG_STATE_HOME"]);
+        let _env = crate::testenv::EnvGuard::unset(&["THEGN_STATE_DIR", "XDG_STATE_HOME"]);
         let expected = if cfg!(windows) {
             std::env::var_os("LOCALAPPDATA")
                 .map(PathBuf::from)

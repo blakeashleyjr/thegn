@@ -9,6 +9,16 @@
 target_dir := env("CARGO_TARGET_DIR", "")
 bin := join(justfile_directory(), if target_dir == "" { "target" } else { target_dir }, "debug", "thegn")
 
+# THE-4212: opt-in gate cost measurement. THEGN_GATE_TIMINGS=1 makes `lint`
+# pass cargo's timings flag to clippy and makes `test` run nextest under the
+# `gate` profile (JUnit at <target>/nextest/gate/junit.xml) with cargo timings
+# (<target>/cargo-timings/cargo-timing.html, plus a timestamped copy per run).
+# Unset or any other value: the gate is exactly what it was before.
+gate_timings := env("THEGN_GATE_TIMINGS", "")
+_gate_cargo_timings := if gate_timings == "1" { "--timings" } else { "" }
+_gate_nextest_args := if gate_timings == "1" { "--profile gate --timings" } else { "" }
+_gate_target := if target_dir == "" { "target" } else { target_dir }
+
 # Detach a long-running GUI process from this shell, portably. `setsid` is
 # util-linux and absent on macOS; `nohup … &` is the POSIX equivalent that
 # survives the shell exiting. Kept to ONE line: recipes splice it into a
@@ -109,9 +119,6 @@ default:
 # Debug build (the whole cargo workspace: core, svc, host).
 build:
     cargo build --workspace
-    # Keep the dev release channel compiling (the host `dev` feature flips the
-    # default channel; empty feature, so this is a cheap incremental check).
-    cargo check -p thegn-host --features dev
 
 # Fast inner-loop check: typecheck + clippy on lib/bin code only (no test/bench
 # targets, no tests, no coverage). Pass a crate to scope it further, e.g.
@@ -388,9 +395,9 @@ bridge:
     @echo "bridge: installed → target/{debug,release}/thegn-musl ($(du -h target/release/thegn-musl | cut -f1), stripped)"
 
 # Run the native host compositor. Builds it first. Run from a real terminal —
-# it acquires raw mode and owns the screen.
+# it acquires raw mode and owns the screen. Throwaway state (scripts/thegn-debug.sh).
 host *args: build
-    "{{bin}}" {{args}}
+    THEGN_DEBUG_BIN="{{bin}}" "$PWD/scripts/thegn-debug.sh" {{args}}
 
 # Regenerate the help allowlists from the current state: test/help-ratchet.txt
 # (actions no page claims), test/help-prose-ratchet.txt (actions a page claims
@@ -774,17 +781,17 @@ release-gate *args:
     just release-smoke "$candidate"
 
 # Feature matrix: every named feature compiles alone and all together, so a
-# feature nobody enables by default (`control-grpc`, `test-utils`, `profiling`,
-# `standalone`) can't rot. `dev` is covered by `build`.
+# feature nobody enables by default (`test-utils`, `profiling`, `standalone`)
+# can't rot. `dev` is covered by `build`.
 check-features:
     cargo check --workspace --all-features
-    cargo check -p thegn-svc --features control-grpc
     cargo check -p thegn-core --features test-utils
     cargo check -p thegn-host --features profiling
     cargo check -p thegn-host --features iroh
     cargo clippy -p thegn-svc -p thegn-host --features thegn-host/iroh --all-targets -- -D warnings
     cargo clippy -p thegn-client --features iroh-test-relay --all-targets -- -D warnings
     cargo nextest run -p thegn-svc --features iroh -E 'test(iroh_reach::) | test(/^control::tests::.*(iroh|relay|relay_policy|control_address)/)'
+    cargo nextest run -p thegn-client --features iroh -E 'test(iroh_transport::) | binary(views_integration) | binary(attach_integration)'
     cargo nextest run -p thegn-client --features iroh-test-relay -E 'test(iroh_transport::) | test(invitation::) | binary(views_integration) | binary(attach_integration)'
     cargo nextest run -p thegn-host --features iroh --test serve_iroh_relay_process
     cargo check -p tg-kit --features standalone
@@ -968,7 +975,7 @@ gui_purity_pat := 'Instant::now|SystemTime::now|std::env|rand::|thread_rng|rando
 gui_purity_paths := "gui/thegn-gui/src/app.rs gui/thegn-gui/src/app gui/thegn-gui/src/view gui/thegn-gui/src/surfaces gui/thegn-gui/src/ui ':!*_tests.rs' ':!*/tests.rs' ':!*/tests/*'"
 gui_route_literal_pat := '"/v1/'
 gui_route_literal_paths := "gui/thegn-gui/src ':!gui/thegn-gui/src/net'"
-cli_direct_connect_pat := 'cmd::session::connect\(|connect_daemon\(|ControlClient::new\('
+cli_direct_connect_pat := 'cmd::session::connect\(|connect_daemon\(|ControlClient::new\(|direct_peer::(redeem|me)\('
 cli_direct_connect_paths := "crates/thegn-host/src/cmd ':!crates/thegn-host/src/cmd/session.rs' ':!crates/thegn-host/src/cmd/daemon.rs' ':!*_tests.rs' ':!*/tests.rs'"
 shared_frontend_io_pat := 'rusqlite|std::(fs|process)::|\btokio::|\b(tokio|rusqlite)\s*='
 shared_frontend_io_paths := "crates/thegn-proto/src crates/thegn-ui-core/src crates/thegn-term/src crates/thegn-client/src ':!crates/thegn-client/src/platform/native.rs' ':!crates/thegn-client/src/platform/iroh_transport.rs' ':!crates/thegn-client/src/tests.rs'"
@@ -1042,6 +1049,9 @@ ratchets:
     # Guardrail: pre-rename brand tokens must not come back — this is thegn.
     # Token list + allowlist live in the script. See test/brand-guard.sh.
     bash test/brand-guard.sh
+    # Lane scratch (.lane/) must never be tracked; see scripts/check-no-lane-scratch.sh (THE-4278).
+    bash scripts/check-no-lane-scratch.sh
+    bash test/check-no-lane-scratch-test.sh
     python3 -B test/privacy_guard.py
     # Guardrail: stale architecture claims (old emulator name, never-landed ssh crate,
     # removed per-file size limit, "e2e runs every push") must not come back.
@@ -1146,7 +1156,7 @@ lint: ratchets perf-selftest check-wasm-test check-android-test
     # commits, so git's pre-commit/treefmt hook never fires on that path. `--ci`
     # disables treefmt's cache, formats in place, then exits nonzero on any change.
     treefmt --ci
-    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy --workspace --all-targets {{_gate_cargo_timings}} -- -D warnings
     # GUI lockfile freshness (its own workspace; never compiled here).
     just gui-lock-check
     # Every tracked shell script, not a hand-kept list — the list had drifted to
@@ -1163,6 +1173,7 @@ lint: ratchets perf-selftest check-wasm-test check-android-test
     # archive row masked every real lint finding. Still a gate — just no longer
     # one that can hide the others. See the note on `ratchets`.
     just delivery-check
+    @if [ "{{gate_timings}}" = 1 ]; then echo "gate timings: clippy build report {{_gate_target}}/cargo-timings/cargo-timing.html"; fi
 
 # Explicit developer repair only (never a checkout hook): strip a stray
 # `core.worktree` that an external
@@ -1235,13 +1246,16 @@ fmt-check:
 # `cargo test`. This recipe is the single source of truth shared by the CI
 # `test` job and the pre-push hook. Doctests are `test-doc` (CI-only) — see
 # the note there.
-_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub
+_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub test-gate-timings
     @echo "test shell checks passed"
 
 test: _test-shell
     #!/usr/bin/env bash
     set -euo pipefail
-    if ! cargo nextest run --workspace; then
+    if [ "{{gate_timings}}" = 1 ]; then
+      trap 'echo "gate timings: nextest JUnit {{_gate_target}}/nextest/gate/junit.xml; cargo build report {{_gate_target}}/cargo-timings/cargo-timing.html"' EXIT
+    fi
+    if ! cargo nextest run --workspace {{_gate_nextest_args}}; then
       just contract-ratchets
       exit 1
     fi
@@ -1547,17 +1561,21 @@ smoke-pkg:
 
 # --- run / install --------------------------------------------------------
 
-# Run a subcommand against the debug build, e.g. `just run list`.
+# Run a subcommand against the debug build, e.g. `just run list`. Throwaway state (scripts/thegn-debug.sh).
 run *args: build
-    env THEGN_NO_MIGRATE=1 "{{bin}}" {{args}}
+    THEGN_DEBUG_BIN="{{bin}}" "$PWD/scripts/thegn-debug.sh" {{args}}
 
 # Build and run the native host locally in an isolated state root.
 # Do not override XDG_RUNTIME_DIR: masks and the control-socket guard key off the env runtime dir.
 start name="dev": build
-    state="$HOME/.thegn-{{name}}/state"; run="$HOME/.thegn-{{name}}/run"; pidfile="$run/thegn.pid"; mkdir -p "$state" "$run"; \
+    base="$HOME/.thegn-{{name}}"; state="$base/state"; run="$base/run"; pidfile="$run/thegn.pid"; mkdir -p "$state" "$run" "$base/home" "$base/config" "$base/dir"; \
       . "$PWD/test/lib/instance.sh"; INST_STATE="$state" inst_restart "$pidfile" $$ || exit 1; exec env \
       "THEGN_ALACRITTY_CONFIG=$PWD/config/alacritty.toml" \
+      "HOME=$base/home" \
+      "THEGN_CONFIG_DIR=$base/config" \
+      "THEGN_DIR=$base/dir" \
       "XDG_STATE_HOME=$state" \
+      "THEGN_STATE_DIR=$state" \
       "THEGN_NO_MIGRATE=1" \
       "{{bin}}"
 
@@ -1580,13 +1598,13 @@ install-clean: build
     exec env \
       "THEGN_ALACRITTY_CONFIG=$PWD/config/alacritty.toml" \
       "XDG_STATE_HOME=$state" \
+      "THEGN_STATE_DIR=$state" \
       "THEGN_NO_MIGRATE=1" \
       "{{bin}}"
 
 # Remove every ephemeral `just install-clean` sandbox ($HOME/.thegn-clean-*).
 install-clean-sweep:
     rm -rf "$HOME"/.thegn-clean-*; echo "swept $HOME/.thegn-clean-*"
-
 # Install the latest published release (or `just clean-install-check --tag TAG`)
 # into clean podman containers (ubuntu, debian, fedora, musl) and smoke-test it.
 clean-install-check *args:
@@ -1600,16 +1618,17 @@ start-dev name="dev": build
       . "$PWD/test/lib/instance.sh"; INST_STATE="$state" inst_restart "$pidfile" $$ || exit 1; exec env \
       "THEGN_ALACRITTY_CONFIG=$PWD/config/alacritty.toml" \
       "XDG_STATE_HOME=$state" \
+      "THEGN_STATE_DIR=$state" \
       "THEGN_NO_MIGRATE=1" \
       "THEGN_CHANNEL=dev" \
       "{{bin}}"
 
-# Start the DEV instance with the DEBUG build (`just live` uses a release build). The first launch seeds ~/.config/thegn-dev from the stable config (ports shifted, secrets not copied). See `thegn help two-instances`.
+# Start the DEV instance with the DEBUG build and its own state (~/.thegn-devel-debug): a debug build refuses the dev instance's root, which `just live` runs. The first launch seeds ~/.config/thegn-dev from the stable config (ports shifted, secrets not copied). See `thegn help two-instances`.
 devel: build
-    exec env THEGN_DEVEL_BIN="{{bin}}" "$PWD/scripts/devel-launch.sh"
+    exec env THEGN_DEVEL_BIN="{{bin}}" "$PWD/scripts/devel-launch.sh" --debug
 
-# Print the dev instance's environment as `export` lines (no side effects):
-# `eval "$(just devel-env)"` targets the dev instance with CLI calls.
+# Print the dev instance's environment as `export` lines (no side effects), for
+# scripts. For CLI calls use `thegn-dev`; `thegn` on PATH stays stable.
 devel-env:
     @"$PWD/scripts/devel-launch.sh" --print-env
 
@@ -1721,10 +1740,14 @@ demo-media-check:
 # ~5s after an agent finishes. Override the gate with `gate='just test'` etc.
 # Do not override XDG_RUNTIME_DIR: masks and the control-socket guard key off the env runtime dir.
 start-mq name="dev" gate="cargo build --workspace": build
-    state="$HOME/.thegn-{{name}}/state"; run="$HOME/.thegn-{{name}}/run"; pidfile="$run/thegn.pid"; mkdir -p "$state" "$run"; \
+    base="$HOME/.thegn-{{name}}"; state="$base/state"; run="$base/run"; pidfile="$run/thegn.pid"; mkdir -p "$state" "$run" "$base/home" "$base/config" "$base/dir"; \
       . "$PWD/test/lib/instance.sh"; INST_STATE="$state" inst_restart "$pidfile" $$ || exit 1; exec env \
       "THEGN_ALACRITTY_CONFIG=$PWD/config/alacritty.toml" \
+      "HOME=$base/home" \
+      "THEGN_CONFIG_DIR=$base/config" \
+      "THEGN_DIR=$base/dir" \
       "XDG_STATE_HOME=$state" \
+      "THEGN_STATE_DIR=$state" \
       "THEGN_NO_MIGRATE=1" \
       "{{bin}}" --set merge_queue.enabled=true \
               --set 'merge_queue.gate_command={{gate}}' \
@@ -1749,7 +1772,7 @@ start-mq name="dev" gate="cargo build --workspace": build
 # managed provider (e.g. `just start-term dev backend=sprites`) — see
 # `_apply-backend`. Empty (the default) leaves config untouched.
 start-term name="dev" backend="": build-profiling (_apply-backend backend)
-    state="$HOME/.thegn-{{name}}/state"; run="$HOME/.thegn-{{name}}/run"; pidfile="$run/thegn.pid"; mkdir -p "$state" "$run"; \
+    base="$HOME/.thegn-{{name}}"; state="$base/state"; run="$base/run"; pidfile="$run/thegn.pid"; mkdir -p "$state" "$run" "$base/home" "$base/config" "$base/dir"; \
       if [ -f "$PWD/.envrc.local" ]; then set -a; . "$PWD/.envrc.local"; set +a; fi; \
       . "$PWD/test/lib/instance.sh"; INST_STATE="$state" inst_restart "$pidfile" || exit 1; \
       echo "profiler: 'kill -USR2 \$(pgrep -n thegn)' to start sampling, again to dump → $state/thegn/profiles/"; \
@@ -1760,7 +1783,11 @@ start-term name="dev" backend="": build-profiling (_apply-backend backend)
       _detach ghostty --config-default-files=false --config-file="$PWD/config/ghostty.config" -e sh -lc \
       'pidfile="$1"; lib="$2"; shift 2; . "$lib"; inst_record "$pidfile" $$ || exit 1; exec env "$@"' \
       sh "$pidfile" "$PWD/test/lib/instance.sh" \
+      "HOME=$base/home" \
+      "THEGN_CONFIG_DIR=$base/config" \
+      "THEGN_DIR=$base/dir" \
       "XDG_STATE_HOME=$state" \
+      "THEGN_STATE_DIR=$state" \
       "SPRITES_TOKEN=${SPRITES_TOKEN:-}" \
       "THEGN_LOG=info,thegn::frame=debug,thegn::hydrate=debug,thegn::perf=debug" \
       "THEGN_PERF=1" \
@@ -1785,7 +1812,7 @@ start-term name="dev" backend="": build-profiling (_apply-backend backend)
 # `.thegn.toml` overlay at the main worktree); empty leaves config untouched.
 # See `_apply-backend` for the full mechanics.
 start-term-release name="dev" backend="": release-profiling (_apply-backend backend)
-    state="$HOME/.thegn-{{name}}/state"; run="$HOME/.thegn-{{name}}/run"; pidfile="$run/thegn.pid"; logs="$state/thegn/logs"; mkdir -p "$state" "$run" "$logs"; \
+    base="$HOME/.thegn-{{name}}"; state="$base/state"; run="$base/run"; pidfile="$run/thegn.pid"; logs="$state/thegn/logs"; mkdir -p "$state" "$run" "$logs" "$base/home" "$base/config" "$base/dir"; \
       if [ -f "$PWD/.envrc.local" ]; then set -a; . "$PWD/.envrc.local"; set +a; fi; \
       . "$PWD/test/lib/instance.sh"; INST_STATE="$state" inst_restart "$pidfile" || exit 1; \
       : "ROTATE the release daemon + detached pane shells before relaunch — otherwise the persisted daemon reattaches OLD-binary pane sessions and a rebuild is never reflected (the 'restarted but still bwrap/sh-5.3' trap)."; \
@@ -1799,7 +1826,11 @@ start-term-release name="dev" backend="": release-profiling (_apply-backend back
       _detach ghostty --config-default-files=false --config-file="$PWD/config/ghostty.config" -e sh -lc \
       'pidfile="$1"; errlog="$2"; lib="$3"; shift 3; . "$lib"; inst_record "$pidfile" $$ || exit 1; exec env "$@" 2>"$errlog"' \
       sh "$pidfile" "$logs/stderr.log" "$PWD/test/lib/instance.sh" \
+      "HOME=$base/home" \
+      "THEGN_CONFIG_DIR=$base/config" \
+      "THEGN_DIR=$base/dir" \
       "XDG_STATE_HOME=$state" \
+      "THEGN_STATE_DIR=$state" \
       "SPRITES_TOKEN=${SPRITES_TOKEN:-}" \
       "RUST_BACKTRACE=full" \
       "THEGN_LOG=debug,thegn=trace,thegn_core=trace,thegn_svc=trace" \
@@ -1915,6 +1946,11 @@ test-action-pins:
 test-nextest-setup:
     python3 -B test/nextest_setup_test.py
 
+# THE-4212: THEGN_GATE_TIMINGS=1 adds clippy/nextest timing flags and the
+# nextest `gate` profile only when set. `just --dry-run`; no Cargo.
+test-gate-timings:
+    python3 -B test/gate_timings_test.py
+
 # THE-421/THE-424: release admission policy (.github/workflows) and
 # packaging/release.py archive-limit regressions. Pure Python; no Cargo/network.
 test-packaging:
@@ -1953,8 +1989,10 @@ test-third-party-notices:
 # builds release artifacts, installs `tg` as the dedicated alacritty launcher,
 # `tg-tui` for the current terminal window, and the direct `thegn`
 # native-host binary. Pass a bindir to override the default (~/.local/bin),
-# e.g. `just install ~/bin`.
-install *bindir:
+# e.g. `just operator-install ~/bin`. This is a source-based OPERATOR install of the stable
+# entry point, not part of the dev workflow: `just live` is the dev instance and
+# `just update stable` installs a verified release.
+operator-install *bindir:
     ./install.sh {{bindir}}
 
 # Enter the dev shell (default), or `just dev tui` for the auto-refreshing

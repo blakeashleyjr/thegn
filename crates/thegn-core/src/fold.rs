@@ -224,6 +224,24 @@ fn is_regenerable(path: &str, regenerate_paths: &[String]) -> bool {
     })
 }
 
+/// Is `path` covered by `[merge_queue] strip_paths`? An entry without `*`
+/// matches its exact path; `**/<path>` matches that path at the root or under
+/// any directory; `<dir>/**` matches every path strictly under `<dir>/`. Other
+/// wildcard entries match nothing.
+pub fn is_strip_path(path: &str, strip_paths: &[String]) -> bool {
+    strip_paths.iter().any(|entry| {
+        if let Some(dir) = entry.strip_suffix("/**") {
+            !dir.is_empty()
+                && !dir.contains('*')
+                && path
+                    .strip_prefix(dir)
+                    .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
+        } else {
+            is_regenerable(path, std::slice::from_ref(entry))
+        }
+    })
+}
+
 /// Outcome of folding one branch under a strategy.
 enum One {
     Landed {
@@ -953,6 +971,32 @@ mod tests {
             ConflictKind::Textual,
             "no regen list"
         );
+    }
+
+    #[test]
+    fn strip_path_matching_edges() {
+        let strip = vec![".lane/**".to_string()];
+        assert!(is_strip_path(".lane/report.md", &strip));
+        assert!(is_strip_path(".lane/a/b", &strip));
+        for path in [".lane", ".laneX/a", "src/.lane/a"] {
+            assert!(!is_strip_path(path, &strip), "{path}");
+        }
+        let glob = vec!["**/x.tmp".to_string()];
+        assert!(is_strip_path("x.tmp", &glob));
+        assert!(is_strip_path("a/x.tmp", &glob));
+        let exact = vec!["notes.txt".to_string()];
+        assert!(is_strip_path("notes.txt", &exact));
+        assert!(!is_strip_path("a/notes.txt", &exact));
+        for wildcard in ["*.md", "/**"] {
+            assert!(!is_strip_path("notes.md", &[wildcard.to_string()]));
+        }
+        assert!(!is_strip_path(".lane/report.md", &[]));
+    }
+
+    #[test]
+    fn default_strip_paths_cover_lane_scratch() {
+        let strip = crate::config::MergeQueueConfig::default().strip_paths;
+        assert!(is_strip_path(".lane/commit-msg.txt", &strip));
     }
 
     #[test]

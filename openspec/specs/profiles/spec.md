@@ -26,6 +26,15 @@ A profile SHALL run as its own OS process rooted at a profile scope resolved fro
   variables still pinned to the named profile's root are unset, so the DB, logs
   and credentials resolve to the default profile
 
+#### Scenario: Profiles under an instance-owned state root
+
+- **WHEN** an instance-selected process (with `THEGN_STATE_DIR` set) reroots to
+  a named profile, or opens a profile window
+- **THEN** `THEGN_STATE_DIR` moves with `XDG_STATE_HOME` to the profile's state
+  directory, and a switch back to the default profile or to another profile
+  rebinds it to the base state home, so the instance-owned root never keeps
+  naming the source profile's state
+
 #### Scenario: Singleton per profile
 
 - **WHEN** a second process starts for an already-running profile

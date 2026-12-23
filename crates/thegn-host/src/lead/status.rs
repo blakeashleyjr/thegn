@@ -131,6 +131,29 @@ mod tests {
         );
     }
 
+    /// THE-4040: a bulk clear leaves the footer's approval count at 1.
+    #[test]
+    fn gather_counts_a_pending_approval_after_a_bulk_clear() {
+        use thegn_core::store::NotificationStore;
+        let _guard = test_guard();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let source =
+            thegn_core::approval_request::source_ref("linear:THE-1", "land", &"a".repeat(40));
+        db.put_notification("agent_attention", &source, "approve?", "/wt")
+            .unwrap();
+        db.mark_all_notifications_read().unwrap();
+        db.mark_notifications_read_scoped(&[], &["/other".to_string()])
+            .unwrap();
+        let bar = gather(
+            &configured(),
+            &db,
+            &crate::session::Session::default(),
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(bar.approvals, Some(1));
+    }
+
     #[test]
     fn gather_reports_paused() {
         let _guard = test_guard();

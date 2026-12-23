@@ -10,6 +10,7 @@ All notable changes to **thegn** are documented here. The format follows
 ### Fixed
 
 - Model proxy no longer abandons non-streaming completions that take longer than the 45 s first-byte timeout.
+- The server image now takes ownership of a fresh, root-owned `/data` volume before it drops to uid 1000, so a first `fly deploy` onto a new volume can write its state.
 
 ## [0.1.0-alpha.183] — 2026-12-19
 

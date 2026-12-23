@@ -147,6 +147,20 @@ fn a_state_a_newer_service_invented_reads_as_unavailable() {
     assert_eq!(snapshot.accounts[0].state, UsageState::Unavailable);
 }
 
+#[test]
+fn older_wire_windows_fall_back_to_legacy_label_classification() {
+    let view: UsageView = serde_json::from_str(
+        r#"{"accounts":[{"provider":"claude","windows":[
+          {"label":"weekly","used_percent":40},
+          {"label":"weekly Fable","used_percent":100}
+        ]}]}"#,
+    )
+    .expect("older view without scope deserializes");
+    let snapshot = from_view(&view);
+    assert_eq!(snapshot.accounts[0].windows[0].scope(), UsageWindowScope::General);
+    assert_eq!(snapshot.accounts[0].windows[1].scope(), UsageWindowScope::ModelScoped);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_home_path_that_is_not_utf8_is_carried_lossily_not_dropped() {

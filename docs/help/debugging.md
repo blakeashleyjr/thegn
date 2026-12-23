@@ -58,7 +58,8 @@ sections below may be incomplete when the database cannot be read.
 The worktree registry section previews stale rows without changing state. Run
 `thegn doctor --fix` to remove those rows after review; it waits for the shared
 database maintenance lock and reports which unchanged rows it removed. Remote
-rows and rows whose Git check fails are kept.
+rows and rows whose Git check fails are kept. A row is never removed while its
+checkout directory exists.
 
 Doctor output is designed to be pasted into an issue: the
 `host_discovery`/`tailnet` probe prints `***redacted***` where your tailnet

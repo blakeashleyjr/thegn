@@ -1052,7 +1052,8 @@ mod sprites {
             for record in &mine {
                 match by_name.get(record.name.as_str()) {
                     Some(row) => {
-                        if record.state == "creating" {
+                        let ambiguous = record.state == ledger::AMBIGUOUS_STATE;
+                        if record.state == "creating" || ambiguous {
                             let created = lifetime_start_ms(row, record);
                             entries.push(Entry {
                                 name: record.name.clone(),
@@ -1061,10 +1062,13 @@ mod sprites {
                                 created_ms: created,
                                 age: crate::cmd::fleet::age(created, now_ms),
                                 proof: "none",
-                                note: Some(
+                                note: Some(if ambiguous {
+                                    "an earlier create had an ambiguous outcome; if it is yours: thegn env adopt <name> --env <env>"
+                                        .into()
+                                } else {
                                     "listed while create intent is unresolved; kept for reconciliation"
-                                        .into(),
-                                ),
+                                        .into()
+                                }),
                                 cpu_hours_30d: None,
                                 gb_hours_30d: None,
                                 usage_error: false,
@@ -1835,6 +1839,35 @@ mod sprites {
                 entries,
                 vec![("unresolved-create", "none"), ("unresolved-create", "none")]
             );
+        }
+
+        #[test]
+        fn sprites_reap_lists_an_ambiguous_record_without_proving_or_deleting() {
+            let _state = crate::testenv::IsolatedState::new();
+            let now_s = NOW_MS / 1000;
+            write("sx-ambiguous", "ambiguous", now_s - 2 * 3600, "ctl-a");
+            let fake = fake(Listing::Complete(vec![row(
+                "sx-ambiguous",
+                Some(NOW_MS - 2 * HOUR_MS),
+            )]));
+
+            let report = reap(
+                &envs(&fake, 3600),
+                APPLY_YES,
+                &mut no_tty,
+                &crate::sprites_reaper::BoundSet::default(),
+                NOW_MS,
+            )
+            .unwrap();
+
+            assert_eq!(
+                classes(&report),
+                [("sx-ambiguous".into(), Class::UnresolvedCreate)]
+            );
+            assert!(fake.destroys.lock().unwrap().is_empty());
+            let text = render(&report);
+            assert!(text.contains("thegn env adopt"), "{text}");
+            assert!(registry::read_checked("sx-ambiguous").unwrap().is_some());
         }
 
         #[test]

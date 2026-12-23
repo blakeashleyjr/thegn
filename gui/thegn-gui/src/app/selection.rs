@@ -380,7 +380,7 @@ impl App {
     /// Copy the focused pane's selection to the clipboard.
     pub(super) fn copy_selection(&mut self, fx: &mut Vec<Effect>) {
         match self.selected_text() {
-            Some(text) => self.put_on_clipboard(text, "selection", fx),
+            Some(text) => self.put_on_clipboard(text, fx),
             None => {
                 self.notice = Some("nothing selected".into());
                 self.damage.statusbar = true;
@@ -397,16 +397,12 @@ impl App {
         let Some(p) = self.panes.get(&id) else { return };
         let mut snap = RichSnapshot::default();
         p.term.snapshot_full(&mut snap);
-        self.put_on_clipboard(snapshot_text(&snap), "screen", fx);
+        self.put_on_clipboard(snapshot_text(&snap), fx);
     }
 
-    fn put_on_clipboard(&mut self, text: String, what: &str, fx: &mut Vec<Effect>) {
-        self.notice = Some(format!(
-            "copied {what}: {} characters",
-            text.chars().count()
-        ));
-        self.damage.statusbar = true;
-        self.urgent = true;
+    /// Queue the write; the shell reports the outcome (never "copied" before
+    /// the write has happened).
+    fn put_on_clipboard(&mut self, text: String, fx: &mut Vec<Effect>) {
         fx.push(Effect::WriteClipboard(text));
     }
 }

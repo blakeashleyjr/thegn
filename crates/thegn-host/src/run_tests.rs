@@ -5773,6 +5773,25 @@ fn profile_window_launch_detaches_stdio() {
 }
 
 #[test]
+fn profile_window_command_rebinds_instance_owned_state_dir() {
+    // THE-4034: THEGN_STATE_DIR outranks XDG_STATE_HOME, so a profile window
+    // must not inherit the source profile's value.
+    let source = tempfile::tempdir().unwrap();
+    let _env = crate::testenv::EnvVarGuard::set(&[(
+        thegn_core::util::THEGN_STATE_DIR_ENV,
+        source.path().to_str().unwrap(),
+    )]);
+    let profile = thegn_core::profile::active();
+    let cmd = profile_window_command(&["true".to_string()], &profile);
+    let base_state = thegn_core::profile::default_state_home();
+    let bound = cmd
+        .get_envs()
+        .find(|(key, _)| *key == std::ffi::OsStr::new("THEGN_STATE_DIR"))
+        .and_then(|(_, value)| value);
+    assert_eq!(bound, Some(base_state.as_os_str()));
+}
+
+#[test]
 fn container_logs_argv_keeps_free_form_oci_host_as_one_argument() {
     let cfg = thegn_core::config::SandboxConfig {
         oci_host: "ssh://core@build-host-1/run/podman.sock?secure=true&x=1".into(),

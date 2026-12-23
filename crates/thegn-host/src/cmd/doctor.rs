@@ -76,6 +76,198 @@ fn keyboard_remedy(in_tmux: bool) -> Vec<&'static str> {
     out
 }
 
+#[derive(Clone, Copy)]
+enum CopyTerminal {
+    Ghostty,
+    Kitty,
+    WezTerm,
+}
+
+fn copy_terminal(name: &str) -> Option<CopyTerminal> {
+    let name = name.to_ascii_lowercase();
+    if name.contains("ghostty") {
+        Some(CopyTerminal::Ghostty)
+    } else if name.contains("kitty") {
+        Some(CopyTerminal::Kitty)
+    } else if name.contains("wezterm") {
+        Some(CopyTerminal::WezTerm)
+    } else {
+        None
+    }
+}
+
+fn copy_binding_status(terminal: CopyTerminal) -> &'static str {
+    let text = std::fs::read_to_string(terminal_config_path(terminal)).unwrap_or_default();
+    match terminal {
+        CopyTerminal::Ghostty if ghostty_has_performable_copy_rebind(&text) => {
+            "performable copy binding found"
+        }
+        CopyTerminal::Ghostty => "default binding may consume the key; add performable: rebind",
+        CopyTerminal::Kitty if kitty_has_copy_or_noop(&text) => "copy_or_noop binding found",
+        CopyTerminal::Kitty => "copy binding not confirmed; use copy_or_noop",
+        CopyTerminal::WezTerm if wezterm_has_safe_copy_rebind(&text) => {
+            "conditional copy binding found"
+        }
+        CopyTerminal::WezTerm => {
+            "copy binding not confirmed; use a selection test and SendKey fallback"
+        }
+    }
+}
+
+fn ghostty_has_performable_copy_rebind(config: &str) -> bool {
+    config.lines().any(|line| {
+        let line = line.trim();
+        !line.starts_with('#')
+            && line.starts_with("keybind = performable:ctrl+shift+c=copy_to_clipboard")
+    })
+}
+
+fn kitty_has_copy_or_noop(config: &str) -> bool {
+    config.lines().any(|line| {
+        let line = line.trim();
+        !line.starts_with('#') && line.starts_with("map ctrl+shift+c copy_or_noop")
+    })
+}
+
+fn wezterm_has_safe_copy_rebind(config: &str) -> bool {
+    config.contains("key = 'c'")
+        && config.contains("mods = 'CTRL|SHIFT'")
+        && config.contains("action_callback")
+        && config.contains("CopyTo('Clipboard')")
+        && config.contains("get_selection_text_for_pane")
+        && config.contains("SendKey")
+}
+
+const WEZTERM_REPAIR: &str = concat!(
+    "-- thegn: copy selection, or pass Ctrl+Shift+C through when empty\n",
+    "config.keys = config.keys or {}\n",
+    "table.insert(config.keys, {\n",
+    "  key = 'c', mods = 'CTRL|SHIFT',\n",
+    "  action = wezterm.action_callback(function(window, pane)\n",
+    "    local selection = window:get_selection_text_for_pane(pane)\n",
+    "    if selection and selection ~= '' then\n",
+    "      window:perform_action(wezterm.action.CopyTo('Clipboard'), pane)\n",
+    "    else\n",
+    "      window:perform_action(wezterm.action.SendKey({ key = 'c', mods = 'CTRL|SHIFT' }), pane)\n",
+    "    end\n",
+    "  end),\n",
+    "})\n",
+    "config.bypass_mouse_reporting_modifiers = 'ALT'\n",
+);
+
+fn terminal_mouse_guidance(terminal: CopyTerminal) -> &'static [&'static str] {
+    match terminal {
+        CopyTerminal::Ghostty => &["Shift drag is passed through by XTSHIFTESCAPE."],
+        CopyTerminal::Kitty => {
+            &["remove kitty's grabbed Shift+left press mapping: mouse_map shift+left press grabbed"]
+        }
+        CopyTerminal::WezTerm => {
+            &["set bypass_mouse_reporting_modifiers = 'ALT' so Shift drag reaches the host"]
+        }
+    }
+}
+
+fn terminal_config_path(terminal: CopyTerminal) -> std::path::PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    match terminal {
+        CopyTerminal::Ghostty => config.join("ghostty/config"),
+        CopyTerminal::Kitty => config.join("kitty/kitty.conf"),
+        CopyTerminal::WezTerm => {
+            let xdg = config.join("wezterm/wezterm.lua");
+            if xdg.exists() {
+                xdg
+            } else {
+                home.join(".wezterm.lua")
+            }
+        }
+    }
+}
+
+fn fix_terminal_copy_binding(probe: Option<&thegn_core::termcaps::ProbeResult>) -> Result<()> {
+    let Some(terminal) = probe
+        .and_then(|probe| probe.terminal_name.as_deref())
+        .and_then(copy_terminal)
+    else {
+        anyhow::bail!("terminal probe did not identify Ghostty, kitty, or WezTerm");
+    };
+    let path = terminal_config_path(terminal);
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let (already_fixed, remedy) = match terminal {
+        CopyTerminal::Ghostty => (
+            ghostty_has_performable_copy_rebind(&existing),
+            "keybind = performable:ctrl+shift+c=copy_to_clipboard\n",
+        ),
+        CopyTerminal::Kitty => (
+            kitty_has_copy_or_noop(&existing)
+                && existing.contains("mouse_map shift+left press grabbed"),
+            "map ctrl+shift+c copy_or_noop\nmouse_map shift+left press grabbed\n",
+        ),
+        CopyTerminal::WezTerm => (wezterm_has_safe_copy_rebind(&existing), WEZTERM_REPAIR),
+    };
+    if already_fixed {
+        outln!(
+            "terminal copy binding already appears configured in {}",
+            path.display()
+        );
+        return Ok(());
+    }
+    outln!("Terminal repair for {}:\n{}", path.display(), remedy);
+    if !super::confirm("Append this terminal configuration repair?") {
+        outln!("terminal repair cancelled");
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if matches!(terminal, CopyTerminal::WezTerm) {
+        if !existing.trim().is_empty()
+            && (!existing.contains("local config") || !existing.contains("local wezterm"))
+        {
+            anyhow::bail!(
+                "WezTerm config does not expose the expected local config and wezterm values; add the shown binding manually"
+            );
+        }
+        let template = if existing.trim().is_empty() {
+            "local wezterm = require 'wezterm'\nlocal config = {}\n"
+        } else {
+            ""
+        };
+        let suffix = if existing.trim().is_empty() {
+            "return config\n"
+        } else {
+            ""
+        };
+        let insertion = existing.rfind("return config").unwrap_or(existing.len());
+        let updated = format!(
+            "{}{}{}{}{}",
+            template,
+            &existing[..insertion],
+            remedy,
+            &existing[insertion..],
+            suffix,
+        );
+        std::fs::write(&path, updated)?;
+        outln!("inserted terminal repair in {}", path.display());
+        return Ok(());
+    }
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        file.write_all(b"\n")?;
+    }
+    file.write_all(remedy.as_bytes())?;
+    outln!("appended terminal repair to {}", path.display());
+    Ok(())
+}
+
 /// The honest boundary class a named backend resolves to at `Local` placement,
 /// under the configured OCI runtime (`runsc`/`krun` raise it only for engines
 /// that accept `--runtime`).
@@ -1607,7 +1799,6 @@ fn remote_control_transport_json(cfg: &Config) -> serde_json::Value {
             "advertised_origin": policy.advertised_origin(policy.bind.port()),
             "http": policy.http_scheme(),
             "websocket": policy.websocket_scheme(),
-            "grpc": policy.grpc_scheme(),
             "scoped_tokens_required": true,
             "unsafe_opt_in": cfg.serve.unsafe_allow_plaintext_non_loopback,
         }),
@@ -1665,10 +1856,9 @@ fn control_surface_report(cfg: &Config) {
         );
     } else {
         outln!(
-            "  advertised    {} · WebSocket {} · gRPC {}",
+            "  advertised    {} · WebSocket {}",
             remote["advertised_origin"].as_str().unwrap_or("unknown"),
             remote["websocket"].as_str().unwrap_or("unknown"),
-            remote["grpc"].as_str().unwrap_or("unknown"),
         );
     }
 }
@@ -2375,7 +2565,7 @@ fn pane_instance_note_table() {
     assert_eq!(
         pane_instance_note(Some("/run/other-thegn.sock"), "/run/thegn.sock").as_deref(),
         Some(
-            "this shell is a pane of another thegn instance (control socket /run/other-thegn.sock); this binary uses /run/thegn.sock: in a dev pane run $THEGN_BIN or put ~/.thegn-devel/bin first on PATH"
+            "this shell is a pane of another thegn instance (control socket /run/other-thegn.sock); this binary uses /run/thegn.sock: in a dev pane run thegn-dev"
         )
     );
 }
@@ -2936,10 +3126,7 @@ fn resolved_serve_ceiling_with_worktree(
     )
 }
 
-fn mcp_serve_scopes_lines_with_worktree(
-    cfg: &Config,
-    worktree: &std::path::Path,
-) -> Vec<String> {
+fn mcp_serve_scopes_lines_with_worktree(cfg: &Config, worktree: &std::path::Path) -> Vec<String> {
     let (eff, clamp) = resolved_serve_ceiling_with_worktree(cfg, worktree);
     let csv = eff.to_csv();
     vec![
@@ -3163,7 +3350,7 @@ impl WorktreeCleanupReport {
     }
 }
 
-fn worktree_cleanup_report(apply: bool) -> Result<WorktreeCleanupReport> {
+fn worktree_cleanup_report(cfg: &Config, apply: bool) -> Result<WorktreeCleanupReport> {
     use thegn_core::store::WorkspaceStore as _;
 
     if apply {
@@ -3193,7 +3380,7 @@ fn worktree_cleanup_report(apply: bool) -> Result<WorktreeCleanupReport> {
                 dropped: Vec::new(),
             });
         };
-        let candidates = stale_worktree_rows(&db)?;
+        let candidates = stale_worktree_rows(&db, cfg)?;
         let candidate_names: Vec<String> =
             candidates.iter().map(|row| row.worktree.clone()).collect();
         let mut dropped = Vec::new();
@@ -3211,7 +3398,7 @@ fn worktree_cleanup_report(apply: bool) -> Result<WorktreeCleanupReport> {
     }
 
     match doctor_db() {
-        DoctorDb::Ready(db) => match stale_worktree_rows(&db) {
+        DoctorDb::Ready(db) => match stale_worktree_rows(&db, cfg) {
             Ok(rows) => Ok(WorktreeCleanupReport {
                 mode: "dry-run",
                 state_db: "ok".into(),
@@ -3234,19 +3421,23 @@ fn worktree_cleanup_report(apply: bool) -> Result<WorktreeCleanupReport> {
     }
 }
 
-fn stale_worktree_rows(db: &Db) -> Result<Vec<thegn_core::models::WorktreeRow>> {
-    stale_worktree_rows_with(db, &mut |path| cleanup_path_identity(path))
+fn stale_worktree_rows(db: &Db, cfg: &Config) -> Result<Vec<thegn_core::models::WorktreeRow>> {
+    stale_worktree_rows_with(db, cfg, &mut |path| cleanup_path_identity(path))
 }
 
-/// `stale_worktree_rows` with the path-identity resolver injected. Every
-/// identity is a `canonicalize` walk (several syscalls), so positive identity
-/// results are cached across rows. Negative ownership or Git-listing evidence
-/// is revalidated against current identities before a row is classified stale,
+/// `stale_worktree_rows` with the path-identity resolver injected. A row is
+/// never stale while its checkout directory exists: Git membership, not path
+/// prefix, is the evidence. Remote classification uses the caller's effective
+/// config, including each repo's ambient env. Every identity is a
+/// `canonicalize` walk (several syscalls), so identities are resolved only
+/// when needed, and negative registration or Git-listing evidence is
+/// revalidated against current identities before a row is classified stale,
 /// because a symlink retargeted mid-scan can change a path's identity between
 /// rows. Git-listed paths themselves are kept verbatim, so an exact listing
 /// match never depends on a cached identity.
 fn stale_worktree_rows_with(
     db: &Db,
+    cfg: &Config,
     identity: &mut dyn FnMut(&str) -> std::path::PathBuf,
 ) -> Result<Vec<thegn_core::models::WorktreeRow>> {
     use thegn_core::store::WorkspaceStore as _;
@@ -3256,22 +3447,18 @@ fn stale_worktree_rows_with(
         .into_iter()
         .map(|workspace| workspace.repo_path)
         .collect();
-    let workspaces: std::collections::HashSet<std::path::PathBuf> =
-        workspace_paths.iter().map(|path| identity(path)).collect();
+    let mut workspaces: Option<std::collections::HashSet<std::path::PathBuf>> = None;
     let rows = db.worktrees()?;
     let mut git_lists: std::collections::HashMap<String, Option<Vec<String>>> =
         std::collections::HashMap::new();
-    let mut registered_roots: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut stale = Vec::new();
 
     let mut ambient_cache = std::collections::HashMap::new();
-    let config = thegn_core::config::Config::default();
-    let owned_root = identity(&config.worktrees_dir);
     for row in rows {
         // Remote worktree paths are meaningful only on their remote host.
         if crate::hydrate::row_is_remote_effective(
             db,
-            &config,
+            cfg,
             &row.location,
             row.env_name.as_deref(),
             &row.repo_root,
@@ -3280,38 +3467,6 @@ fn stale_worktree_rows_with(
             continue;
         }
         let legacy_local = row.location == "local";
-        let repo_registered = if row.repo_root.is_empty() {
-            false
-        } else if registered_roots.contains(&row.repo_root) {
-            true
-        } else {
-            let repo_identity = identity(&row.repo_root);
-            let mut registered = workspaces.contains(&repo_identity);
-            if !registered {
-                // Cached workspace identities may predate a symlink change:
-                // revalidate negative membership before trusting it.
-                for workspace in &workspace_paths {
-                    if identity(workspace) == repo_identity {
-                        registered = true;
-                        break;
-                    }
-                }
-            }
-            if registered {
-                registered_roots.insert(row.repo_root.clone());
-            }
-            registered
-        };
-        let path = identity(&row.worktree);
-        let mut owned = path.starts_with(&owned_root);
-        if !repo_registered && !owned {
-            // Revalidate negative ownership against the current worktrees dir.
-            owned = path.starts_with(identity(&config.worktrees_dir));
-        }
-        if !repo_registered && !owned {
-            stale.push(row);
-            continue;
-        }
         let checkout_missing = match std::fs::metadata(&row.worktree) {
             Ok(metadata) => !metadata.is_dir(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
@@ -3322,26 +3477,46 @@ fn stale_worktree_rows_with(
         }
         if row.repo_root.is_empty() || legacy_local {
             stale.push(row);
-        } else {
-            if !git_lists.contains_key(&row.repo_root) {
-                let listed = local_git_worktrees(std::path::Path::new(&row.repo_root)).ok();
-                git_lists.insert(row.repo_root.clone(), listed);
-            }
-            if let Some(Some(listed)) = git_lists.get(&row.repo_root) {
+            continue;
+        }
+        if !git_lists.contains_key(&row.repo_root) {
+            let listed = local_git_worktrees(std::path::Path::new(&row.repo_root)).ok();
+            git_lists.insert(row.repo_root.clone(), listed);
+        }
+        match git_lists.get(&row.repo_root) {
+            Some(Some(listed)) => {
                 // An exact Git-listed path is positive evidence even if the
                 // path's identity changed since the listing was captured.
                 let mut present = listed.iter().any(|worktree| worktree == &row.worktree);
                 if !present {
                     // Revalidate negative membership against current identities
                     // before classifying the checkout as omitted by Git.
-                    for worktree in listed {
-                        if identity(worktree) == path {
-                            present = true;
-                            break;
-                        }
-                    }
+                    let path = identity(&row.worktree);
+                    present = listed.iter().any(|worktree| identity(worktree) == path);
                 }
                 if !present {
+                    stale.push(row);
+                }
+            }
+            _ => {
+                // Listing failed. Only an unregistered repo that is confirmed
+                // gone is stale; a registered repo may sit on an unmounted disk.
+                let gone = matches!(
+                    std::fs::metadata(&row.repo_root),
+                    Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+                );
+                if !gone {
+                    continue;
+                }
+                let known = workspaces.get_or_insert_with(|| {
+                    workspace_paths.iter().map(|path| identity(path)).collect()
+                });
+                let repo_identity = identity(&row.repo_root);
+                let registered = known.contains(&repo_identity)
+                    || workspace_paths
+                        .iter()
+                        .any(|workspace| identity(workspace) == repo_identity);
+                if !registered {
                     stale.push(row);
                 }
             }
@@ -3394,6 +3569,7 @@ fn cleanup_path_identity(path: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod worktree_cleanup_tests {
     use super::stale_worktree_rows;
+    use thegn_core::config::{Config, EnvConfig, PlacementMode};
     use thegn_core::store::WorkspaceStore as _;
 
     #[test]
@@ -3404,7 +3580,7 @@ mod worktree_cleanup_tests {
         db.put_worktree("legacy/tab", "", missing.to_str().unwrap(), "", None, None)
             .unwrap();
 
-        let stale = stale_worktree_rows(&db).unwrap();
+        let stale = stale_worktree_rows(&db, &Config::default()).unwrap();
 
         assert_eq!(
             stale
@@ -3416,7 +3592,7 @@ mod worktree_cleanup_tests {
     }
 
     #[test]
-    fn cleanup_drops_rows_owned_by_a_repo_outside_this_instance() {
+    fn cleanup_keeps_an_existing_checkout_of_a_foreign_repo() {
         let dir = tempfile::tempdir().unwrap();
         let checkout = dir.path().join("checkout");
         std::fs::create_dir_all(&checkout).unwrap();
@@ -3431,10 +3607,127 @@ mod worktree_cleanup_tests {
         )
         .unwrap();
 
-        let stale = stale_worktree_rows(&db).unwrap();
+        let stale = stale_worktree_rows(&db, &Config::default()).unwrap();
+
+        assert!(stale.is_empty(), "a live checkout is never stale");
+    }
+
+    #[test]
+    fn cleanup_keeps_an_existing_checkout_under_a_custom_worktrees_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let custom = dir.path().join("custom-wt");
+        let checkout = custom.join("tab");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let cfg = Config {
+            worktrees_dir: custom.to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_worktree(
+            "other/tab",
+            "/other/instance/repo",
+            checkout.to_str().unwrap(),
+            "branch",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let stale = stale_worktree_rows(&db, &cfg).unwrap();
+
+        assert!(stale.is_empty());
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture runs a bounded git init outside the event loop"
+    )]
+    #[test]
+    fn cleanup_skips_a_row_whose_repo_ambient_env_is_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let status = thegn_core::util::git_cmd(&repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "initialize repository fixture");
+        let repo_path = repo.to_string_lossy().into_owned();
+        let missing = dir.path().join("remote-only");
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_workspace(&repo_path, "repo", "repo").unwrap();
+        db.set_workspace_env(&repo_path, "ageless").unwrap();
+        db.put_worktree(
+            "repo/remote",
+            &repo_path,
+            missing.to_str().unwrap(),
+            "remote",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.env.insert(
+            "ageless".into(),
+            EnvConfig {
+                placement: PlacementMode::Ssh,
+                ..Default::default()
+            },
+        );
+
+        assert!(stale_worktree_rows(&db, &cfg).unwrap().is_empty());
+        // Control: the default config sees the row as local and missing.
+        assert_eq!(
+            stale_worktree_rows(&db, &Config::default()).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn cleanup_drops_a_missing_checkout_of_an_unregistered_missing_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone_repo = dir.path().join("gone-repo");
+        let missing = dir.path().join("gone-checkout");
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_worktree(
+            "gone/tab",
+            gone_repo.to_str().unwrap(),
+            missing.to_str().unwrap(),
+            "branch",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let stale = stale_worktree_rows(&db, &Config::default()).unwrap();
 
         assert_eq!(stale.len(), 1);
-        assert_eq!(stale[0].worktree, checkout.to_string_lossy().into_owned());
+        assert_eq!(stale[0].worktree, missing.to_string_lossy().into_owned());
+    }
+
+    #[test]
+    fn cleanup_keeps_a_missing_checkout_of_a_registered_missing_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone_repo = dir.path().join("gone-repo");
+        let gone_repo_path = gone_repo.to_string_lossy().into_owned();
+        let missing = dir.path().join("gone-checkout");
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_workspace(&gone_repo_path, "gone", "gone").unwrap();
+        db.put_worktree(
+            "gone/tab",
+            &gone_repo_path,
+            missing.to_str().unwrap(),
+            "branch",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let stale = stale_worktree_rows(&db, &Config::default()).unwrap();
+
+        assert!(stale.is_empty(), "unmounted-disk fail-safe");
     }
 
     #[expect(
@@ -3466,7 +3759,7 @@ mod worktree_cleanup_tests {
         )
         .unwrap();
 
-        let stale = stale_worktree_rows(&db).unwrap();
+        let stale = stale_worktree_rows(&db, &Config::default()).unwrap();
 
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].worktree, missing.to_string_lossy().into_owned());
@@ -3510,64 +3803,18 @@ mod worktree_cleanup_tests {
         }
 
         let mut calls = 0usize;
-        let stale = super::stale_worktree_rows_with(&db, &mut |path| {
+        let stale = super::stale_worktree_rows_with(&db, &Config::default(), &mut |path| {
             calls += 1;
             super::cleanup_path_identity(path)
         })
         .unwrap();
 
         assert_eq!(stale.len(), ROWS, "every missing unlisted row is stale");
-        // Scan-wide: workspace, worktrees dir and shared repo root. Per row:
-        // its own path, plus the single listed worktree revalidated because
-        // the row is a stale candidate. The old scan made 5 per row.
+        // Per row: its own path, plus the single listed worktree revalidated
+        // because the row is a stale candidate. The old scan made 5 per row.
         assert!(
             calls <= ROWS * 2 + 3,
             "path identity resolved {calls} times for {ROWS} rows"
-        );
-    }
-
-    /// A symlink retargeted between rows must not make a live managed
-    /// checkout look unowned and stale.
-    #[test]
-    fn cleanup_revalidates_owned_root_identity_between_rows() {
-        let config = thegn_core::config::Config::default();
-        let worktrees_dir = config.worktrees_dir.clone();
-        let dir = tempfile::tempdir().unwrap();
-        let checkout = dir.path().join("checkout");
-        std::fs::create_dir_all(&checkout).unwrap();
-        let checkout_arg = checkout.to_string_lossy().into_owned();
-        let db = thegn_core::db::Db::open_memory().unwrap();
-        db.put_worktree(
-            "foreign/tab",
-            "/other/instance/repo",
-            &checkout_arg,
-            "branch",
-            None,
-            None,
-        )
-        .unwrap();
-
-        let mut root_lookups = 0usize;
-        let stale = super::stale_worktree_rows_with(&db, &mut |path| {
-            if path == worktrees_dir.as_str() {
-                root_lookups += 1;
-                std::path::PathBuf::from(if root_lookups == 1 {
-                    "/disk-a/worktrees"
-                } else {
-                    "/disk-b/worktrees"
-                })
-            } else if path == checkout_arg.as_str() {
-                std::path::PathBuf::from("/disk-b/worktrees/checkout")
-            } else {
-                super::cleanup_path_identity(path)
-            }
-        })
-        .unwrap();
-
-        assert!(stale.is_empty(), "live checkout under new root is owned");
-        assert!(
-            root_lookups >= 2,
-            "negative ownership must be revalidated against the current root"
         );
     }
 
@@ -3627,7 +3874,7 @@ mod worktree_cleanup_tests {
             .into_owned();
 
         let mut listed_lookups = 0usize;
-        let stale = super::stale_worktree_rows_with(&db, &mut |path| {
+        let stale = super::stale_worktree_rows_with(&db, &Config::default(), &mut |path| {
             if path == linked_arg.as_str() {
                 listed_lookups += 1;
                 std::path::PathBuf::from(if listed_lookups == 1 {
@@ -3692,7 +3939,7 @@ mod worktree_cleanup_tests {
         )
         .unwrap();
 
-        let stale = stale_worktree_rows(&db).unwrap();
+        let stale = stale_worktree_rows(&db, &Config::default()).unwrap();
 
         assert!(
             stale.is_empty(),
@@ -3909,7 +4156,7 @@ fn pane_instance_note(pane_socket: Option<&str>, own_socket: &str) -> Option<Str
         return None;
     }
     Some(format!(
-        "this shell is a pane of another thegn instance (control socket {}); this binary uses {}: in a dev pane run $THEGN_BIN or put ~/.thegn-devel/bin first on PATH",
+        "this shell is a pane of another thegn instance (control socket {}); this binary uses {}: in a dev pane run thegn-dev",
         clean_instance_value(pane_socket),
         clean_instance_value(own_socket),
     ))
@@ -4892,12 +5139,13 @@ pub fn run(
     json: bool,
     strict: bool,
     fix: bool,
+    fix_terminal: bool,
     full: bool,
     config_path: std::path::PathBuf,
     repo_context: Option<std::path::PathBuf>,
     cli_overrides: &[String],
 ) -> Result<()> {
-    let worktree_cleanup = worktree_cleanup_report(fix)?;
+    let worktree_cleanup = worktree_cleanup_report(cfg, fix)?;
     // `thegn doctor` may refresh the same daily cache; the request is bounded
     // and failures are intentionally silent. Pass the resolved switch into the
     // request function too, so no caller can accidentally bypass the opt-out.
@@ -4974,6 +5222,9 @@ pub fn run(
     // contradict the compositor over ssh/tmux — the one case the probe exists for.
     let probe = crate::probe::probe_outer_terminal_cli();
     let probed = crate::run::resolve_termcaps_with_probe(cfg, probe.as_ref());
+    if fix_terminal {
+        fix_terminal_copy_binding(probe.as_ref())?;
+    }
 
     let show = |k: &str, v: Option<&String>| {
         outln!("  {k:<13} {}", v.map(String::as_str).unwrap_or("(unset)"));
@@ -5171,6 +5422,15 @@ pub fn run(
                 "  terminal      {}",
                 p.terminal_name.as_deref().unwrap_or("(unnamed)")
             );
+            if let Some(terminal) = p.terminal_name.as_deref().and_then(copy_terminal) {
+                outln!("  Ctrl+Shift+C  {}", copy_binding_status(terminal));
+                for line in terminal_mouse_guidance(terminal) {
+                    outln!("                {line}");
+                }
+                if !fix_terminal {
+                    outln!("                repair: thegn doctor --fix-terminal");
+                }
+            }
             outln!("  known-modern  {}", yn(p.modern));
         }
     }
@@ -11424,8 +11684,44 @@ mod tests {
             ("GITHUB_TOKEN", ""),
         ]);
         let cfg = Config::default();
-        assert!(run(&cfg, false, false, false, false, Config::path(), None, &[]).is_ok());
-        assert!(run(&cfg, true, false, false, false, Config::path(), None, &[]).is_ok());
+        assert!(
+            run(
+                &cfg,
+                false,
+                false,
+                false,
+                false,
+                false,
+                Config::path(),
+                None,
+                &[]
+            )
+            .is_ok()
+        );
+        assert!(
+            run(
+                &cfg,
+                true,
+                false,
+                false,
+                false,
+                false,
+                Config::path(),
+                None,
+                &[]
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn ghostty_copy_rebind_parser_requires_performable_prefix() {
+        assert!(!ghostty_has_performable_copy_rebind(
+            "keybind = ctrl+shift+c=copy_to_clipboard\n"
+        ));
+        assert!(ghostty_has_performable_copy_rebind(
+            "keybind = performable:ctrl+shift+c=copy_to_clipboard\n"
+        ));
     }
 
     /// THE-70. The three states must read differently — "unknown" in
@@ -11631,7 +11927,6 @@ mod tests {
         assert_eq!(safe["status"], "safe-loopback");
         assert_eq!(safe["http"], "http");
         assert_eq!(safe["websocket"], "ws");
-        assert_eq!(safe["grpc"], "grpc");
 
         let mut secure_cfg = Config::default();
         secure_cfg.serve.topology = thegn_core::config::ServeTopology::TlsTerminated;
@@ -11640,7 +11935,6 @@ mod tests {
         assert_eq!(secure["status"], "tls-terminated");
         assert_eq!(secure["http"], "https");
         assert_eq!(secure["websocket"], "wss");
-        assert_eq!(secure["grpc"], "grpcs");
 
         secure_cfg.serve.advertise_host.clear();
         let incomplete = remote_control_transport_json(&secure_cfg);
@@ -14268,10 +14562,21 @@ args = ["--verbose"]
     }
 
     #[test]
-    fn default_usage_gauge_is_disabled_without_network_consent() {
+    fn default_usage_gauge_is_local_only_without_network_consent() {
         let cfg = Config::default();
         assert_eq!(
             usage_gauge_json(&cfg),
+            serde_json::json!({
+                "enabled": true,
+                "opted_in": false,
+                "allow_network": false,
+                "readiness": "local_only",
+            })
+        );
+        let mut disabled = Config::default();
+        disabled.usage.enabled = false;
+        assert_eq!(
+            usage_gauge_json(&disabled),
             serde_json::json!({
                 "enabled": false,
                 "opted_in": false,

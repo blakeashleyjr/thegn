@@ -124,6 +124,7 @@ impl IsolatedState {
             "APPDATA",
             "LOCALAPPDATA",
             "THEGN_DIR",
+            thegn_core::util::THEGN_STATE_DIR_ENV,
         ];
         assert!(
             extra.iter().all(|(key, _)| !STATE_KEYS.contains(key)),

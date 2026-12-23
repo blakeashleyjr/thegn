@@ -1264,12 +1264,14 @@ pub(crate) fn destroy_one_with_loss(
         delete_branch,
         mode,
         discard_sandbox,
+        mode == HookExecutionMode::Force,
         false,
         db,
     )
 }
 
-/// `wt rm` alone opts into discarding a failed provider file-sync pull.
+/// `wt rm` opts into discarding a failed provider file-sync pull and, separately,
+/// local checkout changes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn destroy_one_with_file_sync_discard(
     cfg: &Config,
@@ -1281,6 +1283,7 @@ pub(crate) fn destroy_one_with_file_sync_discard(
     delete_branch: bool,
     mode: HookExecutionMode,
     discard_sandbox: bool,
+    discard_local_changes: bool,
     db: Option<&Db>,
 ) -> (bool, String) {
     destroy_one_with_loss_policy(
@@ -1293,6 +1296,7 @@ pub(crate) fn destroy_one_with_file_sync_discard(
         delete_branch,
         mode,
         discard_sandbox,
+        discard_local_changes,
         discard_sandbox,
         db,
     )
@@ -1309,6 +1313,7 @@ fn destroy_one_with_loss_policy(
     delete_branch: bool,
     mode: HookExecutionMode,
     discard_sandbox: bool,
+    discard_local_changes: bool,
     discard_file_sync: bool,
     db: Option<&Db>,
 ) -> (bool, String) {
@@ -1322,6 +1327,7 @@ fn destroy_one_with_loss_policy(
         delete_branch,
         mode,
         discard_sandbox,
+        discard_local_changes,
         discard_file_sync,
         db,
         &|| Ok(()),
@@ -1357,6 +1363,7 @@ pub(crate) fn destroy_one_checked(
         delete_branch,
         mode,
         accept_loss(mode),
+        mode == HookExecutionMode::Force,
         false,
         db,
         guard,
@@ -1376,6 +1383,7 @@ fn destroy_one_checked_with_loss(
     delete_branch: bool,
     mode: HookExecutionMode,
     discard_sandbox: bool,
+    discard_local_changes: bool,
     discard_file_sync: bool,
     db: Option<&Db>,
     guard: &dyn Fn() -> Result<(), String>,
@@ -1523,7 +1531,7 @@ fn destroy_one_checked_with_loss(
             worktree,
             if delete_branch { branch } else { "" },
             delete_branch,
-            mode == HookExecutionMode::Force,
+            discard_local_changes,
         ) {
             Ok(()) => {
                 if let Err(error) = thegn_core::worktree::purge_worktree_files(&location) {
@@ -3455,6 +3463,7 @@ mod tests {
             false,
             false,
             HookExecutionMode::User,
+            false,
             false,
             false,
             Some(&db),
