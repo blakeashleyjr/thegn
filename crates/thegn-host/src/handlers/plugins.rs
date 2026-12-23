@@ -421,6 +421,38 @@ fn host_verb_check(spec: &PluginSpec, verb: HostVerb) -> Result<(), RpcError> {
     Ok(())
 }
 
+/// Argument-level authorization for the capabilities whose admission depends on
+/// what is asked for, not only on the verb's scope (THE-3965). `host.call`
+/// forwards over the local-admin control socket, which would admit anything the
+/// verb-level check let through, so the plugin's own grant is enforced here.
+/// Pure; unit-tested.
+pub(crate) fn host_call_args_check(
+    spec: &PluginSpec,
+    cap: &str,
+    params: &serde_json::Value,
+) -> Result<(), RpcError> {
+    let text = |key: &str| params.get(key).and_then(serde_json::Value::as_str);
+    let refusal = match cap {
+        "actions.invoke" => thegn_core::action_authz::agent_invoke_refusal(
+            text("id").unwrap_or(""),
+            spec.scope_set(),
+            |target| target.plugin_exclusion().map(str::to_owned),
+        ),
+        "views.get" => thegn_core::action_authz::agent_topic_refusal(text("topic").unwrap_or(""))
+            .map(str::to_owned),
+        _ => None,
+    };
+    match refusal {
+        Some(why) => Err(RpcError::new(RpcErrorCode::Denied, why)),
+        None => Ok(()),
+    }
+}
+
+/// Private params key carrying the caller's grant to `dispatch_one` for `hello`
+/// (the reply's scopes are clamped to it); the handler overwrites every
+/// plugin-supplied `hello` param, so a plugin cannot set it.
+const HELLO_HELD_SCOPES_KEY: &str = "\0held_scopes";
+
 /// Apply the pure scope decision and record it in the plugin runtime's audit
 /// stream before any control dispatch. Both successful and denied calls use
 /// this path, including unknown or deliberately unexposed capabilities.
@@ -429,7 +461,8 @@ fn authorize_host_call(
     cap: &str,
     params: &serde_json::Value,
 ) -> Result<(), RpcError> {
-    let result = host_call_check(&entry.plugin.spec, cap);
+    let result = host_call_check(&entry.plugin.spec, cap)
+        .and_then(|()| host_call_args_check(&entry.plugin.spec, cap, params));
     let target = (cap == "merge.add")
         .then(|| params.get("worktree").and_then(serde_json::Value::as_str))
         .flatten();
@@ -2168,6 +2201,16 @@ fn apply_host_call_with(
         return PluginDamage::None;
     }
     let audit = (entry.runtime.generation(), entry.runtime.last_audit_seq());
+    let params = if cap == "hello" {
+        let mut held = serde_json::Map::new();
+        held.insert(
+            HELLO_HELD_SCOPES_KEY.to_owned(),
+            serde_json::Value::String(entry.plugin.spec.scope_set().to_csv()),
+        );
+        serde_json::Value::Object(held)
+    } else {
+        params
+    };
     // The event feed is a stream, not a request/response: `events.subscribe`
     // registers a sink that forwards feed frames as `on_event`
     // notifications, and the host.call itself is acknowledged immediately.
@@ -2735,12 +2778,30 @@ async fn dispatch_one(
     cap: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, RpcError> {
+    // `hello` answers the caller's grant, not the local-admin socket's.
+    let (params, hello_held) = if cap == "hello" {
+        let held = params
+            .get(HELLO_HELD_SCOPES_KEY)
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(
+                thegn_core::control::ScopeSet::empty,
+                thegn_core::control::ScopeSet::parse,
+            );
+        (serde_json::json!({}), Some(held))
+    } else {
+        (params, None)
+    };
     let (method, path, body) = crate::cmd::api::resolve_call(cap, params)
         .map_err(|e| RpcError::new(RpcErrorCode::Invalid, e.to_string()))?;
     let client = crate::cmd::session::connect(cfg)
         .await
         .map_err(|e| RpcError::new(RpcErrorCode::Other, e.to_string()))?;
-    client.call_raw(method, &path, body).await.map_err(|e| {
+    let reply = client.call_raw(method, &path, body).await;
+    let reply = reply.map(|reply| match hello_held {
+        Some(held) => thegn_core::action_authz::clamp_hello_scopes(reply, held),
+        None => reply,
+    });
+    reply.map_err(|e| {
         let code = e
             .downcast_ref::<thegn_svc::control::client::ControlRequestError>()
             .and_then(|request| request.code())
@@ -6055,6 +6116,64 @@ mod tests {
         // plugin surface, so even an admin-scoped plugin gets Unsupported.
         let admin = spec("p", Vec::new(), vec![Scope::Admin]);
         for cap in ["pairings.issue", "daemon.shutdown"] {
+            let err = host_call_check(&admin, cap).unwrap_err();
+            assert_eq!(err.code, RpcErrorCode::Unsupported, "{cap}");
+        }
+    }
+
+    #[test]
+    fn actions_invoke_enforces_the_mapped_scope_and_exclusions_for_the_plugin() {
+        let invoke = |id: &str| serde_json::json!({ "id": id, "args": {} });
+        let check = |spec: &PluginSpec, id: &str| {
+            host_call_check(spec, "actions.invoke")
+                .and_then(|()| host_call_args_check(spec, "actions.invoke", &invoke(id)))
+        };
+        // Write alone is admitted by `actions.invoke` itself but not by the
+        // Git- or Admin-mapped actions behind it.
+        let write = spec("p", Vec::new(), vec![Scope::Write]);
+        assert!(check(&write, "mark-all-read").is_ok());
+        for id in ["git-fetch", "sandbox-profile"] {
+            let err = check(&write, id).unwrap_err();
+            assert_eq!(err.code, RpcErrorCode::Denied, "{id}");
+        }
+        // The mapped capability's plugin exclusion holds for every scope, and the
+        // refusal is audited like any other denied host.call.
+        let all = spec(
+            "p",
+            Vec::new(),
+            vec![Scope::Write, Scope::Git, Scope::Admin],
+        );
+        let err = check(&all, "sandbox-profile").unwrap_err();
+        assert_eq!(err.code, RpcErrorCode::Denied);
+        assert!(check(&all, "git-fetch").is_ok());
+        let (mut entry, _) = build_entry(loaded_state(write));
+        assert!(authorize_host_call(&mut entry, "actions.invoke", &invoke("git-fetch")).is_err());
+        assert_eq!(
+            entry.runtime.audit_log().last().unwrap().decision,
+            AuditDecision::Denied
+        );
+        let permitted = invoke("mark-all-read");
+        assert!(authorize_host_call(&mut entry, "actions.invoke", &permitted).is_ok());
+        assert_eq!(
+            entry.runtime.audit_log().last().unwrap().decision,
+            AuditDecision::Granted
+        );
+    }
+
+    #[test]
+    fn views_get_refuses_user_level_topics_and_the_unsafe_rows_stay_excluded() {
+        let read = spec("p", Vec::new(), vec![Scope::Read]);
+        let topic = |topic: &str| serde_json::json!({ "topic": topic });
+        for ok in ["sessions", "worktrees", "status"] {
+            let checked = host_call_args_check(&read, "views.get", &topic(ok));
+            assert!(checked.is_ok(), "{ok}");
+        }
+        for denied in ["shares", "config", "plugins"] {
+            let err = host_call_args_check(&read, "views.get", &topic(denied)).unwrap_err();
+            assert_eq!(err.code, RpcErrorCode::Denied, "{denied}");
+        }
+        let admin = spec("p", Vec::new(), vec![Scope::Admin]);
+        for cap in ["info.get", "sessions.layout", "sessions.layout_update"] {
             let err = host_call_check(&admin, cap).unwrap_err();
             assert_eq!(err.code, RpcErrorCode::Unsupported, "{cap}");
         }

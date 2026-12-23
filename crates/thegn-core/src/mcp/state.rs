@@ -396,7 +396,9 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
     StateToolSpec {
         cap: "actions.invoke",
         description: "Invoke an audited Catalog or Session native action by id (see \
-                      `actions_list`). Write-scoped; requires a running daemon.",
+                      `actions_list`). Needs `write` plus the scope of the capability a \
+                      Catalog action maps to; an action whose capability this server does \
+                      not expose is refused. Requires a running daemon.",
         args: &[
             ArgSpec {
                 name: "id",
@@ -2423,15 +2425,17 @@ fn validate_semantics(cap: &str, args: &Value) -> Result<(), String> {
         | "workers.cancel" => {
             crate::worker_api::validate_id(args.get("id").and_then(Value::as_str).unwrap_or(""))?;
         }
-        // The topic fills one URL path segment of `GET /v1/views/{topic}`.
+        // The topic fills one URL path segment of `GET /v1/views/{topic}`; the
+        // route builder encodes it whole, so the only question is whether it is
+        // a topic the wire contract names (`panel:/repo/wt` and its
+        // percent-encoded spelling both are; `a/b` and `..` are not).
         "views.get" => {
             let topic = args.get("topic").and_then(Value::as_str).unwrap_or("");
-            if topic.trim().is_empty()
-                || topic == "."
-                || topic == ".."
-                || topic.contains(['/', '?', '#', '%'])
-            {
-                return Err("`topic` must be a single non-empty view topic id".into());
+            if matches!(
+                crate::view::TopicId::parse(topic),
+                crate::view::TopicId::Unknown(_)
+            ) {
+                return Err("`topic` must be a known view topic id".into());
             }
         }
         "actions.invoke" if !non_empty("id") => {
@@ -3910,7 +3914,7 @@ mod tests {
         );
         assert!(r.call("actions_list", &json!({})).unwrap().is_ok());
         let (code, msg) = r
-            .call("actions_invoke", &json!({"id": "worktree.refresh"}))
+            .call("actions_invoke", &json!({"id": "fork-session"}))
             .unwrap()
             .unwrap_err();
         assert_eq!(code, -32001);
@@ -3920,15 +3924,21 @@ mod tests {
         assert!(
             w.call(
                 "actions_invoke",
-                &json!({"id": "worktree.refresh", "args": {}})
+                &json!({"id": "fork-session", "args": {}})
             )
             .unwrap()
             .is_ok()
         );
+        // A panel topic names a worktree path: both spellings are valid and
+        // reach the route builder as one encoded path segment.
+        for ok in ["panel:/repo/wt", "panel:%2Frepo%2Fwt", "sessions"] {
+            assert!(w.call("views_get", &json!({"topic": ok})).unwrap().is_ok());
+        }
         for bad in [
             json!({"topic": ""}),
             json!({"topic": "a/b"}),
             json!({"topic": ".."}),
+            json!({"topic": "panel:/repo/../other"}),
         ] {
             let (code, _) = w.call("views_get", &bad).unwrap().unwrap_err();
             assert_eq!(code, -32602, "{bad}");

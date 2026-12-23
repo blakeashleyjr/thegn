@@ -2744,6 +2744,13 @@
       ]
     },
     {
+      "issue": "THE-3721",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "the-3721-server-operations"
+      ]
+    },
+    {
       "issue": "THE-3895",
       "project": "Runtime Security & Host Architecture",
       "changes": [
@@ -2751,10 +2758,10 @@
       ]
     },
     {
-      "issue": "THE-3721",
-      "project": "Distribution & Release Readiness",
+      "issue": "THE-3965",
+      "project": "Client API & Remote Access",
       "changes": [
-        "the-3721-server-operations"
+        "default-catalog-rows-to-every-surface"
       ]
     }
   ]

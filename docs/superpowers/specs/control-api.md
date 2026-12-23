@@ -382,7 +382,7 @@ and Surfaces are also test-checked against the capability catalog.
 | `POST /v1/git/sync` | `git.sync` | `git` | `stable` | `http cli plugin` | `GitSyncReq` | `GitSyncReply` | Push, pull or fetch a worktree's current branch, as the git panel's fast-path remote ops do |
 | `POST /v1/git/unstage` | `git.unstage` | `git` | `stable` | `http cli plugin` | `GitUnstageReq` | `GitUnstageReply` | Unstage selected paths or the entire index of a registered worktree |
 | `GET /v1/hello` | `hello` | `read` | `stable` | `http cli mcp plugin` | — | `{proto, server, features, scopes}` | The service's greeting as one call: server label, protocol version, features and the caller's scopes |
-| `GET /v1/info` | `info.get` | `read` | `stable` | `http cli plugin` | `InfoQuery` | `InfoReply` | The Info report for a workspace or worktree: identity, git, sessions, effective sandbox and backend, overrides (redacted for a remote caller) |
+| `GET /v1/info` | `info.get` | `read` | `stable` | `http cli` | `InfoQuery` | `InfoReply` | The Info report for a workspace or worktree: identity, git, sessions, effective sandbox and backend, overrides (redacted for a remote caller) |
 | `GET /v1/issues` | `issues.list` | `read` | `stable` | `http grpc cli mcp plugin` | `IssuesQuery` | `{issues, cursor, complete, incomplete}` | List tracker issues (filter by team/state/label/status/limit/project/query/cursor) from the configured provider |
 | `POST /v1/issues` | `issues.create` | `write` | `stable` | `http cli mcp plugin` | `{IssueDraft}` | `{Issue}` | Create a tracker issue through the repo-bound tracker account |
 | `GET /v1/issues/{id}` | `issues.get` | `read` | `stable` | `http grpc cli mcp plugin` | `IssueRepoQuery` | `{IssueDetail}` | Read one tracker issue with its detail and comments |
@@ -429,8 +429,8 @@ and Surfaces are also test-checked against the capability catalog.
 | `GET /v1/sessions/{s}/attach` | `sessions.attach` | `write` | `stable` | `http grpc cli` | `AttachQuery` | `{stream}` | Attach to a session's live output stream (snapshot + deltas); observer attach needs only read |
 | `POST /v1/sessions/{s}/detach` | `sessions.detach` | `write` | `stable` | `http grpc cli plugin` | `DetachBody` | `{detached}` | Detach this client from a session |
 | `POST /v1/sessions/{s}/input` | `sessions.input` | `write` | `stable` | `http grpc cli mcp plugin` | `InputBody` | `{sent}` | Send terminal input bytes to a session |
-| `GET /v1/sessions/{s}/layout` | `sessions.layout` | `read` | `stable` | `http cli plugin` | — | `LayoutSnapshot` | Read the authenticated owner's pane layout for a live session |
-| `POST /v1/sessions/{s}/layout` | `sessions.layout_update` | `write` | `stable` | `http cli plugin` | `LayoutUpdate` | `LayoutSnapshot` | Apply an epoch- and sequence-fenced pane layout update |
+| `GET /v1/sessions/{s}/layout` | `sessions.layout` | `read` | `stable` | `http cli` | — | `LayoutSnapshot` | Read the authenticated owner's pane layout for a live session |
+| `POST /v1/sessions/{s}/layout` | `sessions.layout_update` | `write` | `stable` | `http cli` | `LayoutUpdate` | `LayoutSnapshot` | Apply an epoch- and sequence-fenced pane layout update |
 | `POST /v1/sessions/{s}/layout/apply` | `session.apply_layout` | `write` | `stub` | `http cli plugin` | `ApplyLayoutRequest` | `LayoutApplyReply` | Apply ordered semantic layout operations |
 | `GET /v1/sessions/{s}/layout/subscribe` | `session.subscribe_layout` | `read` | `stub` | `http cli` | — | `{stream}` | Subscribe to one session's semantic layout stream (HTTP WebSocket; CLI events layout) |
 | `GET /v1/sessions/{s}/model` | `session.model` | `read` | `stub` | `http cli plugin` | — | `SessionModel` | Read a semantic session model snapshot |

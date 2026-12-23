@@ -282,6 +282,18 @@ pub const PLUGIN_EXCLUSIONS: &[(&str, &str)] = &[
         "mcp_proxy.profile_env",
         "returns an MCP profile's server environment, which can carry credentials",
     ),
+    (
+        "info.get",
+        "the daemon answers the full owner report on the local-admin control client, without the redaction a scoped caller gets",
+    ),
+    (
+        "sessions.layout",
+        "session-owner admission is bypassed by the local-admin control client; refused until the daemon can bind a plugin to its own sessions",
+    ),
+    (
+        "sessions.layout_update",
+        "session-owner admission is bypassed by the local-admin control client; refused until the daemon can bind a plugin to its own sessions",
+    ),
 ];
 
 /// Streaming rows plugins still receive, through the resident-plugin bridge

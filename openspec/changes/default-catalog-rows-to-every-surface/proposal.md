@@ -21,7 +21,14 @@ were not plugin-callable, and nothing showed why.
   exclusions `sessions.record`, `sessions.search`, `workers.approve`,
   `approvals.redeem`, `mcp_proxy.profile_env`).
 - `views.get`, `actions.list`, `actions.invoke` and `hello` become MCP tools
-  and plugin host calls, gated by scopes.
+  and plugin host calls, gated by scopes. Because both doors forward over the
+  daemon's local-admin socket, each enforces the caller's own authority
+  first: `actions.invoke` needs `write` plus the mapped capability's scope and
+  honours the door's exclusions (and the MCP terminal-input opt-in),
+  `views.get` refuses user-level topics and is confined to the serving
+  worktree over MCP, and `hello` reports the caller's scopes. `info.get`,
+  `sessions.layout` and `sessions.layout_update` are plugin exclusions until
+  the daemon can bind a plugin identity.
 - `thegn api coverage` (text and `--json`) lists every row that does not reach
   every surface with its reason(s).
 - The plugin schema snapshot `docs/api/plugin-api-0.6.json` is regenerated.
