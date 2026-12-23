@@ -4786,9 +4786,13 @@
         {
           "issue": "THE-2988",
           "project": "Workspace Product & Observability"
+        },
+        {
+          "issue": "THE-4023",
+          "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "Usage polling defaults off, credential and provider I/O require opt-in, and proxy budget checks stay independent of account gathering."
+      "summary": "Local usage and the statusbar gauge default on; live provider fetches remain separately consent-gated with one inline overlay hint, explicit opt-out, and independent proxy budget checks."
     },
     {
       "change": "validate-path-identities",

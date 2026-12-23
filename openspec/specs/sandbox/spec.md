@@ -1623,6 +1623,20 @@ empty).
 - **THEN** the reserved `creating` ledger record is retained for reconciliation
   rather than removed as a definite rejection
 
+#### Scenario: A Vercel create conflict on our own sandbox adopts it
+
+- **WHEN** a Vercel create answers HTTP 409
+- **AND** the sandbox carries this controller's tag
+- **AND** the ledger still holds this call's `creating` intent
+- **THEN** the egress policy is applied, the record becomes `ready` and the
+  handle is returned
+
+#### Scenario: An untagged or foreign Vercel create conflict is refused
+
+- **WHEN** a Vercel create answers HTTP 409 for a sandbox without this
+  controller's tag
+- **THEN** the create is refused with the intent kept and nothing is deleted
+
 #### Scenario: A transient DELETE transport failure is retried before retirement
 
 - **WHEN** a VPS destroy DELETE fails with a transient transport error,
@@ -1841,6 +1855,19 @@ endpoint selects the provider default and SHALL be accepted.
   without confirming absence or presence
 - **THEN** provisioning stops before IPv4 allocation and keeps the intent and
   managed SSH custody records for reconciliation
+
+#### Scenario: A failed create deletes an app that never gained a Machine
+
+- **WHEN** IPv4 allocation or Machine creation fails after the Fly app exists
+  and a successful Machine inventory lookup returns an empty list
+- **THEN** rollback, or a later destroy of the still-pending row, may delete
+  the app only when its scoped reservation records that this create successfully
+  created the app, and then retires the intent and custody records
+- **AND** any Machine entry, including one in a deletion transition, requires
+  the controller and account metadata proof before the app is deleted
+- **AND** an existing empty app that failed the initial ownership check is
+  preserved
+- **AND** a failed Machine inventory lookup does not authorize app deletion
 
 ### Requirement: Fly envs are scale-to-zero, not destroy-on-idle
 
@@ -3304,6 +3331,13 @@ api key rides the `x-api-key` header; the ssh private key stays host-side).
 - **THEN** restore fails with the pending reservation retained, and a later
   open adopts the live VM and repairs custody without issuing another
   `vm_create`
+
+#### Scenario: A same-named VM thegn did not create is never adopted or destroyed
+
+- **WHEN** a machine0 VM with the sandbox name is listed but this host has
+  neither a pending create record nor managed SSH custody for it
+- **THEN** ensure-exists, resume and destroy fail without provisioning it and
+  without a `vm_destroy` call
 
 #### Scenario: Machine0 create admission survives an ambiguous reply
 

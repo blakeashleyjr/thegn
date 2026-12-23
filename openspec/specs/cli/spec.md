@@ -583,11 +583,24 @@ include raw provider text in the diagnostic.
 - **WHEN** `thegn session open --track <issue>` or `thegn agent run --track
 <issue>` names an issue that already has an active dispatch row
 - **THEN** the command refuses before the session is opened, names the active
-  dispatch row id, names `thegn dispatch reap --apply` for a vanished worker,
-  and launches no worker
-- **AND** when reap cannot safely close that row, it names the row-specific
-  `thegn dispatch set-status <id> abandoned --why 'worker session is gone'`
-  recovery command for an operator who has confirmed the session is gone
+  dispatch row id, names `--supersede`, and launches no worker
+- **AND** it also names the row-specific
+  `thegn dispatch set-status <id> abandoned --why '<reason>'` recovery command
+
+#### Scenario: An exited parked row does not block a re-run
+
+- **WHEN** the issue's only active row is `waiting_human` and its worker has an
+  exit stamp
+- **THEN** the new tracked run is admitted
+- **AND** the old row is abandoned in the same transaction with the note
+  `superseded by dispatch <new id>`
+
+#### Scenario: Supersede replaces a live row
+
+- **WHEN** `thegn agent run --track <issue> --supersede` names an issue whose
+  active row is live and not bound to a Lead lease
+- **THEN** the old row is abandoned with the same note and the new run starts
+- **AND** the old worker session is not stopped
 
 #### Scenario: A tracked publication refusal reports cleanup outcome
 
