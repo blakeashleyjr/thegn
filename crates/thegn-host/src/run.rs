@@ -466,6 +466,34 @@ pub(crate) fn paste_text_into_pane(
     pane.write_input_owned(crate::pane_writer::build_paste_bytes(text, bracketed))
 }
 
+/// The pane that receives forwarded keys and pastes: the corner/drawer PTY only
+/// while its zone owns focus (and it exists), otherwise the focused center pane.
+pub(crate) fn pty_target(
+    focus: &crate::focus::FocusState,
+    focused: u32,
+    drawer: Option<u32>,
+    corner: Option<u32>,
+) -> u32 {
+    if focus.corner() {
+        corner.unwrap_or(focused)
+    } else if focus.drawer() {
+        drawer.unwrap_or(focused)
+    } else {
+        focused
+    }
+}
+
+/// Sync-panes broadcast set: every center pane of the active tab when sync is on
+/// and no drawer is open (the rule typed input has always used); `None` means
+/// write only to the single target.
+pub(crate) fn sync_broadcast_ids(
+    sync_panes: bool,
+    drawer: Option<u32>,
+    center_ids: impl FnOnce() -> Vec<u32>,
+) -> Option<Vec<u32>> {
+    (sync_panes && drawer.is_none()).then(center_ids)
+}
+
 /// Kick the off-loop clipboard image-paste worker (THE-24) for the focused pane,
 /// honoring `[clipboard] image_paste`. The worker reads the clipboard image,
 /// size-gates it, drops it (local dir or streamed over the pane worktree's ssh
@@ -22870,6 +22898,7 @@ async fn event_loop<T: Terminal>(
                 if pending_paste_register {
                     pending_paste_register = false;
                     dirty = true;
+                    let paste_target = pty_target(&focus, focused, drawer, corner);
                     if let termwiz::input::KeyCode::Char(c) = k.key {
                         if c == thegn_core::registers::CLIPBOARD {
                             if !try_admit_clipboard_paste(&CLIPBOARD_PASTE_ADMITTED) {
@@ -22885,7 +22914,7 @@ async fn event_loop<T: Terminal>(
                             tokio::task::spawn_blocking(move || {
                                 let _admission = admission;
                                 let text = crate::clipboard::paste();
-                                if let Err(error) = tx.send((focused, text)) {
+                                if let Err(error) = tx.send((paste_target, text)) {
                                     tracing::debug!(%error, "register paste receiver is gone");
                                 }
                                 if let Err(error) = wake.wake() {
@@ -22897,7 +22926,7 @@ async fn event_loop<T: Terminal>(
                         let text = registers.get(c).map(str::to_string);
                         match text {
                             Some(t) if !t.is_empty() => {
-                                if let Some(p) = panes.table.get_mut(&focused) {
+                                if let Some(p) = panes.table.get_mut(&paste_target) {
                                     match paste_text_into_pane(p, &t) {
                                         Ok(()) => {}
                                         // Congestion-drop of a user-invoked paste
@@ -26957,11 +26986,7 @@ async fn event_loop<T: Terminal>(
                         dirty = true;
                         continue;
                     }
-                    let target_pane = if focus.corner() {
-                        corner.unwrap_or(focused)
-                    } else {
-                        drawer.unwrap_or(focused)
-                    };
+                    let target_pane = pty_target(&focus, focused, drawer, corner);
                     if let Some(p) = panes.table.get_mut(&target_pane) {
                         let app = p.emulator().application_cursor();
                         let ext = p.query_parser.extended_keys();
@@ -30509,11 +30534,11 @@ async fn event_loop<T: Terminal>(
                 let input_key = forced_which_key
                     .take()
                     .unwrap_or_else(|| crate::sequence::Key::modified(k.key, k.modifiers));
-                // The program running in the focused (or drawer) pane keys the
-                // per-program overlay + remap layers.
+                // The program running in the pane keys are routed to (see
+                // `pty_target`) keys the per-program overlay + remap layers.
                 let focused_program = panes
                     .table
-                    .get(&drawer.unwrap_or(focused))
+                    .get(&pty_target(&focus, focused, drawer, corner))
                     .map(|p| p.program().to_string())
                     .unwrap_or_default();
                 // Per-program host-action overlay intercepts before the mode
@@ -34394,18 +34419,12 @@ async fn event_loop<T: Terminal>(
                 }
                 // Route to the corner/drawer PTY only while it owns focus;
                 // otherwise the focused center pane gets the keys.
-                let pty_target = if focus.corner() {
-                    corner.unwrap_or(focused)
-                } else if focus.drawer() {
-                    drawer.unwrap_or(focused)
-                } else {
-                    focused
-                };
+                let key_target = pty_target(&focus, focused, drawer, corner);
                 // A pane offering a relaunch (resurrected with a remembered
                 // command, or a crashed husk) intercepts the next key: Enter
                 // runs the saved command, Esc dismisses, and any other key
                 // dismisses the overlay and is then delivered normally.
-                let relaunch_target = pty_target;
+                let relaunch_target = key_target;
                 if panes
                     .table
                     .get(&relaunch_target)
@@ -34462,7 +34481,7 @@ async fn event_loop<T: Terminal>(
                             .flatten()
                             .collect()
                     });
-                let target_pane = pty_target;
+                let target_pane = key_target;
                 let pane_modes = panes
                     .table
                     .get(&target_pane)
@@ -34510,11 +34529,12 @@ async fn event_loop<T: Terminal>(
                     // tab. The drawer is excluded (it's a transient overlay, not
                     // part of the tab layout); broadcasting only happens when
                     // typing into the center, not the drawer.
-                    if sync_panes && drawer.is_none() {
-                        let ids: Vec<u32> = session
+                    if let Some(ids) = sync_broadcast_ids(sync_panes, drawer, || {
+                        session
                             .active_tab()
                             .map(|t| t.center.pane_ids())
-                            .unwrap_or_default();
+                            .unwrap_or_default()
+                    }) {
                         for id in ids {
                             if let Some(p) = panes.table.get_mut(&id) {
                                 let _ = p.write_input(&batched); // best-effort: input write: the pane may be gone; a dropped paste is harmless
@@ -34683,14 +34703,43 @@ async fn event_loop<T: Terminal>(
                 // unambiguous "into the terminal" gesture and we only learn the
                 // focus zone, never the drop coordinates, so gating on
                 // `forwards_to_pane` would silently swallow drops onto chrome.
-                let target_pane = if focus.corner() {
-                    corner.unwrap_or(focused)
-                } else if focus.drawer() {
-                    drawer.unwrap_or(focused)
+                let target_pane = pty_target(&focus, focused, drawer, corner);
+                // Sync-panes broadcasts a paste exactly like typed input, but
+                // only when it targets the center pane (never drawer/corner).
+                let broadcast = if target_pane == focused {
+                    sync_broadcast_ids(sync_panes, drawer, || {
+                        session
+                            .active_tab()
+                            .map(|t| t.center.pane_ids())
+                            .unwrap_or_default()
+                    })
                 } else {
-                    focused
+                    None
                 };
-                if let Some(p) = panes.table.get_mut(&target_pane) {
+                if let Some(ids) = broadcast {
+                    // Each pane's bracketed-paste mode differs, so the bytes
+                    // are built per pane by `paste_text_into_pane`.
+                    let mut dropped = false;
+                    for id in ids {
+                        if let Some(p) = panes.table.get_mut(&id) {
+                            match paste_text_into_pane(p, &s) {
+                                Ok(()) => {}
+                                Err(crate::pane_writer::StdinSendError::Full) => dropped = true,
+                                Err(e) => {
+                                    tracing::debug!(target: "thegn::pane", pane = id, "terminal paste dropped (pane closing): {e}");
+                                }
+                            }
+                        }
+                    }
+                    if dropped {
+                        toasts.info(
+                            "pane isn't reading input — paste dropped",
+                            std::time::Instant::now(),
+                        );
+                        dirty = true;
+                    }
+                    keymap.reset();
+                } else if let Some(p) = panes.table.get_mut(&target_pane) {
                     // Honor bracketed paste when the app requested it, so
                     // editors don't auto-indent pasted blocks. The paste is
                     // queued as ONE chunk (embedded markers neutralized) and a
