@@ -815,16 +815,17 @@ impl FlyProvider {
             );
         }
         if let Some(ip) = self.ips.lock().unwrap().get(&cache_key).cloned()
+            && graphql::is_ipv4_literal(&ip)
             && record
                 .as_ref()
-                .is_some_and(|row| row.record.state == "ready")
+                .is_some_and(|row| row.record.state == "ready" && row.record.ip == ip)
         {
             return Ok(ip);
         }
         if let Some(rec) = record.as_ref().filter(|r| {
             r.record.provider == LEDGER_PROVIDER
                 && r.record.state == "ready"
-                && !r.record.ip.is_empty()
+                && graphql::is_ipv4_literal(&r.record.ip)
         }) {
             self.ips
                 .lock()
@@ -835,35 +836,37 @@ impl FlyProvider {
         let app = app_name(name);
         let ip = graphql::parse_app_ipv4(&self.graphql(&graphql::app_ips_query(&app)).await?)?
             .ok_or_else(|| anyhow!("fly: sandbox {name} has no dedicated IPv4 yet"))?;
-        let cache_note_name = name.to_owned();
-        let cache_ip = ip.clone();
-        let cache_key_for_write = key.clone();
-        let should_cache = record.is_some();
-        let snapshot = record;
-        if let Err(error) = off_runtime("resolve cache write", move || {
-            note_ledger_io(&cache_note_name, "resolve_cache_write");
-            let directory = registry::dir();
-            if let Some(expected) = snapshot {
+        // Without a scoped ledger row there is nothing to update, so skip the
+        // blocking worker and in-memory cache publication.
+        if let Some(expected) = record {
+            let cache_note_name = name.to_owned();
+            let cache_ip = ip.clone();
+            let cache_key_for_write = key.clone();
+            let cache_committed = match off_runtime("resolve cache write", move || {
+                note_ledger_io(&cache_note_name, "resolve_cache_write");
                 if expected.record.state != "ready" {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let mut replacement = expected.clone();
                 replacement.record.ip = cache_ip;
                 registry::compare_update_scoped_at(
-                    &directory,
+                    &registry::dir(),
                     &cache_key_for_write,
                     &expected,
                     &replacement,
-                )?;
+                )
+            })
+            .await
+            {
+                Ok(committed) => committed,
+                Err(error) => {
+                    tracing::debug!(target: "thegn::fly", %error, name, "registry cache write failed");
+                    false
+                }
+            };
+            if cache_committed {
+                self.ips.lock().unwrap().insert(cache_key, ip.clone());
             }
-            Ok(())
-        })
-        .await
-        {
-            tracing::debug!(target: "thegn::fly", %error, name, "registry cache write failed");
-        }
-        if should_cache {
-            self.ips.lock().unwrap().insert(cache_key, ip.clone());
         }
         Ok(ip)
     }
@@ -1037,11 +1040,27 @@ impl FlyProvider {
         want: &str,
     ) -> Result<()> {
         registry::checked_name(name)?;
+        let key = self.scoped_key(name).await?;
+        self.check_scoped_owner(&key, name, self.owner.as_deref())
+            .await?;
+        let read_key = key.clone();
+        let owned = off_runtime("lifecycle ownership read", move || {
+            registry::read_scoped_at(&registry::dir(), &read_key)
+        })
+        .await?;
+        let owned = owned.ok_or_else(|| {
+            anyhow!("fly: scoped ready ownership is required before {action} of {name}")
+        })?;
+        anyhow::ensure!(
+            owned.record.state == "ready",
+            "fly: scoped ready ownership is required before {action} of {name}"
+        );
         let app = app_name(name);
-        let m = self
-            .first_machine(&app)
-            .await?
-            .ok_or_else(|| anyhow!("fly: machine for {name} not found"))?;
+        let m = self.verify_app_identity(&app, key.controller()).await?;
+        anyhow::ensure!(
+            owned.record.instance_id == m.id,
+            "fly: scoped record for {name} does not match the live provider Machine"
+        );
         let base = self.spec.api_base()?;
         const BUDGET: std::time::Duration = std::time::Duration::from_secs(90);
         let start = std::time::Instant::now();
@@ -2089,6 +2108,12 @@ mod tests {
             provider.resolve_ip("unproven-cache").await.unwrap(),
             "203.0.113.18"
         );
+        let ops = ledger_io_ops("unproven-cache");
+        assert!(ops.contains(&"read_scoped"), "{ops:?}");
+        assert!(
+            !ops.contains(&"resolve_cache_write"),
+            "no snapshot to persist, but a cache write ran: {ops:?}"
+        );
         let key = provider.scoped_key("unproven-cache").await.unwrap();
         assert!(
             registry::read_scoped_at(&registry::dir(), &key)
@@ -2199,6 +2224,126 @@ mod tests {
         assert_eq!(
             registry::read_scoped_at(&registry::dir(), &next.key).unwrap(),
             Some(next)
+        );
+        assert_eq!(
+            provider.resolve_ip(&provider.spec.name).await.unwrap(),
+            "203.0.113.20"
+        );
+    }
+
+    #[tokio::test]
+    async fn ip_cache_entry_does_not_cross_a_replaced_ready_generation() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _server) = routed_fly_server(hits, |_, _, _| (404, "{}".into())).await;
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: "tg-fly-cache-generation".into(),
+            ..spec()
+        });
+        let original = registry::ScopedRecord::new(
+            provider.scoped_key(&provider.spec.name).await.unwrap(),
+            registry::VpsRecord {
+                name: provider.spec.name.clone(),
+                provider: LEDGER_PROVIDER.into(),
+                state: "ready".into(),
+                instance_id: "machine-old".into(),
+                ip: "203.0.113.19".into(),
+                created_at: 1,
+                intent_id: None,
+                owner: String::new(),
+                account: provider.account().unwrap(),
+                worktree: String::new(),
+            },
+        )
+        .unwrap();
+        registry::reserve_scoped_at(&registry::dir(), &original, 5).unwrap();
+        assert_eq!(
+            provider.resolve_ip(&provider.spec.name).await.unwrap(),
+            "203.0.113.19"
+        );
+        assert!(
+            provider
+                .ips
+                .lock()
+                .unwrap()
+                .contains_key(&serde_json::to_string(&original.key).unwrap())
+        );
+        let mut next = original.clone();
+        next.record.instance_id = "machine-new".into();
+        next.record.ip = "203.0.113.20".into();
+        assert!(
+            registry::compare_update_scoped_at(&registry::dir(), &original.key, &original, &next)
+                .unwrap()
+        );
+        assert_eq!(
+            provider.resolve_ip(&provider.spec.name).await.unwrap(),
+            "203.0.113.20"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_ip_ignores_malformed_cached_and_persisted_addresses() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _server) = routed_fly_server(hits, |method, path, _| {
+            if method == "POST" && path == "/" {
+                (
+                    200,
+                    r#"{"data":{"app":{"ipAddresses":{"nodes":[{"address":"203.0.113.30","type":"v4"}]}}}}"#.into(),
+                )
+            } else {
+                (404, "{}".into())
+            }
+        })
+        .await;
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: "tg-fly-malformed-ip".into(),
+            ..spec()
+        });
+        let row = registry::ScopedRecord::new(
+            provider.scoped_key(&provider.spec.name).await.unwrap(),
+            registry::VpsRecord {
+                name: provider.spec.name.clone(),
+                provider: LEDGER_PROVIDER.into(),
+                state: "ready".into(),
+                instance_id: "machine-1".into(),
+                ip: "evil.example".into(),
+                created_at: 1,
+                intent_id: None,
+                owner: String::new(),
+                account: provider.account().unwrap(),
+                worktree: String::new(),
+            },
+        )
+        .unwrap();
+        registry::reserve_scoped_at(&registry::dir(), &row, 5).unwrap();
+        assert_eq!(
+            provider.resolve_ip(&provider.spec.name).await.unwrap(),
+            "203.0.113.30"
+        );
+        let current = registry::read_scoped_at(&registry::dir(), &row.key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.record.ip, "203.0.113.30");
+
+        let mut next = current.clone();
+        next.record.ip = "192.0.2.50".into();
+        assert!(
+            registry::compare_update_scoped_at(&registry::dir(), &current.key, &current, &next)
+                .unwrap()
+        );
+        provider
+            .ips
+            .lock()
+            .unwrap()
+            .insert(serde_json::to_string(&next.key).unwrap(), "evil.example".into());
+        assert_eq!(
+            provider.resolve_ip(&provider.spec.name).await.unwrap(),
+            "192.0.2.50"
         );
     }
 
@@ -2753,6 +2898,134 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|hit| !hit.starts_with("POST ") && !hit.starts_with("DELETE "))
+        );
+    }
+
+    #[tokio::test]
+    async fn machine_actions_require_scoped_ready_ownership_and_matching_machine() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _server) = fake_fly_server(hits.clone()).await;
+        let missing = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: "tg-action-missing".into(),
+            ..spec()
+        });
+        let error = missing.stop("tg-action-missing").await.unwrap_err();
+        assert!(
+            error.to_string().contains("scoped ready ownership"),
+            "{error:#}"
+        );
+
+        let owner_a = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: "tg-action-owner".into(),
+            ..spec()
+        })
+        .with_owner("owner-a".into());
+        let row = registry::ScopedRecord::new(
+            owner_a.scoped_key("tg-action-owner").await.unwrap(),
+            registry::VpsRecord {
+                name: "tg-action-owner".into(),
+                provider: LEDGER_PROVIDER.into(),
+                state: "ready".into(),
+                instance_id: "machine-1".into(),
+                ip: "192.0.2.10".into(),
+                created_at: 1,
+                intent_id: None,
+                owner: "owner-a".into(),
+                account: owner_a.account().unwrap(),
+                worktree: String::new(),
+            },
+        )
+        .unwrap();
+        registry::reserve_scoped_at(&registry::dir(), &row, 5).unwrap();
+        let owner_b = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: "tg-action-owner".into(),
+            ..spec()
+        })
+        .with_owner("owner-b".into());
+        let error = owner_b.stop("tg-action-owner").await.unwrap_err();
+        assert!(
+            error.to_string().contains("different worktree"),
+            "{error:#}"
+        );
+
+        let mismatched = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: "tg-action-machine".into(),
+            ..spec()
+        })
+        .with_owner("owner-m".into());
+        let row = registry::ScopedRecord::new(
+            mismatched.scoped_key("tg-action-machine").await.unwrap(),
+            registry::VpsRecord {
+                name: "tg-action-machine".into(),
+                provider: LEDGER_PROVIDER.into(),
+                state: "ready".into(),
+                instance_id: "machine-other".into(),
+                ip: "192.0.2.10".into(),
+                created_at: 1,
+                intent_id: None,
+                owner: "owner-m".into(),
+                account: mismatched.account().unwrap(),
+                worktree: String::new(),
+            },
+        )
+        .unwrap();
+        registry::reserve_scoped_at(&registry::dir(), &row, 5).unwrap();
+        let error = mismatched.stop("tg-action-machine").await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("does not match the live provider Machine"),
+            "{error:#}"
+        );
+        assert!(mismatched.start("tg-action-machine").await.is_err());
+
+        let seen = hits.lock().unwrap();
+        assert!(
+            seen.iter().all(|hit| !hit.starts_with("POST ")),
+            "refused lifecycle actions must not POST: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn machine_action_refuses_an_unsafe_remote_machine_id_before_any_post() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _server) = routed_fly_server(hits.clone(), |method, path, _| {
+            if method == "GET" && path.ends_with("/machines") {
+                (
+                    200,
+                    r#"[{"id":"../../victim/machines/real","name":"tg-fly-1","state":"started","config":{"metadata":{"managed-by":"thegn","tg-host":"h1"}}}]"#.into(),
+                )
+            } else {
+                (404, "{}".into())
+            }
+        })
+        .await;
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: "tg-unsafe-machine".into(),
+            ..spec()
+        });
+        install_scoped_ready(&provider, "tg-unsafe-machine").await;
+        let error = provider.stop("tg-unsafe-machine").await.unwrap_err();
+        assert!(
+            error.to_string().contains("malformed machine"),
+            "{error:#}"
+        );
+        assert!(
+            hits.lock().unwrap().iter().all(|hit| !hit.starts_with("POST ")),
+            "{:?}",
+            hits.lock().unwrap()
         );
     }
 

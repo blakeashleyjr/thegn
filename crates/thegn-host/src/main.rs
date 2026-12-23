@@ -266,6 +266,7 @@ mod profile;
 mod provider_factory;
 mod provider_git;
 mod provider_identity_marker;
+mod provider_route;
 mod provider_workdir;
 mod provision_bg;
 mod provision_gate;
@@ -273,6 +274,8 @@ mod provision_overlap;
 mod provision_recover;
 mod pty_drain;
 mod push_notify;
+#[cfg(feature = "iroh")]
+mod qr;
 mod queries;
 mod quit_cancel;
 mod rasterize;
@@ -290,6 +293,7 @@ mod replay;
 mod replay_overlay;
 mod repo_index;
 mod repo_issues;
+mod resource_reader;
 mod review_handoff;
 mod review_rows;
 mod review_task_handoff;
@@ -1246,10 +1250,24 @@ struct CliProfileEnv<'a> {
     cli_profile: Option<&'a str>,
 }
 
+/// The `THEGN_PROFILE` value the pre-reroot config loads see. A blank
+/// `--profile` falls back to the environment, as `profile::resolve_selector`
+/// (and so the reroot itself) does; otherwise the startup secret/MCP config
+/// would load the default profile's overlay while the process runs another.
+fn cli_profile_value(
+    cli_profile: Option<&str>,
+    env: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    cli_profile
+        .filter(|profile| !profile.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(env)
+}
+
 impl thegn_core::config::EnvSource for CliProfileEnv<'_> {
     fn get(&self, key: &str) -> Option<String> {
         if key == "THEGN_PROFILE" {
-            self.cli_profile.map(str::to_owned).or_else(|| {
+            cli_profile_value(self.cli_profile, || {
                 <thegn_core::config::ProcessEnv as thegn_core::config::EnvSource>::get(
                     &thegn_core::config::ProcessEnv,
                     key,
@@ -1540,7 +1558,10 @@ fn open_startup_log_dir(
 fn redacted_error_chain(error: &anyhow::Error) -> String {
     error
         .chain()
-        .map(|cause| thegn_core::log_redact::redact_text(&cause.to_string()))
+        .map(|cause| {
+            let redacted = thegn_core::log_redact::redact_text(&cause.to_string());
+            thegn_core::terminal_text::display_text(&redacted).into_owned()
+        })
         .collect::<Vec<_>>()
         .join(": ")
 }
@@ -1783,6 +1804,56 @@ mod user_error_tests {
         assert!(chain.contains("outer startup context"));
         assert!(chain.contains("***redacted***"));
         assert!(!chain.contains("private-material"));
+    }
+
+    #[test]
+    fn startup_error_diagnostics_keep_hostile_causes_on_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs/thegn-stderr.log");
+        std::fs::create_dir(dir.path().join("logs")).unwrap();
+        let error = anyhow::anyhow!(
+            "listener refused\nstopped /run/user/1000/thegn/daemon.sock\u{1b}[2J\u{202e}"
+        )
+        .context("outer\nforged startup line");
+        let mut stderr = Vec::new();
+        super::report_startup_error(
+            &error,
+            &path,
+            super::StartupErrorPolicy {
+                record: true,
+                allow_chain_stderr: true,
+                stdio_bridge: false,
+            },
+            true,
+            &mut stderr,
+            || super::write_startup_error_log(&error, &path),
+        );
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert_eq!(stderr.lines().count(), 3, "{stderr:?}");
+        assert!(
+            !stderr
+                .chars()
+                .any(thegn_core::terminal_text::is_terminal_sensitive),
+            "{stderr:?}"
+        );
+        assert!(
+            !stderr.lines().any(|line| {
+                line.starts_with("stopped ") || line.starts_with("forged startup line")
+            }),
+            "{stderr:?}"
+        );
+        let logged = std::fs::read_to_string(&path).unwrap();
+        let body = logged
+            .strip_prefix("startup error:\n")
+            .expect("startup log prefix")
+            .trim_end_matches('\n');
+        assert_eq!(body.lines().count(), 1, "{logged:?}");
+        assert!(
+            !body
+                .chars()
+                .any(thegn_core::terminal_text::is_terminal_sensitive),
+            "{logged:?}"
+        );
     }
 
     #[test]
@@ -2317,7 +2388,7 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
         })
     )
     .then(|| {
-        thegn_core::config::Config::load_layered(
+        cmd::mcp::load_scope_config(
             &CliProfileEnv {
                 cli_profile: cli.profile.as_deref(),
             },
@@ -2730,7 +2801,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         }
     )
     .then(|| {
-        thegn_core::config::Config::load_layered(
+        cmd::mcp::load_scope_config(
             &thegn_core::config::ProcessEnv,
             &cli.overrides,
             cli.config.clone(),
@@ -2968,10 +3039,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Ci { action } => cmd::ci::run(&cfg, action),
         Command::Search(args) => cmd::search::run(&cfg, args),
         Command::Scrub(args) => cmd::scrub::run(&cfg, args),
-        Command::Theme { action } => {
-            let p = thegn_core::config::Config::path();
-            cmd::theme::run(&cfg, action, p)
-        }
+        Command::Theme { action } => cmd::theme::run(&cfg, action, config_path),
         Command::Share { action } => cmd::share::run(&cfg, action),
         Command::Forward { action } => cmd::forward::run(action),
         Command::Release { action } => cmd::release::run(action),
@@ -3335,6 +3403,32 @@ fn relay_mode_allowed_in(channel: thegn_core::channel::Channel) -> bool {
 /// and cap blocking work so occasional bursts cannot create dozens of threads.
 const CLIENT_RUNTIME_WORKER_THREADS: usize = 4;
 const CLIENT_RUNTIME_MAX_BLOCKING_THREADS: usize = 8;
+
+#[cfg(test)]
+mod cli_profile_env_tests {
+    use super::cli_profile_value;
+
+    #[test]
+    fn blank_cli_profile_falls_back_to_the_environment_like_the_reroot() {
+        let env = || Some("work".to_string());
+        assert_eq!(cli_profile_value(Some("  "), env).as_deref(), Some("work"));
+        assert_eq!(cli_profile_value(Some(""), env).as_deref(), Some("work"));
+        // The reroot resolves the same selector for these inputs.
+        assert_eq!(
+            thegn_core::profile::resolve_selector(Some("  "), Some("work"))
+                .unwrap()
+                .name,
+            "work"
+        );
+        assert_eq!(
+            cli_profile_value(Some("cli"), env).as_deref(),
+            Some("cli"),
+            "a nonblank --profile still wins"
+        );
+        assert_eq!(cli_profile_value(None, env).as_deref(), Some("work"));
+        assert_eq!(cli_profile_value(Some(" "), || None), None);
+    }
+}
 
 #[cfg(test)]
 mod runtime_sizing_tests {

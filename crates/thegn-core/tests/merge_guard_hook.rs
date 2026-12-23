@@ -395,3 +395,57 @@ fn a_user_hook_still_runs_when_we_own_the_slot() {
     // best-effort: test cleanup: scratch removal must never fail the test
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_user_hook_is_preserved_executable_and_still_delegates() {
+    // A hook slot linked to a repo-tracked script must be displaced as a
+    // regular executable copy: the tracked file and its mode stay untouched,
+    // and the guard's allow path still delegates to the preserved hook.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("userhook-symlink");
+    must(&dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("base.txt"), "base\n").unwrap();
+    must(&dir, &["add", "-A"]);
+    must(&dir, &["commit", "-q", "-m", "base"]);
+    must(&dir, &["checkout", "-q", "-b", "side"]);
+    std::fs::write(dir.join("side.txt"), "s\n").unwrap();
+    must(&dir, &["add", "-A"]);
+    must(&dir, &["commit", "-q", "-m", "side"]);
+    must(&dir, &["checkout", "-q", "main"]);
+
+    let hooks = dir.join(".git/hooks");
+    let tracked = dir.join("tracked-hook.sh");
+    let body = "#!/bin/sh\necho SYMLINK_USER_HOOK_SAYS_NO >&2\nexit 3\n";
+    std::fs::write(&tracked, body).unwrap();
+    std::fs::set_permissions(&tracked, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::os::unix::fs::symlink(&tracked, hooks.join(merge_guard::HOOK_NAME)).unwrap();
+
+    let plan = merge_guard::install(&hooks).unwrap();
+    assert_eq!(plan.placement, Placement::Hook);
+    assert_eq!(plan.action, InstallAction::Chained);
+    let chained = hooks.join(merge_guard::CHAINED_NAME);
+    assert!(!std::fs::symlink_metadata(&chained).unwrap().is_symlink());
+    assert_eq!(std::fs::read_to_string(&chained).unwrap(), body);
+    assert!(
+        std::fs::metadata(&chained).unwrap().permissions().mode() & 0o111 == 0o111,
+        "the preserved hook must be executable"
+    );
+    assert_eq!(std::fs::read_to_string(&tracked).unwrap(), body);
+    assert_eq!(
+        std::fs::metadata(&tracked).unwrap().permissions().mode() & 0o777,
+        0o644,
+        "the linked script's mode is untouched"
+    );
+
+    // Not sandboxed → allow path → delegate to the chained user hook.
+    let o = git(&dir, &["merge", "--no-ff", "side", "-m", "m"]);
+    assert!(!o.ok, "the chained user hook must still gate: {}", o.stderr);
+    assert!(
+        o.stderr.contains("SYMLINK_USER_HOOK_SAYS_NO"),
+        "stderr: {}",
+        o.stderr
+    );
+    // best-effort: test cleanup: scratch removal must never fail the test
+    let _ = std::fs::remove_dir_all(&dir);
+}

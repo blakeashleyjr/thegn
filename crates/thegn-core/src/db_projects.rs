@@ -70,6 +70,14 @@ impl ProjectStore for Db {
         Ok(())
     }
 
+    fn rename_project_by_name(&self, name: &str, new_name: &str) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE projects SET name=?2 WHERE name=?1",
+            params![name, new_name],
+        )?;
+        Ok(changed == 1)
+    }
+
     fn delete_project(&self, project_id: i64, force: bool) -> Result<ProjectDeleteOutcome> {
         // Count → unassign → delete must be atomic: a concurrent process (a CLI
         // `thegn` subcommand shares this DB file with the live compositor by
@@ -99,6 +107,41 @@ impl ProjectStore for Db {
         })
     }
 
+    fn delete_project_by_name(
+        &self,
+        name: &str,
+        force: bool,
+    ) -> Result<Option<ProjectDeleteOutcome>> {
+        self.transaction_immediate(|db| {
+            let found: Option<(i64, i64)> = db
+                .conn()
+                .query_row(
+                    "SELECT p.project_id,
+                            (SELECT COUNT(*) FROM workspaces w
+                              WHERE w.project_id = p.project_id)
+                       FROM projects p WHERE p.name=?1",
+                    params![name],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((project_id, members)) = found else {
+                return Ok(None);
+            };
+            if members > 0 && !force {
+                return Ok(Some(ProjectDeleteOutcome::RefusedNonEmpty(members)));
+            }
+            db.conn().execute(
+                "UPDATE workspaces SET project_id=NULL WHERE project_id=?1",
+                params![project_id],
+            )?;
+            db.conn().execute(
+                "DELETE FROM projects WHERE project_id=?1",
+                params![project_id],
+            )?;
+            Ok(Some(ProjectDeleteOutcome::Deleted))
+        })
+    }
+
     fn list_projects(&self) -> Result<Vec<ProjectRow>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&project_select("ORDER BY p.position, p.name"))?;
@@ -114,6 +157,17 @@ impl ProjectStore for Db {
             params![repo_path, project],
         )?;
         Ok(())
+    }
+
+    fn assign_workspace_project_by_name(&self, repo_path: &str, name: &str) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE workspaces
+                SET project_id=(SELECT project_id FROM projects WHERE name=?2)
+              WHERE repo_path=?1
+                AND EXISTS (SELECT 1 FROM projects WHERE name=?2)",
+            params![repo_path, name],
+        )?;
+        Ok(changed == 1)
     }
 
     fn project_of_workspace(&self, repo_path: &str) -> Result<Option<ProjectRow>> {
@@ -364,6 +418,63 @@ mod tests {
             db.zone_of_workspace("/repo").unwrap().unwrap().name,
             "clientA"
         );
+        assert!(db.project_of_workspace("/repo").unwrap().is_none());
+    }
+
+    #[test]
+    fn name_based_project_verbs_do_not_alias_a_recycled_project_id() {
+        let db = db();
+        add_ws(&db, "/repo");
+        let first = db.create_project("first", 1).unwrap();
+        db.delete_project(first, true).unwrap();
+        let replacement = db.create_project("replacement", 2).unwrap();
+        assert_eq!(
+            replacement, first,
+            "SQLite recycled the freed rowid (test precondition)"
+        );
+
+        assert!(
+            !db.assign_workspace_project_by_name("/repo", "first")
+                .unwrap()
+        );
+        assert!(db.project_of_workspace("/repo").unwrap().is_none());
+        assert!(
+            db.assign_workspace_project_by_name("/repo", "replacement")
+                .unwrap()
+        );
+        assert_eq!(
+            db.project_of_workspace("/repo").unwrap().unwrap().name,
+            "replacement"
+        );
+
+        assert!(!db.rename_project_by_name("first", "renamed").unwrap());
+        assert_eq!(
+            db.list_projects().unwrap()[0].name,
+            "replacement",
+            "a stale name must not rename the recycled id"
+        );
+        assert_eq!(db.delete_project_by_name("first", true).unwrap(), None);
+        assert_eq!(db.list_projects().unwrap().len(), 1);
+
+        assert!(db.rename_project_by_name("replacement", "renamed").unwrap());
+        assert_eq!(
+            db.project_of_workspace("/repo").unwrap().unwrap().name,
+            "renamed"
+        );
+        assert_eq!(
+            db.delete_project_by_name("renamed", false).unwrap(),
+            Some(ProjectDeleteOutcome::RefusedNonEmpty(1))
+        );
+        assert_eq!(db.list_projects().unwrap()[0].name, "renamed");
+        assert_eq!(
+            db.project_of_workspace("/repo").unwrap().unwrap().name,
+            "renamed"
+        );
+        assert_eq!(
+            db.delete_project_by_name("renamed", true).unwrap(),
+            Some(ProjectDeleteOutcome::Deleted)
+        );
+        assert!(db.list_projects().unwrap().is_empty());
         assert!(db.project_of_workspace("/repo").unwrap().is_none());
     }
 
