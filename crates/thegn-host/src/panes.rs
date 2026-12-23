@@ -214,6 +214,14 @@ fn note_daemon_fallback(kind: DaemonFallback, worktree: &str, error: &anyhow::Er
     }
 }
 
+pub(crate) fn note_daemon_spawn_fallback(worktree: &str, reason: &str) {
+    note_daemon_fallback(
+        DaemonFallback::Spawn,
+        worktree,
+        &anyhow::anyhow!("{reason}"),
+    );
+}
+
 fn materialize_fallback_cwd(
     worktree: &str,
     current: Option<std::path::PathBuf>,
@@ -1468,8 +1476,9 @@ impl Panes {
     ///
     /// The single spawn chokepoint for local panes: with `[daemon] enabled`
     /// the pane routes through the pane daemon (surviving UI exit); a daemon
-    /// route that can't even be *constructed* (no runtime handle) falls back
-    /// to the in-process PTY so the shell always works.
+    /// route that cannot be constructed or reached falls back to an
+    /// in-process PTY, synchronously or asynchronously via
+    /// `PaneEvent::DaemonOpenFailed`.
     pub(crate) fn spawn_argv_env(
         &mut self,
         argv: &[String],
@@ -1582,6 +1591,18 @@ impl Panes {
     ) -> Result<u32> {
         let id = self.next_id;
         self.next_id += 1;
+        self.spawn_in_process_as(id, argv, cwd, env, secret_env_file, center)
+    }
+
+    fn spawn_in_process_as(
+        &mut self,
+        id: u32,
+        argv: &[String],
+        cwd: Option<&std::path::Path>,
+        env: &[(String, String)],
+        secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
+        center: Rect,
+    ) -> Result<u32> {
         let pane = PtyPane::spawn_with_env_and_secret(
             id,
             argv,
@@ -1598,6 +1619,45 @@ impl Panes {
         self.mark_launch_start(id);
         self.maybe_record(id, center.rows.max(1) as u16, center.cols.max(1) as u16);
         Ok(id)
+    }
+
+    /// Replace a fresh daemon pane whose daemon was unreachable with an
+    /// in-process PTY under the same id. On spawn failure, the old pane remains.
+    pub(crate) fn respawn_in_process_after_daemon_failure(&mut self, id: u32) -> Result<String> {
+        let (rows, cols, spec) = {
+            let pane = self
+                .table
+                .get_mut(&id)
+                .ok_or_else(|| anyhow::anyhow!("pane {id} has no in-process fallback"))?;
+            let spec = pane
+                .take_in_process_fallback()
+                .ok_or_else(|| anyhow::anyhow!("pane {id} has no in-process fallback"))?;
+            let (rows, cols) = pane.size();
+            (rows, cols, spec)
+        };
+        let worktree = spec.worktree.clone();
+        let result = self.spawn_in_process_as(
+            id,
+            &spec.argv,
+            spec.cwd.as_deref(),
+            &spec.env,
+            spec.secret_env_file.clone(),
+            Rect {
+                x: 0,
+                y: 0,
+                cols: cols as usize,
+                rows: rows as usize,
+            },
+        );
+        match result {
+            Ok(_) => Ok(worktree),
+            Err(error) => {
+                if let Some(old) = self.table.get_mut(&id) {
+                    old.set_in_process_fallback(Some(spec));
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Spawn a pane owned by the pane daemon: a `Stream` pane whose source
@@ -1693,6 +1753,7 @@ impl Panes {
             env: env.to_vec(),
             cwd: cwd_s.clone(),
         };
+        let is_fresh = attach.is_none();
         let open = match attach {
             Some(session) => crate::pane::ExecOpen::Attach {
                 session,
@@ -1726,7 +1787,17 @@ impl Panes {
         });
         let id = self.next_id;
         self.next_id += 1;
-        let pane = PtyPane::spawn_stream_with_secret(
+        let fallback_spec = is_fresh.then(|| crate::pane::InProcessSpawn {
+            argv: argv.to_vec(),
+            cwd: cwd.map(std::path::Path::to_path_buf),
+            env: env.to_vec(),
+            secret_env_file: secret_env_file.clone(),
+            worktree: admission_root
+                .or(cwd)
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        });
+        let mut pane = PtyPane::spawn_stream_with_secret(
             id,
             source,
             "daemon".to_string(),
@@ -1744,6 +1815,7 @@ impl Panes {
             self.active_request_id,
             secret_env_file,
         );
+        pane.set_in_process_fallback(fallback_spec);
         self.table.insert(id, pane);
         self.spawn_times.insert(id, std::time::Instant::now());
         self.mark_launch_start(id);
@@ -2596,6 +2668,57 @@ mod tests {
     use super::*;
     use crate::layout;
     use crate::session::{GroupKind, Session, WorktreeGroup};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unreachable_daemon_fresh_open_respawns_in_process() {
+        let _state = crate::testenv::IsolatedState::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = tokio_mpsc::channel::<PaneEvent>(32);
+        let mut panes = Panes::new(tx);
+        let mut daemon_cfg = thegn_core::config::Config::default().daemon;
+        daemon_cfg.enabled = true;
+        panes.set_daemon_config(daemon_cfg);
+        panes.set_control_addr(Some(thegn_svc::control::client::ControlAddr::Unix(
+            tmp.path().join("missing.sock"),
+        )));
+        let center = Rect {
+            x: 0,
+            y: 0,
+            cols: 82,
+            rows: 26,
+        };
+        let id = panes
+            .spawn_argv_env_in(
+                &["/bin/sh".into()],
+                Some(tmp.path()),
+                Some(tmp.path()),
+                &[],
+                center,
+            )
+            .unwrap();
+        assert!(panes.table[&id].is_stream());
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let reason = match event {
+            PaneEvent::DaemonOpenFailed(event_id, reason) if event_id == id => reason,
+            other => panic!("expected daemon-open failure before any exit, got {other:?}"),
+        };
+        assert!(reason.contains("pane daemon unreachable"), "{reason}");
+
+        let worktree = panes
+            .respawn_in_process_after_daemon_failure(id)
+            .unwrap();
+        assert_eq!(worktree, tmp.path().to_string_lossy().into_owned());
+        assert!(panes.table.contains_key(&id));
+        assert!(!panes.table[&id].is_stream());
+        assert!(panes.table.get_mut(&id).unwrap().take_in_process_fallback().is_none());
+
+        let flags = std::array::from_fn(|_| std::sync::atomic::AtomicBool::new(false));
+        assert!(claim_daemon_fallback_notice(&flags, DaemonFallback::Spawn));
+        assert!(!claim_daemon_fallback_notice(&flags, DaemonFallback::Spawn));
+    }
 
     fn sandbox_spec(backend: thegn_core::sandbox::Backend) -> thegn_core::sandbox::SandboxSpec {
         thegn_core::sandbox::SandboxSpec {

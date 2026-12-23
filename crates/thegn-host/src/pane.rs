@@ -375,6 +375,18 @@ pub enum PaneEvent {
     /// solicited, exactly as it does for a resize repaint. The spawn grace can't
     /// cover this: the pane is old, only its connection is new.
     Reattached(u32),
+    /// A fresh daemon open could not reach or start the daemon before creating
+    /// a session. The loop can safely respawn this pane in-process.
+    DaemonOpenFailed(u32, String),
+}
+
+/// Inputs needed to replace a fresh daemon pane with an in-process PTY.
+pub(crate) struct InProcessSpawn {
+    pub argv: Vec<String>,
+    pub cwd: Option<std::path::PathBuf>,
+    pub env: Vec<(String, String)>,
+    pub secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
+    pub worktree: String,
 }
 
 /// What a stream pane restores when its warm reattach falls back to a fresh
@@ -446,6 +458,7 @@ pub struct PtyPane {
     /// Restore payload applied when this pane's warm reattach degrades to a
     /// fresh session (see [`PaneEvent::SessionFallback`]).
     fallback_restore: Option<FallbackRestore>,
+    in_process_fallback: Option<InProcessSpawn>,
     /// Predictive local-echo state — instant keystroke echo on a high-latency
     /// remote pane (the srtt gate auto-enables only on a slow link). See `predict`.
     predictor: crate::predict::Predictor,
@@ -771,6 +784,7 @@ impl PtyPane {
             _relay_lifetime: None,
             pid_cell: None,
             fallback_restore: None,
+            in_process_fallback: None,
             predictor: crate::predict::Predictor::new(),
             predict_clock: std::time::Instant::now(),
             record: None,
@@ -906,6 +920,7 @@ impl PtyPane {
             _relay_lifetime: Some(lifetime),
             pid_cell: Some(pid_cell),
             fallback_restore: None,
+            in_process_fallback: None,
             predictor: crate::predict::Predictor::new(),
             predict_clock: std::time::Instant::now(),
             record: None,
@@ -994,6 +1009,14 @@ impl PtyPane {
 
     pub(crate) fn is_stream(&self) -> bool {
         matches!(&self.io, PaneIo::Stream { .. })
+    }
+
+    pub(crate) fn set_in_process_fallback(&mut self, spec: Option<InProcessSpawn>) {
+        self.in_process_fallback = spec;
+    }
+
+    pub(crate) fn take_in_process_fallback(&mut self) -> Option<InProcessSpawn> {
+        self.in_process_fallback.take()
     }
 
     /// Mark the output that is about to arrive as *solicited* — a repaint the
@@ -1605,6 +1628,7 @@ impl PtyPane {
             _relay_lifetime: None,
             pid_cell: Some(Arc::new(std::sync::atomic::AtomicU32::new(0))),
             fallback_restore: None,
+            in_process_fallback: None,
             predictor: crate::predict::Predictor::new(),
             predict_clock: std::time::Instant::now(),
             record: None,
@@ -1956,6 +1980,17 @@ async fn relay_exec_owned(
             // Mark the provider unhealthy so `exec=auto` panes fall back to the
             // CLI during the cooldown; surface the failure + a non-zero exit.
             source.report_health(false);
+            if !is_attach
+                && e.downcast_ref::<crate::daemon::client::DaemonUnreachable>()
+                    .is_some()
+            {
+                // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                let _ = tx
+                    .send(PaneEvent::DaemonOpenFailed(id, format!("{e:#}")))
+                    .await;
+                wake();
+                return;
+            }
             // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
             let _ = tx
                 .send(PaneEvent::Output(
@@ -2454,6 +2489,7 @@ pub fn drain_until_exit(
         match rx.try_recv() {
             Ok(PaneEvent::Output(_, b)) => pane.feed(&b),
             Ok(PaneEvent::Exit(..)) => return true,
+            Ok(PaneEvent::DaemonOpenFailed(..)) => return true,
             Ok(PaneEvent::Reattached(_)) => pane.mark_output_solicited(),
             Ok(PaneEvent::SessionFallback(_)) => {}
             Err(TryRecvError::Disconnected) => return false,
@@ -4401,6 +4437,127 @@ mod tests {
             ["fresh-sid-2".to_string()],
             "close must kill the reopened session"
         );
+    }
+
+    struct OpenFailureSource {
+        daemon_unreachable: bool,
+    }
+
+    impl crate::pane_source::ExecSource for OpenFailureSource {
+        fn open<'a>(
+            &'a self,
+            _spec: &'a thegn_svc::provider::ExecSpec,
+        ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            Box::pin(async move {
+                let error = anyhow::anyhow!("boom");
+                if self.daemon_unreachable {
+                    Err(error.context(crate::daemon::client::DaemonUnreachable))
+                } else {
+                    Err(error)
+                }
+            })
+        }
+
+        fn attach<'a>(
+            &'a self,
+            _session: &'a str,
+            _cols: u16,
+            _rows: u16,
+        ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            Box::pin(async { Err(anyhow::anyhow!("boom")) })
+        }
+
+        fn session_absent<'a>(
+            &'a self,
+            _session: &'a str,
+        ) -> futures::future::BoxFuture<'a, Result<bool>> {
+            Box::pin(async { Ok(true) })
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_open_failure_without_marker_still_exits() {
+        let source = Arc::new(OpenFailureSource {
+            daemon_unreachable: false,
+        });
+        let (events, mut rx) = tokio_mpsc::channel(8);
+        let (_controls, ctrl_rx) = tokio_mpsc::channel(8);
+        relay_exec(
+            9,
+            source,
+            "test".into(),
+            "local".into(),
+            ExecOpen::Open(sh_spec()),
+            events,
+            None,
+            ctrl_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        )
+        .await;
+        assert!(matches!(rx.recv().await, Some(PaneEvent::Output(9, _))));
+        assert!(matches!(rx.recv().await, Some(PaneEvent::Exit(9, Some(1)))));
+    }
+
+    #[tokio::test]
+    async fn relay_open_failure_with_marker_emits_daemon_open_failed() {
+        let source = Arc::new(OpenFailureSource {
+            daemon_unreachable: true,
+        });
+        let (events, mut rx) = tokio_mpsc::channel(8);
+        let (_controls, ctrl_rx) = tokio_mpsc::channel(8);
+        relay_exec(
+            9,
+            source,
+            "test".into(),
+            "local".into(),
+            ExecOpen::Open(sh_spec()),
+            events,
+            None,
+            ctrl_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        )
+        .await;
+        assert!(matches!(
+            rx.recv().await,
+            Some(PaneEvent::DaemonOpenFailed(9, reason))
+                if reason.contains("pane daemon unreachable")
+        ));
+        assert!(rx.try_recv().is_err(), "no Exit follows the typed event");
+    }
+
+    #[tokio::test]
+    async fn attach_fallback_open_never_emits_daemon_open_failed() {
+        let source = Arc::new(OpenFailureSource {
+            daemon_unreachable: true,
+        });
+        let (events, mut rx) = tokio_mpsc::channel(8);
+        let (_controls, ctrl_rx) = tokio_mpsc::channel(8);
+        relay_exec(
+            9,
+            source,
+            "test".into(),
+            "local".into(),
+            ExecOpen::Attach {
+                session: "gone".into(),
+                cols: 80,
+                rows: 24,
+                fallback: ExecFallback::Prepared(sh_spec()),
+            },
+            events,
+            None,
+            ctrl_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        )
+        .await;
+        assert!(matches!(rx.recv().await, Some(PaneEvent::Output(9, _))));
+        assert!(matches!(rx.recv().await, Some(PaneEvent::Exit(9, Some(1)))));
+        assert!(rx.try_recv().is_err());
     }
 
     /// Relay source with scripted `open` outcomes (in order), an always-absent
