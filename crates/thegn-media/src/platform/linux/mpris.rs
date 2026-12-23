@@ -43,6 +43,24 @@ fn first_playlist_failure(seen: &std::sync::Mutex<HashSet<String>>, bus: &str) -
     set.insert(bus.to_string())
 }
 
+/// Playlists is an optional capability: a failed probe hides the playlist
+/// affordance but must not fail the whole snapshot.
+fn playlists_capability(
+    probe: Result<bool, MediaError>,
+    warned: &std::sync::Mutex<HashSet<String>>,
+    bus: &str,
+) -> bool {
+    match probe {
+        Ok(available) => available,
+        Err(error) => {
+            if first_playlist_failure(warned, bus) {
+                tracing::debug!(target: "thegn::media", bus = %bus, %error, "MPRIS playlist capability probe failed");
+            }
+            false
+        }
+    }
+}
+
 trait PlaylistTransport: Sync {
     fn get_playlists<'a>(
         &'a self,
@@ -228,8 +246,7 @@ impl MprisZbus {
             .map_err(|e| MediaError::Backend(e.to_string()))?;
         match proxy.get(iface, "PlaylistCount").await {
             Ok(count) => Ok(u32::try_from(count).is_ok()),
-            Err(error) if is_missing_tracklist_error(&error) => Ok(false),
-            Err(error) => Err(MediaError::Backend(error.to_string())),
+            Err(error) => playlists_probe_error(error),
         }
     }
 
@@ -550,15 +567,7 @@ impl MediaBackend for MprisZbus {
                     None
                 }
             };
-            let playlists = match playlists {
-                Ok(available) => available,
-                Err(error) => {
-                    if first_playlist_failure(&self.playlist_warned, &bus) {
-                        tracing::debug!(target: "thegn::media", bus = %bus, %error, "MPRIS playlist capability probe failed");
-                    }
-                    return Err(error);
-                }
-            };
+            let playlists = playlists_capability(playlists, &self.playlist_warned, &bus);
             let introspection = match introspection {
                 Ok(xml) => Some(xml),
                 Err(error) => {
@@ -1282,6 +1291,21 @@ fn is_missing_tracklist_error(error: &zbus::fdo::Error) -> bool {
     }
 }
 
+/// The Playlists interface is optional. GDBus answers `Properties.Get` on an
+/// unregistered interface with `InvalidArgs`, other stacks with
+/// `UnknownInterface`/`UnknownProperty`; all three mean "not implemented".
+fn is_missing_playlists_error(error: &zbus::fdo::Error) -> bool {
+    is_missing_tracklist_error(error) || is_missing_property_error(error)
+}
+
+fn playlists_probe_error(error: zbus::fdo::Error) -> Result<bool, MediaError> {
+    if is_missing_playlists_error(&error) {
+        Ok(false)
+    } else {
+        Err(MediaError::Backend(error.to_string()))
+    }
+}
+
 fn map_tracklist_error(error: zbus::fdo::Error) -> MediaError {
     if is_missing_tracklist_error(&error) {
         MediaError::Unsupported("TrackList interface is unavailable".into())
@@ -1750,6 +1774,39 @@ mod tests {
             "org.mpris.MediaPlayer2.other"
         ));
         assert!(!first_playlist_failure(&seen, "org.mpris.MediaPlayer2.mpd"));
+    }
+
+    #[test]
+    fn playlists_probe_treats_invalid_args_as_missing() {
+        for error in [
+            zbus::fdo::Error::InvalidArgs("No such interface".into()),
+            zbus::fdo::Error::UnknownInterface("x".into()),
+            zbus::fdo::Error::UnknownProperty("x".into()),
+        ] {
+            assert_eq!(playlists_probe_error(error), Ok(false));
+        }
+    }
+
+    #[test]
+    fn playlists_probe_keeps_other_errors() {
+        assert!(matches!(
+            playlists_probe_error(zbus::fdo::Error::AccessDenied("denied".into())),
+            Err(MediaError::Backend(_))
+        ));
+    }
+
+    #[test]
+    fn playlists_probe_failure_degrades_to_false() {
+        let seen = std::sync::Mutex::new(HashSet::new());
+        let bus = "org.mpris.MediaPlayer2.firefox";
+
+        for _ in 0..2 {
+            let probe = Err(MediaError::Backend("boom".into()));
+            assert!(!playlists_capability(probe, &seen, bus));
+            assert!(seen.lock().unwrap().contains(bus));
+        }
+        assert!(playlists_capability(Ok(true), &seen, bus));
+        assert!(!playlists_capability(Ok(false), &seen, bus));
     }
 
     #[test]
