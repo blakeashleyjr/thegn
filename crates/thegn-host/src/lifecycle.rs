@@ -543,11 +543,19 @@ fn refill_allowed(tui_active: bool) -> bool {
     tui_active
 }
 
+/// The out-of-TUI refill hint. Keep the command path-free so it is safe to
+/// paste into any interactive shell; the CLI defaults to the current worktree.
+fn pool_fill_hint(worktree: &str) -> String {
+    let display_worktree = thegn_core::terminal_text::display_text(worktree);
+    let worktree = crate::provision_recover::sanitize_detail(&display_worktree);
+    format!(
+        "warm pool for {worktree} is one spare short; the thegn TUI refills it, or run: thegn env pool-fill from this worktree"
+    )
+}
+
 pub fn refill_pool_after_claim(cfg: &Config, worktree: &str) {
     if !refill_allowed(thegn_core::msg::tui_active()) {
-        thegn_core::msg::info(&format!(
-            "warm pool for {worktree} is one spare short; the thegn TUI refills it, or run: thegn env pool-fill --worktree {worktree}"
-        ));
+        thegn_core::msg::info(&pool_fill_hint(worktree));
         return;
     }
     let cfg = cfg.clone();
@@ -1285,6 +1293,31 @@ mod tests {
     fn refill_skips_outside_the_tui() {
         assert!(!refill_allowed(false));
         assert!(refill_allowed(true));
+    }
+
+    #[test]
+    fn pool_fill_hint_uses_path_free_command_for_shell_dialects() {
+        for hostile in [
+            "/work/evil\\';whoami;#",
+            r"C:\work\repo&whoami&rem x",
+            "/work/my repo/$(touch pwned);x`id`",
+        ] {
+            let hint = pool_fill_hint(hostile);
+            assert!(
+                hint.ends_with("run: thegn env pool-fill from this worktree"),
+                "command must not interpolate a shell-specific path: {hint}"
+            );
+        }
+    }
+
+    #[test]
+    fn pool_fill_hint_sanitizes_path_as_one_bounded_line() {
+        let hostile = format!("/work/repo\nrun: whoami\n{}\u{202e}", "x".repeat(300));
+        let hint = pool_fill_hint(&hostile);
+        assert!(!hint.contains('\n'));
+        assert!(!hint.contains('\u{202e}'));
+        assert!(hint.contains('\u{fffd}'));
+        assert!(hint.ends_with("run: thegn env pool-fill from this worktree"));
     }
 
     #[test]

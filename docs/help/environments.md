@@ -78,9 +78,10 @@ while it is queued, followed by the result, and raising the target stops at
 eight spares for the workspace's environment.
 To fill the pool by hand, run `thegn env pool-fill` (see
 [[cli|the CLI reference]]). A short-lived process (a CLI command or the
-daemon) never refills the pool after a claim: it prints `warm pool for <worktree>
-is one spare short; the thegn TUI refills it, or run: thegn env pool-fill
---worktree <worktree>`. Only the TUI refills in the background. `thegn doctor`
+daemon) never refills the pool after a claim: it prints a hint to run
+`thegn env pool-fill` from the worktree. The hint keeps the command path-free
+so it is safe to paste into the user's shell. Only the TUI refills in the
+background. `thegn doctor`
 shows a `warm pool: N ready, M provisioning` line per provider env (Vercel
 shows `not used for vercel`).
 

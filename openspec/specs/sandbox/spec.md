@@ -4019,7 +4019,9 @@ When eager worktree provisioning fails, thegn SHALL keep a visible failure on
 the tab's splash and make every unfinished step terminal. The failed splash
 MUST NOT continue to own the tab, so shell output can retire it and a focused
 retry can seed a fresh provisioning splash. Error details shown in the splash
-SHALL be sanitized and bounded.
+SHALL be sanitized and bounded before publication. Materialize phase failures
+and final spec-resolution failures SHALL apply the same display sanitization
+and length bound.
 
 #### Scenario: Host connection fails before queued setup steps run
 
@@ -4027,6 +4029,26 @@ SHALL be sanitized and bounded.
   remain pending
 - **THEN** the failure remains visible, skipped steps are marked failed, the
   splash no longer owns the tab, and a focused retry can seed new progress
+
+#### Scenario: Hostile phase and spec errors reach the loading splash
+
+- **WHEN** a materialize phase or final spec failure contains control,
+  formatting, newline, or very long input
+- **THEN** the splash receives a single-line sanitized detail bounded in length
+
+### Requirement: Warm-pool refill hints are safe to paste in the user's shell
+
+When a short-lived process cannot refill a claimed warm-pool spare, its hint
+SHALL display the worktree as one bounded terminal-safe line and SHALL give a
+path-free `thegn env pool-fill` command to run from that worktree. The hint
+MUST NOT interpolate a worktree path into a shell command.
+
+#### Scenario: Worktree names contain shell or terminal syntax
+
+- **WHEN** a worktree path contains quotes, shell metacharacters, line breaks,
+  control characters, or terminal formatting characters
+- **THEN** the hint displays a bounded sanitized path and retains a path-free
+  pool-fill command
 
 ### Requirement: Warm-pool claims publish only after setup succeeds
 
