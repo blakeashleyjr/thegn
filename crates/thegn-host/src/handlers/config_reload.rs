@@ -331,7 +331,15 @@ fn weather(ctx: &mut ReloadCtx<'_>, out: &mut ReloadOutcome) {
             ctx.model.weather = None;
         }
         // An open calendar popup shows the same reading against the new
-        // thresholds.
+        // thresholds: its `[weather]` knobs were snapshotted at open, so
+        // refresh them before the retick refits the popup to them.
+        if let Some(crate::detail::DetailContent::Calendar(c)) =
+            ctx.bar_detail.as_mut().map(|ov| &mut ov.content)
+        {
+            let wx = crate::calendar_docs::WxUiCfg::from_config(new);
+            out.dirty |= c.st.wx != wx;
+            c.st.wx = wx;
+        }
         out.dirty |= crate::detail::retick_open(ctx.bar_detail, ctx.model.weather.as_ref());
     }
     ctx.model.weather_cfg = new.clone();
@@ -745,6 +753,79 @@ mod tests {
         assert!(
             fx.model.weather.is_none(),
             "a disabled weather widget must not keep showing the last reading"
+        );
+    }
+
+    /// Regression: the open calendar popup snapshots the `[weather]` knobs at
+    /// open; a reload refreshed the reading but kept the old thresholds and
+    /// forecast settings until the popup was reopened.
+    #[test]
+    fn weather_reload_refreshes_an_open_calendar_popups_thresholds() {
+        let old = cfg("[weather]\nenabled = true\nlocation = \"Oslo\"\n");
+        let new = cfg(
+            "[weather]\nenabled = true\nlocation = \"Oslo\"\nstale_after_secs = 600\nhard_expiry_secs = 1200\nshow_forecast = false\n",
+        );
+        let mut fx = Fixture::new(&old);
+        // One hour old: fresh and within the old hard expiry (86400s), so the
+        // popup draws the weather block, but past the new hard expiry (1200s).
+        let mut reading = snapshot();
+        reading.fetched_at = chrono::Utc::now().timestamp() - 3600;
+        reading.forecast = vec![thegn_core::weather::ForecastDay {
+            date: chrono::Utc::now().date_naive() + chrono::Duration::days(1),
+            hi: 9.0,
+            lo: 2.0,
+            sky: Sky::Clear,
+        }];
+        fx.model.weather = Some(reading);
+        let hist = crate::telemetry::TelemetryHistory::default();
+        let screen = crate::compositor::Rect::full(120, 40);
+        let status = crate::detail::StatusCtx::new_for_test_on(&hist, screen);
+        fx.bar_detail = crate::detail::open_detail_for(
+            &crate::chrome::BarItemId::Widget("date".into()),
+            crate::compositor::Rect {
+                x: 100,
+                y: 0,
+                cols: 8,
+                rows: 1,
+            },
+            &fx.model,
+            &status,
+        );
+        let wx_of = |fx: &Fixture| match fx.bar_detail.as_ref().map(|ov| &ov.content) {
+            Some(crate::detail::DetailContent::Calendar(c)) => c.st.wx,
+            _ => panic!("calendar popup is open"),
+        };
+        let has_weather = |fx: &Fixture| match fx.bar_detail.as_ref().map(|ov| &ov.content) {
+            Some(crate::detail::DetailContent::Calendar(c)) => {
+                crate::detail::calendar::render::sections_of(&c.st)
+                    .into_iter()
+                    .any(|s| {
+                        matches!(
+                            s,
+                            crate::sections::Section::Heading { label, .. }
+                                if label.starts_with("WEATHER")
+                        )
+                    })
+            }
+            _ => panic!("calendar popup is open"),
+        };
+        assert_eq!(
+            wx_of(&fx),
+            crate::calendar_docs::WxUiCfg::from_config(&old.weather)
+        );
+        assert!(has_weather(&fx), "the reading renders a weather block");
+
+        let out = fx.reload(&old, &new);
+
+        assert!(out.dirty);
+        assert_eq!(
+            wx_of(&fx),
+            crate::calendar_docs::WxUiCfg::from_config(&new.weather),
+            "the open popup judges the reading by the reloaded thresholds"
+        );
+        assert!(
+            !has_weather(&fx),
+            "the reading past the reloaded hard expiry disappears"
         );
     }
 

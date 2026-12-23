@@ -179,6 +179,13 @@ rather than writing an empty file.
 - **WHEN** `[replay] enabled` is false and the user invokes the export action
 - **THEN** no file is written and the message names the `[replay]` setting
 
+#### Scenario: Replay enabled but the pane has no live recording
+
+- **WHEN** `[replay] enabled` is true and the user invokes the export action on a
+  pane with no live pane (for example a crashed sole pane awaiting respawn)
+- **THEN** no file is written and the message says there is no live pane to
+  export rather than claiming replay is disabled
+
 #### Scenario: The export replays faithfully with complete history
 
 - **WHEN** an exported cast with no evicted or truncated history is fed to an
