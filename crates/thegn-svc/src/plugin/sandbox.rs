@@ -337,6 +337,11 @@ fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
+struct HiddenRoot {
+    path: PathBuf,
+    config_exemption: bool,
+}
+
 /// The paths to bind for `given`: its canonical target and, when it differs
 /// and lies under one of the sandbox's tmpfs mounts (`tmpfs_roots`), the path
 /// as configured, so a symlinked `$HOME` or profile path still resolves
@@ -356,7 +361,8 @@ fn bind_paths(given: &Path, canonical: PathBuf, tmpfs_roots: &[PathBuf]) -> Vec<
 /// Build the bwrap mount plan for one plugin. `own` are the plugin's own
 /// paths (its directory or cwd and its program), bound read-only; `state_dir`
 /// is its private writable directory; `chdir` is where it starts. Every
-/// policy check runs on canonical paths.
+/// candidate bind destination is checked against the canonical and configured
+/// spellings of hidden paths.
 pub fn mount_plan(
     host: &SandboxHost,
     needs: &SandboxNeeds,
@@ -364,21 +370,23 @@ pub fn mount_plan(
     state_dir: &Path,
     chdir: &Path,
 ) -> Result<LeadMountPlan, String> {
-    mount_plan_with_plugin_dir(host, needs, own, state_dir, chdir, None)
+    mount_plan_with_plugin_dir(host, needs, own, &[], state_dir, chdir, None)
 }
 
 fn mount_plan_with_plugin_dir(
     host: &SandboxHost,
     needs: &SandboxNeeds,
     own: &[PathBuf],
+    checked_own: &[PathBuf],
     state_dir: &Path,
     chdir: &Path,
     plugin_dir: Option<&Path>,
 ) -> Result<LeadMountPlan, String> {
-    mount_plan_with_plugin_dir_and_config(
+    mount_plan_with_plugin_dir_and_config_and_checks(
         host,
         needs,
         own,
+        checked_own,
         state_dir,
         chdir,
         plugin_dir,
@@ -386,10 +394,34 @@ fn mount_plan_with_plugin_dir(
     )
 }
 
+#[cfg(test)]
 fn mount_plan_with_plugin_dir_and_config(
     host: &SandboxHost,
     needs: &SandboxNeeds,
     own: &[PathBuf],
+    state_dir: &Path,
+    chdir: &Path,
+    plugin_dir: Option<&Path>,
+    configured_config_dir: &Path,
+) -> Result<LeadMountPlan, String> {
+    mount_plan_with_plugin_dir_and_config_and_checks(
+        host,
+        needs,
+        own,
+        &[],
+        state_dir,
+        chdir,
+        plugin_dir,
+        configured_config_dir,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mount_plan_with_plugin_dir_and_config_and_checks(
+    host: &SandboxHost,
+    needs: &SandboxNeeds,
+    own: &[PathBuf],
+    checked_own: &[PathBuf],
     state_dir: &Path,
     chdir: &Path,
     plugin_dir: Option<&Path>,
@@ -409,7 +441,22 @@ fn mount_plan_with_plugin_dir_and_config(
     let masked_files: Vec<PathBuf> = host
         .masked_files
         .iter()
-        .filter_map(|p| existing_parent_path(p))
+        .flat_map(|configured| {
+            let mut spellings = Vec::new();
+            if configured.is_absolute() {
+                spellings.push(configured.clone());
+            }
+            if let Some(entry) = protected_entry_path(configured) {
+                spellings.push(entry);
+            }
+            if let Some(resolved) = existing_parent_path(configured) {
+                spellings.push(resolved);
+            }
+            if let Some(target) = existing(configured) {
+                spellings.push(target);
+            }
+            spellings
+        })
         .collect();
     let mut tmpfs_roots = vec![PathBuf::from("/tmp"), host.home.clone(), home.clone()];
     tmpfs_roots.extend(host.control.iter().chain(&host.private).cloned());
@@ -434,26 +481,94 @@ fn mount_plan_with_plugin_dir_and_config(
                 .as_ref()
                 .is_some_and(|root| dir.parent() == Some(root.as_path()))
         });
+    let is_config_root = |configured: &Path| -> bool {
+        let Some(config) = config_dir.as_ref() else {
+            return false;
+        };
+        configured == configured_config_dir
+            || existing(configured).as_ref() == Some(config)
+            || protected_entry_path(configured).as_ref() == Some(config)
+    };
+    let mut hidden_roots: Vec<HiddenRoot> = Vec::new();
+    for path in &control {
+        hidden_roots.push(HiddenRoot {
+            path: path.clone(),
+            config_exemption: false,
+        });
+    }
+    for path in &private {
+        hidden_roots.push(HiddenRoot {
+            path: path.clone(),
+            config_exemption: config_dir.as_ref().is_some_and(|config| path == config),
+        });
+    }
+    for configured in host.control.iter().filter(|path| path.is_absolute()) {
+        let mut spellings = vec![configured.clone()];
+        if let Some(entry) = protected_entry_path(configured) {
+            spellings.push(entry);
+        }
+        if let Some(target) = existing(configured) {
+            spellings.push(target);
+        }
+        for path in spellings {
+            hidden_roots.push(HiddenRoot {
+                path,
+                config_exemption: false,
+            });
+        }
+    }
+    for configured in host.private.iter().filter(|path| path.is_absolute()) {
+        let config_exemption = is_config_root(configured);
+        let mut spellings = vec![configured.clone()];
+        if let Some(entry) = protected_entry_path(configured) {
+            spellings.push(entry);
+        }
+        if let Some(target) = existing(configured) {
+            spellings.push(target);
+        }
+        for path in spellings {
+            hidden_roots.push(HiddenRoot {
+                path,
+                config_exemption,
+            });
+        }
+    }
 
-    let mut readable: Vec<PathBuf> = Vec::new();
-    for given in own {
+    let checked_destinations = |given: &Path| -> Result<Vec<PathBuf>, String> {
         let Some(path) = existing(given) else {
             return Err(format!("plugin path {} does not exist", given.display()));
         };
-        let hidden = control
+        let destinations = bind_paths(given, path, &tmpfs_roots);
+        let inside_plugin_dir = |dest: &Path| -> bool {
+            plugin_dir.as_ref().is_some_and(|dir| {
+                existing(dest).is_some_and(|target| target.starts_with(dir))
+            })
+        };
+        let hidden = hidden_roots
             .iter()
-            .find(|c| overlaps(&path, c))
-            .or_else(|| {
-                private.iter().find(|c| {
-                    overlaps(&path, c)
-                        && !(Some(*c) == config_dir.as_ref()
-                            && plugin_dir
-                                .as_ref()
-                                .is_some_and(|dir| path.starts_with(dir)))
+            .find(|root| {
+                destinations.iter().any(|dest| {
+                    overlaps(dest, &root.path)
+                        && !(root.config_exemption && inside_plugin_dir(dest))
                 })
             })
-            .or_else(|| masked_files.iter().find(|m| overlaps(&path, m)))
-            .or_else(|| home.starts_with(&path).then_some(&home));
+            .map(|root| root.path.as_path())
+            .or_else(|| {
+                masked_files
+                    .iter()
+                    .find(|masked| {
+                        destinations
+                            .iter()
+                            .any(|dest| overlaps(dest, masked))
+                    })
+                    .map(PathBuf::as_path)
+            })
+            .or_else(|| {
+                destinations
+                    .iter()
+                    .any(|dest| home.starts_with(dest))
+                    .then_some(home.as_path())
+            });
         if let Some(hidden) = hidden {
             return Err(format!(
                 "plugin path {} would expose {}, which the plugin sandbox hides",
@@ -461,7 +576,14 @@ fn mount_plan_with_plugin_dir_and_config(
                 hidden.display()
             ));
         }
-        readable.extend(bind_paths(given, path, &tmpfs_roots));
+        Ok(destinations)
+    };
+    let mut readable: Vec<PathBuf> = Vec::new();
+    for given in own {
+        readable.extend(checked_destinations(given)?);
+    }
+    for given in checked_own {
+        checked_destinations(given)?;
     }
     let Some(state) = existing(state_dir) else {
         return Err(format!(
@@ -477,30 +599,17 @@ fn mount_plan_with_plugin_dir_and_config(
                 grant.path.display()
             ));
         };
-        // The protected dirs as configured, too: one that does not exist yet
-        // (or whose configured path is a symlink) has no canonical form to
-        // compare, yet a writable grant over its parent could create or
-        // replace it on the host.
-        let mut protected: Vec<PathBuf> = control.iter().chain(&private).cloned().collect();
-        for configured in host.control.iter().chain(&host.private) {
-            if configured.is_absolute() {
-                // Keep both the configured spelling and resolved directory
-                // entry. The full canonical target is covered by `control` / `private`
-                // when it exists; the entry path also protects a symlink leaf.
-                protected.push(configured.clone());
-                if let Some(entry) = protected_entry_path(configured) {
-                    protected.push(entry);
-                }
-                if let Some(target) = existing(configured) {
-                    protected.push(target);
-                }
-            }
-        }
-        let hidden = protected
+        let hidden = hidden_roots
             .iter()
-            .find(|c| overlaps(&path, c) || overlaps(&grant.path, c))
-            .or_else(|| home.starts_with(&path).then_some(&home))
-            .or_else(|| masked_files.iter().find(|m| overlaps(&path, m)));
+            .find(|root| overlaps(&path, &root.path) || overlaps(&grant.path, &root.path))
+            .map(|root| root.path.as_path())
+            .or_else(|| home.starts_with(&path).then_some(home.as_path()))
+            .or_else(|| {
+                masked_files
+                    .iter()
+                    .find(|masked| overlaps(&path, masked) || overlaps(&grant.path, masked))
+                    .map(PathBuf::as_path)
+            });
         if let Some(hidden) = hidden {
             return Err(format!(
                 "capability fs: path {} would expose {}, which the plugin sandbox always hides",
@@ -771,7 +880,14 @@ fn resolve_program(plugin: &LoadedPlugin, cwd: Option<&Path>) -> Option<PathBuf>
         if candidate.is_absolute() {
             Some(candidate)
         } else {
-            cwd.map(|cwd| cwd.join(candidate))
+            cwd.map(|cwd| {
+                let base = if cwd.is_absolute() {
+                    cwd.to_path_buf()
+                } else {
+                    std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf())
+                };
+                base.join(candidate)
+            })
         }
     } else {
         thegn_core::util::which_path(program).map(PathBuf::from)
@@ -795,8 +911,9 @@ fn own_paths(plugin: &LoadedPlugin, cwd: Option<&Path>) -> Vec<PathBuf> {
 }
 
 /// Resolve the plugin's effective cwd against the host working directory for
-/// bwrap. Relative paths follow the loader's command check and unsandboxed
-/// spawn; callers canonicalize existing directories for bwrap's mount plan.
+/// bwrap's mount plan, sandbox-exec's launch cwd and relative-cwd checks.
+/// Relative paths follow the loader's command check and unsandboxed spawn;
+/// bwrap callers canonicalize existing directories for the mount plan.
 fn absolute_cwd(plugin: &LoadedPlugin) -> Option<PathBuf> {
     let cwd = plugin.effective_cwd()?;
     if cwd.is_absolute() {
@@ -832,6 +949,7 @@ pub fn resolve_launch_in(
         return Err(SpecProblem {
             plugin: plugin.spec.manifest.id.as_str().to_string(),
             problem: format!("refused: {problem}; plugin not started"),
+            rejection_kind: None,
         });
     }
     let env = super::resolve_launch_env(plugin, state_anchor)?;
@@ -856,6 +974,7 @@ pub fn resolve_launch_in(
             "refused: {why}; plugin not started (set trusted_native = true in its [[plugins]] \
              entry to run it unsandboxed with your full user authority)"
         ),
+        rejection_kind: None,
     };
     if let Some(dir) = &cwd
         && !dir.is_dir()
@@ -880,10 +999,18 @@ pub fn resolve_launch_in(
         .cloned()
         .filter(|dir| dir.is_absolute() && dir.is_dir())
         .unwrap_or_else(|| state_dir.clone());
+    let checked_own: Vec<PathBuf> = if matches!(backend, Backend::SandboxExec(_))
+        && cwd.as_ref().is_some_and(|cwd| cwd.is_relative())
+    {
+        absolute_cwd(plugin).into_iter().collect()
+    } else {
+        Vec::new()
+    };
     let mut plan = mount_plan_with_plugin_dir(
         host,
         &needs,
         &own_paths(plugin, resolved_cwd.map(PathBuf::as_path)),
+        &checked_own,
         &state_dir,
         &chdir,
         plugin.dir.as_deref(),
@@ -891,23 +1018,9 @@ pub fn resolve_launch_in(
     .map_err(refuse)?;
     // These names are deliberately removed from plugin environments by the
     // spawn sites. Do not let a manifest reintroduce them inside the sandbox.
-    plan.unset_env = [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "SSH_AUTH_SOCK",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
-    let scrubbed = [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "SSH_AUTH_SOCK",
-    ];
+    let mut scrubbed = thegn_core::util::GIT_ENV_VARS.to_vec();
+    scrubbed.push("SSH_AUTH_SOCK");
+    plan.unset_env = scrubbed.iter().map(|name| (*name).to_string()).collect();
     let inner_env: BTreeMap<String, String> = env
         .iter()
         .filter(|(key, _)| !scrubbed.contains(&key.as_str()))
@@ -937,7 +1050,7 @@ pub fn resolve_launch_in(
         Backend::Missing(_) => unreachable!("missing backend returned above"),
     };
     let launch_cwd = if matches!(backend, Backend::SandboxExec(_)) {
-        Some(chdir)
+        absolute_cwd(plugin).or(Some(chdir))
     } else {
         bwrap_cwd
     };

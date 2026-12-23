@@ -56,7 +56,7 @@ pub enum Action {
     /// gesture. A merged worktree you have gone back to and edited is never
     /// swept, with or without `--force`.
     Sweep {
-        /// Collect every merged worktree now, ignoring the remaining grace period.
+        /// Collect merged worktrees with a positive grace period, ignoring the remaining time.
         #[arg(long)]
         force: bool,
         /// Emit a JSON report instead of the human log.
@@ -192,6 +192,29 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
     }
 }
 
+/// Classify a conflicted file's UTF-8 body for `merge conflicts`.
+fn inspect_conflict_body(
+    body: &str,
+) -> (Vec<thegn_core::merge_classify::Hunk>, Option<String>) {
+    let (hunks, malformed) = thegn_core::merge_classify::classify_file_with_malformed(body);
+    if malformed {
+        (
+            hunks,
+            Some("one or more textual conflict markers are malformed or incomplete".into()),
+        )
+    } else if hunks.is_empty() {
+        (
+            hunks,
+            Some(
+                "no textual conflict markers (binary, rename, delete/modify, or submodule conflict)"
+                    .into(),
+            ),
+        )
+    } else {
+        (hunks, None)
+    }
+}
+
 /// `merge conflicts` — the mechanical half of writing a reconcile chunk.
 ///
 /// A reconcile chunk written as generic prose is worse than none: the one used
@@ -223,32 +246,7 @@ fn conflicts(issue: &str, summary: bool, json: bool, decision_args: &[String]) -
                     vec![],
                     Some("file is not UTF-8 (binary or encoded conflict)".into()),
                 ),
-                Ok(body) => {
-                    let hunks = thegn_core::merge_classify::classify_file(body);
-                    let marker_count = body
-                        .lines()
-                        .filter(|line| line.starts_with("<<<<<<<"))
-                        .count();
-                    if marker_count != hunks.len() {
-                        (
-                            hunks,
-                            Some(
-                                "one or more textual conflict markers are malformed or incomplete"
-                                    .into(),
-                            ),
-                        )
-                    } else if hunks.is_empty() {
-                        (
-                            hunks,
-                            Some(
-                                "no textual conflict markers (binary, rename, delete/modify, or submodule conflict)"
-                                    .into(),
-                            ),
-                        )
-                    } else {
-                        (hunks, None)
-                    }
-                }
+                Ok(body) => inspect_conflict_body(body),
             },
         };
         files.push(thegn_core::merge_classify::FileConflicts {
@@ -922,8 +920,102 @@ fn add_quiet(cfg: &Config, worktrees: Vec<String>, all: bool, quiet: bool) -> Re
     add_with(cfg, worktrees, all, quiet, None, false)
 }
 
+/// Drain's `--all` pre-enqueue. Unlike explicit `merge add --all`, this sets
+/// `skip_legacy` so existing identity-less rows stay held until an explicit
+/// `thegn merge add` re-enqueues them.
 fn add_for_drain(cfg: &Config, quiet: bool) -> Result<()> {
     add_with(cfg, Vec::new(), true, quiet, None, true)
+}
+
+/// Worktrees whose existing queue row has no enqueue identity (legacy rows).
+/// One indexed primary-key lookup, so the drain can check each candidate right
+/// before enqueueing without re-scanning the queue or trusting a stale snapshot.
+fn legacy_row_queued(db: &Db, worktree: &str) -> Result<bool> {
+    #[cfg(test)]
+    LEGACY_ROW_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    db.merge_queue_row_is_legacy(worktree)
+}
+
+#[cfg(test)]
+static LEGACY_ROW_CHECKS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn reset_legacy_row_checks() {
+    LEGACY_ROW_CHECKS.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+fn legacy_row_checks() -> usize {
+    LEGACY_ROW_CHECKS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+struct DrainEnqueueContext<'a> {
+    db: &'a Db,
+    mq: &'a thegn_core::config::MergeQueueConfig,
+    root: &'a Path,
+    target: &'a str,
+    admin_why: Option<&'a str>,
+    quiet: bool,
+    skip_legacy: bool,
+}
+
+/// Enqueue each candidate through the drain path, re-checking the legacy-row
+/// predicate per candidate so a row created while earlier candidates enqueue is
+/// still left held. `before_candidate` is the deterministic test seam.
+fn enqueue_drain_candidates<'a>(
+    ctx: &DrainEnqueueContext<'_>,
+    candidates: impl IntoIterator<Item = (&'a String, &'a String)>,
+    mut before_candidate: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let mut refused = 0usize;
+    let mut refusal_details = Vec::new();
+    for (branch, wt) in candidates {
+        before_candidate(wt)?;
+        if ctx.skip_legacy && legacy_row_queued(ctx.db, wt)? {
+            continue;
+        }
+        match crate::merge_ops::enqueue_bound_local_with(
+            ctx.db,
+            wt,
+            branch,
+            ctx.target,
+            ctx.admin_why,
+        ) {
+            Ok(()) => {
+                crate::merge_lifecycle::apply(
+                    ctx.mq,
+                    ctx.db,
+                    ctx.root,
+                    wt,
+                    branch,
+                    LifecycleEvent::Enqueued,
+                );
+                if !ctx.quiet {
+                    outln!("  + queued {branch}");
+                }
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<thegn_core::pipeline_merge_admission::PipelineMergeRefused>()
+                    .is_some() =>
+            {
+                refused += 1;
+                refusal_details.push(format!("{branch}: {error}"));
+                if !ctx.quiet {
+                    outln!("  ! refused {branch}: {error}");
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if refused > 0 {
+        return Err(crate::merge_ops::PipelineWorktreeRefusals {
+            details: refusal_details,
+        }
+        .into());
+    }
+    Ok(())
 }
 
 fn add_with(
@@ -972,50 +1064,16 @@ fn add_with(
                 );
             }
         }
-        let mut refused = 0usize;
-        let mut refusal_details = Vec::new();
-        for (branch, wt) in &cands.worktrees {
-            if skip_legacy
-                && db.list_merge_queue()?.iter().any(|row| row.worktree == *wt)
-                && db.merge_enqueue_identity(wt)?.is_none()
-            {
-                continue;
-            }
-            match crate::merge_ops::enqueue_bound_local_with(&db, wt, branch, &target, admin_why) {
-                Ok(()) => {
-                    crate::merge_lifecycle::apply(
-                        mq,
-                        &db,
-                        &root,
-                        wt,
-                        branch,
-                        LifecycleEvent::Enqueued,
-                    );
-                    if !quiet {
-                        outln!("  + queued {branch}");
-                    }
-                }
-                Err(error)
-                    if error
-                        .downcast_ref::<thegn_core::pipeline_merge_admission::PipelineMergeRefused>(
-                        )
-                        .is_some() =>
-                {
-                    refused += 1;
-                    refusal_details.push(format!("{branch}: {error}"));
-                    if !quiet {
-                        outln!("  ! refused {branch}: {error}");
-                    }
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        if refused > 0 {
-            return Err(crate::merge_ops::PipelineWorktreeRefusals {
-                details: refusal_details,
-            }
-            .into());
-        }
+        let ctx = DrainEnqueueContext {
+            db: &db,
+            mq,
+            root: root.as_path(),
+            target: target.as_str(),
+            admin_why,
+            quiet,
+            skip_legacy,
+        };
+        enqueue_drain_candidates(&ctx, &cands.worktrees, |_| Ok(()))?;
         return Ok(());
     }
 
@@ -1061,17 +1119,39 @@ fn add_with(
 }
 
 fn rm(cfg: &Config, worktree: Option<String>) -> Result<()> {
-    // Same normalization the enqueue used, or the row won't be found.
-    let wt = crate::merge_ops::canonical_worktree(&super::resolve_worktree(worktree));
-    let wt_s = wt.to_string_lossy().to_string();
     let db = Db::open()?;
+    rm_in(cfg, &db, worktree)
+}
+
+fn rm_in(cfg: &Config, db: &Db, worktree: Option<String>) -> Result<()> {
+    let explicit = worktree.is_some();
+    let resolved = super::resolve_worktree(worktree);
+    let queue = db.list_merge_queue()?;
+    // An explicitly supplied path that is itself a stored queue key (a remote
+    // row, or a legacy non-canonical row) is removed as stored: canonicalizing
+    // it could miss the row, or delete a different row's canonical key.
+    let literal = resolved.to_string_lossy().into_owned();
+    let stored = explicit && queue.iter().any(|r| r.worktree == literal);
+    // Otherwise use the same normalization the enqueue used, or the row won't
+    // be found.
+    let wt = if stored {
+        resolved
+    } else {
+        crate::merge_ops::canonical_worktree(&resolved)
+    };
+    let wt_s = wt.to_string_lossy().to_string();
     // Check membership before deleting so "not queued" is a distinct, non-zero
     // outcome — otherwise `rm` reports success (exit 0) even when it removed
     // nothing, which scripting/CI can't distinguish from a real removal.
-    let was_queued = db.list_merge_queue()?.iter().any(|r| r.worktree == wt_s);
+    let was_queued = queue.iter().any(|r| r.worktree == wt_s);
     // Dequeue AND un-file from the lifecycle folder, so `rm` doesn't strand the
     // worktree in "Merging"/"Needs attention" (the sidebar/queue de-sync).
-    if let Err(error) = crate::merge_ops::dequeue_worktree(cfg, &db, &wt) {
+    let dequeued = if stored {
+        crate::merge_ops::dequeue_stored_row(cfg, db, &wt_s)
+    } else {
+        crate::merge_ops::dequeue_worktree(cfg, db, &wt)
+    };
+    if let Err(error) = dequeued {
         if error
             .chain()
             .any(|cause| cause.is::<thegn_core::store::MergeClaimActive>())
@@ -1114,6 +1194,64 @@ fn rm_claimed_message(wt: &str) -> String {
     format!("{wt} is being worked by a drain; remove it after the drain finishes")
 }
 
+fn sweep_discard_reason(
+    branch: &str,
+    discarded_build: &std::collections::HashSet<String>,
+    discarded_tool: &std::collections::HashSet<String>,
+) -> &'static str {
+    match (
+        discarded_build.contains(branch),
+        discarded_tool.contains(branch),
+    ) {
+        (true, true) => " (discarded build and seeded tool state)",
+        (true, false) => " (discarded build state)",
+        (false, true) => " (discarded seeded tool state)",
+        (false, false) => "",
+    }
+}
+
+struct SweepDiscardIndex {
+    build: std::collections::HashSet<String>,
+    tool: std::collections::HashSet<String>,
+}
+
+impl SweepDiscardIndex {
+    fn new(discarded_build_state: &[String], discarded_tool_state: &[String]) -> Self {
+        #[cfg(test)]
+        SWEEP_INDEX_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            build: discarded_build_state.iter().cloned().collect(),
+            tool: discarded_tool_state.iter().cloned().collect(),
+        }
+    }
+
+    fn reason(&self, branch: &str) -> &'static str {
+        #[cfg(test)]
+        SWEEP_LOOKUPS.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+        sweep_discard_reason(branch, &self.build, &self.tool)
+    }
+}
+
+fn sweep_discard_labels<'a>(
+    collected: &'a [String],
+    discarded_build_state: &[String],
+    discarded_tool_state: &[String],
+) -> Vec<(&'a str, &'static str)> {
+    let index = SweepDiscardIndex::new(discarded_build_state, discarded_tool_state);
+    collected
+        .iter()
+        .map(|branch| (branch.as_str(), index.reason(branch)))
+        .collect()
+}
+
+#[cfg(test)]
+static SWEEP_INDEX_BUILDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+static SWEEP_LOOKUPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// `merge sweep [--force] [--json]` — collect merged worktrees past their grace period.
 fn sweep(cfg: &Config, force: bool, json: bool) -> Result<()> {
     let root = repo_root()?;
@@ -1137,27 +1275,35 @@ fn sweep(cfg: &Config, force: bool, json: bool) -> Result<()> {
         );
         return Ok(());
     }
+    // `merged_ttl_secs = 0` keeps merged worktrees indefinitely (like `move`),
+    // so `--force` has nothing to end either; say so instead of an empty sweep.
+    if mq.merged_ttl_secs == 0 {
+        if json {
+            let mut doc =
+                crate::merge_sweep::sweep_json(&crate::merge_sweep::SweepReport::default());
+            doc["skipped"] = serde_json::json!({
+                "reason": "merged_ttl_secs",
+                "merged_ttl_secs": 0,
+            });
+            return super::emit_json(&doc);
+        }
+        outln!(
+            "Nothing to sweep: [merge_queue] merged_ttl_secs = 0, so merged worktrees are kept indefinitely."
+        );
+        return Ok(());
+    }
     let report = crate::merge_sweep::sweep(cfg, &root, force);
     if json {
         super::emit_json(&crate::merge_sweep::sweep_json(&report))?;
     } else {
         use crate::merge_sweep::safe_display;
-        for b in &report.collected {
-            let discarded_build = report
-                .discarded_build_state
-                .iter()
-                .any(|discarded| discarded == b);
-            let discarded_tool = report
-                .discarded_tool_state
-                .iter()
-                .any(|discarded| discarded == b);
-            let reason = match (discarded_build, discarded_tool) {
-                (true, true) => " (discarded build and seeded tool state)",
-                (true, false) => " (discarded build state)",
-                (false, true) => " (discarded seeded tool state)",
-                (false, false) => "",
-            };
-            outln!("  ⌫ swept {}{}", safe_display(b), reason);
+        let labels = sweep_discard_labels(
+            &report.collected,
+            &report.discarded_build_state,
+            &report.discarded_tool_state,
+        );
+        for (branch, reason) in labels {
+            outln!("  ⌫ swept {}{}", safe_display(branch), reason);
         }
         for (branch, errors) in &report.collected_partial {
             outln!(
@@ -1639,27 +1785,58 @@ fn first_line(detail: &str) -> &str {
 }
 
 fn progress_line(status: MqStatus, branch: &str, detail: &str) -> Option<String> {
-    // `detail` is gate/agent output; keep it (and the branch) terminal-inert.
-    let branch = terminal_row_text(branch);
-    let head = terminal_row_text(first_line(detail));
-    let detail = terminal_row_text(detail);
+    progress_line_with(status, branch, detail, terminal_row_text)
+}
+
+fn progress_line_with(
+    status: MqStatus,
+    branch: &str,
+    detail: &str,
+    sanitize: impl Fn(&str) -> String,
+) -> Option<String> {
+    // `detail` is gate/agent output; keep only the text each status prints
+    // terminal-inert. Held statuses (Deferred, GateFailed, GateError,
+    // AgentBlocked, NeedsHuman) print just the first line, and
+    // queued/folding/verifying print nothing at all, so never sanitise the
+    // full (possibly large gate-log) detail for them. Landed, Ready and
+    // AgentRunning print the full detail.
     Some(match status {
-        MqStatus::Landed => format!("  ✓ landed {branch} ({detail})"),
-        MqStatus::Ready => format!("  ◆ ready  {branch} ({detail})"),
-        MqStatus::Deferred | MqStatus::GateFailed => {
-            format!("  ✗ {branch} deferred — {head}")
-        }
+        MqStatus::Landed => format!(
+            "  ✓ landed {} ({})",
+            sanitize(branch),
+            sanitize(detail)
+        ),
+        MqStatus::Ready => format!(
+            "  ◆ ready  {} ({})",
+            sanitize(branch),
+            sanitize(detail)
+        ),
+        MqStatus::Deferred | MqStatus::GateFailed => format!(
+            "  ✗ {} deferred — {}",
+            sanitize(branch),
+            sanitize(first_line(detail))
+        ),
         // Not a verdict about the branch — worded so it can't be misread.
-        MqStatus::GateError => {
-            format!("  ! {branch} was NOT gated — {head}")
-        }
-        MqStatus::AgentBlocked => {
-            format!("  ! {branch} agent dispatch blocked by environment/isolation policy — {head}")
-        }
-        MqStatus::NeedsHuman => {
-            format!("  ⚑ {branch} needs a human — {head}")
-        }
-        MqStatus::AgentRunning => format!("  … {branch} — {detail}"),
+        MqStatus::GateError => format!(
+            "  ! {} was NOT gated — {}",
+            sanitize(branch),
+            sanitize(first_line(detail))
+        ),
+        MqStatus::AgentBlocked => format!(
+            "  ! {} agent dispatch blocked by environment/isolation policy — {}",
+            sanitize(branch),
+            sanitize(first_line(detail))
+        ),
+        MqStatus::NeedsHuman => format!(
+            "  ⚑ {} needs a human — {}",
+            sanitize(branch),
+            sanitize(first_line(detail))
+        ),
+        MqStatus::AgentRunning => format!(
+            "  … {} — {}",
+            sanitize(branch),
+            sanitize(detail)
+        ),
         MqStatus::Queued | MqStatus::Folding | MqStatus::Verifying => return None,
     })
 }
@@ -1846,9 +2023,9 @@ fn land(cfg: &Config, worktree: Option<String>) -> Result<()> {
 
 #[cfg(test)]
 mod conflict_tests {
-    use super::{parse_conflicted_paths, parse_decisions};
+    use super::{inspect_conflict_body, parse_conflicted_paths, parse_decisions};
     use std::path::PathBuf;
-    use thegn_core::merge_classify::{FileConflicts, classify_file};
+    use thegn_core::merge_classify::{FileConflicts, HunkClass, classify_file};
 
     fn conflicted(path: &str) -> FileConflicts {
         let body = "a\n<<<<<<< ours\nx = 1\n||||||| base\n=======\ny = 2\n>>>>>>> theirs\nb\n";
@@ -1865,6 +2042,82 @@ mod conflict_tests {
             hunks: vec![],
             inspection_error: Some("binary conflict".to_string()),
         }
+    }
+
+    #[test]
+    fn host_inspection_accepts_marker_shaped_content_in_both_forms() {
+        let labeled_separator = concat!(
+            "<<<<<<< HEAD\n",
+            "ours\n",
+            "||||||| base\n",
+            "======= not the separator\n",
+            "original content\n",
+            "=======\n",
+            "theirs\n",
+            ">>>>>>> main\n",
+        );
+        let (hunks, error) = inspect_conflict_body(labeled_separator);
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].class, HunkClass::Restructure);
+
+        let smaller_opening = concat!(
+            "<<<<<<<<< HEAD\n",
+            "before\n",
+            "<<<<<<< example\n",
+            "after\n",
+            "||||||||| base\n",
+            "base\n",
+            "=========\n",
+            "theirs\n",
+            ">>>>>>>>> main\n",
+        );
+        let (hunks, error) = inspect_conflict_body(smaller_opening);
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].class, HunkClass::Restructure);
+    }
+
+    #[test]
+    fn host_inspection_reports_malformed_markers_and_recovers_inner_hunks() {
+        let (hunks, error) = inspect_conflict_body("<<<<<<< HEAD\nours\n");
+        assert!(hunks.is_empty());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("malformed or incomplete")),
+            "{error:?}"
+        );
+
+        let tangled = concat!(
+            "<<<<<<< HEAD\n",
+            "ours\n",
+            "<<<<<<< HEAD\n",
+            "ours2\n",
+            "||||||| base\n",
+            "b\n",
+            "=======\n",
+            "theirs2\n",
+            ">>>>>>> main\n",
+        );
+        let (hunks, error) = inspect_conflict_body(tangled);
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].class, HunkClass::Restructure);
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("malformed or incomplete")),
+            "{error:?}"
+        );
+
+        let (hunks, error) = inspect_conflict_body("fn main() {}\n");
+        assert!(hunks.is_empty());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("no textual conflict markers")),
+            "{error:?}"
+        );
     }
 
     /// THE-3305: a path containing `=` must not be split at its first `=`.
@@ -2090,7 +2343,7 @@ mod queue_error_tests {
 
 #[cfg(test)]
 mod progress_tests {
-    use super::progress_line;
+    use super::{progress_line, progress_line_with, terminal_row_text};
     use thegn_core::attention::MqStatus;
 
     #[test]
@@ -2135,6 +2388,57 @@ mod progress_tests {
             };
             assert!(!line.chars().any(char::is_control), "{status:?}: {line:?}");
             assert!(line.contains("gate"), "{status:?}: {line:?}");
+        }
+    }
+
+    #[test]
+    fn progress_keeps_full_detail_only_for_landed_ready_and_running() {
+        for status in MqStatus::ALL {
+            let Some(line) = progress_line(status, "feature", "headline\nlog tail") else {
+                continue;
+            };
+            let wants_full_detail = matches!(
+                status,
+                MqStatus::Landed | MqStatus::Ready | MqStatus::AgentRunning
+            );
+            assert_eq!(
+                line.contains("log tail"),
+                wants_full_detail,
+                "{status:?}: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn progress_sanitises_only_the_branch_and_detail_each_status_prints() {
+        let full = "headline\nlog tail";
+        for status in MqStatus::ALL {
+            let seen = std::cell::RefCell::new(Vec::<String>::new());
+            let output = progress_line_with(status, "feature", full, |text| {
+                seen.borrow_mut().push(text.to_owned());
+                terminal_row_text(text)
+            });
+            let sanitised = seen.borrow();
+            if matches!(
+                status,
+                MqStatus::Queued | MqStatus::Folding | MqStatus::Verifying
+            ) {
+                assert!(output.is_none(), "{status:?}");
+                assert!(sanitised.is_empty(), "{status:?}: {sanitised:?}");
+                continue;
+            }
+            assert!(output.is_some(), "{status:?}");
+            let wants_full_detail = matches!(
+                status,
+                MqStatus::Landed | MqStatus::Ready | MqStatus::AgentRunning
+            );
+            let expected: Vec<&str> = if wants_full_detail {
+                vec!["feature", full]
+            } else {
+                vec!["feature", "headline"]
+            };
+            let calls: Vec<&str> = sanitised.iter().map(String::as_str).collect();
+            assert_eq!(calls, expected, "{status:?}");
         }
     }
 }
@@ -2842,6 +3146,212 @@ mod claim_conflict_tests {
     #[test]
     fn rm_names_the_drain() {
         assert!(rm_claimed_message("/r/a").contains("being worked by a drain"));
+    }
+
+    #[test]
+    fn rm_removes_the_literal_stored_key_and_keeps_the_canonical_row() {
+        let temp = thegn_core::testenv::symlinked_tempdir();
+        if temp.path() == temp.real_path() {
+            // Directory symlinks are unavailable to unprivileged Windows tests.
+            return;
+        }
+        let alias = temp.path().to_string_lossy().into_owned();
+        let real = temp.real_path().to_string_lossy().into_owned();
+        let db = Db::open_memory().unwrap();
+        db.enqueue_merge(&alias, "remote", "main").unwrap();
+        db.enqueue_merge(&real, "local", "main").unwrap();
+
+        rm_in(&Config::default(), &db, Some(alias)).unwrap();
+        let left = db.list_merge_queue().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].worktree, real);
+
+        // A local alias with no literal row still resolves to the canonical row.
+        let alias = temp.path().to_string_lossy().into_owned();
+        rm_in(&Config::default(), &db, Some(alias)).unwrap();
+        assert!(db.list_merge_queue().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod sweep_label_tests {
+    use super::{
+        SWEEP_INDEX_BUILDS, SWEEP_LOOKUPS, sweep_discard_labels, sweep_discard_reason,
+    };
+    use std::collections::HashSet;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn discard_reason_distinguishes_build_and_tool_state() {
+        let build: HashSet<String> = ["swept-a".to_string()].into_iter().collect();
+        let tool: HashSet<String> = ["swept-b".to_string()].into_iter().collect();
+        assert_eq!(
+            sweep_discard_reason("swept-a", &build, &tool),
+            " (discarded build state)"
+        );
+        assert_eq!(
+            sweep_discard_reason("swept-b", &build, &tool),
+            " (discarded seeded tool state)"
+        );
+        assert_eq!(sweep_discard_reason("swept-c", &build, &tool), "");
+        let both: HashSet<String> = ["swept-a".to_string()].into_iter().collect();
+        assert_eq!(
+            sweep_discard_reason("swept-a", &both, &both),
+            " (discarded build and seeded tool state)"
+        );
+    }
+
+    #[test]
+    fn discard_lookup_work_stays_bounded_as_discard_lists_grow() {
+        let build: Vec<String> = (0..64).map(|i| format!("build-{i}")).collect();
+        let tool: Vec<String> = (0..128).map(|i| format!("tool-{i}")).collect();
+        let collected: Vec<String> = (0..16).map(|i| format!("branch-{i}")).collect();
+        SWEEP_INDEX_BUILDS.store(0, Ordering::SeqCst);
+        SWEEP_LOOKUPS.store(0, Ordering::SeqCst);
+
+        let labels = sweep_discard_labels(&collected, &build, &tool);
+
+        assert_eq!(labels.len(), collected.len());
+        assert!(labels.iter().all(|(_, reason)| reason.is_empty()));
+        assert_eq!(SWEEP_INDEX_BUILDS.load(Ordering::SeqCst), 1);
+        assert_eq!(SWEEP_LOOKUPS.load(Ordering::SeqCst), collected.len() * 2);
+    }
+}
+
+#[cfg(test)]
+mod legacy_queue_tests {
+    use super::{
+        DrainEnqueueContext, enqueue_drain_candidates, legacy_row_checks, reset_legacy_row_checks,
+    };
+    use std::path::Path;
+    use thegn_core::config::Config;
+    use thegn_core::db::Db;
+    use thegn_core::store::{WorkspaceStore, WorktreeAuxStore};
+    use thegn_core::util;
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "deterministic real-Git fixture for the drain enqueue path"
+    )]
+    fn git(dir: &Path, args: &[&str]) {
+        let output = util::git_cmd(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn init_repo(path: &Path) {
+        std::fs::create_dir_all(path).unwrap();
+        git(path, &["init", "-q", "-b", "main"]);
+        git(path, &["config", "user.name", "Thegn Test"]);
+        git(path, &["config", "user.email", "thegn@example.invalid"]);
+        git(path, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(path.join("base.txt"), "base\n").unwrap();
+        git(path, &["add", "-A"]);
+        git(path, &["commit", "-q", "-m", "base"]);
+    }
+
+    #[test]
+    fn drain_checks_each_candidate_legacy_row_and_explicit_add_still_adopts() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+        let repo_s = std::fs::canonicalize(&repo)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut candidates = Vec::new();
+        for branch in ["feat-one", "feat-two", "feat-three"] {
+            let wt = temp.path().join(branch);
+            let wt_s = wt.to_string_lossy().into_owned();
+            git(&repo, &["worktree", "add", "-q", "-b", branch, &wt_s]);
+            let wt_s = std::fs::canonicalize(&wt)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            candidates.push((branch.to_string(), wt_s));
+        }
+        let db = Db::open_memory().unwrap();
+        for (branch, wt) in &candidates {
+            db.put_worktree(branch, &repo_s, wt, branch, None, None)
+                .unwrap();
+        }
+        let existing_legacy = candidates[1].1.clone();
+        db.enqueue_merge(&existing_legacy, "feat-two", "main")
+            .unwrap();
+        let injected_legacy = candidates[2].1.clone();
+
+        let mut mq = Config::default().merge_queue;
+        mq.organize_folders = false;
+        mq.gate_command.clear();
+        let ctx = DrainEnqueueContext {
+            db: &db,
+            mq: &mq,
+            root: repo.as_path(),
+            target: "main",
+            admin_why: None,
+            quiet: true,
+            skip_legacy: true,
+        };
+        reset_legacy_row_checks();
+        enqueue_drain_candidates(&ctx, candidates.iter().map(|(b, w)| (b, w)), |wt| {
+            if wt == injected_legacy.as_str() {
+                db.enqueue_merge(wt, "feat-three", "main")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(
+            legacy_row_checks(),
+            candidates.len(),
+            "one indexed legacy lookup per candidate, no queue scan"
+        );
+        assert!(
+            db.merge_enqueue_identity(&candidates[0].1)
+                .unwrap()
+                .is_some(),
+            "a normal candidate captures its identity"
+        );
+        assert!(
+            db.merge_enqueue_identity(&existing_legacy)
+                .unwrap()
+                .is_none(),
+            "an existing legacy row stays held during drain --all"
+        );
+        assert!(
+            db.merge_enqueue_identity(&injected_legacy)
+                .unwrap()
+                .is_none(),
+            "a legacy row created after initial enumeration stays held"
+        );
+
+        let explicit_ctx = DrainEnqueueContext {
+            skip_legacy: false,
+            ..ctx
+        };
+        reset_legacy_row_checks();
+        enqueue_drain_candidates(
+            &explicit_ctx,
+            candidates[1..2].iter().map(|(b, w)| (b, w)),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(legacy_row_checks(), 0, "explicit add does not skip legacy rows");
+        assert!(
+            db.merge_enqueue_identity(&existing_legacy)
+                .unwrap()
+                .is_some(),
+            "explicit merge add captures and adopts a fresh identity"
+        );
     }
 }
 

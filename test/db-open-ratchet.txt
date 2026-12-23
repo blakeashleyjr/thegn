@@ -33,7 +33,6 @@ crates/thegn-host/src/fff_backend.rs
 crates/thegn-host/src/git_worktree.rs
 crates/thegn-host/src/gitmut.rs
 crates/thegn-host/src/handlers/attention.rs
-crates/thegn-host/src/handlers/calendar.rs
 crates/thegn-host/src/handlers/host.rs
 crates/thegn-host/src/handlers/materialize.rs
 crates/thegn-host/src/handlers/merge_queue.rs

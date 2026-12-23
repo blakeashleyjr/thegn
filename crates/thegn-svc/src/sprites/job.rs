@@ -465,6 +465,45 @@ impl DirSnapshot {
     }
 }
 
+/// Read one walked snapshot file through a descriptor opened without following
+/// its final component, sized from that same descriptor. The walk saw a regular
+/// file, but the path is opened again afterwards: a file swapped for a symlink
+/// in between (say, to `~/.ssh/id_ed25519` by a sandboxed process that can
+/// write the worktree but not read the key) must be refused, never followed
+/// and uploaded, and a raced FIFO must not hang the capture. Size first, from
+/// the open descriptor, and the read itself is bounded, so a file that grows
+/// after the check is still refused before it can exhaust memory.
+fn read_snapshot_file(
+    path: &Path,
+    rel: &str,
+    captured_bytes: u64,
+) -> Result<(std::fs::Metadata, Vec<u8>)> {
+    use std::io::Read as _;
+    let file = thegn_core::fsperm::open_regular_file_nofollow(path).with_context(|| {
+        format!("cannot open snapshot file {rel} as a regular file without following links")
+    })?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("cannot stat snapshot file {rel}"))?;
+    ensure!(
+        metadata.len() <= SNAPSHOT_MAX_FILE_BYTES,
+        "snapshot file {rel} is larger than {SNAPSHOT_MAX_FILE_BYTES} bytes"
+    );
+    ensure!(
+        captured_bytes.saturating_add(metadata.len()) <= SNAPSHOT_MAX_BYTES,
+        "snapshot is larger than {SNAPSHOT_MAX_BYTES} bytes"
+    );
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take(SNAPSHOT_MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("cannot read snapshot file {rel}"))?;
+    ensure!(
+        bytes.len() as u64 <= SNAPSHOT_MAX_FILE_BYTES,
+        "snapshot file {rel} is larger than {SNAPSHOT_MAX_FILE_BYTES} bytes"
+    );
+    Ok((metadata, bytes))
+}
+
 fn rel_of(root: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(root).ok()?;
     let rel = rel.to_str()?;
@@ -518,20 +557,7 @@ impl SnapshotSource for DirSnapshot {
             if !file_type.is_file() {
                 continue;
             }
-            // Size first: one huge file must be refused before it is read.
-            let metadata = entry
-                .metadata()
-                .with_context(|| format!("cannot stat snapshot file {rel}"))?;
-            ensure!(
-                metadata.len() <= SNAPSHOT_MAX_FILE_BYTES,
-                "snapshot file {rel} is larger than {SNAPSHOT_MAX_FILE_BYTES} bytes"
-            );
-            ensure!(
-                content.total_bytes().saturating_add(metadata.len()) <= SNAPSHOT_MAX_BYTES,
-                "snapshot is larger than {SNAPSHOT_MAX_BYTES} bytes"
-            );
-            let bytes = std::fs::read(entry.path())
-                .with_context(|| format!("cannot read snapshot file {rel}"))?;
+            let (metadata, bytes) = read_snapshot_file(entry.path(), &rel, content.total_bytes())?;
             let executable =
                 crate::plugin::platform::snapshot_file_is_executable(&metadata, &bytes);
             content.insert_file(&rel, bytes, executable)?;
@@ -656,6 +682,28 @@ impl ProjectBinding {
 /// `<attempt>-<epoch>-<nonce>`: names one attempt's directories.
 fn attempt_key(attempt: u64, epoch: u64) -> String {
     format!("{attempt}-{epoch}-{}", nonce())
+}
+
+/// True when `key` has exactly the shape [`attempt_key`] writes: two decimal
+/// numbers and an 8-digit lowercase hex nonce, joined by dashes. A key read
+/// back from the ledger names remote paths, so anything else (a `/`, a `..`)
+/// is refused rather than joined into one.
+fn attempt_key_is_valid(key: &str) -> bool {
+    let mut parts = key.split('-');
+    let decimal = |part: Option<&str>| {
+        part.is_some_and(|part| {
+            !part.is_empty() && part.len() <= 20 && part.bytes().all(|b| b.is_ascii_digit())
+        })
+    };
+    decimal(parts.next())
+        && decimal(parts.next())
+        && parts.next().is_some_and(|nonce| {
+            nonce.len() == 8
+                && nonce
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        && parts.next().is_none()
 }
 
 /// Lifecycle of one reserved attempt.
@@ -2803,24 +2851,32 @@ impl SpritesSelectedRunner {
                 }
             }
         }
-        for (dir, wanted) in &expected {
-            let remote = join_remote(checkout, dir);
-            let listed = self
-                .provider
-                .list_dir(self.binding.sprite(), &remote)
-                .await
-                .with_context(|| format!("sprites: cannot list {remote}"))?;
-            let held: BTreeSet<(String, bool)> = listed
-                .into_iter()
-                .filter(|entry| entry.name != "." && entry.name != "..")
-                .map(|entry| (entry.name, entry.is_dir))
-                .collect();
-            ensure!(
-                &held == wanted,
-                "sprites: the checkout directory {remote} does not hold exactly the snapshot's \
-                 entries"
-            );
-        }
+        // One list per directory is a provider round trip; run them with the
+        // same bounded concurrency as the writes instead of one at a time.
+        let sprite = self.binding.sprite();
+        let provider = &self.provider;
+        stream::iter(&expected)
+            .map(|(dir, wanted)| async move {
+                let remote = join_remote(checkout, dir);
+                let listed = provider
+                    .list_dir(sprite, &remote)
+                    .await
+                    .with_context(|| format!("sprites: cannot list {remote}"))?;
+                let held: BTreeSet<(String, bool)> = listed
+                    .into_iter()
+                    .filter(|entry| entry.name != "." && entry.name != "..")
+                    .map(|entry| (entry.name, entry.is_dir))
+                    .collect();
+                ensure!(
+                    &held == wanted,
+                    "sprites: the checkout directory {remote} does not hold exactly the \
+                     snapshot's entries"
+                );
+                Ok::<_, anyhow::Error>(())
+            })
+            .buffer_unordered(TRANSFER_CONCURRENCY)
+            .try_collect::<Vec<()>>()
+            .await?;
         Ok(())
     }
 
@@ -2865,6 +2921,36 @@ impl SpritesSelectedRunner {
         hashed
     }
 
+    /// The attempt's checkout, home and control file on the sprite, re-derived
+    /// from this binding. Recovery reads the row back from disk and then runs a
+    /// recursive delete and a process-group kill against these paths, so a row
+    /// whose key is not a plain attempt key for this attempt and epoch, or
+    /// whose recorded checkout is not the one its key derives (`key: "../.."`,
+    /// `checkout: "/"`, or another attempt's key), is refused: `None`, and the
+    /// caller leaves cleanup pending.
+    fn attempt_paths(&self, record: &AttemptRecord) -> Option<[String; 3]> {
+        let root = &self.options.checkout_root;
+        let checkout = self.binding.checkout(&record.key, root);
+        let key_prefix = format!("{}-{}-", record.attempt, record.epoch);
+        if !attempt_key_is_valid(&record.key)
+            || !record.key.starts_with(&key_prefix)
+            || record.checkout != checkout
+        {
+            tracing::warn!(
+                target: "thegn::sprites::job",
+                attempt = record.attempt,
+                "the ledger row names per-attempt paths this binding does not own; \
+                 nothing is deleted or killed"
+            );
+            return None;
+        }
+        Some([
+            checkout,
+            self.binding.home(&record.key, root),
+            self.binding.control_file(&record.key, root),
+        ])
+    }
+
     /// Kill the attempt's owned process group and release its keep-awake hold,
     /// through one idempotent exec. True only when the kill is confirmed.
     async fn kill_tree(&self, record: &AttemptRecord) -> bool {
@@ -2877,9 +2963,17 @@ impl SpritesSelectedRunner {
         let Some(hold) = record.hold.as_deref() else {
             return false;
         };
-        let control = self
-            .binding
-            .control_file(&record.key, &self.options.checkout_root);
+        let Some([_, _, control]) = self.attempt_paths(record) else {
+            return false;
+        };
+        if hold_task(&record.project, &record.sprite, &record.key).as_deref() != Some(hold) {
+            tracing::warn!(
+                target: "thegn::sprites::job",
+                attempt = record.attempt,
+                "the ledger row names a hold task this attempt does not own; nothing is killed"
+            );
+            return false;
+        }
         let argv = kill_argv(&control, hold);
         match self
             .provider
@@ -2913,12 +3007,9 @@ impl SpritesSelectedRunner {
     /// Delete the attempt's checkout, home and control file. The project cache
     /// is never touched. True when every deletion succeeded.
     async fn remove_attempt_dirs(&self, record: &AttemptRecord) -> bool {
-        let root = &self.options.checkout_root;
-        let paths = [
-            record.checkout.clone(),
-            self.binding.home(&record.key, root),
-            self.binding.control_file(&record.key, root),
-        ];
+        let Some(paths) = self.attempt_paths(record) else {
+            return false;
+        };
         let mut removed = true;
         for path in &paths {
             if let Err(error) = self.provider.delete(self.binding.sprite(), path).await {
@@ -3264,6 +3355,12 @@ impl SpritesSelectedRunner {
                 && record.account == self.binding.account(),
             "attempt {attempt} belongs to another project, account or sprite"
         );
+        if self.attempt_paths(&record).is_none() {
+            bail!(
+                "attempt {attempt} names per-attempt paths this binding does not own; \
+                 refusing to reattach"
+            );
+        }
         let now = thegn_core::util::now_ms();
         if !record.is_terminal()
             && record
@@ -3774,6 +3871,42 @@ mod tests {
     }
 
     #[test]
+    fn a_walked_file_swapped_for_a_symlink_is_refused_not_followed() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("hosts.yml");
+        std::fs::write(&secret, b"oauth_token: not-for-the-sprite\n").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("Cargo.toml"), b"[package]\n").unwrap();
+        // What the read meets when the walk already classified `notes.txt` as a
+        // regular file and a racing writer then replaced it with a link.
+        let planted = root.path().join("notes.txt");
+        if thegn_core::fsperm::create_symlink(&secret, &planted, false).is_err() {
+            return; // No symlinks on this platform (or no privilege for them).
+        }
+        // A plain read would follow the link and hand the secret to the upload.
+        assert_eq!(
+            std::fs::read(&planted).unwrap(),
+            b"oauth_token: not-for-the-sprite\n"
+        );
+
+        let error = read_snapshot_file(&planted, "notes.txt", 0).unwrap_err();
+        assert!(!format!("{error:#}").contains("oauth_token"), "{error:#}");
+
+        let (metadata, bytes) =
+            read_snapshot_file(&root.path().join("Cargo.toml"), "Cargo.toml", 0).unwrap();
+        assert_eq!(bytes, b"[package]\n");
+        assert_eq!(metadata.len(), 10);
+        // The running total still counts against the snapshot cap.
+        let error = read_snapshot_file(
+            &root.path().join("Cargo.toml"),
+            "Cargo.toml",
+            SNAPSHOT_MAX_BYTES,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("larger than"), "{error:#}");
+    }
+
+    #[test]
     fn captured_snapshot_marks_only_runnable_files_executable() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("bin")).unwrap();
@@ -3956,6 +4089,29 @@ mod tests {
             ProjectBinding::owner_marker(DEFAULT_CHECKOUT_ROOT),
             "/workspace/.thegn/jobs/.owner"
         );
+    }
+
+    #[test]
+    fn only_keys_shaped_like_attempt_key_name_remote_paths() {
+        assert!(attempt_key_is_valid(&attempt_key(1, 1)));
+        assert!(attempt_key_is_valid(&attempt_key(u64::MAX, u64::MAX)));
+        assert!(attempt_key_is_valid("12-3-0a1b2c3d"));
+        for forged in [
+            "",
+            "../../..",
+            "1-1-0a1b2c3d/../..",
+            "1-1-../..",
+            "1-1",
+            "1-1-0a1b2c3",
+            "1-1-0a1b2c3d4",
+            "1-1-0A1B2C3D",
+            "1-1-0a1b2c3d-",
+            "-1-0a1b2c3d",
+            "x-1-0a1b2c3d",
+            "1-1-0a1b 2c3",
+        ] {
+            assert!(!attempt_key_is_valid(forged), "{forged:?}");
+        }
     }
 
     #[test]

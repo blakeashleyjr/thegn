@@ -29,10 +29,8 @@ pub fn palette_with_catalog(
     accent: &str,
     focus: &str,
 ) -> Palette {
-    let mut palette = crate::theme::PRESETS
-        .iter()
-        .find(|name| crate::theme_identity::matches(name, preset_name))
-        .and_then(|name| preset(name))
+    let mut palette = crate::theme_identity::builtin_named(preset_name)
+        .and_then(preset)
         .or_else(|| {
             crate::theme_identity::ThemeCatalog::new(user_themes)
                 .resolve_user(preset_name)
@@ -94,13 +92,30 @@ pub fn apply_config_overrides(
 
     // Tokens documented as *derived* from a base (`[theme.colors]` docs:
     // `panel_alt` from panel/bg0, `chip_fg` from bg0, the activity dots from
-    // text / red / amber) must follow an overridden base. Legacy presets leave
+    // text / red / amber; likewise ghost2/ghost3, the shadow pair and the heat
+    // ramp, which `extend_palette` derives) must follow an overridden base. Legacy presets leave
     // them empty, so `extend_palette` derives them after this; but the prism
     // default carries them pre-filled with the derivation of its *own* bases,
     // which would pin the stale value. Clear such a token when its base was
     // overridden and it was not, so the caller's `extend_palette` re-derives it.
     let given = |v: &Option<String>| v.as_deref().and_then(parse_hex_rgb).is_some();
+    // The structural ghost steps fade `ghost` toward `bg0` and are nudged
+    // against `bg1`/`panel`; the shadow pair blends from `bg0` and `dim`.
+    let ghost_steps_base =
+        given(&colors.ghost) || given(&colors.bg0) || given(&colors.bg1) || given(&colors.panel);
     for (slot, explicit, base_overridden) in [
+        (&mut palette.ghost2, &colors.ghost2, ghost_steps_base),
+        (&mut palette.ghost3, &colors.ghost3, ghost_steps_base),
+        (
+            &mut palette.shadow_bg,
+            &colors.shadow_bg,
+            given(&colors.bg0),
+        ),
+        (
+            &mut palette.shadow_fg,
+            &colors.shadow_fg,
+            given(&colors.dim) || given(&colors.shadow_bg) || given(&colors.bg0),
+        ),
         (
             &mut palette.panel_alt,
             &colors.panel_alt,
@@ -126,6 +141,10 @@ pub fn apply_config_overrides(
         if base_overridden && !given(explicit) {
             slot.clear();
         }
+    }
+    // The heat ramp has no config key; it always follows green over panel.
+    if given(&hues.green) || given(&colors.panel) {
+        palette.heat = Default::default();
     }
 
     // The defaults intentionally do not clobber the accent/focus selected by
@@ -598,6 +617,72 @@ mod tests {
         );
         assert_eq!(p.panel_alt, crate::theme::P_PANEL_ALT);
         assert_eq!(p.activity_waiting, crate::theme::HUE_RED);
+    }
+
+    /// Prism also pre-fills ghost2/ghost3, the shadow pair and the heat ramp.
+    /// Overriding their bases must re-derive them exactly as on a preset that
+    /// leaves them empty, not pin prism's own derivation.
+    #[test]
+    fn prism_structural_shadow_and_heat_tokens_follow_overridden_bases() {
+        let colors = ThemeColors {
+            bg0: Some("#ffffff".into()),
+            ghost: Some("#808080".into()),
+            dim: Some("#404040".into()),
+            ..Default::default()
+        };
+        let hues = ThemeHues {
+            green: Some("#00ff00".into()),
+            ..Default::default()
+        };
+        let p = palette_with_config("prism", &colors, &hues, "#6ee7d8", "#6ee7d8");
+
+        let mut expected = p.clone();
+        expected.ghost2.clear();
+        expected.ghost3.clear();
+        expected.shadow_bg.clear();
+        expected.shadow_fg.clear();
+        expected.heat = Default::default();
+        extend_palette(&mut expected);
+        assert_ne!(p.ghost2, crate::theme::P_GHOST2);
+        assert_ne!(p.ghost3, crate::theme::P_GHOST3);
+        assert_eq!(p.ghost2, expected.ghost2);
+        assert_eq!(p.ghost3, expected.ghost3);
+        assert_eq!(
+            p.shadow_bg,
+            crate::theme::blend_over("0;0;0", "255;255;255", 0.55)
+        );
+        assert_eq!(p.shadow_fg, expected.shadow_fg);
+        assert_eq!(p.heat, expected.heat);
+        assert_eq!(
+            p.heat[4],
+            crate::theme::blend_over("0;255;0", &p.panel, 0.95)
+        );
+
+        // Explicit overrides of the derived tokens still win.
+        let explicit = ThemeColors {
+            ghost2: Some("#010203".into()),
+            shadow_bg: Some("#0a0b0c".into()),
+            ..colors
+        };
+        let p = palette_with_config("prism", &explicit, &hues, "#6ee7d8", "#6ee7d8");
+        assert_eq!(p.ghost2, "1;2;3");
+        assert_eq!(p.shadow_bg, "10;11;12");
+        assert_eq!(
+            p.shadow_fg,
+            crate::theme::blend_over("64;64;64", "10;11;12", 0.22)
+        );
+
+        // No base override: prism's tuned values are untouched.
+        let p = palette_with_config(
+            "prism",
+            &ThemeColors::default(),
+            &ThemeHues::default(),
+            "#6ee7d8",
+            "#6ee7d8",
+        );
+        assert_eq!(p.ghost2, crate::theme::P_GHOST2);
+        assert_eq!(p.shadow_bg, crate::theme::P_SHADOW_BG);
+        assert_eq!(p.heat, crate::theme::P_HEAT.map(String::from));
     }
 
     #[test]

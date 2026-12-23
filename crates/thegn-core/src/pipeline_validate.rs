@@ -403,17 +403,19 @@ pub const DIGEST_MAX_LINE_CHARS: usize = 180;
 /// different matcher here would silently fall back to the tail and bury the
 /// findings under progress output.
 ///
-/// The output is passed through [`crate::ci_log::redact`] before any line is
-/// picked, truncated or de-duplicated: the digest is stored in the DB and
-/// pasted into revision briefs, and a failing assertion diff can print a
-/// credential verbatim. Redacting the whole text (not each picked line) keeps
-/// a multi-line PEM block redacted, and redacting before truncation means a
-/// token cut at the character cap cannot slip past the token patterns.
+/// The output is passed through [`crate::ci_log::redact`] and
+/// [`crate::log_redact::redact_text`] before any line is picked, truncated or
+/// de-duplicated: the digest is stored in the DB and pasted into revision
+/// briefs, and a failing assertion diff can print a credential verbatim. The
+/// flag-aware text pass catches separate `--token VALUE` pairs, while
+/// redacting the whole text (not each picked line) keeps a multi-line PEM block
+/// redacted, and redacting before truncation means a token cut at the character
+/// cap cannot slip past the token patterns.
 pub fn digest(output: &str, class: ValidationClass, matcher: Option<&str>) -> String {
     if class == ValidationClass::Green {
         return String::new();
     }
-    let redacted = crate::ci_log::redact(output);
+    let redacted = crate::ci_log::redact(&crate::log_redact::redact_text(output));
     let output = redacted.as_str();
     let markers: &[&str] = match class {
         ValidationClass::CompileError => COMPILE_MARKERS,
@@ -1055,6 +1057,18 @@ error[E0308]: mismatched types";
         assert!(
             !tail.contains("b3BlbnNzaC1rZXktdjEAAAAA"),
             "PEM body in the tail digest: {tail}"
+        );
+    }
+
+    #[test]
+    fn a_digest_redacts_a_separate_secret_flag_value() {
+        let out = "FAIL [   0.01s] tool --api-token flag-secret-value\n";
+        let d = digest(out, ValidationClass::TestFailure, Some("nextest"));
+        assert!(d.contains("FAIL"), "lost the finding line: {d}");
+        assert!(d.contains("--api-token"), "lost the flag name: {d}");
+        assert!(
+            !d.contains("flag-secret-value"),
+            "separate flag value stored verbatim: {d}"
         );
     }
 

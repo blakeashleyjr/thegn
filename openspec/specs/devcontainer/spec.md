@@ -28,9 +28,10 @@ requirement before spawning a runtime command.
 ### Requirement: Devcontainer CLI discovery is bounded and stable
 
 CLI discovery and the demand-only diagnostic cache SHALL use the same PATH
-candidate ordering. Relative PATH entries SHALL be anchored to the discovery
-working directory, Windows candidates SHALL follow PATHEXT, and oversized
-candidate lists SHALL be rejected before filesystem probing.
+candidate ordering and skip non-executable PATH entries. Relative PATH entries
+SHALL be anchored to the discovery working directory, Windows candidates SHALL
+follow PATHEXT, and oversized candidate lists SHALL be rejected before
+filesystem probing.
 
 #### Scenario: Relative PATH discovery is independent of pane cwd
 
@@ -38,6 +39,12 @@ candidate lists SHALL be rejected before filesystem probing.
   working directory different from the pane's worktree
 - **THEN** discovery and the cache select the executable under the discovery
   working directory, regardless of the pane cwd
+
+#### Scenario: Non-executable earlier PATH entry is skipped
+
+- **WHEN** an earlier PATH directory contains a non-executable file named for
+  the devcontainer CLI and a later PATH entry is executable
+- **THEN** discovery and cached probing select the later executable
 
 #### Scenario: Oversized Windows candidate lists are refused
 
@@ -80,8 +87,9 @@ Version probes SHALL have a fixed two-second deadline and a 16 KiB bound per out
 ### Requirement: Provider digest and startup paths are representable
 
 The provider SHALL read digest inputs through a read-capable regular-file opener
-and refuse nonregular inputs promptly. It SHALL refuse executable, workspace,
-and snapshot paths that cannot be represented as UTF-8 before starting `up`.
+and refuse nonregular inputs promptly. It SHALL refuse executable, selected OCI
+engine (`--docker-path`), workspace, and snapshot paths that cannot be
+represented as UTF-8 before starting `up` or constructing an `exec` command.
 
 #### Scenario: Digest input becomes a special file
 
@@ -92,6 +100,12 @@ and snapshot paths that cannot be represented as UTF-8 before starting `up`.
 
 - **WHEN** the executable, workspace, or provider snapshot path is not valid UTF-8
 - **THEN** preparation refuses startup before the `up` child can start.
+
+#### Scenario: Selected OCI engine path cannot be represented as UTF-8
+
+- **WHEN** the selected OCI executable (`--docker-path`) is not valid UTF-8
+- **THEN** preparation refuses startup before the `up` child can start and
+  `exec` refuses to construct an argv with a lossy engine path.
 
 ### Requirement: Startup capture preserves bounded operation custody
 
@@ -281,7 +295,10 @@ additive. A non-OCI backend MUST NOT claim to honor an image/build/compose
 source, and its backend honorability MUST be visible. Docker build-argument keys
 that are empty or contain `=` MUST be skipped with a warning. The image-build
 progress phase MUST close with a failure event when the runtime command cannot
-spawn or exits unsuccessfully.
+spawn or exits unsuccessfully. On an unsuccessful build it SHALL report the
+last non-blank line of stderr, retaining at most a fixed byte bound and marking
+a truncated line, or a generic failure message when no non-blank line is
+available.
 
 #### Scenario: A trusted user image wins
 
@@ -307,6 +324,13 @@ spawn or exits unsuccessfully.
 
 - **WHEN** the image build phase opens but the runtime command cannot spawn
 - **THEN** the progress stream emits a failure event before returning the error
+
+#### Scenario: Build failure reports a bounded last non-blank stderr line
+
+- **WHEN** the image build command exits unsuccessfully and writes stderr
+- **THEN** the progress failure event and returned error name its last non-blank
+  line, truncated with a marker when the line exceeds the fixed byte bound, or
+  a generic failure message when stderr has no non-blank line
 
 ### Requirement: Lifecycle frequency uses existing one-time and per-pane hooks
 

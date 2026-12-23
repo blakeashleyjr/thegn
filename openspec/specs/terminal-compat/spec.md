@@ -231,3 +231,27 @@ It MUST remain safe during an existing panic unwind.
 
 - **WHEN** cleanup runs with a healthy terminal
 - **THEN** saved terminal modes are restored and owned resources are released
+
+### Requirement: Ctrl+Alt on legacy pane aliases keeps the Alt modifier
+
+When forwarding Ctrl+Alt over the legacy pane aliases (`Ctrl+2` through
+`Ctrl+8` and `Ctrl+/`), the host SHALL preserve the Alt modifier. A pane that
+has not opted into extended keyboard keys SHALL receive ESC (`0x1b`) followed
+by the alias's legacy xterm control byte. A pane that has opted in SHALL
+receive the character and the full modifier set in CSI-u, including the Alt
+bit.
+
+#### Scenario: Ctrl+Alt alias reaches a legacy pane
+
+- **WHEN** Ctrl+Alt+2 through Ctrl+Alt+8 or Ctrl+Alt+/ reaches a pane without
+  extended-key opt-in
+- **THEN** the pane receives `ESC` followed by that alias's legacy xterm
+  control byte (for example, Ctrl+Alt+2 sends ESC followed by NUL), matching
+  the meta prefix used for Ctrl+Alt letter chords
+
+#### Scenario: Ctrl+Alt alias reaches an extended-key pane
+
+- **WHEN** Ctrl+Alt+2 through Ctrl+Alt+8 or Ctrl+Alt+/ reaches a pane that has
+  opted into extended keyboard keys
+- **THEN** the pane receives the character and full modifier set encoded in
+  CSI-u with the Alt bit set (for example, Ctrl+Alt+2 sends `ESC [ 50 ; 7 u`)
