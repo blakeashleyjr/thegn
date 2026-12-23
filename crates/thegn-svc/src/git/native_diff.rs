@@ -107,32 +107,62 @@ pub fn worktree_diff_memo_hits() -> u64 {
     WORKTREE_DIFF_MEMO_HITS.load(Ordering::Relaxed)
 }
 
+/// The nested `.gitattributes` signatures one worktree diff has already read,
+/// by directory relative to the worktree root.
+///
+/// Every changed path signs each of its ancestor directories, and changed
+/// paths cluster in a few directories, so without this a diff of N paths at
+/// depth D made N x D `stat` calls for a handful of distinct files. It lives
+/// for one diff only: the next diff stats afresh, which is what lets an edited
+/// `.gitattributes` invalidate memoized rows.
+#[derive(Default)]
+struct AttributeSignatures {
+    by_directory: std::collections::HashMap<std::path::PathBuf, Option<FileStatSignature>>,
+}
+
+impl AttributeSignatures {
+    fn signature(
+        &mut self,
+        workdir: &std::path::Path,
+        directory: &std::path::Path,
+    ) -> Option<FileStatSignature> {
+        if let Some(known) = self.by_directory.get(directory) {
+            return known.clone();
+        }
+        let signature = file_stat_signature(&workdir.join(directory).join(".gitattributes"));
+        self.by_directory
+            .insert(directory.to_owned(), signature.clone());
+        signature
+    }
+}
+
 fn worktree_diff_memo_key(
     workdir: &std::path::Path,
     path: &[u8],
     old_id: gix::ObjectId,
+    attribute_signatures: &mut AttributeSignatures,
 ) -> Option<WorktreeDiffMemoKey> {
     let rela = match std::str::from_utf8(path) {
         Ok(rela) => rela,
         Err(_) => return None,
     };
-    let file_path = workdir.join(rela);
+    // A path with no worktree file is never memoized, so stat it before
+    // signing its ancestors.
+    let file = file_stat_signature(&workdir.join(rela))?;
     let mut attributes = Vec::new();
     let mut parent = std::path::Path::new(rela).parent();
     while let Some(directory) = parent {
         if directory.as_os_str().is_empty() {
             break;
         }
-        attributes.push(file_stat_signature(
-            &workdir.join(directory).join(".gitattributes"),
-        ));
+        attributes.push(attribute_signatures.signature(workdir, directory));
         parent = directory.parent();
     }
     Some(WorktreeDiffMemoKey {
         workdir: workdir.to_owned(),
         path: path.to_vec(),
         old_id: old_id.to_string(),
-        file: file_stat_signature(&file_path)?,
+        file,
         attributes,
     })
 }
@@ -760,6 +790,7 @@ fn tree_to_worktree(repo: &gix::Repository, rev: &str) -> Result<Vec<DiffEntry>>
     let paths = dedup_in_order(status_paths);
 
     let mut out: Vec<DiffEntry> = Vec::new();
+    let mut attribute_signatures = AttributeSignatures::default();
     for rela in paths {
         let path = std::str::from_utf8(rela.as_ref())
             .map_err(|_| unsupported_path(rela.as_ref()))?
@@ -796,7 +827,7 @@ fn tree_to_worktree(repo: &gix::Repository, rev: &str) -> Result<Vec<DiffEntry>>
             .entry_index_by_path(rela.as_ref() as &gix::bstr::BStr)
             .is_ok();
         let memo_key = if tracked {
-            worktree_diff_memo_key(&workdir, rela.as_ref(), old_id)
+            worktree_diff_memo_key(&workdir, rela.as_ref(), old_id, &mut attribute_signatures)
         } else {
             None
         };
@@ -1123,6 +1154,52 @@ mod tests {
         let native = totals(&repo.dir, "HEAD").unwrap();
         assert_eq!(native, cli_totals_with_nonrequired_filter(&repo, "HEAD"));
         assert_eq!(clean_runs(&repo), 8);
+    }
+
+    /// Sibling paths share their ancestors' `.gitattributes` signatures
+    /// within one diff: each directory is read once, and a later path sees
+    /// the signature the first one recorded, not a second `stat`.
+    #[test]
+    fn nested_attribute_signatures_are_read_once_per_diff() {
+        let root = tempfile::tempdir().unwrap();
+        let workdir = root.path();
+        std::fs::create_dir_all(workdir.join("a/b")).unwrap();
+        std::fs::write(workdir.join("a/.gitattributes"), "*.txt text\n").unwrap();
+        for name in ["one.txt", "two.txt"] {
+            std::fs::write(workdir.join("a/b").join(name), "content\n").unwrap();
+        }
+        let old_id = gix::hash::Kind::Sha1.null();
+
+        let mut signatures = AttributeSignatures::default();
+        let first =
+            worktree_diff_memo_key(workdir, b"a/b/one.txt", old_id, &mut signatures).unwrap();
+        assert_eq!(first.attributes.len(), 2);
+        assert!(first.attributes[0].is_none(), "a/b has no .gitattributes");
+        assert!(first.attributes[1].is_some(), "a/.gitattributes is signed");
+        assert_eq!(signatures.by_directory.len(), 2);
+
+        // Rewriting the file between the two paths is how a second `stat`
+        // would show: the length is part of the signature.
+        std::fs::write(workdir.join("a/.gitattributes"), "*.txt text eol=lf\n").unwrap();
+        let second =
+            worktree_diff_memo_key(workdir, b"a/b/two.txt", old_id, &mut signatures).unwrap();
+        assert_eq!(second.attributes, first.attributes);
+        assert_eq!(signatures.by_directory.len(), 2);
+
+        // The next diff starts from an empty set and sees the edit.
+        let next = worktree_diff_memo_key(
+            workdir,
+            b"a/b/two.txt",
+            old_id,
+            &mut AttributeSignatures::default(),
+        )
+        .unwrap();
+        assert_ne!(next.attributes, first.attributes);
+
+        // A path with no worktree file is not memoized and signs nothing.
+        let mut unused = AttributeSignatures::default();
+        assert!(worktree_diff_memo_key(workdir, b"a/b/gone.txt", old_id, &mut unused).is_none());
+        assert!(unused.by_directory.is_empty());
     }
 
     #[test]
@@ -2369,6 +2446,65 @@ mod tests {
         assert_eq!(std::fs::read_to_string(marker).unwrap().lines().count(), 1);
     }
 
+    /// A large same-size candidate whose `filter` attribute does not select a
+    /// routed process driver is kept as gix reported it, without a
+    /// `git hash-object` child re-reading the whole file. The path's own
+    /// one-shot clean filter is the witness: gix's comparison runs it once,
+    /// and a hash-object child would run it a second time.
+    #[test]
+    fn large_unrouted_status_candidate_is_kept_without_a_hash_object_child() {
+        if !cfg!(target_os = "linux") || !thegn_core::util::have("sh") {
+            return;
+        }
+        let repo = TestRepo::new("filter-status-unrouted-large");
+        std::fs::write(repo.dir.join("plain.bin"), "base\n").unwrap();
+        std::fs::write(
+            repo.dir.join(".gitattributes"),
+            "plain.bin filter=tgplain\n",
+        )
+        .unwrap();
+        repo.out(&["add", "plain.bin", ".gitattributes"]);
+        repo.out(&["-c", "commit.gpgsign=false", "commit", "-q", "-m", "seed"]);
+        repo.out(&["config", "core.bigFileThreshold", "1"]);
+        std::fs::write(repo.dir.join("plain.bin"), "axse\n").unwrap();
+
+        let script_dir = tempfile::tempdir().unwrap();
+        let clean_marker = script_dir.path().join("clean-marker");
+        // A one-shot, non-required driver: never routed through the registry.
+        repo.out(&[
+            "config",
+            "filter.tgplain.clean",
+            &format!("tee -a {}", clean_marker.display()),
+        ]);
+        // An unrelated required process driver, so the status route exists.
+        configure_filter(&repo, "cat", "cat");
+
+        let discovered = gix::discover(&repo.dir).unwrap();
+        let (status_repo, mut status_route) = super::routed_status(discovered).unwrap();
+        let mut route = status_route.take().unwrap();
+        let items = status_repo
+            .status(gix::progress::Discard)
+            .unwrap()
+            .untracked_files(gix::status::UntrackedFiles::None)
+            .into_iter(None)
+            .unwrap();
+        let mut kept = None;
+        for item in items {
+            let item = item.unwrap();
+            if item.location().to_vec() == b"plain.bin" {
+                kept = Some(route.keep(&item).unwrap());
+            }
+        }
+        assert_eq!(kept, Some(true), "gix's own comparison stands");
+        let clean_runs = std::fs::read_to_string(&clean_marker)
+            .map(|ran| ran.lines().count())
+            .unwrap_or(0);
+        assert_eq!(
+            clean_runs, 1,
+            "only gix's comparison may clean an unrouted candidate; a second run is a hash-object child"
+        );
+    }
+
     #[test]
     fn worktree_diff_status_walk_routes_same_size_edits() {
         if !cfg!(target_os = "linux") || !thegn_core::util::have("sh") {
@@ -2512,6 +2648,22 @@ mod tests {
                 expected
             );
         }
+    }
+
+    /// Unrouted candidates beyond the whole-file buffer are kept as gix
+    /// reported them, except above `u32::MAX` where gix's full-width size
+    /// shortcut can report a modification from a wrapped index size alone.
+    #[test]
+    fn unrouted_streaming_verification_covers_wrapped_sizes() {
+        use super::status_route::needs_streaming_verification;
+        const FOUR_GIB: u64 = 1 << 32;
+        assert!(!needs_streaming_verification(false, 10));
+        assert!(needs_streaming_verification(true, 10));
+        assert!(!needs_streaming_verification(false, u64::from(u32::MAX)));
+        assert!(needs_streaming_verification(false, FOUR_GIB));
+        assert!(!super::status_route::size_differs(4, false, FOUR_GIB + 4));
+        assert!(needs_streaming_verification(false, FOUR_GIB + 4));
+        assert!(needs_streaming_verification(true, FOUR_GIB + 4));
     }
 
     /// Large candidates always take the streaming route beyond the bounded

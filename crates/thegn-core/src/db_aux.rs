@@ -1339,6 +1339,18 @@ impl WorktreeAuxStore for Db {
         ))
     }
 
+    fn merge_queue_row_is_legacy(&self, worktree: &str) -> Result<bool> {
+        let legacy: bool = self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM merge_queue WHERE worktree=?1 \
+             AND (enqueue_common_dir IS NULL OR enqueue_admin_dir IS NULL \
+               OR enqueue_root_identity IS NULL OR enqueue_common_identity IS NULL \
+               OR enqueue_admin_identity IS NULL))",
+            [worktree],
+            |row| row.get(0),
+        )?;
+        Ok(legacy)
+    }
+
     fn merge_candidate(&self, worktree: &str) -> Result<Option<MergeCandidate>> {
         let pair = self
             .conn()

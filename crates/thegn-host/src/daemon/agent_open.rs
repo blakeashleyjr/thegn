@@ -703,7 +703,7 @@ fn vouched_native_session_id(
     }
     let harness = harness_for_agent_stage(cfg, launch.agent.trim(), launch.stage.as_deref())?;
     if let Some(id) = launch.resume.as_deref().filter(|s| !s.is_empty()) {
-        if !thegn_core::harness::session_id_ok(id) || harness.resume_command(id).is_none() {
+        if !thegn_core::harness::fork_session_id_ok(id) || harness.resume_command(id).is_none() {
             return None;
         }
         return Some(id.to_string());
@@ -814,11 +814,19 @@ fn command_for_with(
 ) -> Result<RenderedCommand> {
     use thegn_core::agent_task::{TaskVars, effective_agent_with, substitute_command};
 
+    // Every argv form below hands the prompt to the vendor CLI as one argv
+    // word; keep a leading `-` from being parsed as one of its options. The
+    // `{prompt_file}` writer keeps the original prompt bytes for the file.
+    let argv_prompt = option_safe_prompt(prompt);
+    let argv_prompt: &str = &argv_prompt;
+
     // Resume takes precedence over the normal launch form: the id is untrusted
     // (it crosses MCP/HTTP/CLI), so it is shape-validated and refused rather than
-    // interpolated raw, then resolved through the harness's resume form.
+    // interpolated raw, then resolved through the harness's resume form. A
+    // leading `-` is refused too: `codex resume <id>` and similar positional
+    // forms would otherwise read the id as another flag.
     if let Some(id) = resume {
-        if !thegn_core::harness::session_id_ok(id) {
+        if !thegn_core::harness::fork_session_id_ok(id) {
             bail!("invalid resume session id `{id}`");
         }
         let harness = harness_for_agent_stage(cfg, agent, stage)
@@ -837,7 +845,7 @@ fn command_for_with(
         if headless && let Some(template) = harness.headless_resume_template(id) {
             let cmd = thegn_core::agent_task::substitute_command(
                 &template,
-                prompt,
+                argv_prompt,
                 &thegn_core::agent_task::TaskVars::new(),
             )
             .map_err(|e| anyhow::anyhow!("agent resume template is invalid: {e}"))?;
@@ -871,7 +879,7 @@ fn command_for_with(
         if prompt.trim().is_empty() {
             return Ok(cmd.into());
         }
-        return Ok(format!("{cmd} {}", thegn_core::util::sh_quote(prompt)).into());
+        return Ok(format!("{cmd} {}", thegn_core::util::sh_quote(argv_prompt)).into());
     }
 
     // The continue form is the transport-retry relaunch (THE-86): same shape
@@ -902,7 +910,7 @@ fn command_for_with(
         if prompt.trim().is_empty() {
             return Ok(cmd.into());
         }
-        return Ok(format!("{cmd} {}", thegn_core::util::sh_quote(prompt)).into());
+        return Ok(format!("{cmd} {}", thegn_core::util::sh_quote(argv_prompt)).into());
     }
 
     // The entry (or bare harness id) with the stage's model/env/permissions
@@ -940,7 +948,7 @@ fn command_for_with(
         }
         // Interactive *with* a task: hand it over as a final argument, which is
         // how every agent CLI accepts an opening message.
-        return Ok(format!("{cmd} {}", thegn_core::util::sh_quote(prompt)).into());
+        return Ok(format!("{cmd} {}", thegn_core::util::sh_quote(argv_prompt)).into());
     }
 
     let template = eff
@@ -959,16 +967,35 @@ fn command_for_with(
             .to_str()
             .context("{prompt_file}: prompt file path is not valid UTF-8")?
             .to_owned();
-        let cmd = substitute_command(&template, prompt, &TaskVars::new().set("prompt_file", path))
-            .map_err(|e| anyhow::anyhow!("agent command template is invalid: {e}"))?;
+        let cmd = substitute_command(
+            &template,
+            argv_prompt,
+            &TaskVars::new().set("prompt_file", path),
+        )
+        .map_err(|e| anyhow::anyhow!("agent command template is invalid: {e}"))?;
         return Ok(RenderedCommand {
             cmd,
             prompt_file: Some(file),
         });
     }
-    substitute_command(&template, prompt, &TaskVars::new())
+    substitute_command(&template, argv_prompt, &TaskVars::new())
         .map(RenderedCommand::from)
         .map_err(|e| anyhow::anyhow!("agent command template is invalid: {e}"))
+}
+
+/// The prompt as it may ride in an agent CLI's argv. A launch prompt is caller
+/// text (it crosses MCP/HTTP/CLI) and lands as one positional word — the
+/// headless template's `{prompt}` or an interactive opening message — so a
+/// prompt starting with `-` (`--dangerously-skip-permissions`) would be read
+/// by the vendor's option parser as a flag, widening the launch past its
+/// configured grant. Such a prompt gets one leading space: the same text to
+/// the model, never an option to the CLI.
+fn option_safe_prompt(prompt: &str) -> std::borrow::Cow<'_, str> {
+    if prompt.starts_with('-') {
+        std::borrow::Cow::Owned(format!(" {prompt}"))
+    } else {
+        std::borrow::Cow::Borrowed(prompt)
+    }
 }
 
 /// The command-scoped permission grant for the resume / continue / fork forms
@@ -1460,6 +1487,74 @@ mod tests {
             err.to_string().contains("invalid resume session id"),
             "got {err}"
         );
+    }
+
+    #[test]
+    fn a_resume_id_that_looks_like_a_flag_is_refused() {
+        // `session_id_ok` admits `-`, so without the leading-dash check this
+        // rendered `codex resume --dangerously-bypass-approvals-and-sandbox`.
+        for agent in ["codex", "claude"] {
+            let err = command_for(
+                &cfg(),
+                agent,
+                "",
+                false,
+                Some("--dangerously-bypass-approvals-and-sandbox"),
+                false,
+                None,
+            )
+            .expect_err("a flag-shaped resume id must be refused");
+            assert!(
+                err.to_string().contains("invalid resume session id"),
+                "{agent}: got {err}"
+            );
+        }
+        let mut launch = thegn_svc::control::AgentLaunch {
+            agent: "codex".into(),
+            backend: None,
+            prompt: String::new(),
+            headless: None,
+            bind_worktree: false,
+            resume: Some("--yolo".into()),
+            continue_last: false,
+            stage: None,
+            permissions: Vec::new(),
+            widen_permissions: false,
+            fork: false,
+            native_session_id: None,
+        };
+        assert_eq!(assign_native_session_id(&cfg(), &mut launch, || None), None);
+    }
+
+    #[test]
+    fn a_prompt_that_looks_like_a_flag_never_becomes_an_option() {
+        let flag = "--dangerously-skip-permissions";
+        let forms = [
+            command_for(&cfg(), "claude", flag, true, None, false, None),
+            command_for(&cfg(), "claude", flag, false, None, false, None),
+            command_for(&cfg(), "claude", flag, true, Some("sess-1"), false, None),
+            command_for(&cfg(), "codex", flag, false, Some("sess-1"), false, None),
+            command_for(&cfg(), "claude", flag, false, None, true, None),
+            command_for(&cfg(), "codex", flag, true, None, false, None),
+        ];
+        for cmd in forms {
+            let cmd = cmd.expect("resolves");
+            // The prompt rides as the single quoted word `' --flag'`; nothing
+            // else in the command may spell the flag.
+            let quoted = format!("' {flag}'");
+            assert!(
+                cmd.contains(&quoted),
+                "the prompt text still reaches the agent: {cmd}"
+            );
+            assert!(
+                !cmd.replace(&quoted, "").contains(flag),
+                "the prompt became a bare flag word: {cmd}"
+            );
+        }
+        // An ordinary prompt is passed through untouched.
+        let cmd = command_for(&cfg(), "codex", "write a test", true, None, false, None)
+            .expect("resolves");
+        assert!(cmd.ends_with("'write a test'"), "got {cmd}");
     }
 
     #[test]
@@ -2707,6 +2802,39 @@ mod tests {
         assert_eq!(file.path(), path.as_path());
         drop(file);
         assert!(!path.exists(), "the session's end removes its prompt file");
+    }
+
+    #[test]
+    fn headless_prompt_file_keeps_leading_dash_prompt_bytes_verbatim() {
+        // A prompt transported in the file never appears as an argv word, so
+        // it must not gain the argv option guard's leading space, even at the
+        // exact payload-size boundary where one extra byte is refused.
+        let _state = crate::testenv::IsolatedState::new();
+        let prompts = [
+            "- task".to_string(),
+            format!("-{}", "x".repeat(crate::agent_run::MAX_AGENT_PAYLOAD_BYTES - 1)),
+        ];
+        for prompt in prompts {
+            assert!(prompt.starts_with('-'));
+            let worktree = prompt_file_worktree();
+            let (db, config, spec, launch) = prompt_file_fixture(worktree.path(), prompt.clone());
+            let result = resolve(&config, &db, &spec, &launch, None, None);
+            if crate::agent_run::headless_unsupported().is_some() {
+                assert!(result.is_err());
+                assert!(prompt_files(worktree.path()).is_empty());
+                continue;
+            }
+            let resolved = result.expect("prompt-file launch resolves");
+            let files = prompt_files(worktree.path());
+            assert_eq!(files.len(), 1, "exactly one prompt file: {files:?}");
+            assert_eq!(
+                std::fs::read_to_string(&files[0]).expect("read prompt"),
+                prompt,
+                "a {}-byte leading-dash prompt is written verbatim",
+                prompt.len()
+            );
+            drop(resolved);
+        }
     }
 
     #[test]

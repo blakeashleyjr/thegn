@@ -406,6 +406,26 @@ fn derive_missing_landed_oid(
 /// In that case force retires only the landed queue row, leaving the edited
 /// worktree and branch for the user to manage.
 pub fn sweep(cfg: &Config, repo_root: &Path, force: bool) -> SweepReport {
+    sweep_with_cancel(cfg, repo_root, force, || false)
+}
+
+/// Sweep only the landed rows selected by the daemon's registered-local
+/// cadence pass. This keeps unrelated repositories out of Git identity probes.
+pub(crate) fn sweep_selected(
+    cfg: &Config,
+    repo_root: &Path,
+    selected: &[MergedEntry],
+    cancelled: impl Fn() -> bool,
+) -> SweepReport {
+    sweep_selected_inner(cfg, repo_root, false, selected, cancelled)
+}
+
+fn sweep_with_cancel(
+    cfg: &Config,
+    repo_root: &Path,
+    force: bool,
+    cancelled: impl Fn() -> bool,
+) -> SweepReport {
     let mut report = SweepReport::default();
     if let Some(refusal) = cfg.workspace_overlay_refusal(repo_root) {
         report.bookkeeping_errors.push(format!(
@@ -418,8 +438,9 @@ pub fn sweep(cfg: &Config, repo_root: &Path, force: bool) -> SweepReport {
     // `expire` is the only mode with a grace period to end. Under `move` the
     // worktree is meant to stay; under `remove`/`detach` it is already gone.
     // A forced sweep still honors this — "clear merged" under `move` would
-    // delete worktrees the config says to keep.
-    if mq.on_landed != OnLanded::Expire {
+    // delete worktrees the config says to keep. `merged_ttl_secs = 0` is the
+    // documented "keep indefinitely" spelling of the same policy.
+    if mq.on_landed != OnLanded::Expire || mq.merged_ttl_secs == 0 {
         return report;
     }
     let db = match Db::open() {
@@ -431,7 +452,37 @@ pub fn sweep(cfg: &Config, repo_root: &Path, force: bool) -> SweepReport {
             return report;
         }
     };
-    sweep_with_db(cfg, repo_root, force, &db)
+    sweep_with_db_cancel(cfg, repo_root, force, &db, None, &cancelled)
+}
+
+fn sweep_selected_inner(
+    cfg: &Config,
+    repo_root: &Path,
+    force: bool,
+    selected: &[MergedEntry],
+    cancelled: impl Fn() -> bool,
+) -> SweepReport {
+    let mut report = SweepReport::default();
+    if let Some(refusal) = cfg.workspace_overlay_refusal(repo_root) {
+        report.bookkeeping_errors.push(format!(
+            "sweep skipped for {}: {refusal}",
+            repo_root.display()
+        ));
+        return report;
+    }
+    if cfg.repo_merge_queue(repo_root).on_landed != OnLanded::Expire {
+        return report;
+    }
+    let db = match Db::open() {
+        Ok(db) => db,
+        Err(error) => {
+            report
+                .bookkeeping_errors
+                .push(format!("sweep database unavailable: {error}"));
+            return report;
+        }
+    };
+    sweep_with_db_cancel(cfg, repo_root, force, &db, Some(selected), &cancelled)
 }
 
 /// Manual non-expiry row clearing is a short compare-and-delete transaction;
@@ -451,7 +502,20 @@ pub(crate) fn clear_selected_landed(db: &Db, selected: &[MergeQueueRow]) -> anyh
     })
 }
 
+#[cfg(test)]
+#[cfg(test)]
 fn sweep_with_db(cfg: &Config, repo_root: &Path, force: bool, db: &Db) -> SweepReport {
+    sweep_with_db_cancel(cfg, repo_root, force, db, None, &|| false)
+}
+
+fn sweep_with_db_cancel(
+    cfg: &Config,
+    repo_root: &Path,
+    force: bool,
+    db: &Db,
+    selected: Option<&[MergedEntry]>,
+    cancelled: &dyn Fn() -> bool,
+) -> SweepReport {
     let mut report = SweepReport::default();
     // THE-515: a refused trusted overlay may have said `on_landed = "move"`;
     // never delete worktrees under the global policy in its place (the
@@ -464,11 +528,13 @@ fn sweep_with_db(cfg: &Config, repo_root: &Path, force: bool, db: &Db) -> SweepR
         return report;
     }
     let mq = cfg.repo_merge_queue(repo_root);
-    if mq.on_landed != OnLanded::Expire {
+    // `merged_ttl_secs = 0` keeps merged worktrees indefinitely, the same as
+    // `move`: a forced sweep must not delete what that setting keeps either.
+    if mq.on_landed != OnLanded::Expire || mq.merged_ttl_secs == 0 {
         return report;
     }
     let target = crate::integrate::resolve_target(&mq, repo_root);
-    let rows = match landed_entries(db, &target) {
+    let mut rows = match landed_entries(db, &target) {
         Ok(rows) => rows,
         Err(error) => {
             report
@@ -477,6 +543,9 @@ fn sweep_with_db(cfg: &Config, repo_root: &Path, force: bool, db: &Db) -> SweepR
             return report;
         }
     };
+    if let Some(selected) = selected {
+        rows.retain(|(row, _)| selected.iter().any(|entry| entry.worktree == row.worktree));
+    }
     let identity = match crate::merge_lifecycle::repository_identity(repo_root) {
         Ok(identity) => identity,
         Err(error) => {
@@ -489,6 +558,9 @@ fn sweep_with_db(cfg: &Config, repo_root: &Path, force: bool, db: &Db) -> SweepR
     let mut entries = Vec::new();
     let now = util::now();
     for (row, enqueue_identity) in &rows {
+        if cancelled() {
+            break;
+        }
         let held = merge_sweep::CleanupHold::from_detail(row.error_detail.as_deref()).is_some();
         // Held rows have already completed worktree collection, so their
         // deleted paths cannot establish ownership. Use the repository
@@ -590,6 +662,9 @@ fn sweep_with_db(cfg: &Config, repo_root: &Path, force: bool, db: &Db) -> SweepR
         merge_sweep::due(&entries, now, mq.merged_ttl_secs)
     };
     for entry in due {
+        if cancelled() {
+            break;
+        }
         let snapshot = rows
             .iter()
             .find(|(r, _)| r.worktree == entry.worktree)
@@ -2088,6 +2163,28 @@ mod tests {
         assert!(!wt.exists());
         assert_eq!(db.list_merge_queue().unwrap().len(), 1);
         assert!(db.worktree_record(wt.to_str().unwrap()).unwrap().is_none());
+    }
+
+    #[test]
+    fn zero_ttl_keeps_landed_worktrees_even_when_forced() {
+        let isolation = crate::merge_lifecycle::TestIsolation::new();
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let db = Db::open_memory().unwrap();
+        let (root, wt) = fixture(&parent, "zero-ttl", &db, &isolation);
+        let mut cfg = local_config();
+        cfg.merge_queue.on_landed = OnLanded::Expire;
+        cfg.merge_queue.target_branch = "main".into();
+        cfg.merge_queue.merged_ttl_secs = 0;
+
+        let before = db.list_merge_queue().unwrap();
+        for force in [false, true] {
+            let report = sweep_with_db(&cfg, &root, force, &db);
+            assert!(report.is_empty(), "force={force}: {report:?}");
+            assert!(wt.exists(), "force={force}");
+            assert_eq!(db.list_merge_queue().unwrap(), before, "force={force}");
+            assert!(db.worktree_record(wt.to_str().unwrap()).unwrap().is_some());
+        }
     }
 
     #[test]

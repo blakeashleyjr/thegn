@@ -347,6 +347,32 @@ impl SshPlacement {
         v
     }
 
+    /// Build an SSH stdio bridge to a service bound to the remote host's
+    /// loopback. The client-side listener owns the local endpoint; this argv
+    /// only opens the selected remote TCP destination.
+    pub fn tcp_forward_argv(&self, remote_port: u16) -> Vec<String> {
+        // Private preview starts can run on the host event loop. Avoid
+        // `ssh_base`, whose ControlMaster setup may create the run directory.
+        let mut argv = crate::remote::ssh_base(self.port, self.forward_agent, true);
+        if let Some(cfg) = &self.ssh_config {
+            argv.push("-F".into());
+            argv.push(cfg.clone());
+        }
+        if let Some(jump_host) = &self.jump_host {
+            argv.push("-J".into());
+            argv.push(jump_host.clone());
+        }
+        if let Some(identity) = &self.identity {
+            argv.push("-i".into());
+            argv.push(identity.clone());
+        }
+        argv.extend(self.extra_args.iter().cloned());
+        argv.push("-W".into());
+        argv.push(format!("127.0.0.1:{remote_port}"));
+        argv.push(self.host.clone());
+        argv
+    }
+
     /// Wrap a backend argv for the interactive pane (mosh or ssh -t).
     fn interactive_wrap(&self, backend_argv: &[String]) -> Vec<String> {
         // dtach wrappers to preserve network persistence without multiplexer
@@ -717,6 +743,24 @@ pub enum Placement {
     },
 }
 
+/// A placement family without a client-side TCP forwarding adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardUnsupported {
+    pub placement: String,
+}
+
+impl std::fmt::Display for ForwardUnsupported {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} placement does not support private TCP forwarding",
+            self.placement
+        )
+    }
+}
+
+impl std::error::Error for ForwardUnsupported {}
+
 impl Placement {
     /// Local placement runs argv directly with no wrapping.
     pub fn is_local(&self) -> bool {
@@ -810,6 +854,17 @@ impl Placement {
         }
     }
 
+    /// Build a byte-stream bridge to a service on the selected placement's
+    /// loopback, when that placement has an adapter.
+    pub fn tcp_forward_argv(&self, remote_port: u16) -> Result<Vec<String>, ForwardUnsupported> {
+        match self {
+            Placement::Ssh(ssh) => Ok(ssh.tcp_forward_argv(remote_port)),
+            _ => Err(ForwardUnsupported {
+                placement: self.kind(),
+            }),
+        }
+    }
+
     /// The control-plane argv that probes for `bin` on a remote placement.
     /// Probes through a *login* shell (`sh -lc`), matching the login-shell
     /// semantics of every real remote exec (OciRunner::control_shell_argv,
@@ -820,7 +875,11 @@ impl Placement {
     /// definite absent answer (`command -v` failed, exit still 0 via `||`) is
     /// distinguishable from ssh never reaching the remote (no sentinel) — see
     /// [`classify_probe`].
+    ///
+    /// `bin` is shell-quoted: it is a parameter of a public probe, and an
+    /// unquoted name would run as script text on the remote host.
     fn probe_argv(&self, bin: &str) -> Vec<String> {
+        let bin = util::sh_quote(bin);
         let probe = vec![
             "/bin/sh".to_string(),
             "-lc".to_string(),
@@ -990,28 +1049,46 @@ fn run_argv_bounded(argv: &[String], timeout: std::time::Duration) -> Result<(),
             stderr: Some(64 * 1024),
         },
     );
+    // The error reaches `thegn env up/down`, the sandbox-halt surface and
+    // logs. A provider `up_command`/`down_command` can carry a credential
+    // flag, and the command's stderr is remote-controlled text (an API
+    // server's reply), so neither is echoed raw.
+    let shown = lifecycle_command_display(argv);
     match outcome {
-        proc::ProcOutcome::Timeout(_) => Err(format!(
-            "`{}` timed out after {}s",
-            argv.join(" "),
-            timeout.as_secs()
-        )),
-        proc::ProcOutcome::Spawn(_) => Err(format!("`{}` could not run", argv.join(" "))),
+        proc::ProcOutcome::Timeout(_) => {
+            Err(format!("`{shown}` timed out after {}s", timeout.as_secs()))
+        }
+        proc::ProcOutcome::Spawn(_) => Err(format!("`{shown}` could not run")),
         other => {
             let success = other.exit_success();
             match other.into_stderr() {
                 Some((true, _)) => Ok(()),
-                Some((false, stderr)) => {
-                    Err(format!("`{}` failed: {}", argv.join(" "), stderr.trim()))
-                }
+                Some((false, stderr)) => Err(format!(
+                    "`{shown}` failed: {}",
+                    lifecycle_stderr_display(&stderr)
+                )),
                 None if success == Some(true) => Ok(()),
                 None => Err(format!(
-                    "`{}` failed (its exit could not be read cleanly)",
-                    argv.join(" ")
+                    "`{shown}` failed (its exit could not be read cleanly)"
                 )),
             }
         }
     }
+}
+
+/// A lifecycle argv as shown in an error: secret-bearing flag values and
+/// known credential shapes are redacted and terminal controls made inert.
+fn lifecycle_command_display(argv: &[String]) -> String {
+    let joined = crate::ci_log::redact(&crate::log_redact::redact_argv(argv).join(" "));
+    crate::terminal_text::display_text(&joined).into_owned()
+}
+
+/// A lifecycle command's captured stderr as shown in an error: known
+/// credential shapes and separate flag/value pairs redacted, terminal controls
+/// made inert.
+fn lifecycle_stderr_display(stderr: &str) -> String {
+    let redacted = crate::ci_log::redact(&crate::log_redact::redact_text(stderr.trim()));
+    crate::ci_log::inert_controls(&redacted).into_owned()
 }
 
 fn is_already_exists(error: &str) -> bool {
@@ -1116,6 +1193,50 @@ mod tests {
         assert_eq!(
             run_argv_bounded(&[], LIFECYCLE_TIMEOUT),
             Err("empty command".to_string())
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn lifecycle_errors_redact_credentials_and_neutralize_terminal_controls() {
+        // A provider `up_command` may carry an API token flag, and a failing
+        // command's stderr is remote-controlled text. Neither may reach the
+        // `env up` / sandbox-halt error verbatim.
+        let token = format!("ghp_{}", "a".repeat(36));
+        let script = format!(
+            "printf '%s\\033]52;c;cHduZWQ=\\007\\n' 'bad credential {token}' >&2; \
+             printf '%s %s\\n' \"$1\" \"$2\" >&2; exit 1"
+        );
+        let err = run_argv_bounded(
+            &argv(&["sh", "-c", &script, "--api-token", "flag-secret-value"]),
+            LIFECYCLE_TIMEOUT,
+        )
+        .expect_err("non-zero exit is an error");
+        assert!(err.contains("failed:"), "{err}");
+        assert!(err.contains("bad credential"), "stderr lost: {err}");
+        assert!(!err.contains(&token), "stderr token leaked: {err}");
+        assert!(
+            !err.contains("flag-secret-value"),
+            "separate flag value leaked in argv or stderr: {err}"
+        );
+        assert!(!err.contains('\u{1b}'), "raw ESC reached the error: {err}");
+        assert!(!err.contains('\u{7}'), "raw BEL reached the error: {err}");
+
+        let err = run_argv_bounded(
+            &argv(&[
+                "sh",
+                "-c",
+                "sleep 30",
+                "thegn-up",
+                "--token=flag-secret-value",
+            ]),
+            std::time::Duration::from_millis(200),
+        )
+        .expect_err("timeout is an error");
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            !err.contains("flag-secret-value"),
+            "argv token leaked on timeout: {err}"
         );
     }
 
@@ -1393,6 +1514,28 @@ mod tests {
         assert!(decoded.contains("-lc"), "probes via login shell: {decoded}");
         assert!(decoded.contains(PROBE_HIT) && decoded.contains(PROBE_MISS));
         assert!(decoded.contains("command -v podman"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn probe_argv_quotes_the_binary_name_so_it_cannot_run_as_script() {
+        // `probe_runtime` is public; a name carrying shell syntax must be
+        // looked up as one word, never executed on the placement.
+        let argv = Placement::Local.probe_argv("thegn-no-such-bin || printf INJECTED; false");
+        assert_eq!(argv[..2], ["/bin/sh".to_string(), "-lc".to_string()]);
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&argv[2])
+            .output()
+            .expect("run probe script");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains("INJECTED"),
+            "probe ran injected text: {stdout}"
+        );
+        assert_eq!(classify_probe(Some(0), &stdout), RuntimeProbe::Absent);
+        // An ordinary name is unchanged.
+        assert!(Placement::Local.probe_argv("podman")[2].contains("command -v podman "));
     }
 
     #[test]
@@ -2044,6 +2187,26 @@ mod tests {
         // No up/down command ⇒ ensure/teardown are no-ops.
         assert!(prov.ensure().is_ok());
         assert!(prov.teardown().is_ok());
+    }
+
+    #[test]
+    fn ssh_tcp_forward_uses_remote_loopback_and_other_placements_are_typed_unsupported() {
+        let ssh = Placement::Ssh(SshPlacement::plain(
+            "build-host-1".into(),
+            22,
+            false,
+            TransportKind::Ssh,
+        ));
+        let argv = ssh.tcp_forward_argv(5173).expect("SSH has a TCP adapter");
+        assert_eq!(argv[0], "ssh");
+        assert!(argv.windows(2).any(|pair| pair == ["-W", "127.0.0.1:5173"]));
+        assert_eq!(argv.last().map(String::as_str), Some("build-host-1"));
+
+        let refusal = Placement::Local
+            .tcp_forward_argv(5173)
+            .expect_err("local loopback needs no remote adapter");
+        assert_eq!(refusal.placement, "local");
+        assert!(refusal.to_string().contains("does not support"));
     }
 
     #[test]

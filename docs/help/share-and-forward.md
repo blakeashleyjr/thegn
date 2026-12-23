@@ -47,6 +47,18 @@ nonzero, because the port is no longer shared. Before startup returns, provider
 cleanup is best effort and a failed startup removes the pending record. Use
 `thegn share stop <port> --forget` only to remove the saved record; it does not
 touch the tunnel.
+
+A share started through the control API (`shares.start`, admin scope; the
+`share-worktree-port` action over `actions.invoke`) belongs to the daemon, not
+to the window that asked: it stays up after every window and client has closed,
+and the daemon does not idle-exit while it holds one. `shares.stop` (write
+scope) stops it. The daemon refuses to start a share on a port that already has
+a saved record from a thegn window or `thegn share start`, and leaves such a
+share alone when asked to stop. When the daemon itself stops, its tunnels stop
+with it and the saved records stay, so the next thegn window restores them.
+`forwards.add` and `forwards.remove` do the same for a port forward. Shares you
+start from the thegn window's own key or panel are still owned by that window.
+
 On Linux, `thegn share list` marks a share whose `thegn share start` process
 has exited (`up (owner exited)`; `"owner_state": "exited"` with `--json`).
 `thegn share stop` names that process and still asks you to check the client

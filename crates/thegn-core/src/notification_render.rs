@@ -280,16 +280,28 @@ pub fn truncate_escaped(
     format!("{prefix}{marker}")
 }
 
+/// Strip control characters and bidi formatting controls, and normalise line
+/// endings: a CRLF pair is one line break, and a lone CR becomes LF.
 fn sanitize(value: &str) -> String {
-    value
-        .chars()
-        .filter_map(|c| match c {
-            '\r' => Some('\n'),
-            '\n' | '\t' => Some(c),
-            c if c.is_control() => None,
-            c => Some(c),
-        })
-        .collect()
+    // Bidi overrides (U+202E and friends) are not `is_control`, but they can
+    // reorder untrusted text in a chat client to disguise a path or URL.
+    let value = crate::i18n_locale::neutralize_bidi_controls(value);
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\n' | '\t' => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Sanitize and escape raw text for a provider's markup dialect.
@@ -445,6 +457,46 @@ mod tests {
             MarkdownFlavor::Discord,
         );
         assert!(link.message.contains(r"\[Approve\]"), "{}", link.message);
+    }
+
+    #[test]
+    fn crlf_is_one_line_break() {
+        // Regression: `\r` mapped to `\n` on its own, so every CRLF line
+        // ending (Windows logs, forge bodies) became a blank line.
+        let rendered = render(
+            NotificationKind::LogError,
+            Priority::Notice,
+            "one\r\ntwo\rthree\n",
+            "s",
+            "w",
+            1,
+            MarkdownFlavor::Plain,
+        );
+        assert_eq!(rendered.message, "Log error: one\ntwo\nthree\n");
+    }
+
+    #[test]
+    fn bidi_controls_are_stripped_from_every_field() {
+        // Regression: U+202E is not `char::is_control`, so a right-to-left
+        // override in untrusted text reached chat sinks and could reorder a
+        // displayed path or URL.
+        let rendered = render(
+            NotificationKind::InboxItem,
+            Priority::Notice,
+            "invoice\u{202e}fdp.exe",
+            "src\u{2066}",
+            "/wt/\u{200f}a",
+            1,
+            MarkdownFlavor::Plain,
+        );
+        assert_eq!(rendered.message, "Inbox: invoicefdp.exe");
+        assert_eq!(rendered.source, "src");
+        assert_eq!(rendered.worktree, "/wt/a");
+        assert_eq!(
+            escape_text("a\u{202e}b", MarkdownFlavor::Slack),
+            "ab",
+            "escape_text shares the sanitizer"
+        );
     }
 
     #[test]

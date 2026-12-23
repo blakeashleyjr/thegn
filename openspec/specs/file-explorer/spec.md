@@ -83,10 +83,24 @@ attempt in the same PDF preview reuses that timeout outcome.
 - **THEN** the preview pane shows the data as a bounded, scrollable table of rows
   and columns
 
+#### Scenario: CSV rows end at LF, CRLF, or a lone CR
+
+- **WHEN** the user previews a `.csv` file whose rows are separated by LF, CRLF,
+  or a lone CR
+- **THEN** each terminator ends a row, including an empty CR-delimited row, and
+  a CR inside a quoted field remains data
+
 #### Scenario: CSV at the exact row cap is complete
 
-- **WHEN** a CSV contains exactly the preview row limit and no later row
+- **WHEN** a CSV contains exactly the preview row limit and no later row,
+  whether the last row ends with LF, CRLF, a lone CR, or no terminator
 - **THEN** the preview shows every row without a truncation indicator
+
+#### Scenario: CSV past the row cap is truncated
+
+- **WHEN** a CSV contains more than the preview row limit, including when the
+  only row past the limit is an empty row terminated by a lone CR
+- **THEN** the preview shows the first limit rows with a truncation indicator
 
 #### Scenario: Mermaid renders via the graphics path on a capable terminal
 
@@ -131,6 +145,18 @@ attempt in the same PDF preview reuses that timeout outcome.
 - **THEN** the preview pane shows extracted document paragraphs within its
   line and character limits, or a clear unavailable message when extraction
   cannot proceed
+
+#### Scenario: Word alternate content does not duplicate or hide text
+
+- **WHEN** a `.docx` document repeats a text box under `mc:Choice` and
+  `mc:Fallback`, or has a choice with no extractable text
+- **THEN** repeated text is shown once, while a textless choice falls back to
+  the text in `mc:Fallback`
+
+#### Scenario: Word nonbreaking hyphens remain visible
+
+- **WHEN** a `.docx` run contains `<w:noBreakHyphen/>`
+- **THEN** the extracted preview text shows it as `-`
 
 #### Scenario: Archives fall back to a bounded entry listing
 
@@ -177,13 +203,33 @@ integration (git-status linemode, accent theming, drawer control channel,
 private config isolation, image-preview policy), and integrations MUST be
 attempted only when their caps bit is set. A non-empty `[drawer] command` with
 `kind` unset MUST resolve to `custom` so existing configs keep today's
-behavior.
+behavior. Lenient config load keeps a reserved `[drawer] kind` and surfaces a
+reserved-kind diagnostic from the provider probe; at runtime a reserved kind
+with a nonblank `[drawer] command` SHALL resolve to `custom` (the command is
+whitespace-split into argv, with no yazi config seeding, theming, or
+control-channel scanning), while a reserved kind with an absent or blank
+command SHALL fall back to `yazi`.
 
 #### Scenario: Swapping to a custom manager degrades cleanly
 
 - **WHEN** `[drawer] command = "lf"` is set with no `kind`
 - **THEN** the drawer spawns `lf` in the worktree as a plain contained PTY,
   and no yazi config seeding, theming, or control-byte scanning is attempted
+
+#### Scenario: A reserved kind with a command runs as custom
+
+- **WHEN** a config sets `[drawer] kind = "lf"` and `command = "lf -x"`
+- **THEN** the runtime selects the capless `custom` provider, splitting the
+  command into argv and skipping yazi config seeding and control-channel
+  scanning, while strict validation still rejects `lf` as reserved and the
+  provider probe still reports the reserved-kind diagnostic
+
+#### Scenario: A reserved kind without a command falls back to yazi
+
+- **WHEN** a config sets `[drawer] kind = "lf"` with no command
+- **THEN** the runtime selects the default `yazi` provider, while strict
+  validation rejects `lf` as reserved and the provider probe still reports the
+  reserved-kind diagnostic
 
 #### Scenario: A reserved kind is rejected under strict validation
 
