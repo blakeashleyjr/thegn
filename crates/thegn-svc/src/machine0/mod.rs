@@ -3406,7 +3406,6 @@ mod tests {
                             .to_string()
                     };
                     if stream.write_all(response.as_bytes()).await.is_err() {
-                        return;
                     }
                 });
             }
