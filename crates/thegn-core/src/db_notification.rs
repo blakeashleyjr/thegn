@@ -1291,6 +1291,18 @@ impl Db {
         Ok((rows, truncated))
     }
 
+    /// Whether any dispatch row exists for `issue_id` at `stage`. An indexed
+    /// existence probe (the `issue_id` prefix of
+    /// `idx_agent_dispatches_issue_worktree`), so callers that ask per row
+    /// never scan the roster or decode note and report bodies.
+    pub fn has_dispatch_for_issue_stage(&self, issue_id: &str, stage: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            HAS_DISPATCH_FOR_ISSUE_STAGE_SQL,
+            params![issue_id, stage],
+            |row| row.get::<_, bool>(0),
+        )?)
+    }
+
     /// The newest plain (stage-less) dispatch for `worktree` by `agent`, read
     /// through a scoped query instead of a whole-roster scan. Blank stages are
     /// matched with Rust's Unicode-aware trim; typed pipeline rows never fall
@@ -1632,6 +1644,10 @@ impl Db {
 const DISPATCH_COLS: &str = "id, issue_id, worktree_path, agent_name, dispatched_at_ms, status, \
      stage, parent_id, session_id, artifact_path, note, chunk_path, report, exit_code, \
      exited_at_ms";
+
+/// Existence probe behind `Db::has_dispatch_for_issue_stage`.
+const HAS_DISPATCH_FOR_ISSUE_STAGE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM agent_dispatches \
+     WHERE issue_id = ?1 AND stage = ?2)";
 
 /// The text-free dispatch columns used by display and summary readers.
 const ROSTER_DISPATCH_COLS: &str = "id, issue_id, worktree_path, agent_name, dispatched_at_ms, status, \
@@ -3166,6 +3182,60 @@ mod tests {
         assert!(
             !cursor_details.contains("TEMP B-TREE"),
             "cursor query must avoid a temporary sort; plan:\n{cursor_details}"
+        );
+    }
+
+    #[test]
+    fn has_dispatch_for_issue_stage_probes_the_issue_index() {
+        let db = Db::open_memory().unwrap();
+        // 500 rows of an unrelated issue, so the probe has to skip them all.
+        seed_dispatch_rows(&db, 500, "done");
+        db.put_agent_dispatch(crate::issue::NewDispatch {
+            issue_id: "linear:THE-1",
+            worktree_path: "/wt/lane",
+            agent_name: "codex",
+            stage: Some("coder"),
+            parent_id: None,
+            session_id: None,
+            artifact_path: None,
+            chunk_path: None,
+        })
+        .unwrap();
+        assert!(
+            db.has_dispatch_for_issue_stage("linear:THE-1", "coder")
+                .unwrap()
+        );
+        assert!(
+            !db.has_dispatch_for_issue_stage("linear:THE-1", "review")
+                .unwrap()
+        );
+        assert!(
+            !db.has_dispatch_for_issue_stage("linear:THE-2", "coder")
+                .unwrap()
+        );
+        // A stage-less row never matches a named stage.
+        assert!(
+            !db.has_dispatch_for_issue_stage("linear:CAP", "coder")
+                .unwrap()
+        );
+
+        let sql = format!("EXPLAIN QUERY PLAN {HAS_DISPATCH_FOR_ISSUE_STAGE_SQL}");
+        let mut statement = db.conn().prepare(&sql).unwrap();
+        let plan = statement
+            .query_map(params!["linear:THE-1", "coder"], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            plan.contains("idx_agent_dispatches_issue_worktree"),
+            "the probe must seek the issue index, not scan the roster; plan:\n{plan}"
+        );
+        assert!(
+            !plan.contains("SCAN agent_dispatches"),
+            "the probe must not scan the roster; plan:\n{plan}"
         );
     }
 
