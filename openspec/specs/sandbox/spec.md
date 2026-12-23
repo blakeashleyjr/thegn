@@ -1956,8 +1956,15 @@ headlessly.
 
 #### Scenario: SSH seeding surfaces a bounded remote-home diagnostic
 
-- **WHEN** resolving `$HOME` over SSH fails while seeding a local worktree
-- **THEN** the CLI error includes the bounded, sanitized SSH stderr tail
+- **WHEN** resolving `$HOME` over SSH is attempted while seeding a local
+  worktree
+- **THEN** the probe is bounded by a finite 60-second deadline and a 16 KiB
+  stdout cap, and a failure error includes the bounded, sanitized SSH stderr
+  tail
+- **AND** a `$HOME` answer must be strictly decoded UTF-8 forming an absolute
+  path with no control characters except at most one final newline; invalid,
+  relative, control-bearing, or over-cap answers are refused without rewriting
+  the pathname
 
 #### Scenario: `env create` refuses a name `env set` would refuse
 
