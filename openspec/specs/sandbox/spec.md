@@ -1535,8 +1535,15 @@ SHALL exclude that record from the capacity count.
 SSH-backed remote file writes SHALL decode and chmod a same-directory
 owner-only temporary file with a bounded name before atomically renaming it to
 the exact destination. A directory at the destination SHALL cause the write to
-fail without placing the staged file inside it. Remote directory listings
-SHALL use NUL-delimited entries so names containing newlines remain intact.
+fail without placing the staged file inside it. Remote file operations —
+reads (bounded and unbounded), writes, listings, and deletes — SHALL pass
+nonempty relative paths to the remote shell as literal `./`-prefixed operands
+so that dash-leading, parenthesized, or `!` names are never parsed as command
+options or `find` expression tokens; absolute paths SHALL remain absolute.
+Remote directory listings SHALL use NUL-delimited entries so names containing
+newlines remain intact. A failed remote read SHALL report the remote stderr
+diagnostic with the exit status (or the exit status alone when stderr is
+empty).
 
 #### Scenario: Missing ledger state cannot authorize deletion
 
@@ -1646,6 +1653,19 @@ SHALL use NUL-delimited entries so names containing newlines remain intact.
 
 - **WHEN** the SSH write destination is a directory
 - **THEN** the write fails and leaves the directory without a staged file
+
+#### Scenario: Remote file operations treat relative names literally
+
+- **WHEN** an SSH file operation targets a relative name starting with `-`,
+  `(`, or `!`, including a file named `-` read with or without a size bound
+- **THEN** it reads, lists, writes, or deletes that literal entry and never
+  interprets the name as a command option or `find` expression
+
+#### Scenario: Failed SSH reads include the remote reason
+
+- **WHEN** an SSH read fails remotely with a diagnostic on stderr
+- **THEN** the returned error includes both the exit status and the remote
+  diagnostic, and a failed bounded read reports the same reason
 
 #### Scenario: Scoped VPS capacity is shared across controllers
 
