@@ -2581,7 +2581,7 @@ mod tests {
         drive_blocking(&cfg, &repo, |m| sent.borrow_mut().push(m));
         let sent = sent.into_inner();
         assert_eq!(sent.len(), 1);
-        assert!(matches!(&sent[0], DriveMsg::Failed(m) if m.contains("refused")));
+        assert!(matches!(&sent[0], DriveMsg::ConfigRefused(m) if m.contains("refused")));
     }
 
     #[test]
