@@ -26,7 +26,8 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 use tokio::sync::{Notify, mpsc};
 
-use thegn_core::config::Config;
+use thegn_core::config::{Config, PushKind};
+use thegn_core::config_push::PushSinkConfig;
 use thegn_core::push_inbox::{self, Counters, Outcome, RateLimiter, ReplayGuard};
 use thegn_core::store::ControlStore;
 use thegn_svc::control::PushedNote;
@@ -41,6 +42,20 @@ use super::service::{DaemonService, SharedDb};
 const MAX_EXEC_PER_MINUTE: u32 = 30;
 /// Backlog of raw messages buffered between the subscriber and the executor.
 const RAW_BUFFER: usize = 256;
+
+/// Build the explicit reply sink from the inbox's ntfy server/token and reply
+/// topic. Named outbound sinks are ignored so a reply never goes to a
+/// different chat audience.
+fn reply_sink(push: &thegn_core::config::PushConfig, reply_topic: &str) -> PushSinkConfig {
+    PushSinkConfig {
+        name: "inbox-reply".into(),
+        kind: PushKind::Ntfy,
+        server: push.server.clone(),
+        topic: reply_topic.trim().to_string(),
+        token: push.token.clone(),
+        ..PushSinkConfig::default()
+    }
+}
 
 /// Start the command inbox if (and only if) it is enabled and validly
 /// configured. A no-op — with a logged reason — otherwise. Spawns two daemon
@@ -79,13 +94,13 @@ pub fn spawn(
     // separate.
     let subscriber = NtfySubscriber::new(&push.server, &inbox.topic, push.resolved_token());
 
-    // Optional reply publisher, pointed at the reply topic.
+    // Optional reply publisher, always targeting the explicit inbox reply
+    // topic on the outbound ntfy server/token, never a named outbound sink.
     let reply_provider: Option<Box<dyn PushProvider>> = if inbox.reply_topic.trim().is_empty() {
         None
     } else {
-        let mut rc = push.clone();
-        rc.topic = inbox.reply_topic.clone();
-        thegn_svc::push::provider_for(&rc)
+        let sink = reply_sink(push, &inbox.reply_topic);
+        thegn_svc::push::provider_for_sink(&sink)
     };
 
     let state = ControlState {
@@ -329,5 +344,45 @@ mod tests {
             code.contains("execute_admitted(&state, &acc)"),
             "the executor loop must dispatch through execute_admitted"
         );
+    }
+
+    #[test]
+    fn reply_sink_uses_explicit_inbox_target_not_named_sinks() {
+        use super::reply_sink;
+        use thegn_core::config::PushConfig;
+        use thegn_core::config_push::PushSinkConfig;
+        use thegn_svc::push::provider_for_sink;
+
+        let named = PushConfig {
+            kind: thegn_core::config::PushKind::Ntfy,
+            server: "https://ntfy.example".into(),
+            topic: "outbound".into(),
+            sinks: vec![PushSinkConfig {
+                name: "slack".into(),
+                kind: thegn_core::config::PushKind::Slack,
+                url: "env:UNSET_SLACK_REPLY_TEST".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let sink = reply_sink(&named, "inbox-replies");
+        assert_eq!(sink.kind, thegn_core::config::PushKind::Ntfy);
+        assert_eq!(sink.server, "https://ntfy.example");
+        assert_eq!(sink.topic, "inbox-replies");
+        assert_eq!(sink.token, named.token);
+        let provider = provider_for_sink(&sink).expect("public reply topic builds ntfy provider");
+        assert_eq!(provider.kind(), thegn_core::config::PushKind::Ntfy);
+
+        let legacy = PushConfig {
+            kind: thegn_core::config::PushKind::Ntfy,
+            server: "https://ntfy.example".into(),
+            topic: "outbound".into(),
+            ..Default::default()
+        };
+        let legacy_sink = reply_sink(&legacy, "inbox-replies");
+        assert_eq!(legacy_sink.kind, thegn_core::config::PushKind::Ntfy);
+        assert_eq!(legacy_sink.server, "https://ntfy.example");
+        assert_eq!(legacy_sink.topic, "inbox-replies");
+        assert_eq!(legacy_sink.token, legacy.token);
     }
 }

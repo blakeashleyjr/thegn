@@ -45,8 +45,9 @@ daemon) and "outside thegn" — everything else. `cpu` orders the tree by CPU
 (percent of one core, like `top`, with each row's share of the masthead total
 beside it); `mem` orders it by resident memory. Panes of parked workspaces are
 included. Only worktrees with live processes are listed (the heaviest eight),
-with one "N idle worktrees" line for the rest. A second click on the same stat
-still opens the full system monitor on that tab. Move the cursor through the
+with one "N idle worktrees" line for the rest — or "N unsampled worktrees"
+while per-pane totals are unavailable, so nothing unmeasured is called idle. A
+second click on the same stat still opens the full system monitor on that tab. Move the cursor through the
 breakdown with `j`/`k`: `↵` on a process opens the Processes tab filtered to
 it, where `k` kills it after a confirmation; `p` on a worktree or pane row
 shows that row's processes there.
@@ -99,12 +100,13 @@ and the burn is recent usage at the published CPU and memory rates, shown with
 an `est.` suffix (`$0.12/h est.`). The read is account-wide, so sprites that
 another host or session created on the same account count too (they show as
 unrecorded in `thegn fleet list`). Spend billed today keeps the widget on the
-bar even while nothing burns. When the usage API reports an incomplete window,
-the figure is a lower bound: the widget shows `≥` before it (`≥$0.12/h est.`),
+bar even while nothing burns. When the usage API reports an incomplete window
+or a usage read fails, the figure is a lower bound: the failed window
+contributes zero and the widget shows `≥` before it (`≥$0.12/h est.`),
 rounding partial hourly values down to cents (`$0.004/h` displays as
-`≥$0.00/h`). The marker remains visible for a zero-valued partial reading,
-including with an empty fleet. Its popup lists "sprites usage: partial window:
-lower bound". A
+`≥$0.00/h`). The marker remains visible for a zero-valued partial or failed
+reading, including with an empty fleet. Its popup lists "sprites usage: partial
+window: lower bound". A
 `[placement.price]` entry for `sprites` takes precedence over usage pricing.
 
 The meter is one combined burn: provider VMs plus **metered AI spend**, the
@@ -208,8 +210,9 @@ work at all. In steady state, with the default settings:
 
 `max_scan_per_round` still bounds the walks in a round; how many worktrees a
 round may _look at_ adapts to how many you have, so the scanners always reach
-an idle state. Past about 1,000 worktrees the refresh interval is stretched
-rather than examining more per round. A chip that is absent means "not
+an idle state. Past about 1,000 worktrees (more if you raise `max_scan_per_round`
+above the 512-row examine bound, which then becomes the bound) the refresh
+interval is stretched rather than examining more per round. A chip that is absent means "not
 measured" — remote and provider worktrees are deliberately never measured on the
 host (their checkout lives in the env, so the host path would be a stub), and
 neither widget ever prints a placeholder zero. Turn either off with

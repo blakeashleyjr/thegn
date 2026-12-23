@@ -140,17 +140,17 @@ impl Fixture {
         }
     }
 
-    fn configure_bundle(&self, path: &Path) {
+    fn configure_serve(&self, body: &str) {
         let config_dir = self.path.join("config/thegn");
         std::fs::create_dir_all(&config_dir).unwrap();
-        std::fs::write(
-            config_dir.join("config.toml"),
-            format!(
-                "[serve]\nbrowser_bundle_dir = {:?}\n",
-                path.to_string_lossy()
-            ),
-        )
-        .unwrap();
+        std::fs::write(config_dir.join("config.toml"), body).unwrap();
+    }
+
+    fn configure_bundle(&self, path: &Path) {
+        self.configure_serve(&format!(
+            "[serve]\nbrowser_bundle_dir = {:?}\n",
+            path.to_string_lossy()
+        ));
     }
 
     fn command(&self) -> Command {
@@ -427,6 +427,116 @@ async fn cli_serve_tcp_pairs_and_requires_a_token() {
         !socket.exists(),
         "serve removes its Unix socket on shutdown"
     );
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "integration test runs and reaps the real binary"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_serve_health_listener_serves_only_health_and_ready() {
+    let fixture = Fixture::new();
+    fixture.configure_serve("[serve]\nhealth_bind = \"127.0.0.1:0\"\n");
+    let mut child = ServerChild {
+        child: fixture.command().spawn().unwrap(),
+        finished: false,
+    };
+    let stdout = child.child.stdout.take().expect("serve stdout is piped");
+    let (line_tx, line_rx) = mpsc::channel();
+    let reader = std::thread::Builder::new()
+        .name("thegn-t-healthout".into())
+        .spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                match line {
+                    Ok(line) => {
+                        if line_tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut health = None;
+    while Instant::now() < deadline && health.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match line_rx.recv_timeout(remaining.min(Duration::from_secs(1))) {
+            Ok(line) if line.contains("health probe listening on ") => {
+                let address = line
+                    .split_once("health probe listening on ")
+                    .and_then(|(_, rest)| rest.split_once(" (").map(|(addr, _)| addr))
+                    .expect("health line contains a bound address");
+                health = Some(address.parse::<std::net::SocketAddr>().unwrap());
+            }
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let health = health.expect("serve announces its health listener within 20s");
+
+    let http = thegn_svc::reqwest_client_builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("bounded loopback HTTP client");
+    let health_response = http
+        .get(format!("http://{health}/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health_response.status(), reqwest::StatusCode::OK);
+    let health_json: serde_json::Value = health_response.json().await.unwrap();
+    assert_eq!(health_json["ok"].as_bool(), Some(true));
+
+    let ready_response = http
+        .get(format!("http://{health}/ready"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ready_response.status(), reqwest::StatusCode::OK);
+    let ready_json: serde_json::Value = ready_response.json().await.unwrap();
+    assert_eq!(ready_json["ok"].as_bool(), Some(true));
+    assert_eq!(ready_json["checks"]["db"]["ready"].as_bool(), Some(true));
+    assert_eq!(
+        ready_json["checks"]["daemon"]["ready"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(ready_json["checks"]["relay"]["ready"].as_bool(), Some(true));
+
+    for path in [
+        "/",
+        "/pair",
+        "/v1/pair",
+        "/v1/me",
+        "/v1/pairings",
+        "/v1/sessions",
+        "/daemon/scope",
+        "/healthz",
+    ] {
+        let response = http
+            .get(format!("http://{health}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND, "{path}");
+    }
+    let pair = http
+        .post(format!("http://{health}/v1/pair"))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pair.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let status = child
+        .terminate()
+        .expect("normal SIGTERM exit within five seconds");
+    assert!(status.success(), "serve exits cleanly on SIGTERM: {status}");
+    reader.join().unwrap();
 }
 
 #[allow(

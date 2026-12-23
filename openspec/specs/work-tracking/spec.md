@@ -203,7 +203,8 @@ refetched task's project; if the task moved projects, the write SHALL be
 reported as unverified. A "my issues" listing that cannot resolve the
 authenticated user SHALL report an empty partial list rather than every task
 in scope. Device login SHALL bound polling waits and requests, including
-response bodies, by its deadline. It SHALL keep polling through server errors
+response bodies, by its deadline, and SHALL NOT buffer a device-flow response
+body larger than 64 KiB. It SHALL keep polling through server errors
 with no non-empty OAuth error code and report the last server error if it times
 out.
 

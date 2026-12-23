@@ -33,7 +33,10 @@ const CACHE_CAPACITY: usize = 64;
 fn make_room<T>(cache: &mut HashMap<PathBuf, (T, Instant)>, path: &Path) {
     if !cache.contains_key(path)
         && cache.len() >= CACHE_CAPACITY
-        && let Some(oldest) = cache.keys().next().cloned()
+        && let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, (_, at))| *at)
+            .map(|(key, _)| key.clone())
     {
         cache.remove(&oldest);
     }
@@ -428,6 +431,34 @@ mod tests {
             Some(BRANCH_CACHE_TTL + Duration::from_secs(1)),
             BRANCH_CACHE_TTL
         ));
+    }
+
+    /// Regression: a full cache evicted whichever key the map iterated first,
+    /// which could be the entry stored a moment ago for the active repo.
+    #[test]
+    fn a_full_cache_evicts_its_oldest_entry() {
+        let base = Instant::now();
+        let key = |i: usize| PathBuf::from(format!("/tmp/thegn-branch-cache-evict/{i}"));
+        let mut cache: HashMap<PathBuf, (usize, Instant)> = (0..CACHE_CAPACITY)
+            .map(|i| (key(i), (i, base + Duration::from_secs(i as u64 + 1))))
+            .collect();
+        // Refreshing a key that is already cached evicts nothing.
+        make_room(&mut cache, &key(3));
+        assert_eq!(cache.len(), CACHE_CAPACITY);
+
+        // Make an existing entry -- not the map's first iterated key -- the
+        // unique oldest in place, so the old `keys().next()` implementation
+        // must drop a different key on every run.
+        let first = cache.keys().next().cloned().expect("cache is full");
+        let oldest = (0..CACHE_CAPACITY)
+            .map(key)
+            .find(|candidate| candidate != &first)
+            .expect("a key other than the first iterated one");
+        cache.get_mut(&oldest).expect("oldest key present").1 = base;
+        make_room(&mut cache, &key(CACHE_CAPACITY));
+        assert_eq!(cache.len(), CACHE_CAPACITY - 1);
+        assert!(!cache.contains_key(&oldest), "the oldest entry survived");
+        assert!(cache.contains_key(&first), "evicted a different key");
     }
 
     #[test]

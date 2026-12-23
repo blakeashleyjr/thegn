@@ -164,6 +164,18 @@ impl Coverage {
         if !ev.paths.is_empty() && ev.paths.iter().all(|p| is_git_bookkeeping(p, &rules.roots)) {
             return;
         }
+        // Confirmed-irrelevant siblings of the global excludes file (shell
+        // history in `$HOME`, say) are seen only because its parent is watched;
+        // nothing Git reads. Any other sibling there can be a config, attributes
+        // or included config file and must invalidate coverage.
+        if !ev.paths.is_empty()
+            && ev
+                .paths
+                .iter()
+                .all(|p| is_irrelevant_global_ignore_sibling(p, rules))
+        {
+            return;
+        }
         // Ignored worktree paths are outside this watcher's coverage contract.
         // Filter them before advancing the generation: cargo artifacts and
         // ignored dependency trees cannot invalidate cached Git reads.
@@ -239,14 +251,11 @@ impl Coverage {
             }
         }
         // The prune plan and the exclude rules were derived at registration.
-        if ev.paths.iter().any(|p| {
-            rules.global_ignore.as_deref() == Some(p)
-                || p.file_name().is_some_and(|n| n == ".gitignore")
-                || (p.file_name().is_some_and(|n| n == "exclude")
-                    && p.parent()
-                        .and_then(Path::file_name)
-                        .is_some_and(|d| d == "info"))
-        }) {
+        if ev
+            .paths
+            .iter()
+            .any(|p| invalidates_ignore_coverage(p, rules))
+        {
             self.withdraw();
         }
     }
@@ -262,6 +271,74 @@ fn ignored_event_path(p: &Path, ignore: &IgnoreRules) -> bool {
     } else {
         crate::git_watch::is_panel_excluded_path(p, &ignore.root) || ignore.is_ignored_as(p, false)
     }
+}
+
+/// Direct entries that are local shell or editor state, never Git
+/// configuration. Only these recognised names are safe to suppress beside the
+/// global excludes file; any other sibling might be a Git config, attributes or
+/// included config file.
+const IRRELEVANT_GLOBAL_SIBLING_FILES: &[&str] = &[
+    ".bash_history",
+    ".history",
+    ".lesshst",
+    ".mysql_history",
+    ".node_repl_history",
+    ".psql_history",
+    ".python_history",
+    ".sh_history",
+    ".sqlite_history",
+    ".viminfo",
+    ".wget-hsts",
+    ".zhistory",
+    ".zsh_history",
+];
+
+/// Whether `p` is another entry in the directory holding the global excludes
+/// file. That directory (often `$HOME` or the XDG `git` config directory) is
+/// watched non-recursively only so a replaced excludes file is noticed.
+fn is_global_ignore_directory_sibling(p: &Path, rules: &Rules) -> bool {
+    rules.global_ignore.as_deref().is_some_and(|global| {
+        p != global
+            && p.parent().is_some_and(|dir| Some(dir) == global.parent())
+            && !p.starts_with(&rules.ignore.root)
+            && !in_git_dir(p, &rules.roots)
+    })
+}
+
+/// Whether `p` is a sibling of the global excludes file that is proven
+/// irrelevant: a recognised shell or editor history file. Its parent is watched
+/// only for the excludes file, so these must neither move the generation nor
+/// drive a refresh.
+fn is_irrelevant_global_ignore_sibling(p: &Path, rules: &Rules) -> bool {
+    is_global_ignore_directory_sibling(p, rules)
+        && p.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| IRRELEVANT_GLOBAL_SIBLING_FILES.contains(&name))
+}
+
+/// Whether an event on `p` can change the effective ignore rules or the watch
+/// plan derived from them. A Git configuration input beside the global
+/// excludes file can redirect `core.excludesFile` (or add includes), so any
+/// unclassified sibling withdraws coverage as well as bumping.
+fn invalidates_ignore_coverage(p: &Path, rules: &Rules) -> bool {
+    rules.global_ignore.as_deref() == Some(p)
+        || (is_global_ignore_directory_sibling(p, rules)
+            && !is_irrelevant_global_ignore_sibling(p, rules))
+        || p.file_name().is_some_and(|n| n == ".gitignore")
+        || (p.file_name().is_some_and(|n| n == "exclude")
+            && p.parent()
+                .and_then(Path::file_name)
+                .is_some_and(|d| d == "info"))
+}
+
+/// Whether one watcher event's paths ask for an immediate refresh. An event
+/// with no paths is unclassifiable and refreshes.
+fn event_paths_trigger_refresh(paths: &[PathBuf], rules: &Rules) -> bool {
+    paths.is_empty()
+        || paths.iter().any(|p| {
+            !is_irrelevant_global_ignore_sibling(p, rules)
+                && crate::git_watch::watcher_path_triggers_refresh(p, &rules.roots, &rules.ignore)
+        })
 }
 
 /// Classify the directory entry itself. `Path::is_dir` follows symlinks, but
@@ -803,18 +880,11 @@ fn build_ignore_rules(
     if let Some(path) = global_excludes_path(cwd) {
         add_root_ignore_source(&mut builder, &path);
     }
-    let mut excludes = Vec::new();
-    if let Some(path) = common_dir {
-        excludes.push(path.join("info/exclude"));
-    }
-    if let Some(path) = git_dir {
-        let candidate = path.join("info/exclude");
-        if !excludes.contains(&candidate) {
-            excludes.push(candidate);
-        }
-    }
-    for path in excludes {
-        add_root_ignore_source(&mut builder, &path);
+    // Git reads `info/exclude` from the COMMON dir only: a linked worktree's
+    // private gitdir (`.git/worktrees/<name>/info/exclude`) is never consulted,
+    // so loading it would prune and filter paths `git status` still lists.
+    if let Some(path) = common_dir.or(git_dir) {
+        add_root_ignore_source(&mut builder, &path.join("info/exclude"));
     }
     add_ignore_source(&mut builder, &cwd.join(".gitignore"));
     // The global excludes file is outside this watcher's registered roots;
@@ -1336,14 +1406,7 @@ pub(crate) fn build_diff_watcher_ordered(
                 // churn on commit/gc) never match: that allowlist is what keeps
                 // the old self-sustaining ~2 Hz refresh loop — which once read
                 // as a freeze — from coming back.
-                && (ev.paths.is_empty()
-                    || ev.paths.iter().any(|p| {
-                        crate::git_watch::watcher_path_triggers_refresh(
-                            p,
-                            &rules.roots,
-                            &rules.ignore,
-                        )
-                    }))
+                && event_paths_trigger_refresh(&ev.paths, &rules)
             {
                 // Model/Loc/Disk (+ MainRefMoved) share one window; the PR and
                 // remote-ref kicks (PR + CI + PR queue) have their own, so an
@@ -1744,6 +1807,33 @@ mod tests {
         assert!(
             crate::git_watch::prune_dir(&canonical.join("shared-excluded"), &rules),
             "linked worktrees read info/exclude from the common git dir"
+        );
+    }
+
+    #[test]
+    fn linked_worktree_private_gitdir_exclude_is_not_an_ignore_source() {
+        // Git never reads `.git/worktrees/<name>/info/exclude`: `git status`
+        // still lists `private-excluded/` as untracked, so the watcher must
+        // keep watching it rather than prune it from the plan.
+        let base = scratch("linked-private-exclude");
+        let main = repo(&base, "main", false);
+        let linked = base.join("linked");
+        git(
+            &main,
+            &["worktree", "add", "-b", "linked", linked.to_str().unwrap()],
+        );
+        let (gitdir, common) = resolve_git_dirs(&linked);
+        let common = common.unwrap();
+        let gitdir = gitdir.unwrap();
+        assert_ne!(gitdir, common, "a linked worktree has a private gitdir");
+        std::fs::create_dir_all(gitdir.join("info")).unwrap();
+        std::fs::write(gitdir.join("info/exclude"), "private-excluded/\n").unwrap();
+        std::fs::create_dir_all(linked.join("private-excluded")).unwrap();
+        let canonical = crate::git_watch::watch_canonical(&linked);
+        let rules = build_ignore_rules(&linked, &canonical, Some(&gitdir), Some(&common)).unwrap();
+        assert!(
+            !crate::git_watch::prune_dir(&canonical.join("private-excluded"), &rules),
+            "the private gitdir's info/exclude is not a Git ignore source"
         );
     }
 
@@ -2981,6 +3071,93 @@ mod tests {
             &replacement_rules.roots,
             &fresh
         ));
+    }
+
+    #[test]
+    fn siblings_of_the_global_ignore_file_neither_bump_nor_refresh() {
+        use notify::EventKind::Modify;
+        use notify::event::{DataChange, ModifyKind::Data};
+
+        // `core.excludesFile = ~/.gitignore_global` puts a non-recursive watch
+        // on `$HOME`; shell history written there on every command is not a
+        // worktree change.
+        let base = scratch("global-ignore-sibling");
+        let mut rules = rules_for(&base);
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let ignore_source = home.join(".gitignore_global");
+        std::fs::write(&ignore_source, "build/\n").unwrap();
+        rules.global_ignore = Some(ignore_source.clone());
+        let history = home.join(".zsh_history");
+        std::fs::write(&history, "ls\n").unwrap();
+        let viminfo = home.join(".viminfo");
+        std::fs::write(&viminfo, "x\n").unwrap();
+
+        let cov = live_cov();
+        let generation = cov.generation.load(Ordering::SeqCst);
+        for path in [&history, &viminfo] {
+            cov.observe(&ev(Modify(Data(DataChange::Any)), &[path]), &rules);
+            assert!(!event_paths_trigger_refresh(
+                std::slice::from_ref(path),
+                &rules
+            ));
+        }
+        assert_eq!(generation, cov.generation.load(Ordering::SeqCst));
+        assert!(cov.vouches());
+
+        // The excludes file itself still bumps, withdraws and refreshes, and a
+        // worktree path in the same event is never masked by a sibling.
+        let worktree_file = base.join("wt/a.txt");
+        assert!(event_paths_trigger_refresh(
+            &[history.clone(), worktree_file],
+            &rules
+        ));
+        assert!(event_paths_trigger_refresh(
+            std::slice::from_ref(&ignore_source),
+            &rules
+        ));
+        cov.observe(
+            &ev(Modify(Data(DataChange::Any)), &[&ignore_source]),
+            &rules,
+        );
+        assert_ne!(generation, cov.generation.load(Ordering::SeqCst));
+        assert!(!cov.vouches());
+    }
+
+    #[test]
+    fn git_config_siblings_invalidate_and_refresh() {
+        use notify::EventKind::Modify;
+        use notify::event::{DataChange, ModifyKind::Data};
+
+        // The default `$XDG_CONFIG_HOME/git/ignore` shares its directory with
+        // Git's `config` and `attributes`; editing either, or a file included
+        // by config, can redirect the effective excludes source.
+        let base = scratch("global-ignore-config");
+        let mut rules = rules_for(&base);
+        let config_dir = base.join("xdg").join("git");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let ignore_source = config_dir.join("ignore");
+        std::fs::write(&ignore_source, "notes.txt\n").unwrap();
+        rules.global_ignore = Some(ignore_source);
+        let config = config_dir.join("config");
+        std::fs::write(&config, "[core]\n\texcludesFile = empty-ignore\n").unwrap();
+        let attributes = config_dir.join("attributes");
+        let included = config_dir.join("included.gitconfig");
+
+        for path in [&config, &attributes, &included] {
+            let cov = live_cov();
+            let generation = cov.generation.load(Ordering::SeqCst);
+            assert!(event_paths_trigger_refresh(
+                std::slice::from_ref(path),
+                &rules
+            ));
+            cov.observe(&ev(Modify(Data(DataChange::Any)), &[path]), &rules);
+            assert_ne!(generation, cov.generation.load(Ordering::SeqCst));
+            assert!(
+                !cov.vouches(),
+                "a Git config sibling must withdraw stale ignore coverage"
+            );
+        }
     }
 
     #[test]

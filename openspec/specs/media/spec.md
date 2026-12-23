@@ -37,6 +37,65 @@ the helper's exit status when stderr is empty.
   empty stderr
 - **THEN** the backend error includes the helper's exit status
 
+### Requirement: Media source discovery is bounded
+
+The host SHALL apply the media operation budget to both media client
+construction and source listing. If either step does not complete within that
+budget, source discovery SHALL deliver a timeout result to the panel instead
+of leaving the request pending.
+
+#### Scenario: Client construction does not answer during source discovery
+
+- **WHEN** constructing the media client does not answer within the media
+  operation budget
+- **THEN** source discovery delivers a timeout result and wakes the panel
+
+#### Scenario: Source listing completes within the budget
+
+- **WHEN** client construction and listing players both complete within the
+  media operation budget
+- **THEN** source discovery delivers the listed players
+
+### Requirement: Transient MPD credential failures can recover
+
+The host SHALL retry MPD credential resolution after transient `Unavailable`
+or `OutcomeUnknown` failures, even when the media configuration has not
+changed. It SHALL continue to cache successful resolutions and definitive
+`Missing` or `Denied` results for the same credential configuration.
+
+#### Scenario: Credential backend recovers after a transient failure
+
+- **WHEN** MPD credential resolution returns `Unavailable` or
+  `OutcomeUnknown`, then succeeds for the same configuration on a later
+  attempt
+- **THEN** the later attempt resolves the credential and can construct the
+  MPD client
+
+#### Scenario: Definitive credential refusal remains cached
+
+- **WHEN** MPD credential resolution returns `Denied` for a configuration
+  and is requested again without a configuration change
+- **THEN** the cached refusal is returned without resolving the credential
+  again
+
+### Requirement: HTTP artwork schemes are case-insensitive and admitted safely
+
+The host SHALL accept HTTP and HTTPS artwork URLs regardless of the case of
+their scheme spelling. Every such URL SHALL still pass the existing URL
+admission checks, including rejection of credentials and disallowed
+destinations, and SHALL remain subject to redirect and response size limits.
+Other schemes SHALL be refused.
+
+#### Scenario: Uppercase HTTP artwork scheme is fetched
+
+- **WHEN** an otherwise admitted artwork URL uses an uppercase `HTTP` scheme
+- **THEN** the host fetches and decodes the artwork
+
+#### Scenario: Non-HTTP artwork scheme is refused
+
+- **WHEN** an artwork URL uses a scheme such as `ftp`
+- **THEN** the host refuses it before fetching
+
 # Media Specification
 
 ## Purpose

@@ -419,10 +419,52 @@ class ReleaseRendererTests(unittest.TestCase):
         flake = (ROOT / "flake.nix").read_text(encoding="utf-8")
         self.assertIn('sha256sum ${verifiedBinary}', release_entry)
         self.assertIn('test "$actual_digest" = "${metadata.binary_sha256}"', release_entry)
+        self.assertIn('(metadata.context or "release") == "release"', release_entry)
         self.assertIn('release-metadata.json', release_entry)
         self.assertIn("THEGN_BATTERIES_RELEASE_METADATA", batteries)
+        self.assertIn('THEGN_BATTERIES_CONTEXT="${context}"', batteries)
+        self.assertIn('THEGN_BATTERIES_BINARY="${thegn}/bin/thegn"', batteries)
+        self.assertIn('THEGN_BATTERIES_REINSTALL="${reinstallCommand}"', batteries)
+        self.assertIn('context ? "development"', batteries)
         self.assertIn("batteries = import ./nix/batteries.nix", flake)
+        self.assertIn('context = "development"', flake)
         self.assertIn("inherit pkgs thegn;", flake)
+        self.assertIn("--batteries-info", batteries)
+
+    def test_batteries_record_context_compatibility_and_discovery_fixtures(self) -> None:
+        binary = b"verified nix fixture binary"
+        digest = hashlib.sha256(binary).hexdigest()
+        current_record = {"schema_version": 1, "context": "release", "binary_sha256": digest}
+        legacy_record = {"schema_version": 1, "binary_sha256": digest}
+        wrong_record = {"schema_version": 1, "context": "development", "binary_sha256": digest}
+
+        def resolved_release_context(record: dict[str, object]) -> str:
+            return str(record.get("context", "release"))
+
+        self.assertEqual(digest, hashlib.sha256(binary).hexdigest())
+        self.assertEqual("release", resolved_release_context(current_record))
+        self.assertEqual("release", resolved_release_context(legacy_record))
+        self.assertNotEqual("release", resolved_release_context(wrong_record))
+        development_descriptor = {
+            "context": "development",
+            "binary": "/nix/store/development/bin/thegn",
+            "release_metadata": None,
+            "reinstall": "nix run .#batteries",
+        }
+        self.assertEqual("development", development_descriptor["context"])
+        self.assertIsNone(development_descriptor["release_metadata"])
+        self.assertEqual("/nix/store/development/bin/thegn", development_descriptor["binary"])
+        release_descriptor = {
+            "context": "release",
+            "binary": "/nix/store/release/bin/thegn",
+            "release_metadata": "/nix/store/release/share/thegn/release-metadata.json",
+            "reinstall": "nix run github:blakeashleyjr/thegn#batteries-release",
+        }
+        self.assertEqual("release", release_descriptor["context"])
+        self.assertEqual(digest, current_record["binary_sha256"])
+        self.assertIn("release-metadata.json", release_descriptor["release_metadata"])
+        self.assertEqual("nix run .#batteries", development_descriptor["reinstall"])
+        self.assertIn("batteries-release", release_descriptor["reinstall"])
 
 
 class ReleaseManifestTests(unittest.TestCase):
@@ -994,6 +1036,8 @@ class StagedPayloadTests(unittest.TestCase):
             run_id="12345",
         )
         self.assertEqual(release._sha256(output / "thegn"), metadata["binary_sha256"])
+        self.assertEqual("release", metadata["context"])
+        self.assertEqual(1, metadata["schema_version"])
         self.assertEqual(metadata, json.loads(metadata_path.read_text(encoding="utf-8")))
 
     def test_stage_verified_binary_refuses_missing_attestation_before_staging(self) -> None:

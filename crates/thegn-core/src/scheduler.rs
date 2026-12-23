@@ -141,11 +141,19 @@ pub fn pack_eligible(h: &HostSnapshot, r: &PlacementRequest) -> Result<(), Ineli
 }
 
 /// May `r` take `h` as a DEDICATED host? (Exclusive: the host must be empty.
-/// No spec/fits requirement — exclusivity is the resource guarantee.)
+/// Beyond the state, architecture and occupancy gates, a host with NO
+/// capacity spec has no fits requirement — exclusivity is the resource
+/// guarantee — but a host whose EFFECTIVE capacity (declared or probe-derived
+/// spec, with overcommit, headroom and safety haircuts) cannot hold the
+/// request's floor is out: the reservation is guarded by those same ceilings,
+/// so choosing it would fail every round and starve the autoscale lane.)
 pub fn dedicated_eligible(h: &HostSnapshot, r: &PlacementRequest) -> Result<(), Ineligible> {
     base_eligible(h, r)?;
     if h.tenants > 0 || h.has_dedicated_tenant {
         return Err(Ineligible::Occupied);
+    }
+    if h.capacity.spec.is_some() && !fits(&h.capacity, &r.req) {
+        return Err(Ineligible::NoCapacity);
     }
     Ok(())
 }
@@ -611,6 +619,46 @@ mod tests {
         let mut bare = snap("n");
         bare.trust = TrustClass::T0HostShell;
         assert_eq!(dedicated_eligible(&bare, &r), Ok(()));
+    }
+
+    /// An empty host whose declared spec is below the request's floor used to
+    /// win a dedicated decision; the capacity-guarded reservation then failed
+    /// every round, so the flow fell to exhaustion instead of provisioning a
+    /// template lane that fits.
+    #[test]
+    fn dedicated_skips_a_declared_host_too_small_for_the_floor() {
+        let mut r = req();
+        r.req.cpu_floor_milli = 6000; // > the 4-core spec of `snap`
+        let small = snap("small");
+        assert_eq!(dedicated_eligible(&small, &r), Err(Ineligible::NoCapacity));
+        // A spec-less host still serves a dedicated placement.
+        let mut specless = snap("specless");
+        specless.capacity.spec = None;
+        assert_eq!(dedicated_eligible(&specless, &r), Ok(()));
+        // A request that fits only because of overcommit stays eligible.
+        let mut scaled = snap("scaled");
+        scaled.capacity.overcommit_cpu_pct = 150;
+        assert_eq!(dedicated_eligible(&scaled, &r), Ok(()));
+
+        // Auto: the too-small empty host must not pre-empt a fitting lane.
+        let mut i = inputs(vec![snap("small")]);
+        i.autoscale.enabled = true;
+        i.autoscale.managed = vec![lane("hetzner", "cx42", "8", "16g", 1)];
+        let out = decide_placement(&r, &i, 100, 100);
+        assert!(
+            matches!(out.decision, PlacementDecision::Provision { ref template } if template.size == "cx42"),
+            "{:?}",
+            out.decision
+        );
+        // Dedicated mode likewise.
+        r.mode = PlacementModePref::Dedicated;
+        let out = decide_placement(&r, &i, 100, 100);
+        assert!(
+            matches!(out.decision, PlacementDecision::Provision { .. }),
+            "{:?}",
+            out.decision
+        );
+        assert_eq!(out.candidates[0].1, Some(Ineligible::NoCapacity));
     }
 
     // ── ranking ─────────────────────────────────────────────────────────────

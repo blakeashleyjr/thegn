@@ -69,7 +69,7 @@ pub(crate) fn land_branch(
     worktree: &Path,
 ) -> Result<(String, String, AttemptOutcome)> {
     let (branch, target, outcome, _) =
-        land_branch_pinned_with_options(cfg, worktree, None, None, false, None)?;
+        land_branch_pinned_with_options(cfg, worktree, None, None, false, None, false)?;
     Ok((branch, target, outcome))
 }
 
@@ -85,7 +85,7 @@ pub(crate) fn land_branch_pinned(
     expected_tip: Option<&str>,
 ) -> Result<(String, String, AttemptOutcome)> {
     let (branch, target, outcome, _) =
-        land_branch_pinned_with_options(cfg, worktree, expected_tip, None, false, None)?;
+        land_branch_pinned_with_options(cfg, worktree, expected_tip, None, false, None, false)?;
     Ok((branch, target, outcome))
 }
 
@@ -125,11 +125,20 @@ fn stale_candidate(
 }
 
 /// `land_branch_pinned` after `pull_before_land`, as `thegn land` does (THE-2477 Q3).
+/// This is the queue-aware landing path (`thegn merge land` and the panel/sidebar
+/// Land action), so it enforces the actual repository's effective queue policy
+/// before any provider pull, gate or ref write. Manual `thegn land` calls
+/// `land_branch_pinned_with_options` directly and keeps its independence from
+/// queue enablement.
 pub(crate) fn land_branch_pinned_pulled(
     cfg: &Config,
     worktree: &Path,
     expected_tip: Option<&str>,
 ) -> Result<PulledLand> {
+    let root = integrate::main_checkout(worktree).context("not inside a git repository")?;
+    if let Some(refusal) = integrate::repo_queue_refusal(cfg, &root) {
+        bail!("{refusal}");
+    }
     let pre = crate::provider_git::pull_before_land(cfg, &worktree.to_string_lossy())?;
     let (provider_land, line) = pre_land_quiet(&pre)?;
     if let Some(refusal) = stale_candidate(&pre, expected_tip) {
@@ -145,6 +154,7 @@ pub(crate) fn land_branch_pinned_pulled(
         None,
         false,
         branch_loc_override,
+        true,
     )?;
     Ok(PulledLand {
         branch,
@@ -170,6 +180,7 @@ fn branch_loc_for(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn land_branch_pinned_with_options(
     cfg: &Config,
     worktree: &Path,
@@ -177,19 +188,29 @@ fn land_branch_pinned_with_options(
     db: Option<&Db>,
     trust_gate: bool,
     branch_loc_override: Option<thegn_core::remote::GitLoc>,
+    require_queue_enabled: bool,
 ) -> Result<(String, String, AttemptOutcome, Option<TrustedGateAudit>)> {
     let root = integrate::main_checkout(worktree).context("not inside a git repository")?;
+    // Queue-aware landing enforces the actual repo's effective policy at the
+    // root this fold will use, so a changed preliminary resolution cannot slip a
+    // disabled or ambiguous repository past the gate. Manual `thegn land` keeps
+    // only the ambiguous-overlay refusal.
+    if require_queue_enabled {
+        if let Some(refusal) = integrate::repo_queue_refusal(cfg, &root) {
+            bail!("{refusal}");
+        }
+    } else if let Some(refusal) = cfg.workspace_overlay_refusal(&root) {
+        // THE-515: a refused (ambiguous) trusted overlay must not degrade to the
+        // global gate on the one path that forces auto_land on below.
+        anyhow::bail!("{}: {refusal}", root.display());
+    }
     let branch = match crate::merge_ops::branch_of(worktree) {
         Ok(Some(branch)) => branch,
         Ok(None) => anyhow::bail!("{}: not on a branch (detached HEAD?)", worktree.display()),
         Err(reason) => anyhow::bail!("{}: branch could not be read: {reason}", worktree.display()),
     };
-    // THE-515: a refused (ambiguous) trusted overlay must not degrade to the
-    // global gate on the one path that forces auto_land on below.
-    if let Some(refusal) = cfg.workspace_overlay_refusal(&root) {
-        anyhow::bail!("{}: {refusal}", root.display());
-    }
-    // This IS the manual land, so force it on regardless of queue policy.
+    // Both manual `thegn land` and the explicit queue-aware land force the
+    // fold to land regardless of the configured `auto_land`.
     let mut mq = cfg.repo_merge_queue(&root);
     mq.auto_land = true;
     let target = integrate::resolve_target_checked(&mq, &root).map_err(anyhow::Error::msg)?;
@@ -388,6 +409,7 @@ pub fn run(
         Some(db.db()),
         trust_gate,
         branch_loc_override,
+        false,
     )?;
     let tracking_outcome = integration_tracking_outcome(non_root, &outcome);
     if let Some(tracking_outcome) = tracking_outcome
@@ -433,7 +455,12 @@ pub fn run(
             branch,
         )
         .err()
-        .map(|error| format!("sidebar lifecycle bookkeeping unavailable: {error}"))
+        .map(|error| {
+            format!(
+                "sidebar lifecycle bookkeeping unavailable: {}",
+                crate::merge_sweep::safe_display(&error.to_string())
+            )
+        })
     };
     let record_landed = |commit: &str| {
         record_manual_landed_row(
@@ -657,8 +684,15 @@ trait SandboxRelease {
     fn clear_location(&self, worktree: &str) -> std::result::Result<(), String>;
     /// Print one user-facing line (a seam so tests can read what was said).
     fn say(&self, line: &str) {
-        outln!("{line}");
+        outln!("{}", release_line(line));
     }
+}
+
+/// A release line as it reaches stdout. The lines carry provider text (a
+/// sandbox name from an inventory, an API error from a failed destroy), which
+/// is remote input: its control characters are made inert first.
+fn release_line(line: &str) -> std::borrow::Cow<'_, str> {
+    thegn_core::msg::terminal_safe(line)
 }
 
 struct LiveRelease<'a> {
@@ -1257,6 +1291,7 @@ mod landed_row_tests {
             None,
             false,
             Some(thegn_core::remote::GitLoc::Local(wt.clone())),
+            false,
         );
         let (_, _, outcome, _) = overridden.expect("local provider override skips lookup");
         let super::AttemptOutcome::GateError {
@@ -1561,6 +1596,23 @@ mod landed_row_tests {
             ..FakeRelease::default()
         };
         assert_eq!(release_after_land(&fake, wt, true, false), Release::Failed);
+    }
+
+    /// The release lines quote the provider (sandbox name, destroy error).
+    /// Before the fix the default sink printed them raw to stdout.
+    #[test]
+    fn release_lines_make_provider_text_inert() {
+        let hostile = "! sandbox tg\u{1b}]0;owned\u{7} kept: api 500 \u{1b}[2J\u{202e}";
+        let line = super::release_line(hostile);
+        assert!(
+            !line.chars().any(char::is_control) && !line.contains('\u{202e}'),
+            "{line:?}"
+        );
+        assert!(line.contains("kept: api 500"), "{line:?}");
+        assert_eq!(
+            super::release_line("released sandbox tg-lane-abc"),
+            "released sandbox tg-lane-abc"
+        );
     }
 
     #[test]
