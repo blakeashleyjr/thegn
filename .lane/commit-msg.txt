@@ -1,9 +1,0 @@
-fix(core): preserve delivery order and harden identity/probe edges
-
-Restore exact strategy-cap preference matching so explicit delivery
-preferences keep their order, ignore pre-existing unscoped workspace
-identity rows on both readers and document the slug requirement, and
-saturate oversized headroom counters written with a leading plus.
-Fix the report's host-key consumer and account setter findings.
-
-Refs: HUNT2-bug-core-58
