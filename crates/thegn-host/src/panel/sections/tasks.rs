@@ -232,16 +232,27 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     let cursor = ctx.ui.tasks_cursor;
     let mut rows = Vec::new();
 
-    let running = runs.values().filter(|r| r.running).count();
-    let failed = runs
-        .values()
+    // Only the configured tasks, once per name: run records outlive a worktree
+    // switch or a removed `[[tasks]]` entry, and the list below shows specs.
+    let mut seen = std::collections::HashSet::new();
+    let current: Vec<&crate::panel::TaskRunRecord> = specs
+        .iter()
+        .filter_map(|spec| {
+            seen.insert(spec.name.as_str())
+                .then(|| runs.get(&spec.name))
+                .flatten()
+        })
+        .collect();
+    let running = current.iter().filter(|r| r.running).count();
+    let failed = current
+        .iter()
         .filter(|r| !r.running && r.end != crate::task::RunEnd::Stopped && r.exit_code != 0)
         .count();
     // Only a clean exit passes: a stopped job keeps the running record's
     // default exit code 0 (and a job may exit 0 on SIGTERM), so the row reads
     // `stopped` and the header must not count it as `✓`.
-    let passed = runs
-        .values()
+    let passed = current
+        .iter()
         .filter(|r| !r.running && r.end == crate::task::RunEnd::Exited && r.exit_code == 0)
         .count();
 
@@ -728,6 +739,49 @@ mod tests {
                 .any(|row| format!("{:?}", row.line).contains("other tail")),
             "non-cursor job tail should be hidden: {rows:?}"
         );
+    }
+
+    #[test]
+    fn full_header_ignores_run_records_for_unconfigured_tasks() {
+        let task = |name: &str| thegn_core::config::Task {
+            name: name.into(),
+            command: "echo".into(),
+            args: Vec::new(),
+            cwd: None,
+            env: Default::default(),
+            kind: TaskKind::Build,
+            matcher: None,
+            scope: None,
+        };
+        let run = |exit_code: i32| crate::panel::TaskRunRecord {
+            exit_code,
+            ..Default::default()
+        };
+        let model = FrameModel {
+            panel: crate::panel::PanelData {
+                task_specs: vec![task("build")],
+                task_last_runs: std::collections::HashMap::from([
+                    ("build".to_string(), run(0)),
+                    ("removed".to_string(), run(1)),
+                ]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ui = PanelUi {
+            width: crate::layout::PanelWidth::Full,
+            ..Default::default()
+        };
+        let rows = full_view(&SectionCtx {
+            pipeline_lane: None,
+            model: &model,
+            ui: &ui,
+            cols: 150,
+            rows: 20,
+        });
+        let header = format!("{:?}", rows[0].line);
+        assert!(header.contains("✓ 1"), "{header}");
+        assert!(!header.contains('✗'), "{header}");
     }
 
     #[test]
