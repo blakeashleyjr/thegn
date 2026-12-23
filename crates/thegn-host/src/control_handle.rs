@@ -92,7 +92,9 @@ pub(crate) use select::{
     Caller, ConnectInputs, SelectError, SelectInputs, TransportChoice, resolve_connect,
     select_transport,
 };
-pub(crate) use skew::{RESTART_FEATURES, Skew, remote_feature_refusal, skew_policy};
+pub(crate) use skew::{
+    RESTART_FEATURES, Skew, VIEW_FEATURE_SERVER_VERSION, remote_feature_refusal, skew_policy,
+};
 pub(crate) use startup::{
     install_connect_selection, installed_connect_selection, open_for_cli, open_for_tui,
     open_for_tui_with_inputs, resolve_ambient_connect,
@@ -111,7 +113,8 @@ pub(crate) enum TransportKind {
     InProcess,
     /// The daemon on this machine's unix socket.
     LocalSocket,
-    /// A daemon reached over TCP or an HTTP(S) origin with a token.
+    /// A remote service reached over TCP, an HTTP origin, or Iroh. Remote
+    /// services must advertise every view feature the TUI requires.
     Remote,
 }
 

@@ -22,9 +22,10 @@ local daemon or in-process service when authentication or connection fails.
   required scope
 - **THEN** the TUI reports the failure and does not connect to a local service
 
-#### Scenario: No remote origin is selected
+#### Scenario: No remote selection is provided
 
-- **WHEN** neither `--connect` nor `THEGN_CONNECT` names an origin
+- **WHEN** neither `--connect` nor `THEGN_CONNECT` names an origin or peer,
+  and the `THEGN_CONTROL_ADDR` + `THEGN_CONTROL_TOKEN` alias is unset
 - **THEN** the TUI follows its configured local daemon or in-process route
 
 ### Requirement: The terminal UI resolves one remote selection for panes and views

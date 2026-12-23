@@ -323,14 +323,18 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn is_valid_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
 #[cfg(feature = "iroh")]
 fn profile_name(name: &str) -> Result<&str> {
     anyhow::ensure!(
-        !name.is_empty()
-            && name.len() <= 64
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
+        is_valid_profile_name(name),
         "profile name must be 1–64 ASCII letters, digits, '-' or '_'"
     );
     Ok(name)

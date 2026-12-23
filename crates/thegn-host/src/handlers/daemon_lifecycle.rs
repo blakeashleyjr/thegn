@@ -135,6 +135,7 @@ pub(crate) fn mark_terminal_loss_detached(
 pub(crate) fn kill_daemon_sessions_blocking(
     panes: &Panes,
     dcfg: &thegn_core::config::DaemonConfig,
+    selected_control_addr: Option<thegn_svc::control::client::ControlAddr>,
     timeout: std::time::Duration,
 ) -> usize {
     let sids: Vec<String> = panes
@@ -151,12 +152,17 @@ pub(crate) fn kill_daemon_sessions_blocking(
     };
     let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
     let dcfg = dcfg.clone();
+    let selected_control_addr = selected_control_addr;
     // Multi-thread runtime: the task runs on a worker while this thread waits.
     rt.spawn(async move {
         let mut killed = 0usize;
         // Connect-only: with no live daemon there is nothing to kill, and
         // spawning one here as a side effect would be absurd.
-        if let Some(client) = crate::daemon::client::connect_daemon(&dcfg).await {
+        let client = match selected_control_addr {
+            Some(addr) => Some(thegn_svc::control::client::ControlClient::new(addr)),
+            None => crate::daemon::client::connect_daemon(&dcfg).await,
+        };
+        if let Some(client) = client {
             for sid in &sids {
                 if client.kill(sid).await.is_ok() {
                     killed += 1;

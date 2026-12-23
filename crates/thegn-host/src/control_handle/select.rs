@@ -153,11 +153,7 @@ pub(crate) fn resolve_connect(
 
 /// A profile name as `thegn pair direct redeem` accepts it.
 pub(crate) fn is_peer_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    crate::cmd::pair::is_valid_profile_name(name)
 }
 
 /// Why no transport could be chosen.

@@ -369,8 +369,10 @@ fn a_peer_selection_beats_the_daemon_switch_and_is_remote() {
     }
 }
 
+#[cfg(not(feature = "iroh"))]
 #[test]
-fn a_peer_selection_without_the_iroh_build_names_the_fix() {
-    let message = SelectError::PeerUnsupported("fly".into()).to_string();
-    assert!(message.contains("--features iroh"), "{message}");
+fn the_production_peer_resolver_without_iroh_refuses_with_the_build_fix() {
+    let refused = super::super::startup::resolve_peer("fly").unwrap_err();
+    assert_eq!(refused, SelectError::PeerUnsupported("fly".into()));
+    assert!(refused.to_string().contains("--features iroh"), "{refused}");
 }

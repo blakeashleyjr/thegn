@@ -1245,7 +1245,10 @@ async fn a_tcp_selection_opens_a_remote_handle_and_passes_the_feature_check() {
         let refusal = crate::view_feed::feature_refusal(&old, handle.transport_kind())
             .expect("a remote service without the view features is refused");
         assert!(refusal.contains("sidebar.v1"), "{refusal}");
-        assert!(refusal.contains(env!("CARGO_PKG_VERSION")), "{refusal}");
+        assert!(
+            refusal.contains(crate::control_handle::VIEW_FEATURE_SERVER_VERSION),
+            "{refusal}"
+        );
     }
 
     server.abort();

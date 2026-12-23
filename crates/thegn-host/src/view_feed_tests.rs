@@ -50,7 +50,7 @@ fn a_remote_peer_without_the_view_features_is_refused_with_the_server_version() 
         .expect("a remote peer must offer every view feature");
     assert!(refusal.contains("sidebar.v1"), "{refusal}");
     assert!(
-        refusal.contains(&format!("{} or newer", env!("CARGO_PKG_VERSION"))),
+        refusal.contains(crate::control_handle::VIEW_FEATURE_SERVER_VERSION),
         "{refusal}"
     );
 

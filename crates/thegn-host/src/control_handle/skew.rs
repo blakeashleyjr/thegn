@@ -73,11 +73,13 @@ pub(crate) fn skew_policy(required: &[&str], offered: &[String]) -> Skew {
 
 /// The thegn version a remote server must run to offer `feature`.
 ///
-/// `views.v1` and `sidebar.v1` arrived with the native client and are in no
-/// tagged release before this build, so the version this client was built from
-/// is the floor it can name with certainty.
+/// First release carrying the native-client service features required here.
+/// The current tagged build predates the native-client integration, so using
+/// the package version would recommend a server that still lacks these views.
+pub(crate) const VIEW_FEATURE_SERVER_VERSION: &str = "0.1.0-alpha.184";
+
 pub(crate) fn feature_server_version(_feature: &str) -> &'static str {
-    env!("CARGO_PKG_VERSION")
+    VIEW_FEATURE_SERVER_VERSION
 }
 
 /// The refusal a frontend shows when a **remote** service lacks any of
@@ -88,14 +90,14 @@ pub(crate) fn remote_feature_refusal(missing: &[String]) -> Option<String> {
     if missing.is_empty() {
         return None;
     }
-    let version = missing
-        .iter()
-        .map(|feature| feature_server_version(feature))
-        .max()
-        .unwrap_or(env!("CARGO_PKG_VERSION"));
     Some(format!(
-        "the remote thegn service lacks {}; upgrade thegn on the server to {version} or newer and restart `thegn serve`",
-        missing.join(", ")
+        "remote lacks {}; needs thegn >= {}",
+        missing.join(", "),
+        missing
+            .iter()
+            .map(|feature| feature_server_version(feature))
+            .max()
+            .unwrap_or(VIEW_FEATURE_SERVER_VERSION)
     ))
 }
 
@@ -182,7 +184,7 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_refusal_names_every_missing_feature_and_the_server_version() {
+    fn a_remote_refusal_fits_an_80_column_statusbar_and_names_features_and_minimum() {
         assert_eq!(remote_feature_refusal(&[]), None);
         let message = remote_feature_refusal(&[
             FEATURE_VIEWS_V1.to_owned(),
@@ -192,10 +194,12 @@ mod tests {
         assert!(message.contains("views.v1"), "{message}");
         assert!(message.contains("sidebar.v1"), "{message}");
         assert!(
-            message.contains(&format!("{} or newer", env!("CARGO_PKG_VERSION"))),
+            message.contains(VIEW_FEATURE_SERVER_VERSION),
             "{message}"
         );
-        assert!(message.contains("thegn serve"), "{message}");
-        assert!(!message.contains("restart the daemon"), "{message}");
+        let visible = crate::seg::take_cols(&message, 78);
+        assert_eq!(visible, message, "statusbar clipped the refusal at 80 columns");
+        assert!(visible.contains("views.v1"), "{visible}");
+        assert!(visible.contains("sidebar.v1"), "{visible}");
     }
 }
