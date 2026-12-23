@@ -1470,8 +1470,15 @@ fn mine_cursor_row_follows_the_lane_filtered_list() {
         .map(|subject| (subject.number, subject.linked))
     };
 
-    // Collect everything under the lane, then reset the process-global scope
-    // before asserting so a failure cannot leak it.
+    // The lane is per test thread; still reset it on every exit, since a
+    // single-threaded run can reuse the thread.
+    struct ResetLane;
+    impl Drop for ResetLane {
+        fn drop(&mut self) {
+            crate::panel::scope::set_pipeline_lane(None, &[]);
+        }
+    }
+    let _reset = ResetLane;
     let selected = crate::panel::scope::set_pipeline_lane(Some("THE-ISO-1"), &keys);
     let first = mine_cursor_row(&model, 0).map(|r| r.number);
     let second = mine_cursor_row(&model, 1).map(|r| r.number);

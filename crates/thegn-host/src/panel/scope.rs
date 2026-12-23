@@ -6,7 +6,6 @@
 //! hydration snapshots them before dispatch and never reads them on its worker.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
 
 /// Scope values captured by one hydration and carried with its panel data.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -59,20 +58,37 @@ static MERGE_ALL: AtomicBool = AtomicBool::new(false);
 
 /// The lane selected in the panel's pipeline view. The panel is unique per
 /// session, so this scope is read at render time like the other panel scopes.
-static PIPELINE_LANE: Mutex<Option<String>> = Mutex::new(None);
+#[cfg(not(test))]
+static PIPELINE_LANE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+// Tests get one lane per test thread, so parallel tests cannot see, set or
+// clear each other's selection.
+#[cfg(test)]
+thread_local! {
+    static PIPELINE_LANE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` on the selected lane; `None` when its storage is unavailable.
+#[cfg(not(test))]
+fn with_lane<R>(f: impl FnOnce(&mut Option<String>) -> R) -> Option<R> {
+    PIPELINE_LANE.lock().ok().map(|mut lane| f(&mut lane))
+}
+
+#[cfg(test)]
+fn with_lane<R>(f: impl FnOnce(&mut Option<String>) -> R) -> Option<R> {
+    Some(PIPELINE_LANE.with(|lane| f(&mut lane.borrow_mut())))
+}
 
 /// The selected pipeline lane key, if the lane is still present.
 pub fn pipeline_lane() -> Option<String> {
-    PIPELINE_LANE
-        .lock()
-        .map(|lane| lane.clone())
-        .unwrap_or(None)
+    with_lane(|lane| lane.clone()).flatten()
 }
 
 /// Select a lane present in the displayed roster, or clear the selection.
 /// Returns true when the scope changed.
 pub fn set_pipeline_lane(key: Option<&str>, available: &[String]) -> bool {
-    if let Ok(mut lane) = PIPELINE_LANE.lock() {
+    with_lane(|lane| {
         let next = match key {
             Some(key) => match available.iter().find(|candidate| candidate.as_str() == key) {
                 Some(key) => Some(key.clone()),
@@ -84,18 +100,15 @@ pub fn set_pipeline_lane(key: Option<&str>, available: &[String]) -> bool {
             return false;
         }
         *lane = next;
-        return true;
-    }
-    false
+        true
+    })
+    .unwrap_or(false)
 }
 
 /// Clear a selected lane when a fresh roster no longer contains its key.
 /// Returns true when the selection changed.
 pub(crate) fn retain_pipeline_lane(keys: &[String]) -> bool {
-    let Ok(mut selected) = PIPELINE_LANE.lock() else {
-        return false;
-    };
-    retain_pipeline_lane_key(&mut selected, keys)
+    with_lane(|selected| retain_pipeline_lane_key(selected, keys)).unwrap_or(false)
 }
 
 /// Reconcile against the latest accepted sample. A failed read preserves the
