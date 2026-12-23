@@ -200,11 +200,21 @@ fn spawn(
     context: &HookContext,
     cwd: &Path,
 ) -> std::io::Result<(Child, crate::platform::GroupHandle)> {
-    let argv = thegn_core::sandbox_cpucap::wrap_background_argv(vec![
-        "sh".into(),
-        "-lc".into(),
-        spec.command.clone(),
-    ]);
+    // The hook runs in the selected instance. Its login shell may reset PATH
+    // and state roots, so the same restoration a pane gets runs after the login
+    // files and before the hook command.
+    let exports = crate::cmd::instance::current_exports_or_empty();
+    let script = if exports.is_empty() {
+        spec.command.clone()
+    } else {
+        format!(
+            "{}\n{}",
+            thegn_core::instance::reassert_snippet(&exports),
+            spec.command
+        )
+    };
+    let argv =
+        thegn_core::sandbox_cpucap::wrap_background_argv(vec!["sh".into(), "-lc".into(), script]);
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
@@ -214,6 +224,7 @@ fn spawn(
         .stderr(Stdio::piped())
         .env_clear()
         .envs(hook_base_env(std::env::vars()))
+        .envs(exports)
         .envs(context.environment());
     // The platform seam creates a real process group on Unix and assigns the
     // child to a kill-on-close Job Object on Windows. Keeping the handle alive
@@ -926,6 +937,22 @@ mod tests {
         );
         assert_eq!(result.state, HookRunState::Succeeded);
         assert_eq!(result.stdout, "post_create:feature:");
+    }
+
+    #[test]
+    fn hook_runs_in_the_selected_instance_after_its_login_shell() {
+        let exports = crate::cmd::instance::current_exports_or_empty();
+        let Some((_, instance)) = exports.iter().find(|(key, _)| key == "THEGN_INSTANCE") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let result = run_isolated(
+            &spec("printf '%s|%s' \"$THEGN_INSTANCE\" \"${THEGN_CONTROL_TOKEN-unset}\"", 2),
+            &context(),
+            dir.path(),
+        );
+        assert_eq!(result.state, HookRunState::Succeeded);
+        assert_eq!(result.stdout, format!("{instance}|unset"));
     }
 
     #[test]

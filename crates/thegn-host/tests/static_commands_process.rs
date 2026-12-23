@@ -80,7 +80,7 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
                 );
                 let surfaces: Vec<_> = Surface::ALL
                     .iter()
-                    .filter(|s| cap.surfaces.contains(**s))
+                    .filter(|s| cap.surfaces().contains(**s))
                     .map(|s| s.as_str())
                     .collect();
                 assert_eq!(
@@ -122,18 +122,17 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
                 "API coverage JSON must include a non-empty revision"
             );
             assert!(
-                value["schema_version"].is_number(),
-                "API coverage JSON schema_version must be numeric"
+                value["schema_version"].as_u64() == Some(2),
+                "API coverage JSON schema_version must be 2 once the gRPC row is retired"
             );
             let rows = value["surfaces"].as_array().unwrap();
             assert_eq!(
                 rows.len(),
-                5,
-                "API coverage JSON must report all five surfaces"
+                4,
+                "API coverage JSON must report all four surfaces"
             );
             for (row, surface) in rows.iter().zip([
                 Surface::Http,
-                Surface::Grpc,
                 Surface::Cli,
                 Surface::Mcp,
                 Surface::Plugin,
@@ -147,7 +146,7 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
                     row["declared"].as_u64().unwrap(),
                     CATALOG
                         .iter()
-                        .filter(|c| c.surfaces.contains(surface))
+                        .filter(|c| c.surfaces().contains(surface))
                         .count() as u64,
                     "API coverage declared count must match the catalog for its surface"
                 );
@@ -177,7 +176,7 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
                 text.lines().any(|line| line.contains("implemented")),
                 "API coverage text must include implemented counts"
             );
-            for name in ["http", "grpc", "cli", "mcp", "plugin"] {
+            for name in ["http", "cli", "mcp", "plugin"] {
                 assert!(
                     text.lines()
                         .any(|line| line.split_whitespace().next() == Some(name)),

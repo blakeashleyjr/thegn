@@ -109,7 +109,6 @@ pub mod config_voice;
 pub mod config_vpn;
 pub mod config_weather;
 pub mod config_workers;
-pub mod config_workflow;
 pub mod config_write;
 pub mod connections;
 pub mod connectivity;
@@ -139,6 +138,7 @@ mod db_control;
 pub mod db_credentials;
 mod db_dispatch;
 mod db_dispatch_capability;
+pub mod db_dispatch_epoch;
 mod schema_compat;
 pub use db_dispatch_capability::{
     CapabilityGrant, CapabilityMint, CapabilityRefusal, CapabilityVerb, MAX_CAPABILITY_TTL_MS,

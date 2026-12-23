@@ -437,6 +437,16 @@ pub fn single_live_managed_machine(v: &serde_json::Value) -> Result<Option<FlyMa
     }
 }
 
+/// Count every Machine in an app inventory, managed or not. A pending create
+/// may delete its app without Machine metadata only when the inventory is empty.
+pub fn live_machine_count(v: &serde_json::Value) -> Result<usize, &'static str> {
+    let rows = v.as_array().ok_or(MALFORMED_INVENTORY)?;
+    for row in rows {
+        parse_machine(row).ok_or(MALFORMED_MACHINE)?;
+    }
+    Ok(rows.len())
+}
+
 #[cfg(test)]
 mod reaper_time_tests {
     use super::*;
@@ -791,6 +801,22 @@ mod tests {
             .map(|m| m.name)
             .collect();
         assert_eq!(names, vec!["mine"]);
+    }
+
+    #[test]
+    fn live_machine_count_counts_every_inventory_entry() {
+        let managed = serde_json::json!({"id":"m1","state":"started",
+            "config":{"metadata":{"managed-by":"thegn"}}});
+        let foreign = serde_json::json!({"id":"m2","state":"started"});
+        let gone = serde_json::json!({"id":"m3","state":"destroyed"});
+        assert_eq!(live_machine_count(&serde_json::json!([])), Ok(0));
+        assert_eq!(live_machine_count(&serde_json::json!([gone])), Ok(1));
+        assert_eq!(
+            live_machine_count(&serde_json::json!([managed, foreign, gone])),
+            Ok(3)
+        );
+        assert!(live_machine_count(&serde_json::json!({})).is_err());
+        assert!(live_machine_count(&serde_json::json!([{"state":"started"}])).is_err());
     }
 
     #[test]

@@ -39,7 +39,7 @@ and records whose history positions have been evicted SHALL be removed.
 The capability `sessions.search` SHALL search retained terminal output in the
 daemon using the same matcher as the in-app terminal search. The CLI SHALL
 provide `thegn session search <query>` with `worktree|workspace` scope, regex
-mode, and JSON output. The local HTTP and gRPC control APIs SHALL expose the
+mode, and JSON output. The local HTTP control API SHALL expose the
 same operation.
 Replies SHALL include session id, worktree, pane, matching line and capture
 time; hits from retained tombstones SHALL include their close time and omit
@@ -76,12 +76,10 @@ not covered by this requirement.
 - **WHEN** a caller that is not Lead-confined runs the same search
 - **THEN** the returned hit line shows the credential shape unchanged
 
-#### Scenario: Both control transports redact Lead search hits
+#### Scenario: The control transport redacts Lead search hits
 
-- **WHEN** the same search is issued by a Lead-confined caller over HTTP or
-  gRPC
-- **THEN** both replies redact complete credential shapes in the hit lines
-  identically
+- **WHEN** the same search is issued by a Lead-confined caller over HTTP
+- **THEN** the reply redacts complete credential shapes in the hit lines
 
 The control service SHALL also provide a tombstone-only query for the current
 daemon profile. Each match SHALL include the closed pane identity, display
