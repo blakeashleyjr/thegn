@@ -497,6 +497,51 @@ impl LspInner {
         })
     }
 
+    /// The already-live client for `(root, key)`, admitted under the root's
+    /// permit. **Never starts a server**: `Ok(None)` when the slot is missing,
+    /// starting, failed, unavailable or holds a closed client, or when LSP is
+    /// disabled or the root is not live. Leaves the map untouched apart from
+    /// `last_used` on a hit. May block on admission (up to `ADMISSION_WAIT`),
+    /// so call it off the event loop.
+    pub(crate) fn live_client(
+        &self,
+        root: &Path,
+        key: &str,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Option<AdmittedClient>, LspError> {
+        if !self.enabled.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        // Looked up before admission, so the common "nothing live" case takes
+        // no permit and the map lock is never held across the admission wait.
+        let Some(client) = self.live_arc(root, key) else {
+            return Ok(None);
+        };
+        let permit = self.admission.admit(root, cancel)?;
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(LspError::Cancelled);
+        }
+        Ok(Some(AdmittedClient::new(permit, client)))
+    }
+
+    /// The open client in a `Live` slot, marked as used. A closed one is left
+    /// for the next starting caller to retire.
+    fn live_arc(&self, root: &Path, key: &str) -> Option<Arc<LspClient>> {
+        let mut state = self.clients.lock().ok()?;
+        if state.live.as_ref().is_some_and(|live| !live.contains(root)) {
+            return None;
+        }
+        match state.map.get_mut(&(root.to_path_buf(), key.to_string())) {
+            Some(ClientSlot::Live {
+                client, last_used, ..
+            }) if !client.is_closed() => {
+                *last_used = Instant::now();
+                Some(client.clone())
+            }
+            _ => None,
+        }
+    }
+
     fn admitted_with(
         &self,
         root: &Path,
@@ -3042,6 +3087,119 @@ mod tests {
             .unwrap();
         assert!(second.generation() > old_generation);
         assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn live_client_never_starts_a_server() {
+        let (inner, _rx) = enabled_inner();
+        let root = Path::new("/sym-none");
+        assert!(matches!(inner.live_client(root, "rust", None), Ok(None)));
+        assert!(inner.clients.lock().unwrap().map.is_empty());
+        assert_eq!(inner.admission.in_flight(root), 0);
+    }
+
+    #[test]
+    fn live_client_returns_a_live_client_under_a_permit() {
+        let (inner, _rx) = enabled_inner();
+        let root = Path::new("/sym-live");
+        inner.client_with(root, "rust", live_fake_client).unwrap();
+
+        let admitted = inner.live_client(root, "rust", None).unwrap();
+        assert!(admitted.is_some());
+        assert_eq!(inner.admission.in_flight(root), 1);
+        drop(admitted);
+        assert_eq!(inner.admission.in_flight(root), 0);
+
+        assert!(matches!(inner.live_client(root, "python", None), Ok(None)));
+        let state = inner.clients.lock().unwrap();
+        assert!(
+            !state
+                .map
+                .contains_key(&(root.to_path_buf(), "python".to_string()))
+        );
+    }
+
+    #[test]
+    fn live_client_skips_closed_disabled_and_non_live_roots() {
+        // A closed client is not handed out, and its slot is left alone.
+        let (inner, _rx) = enabled_inner();
+        let root = Path::new("/sym-closed");
+        let closed = inner.client_with(root, "rust", fake_client).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !closed.is_closed() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(closed.is_closed(), "fixture reader reached EOF");
+        assert!(matches!(inner.live_client(root, "rust", None), Ok(None)));
+        assert!(matches!(
+            inner
+                .clients
+                .lock()
+                .unwrap()
+                .map
+                .get(&(root.to_path_buf(), "rust".to_string())),
+            Some(ClientSlot::Live { client, .. }) if Arc::ptr_eq(client, &closed)
+        ));
+
+        // A root outside the reconciled set, even with an open client in its
+        // slot (reconciling would normally have released it).
+        let (inner, _rx) = enabled_inner();
+        let root = Path::new("/sym-retired");
+        inner.client_with(root, "rust", live_fake_client).unwrap();
+        inner.clients.lock().unwrap().live = Some(HashSet::from([PathBuf::from("/sym-other")]));
+        assert!(matches!(inner.live_client(root, "rust", None), Ok(None)));
+
+        // LSP switched off, with an open client still in the map.
+        let (inner, _rx) = enabled_inner();
+        inner.client_with(root, "rust", live_fake_client).unwrap();
+        inner.enabled.store(false, Ordering::Release);
+        assert!(matches!(inner.live_client(root, "rust", None), Ok(None)));
+    }
+
+    #[test]
+    fn palette_symbol_search_starts_no_server() {
+        let (inner, _rx) = enabled_inner();
+        let root = Path::new("/sym-palette-none");
+        let keys = HashSet::from(["rust", "python", "go"].map(String::from));
+        let hits = crate::search_everywhere::lsp_workspace_symbols(
+            &inner,
+            root,
+            "foo",
+            &keys,
+            &CancelToken::new(),
+        );
+        assert!(hits.is_empty());
+        // Any start attempt, even a failed one, would have left a slot.
+        assert!(inner.clients.lock().unwrap().map.is_empty());
+    }
+
+    #[test]
+    fn palette_symbol_search_queries_only_the_live_server() {
+        let (inner, _rx) = enabled_inner();
+        let root = Path::new("/sym-palette-live");
+        inner.client_with(root, "rust", live_fake_client).unwrap();
+        let rust_key = (root.to_path_buf(), "rust".to_string());
+        let last_used = |inner: &LspInner| match inner.clients.lock().unwrap().map.get(&rust_key) {
+            Some(ClientSlot::Live { last_used, .. }) => *last_used,
+            _ => panic!("the rust slot must stay live"),
+        };
+        let before = last_used(&inner);
+        std::thread::sleep(Duration::from_millis(2));
+
+        let keys = HashSet::from(["rust", "python"].map(String::from));
+        crate::search_everywhere::lsp_workspace_symbols(
+            &inner,
+            root,
+            "foo",
+            &keys,
+            &CancelToken::new(),
+        );
+
+        // The fake advertises no capabilities, so nothing reaches the wire: the
+        // slot map shows which client was handed out.
+        assert!(last_used(&inner) > before);
+        assert_eq!(inner.clients.lock().unwrap().map.len(), 1);
+        assert_eq!(inner.admission.in_flight(root), 0);
     }
 
     #[test]

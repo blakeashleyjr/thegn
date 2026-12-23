@@ -103,7 +103,7 @@ selectable; the selected index SHALL continue to refer only to result rows.
 
 ### Requirement: Prefix-routed search modes
 
-The palette SHALL support prefix-routed modes (e.g. All, Files, Content, Git, Symbols). Files search MUST use a synchronous, gitignore-aware in-process walk and the pure-Rust fuzzy matcher, with gitignored paths available as a second pass. Content search MUST use the in-process ignore walker and regex matcher rather than shelling out to an external palette process. Search work runs off the event loop.
+The palette SHALL support prefix-routed modes (e.g. All, Files, Content, Git, Symbols). Files search MUST use a synchronous, gitignore-aware in-process walk and the pure-Rust fuzzy matcher, with gitignored paths available as a second pass. Content search MUST use the in-process ignore walker and regex matcher rather than shelling out to an external palette process. Search work runs off the event loop. Symbols search MUST query only language servers that are already running for the worktree, in parallel, and MUST NOT start one; without a running server it serves the tree-sitter index and regex results.
 
 #### Scenario: Content search mode
 
@@ -120,6 +120,11 @@ The palette SHALL support prefix-routed modes (e.g. All, Files, Content, Git, Sy
 
 - **WHEN** the user edits the content query while the previous query's search is still walking the tree
 - **THEN** the previous search is cancelled and stops walking, and only the current query's matches are shown
+
+#### Scenario: Symbols search starts no language server
+
+- **WHEN** the user searches symbols in a worktree with Rust and Python files where only the Rust server is running
+- **THEN** only the Rust server is asked for workspace symbols, and no Python server is started
 
 #### Scenario: Open a result with a non-UTF-8 path
 

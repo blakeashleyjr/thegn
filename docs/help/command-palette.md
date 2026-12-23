@@ -74,6 +74,9 @@ prefix clears it and returns to All before the palette is dismissed.
 | `\|`     | Terminal output | Terminal output source (no rows in the current palette)         |
 | `h:`     | History         | Local Atuin history (requires `[palette] atuin_history = true`) |
 
+Symbol search uses language servers that are already running and never starts
+one.
+
 ## Ranking
 
 Sections keep the order above. Within a section, exact matches rank first,

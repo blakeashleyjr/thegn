@@ -25,7 +25,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use thegn_svc::lsp::CancelToken;
+use thegn_svc::lsp::{CancelToken, SymbolInfo};
 
 /// Maximum visible rows for async-mode result lists (Files/Content/Git/Symbols).
 const MAX_ASYNC_ITEMS: usize = 8;
@@ -2017,8 +2017,9 @@ pub(crate) fn spawn_symbol_search(
         });
         let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
 
-        // 2. Upgrade: query each present language's server (lazily starting it)
-        //    for workspace symbols, and re-send LSP-first results when richer.
+        // 2. Upgrade: query each present language's already-running server (never
+        //    starting one) for workspace symbols, and re-send LSP-first results
+        //    when richer.
         if cancel.is_cancelled() {
             return;
         }
@@ -2180,39 +2181,59 @@ fn keyword_kind(hit: &str) -> Option<String> {
     )
 }
 
-/// Query each present language's server (lazily started) for workspace symbols.
-fn lsp_workspace_symbols(
+/// Query the already-live server of each present language for workspace symbols,
+/// in parallel. Never starts a server.
+pub(crate) fn lsp_workspace_symbols(
     lsp: &crate::lsp::LspInner,
     root: &std::path::Path,
     query: &str,
     keys: &std::collections::HashSet<String>,
     cancel: &CancelToken,
 ) -> Vec<SymbolMatch> {
+    // Sorted, so the merged order does not depend on hash iteration.
+    let mut keys: Vec<&String> = keys.iter().collect();
+    keys.sort_unstable();
+    let per_key: Vec<Vec<SymbolInfo>> = std::thread::scope(|scope| {
+        // Each thread takes its own admission permit: one thread collecting
+        // them all would wait on permits it holds itself past the per-root cap.
+        let handles: Vec<_> = keys
+            .into_iter()
+            .filter_map(|key| {
+                std::thread::Builder::new()
+                    .name("thegn-lsp-sym".into())
+                    .spawn_scoped(scope, move || {
+                        if cancel.is_cancelled() {
+                            return Vec::new();
+                        }
+                        let Ok(Some(client)) = lsp.live_client(root, key, Some(cancel)) else {
+                            return Vec::new();
+                        };
+                        client
+                            .workspace_symbols_with(query, cancel)
+                            .unwrap_or_default()
+                    })
+                    .ok() // best-effort: a failed spawn only loses this key's upgrade
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .collect()
+    });
     let mut hits = Vec::new();
-    for key in keys {
-        if cancel.is_cancelled() {
-            break;
-        }
-        let Ok(client) = lsp.client_with_cancel(root, key, Some(cancel)) else {
-            continue;
-        };
-        let Ok(syms) = client.workspace_symbols_with(query, cancel) else {
-            continue;
-        };
-        for s in syms {
-            let path = s
-                .location
-                .path
-                .strip_prefix(root)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| s.location.path.to_string_lossy().into_owned());
-            hits.push(SymbolMatch {
-                path,
-                line_no: s.location.line_1based() as u64,
-                symbol: s.name,
-                kind: Some(s.kind.label().to_string()),
-            });
-        }
+    for s in per_key.into_iter().flatten() {
+        let path = s
+            .location
+            .path
+            .strip_prefix(root)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| s.location.path.to_string_lossy().into_owned());
+        hits.push(SymbolMatch {
+            path,
+            line_no: s.location.line_1based() as u64,
+            symbol: s.name,
+            kind: Some(s.kind.label().to_string()),
+        });
     }
     hits
 }
