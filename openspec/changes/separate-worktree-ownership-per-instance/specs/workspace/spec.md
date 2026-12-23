@@ -35,14 +35,31 @@ worktree without a record SHALL behave as unowned.
 
 ### Requirement: Instances do not share a worktree store
 
-Config load SHALL refuse a dev instance whose `worktrees_dir` resolves to the
-stable instance's store, and any other instance whose `worktrees_dir` resolves
-to the dev instance's default store. `worktrees_dir` SHALL default to
-`THEGN_DIR/worktrees`. With `THEGN_CHANNEL=dev`, `branch_prefix` SHALL default
-to `tgd/`.
+Config load SHALL resolve both installed instances' effective worktree stores
+through their supported routes, config layers and environment overrides. It
+SHALL compare canonical paths and refuse either instance when the effective
+stores resolve to the same location, including custom stores and path aliases.
+The refusal SHALL identify the conflicting store and provide a deterministic
+recovery path for configurations that already share it. `worktrees_dir` SHALL
+default to `THEGN_DIR/worktrees`. The dev instance SHALL default
+`branch_prefix` to `tgd/` when no explicit channel or config value overrides
+that default, including tolerant config recovery.
 
 #### Scenario: Dev config names stable's store
 
 - **WHEN** the dev instance loads a config whose `worktrees_dir` resolves to the
   store in stable's `config.toml`, or to stable's default when that is unset
 - **THEN** the load fails and names `worktrees_dir` and stable's store
+
+#### Scenario: Either instance resolves to the peer's custom store
+
+- **WHEN** stable or dev has an effective custom `worktrees_dir` that
+  canonicalizes to the other instance's effective store
+- **THEN** config admission refuses the shared store, including when the paths
+  use aliases or were routed by environment overrides
+
+#### Scenario: Dev route has no channel override
+
+- **WHEN** the dev installation loads config without `THEGN_CHANNEL` and
+  without an explicit `branch_prefix`
+- **THEN** both normal admission and default recovery use `tgd/`

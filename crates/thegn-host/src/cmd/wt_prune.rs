@@ -865,7 +865,9 @@ fn prune_worktrees(
     for (path, branch) in listed {
         let branch = branch.unwrap_or_default();
         if path.as_str() == root_s
-            || !(is_managed(&path, &branch) || super::list::is_ours(root, &path))
+            || !(is_managed(&path, &branch)
+                || super::list::is_ours(root, &path)
+                || thegn_core::worktree_owner::refusal(root, Path::new(&path)).is_some())
         {
             continue;
         }
@@ -881,7 +883,8 @@ fn prune_worktrees(
         if row.repo_root.as_str() == root_s.as_str()
             && !seen.contains(&row.worktree)
             && !Path::new(&row.worktree).is_dir()
-            && missing_row_skip_reason(cfg, &row).is_none()
+            && (missing_row_skip_reason(cfg, &row).is_none()
+                || thegn_core::worktree_owner::refusal(root, Path::new(&row.worktree)).is_some())
         {
             out.push(PruneWorktree {
                 path: row.worktree,
@@ -1070,6 +1073,11 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
                 candidate_count
             ));
         }
+        if let Some(reason) = thegn_core::worktree_owner::refusal(&root, Path::new(&worktree.path))
+        {
+            skipped.push((worktree.path, reason));
+            continue;
+        }
         if !worktree.exists {
             if args.missing {
                 if let Ok(Some(row)) = db.worktree_record(&worktree.path) {
@@ -1085,11 +1093,6 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
             continue;
         }
         if !args.merged && args.merged_into.is_none() {
-            continue;
-        }
-        if let Some(reason) = thegn_core::worktree_owner::refusal(&root, Path::new(&worktree.path))
-        {
-            skipped.push((worktree.path, reason));
             continue;
         }
         let gathered = gather_candidate(Path::new(&worktree.path), || {

@@ -85,7 +85,10 @@ fn destructive_policy() -> crate::git_run::GitPolicy {
     }
 }
 
-pub(crate) fn acquire_mutation_lock(root: &Path) -> std::io::Result<util::GitLock> {
+/// Acquire this repository's mutation lock for a multi-step worktree action.
+/// Host callers use it to keep ownership checks and registry adoption atomic
+/// with core worktree creation, claim and removal.
+pub fn acquire_mutation_lock(root: &Path) -> std::io::Result<util::GitLock> {
     util::try_lock_git_mutations_within(root, worktree_mutation_lock_wait())
 }
 
@@ -1472,12 +1475,34 @@ pub fn add_checked_with_state(
                 &admin_dir,
                 &crate::worktree_owner::InstanceOwner::current(),
             ) {
-                msg::warn(&format!(
-                    "could not record this instance as the owner of {}: {error}; \
-                     run `thegn wt claim {}`",
-                    path.display(),
-                    path.display()
-                ));
+                let rollback = git_destructive(
+                    root,
+                    &["worktree", "remove", "--force", "--", &path.to_string_lossy()],
+                );
+                let branch_rollback = if !branch_preexisted {
+                    git_destructive(root, &["branch", "-D", "--", branch])
+                } else {
+                    Ok(())
+                };
+                let details = rollback
+                    .err()
+                    .map(|rollback| format!("; checkout rollback failed: {rollback}"))
+                    .unwrap_or_default();
+                let details = branch_rollback
+                    .err()
+                    .map(|rollback| format!("{details}; branch rollback failed: {rollback}"))
+                    .unwrap_or(details);
+                return Err(AddError {
+                    message: format!(
+                        "could not record this instance as the owner of {}: {error}{details}",
+                        path.display()
+                    ),
+                    branch_created: false,
+                    destination_preexisted: false,
+                    lock_unavailable: false,
+                    rename_journal_pending: false,
+                    branch_probe_failed: false,
+                });
             }
             let generation = identity.generation();
             let target = match util::git_cmd(path)
@@ -1564,6 +1589,13 @@ pub fn add_checked_with_state(
                         if current.generation() != generation {
                             return Err(std::io::Error::other(
                                 "worktree registration was replaced",
+                            ));
+                        }
+                        if crate::worktree_owner::ownership(root, path)
+                            != crate::worktree_owner::Ownership::Ours
+                        {
+                            return Err(std::io::Error::other(
+                                "worktree ownership changed before rollback",
                             ));
                         }
                         let path_text = path.to_string_lossy();
@@ -2455,6 +2487,20 @@ pub(crate) fn reconcile_rename_intent_locked(
             path.display()
         )
     })?;
+    for (worktree_path, registered) in [
+        (old_path, old_registered.is_some()),
+        (new_path, new_registered.is_some()),
+    ] {
+        if registered
+            && let Some(reason) = crate::worktree_owner::refusal(root, worktree_path)
+        {
+            return Err(format!(
+                "refusing rename recovery for foreign worktree at {}: {reason}; journal kept at {}",
+                worktree_path.display(),
+                path.display()
+            ));
+        }
+    }
     let old_at_old = old_registered.as_deref() == Some(old_branch);
     let old_at_new = old_registered.as_deref() == Some(new_branch);
     let new_at_new = new_registered.as_deref() == Some(new_branch);
@@ -5527,6 +5573,39 @@ mod tests {
         assert!(branch_exists(&repo, "old"));
         assert!(!branch_exists(&repo, "new"));
         assert!(!rename_intent_path(&repo).exists());
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[test]
+    fn rename_recovery_keeps_a_foreign_worktrees_journal_and_branch() {
+        let repo = temp_repo("rename-intent-foreign-owner");
+        let cfg = scratch_cfg(&repo);
+        let old_path = allocate_worktree_path(&repo, "old", &cfg).unwrap();
+        add_checked(&repo, "old", "main", &old_path, &cfg).unwrap();
+        let intent = rename_intent_for(&repo, &old_path, &cfg);
+        write_rename_intent(&repo, &intent).unwrap();
+        assert!(
+            util::git_cmd(&repo)
+                .args(["branch", "-m", "old", "new"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let admin = inspect_registered(&repo, &old_path).unwrap().admin_dir().as_path().to_path_buf();
+        crate::worktree_owner::stamp_admin_dir(
+            &admin,
+            &crate::worktree_owner::InstanceOwner {
+                label: "other".into(),
+                state_dir: "/other/state".into(),
+            },
+        )
+        .unwrap();
+
+        let error = reconcile_rename_intent(&repo).unwrap_err();
+
+        assert!(error.contains("owned by other"), "{error}");
+        assert!(rename_intent_path(&repo).exists(), "foreign owner's journal remains");
+        assert!(branch_exists(&repo, "new"), "foreign branch is not renamed back");
         std::fs::remove_dir_all(&repo).unwrap();
     }
 

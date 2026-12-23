@@ -707,7 +707,12 @@ impl ConfigCaptureSeed {
             .to_str()
             .ok_or(CaptureInputError::InvalidUtf8)?
             .to_owned();
-        thegn_core::instance::apply_channel_defaults(&mut defaults, channel.as_deref());
+        thegn_core::instance::apply_resolved_channel_defaults(
+            &mut defaults,
+            &home,
+            &selected_state_home,
+            channel.as_deref(),
+        );
 
         let mut frozen_values = env.values.into_inner();
         if cli.profile.is_some() || env_profile.is_some() || profile_name != "default" {

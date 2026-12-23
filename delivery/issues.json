@@ -2777,6 +2777,13 @@
       "changes": [
         "gui-client-iroh-transport"
       ]
+    },
+    {
+      "issue": "THE-4036",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "separate-worktree-ownership-per-instance"
+      ]
     }
   ]
 }

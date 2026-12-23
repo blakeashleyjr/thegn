@@ -306,7 +306,7 @@ pub fn run_with_config(cfg: &Config, action: Action, config_path: &std::path::Pa
         Action::Clean(a) => super::disk::clean(cfg, a.worktree, a.all, a.force),
         Action::Prune(a) => super::wt_prune::run(cfg, a),
         Action::Reopen { path } => reopen(&path),
-        Action::Claim { paths } => claim(&paths),
+        Action::Claim { paths } => claim(cfg, &paths),
     }
 }
 
@@ -966,7 +966,7 @@ pub(crate) fn clear_folder_if_registered(db: &Db, worktree_path: &str) -> Result
     Ok(true)
 }
 
-fn claim(paths: &[String]) -> Result<()> {
+fn claim(cfg: &thegn_core::config::Config, paths: &[String]) -> Result<()> {
     let owner = thegn_core::worktree_owner::InstanceOwner::current();
     if !paths.is_empty() {
         for path in paths {
@@ -979,7 +979,7 @@ fn claim(paths: &[String]) -> Result<()> {
         }
         return Ok(());
     }
-    let report = claim_registered(&Db::open()?, &owner)?;
+    let report = claim_registered(cfg, &Db::open()?, &owner)?;
     for (path, reason) in &report.kept {
         msg::warn(&format!("kept {path}: {reason}"));
     }
@@ -1003,14 +1003,22 @@ struct ClaimReport {
 /// Stamp every local worktree row of `db` that has no owner yet. One row that
 /// cannot be stamped never stops the rest.
 fn claim_registered(
+    cfg: &thegn_core::config::Config,
     db: &Db,
     owner: &thegn_core::worktree_owner::InstanceOwner,
 ) -> Result<ClaimReport> {
     use thegn_core::worktree_owner::Claim;
     let mut report = ClaimReport::default();
+    let mut ambient_cache = std::collections::HashMap::new();
     for row in db.worktrees()? {
-        let remote =
-            thegn_core::remote::GitLoc::from_db(&row.worktree, Some(&row.location)).is_remote();
+        let remote = crate::hydrate::row_is_remote_effective(
+            db,
+            cfg,
+            &row.location,
+            row.env_name.as_deref(),
+            &row.repo_root,
+            &mut ambient_cache,
+        );
         if remote || row.repo_root.is_empty() || row.worktree == row.repo_root {
             continue;
         }
@@ -4323,7 +4331,8 @@ mod folder_tests {
         };
         owner::claim(&repo, &paths[1], &other, false).unwrap();
 
-        let report = claim_registered(&db, &ours).unwrap();
+        let cfg = thegn_core::config::Config::default();
+        let report = claim_registered(&cfg, &db, &ours).unwrap();
         assert_eq!((report.stamped, report.already_ours), (1, 0));
         assert_eq!(report.kept.len(), 2, "{report:?}");
         assert!(
@@ -4335,7 +4344,7 @@ mod folder_tests {
         assert_eq!(owner::ownership(&repo, &paths[0]), Ownership::Ours);
         assert_eq!(owner::ownership(&repo, &paths[1]), Ownership::Other(other));
 
-        let again = claim_registered(&db, &ours).unwrap();
+        let again = claim_registered(&cfg, &db, &ours).unwrap();
         assert_eq!((again.stamped, again.already_ours), (0, 1));
     }
 

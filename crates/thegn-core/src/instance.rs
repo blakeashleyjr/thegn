@@ -196,6 +196,21 @@ pub fn apply_channel_defaults(cfg: &mut crate::config::Config, channel: Option<&
         .push(format!("refs/heads/{DEV_BRANCH_PREFIX}*"));
 }
 
+/// Apply channel defaults using the resolved instance route when no explicit
+/// channel override was captured.
+pub fn apply_resolved_channel_defaults(
+    cfg: &mut crate::config::Config,
+    home: &Path,
+    state_home: &Path,
+    channel: Option<&str>,
+) {
+    if channel.and_then(crate::channel::Channel::parse).is_some() {
+        apply_channel_defaults(cfg, channel);
+    } else if is_dev_state(home, state_home) {
+        apply_channel_defaults(cfg, Some("dev"));
+    }
+}
+
 /// [`apply_channel_defaults`] for a loader that deserializes a file straight
 /// into a config: only settings `body` leaves unset take the dev defaults.
 pub(crate) fn apply_channel_defaults_to_unset(
@@ -217,6 +232,22 @@ pub(crate) fn apply_channel_defaults_to_unset(
         .and_then(|sandbox| sandbox.get("git")?.get("push_refs"));
     if push_refs.is_none() {
         cfg.sandbox.git.push_refs = defaults.sandbox.git.push_refs;
+    }
+}
+
+/// `apply_channel_defaults_to_unset` using the resolved installed-instance
+/// route as the fallback when `THEGN_CHANNEL` is absent or invalid.
+pub(crate) fn apply_resolved_channel_defaults_to_unset(
+    cfg: &mut crate::config::Config,
+    home: &Path,
+    state_home: &Path,
+    channel: Option<&str>,
+    body: &str,
+) {
+    if channel.and_then(crate::channel::Channel::parse).is_some() {
+        apply_channel_defaults_to_unset(cfg, channel, body);
+    } else if is_dev_state(home, state_home) {
+        apply_channel_defaults_to_unset(cfg, Some("dev"), body);
     }
 }
 
@@ -344,7 +375,7 @@ mod tests {
 
     #[test]
     fn dev_refuses_stables_worktree_store_however_it_is_spelled() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::testenv::symlinked_tempdir();
         let home = temp.path();
         let dev = home.join(".thegn-devel/state");
         let check = |state: &Path, dir: &Path, stable: Option<&str>| {
@@ -365,12 +396,13 @@ mod tests {
             assert!(check(&dev, &stable_default, stable).is_err());
         }
         assert_eq!(check(&dev, &stable_default, Some(custom)), Ok(()));
-        #[cfg(unix)]
-        {
-            std::fs::create_dir_all(home.join("shared")).unwrap();
-            std::os::unix::fs::symlink(home.join("shared"), home.join("alias")).unwrap();
-            assert!(check(&dev, &home.join("alias/worktrees"), Some(custom)).is_err());
-        }
+        std::fs::create_dir_all(home.join("shared")).unwrap();
+        assert!(check(
+            &dev,
+            &temp.real_path().join("shared/worktrees"),
+            Some(custom)
+        )
+        .is_err());
 
         // Stable is refused dev's store, but never because dev points at its.
         let stable = home.join(".local/state");
@@ -394,5 +426,24 @@ mod tests {
         apply_channel_defaults_to_unset(&mut configured, Some("dev"), "branch_prefix = \"mine/\"");
         assert_eq!(configured.branch_prefix, "mine/");
         assert_eq!(&configured.sandbox.git.push_refs, pushable);
+    }
+
+    #[test]
+    fn resolved_dev_route_defaults_without_channel_but_explicit_channel_wins() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let state = home
+            .join(layout_path("dev_root").unwrap())
+            .join("state");
+        let mut dev = crate::config::Config::default();
+        apply_resolved_channel_defaults(&mut dev, home, &state, None);
+        assert_eq!(dev.branch_prefix, DEV_BRANCH_PREFIX);
+        let mut recovered = crate::config::Config::default();
+        apply_resolved_channel_defaults_to_unset(&mut recovered, home, &state, None, "");
+        assert_eq!(recovered.branch_prefix, DEV_BRANCH_PREFIX);
+
+        let mut stable_override = crate::config::Config::default();
+        apply_resolved_channel_defaults(&mut stable_override, home, &state, Some("stable"));
+        assert_eq!(stable_override.branch_prefix, "tg/");
     }
 }

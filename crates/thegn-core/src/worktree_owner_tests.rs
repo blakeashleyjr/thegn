@@ -1,6 +1,5 @@
 use super::*;
 use crate::config::Config;
-use crate::testenv::EnvGuard;
 
 fn owner(label: &str) -> InstanceOwner {
     InstanceOwner {
@@ -11,7 +10,7 @@ fn owner(label: &str) -> InstanceOwner {
 
 /// One repo with a `lane` worktree created by this process's instance.
 struct Fixture {
-    _env: EnvGuard,
+    _state: crate::testenv::IsolatedState,
     _temp: tempfile::TempDir,
     root: PathBuf,
     lane: PathBuf,
@@ -21,11 +20,9 @@ impl Fixture {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().canonicalize().unwrap();
-        let env = EnvGuard::set_os(&[
-            ("HOME", base.join("home").as_os_str()),
-            ("XDG_STATE_HOME", base.join("state").as_os_str()),
-            ("THEGN_CHANNEL", "dev".as_ref()),
-            ("THEGN_PROFILE", "".as_ref()),
+        let state = crate::testenv::IsolatedState::with_env(&[
+            ("THEGN_CHANNEL", "dev"),
+            ("THEGN_PROFILE", ""),
         ]);
         let root = base.join("repo");
         std::fs::create_dir(&root).unwrap();
@@ -41,7 +38,7 @@ impl Fixture {
         let lane = base.join("wt").join("lane");
         crate::worktree::add_checked(&root, "tg/lane", "main", &lane, &Config::default()).unwrap();
         Self {
-            _env: env,
+            _state: state,
             _temp: temp,
             root,
             lane,
@@ -73,6 +70,23 @@ fn created_worktrees_carry_their_owner_without_dirtying_the_tree() {
         .output()
         .unwrap();
     assert!(status.stdout.is_empty());
+}
+
+#[test]
+fn failed_owner_marker_publication_fails_and_rolls_back_creation() {
+    if !crate::testenv::require_or_skip("Unix private-write fault injection", cfg!(unix)) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let path = fixture.lane.parent().unwrap().join("unowned-if-marker-fails");
+    let error = crate::fsperm::with_private_write_fault(
+        crate::fsperm::PrivateWriteFault::Write,
+        || crate::worktree::add_checked(&fixture.root, "tg/marker-fails", "main", &path, &Config::default()),
+    )
+    .unwrap_err();
+    assert!(error.contains("could not record this instance as the owner"), "{error}");
+    assert!(!path.exists(), "failed owner publication removes the checkout");
+    assert!(!crate::worktree::branch_exists(&fixture.root, "tg/marker-fails"));
 }
 
 #[test]
@@ -178,18 +192,41 @@ fn main_checkout_and_non_repositories_are_unowned() {
 }
 
 #[test]
+fn ownership_refuses_a_checkout_registered_to_another_repository() {
+    let fixture = Fixture::new();
+    let other = fixture.lane.parent().unwrap().parent().unwrap().join("other-repo");
+    std::fs::create_dir(&other).unwrap();
+    for args in [
+        &(["init", "-q", "-b", "main"][..]),
+        &(["config", "user.email", "t@t.t"][..]),
+        &(["config", "user.name", "t"][..]),
+        &(["commit", "--allow-empty", "-q", "-m", "init"][..]),
+    ] {
+        assert!(util::git_cmd(&other).args(args).status().unwrap().success());
+    }
+    let outside = other.join("lane");
+    crate::worktree::add_checked(&other, "tg/other", "main", &outside, &Config::default()).unwrap();
+    assert!(matches!(
+        ownership_for(&fixture.root, &outside, &InstanceOwner::current()),
+        Ownership::Unreadable(_)
+    ));
+}
+
+#[test]
 fn owner_label_names_the_instance_and_profile() {
-    let temp = tempfile::tempdir().unwrap();
-    let label = |state: &str, channel: &str, profile: &str| {
-        let _env = EnvGuard::set_os(&[
-            ("HOME", temp.path().as_os_str()),
-            ("XDG_STATE_HOME", temp.path().join(state).as_os_str()),
-            ("THEGN_CHANNEL", channel.as_ref()),
-            ("THEGN_PROFILE", profile.as_ref()),
+    {
+        let _state = crate::testenv::IsolatedState::with_env(&[("THEGN_CHANNEL", "stable")]);
+        assert_eq!(InstanceOwner::current().label, "stable");
+    }
+    {
+        let _state = crate::testenv::IsolatedState::with_env(&[("THEGN_CHANNEL", "dev")]);
+        assert_eq!(InstanceOwner::current().label, "dev");
+    }
+    {
+        let _state = crate::testenv::IsolatedState::with_env(&[
+            ("THEGN_CHANNEL", "dev"),
+            ("THEGN_PROFILE", "work"),
         ]);
-        InstanceOwner::current().label
-    };
-    assert_eq!(label(".local/state", "", ""), "stable");
-    assert_eq!(label(".thegn-devel/state", "", "default"), "dev");
-    assert_eq!(label("elsewhere", "dev", "work"), "dev:work");
+        assert_eq!(InstanceOwner::current().label, "dev:work");
+    }
 }
