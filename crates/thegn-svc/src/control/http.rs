@@ -35,7 +35,7 @@ use thegn_core::lead_confine::RequestShape;
 use thegn_core::store::ControlStore;
 
 use super::auth::{self, AuthCtx};
-use super::stream_guard::{PairingWatch, still_authorised};
+use super::stream_guard::{PairingWatch, ReauthCache, still_authorised};
 use super::ws_policy::{HostPolicy, origin_allowed};
 use super::{
     ApplyLayoutRequest, AttachKind, ControlApi, ControlError, ControlErrorCode, EditorOpenRequest,
@@ -1852,49 +1852,12 @@ async fn publish_pairing_state(state: &ControlState, pairing_id: &str, ps: Pairi
     state.api.publish_pairing(pairing_id, &label, &scope, ps);
 }
 
-/// A stream remains authorized only while its pairing still resolves as a
-/// live approved token. Local-admin peers have no pairing row to recheck.
+/// One-shot check that a pairing still resolves as a live approved token.
+/// Local-admin peers have no pairing row to recheck. It waits for the store
+/// lock (bounded by a deadline) instead of `try_lock`, so contention is not
+/// read as revocation. Periodic re-verification of an open stream uses
+/// `ReauthCache`, which tolerates a busy store.
 pub(super) async fn pairing_is_live(state: &ControlState, ctx: &AuthCtx) -> bool {
-    if ctx.pairing_id == "local" {
-        return true;
-    }
-    let store = state.store.clone();
-    let pairing_id = ctx.pairing_id.clone();
-    let device_max_secs = state.device_token_max_secs;
-    let is_device = ctx.device.is_some();
-    tokio::time::timeout(
-        std::time::Duration::from_millis(250),
-        tokio::task::spawn_blocking(move || {
-            store
-                .try_lock()
-                .ok()
-                .and_then(|store| {
-                    let now = now_ms();
-                    store
-                        .pairing_for_auth(&pairing_id, now)
-                        .ok()
-                        .flatten()
-                        .map(|row| {
-                            auth::within_device_hard_cap(
-                                is_device,
-                                row.created_at,
-                                now,
-                                device_max_secs,
-                            )
-                        })
-                })
-                .unwrap_or(false)
-        }),
-    )
-    .await
-    .is_ok_and(|result| result.is_ok_and(|live| live))
-}
-
-/// [`pairing_is_live`] for a feed that lagged. One burst lags every slow
-/// subscriber at once, so their checks contend for the store; this waits
-/// for the lock (still bounded by the same deadline) instead of reading
-/// contention as revocation and closing healthy streams.
-pub(super) async fn pairing_is_live_after_lag(state: &ControlState, ctx: &AuthCtx) -> bool {
     if ctx.pairing_id == "local" {
         return true;
     }
@@ -2747,12 +2710,13 @@ async fn pump_layout(
         return;
     }
     let mut current_revision = model.revision;
-    let mut expiry_check = tokio::time::interval(std::time::Duration::from_secs(1));
-    expiry_check.tick().await;
+    let mut watch = PairingWatch::new(&*state.api, &ctx);
+    let mut reauth = ReauthCache::default();
+    reauth.record_success();
     loop {
         tokio::select! {
-            _ = expiry_check.tick() => {
-                if !pairing_is_live(&state, &ctx).await {
+            () = watch.changed() => {
+                if !reauth.still_authorised(&state.store, &ctx, now_ms(), state.device_token_max_secs) {
                     close_revoked_socket(&mut socket).await;
                     return;
                 }
@@ -5092,13 +5056,14 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
     // before the receiver exists. Hello still goes out first; any intervening
     // broadcast frames remain queued behind it.
     let mut rx = state.api.subscribe();
-    let mut expiry_check = tokio::time::interval(std::time::Duration::from_secs(1));
-    expiry_check.tick().await;
+    let mut watch = PairingWatch::timer_only(&ctx);
+    let mut reauth = ReauthCache::default();
     // A token revoked between the upgrade and now must not get a stream.
     if !pairing_is_live(&state, &ctx).await {
         close_revoked_socket(&mut socket).await;
         return;
     }
+    reauth.record_success();
     let hello = hello_frame(&state, &ctx);
     let Some(hello) = wire_message(&hello) else {
         return;
@@ -5112,8 +5077,8 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
         .map(super::http_liveness::LivenessClock::heard_flag);
     loop {
         tokio::select! {
-            _ = expiry_check.tick() => {
-                if !pairing_is_live(&state, &ctx).await {
+            () = watch.changed() => {
+                if !reauth.still_authorised(&state.store, &ctx, now_ms(), state.device_token_max_secs) {
                     close_revoked_socket(&mut socket).await;
                     return;
                 }
@@ -5178,7 +5143,7 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                     // The frame that revoked this credential may be among the
                     // missed ones.
-                    if !pairing_is_live_after_lag(&state, &ctx).await {
+                    if !pairing_is_live(&state, &ctx).await {
                         close_revoked_socket(&mut socket).await;
                         return;
                     }
@@ -5257,20 +5222,21 @@ pub(super) async fn events_sse(
         )
     });
     let rx = state.api.subscribe();
-    let mut expiry_check = tokio::time::interval(std::time::Duration::from_secs(1));
-    expiry_check.tick().await;
+    let watch = PairingWatch::timer_only(&ctx);
+    let mut reauth = ReauthCache::default();
+    reauth.record_success();
     let shutdown = state.shutdown.clone();
     let local_peer = ctx.is_local();
     // The feed slot travels with the stream state, so it is released exactly
     // when the stream ends.
     let events = futures_util::stream::unfold(
-        (rx, filter, state, ctx, expiry_check, shutdown, slot),
-        |(mut rx, filter, state, ctx, mut expiry_check, shutdown, slot)| async move {
+        (rx, filter, state, ctx, watch, reauth, shutdown, slot),
+        |(mut rx, filter, state, ctx, mut watch, mut reauth, shutdown, slot)| async move {
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => return None,
-                    _ = expiry_check.tick() => {
-                        if !pairing_is_live(&state, &ctx).await {
+                    () = watch.changed() => {
+                        if !reauth.still_authorised(&state.store, &ctx, now_ms(), state.device_token_max_secs) {
                             return None;
                         }
                     }
@@ -5287,13 +5253,13 @@ pub(super) async fn events_sse(
                                 .data(frame_json(&frame).to_string());
                             return Some((
                                 Ok::<_, std::convert::Infallible>(ev),
-                                (rx, filter, state, ctx, expiry_check, shutdown, slot),
+                                (rx, filter, state, ctx, watch, reauth, shutdown, slot),
                             ));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                             // The frame that revoked this credential may be
                             // among the missed ones.
-                            if !pairing_is_live_after_lag(&state, &ctx).await {
+                            if !pairing_is_live(&state, &ctx).await {
                                 return None;
                             }
                             if filter.signal_lag {
@@ -5303,7 +5269,7 @@ pub(super) async fn events_sse(
                                     .data(frame_json(&frame).to_string());
                                 return Some((
                                     Ok::<_, std::convert::Infallible>(ev),
-                                    (rx, filter, state, ctx, expiry_check, shutdown, slot),
+                                    (rx, filter, state, ctx, watch, reauth, shutdown, slot),
                                 ));
                             }
                         }
@@ -6076,13 +6042,14 @@ async fn pump_attach(
         .as_ref()
         .map(super::http_liveness::LivenessClock::heard_flag);
     let mut frames = reply.frames;
-    let mut expiry_check = tokio::time::interval(std::time::Duration::from_secs(1));
-    expiry_check.tick().await;
+    let mut watch = PairingWatch::new(&*state.api, &ctx);
+    let mut reauth = ReauthCache::default();
+    reauth.record_success();
     loop {
         let input_ack_deadline = gate.input_ack_deadline;
         tokio::select! {
-            _ = expiry_check.tick() => {
-                if !pairing_is_live(&state, &ctx).await {
+            () = watch.changed() => {
+                if !reauth.still_authorised(&state.store, &ctx, now_ms(), state.device_token_max_secs) {
                     close_revoked_socket(&mut socket).await;
                     break;
                 }
