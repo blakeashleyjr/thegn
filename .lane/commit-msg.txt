@@ -1,8 +1,0 @@
-fix(core): preserve shell operators in Codex sandbox rewrite
-
-Split unquoted shell operators into their own tokens so sandbox selector
-removal keeps attached redirections and command separators, use
-`is_multiple_of` for the markdown table escape parity check, and document
-the table parsing boundaries in the help spec.
-
-Refs: HUNT2-bug-core-55
