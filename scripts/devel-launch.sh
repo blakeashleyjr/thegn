@@ -20,9 +20,27 @@ if [ "${1-}" = --debug ]; then
   state="$root/state"
   run="$root/run"
 fi
-pane_vars="THEGN_SESSION_ID THEGN_CONTROL_SOCKET THEGN_WORKTREE THEGN_BRANCH THEGN_WORKSPACE THEGN_REPO_ROOT THEGN_SANDBOX THEGN_SANDBOX_NETWORK THEGN_SANDBOX_ENABLED THEGN_FORKED_FROM THEGN_FORK_SCROLLBACK THEGN_ROUTE_TOKEN THEGN_ROUTE_ORIGIN THEGN_PROMPT THEGN_EVENT THEGN_BIN"
+pane_vars="THEGN_SESSION_ID THEGN_CONTROL_SOCKET THEGN_CONTROL_ADDR THEGN_CONTROL_TOKEN THEGN_WORKTREE THEGN_BRANCH THEGN_WORKSPACE THEGN_REPO_ROOT THEGN_SANDBOX THEGN_SANDBOX_NETWORK THEGN_SANDBOX_ENABLED THEGN_FORKED_FROM THEGN_FORK_SCROLLBACK THEGN_ROUTE_TOKEN THEGN_ROUTE_ORIGIN THEGN_PROMPT THEGN_EVENT THEGN_BIN THEGN_DEVEL_BIN THEGN_PROFILE THEGN_DEFAULT_STATE_HOME THEGN_INSTANCE_SELECTED"
+
+clean_dev_path() {
+  clean_path=
+  old_ifs=$IFS
+  IFS=:
+  for entry in $PATH; do
+    IFS=$old_ifs
+    case "$entry" in
+      "$checkout"/target|"$checkout"/target/*|"$home/.thegn-devel/bin"|"$home/.thegn-devel-debug/bin") continue ;;
+    esac
+    if [ -n "$clean_path" ]; then clean_path="$clean_path:$entry"; else clean_path=$entry; fi
+    IFS=:
+  done
+  IFS=$old_ifs
+  PATH=$clean_path
+  export PATH
+}
 
 host_session_env() {
+  clean_dev_path
   real_run=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
   [ "$real_run" = "$run" ] && real_run="/run/user/$(id -u)"
 
@@ -51,6 +69,7 @@ print_env() {
   printf "export %s='%s'\n" THEGN_CHANNEL dev
   # THEGN_BIN is for scripts (the dev binary's absolute path); thegn itself does not read it.
   printf "export %s='%s'\n" THEGN_BIN "$bin"
+  printf "export PATH='%s'\n" "$PATH"
   if [ -n "$_devel_wayland_rewritten" ]; then
     printf "export %s='%s'\n" WAYLAND_DISPLAY "$WAYLAND_DISPLAY"
   fi

@@ -1778,9 +1778,34 @@ pub(crate) fn db_path() -> PathBuf {
 /// refuses the ambient root earlier; this covers explicit paths.
 #[inline]
 fn refuse_real_state_write(path: &Path) -> Result<()> {
-    if let Some(state_home) = path.parent().and_then(Path::parent) {
-        crate::instance::check_state_root(state_home, crate::instance::RELEASE_STAMPED)
-            .map_err(anyhow::Error::msg)?;
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut existing = absolute.as_path();
+    let mut suffix = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+    let mut resolved = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    for component in suffix.iter().rev() {
+        resolved.push(component);
+    }
+    for candidate in [absolute.as_path(), resolved.as_path()] {
+        for ancestor in candidate.ancestors() {
+            if crate::instance::root_marker(ancestor).is_some() {
+                crate::instance::check_state_root(ancestor, crate::instance::RELEASE_STAMPED)
+                    .map_err(anyhow::Error::msg)?;
+            }
+        }
     }
     #[cfg(any(test, feature = "test-utils"))]
     {
@@ -2120,8 +2145,28 @@ impl Db {
         // real user state.
         let database = canonical_shared_database(path)
             .unwrap_or_else(|| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
-        let lease = open_schema_lock(&database)?;
-        try_shared_lock(&lease, &database)?;
+        let lease_path = schema_lock_path(&database);
+        let lease = if operation.access() == SchemaRequirementAccess::Read {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lease_path)
+            {
+                Ok(lease) => Some(lease),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(anyhow::anyhow!(
+                        "open existing schema lease {}: {error}",
+                        lease_path.display()
+                    ));
+                }
+            }
+        } else {
+            Some(open_schema_lock(&database)?)
+        };
+        if let Some(lease) = lease.as_ref() {
+            try_shared_lock(lease, &database)?;
+        }
 
         if operation.access() == SchemaRequirementAccess::ReadWrite {
             restrict_database_files_to_owner(path);

@@ -68,6 +68,7 @@ mkdir -p "$tmp/home/.config/thegn-dev" "$tmp/bin" "$tmp/stub"
 cat >"$tmp/stub/thegn" <<'EOF'
 #!/bin/sh
 env >"$STUB_OUT"
+if [ -n "${COMMAND_OUT:-}" ]; then command -v thegn >"$COMMAND_OUT"; fi
 EOF
 chmod +x "$tmp/stub/thegn"
 cat >"$tmp/bin/getent" <<'EOF'
@@ -78,8 +79,8 @@ chmod +x "$tmp/bin/getent"
 
 dev_print_env="$(STUB_OUT="$tmp/print-env.stub.env" HOME="$tmp/home" PATH="$tmp/bin:$PATH" \
   THEGN_DEVEL_BIN="$tmp/stub/thegn" "$launcher" --print-env)"
-# `thegn` on PATH stays stable (THE-4035): the launcher never touches PATH.
-[[ $dev_print_env != *'export PATH='* ]] || fail '--print-env changes PATH'
+# `thegn` on PATH stays stable (THE-4035): managed dev/debug entries are removed.
+contains "$dev_print_env" "export PATH='$tmp/bin:$PATH'"
 contains "$dev_print_env" "export XDG_STATE_HOME='$tmp/home/.thegn-devel/state'"
 debug_print_env="$(HOME="$tmp/home" PATH="$tmp/bin:$PATH" "$launcher" --debug --print-env)"
 contains "$debug_print_env" "export XDG_STATE_HOME='$tmp/home/.thegn-devel-debug/state'"
@@ -96,10 +97,36 @@ contains "$stub_env" "XDG_RUNTIME_DIR=$tmp/run0"
 contains "$stub_env" 'THEGN_CHANNEL=dev'
 grep -qxF "PATH=$tmp/bin:$PATH" "$tmp/stub.env" || fail 'launch changed PATH'
 
+# The stable Home Manager entry point escapes managed dev roots while the dev
+# launcher keeps them, even when both inherit the same pane environment.
+sed "s|@THEGN_REAL_BIN@|$tmp/stub/thegn|" "$repo/scripts/stable-launch.sh" >"$tmp/stable-thegn"
+chmod +x "$tmp/stable-thegn"
+COMMAND_OUT="$tmp/stable-command" STUB_OUT="$tmp/stable.env" HOME="$tmp/home" \
+  XDG_STATE_HOME="$tmp/home/.thegn-devel/state" THEGN_DIR="$tmp/home/.thegn-devel/home" \
+  THEGN_CONFIG_DIR="$tmp/home/.config/thegn-dev" THEGN_NO_MIGRATE=1 THEGN_CHANNEL=dev \
+  THEGN_CONTROL_ADDR=127.0.0.1:5 THEGN_CONTROL_TOKEN=secret THEGN_PROFILE=work \
+  THEGN_DEFAULT_STATE_HOME="$tmp/home/.local/state" "$tmp/stable-thegn"
+grep -qxF "XDG_STATE_HOME=$tmp/home/.local/state" "$tmp/stable.env" || fail 'stable launcher kept dev state'
+grep -qxF "THEGN_CONFIG_DIR=$tmp/home/.config/thegn" "$tmp/stable.env" || fail 'stable launcher kept dev config'
+for name in THEGN_CHANNEL THEGN_DIR THEGN_NO_MIGRATE THEGN_CONTROL_ADDR THEGN_CONTROL_TOKEN THEGN_PROFILE THEGN_DEFAULT_STATE_HOME; do
+  if grep -q "^$name=" "$tmp/stable.env"; then fail "stable launcher leaked $name"; fi
+done
+
+# Intentional scratch roots pass through unchanged.
+COMMAND_OUT="$tmp/scratch-command" STUB_OUT="$tmp/scratch.env" HOME="$tmp/home" \
+  XDG_STATE_HOME="$tmp/scratch-state" THEGN_CHANNEL=dev "$tmp/stable-thegn"
+grep -qxF "XDG_STATE_HOME=$tmp/scratch-state" "$tmp/scratch.env" || fail 'stable launcher replaced explicit scratch state'
+COMMAND_OUT="$tmp/selected-command" STUB_OUT="$tmp/selected.env" HOME="$tmp/home" \
+  XDG_STATE_HOME="$tmp/home/.thegn-devel/state" THEGN_CHANNEL=dev \
+  THEGN_INSTANCE_SELECTED=1 "$tmp/stable-thegn" --instance dev
+grep -qxF "XDG_STATE_HOME=$tmp/home/.thegn-devel/state" "$tmp/selected.env" || fail 'stable launcher rewrote an explicitly selected instance'
+
 # thegn-debug runs the debug build with throwaway roots and no pane identity.
 mkdir -p "$tmp/checkout/target/debug"
 cp "$tmp/stub/thegn" "$tmp/checkout/target/debug/thegn"
-STUB_OUT="$tmp/debug.stub.env" THEGN_SESSION_ID=x XDG_STATE_HOME="$tmp/home/.local/state" \
+STUB_OUT="$tmp/debug.stub.env" THEGN_SESSION_ID=x THEGN_CONTROL_ADDR=127.0.0.1:5 \
+  THEGN_CONTROL_TOKEN=secret THEGN_PROFILE=work THEGN_DEFAULT_STATE_HOME="$tmp/home/.local/state" \
+  XDG_STATE_HOME="$tmp/home/.local/state" \
   THEGN_DEBUG_BIN="$tmp/checkout/target/debug/thegn" "$repo/scripts/thegn-debug.sh"
 debug_root="$(cd "$tmp/checkout/target" && pwd -P)/thegn-debug"
 grep -qxF "XDG_STATE_HOME=$debug_root/state" "$tmp/debug.stub.env" || fail 'thegn-debug kept the inherited state root'
@@ -107,11 +134,17 @@ grep -qxF "THEGN_CONFIG_DIR=$debug_root/config" "$tmp/debug.stub.env" || fail 't
 if grep -q '^THEGN_SESSION_ID=' "$tmp/debug.stub.env"; then
   fail 'thegn-debug leaked THEGN_SESSION_ID'
 fi
+for name in THEGN_CONTROL_ADDR THEGN_CONTROL_TOKEN THEGN_PROFILE THEGN_DEFAULT_STATE_HOME THEGN_CHANNEL; do
+  if grep -q "^$name=" "$tmp/debug.stub.env"; then
+    fail "thegn-debug leaked $name"
+  fi
+done
 
 # Dev shells: `thegn` must not resolve under target/, so nothing there goes on PATH.
 if grep -nE 'PATH=.*target/' "$repo/flake.nix"; then
   fail 'flake.nix puts a target/ directory on PATH'
 fi
+contains "$(<"$repo/flake.nix")" 'command -v thegn'
 [[ $(grep -c 'thegnDebug' "$repo/flake.nix") -eq 4 ]] || fail 'a dev shell lost the thegn-debug shim'
 
 mkdir -p "$tmp/a b/scripts"
@@ -130,6 +163,17 @@ cp "$launcher" "$tmp/co/scripts/devel-launch.sh"
 # The launcher reads instance-layout.txt from its checkout root (THE-3087 class: fixtures must carry it).
 cp "$(dirname "$launcher")/../instance-layout.txt" "$tmp/co/instance-layout.txt"
 chmod +x "$tmp/co/scripts/devel-launch.sh"
+mkdir -p "$tmp/co/target/debug"
+cat >"$tmp/co/target/debug/thegn" <<'EOF'
+#!/bin/sh
+exit 99
+EOF
+chmod +x "$tmp/co/target/debug/thegn"
+COMMAND_OUT="$tmp/resolved-thegn" STUB_OUT="$tmp/co.stub.env" HOME="$tmp/home" \
+  PATH="$tmp/co/target/debug:$tmp/bin:$PATH" THEGN_DEVEL_BIN="$tmp/stub/thegn" \
+  "$tmp/co/scripts/devel-launch.sh"
+grep -qxF "$tmp/bin/thegn" "$tmp/resolved-thegn" || fail 'inherited stale target/debug thegn won command -v'
+grep -qxF "PATH=$tmp/bin:$PATH" "$tmp/co.stub.env" || fail 'launcher kept managed debug PATH entry'
 if HOME="$tmp/home" PATH="$tmp/bin:$PATH" THEGN_DEVEL_BIN="$tmp/missing" \
   "$tmp/co/scripts/devel-launch.sh" >"$tmp/missing.out" 2>"$tmp/missing.err"; then
   fail 'launch without a binary succeeded'

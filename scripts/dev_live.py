@@ -167,7 +167,7 @@ def build(repo: Path, env: dict) -> Path:
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     build_env = dict(env, RUSTC_WRAPPER="", CARGO_TARGET_DIR=str(cache),
                      CARGO_BUILD_BUILD_DIR=str(cache / "intermediate"),
-                     CARGO_BUILD_JOBS=str(os.cpu_count() or 1))
+                     CARGO_BUILD_JOBS=str(os.cpu_count() or 1), THEGN_RELEASE_BUILD="1")
     subprocess.run(BUILD, cwd=repo, env=build_env, check=True)
     return cache / "release" / "thegn"
 

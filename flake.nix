@@ -649,6 +649,25 @@
       # full `default` shell and the trimmed `sprite-full` shell so they never drift.
       devShellHook = ''
         export THEGN_PRE_COMMIT_CONFIG="${preCommit.config.configFile}"
+        # An already-running pane may carry an old debug build on PATH. Drop
+        # managed debug directories before exposing this environment.
+        thegn_old_ifs=$IFS
+        IFS=:
+        thegn_clean_path=
+        for thegn_path_entry in $PATH; do
+          IFS=$thegn_old_ifs
+          case "$thegn_path_entry" in
+            "$PWD"/target|"$PWD"/target/*) continue ;;
+          esac
+          if [ -n "$thegn_clean_path" ]; then thegn_clean_path="$thegn_clean_path:$thegn_path_entry"; else thegn_clean_path=$thegn_path_entry; fi
+          IFS=:
+        done
+        IFS=$thegn_old_ifs
+        export PATH="$thegn_clean_path"
+        thegn_path_command=$(command -v thegn || true)
+        case "$thegn_path_command" in
+          "$PWD"/target/*) echo "thegn dev shell: refusing debug binary on PATH: $thegn_path_command" >&2; return 1 ;;
+        esac
         # Never put target/ on PATH: `thegn` means the installed stable binary,
         # `thegn-dev` the dev instance, and `thegn-debug` (a package of this
         # shell) this checkout's debug build with throwaway state.
@@ -999,7 +1018,7 @@
         # THEGN_DEVSHELL=sandbox) has a real login shell — the pane's shell probe
         # finds it instead of dropping to a bare `/bin/sh`.
         packages = [rustToolchain pkgs.just pkgs.zsh pkgs.gdu thegnDebug];
-        shellHook = ''
+        shellHook = devShellHook + ''
           echo "thegn sandbox shell (lean: rust + just). Need a tool? Ephemeral:"
           echo "  nix shell nixpkgs#<tool>   |   persistent: nix profile install nixpkgs#<tool>"
         '';

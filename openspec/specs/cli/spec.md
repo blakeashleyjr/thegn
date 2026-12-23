@@ -1264,11 +1264,13 @@ so `thegn` on `PATH` never names the dev binary.
 ### Requirement: Debug builds refuse installed state roots
 
 The instance installers SHALL mark an instance's state root with a
-`thegn.instance` entry beside its `thegn` directory. A build with debug
-assertions or test helpers MUST refuse a marked root: it SHALL exit non-zero
+`thegn.instance` entry beside its `thegn` directory. A build without the
+approved release stamp, or with test helpers enabled, MUST refuse a marked
+root: it SHALL exit non-zero
 naming the root and the marker, before any migration, database open or crash
-report, and MUST write nothing there. Writable database opens at an explicit
-path under a marked root SHALL be refused the same way. Help, version and
+report, and MUST write nothing there. Writable database opens at any explicit
+path under a marked root, including filesystem aliases and compatibility lease
+creation, SHALL be refused the same way. Help, version and
 embedded-output commands open no state and SHALL still run.
 
 #### Scenario: Debug build in a stable shell
@@ -1282,6 +1284,22 @@ embedded-output commands open no state and SHALL still run.
 
 - **WHEN** a debug build runs with a state root that has no marker
 - **THEN** it starts as before
+
+#### Scenario: Unstamped optimized build
+
+- **WHEN** an optimized build without the approved release stamp opens a
+  marked root
+- **THEN** it refuses before writing there
+
+#### Scenario: Test helpers veto the release stamp
+
+- **WHEN** a build has the approved release stamp and `test-utils` is enabled
+- **THEN** it still refuses a marked root
+
+#### Scenario: Authorized release build
+
+- **WHEN** an approved release build opens its marked instance root
+- **THEN** it may open that root
 
 ### Requirement: Worktree listing uses the configured Git read backend
 

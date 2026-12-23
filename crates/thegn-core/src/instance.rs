@@ -17,10 +17,17 @@ pub fn layout_path(name: &str) -> Option<&'static Path> {
     })
 }
 
-/// Whether this binary may open an installed instance's state: a release
-/// profile build without the test helpers. `cargo build`, `cargo test` and any
-/// build that unified `test-utils` into this crate are not.
-pub const RELEASE_STAMPED: bool = !cfg!(any(debug_assertions, test, feature = "test-utils"));
+/// Evaluate the build identity, including the test-utils veto.
+pub const fn release_stamped(build_stamp: bool, test_utils: bool) -> bool {
+    build_stamp && !test_utils
+}
+
+/// Whether this binary may open an installed instance's state. Only approved
+/// build paths supply the release stamp; test builds always veto it.
+pub const RELEASE_STAMPED: bool = release_stamped(
+    env!("THEGN_RELEASE_STAMPED") == "1",
+    cfg!(any(test, feature = "test-utils")),
+);
 
 /// The marker file inside `state_home`, when the installers (`just live`,
 /// `just update`, the Home Manager module) marked that root as an instance's.
@@ -39,11 +46,22 @@ pub fn check_state_root(state_home: &Path, release_stamped: bool) -> Result<(), 
     match root_marker(state_home) {
         None => Ok(()),
         Some(marker) => Err(format!(
-            "this is a debug or test build of thegn, and {} belongs to an installed instance (marked by {}); nothing was opened or written. Run `thegn` (stable) or `thegn-dev` (dev), or use `thegn-debug` for this build with throwaway state",
+            "this build of thegn is not authorized to open installed instance state, and {} belongs to an installed instance (marked by {}); nothing was opened or written. Run `thegn` (stable) or `thegn-dev` (dev), or use `thegn-debug` for this build with throwaway state",
             state_home.display(),
             marker.display()
         )),
     }
+}
+
+/// Refuse when any supplied state root belongs to an installed instance.
+pub fn check_state_roots<'a>(
+    roots: impl IntoIterator<Item = &'a Path>,
+    release_stamped: bool,
+) -> Result<(), String> {
+    for root in roots {
+        check_state_root(root, release_stamped)?;
+    }
+    Ok(())
 }
 
 /// Environment names that route a process to one thegn installation.
@@ -226,6 +244,14 @@ mod tests {
                 std::env::join_paths([fixture_path("/usr/bin"), fixture_path("/bin")]).unwrap(),
             ),
         }
+    }
+
+    #[test]
+    fn release_identity_requires_approved_stamp_and_no_test_helpers() {
+        assert!(!release_stamped(false, false), "unstamped optimized build");
+        assert!(release_stamped(true, false), "authorized release build");
+        assert!(!release_stamped(true, true), "test-utils veto");
+        assert!(!RELEASE_STAMPED, "unit-test build must remain untrusted");
     }
 
     #[test]

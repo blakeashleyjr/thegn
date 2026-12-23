@@ -109,6 +109,7 @@ class DevLiveTests(unittest.TestCase):
             self.assertEqual(build_env["CARGO_TARGET_DIR"], str(target))
             self.assertEqual(build_env["CARGO_BUILD_BUILD_DIR"], str(target / "intermediate"))
             self.assertEqual(build_env["RUSTC_WRAPPER"], "")
+            self.assertEqual(build_env["THEGN_RELEASE_BUILD"], "1")
             self.assertEqual(call.kwargs["cwd"], target.parent.parent)
 
     def test_main_builds_once_then_rebuilds_after_input_edit(self):
