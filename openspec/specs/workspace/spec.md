@@ -409,6 +409,33 @@ unchanged, and recovery MUST read the journal without following a symlink.
 - **THEN** the common directory mode remains unchanged and the journal is
   published and recovered through the private owner-only directory
 
+### Requirement: Worktree renames refuse ancestor-clashing branch names after recovery
+
+A worktree rename SHALL reconcile any pending rename journal before deciding
+whether the requested branch name collides with an existing branch. When an
+existing branch is a path ancestor of the requested name (for example `tg`
+exists and the user requests `tg/new`), the rename MUST be refused with a
+message naming the ancestor and stating that nothing was changed, rather than
+suffixing the name or failing inside `git branch -m`. The branch being renamed
+MUST NOT count as its own descendant collision. If the apparent ancestor is
+only the temporary branch of an interrupted split rename, recovery MUST run
+first so the rolled-back branch no longer blocks the requested name and the
+rename proceeds.
+
+#### Scenario: Ancestor branch refuses the rename without changes
+
+- **WHEN** branch `tg` exists and a worktree on `feature` requests the name
+  `tg/new`
+- **THEN** the rename is refused with a message naming `tg` and stating that
+  nothing was changed
+
+#### Scenario: Interrupted split rename is recovered before ancestor refusal
+
+- **WHEN** a split rename left a pending journal and temporary branch `tg` and
+  another worktree requests `tg/new`
+- **THEN** recovery rolls `tg` back to its old branch, clears the journal, and
+  the requested rename to `tg/new` succeeds
+
 ### Requirement: Failed creation placeholders restore a nearby focus
 
 When a focused worktree creation placeholder is removed after failure, thegn
