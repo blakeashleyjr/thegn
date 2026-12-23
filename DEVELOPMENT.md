@@ -253,17 +253,17 @@ enforce this automatically:
   that must be green before code leaves the machine — rely on it, don't re-run
   full-workspace gates by hand while iterating.
 - **CI-only** (`just ci`): coverage (`cargo llvm-cov` — the heaviest gate,
-  instrumented recompile), cross/feature/MSRV checks, docs, term-check,
-  nix-build, and `just test-doc`. e2e is in `just ci-local` only (opt-in in CI —
+  instrumented recompile), cross/feature/MSRV checks, docs, term-check, and
+  nix-build. e2e is in `just ci-local` only (opt-in in CI —
   see the e2e note below), so `just ci` is green-able on a clean checkout. Run
   `just coverage` locally on demand before a PR if you want the gate early.
 
 **`just test` is nextest only — doctests are `just test-doc`, CI-only.** The doc
 pass is a THIRD full-workspace compile (after clippy's and nextest's) and this
-repo has no runnable doctests to show for it: all ~10 doc fences are
-` ```text ` / ` ```ignore ` / ` ```sh ` — diagrams and shell recipes, not
-assertions. It stays in `just ci` and the CI `doc` job, so a genuinely runnable
-doctest added later is still gated; it is just no longer paid for on every push.
+repo has no runnable doctests to show for it: every doc fence is tagged non-Rust
+or `ignore`. It runs only in the CI `doc` job, not in `just ci`;
+`test/doctest-fence-guard.py` in `just ratchets` fails if a fence rustdoc would
+compile is added.
 
 **A `PreToolUse` hook enforces this policy for AI agents** (`.claude/settings.json`
 → `test/heavy-guard.sh`): the full-workspace gates are refused with a pointer to
