@@ -1005,11 +1005,12 @@ impl Workspace {
                     // Retain the *entire* writing lease, not just the index.
                     // Set poison first so future reuse AND throwaway attempts
                     // cannot accumulate children with unknown wait ownership.
+                    const REASON: &str =
+                        "gate materialization wait ownership unknown; restart and inspect retained state";
                     poisoned.store(true, Ordering::Release);
+                    self.poison(REASON);
                     std::mem::forget((child, self, index));
-                    anyhow::bail!(
-                        "gate materialization wait ownership unknown; restart and inspect retained state"
-                    );
+                    anyhow::bail!("{REASON}");
                 }
             }
             if index.file.is_none() {
@@ -1298,6 +1299,7 @@ impl NativeWorkspace {
     fn command_for(&self, command: &str) -> Result<PreparedCommand> {
         self.verify()?;
         if let GateExec::Sealed(spec) = &self.exec {
+            std::fs::create_dir_all(&self.target).context("gate artifact directory unavailable")?;
             let common = self
                 .common
                 .as_deref()
@@ -1311,6 +1313,7 @@ impl NativeWorkspace {
                 command,
             );
         }
+        std::fs::create_dir_all(&self.target).context("gate artifact directory unavailable")?;
         let shell = thegn_core::util::shell();
         let direct = thegn_core::shellinv::direct_argv(command, &shell);
         let inner = direct
