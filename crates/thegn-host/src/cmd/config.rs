@@ -1001,6 +1001,7 @@ mod tests {
             "merge_queue.gate_command",
             "merge_queue.auto_land",
             "merge_queue.regenerate_paths",
+            "merge_queue.strip_paths",
             "ui.language",
         ] {
             assert!(

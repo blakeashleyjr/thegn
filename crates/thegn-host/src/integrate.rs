@@ -430,6 +430,7 @@ struct PlumbingAdapter {
     loc: GitLoc,
     repo_root: PathBuf,
     regenerate_paths: Vec<String>,
+    strip_paths: Vec<String>,
     /// Empty disables lockfile regeneration (regenerable conflicts just defer).
     regenerate_command: String,
     /// Where `regenerate_command` runs (`[merge_queue] gate_sandbox`, THE-2200).
@@ -463,10 +464,25 @@ impl FoldGit for PlumbingAdapter {
                 ours,
                 theirs,
             )? {
-                MergeTreeOutcome::Clean { tree } => Ok(MergeOutcome::Clean { tree }),
+                MergeTreeOutcome::Clean { tree } => {
+                    Ok(MergeOutcome::Clean { tree: self.strip(tree)? })
+                }
                 MergeTreeOutcome::Conflict { tree, paths } => {
+                    if !self.strip_paths.is_empty()
+                        && !paths.is_empty()
+                        && paths
+                            .iter()
+                            .all(|path| fold::is_strip_path(path, &self.strip_paths))
+                    {
+                        return Ok(MergeOutcome::Clean { tree: self.strip(tree)? });
+                    }
                     let base = CliGit.merge_base(&self.loc, ours, theirs)?;
-                    Ok(self.resolve_conflict(base.as_deref(), ours, theirs, tree, paths))
+                    Ok(match self.resolve_conflict(base.as_deref(), ours, theirs, tree, paths) {
+                        MergeOutcome::Clean { tree } => MergeOutcome::Clean {
+                            tree: self.strip(tree)?,
+                        },
+                        other => other,
+                    })
                 }
             }
         })
@@ -487,10 +503,20 @@ impl FoldGit for PlumbingAdapter {
                 ours,
                 theirs,
             )? {
-                MergeTreeOutcome::Clean { tree } => Ok(MergeOutcome::Clean { tree }),
+                MergeTreeOutcome::Clean { tree } => {
+                    Ok(MergeOutcome::Clean { tree: self.strip(tree)? })
+                }
                 // A per-commit replay conflict is never a lockfile-regeneration
                 // case (that only makes sense for a whole-branch merge), so defer.
-                MergeTreeOutcome::Conflict { paths, .. } => {
+                MergeTreeOutcome::Conflict { tree, paths } => {
+                    if !self.strip_paths.is_empty()
+                        && !paths.is_empty()
+                        && paths
+                            .iter()
+                            .all(|path| fold::is_strip_path(path, &self.strip_paths))
+                    {
+                        return Ok(MergeOutcome::Clean { tree: self.strip(tree)? });
+                    }
                     if !self.refused.is_empty() {
                         match configured_conflict_drivers(&self.repo_root, &paths, &self.refused) {
                             Ok(matches) if !matches.is_empty() => {
@@ -544,6 +570,10 @@ impl FoldGit for PlumbingAdapter {
 }
 
 impl PlumbingAdapter {
+    fn strip(&self, tree: String) -> Result<String> {
+        strip_tree(&self.repo_root, &tree, &self.strip_paths)
+    }
+
     fn submodule_conflicts(
         &self,
         base: Option<&str>,
@@ -947,6 +977,49 @@ fn warn_driver_merge_failure(reason: &str, diagnostics: &str) {
         diagnostics = %tail(diagnostics, 4000),
         "custom merge-driver/rerere merge was deferred"
     );
+}
+
+/// Remove every configured scratch path from a fold tree. Errors fail the fold
+/// closed so an unstripped tree cannot be committed.
+fn strip_tree(repo_root: &Path, tree: &str, strip_paths: &[String]) -> Result<String> {
+    if strip_paths.is_empty() {
+        return Ok(tree.to_owned());
+    }
+    thegn_core::git_operand::revision(tree)?;
+    let listing = git_fence::out_allow_empty(
+        repo_root,
+        &["ls-tree", "-r", "-z", "--name-only", "--full-tree", tree],
+    )
+    .ok_or_else(|| anyhow::anyhow!("strip_paths: could not list fold tree {tree}"))?;
+    let hits: Vec<&str> = listing
+        .split('\0')
+        .filter(|path| !path.is_empty() && fold::is_strip_path(path, strip_paths))
+        .collect();
+    if hits.is_empty() {
+        return Ok(tree.to_owned());
+    }
+
+    let scratch = ScratchDirectory::create("tg-foldstrip-")?;
+    let result = (|| -> Result<String> {
+        scratch.verify()?;
+        let index = scratch.path().join("index");
+        let env = [("GIT_INDEX_FILE", index.as_os_str())];
+        if git_fence::out_with_env(repo_root, &env, &["read-tree", tree]).is_none() {
+            anyhow::bail!("strip_paths: could not rewrite fold tree {tree}");
+        }
+        let mut remove_args = vec!["update-index", "--force-remove", "--"];
+        remove_args.extend(hits.iter().copied());
+        if git_fence::out_with_env(repo_root, &env, &remove_args).is_none() {
+            anyhow::bail!("strip_paths: could not rewrite fold tree {tree}");
+        }
+        let written = git_fence::out_with_env(repo_root, &env, &["write-tree"])
+            .filter(|oid| !oid.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("strip_paths: could not rewrite fold tree {tree}"))?;
+        Ok(written)
+    })();
+    let cleanup = scratch.remove_tree();
+    cleanup.context("could not remove fold strip scratch directory")?;
+    result
 }
 
 /// Resolve a regenerable-only merge by replaying it in a throwaway worktree:
@@ -2568,6 +2641,7 @@ fn run_fold_admitted(
         loc: loc.clone(),
         repo_root: repo_root.to_path_buf(),
         regenerate_paths: cfg.regenerate_paths.clone(),
+        strip_paths: cfg.strip_paths.clone(),
         regenerate_command: cfg.regenerate_command.clone(),
         gate_sandbox: cfg.gate_sandbox,
         sign: cfg.sign_commits,
@@ -3236,6 +3310,7 @@ fn attempt_land_admitted(
         loc: loc.clone(),
         repo_root: repo_root.to_path_buf(),
         regenerate_paths: cfg.regenerate_paths.clone(),
+        strip_paths: cfg.strip_paths.clone(),
         regenerate_command: cfg.regenerate_command.clone(),
         gate_sandbox: cfg.gate_sandbox,
         sign: cfg.sign_commits,
@@ -5542,6 +5617,133 @@ mod tests {
     }
 
     #[test]
+    fn fold_strips_lane_scratch_added_by_incoming_branch() {
+        let repo = Repo::new("strip-lane-add");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        git(&repo.dir, &["checkout", "-q", "-b", "lane"]);
+        std::fs::create_dir_all(repo.dir.join(".lane")).unwrap();
+        repo.commit("ok.txt", "ok\n", "lane output");
+        repo.commit(".lane/report.md", "scratch\n", "lane scratch");
+        git(&repo.dir, &["checkout", "-q", "main"]);
+
+        let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
+        assert!(report.advanced);
+        let tree = repo.out(&["ls-tree", "-r", "--name-only", "main"]);
+        assert!(tree.lines().any(|path| path == "ok.txt"));
+        assert!(!tree.lines().any(|path| path.starts_with(".lane/")));
+    }
+
+    #[test]
+    fn fold_treats_modify_delete_on_lane_scratch_as_clean() {
+        let repo = Repo::new("strip-lane-modify-delete");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        std::fs::create_dir_all(repo.dir.join(".lane")).unwrap();
+        repo.commit(".lane/report.md", "base scratch\n", "base scratch");
+        git(&repo.dir, &["checkout", "-q", "-b", "lane"]);
+        repo.commit(".lane/report.md", "incoming scratch\n", "modify scratch");
+        repo.commit("ok.txt", "ok\n", "lane output");
+        git(&repo.dir, &["checkout", "-q", "main"]);
+        git(&repo.dir, &["rm", "-q", ".lane/report.md"]);
+        git(
+            &repo.dir,
+            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "delete scratch"],
+        );
+
+        let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
+        assert!(report.advanced);
+        assert!(report.deferred.is_empty());
+        let tree = repo.out(&["ls-tree", "-r", "--name-only", "main"]);
+        assert!(tree.lines().any(|path| path == "ok.txt"));
+        assert!(!tree.lines().any(|path| path.starts_with(".lane/")));
+    }
+
+    #[test]
+    fn fold_still_defers_real_conflict_alongside_lane_scratch() {
+        let repo = Repo::new("strip-lane-mixed-conflict");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        std::fs::create_dir_all(repo.dir.join(".lane")).unwrap();
+        repo.commit(".lane/report.md", "base scratch\n", "base scratch");
+        git(&repo.dir, &["checkout", "-q", "-b", "lane"]);
+        repo.commit(".lane/report.md", "incoming scratch\n", "modify scratch");
+        repo.commit("base.txt", "incoming base\n", "incoming base conflict");
+        git(&repo.dir, &["checkout", "-q", "main"]);
+        git(&repo.dir, &["rm", "-q", ".lane/report.md"]);
+        repo.commit("base.txt", "main base\n", "main base conflict");
+
+        let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
+        assert!(!report.advanced);
+        assert_eq!(report.deferred.len(), 1);
+        assert!(report.deferred[0].paths.iter().any(|path| path == "base.txt"));
+    }
+
+    #[test]
+    fn empty_strip_paths_restores_old_behaviour() {
+        let added = Repo::new("strip-lane-disabled-add");
+        if !added.history_supported_or_refused() {
+            return;
+        }
+        git(&added.dir, &["checkout", "-q", "-b", "lane"]);
+        std::fs::create_dir_all(added.dir.join(".lane")).unwrap();
+        added.commit(".lane/report.md", "scratch\n", "lane scratch");
+        git(&added.dir, &["checkout", "-q", "main"]);
+        let mut config = cfg("true");
+        config.strip_paths.clear();
+        let report = run_fold(&config, &added.dir, added.branch_set()).unwrap();
+        assert!(report.advanced);
+        assert!(added
+            .out(&["ls-tree", "-r", "--name-only", "main"])
+            .lines()
+            .any(|path| path == ".lane/report.md"));
+
+        let modified = Repo::new("strip-lane-disabled-modify-delete");
+        if !modified.history_supported_or_refused() {
+            return;
+        }
+        std::fs::create_dir_all(modified.dir.join(".lane")).unwrap();
+        modified.commit(".lane/report.md", "base scratch\n", "base scratch");
+        git(&modified.dir, &["checkout", "-q", "-b", "lane"]);
+        modified.commit(".lane/report.md", "incoming scratch\n", "modify scratch");
+        git(&modified.dir, &["checkout", "-q", "main"]);
+        git(&modified.dir, &["rm", "-q", ".lane/report.md"]);
+        git(
+            &modified.dir,
+            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "delete scratch"],
+        );
+        let mut config = cfg("true");
+        config.strip_paths.clear();
+        let report = run_fold(&config, &modified.dir, modified.branch_set()).unwrap();
+        assert!(!report.advanced);
+        assert_eq!(report.deferred.len(), 1);
+    }
+
+    #[test]
+    fn rebase_strategy_strips_lane_scratch() {
+        let repo = Repo::new("strip-lane-rebase");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        git(&repo.dir, &["checkout", "-q", "-b", "lane"]);
+        std::fs::create_dir_all(repo.dir.join(".lane")).unwrap();
+        repo.commit("ok.txt", "ok\n", "lane output");
+        repo.commit(".lane/report.md", "scratch\n", "lane scratch");
+        git(&repo.dir, &["checkout", "-q", "main"]);
+        let mut config = cfg("true");
+        config.land_strategy = thegn_core::config::LandStrategy::Rebase;
+
+        let report = run_fold(&config, &repo.dir, repo.branch_set()).unwrap();
+        assert!(report.advanced);
+        let tree = repo.out(&["ls-tree", "-r", "--name-only", "main"]);
+        assert!(tree.lines().any(|path| path == "ok.txt"));
+        assert!(!tree.lines().any(|path| path.starts_with(".lane/")));
+    }
+
+    #[test]
     fn green_gate_advances_red_gate_holds_back() {
         let repo = Repo::new("gate");
         if !repo.history_supported_or_refused() {
@@ -6230,6 +6432,7 @@ mod tests {
             loc: GitLoc::Local(repo.dir.clone()),
             repo_root: repo.dir.clone(),
             regenerate_paths: Vec::new(),
+            strip_paths: Vec::new(),
             regenerate_command: String::new(),
             gate_sandbox: thegn_core::config::GateSandbox::Off,
             sign: true,
@@ -6281,6 +6484,7 @@ mod tests {
             loc: GitLoc::Local(repo.dir.clone()),
             repo_root: repo.dir.clone(),
             regenerate_paths: Vec::new(),
+            strip_paths: Vec::new(),
             regenerate_command: String::new(),
             gate_sandbox: thegn_core::config::GateSandbox::Off,
             sign: false,
@@ -6333,6 +6537,7 @@ mod tests {
             loc: GitLoc::Local(repo.dir.clone()),
             repo_root: repo.dir.clone(),
             regenerate_paths: Vec::new(),
+            strip_paths: Vec::new(),
             regenerate_command: String::new(),
             gate_sandbox: thegn_core::config::GateSandbox::Off,
             sign: false,
@@ -6387,6 +6592,7 @@ mod tests {
             loc: GitLoc::Local(repo.dir.clone()),
             repo_root: repo.dir.clone(),
             regenerate_paths: Vec::new(),
+            strip_paths: Vec::new(),
             regenerate_command: String::new(),
             gate_sandbox: thegn_core::config::GateSandbox::Off,
             sign: false,

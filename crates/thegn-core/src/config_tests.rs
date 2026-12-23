@@ -4876,6 +4876,22 @@ fn merge_queue_overlay_applies_present_fields_and_inherits_absent_ones() {
     assert!(base.auto_land, "absent inherits");
 }
 
+#[test]
+fn merge_queue_overlay_sets_strip_paths_and_inherits_the_default() {
+    let mut base = MergeQueueConfig::default();
+    let default_paths = base.strip_paths.clone();
+    let overlay: MergeQueueOverlay = toml::from_str("strip_paths = []").unwrap();
+    overlay.apply(&mut base);
+    assert!(
+        base.strip_paths.is_empty(),
+        "an explicit empty list disables stripping"
+    );
+
+    let mut inherited = MergeQueueConfig::default();
+    MergeQueueOverlay::default().apply(&mut inherited);
+    assert_eq!(inherited.strip_paths, default_paths, "absent inherits default");
+}
+
 /// `require_enqueue` decides whether a fold can land a branch nobody nominated,
 /// so the safe value is pinned rather than left to whoever edits the defaults
 /// next. It defaults ON: "eligible" (clean, not the target) cannot tell finished
