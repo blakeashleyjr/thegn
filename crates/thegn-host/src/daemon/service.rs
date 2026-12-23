@@ -12544,6 +12544,57 @@ esac
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn tracked_open_publication_records_epoch_before_any_reap_pass() {
+        let _state = isolated_state();
+        let (svc, _) = service(0);
+        let row = svc
+            .with_db(|db| {
+                let row = staged_dispatch(db, None);
+                db.set_dispatch_status_checked(
+                    row,
+                    thegn_core::issue::AgentDispatchStatus::Queued,
+                    thegn_core::issue::AgentDispatchStatus::Spawning,
+                    None,
+                )?;
+                Ok(row)
+            })
+            .await
+            .expect("reserve tracked row");
+        let opened = svc
+            .open(dispatch_open_spec(row))
+            .await
+            .expect("daemon publishes the tracked session");
+        let epoch = svc
+            .with_db(move |db| db.dispatch_daemon_epoch(row))
+            .await
+            .expect("read the epoch before the periodic reaper");
+        assert_eq!(epoch.as_deref(), Some(svc.daemon_id.as_str()));
+
+        svc.kill(&opened.id).await.expect("stop worker before restart");
+        let old_epoch = svc.daemon_id.clone();
+        let result = svc
+            .with_db(move |db| {
+                use thegn_core::store::ControlStore as _;
+
+                db.set_dispatch_status_checked(
+                    row,
+                    thegn_core::issue::AgentDispatchStatus::Spawning,
+                    thegn_core::issue::AgentDispatchStatus::Running,
+                    None,
+                )?;
+                db.del_daemon(&old_epoch)?;
+                db.reconcile_dispatch_epochs(
+                    "next-daemon",
+                    &std::collections::HashSet::new(),
+                    &std::collections::HashSet::new(),
+                )
+            })
+            .await
+            .expect("reconcile after daemon loss");
+        assert_eq!(result.orphaned, vec![row]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn terminal_tracker_row_keeps_its_best_effort_open_behavior() {
         let _state = isolated_state();
         let (svc, _) = service(0);

@@ -1554,7 +1554,7 @@ pub(crate) async fn open_plain(
     // read and rendered), so the private-/tmp warning sees what the
     // agent will see (THE-1979).
     crate::cmd::session_tmp_warn::warn_if_private_tmp(cfg, &wt, &launch_prompt);
-    let spec = OpenSpec {
+    let mut spec = OpenSpec {
         automation_origin: None,
         secret_env_file_path: None,
         program: None,
@@ -1605,6 +1605,15 @@ pub(crate) async fn open_plain(
         }
         None => None,
     };
+    if let Some((_, row_id)) = &tracked {
+        // The daemon owns the session and must publish its epoch in the same
+        // write as the session binding. The CLI's follow-up only advances the
+        // already-bound reservation to running.
+        spec.env.push((
+            thegn_core::issue::DISPATCH_ROW_ENV.to_owned(),
+            row_id.to_string(),
+        ));
+    }
     let info = match client.open(&spec).await {
         Ok(info) => info,
         Err(error) => {

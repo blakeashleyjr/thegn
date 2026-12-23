@@ -2759,7 +2759,7 @@ fn startup_registry_block_after_sweep(
     legacy_scope: Option<&str>,
     pid_alive: impl Fn(i64) -> bool,
 ) -> anyhow::Result<Option<&'static str>> {
-    purge_expired_scope_rows(store, scope, legacy_scope)?;
+    purge_expired_scope_rows(store, scope, legacy_scope, &pid_alive)?;
     let registry = scoped_registry_rows(store, scope, legacy_scope)?;
     if registry.legacy_truncated {
         for stale in boot_sweep_targets(&registry.rows, scope, legacy_scope, &pid_alive) {
@@ -2783,6 +2783,7 @@ fn purge_expired_scope_rows(
     store: &dyn ControlStore,
     scope: &str,
     legacy_scope: Option<&str>,
+    pid_alive: &dyn Fn(i64) -> bool,
 ) -> anyhow::Result<()> {
     let cutoff = now_ms().saturating_sub(thegn_svc::control::client::DAEMON_HEARTBEAT_TTL_MS);
     for candidate_scope in [Some(scope), legacy_scope.filter(|legacy| *legacy != scope)]
@@ -2791,7 +2792,7 @@ fn purge_expired_scope_rows(
     {
         let expired =
             store.expired_daemons_in_scope(candidate_scope, cutoff, MAX_SCOPE_REGISTRY_ROWS)?;
-        for row in expired {
+        for row in expired.into_iter().filter(|row| !pid_alive(row.pid)) {
             store.clear_daemon_leases(&row.daemon_id)?;
             store.del_daemon(&row.daemon_id)?;
         }
@@ -4642,7 +4643,7 @@ mod tests {
         )
         .unwrap();
 
-        purge_expired_scope_rows(&db, "v1-scope-a", Some("/state/a")).unwrap();
+        purge_expired_scope_rows(&db, "v1-scope-a", Some("/state/a"), &|_| false).unwrap();
 
         let legacy_rows = db.daemons_in_scope("/state/a").unwrap();
         assert_eq!(legacy_rows.len(), 3);
@@ -4677,13 +4678,27 @@ mod tests {
         }
 
         let block =
-            startup_registry_block_after_sweep(&db, "v1-state-a", Some("/state/a"), |_| true)
+            startup_registry_block_after_sweep(&db, "v1-state-a", Some("/state/a"), |_| false)
                 .unwrap();
 
         assert_eq!(block, None);
         assert!(db.daemons_in_scope("/state/a").unwrap().is_empty());
         assert_eq!(db.leases("expired-0").unwrap().len(), 0);
         assert_eq!(db.leases("expired-1").unwrap().len(), 0);
+    }
+
+    #[test]
+    fn startup_keeps_expired_registry_evidence_for_a_live_daemon() {
+        let db = Db::open_memory().unwrap();
+        db.put_daemon(&DaemonRow {
+            heartbeat_at: 0,
+            ..row("stalled-owner", "v1-state-a", 22)
+        })
+        .unwrap();
+
+        purge_expired_scope_rows(&db, "v1-state-a", None, &|pid| pid == 22).unwrap();
+
+        assert_eq!(db.daemons_in_scope("v1-state-a").unwrap().len(), 1);
     }
 
     #[test]

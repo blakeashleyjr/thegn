@@ -261,8 +261,22 @@ pub(crate) fn reserve_track(
 /// If the second write fails, the session identity remains attached to the
 /// active row so another attempt is still refused.
 pub(crate) fn publish_reserved(db: &Db, row_id: i64, session_id: &str) -> Result<()> {
-    if !db.bind_dispatch_session(row_id, session_id)? {
-        anyhow::bail!("tracked dispatch reservation {row_id} could not bind session {session_id}");
+    match db.dispatch_run_ref(row_id)? {
+        Some(run) if run.session_id == session_id => {}
+        Some(run) if run.session_id.is_empty() => {
+            // Compatibility for direct callers that have not gone through a
+            // daemon OpenSpec. The normal tracked-open path binds in the
+            // hosting daemon and records its epoch atomically.
+            if !db.bind_dispatch_session(row_id, session_id)? {
+                anyhow::bail!(
+                    "tracked dispatch reservation {row_id} could not bind session {session_id}"
+                );
+            }
+        }
+        Some(_) => anyhow::bail!(
+            "tracked dispatch reservation {row_id} was bound to a different session"
+        ),
+        None => anyhow::bail!("tracked dispatch reservation {row_id} disappeared"),
     }
     db.set_dispatch_status_checked(
         row_id,

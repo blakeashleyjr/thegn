@@ -65,16 +65,36 @@ impl Db {
         if own_epoch.is_empty() {
             return Ok(outcome);
         }
-        for (run, status, epoch) in self.unexited_epoch_runs()? {
+        // Acquire the write reservation before reading candidates. Daemon
+        // registration and run publication use the same SQLite database, so
+        // a sibling cannot register between the owner snapshot and our CAS.
+        let tx = rusqlite::Transaction::new_unchecked(
+            self.conn(),
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let mut registered_epochs = live_epochs.clone();
+        {
+            // The host supplied process-verified epochs from its earlier
+            // registry read. Add fresh registrations observed after that read
+            // while holding the write reservation; old crashed rows must not
+            // keep protecting workers forever.
+            let cutoff = util::now_ms().saturating_sub(60_000);
+            let mut stmt = tx.prepare(
+                "SELECT daemon_id FROM daemons WHERE heartbeat_at >= ?1",
+            )?;
+            let rows = stmt.query_map([cutoff], |row| row.get::<_, String>(0))?;
+            registered_epochs.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+        }
+        for (run, status, epoch) in Self::unexited_epoch_runs(&tx)? {
             let verdict = classify_epoch(
                 epoch.as_deref(),
                 own_epoch,
-                live_epochs,
+                &registered_epochs,
                 live_sessions.contains(&run.session_id),
             );
             match verdict {
                 EpochVerdict::Claim => {
-                    let changed = self.conn().execute(
+                    let changed = tx.execute(
                         "UPDATE agent_dispatches SET daemon_epoch=?1 \
                          WHERE id=?2 AND session_id=?3 AND run_gen=?4 AND daemon_epoch IS NULL",
                         rusqlite::params![own_epoch, run.id, run.session_id, run.run_gen],
@@ -84,22 +104,22 @@ impl Db {
                     }
                 }
                 EpochVerdict::Orphaned => {
-                    if self.stamp_orphaned_run(&run, status, epoch.as_deref())? {
+                    if Self::stamp_orphaned_run(&tx, &run, status, epoch.as_deref())? {
                         outcome.orphaned.push(run.id);
                     }
                 }
                 EpochVerdict::Keep => {}
             }
         }
+        tx.commit()?;
         Ok(outcome)
     }
 
     /// Active runs with a session and no exit stamp. Cloud workers are left
     /// out: their provider, not a local daemon, owns their liveness.
     fn unexited_epoch_runs(
-        &self,
+        conn: &rusqlite::Connection,
     ) -> Result<Vec<(DispatchRunRef, AgentDispatchStatus, Option<String>)>> {
-        let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT id, issue_id, session_id, run_gen, status, daemon_epoch \
              FROM agent_dispatches \
@@ -134,14 +154,13 @@ impl Db {
     }
 
     fn stamp_orphaned_run(
-        &self,
+        tx: &rusqlite::Transaction<'_>,
         run: &DispatchRunRef,
         status: AgentDispatchStatus,
         epoch: Option<&str>,
     ) -> Result<bool> {
         let note = status.holds_slot().then_some(DAEMON_RESTART_NOTE);
         let now = util::now_ms();
-        let tx = self.conn().unchecked_transaction()?;
         let changed = tx.execute(
             "UPDATE agent_dispatches \
              SET exited_at_ms=?1, exit_code=NULL, note=COALESCE(?2, note) \
@@ -166,7 +185,6 @@ impl Db {
                 rusqlite::params![run.id, now, note],
             )?;
         }
-        tx.commit()?;
         Ok(changed != 0)
     }
 }
@@ -242,6 +260,42 @@ mod tests {
         assert_eq!(
             db.dispatch_daemon_epoch(id).unwrap().as_deref(),
             Some("old")
+        );
+    }
+
+    #[test]
+    fn a_sibling_registered_on_another_connection_is_seen_during_reconcile() {
+        use crate::store::{ControlStore as _, DaemonRow};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("thegn.db");
+        let publisher = Db::open_at(&path).unwrap();
+        let reconciler = Db::open_at(&path).unwrap();
+        let id = hosted(&publisher, "s-sibling", Some("sibling"), S::Running);
+        publisher
+            .put_daemon(&DaemonRow {
+                daemon_id: "sibling".into(),
+                pid: i64::from(std::process::id()),
+                scope: "test".into(),
+                endpoint: "test".into(),
+                tcp_addr: None,
+                control_origin: None,
+                hostname: "example-host".into(),
+                version: "test".into(),
+                started_at: util::now_ms(),
+                heartbeat_at: util::now_ms(),
+            })
+            .unwrap();
+
+        // The caller's earlier registry snapshot is deliberately empty. The
+        // reconciliation transaction must see this later registration itself.
+        let out = reconciler
+            .reconcile_dispatch_epochs("new", &set(&[]), &set(&[]))
+            .unwrap();
+        assert_eq!(out, EpochReconcile::default());
+        assert_eq!(
+            publisher.get_dispatch(id).unwrap().unwrap().exited_at_ms,
+            None
         );
     }
 
@@ -323,10 +377,13 @@ mod tests {
             )
             .unwrap()
         );
-        assert!(
-            !db.stamp_orphaned_run(&stale, S::Running, Some("old"))
-                .unwrap()
-        );
+        let tx = rusqlite::Transaction::new_unchecked(
+            db.conn(),
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .unwrap();
+        assert!(!Db::stamp_orphaned_run(&tx, &stale, S::Running, Some("old")).unwrap());
+        tx.commit().unwrap();
         assert_eq!(db.get_dispatch(id).unwrap().unwrap().exited_at_ms, None);
         assert_eq!(
             db.dispatch_daemon_epoch(id).unwrap().as_deref(),

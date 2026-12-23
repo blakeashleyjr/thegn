@@ -109,20 +109,18 @@ async fn reap_loop(svc: Arc<DaemonService>) {
     }
 }
 
-/// Epochs of the other daemons still running on this database: a registry row
-/// with a fresh heartbeat and a live process. The heartbeat bounds how long a
-/// reused pid can hide a dead daemon.
+/// Epochs of other daemons whose registered process is still alive. A stale
+/// heartbeat can mean suspension or a database stall; startup retains expired
+/// rows while their PID is alive, so this check does not confuse that with
+/// proof that the daemon's workers have disappeared.
 fn other_live_epochs(
     rows: &[thegn_core::store::DaemonRow],
     own_epoch: &str,
-    now_ms: i64,
+    _now_ms: i64,
     pid_alive: impl Fn(i64) -> bool,
 ) -> std::collections::HashSet<String> {
-    let cutoff = now_ms.saturating_sub(thegn_svc::control::client::DAEMON_HEARTBEAT_TTL_MS);
     rows.iter()
-        .filter(|row| {
-            row.daemon_id != own_epoch && row.heartbeat_at >= cutoff && pid_alive(row.pid)
-        })
+        .filter(|row| row.daemon_id != own_epoch && pid_alive(row.pid))
         .map(|row| row.daemon_id.clone())
         .collect()
 }
@@ -572,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn only_registered_beating_running_daemons_protect_their_epochs() {
+    fn live_process_protects_its_epoch_even_after_heartbeat_expiry() {
         let now = 10_000_000;
         let rows = [
             registry_row("own", 1, now),
@@ -582,7 +580,7 @@ mod tests {
         ];
         assert_eq!(
             other_live_epochs(&rows, "own", now, |pid| pid == 1),
-            HashSet::from(["sibling".to_string()])
+            HashSet::from(["sibling".to_string(), "reused-pid".to_string()])
         );
     }
 
@@ -669,7 +667,7 @@ mod tests {
     }
 
     #[test]
-    fn a_registered_running_daemon_keeps_its_runs() {
+    fn a_live_daemon_with_an_expired_heartbeat_keeps_its_runs() {
         use thegn_core::store::ControlStore as _;
         let db = Db::open_memory().unwrap();
         let id = db
@@ -680,7 +678,7 @@ mod tests {
         db.put_daemon(&registry_row(
             "sibling",
             i64::from(std::process::id()),
-            thegn_core::util::now_ms(),
+            0,
         ))
         .unwrap();
         reconcile_epochs(&db, "own", &[]);

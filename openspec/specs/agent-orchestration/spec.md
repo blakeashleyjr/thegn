@@ -209,8 +209,8 @@ supervisor closes it — exiting is not the same as being reconciled.
 #### Scenario: A daemon restart stamps the runs the old daemon hosted
 
 - **GIVEN** a daemon records its per-boot epoch on every run it binds or
-  relaunches, and on a run another process published for one of its sessions
-  at its next reap pass
+  relaunches, including the initial publication of a `session open --track`
+  reservation
 - **WHEN** a later daemon starts, or runs a reap pass, and an active run
   without an exit stamp carries an epoch that is neither its own nor that of
   another registered running daemon, and the run's session is not live
@@ -222,8 +222,9 @@ supervisor closes it — exiting is not the same as being reconciled.
 
 #### Scenario: A live session is never treated as lost
 
-- **WHEN** the run's session is live, its epoch belongs to another running
-  daemon, or it is hosted by a UI process that registers no daemon
+- **WHEN** the run's session is live, its epoch belongs to a registered daemon
+  whose process is still alive, or it is hosted by a UI process that registers
+  no daemon
 - **THEN** the run is not stamped
 
 #### Scenario: An unobservable handoff stays active for retry
