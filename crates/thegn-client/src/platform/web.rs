@@ -571,6 +571,11 @@ pub fn monotonic_ms() -> u64 {
     js_sys::Date::now() as u64
 }
 
+/// Milliseconds for input freshness. The wall clock counts time spent asleep.
+pub fn input_clock_ms() -> u64 {
+    js_sys::Date::now() as u64
+}
+
 /// Attach client ids are `thegn-web-<ms>-<random>`: distinct per page load,
 /// so a reload never collides with the previous page's subscription.
 pub fn client_id_prefix() -> String {

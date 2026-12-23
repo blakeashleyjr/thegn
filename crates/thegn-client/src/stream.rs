@@ -26,7 +26,7 @@ use crate::backoff::{AttemptCounter, ReconnectPolicy};
 use crate::dto::AttachKind;
 use crate::error::ClientError;
 use crate::http::escape;
-use crate::platform::{jitter_unit, monotonic_ms};
+use crate::platform::{input_clock_ms, jitter_unit, monotonic_ms};
 use crate::transport::{BoxFuture, Transport, WsConnection, WsIncoming, WsOutgoing};
 
 const MAX_QUEUED_OUTGOING_BYTES: usize = 256 * 1024;
@@ -198,7 +198,7 @@ impl StreamSender {
     fn enqueue_at(&self, mut msg: Outgoing, input_time: Option<u64>) -> Result<(), ClientError> {
         let (enqueued_at, queued_bytes) = match &msg {
             Outgoing::Input { bytes, .. } => (
-                Some(input_time.unwrap_or_else(monotonic_ms)),
+                Some(input_time.unwrap_or_else(input_clock_ms)),
                 bytes.len().max(1),
             ),
             Outgoing::Paste(text) => (None, text.len().max(1)),
@@ -268,7 +268,8 @@ impl StreamSender {
     }
 
     /// Queue typed input with its original enqueue time, preserving freshness
-    /// when a GUI parked it while the initial attach was starting.
+    /// when a GUI parked it while the initial attach was starting. `enqueued_at_ms`
+    /// is on [`crate::platform::input_clock_ms`].
     pub fn send_input_at(
         &self,
         bytes: impl Into<Vec<u8>>,
@@ -574,19 +575,18 @@ impl LiveStream {
                 if self.peek_outgoing().is_some() {
                     Event::Out(Some(()))
                 } else {
-                    let unacked_expiry = self.next_unacked_expiry_ms();
+                    let unacked_expiry = self.next_unacked_expiry_in_ms();
                     let Some(conn) = self.conn.as_mut() else {
                         continue;
                     };
-                    let wait_deadline = match (deadline_ms, unacked_expiry) {
+                    let deadline_in = deadline_ms.map(|at| at.saturating_sub(monotonic_ms()));
+                    let wait_in = match (deadline_in, unacked_expiry) {
                         (Some(a), Some(b)) => Some(a.min(b)),
                         (Some(a), None) | (None, Some(a)) => Some(a),
                         (None, None) => None,
                     };
-                    let timer: BoxFuture<'_, ()> = match wait_deadline {
-                        Some(at) => self
-                            .transport
-                            .sleep(Duration::from_millis(at.saturating_sub(monotonic_ms()))),
+                    let timer: BoxFuture<'_, ()> = match wait_in {
+                        Some(wait) => self.transport.sleep(Duration::from_millis(wait)),
                         None => Box::pin(std::future::pending()),
                     };
                     // Outgoing first, so queued input is never starved by a
@@ -601,8 +601,8 @@ impl LiveStream {
             match event {
                 Event::Out(Some(())) => {
                     self.wake_pending.store(false, Ordering::Release);
-                    // Input that waited past its TTL (a starved loop, a held
-                    // link) is never typed into the program, reconnect or not.
+                    // Input older than its TTL on the suspend-inclusive input
+                    // clock is never typed into the program, reconnect or not.
                     let dropped = self.drop_stale_prefix();
                     if dropped > 0 {
                         return Ok(Waited::Item(input_dropped_notice(dropped)));
@@ -626,7 +626,7 @@ impl LiveStream {
                         self.unacked_input.push_back(QueuedInput {
                             seq,
                             bytes,
-                            enqueued_at_ms: queued.enqueued_at_ms.unwrap_or_else(monotonic_ms),
+                            enqueued_at_ms: queued.enqueued_at_ms.unwrap_or_else(input_clock_ms),
                             queued_bytes: queued.queued_bytes,
                         });
                     }
@@ -707,7 +707,7 @@ impl LiveStream {
     /// that is fresh or is not input (a resize is still sent).
     fn drop_stale_prefix(&self) -> usize {
         let ttl_ms = self.input_ttl_ms.load(Ordering::Relaxed);
-        let now = monotonic_ms();
+        let now = input_clock_ms();
         let mut queue = self
             .outgoing_queue
             .lock()
@@ -730,7 +730,7 @@ impl LiveStream {
 
     fn drop_stale_input(&self) -> usize {
         let ttl_ms = self.input_ttl_ms.load(Ordering::Relaxed);
-        let now = monotonic_ms();
+        let now = input_clock_ms();
         let mut queue = self
             .outgoing_queue
             .lock()
@@ -752,11 +752,17 @@ impl LiveStream {
         dropped
     }
 
-    fn next_unacked_expiry_ms(&self) -> Option<u64> {
+    fn next_unacked_expiry_in_ms(&self) -> Option<u64> {
         let ttl = self.input_ttl_ms.load(Ordering::Relaxed);
         self.unacked_input
             .front()
-            .map(|input| input.enqueued_at_ms.saturating_add(ttl).saturating_add(1))
+            .map(|input| {
+                input
+                    .enqueued_at_ms
+                    .saturating_add(ttl)
+                    .saturating_add(1)
+                    .saturating_sub(input_clock_ms())
+            })
     }
 
     fn drop_transient_outgoing(&mut self) {
@@ -796,7 +802,7 @@ impl LiveStream {
 
     fn drop_expired_unacked(&mut self) -> usize {
         let ttl = self.input_ttl_ms.load(Ordering::Relaxed);
-        let now = monotonic_ms();
+        let now = input_clock_ms();
         let mut dropped = 0;
         while self
             .unacked_input
