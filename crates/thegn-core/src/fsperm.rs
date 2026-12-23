@@ -1465,7 +1465,7 @@ impl PrivateDir {
     pub fn read_regular(&self, name: &str, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
         let name_path = single_component(name)?;
         #[cfg(unix)]
-        let file = {
+        let (file, size) = {
             use nix::fcntl::{OFlag, openat};
             use nix::sys::stat::{Mode, SFlag, fstat};
             use nix::unistd::geteuid;
@@ -1499,10 +1499,13 @@ impl PrivateDir {
                     "private directory entry is owned by another user",
                 ));
             }
-            std::fs::File::from(fd)
+            (
+                std::fs::File::from(fd),
+                u64::try_from(stat.st_size).unwrap_or(0),
+            )
         };
         #[cfg(not(unix))]
-        let file = {
+        let (file, size) = {
             let path = self.path.join(name_path);
             match std::fs::symlink_metadata(&path) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -1516,25 +1519,23 @@ impl PrivateDir {
                 Err(error) => return Err(error),
             }
             let file = open_regular_file_nofollow(&path)?;
-            if !owned_by_current_user(&file.metadata()?) {
+            let metadata = file.metadata()?;
+            if !owned_by_current_user(&metadata) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "private directory entry is owned by another user",
                 ));
             }
-            file
+            (file, metadata.len())
         };
 
-        use std::io::Read as _;
-        let mut bytes = Vec::new();
-        file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > limit {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "private directory entry exceeds the read limit",
-            ));
-        }
-        Ok(Some(bytes))
+        read_bounded(
+            file,
+            size,
+            limit,
+            "private directory entry exceeds the read limit",
+        )
+        .map(Some)
     }
 
     /// Exclusively create an owner-only file relative to this held directory.
@@ -2369,6 +2370,37 @@ impl PrivateDir {
             Ok(path)
         }
     }
+}
+
+/// Read at most `limit` bytes from an opened regular file whose handle reports
+/// `size` bytes. A file already larger than `limit` is refused before any byte
+/// is read, so an oversized entry never costs a `limit`-sized read and
+/// allocation; a file that grows while it is read is still caught by the
+/// `limit + 1` bound. The buffer is sized from the handle's length up front with
+/// a fallible reservation, so an oversized or unrepresentable length reports an
+/// error instead of aborting.
+fn read_bounded(
+    reader: impl std::io::Read,
+    size: u64,
+    limit: u64,
+    too_large: &'static str,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let too_large = || std::io::Error::new(std::io::ErrorKind::InvalidData, too_large);
+    if size > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(usize::try_from(size).unwrap_or(usize::MAX))
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::OutOfMemory, "read buffer"))?;
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
 }
 
 fn single_component(name: &str) -> std::io::Result<&Path> {
@@ -3270,16 +3302,12 @@ impl RootedDir {
             std::fs::File::open(path)?
         };
         let metadata = file.metadata()?;
-        use std::io::Read;
-        let read_limit = limit.saturating_add(1);
-        let mut bytes = Vec::new();
-        (&mut file).take(read_limit).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > limit {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "local file exceeds the comparison limit",
-            ));
-        }
+        let bytes = read_bounded(
+            &mut file,
+            metadata.len(),
+            limit,
+            "local file exceeds the comparison limit",
+        )?;
         if file_metadata_changed(&metadata, &file.metadata()?) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
@@ -5793,6 +5821,82 @@ mod tests {
             rooted.read_regular("f", 2),
             Err(error) if error.kind() == std::io::ErrorKind::InvalidData
         ));
+    }
+
+    /// A reader that fails the test if anything reads from it.
+    struct UnreadableReader;
+
+    impl std::io::Read for UnreadableReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            panic!("an entry larger than the limit must be refused before it is read");
+        }
+    }
+
+    #[test]
+    fn bounded_read_refuses_an_oversized_handle_before_reading() {
+        let error = read_bounded(
+            UnreadableReader,
+            64 * 1024 * 1024 + 1,
+            64 * 1024 * 1024,
+            "big",
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "big");
+    }
+
+    #[test]
+    fn bounded_read_reports_capacity_overflow_without_panicking() {
+        let error = read_bounded(
+            &b""[..],
+            usize::MAX as u64,
+            usize::MAX as u64,
+            "big",
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory);
+    }
+
+    #[test]
+    fn bounded_read_still_refuses_a_file_that_grew_past_the_limit() {
+        // The handle reported 2 bytes, but 5 arrive: the `limit + 1` bound holds.
+        let error = read_bounded(&b"abcde"[..], 2, 3, "big").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(read_bounded(&b"abc"[..], 3, 3, "big").unwrap(), b"abc");
+    }
+
+    #[test]
+    fn pinned_reads_refuse_a_sparse_oversized_entry_and_accept_one_at_the_limit() {
+        let limit = 1024 * 1024;
+        let (_root, private, pinned) = pinned_private_fixture();
+        let big = std::fs::File::create(private.join("big")).unwrap();
+        big.set_len(limit + 1).unwrap();
+        drop(big);
+        std::fs::write(private.join("exact"), vec![7u8; limit as usize]).unwrap();
+        let rooted = open_rooted_dir(&private).unwrap();
+
+        assert!(matches!(
+            pinned.read_regular("big", limit),
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData
+        ));
+        assert!(matches!(
+            rooted.read_regular_entry("big", limit),
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData
+        ));
+        assert_eq!(
+            pinned
+                .read_regular("exact", limit)
+                .unwrap()
+                .map(|b| b.len()),
+            Some(limit as usize)
+        );
+        assert_eq!(
+            rooted
+                .read_regular("exact", limit)
+                .unwrap()
+                .map(|b| b.len()),
+            Some(limit as usize)
+        );
     }
 
     #[test]
