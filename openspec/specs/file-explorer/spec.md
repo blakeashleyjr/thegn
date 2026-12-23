@@ -83,10 +83,24 @@ attempt in the same PDF preview reuses that timeout outcome.
 - **THEN** the preview pane shows the data as a bounded, scrollable table of rows
   and columns
 
+#### Scenario: CSV rows end at LF, CRLF, or a lone CR
+
+- **WHEN** the user previews a `.csv` file whose rows are separated by LF, CRLF,
+  or a lone CR
+- **THEN** each terminator ends a row, including an empty CR-delimited row, and
+  a CR inside a quoted field remains data
+
 #### Scenario: CSV at the exact row cap is complete
 
-- **WHEN** a CSV contains exactly the preview row limit and no later row
+- **WHEN** a CSV contains exactly the preview row limit and no later row,
+  whether the last row ends with LF, CRLF, a lone CR, or no terminator
 - **THEN** the preview shows every row without a truncation indicator
+
+#### Scenario: CSV past the row cap is truncated
+
+- **WHEN** a CSV contains more than the preview row limit, including when the
+  only row past the limit is an empty row terminated by a lone CR
+- **THEN** the preview shows the first limit rows with a truncation indicator
 
 #### Scenario: Mermaid renders via the graphics path on a capable terminal
 
