@@ -203,6 +203,14 @@ fn lane_history(lanes: usize) -> History {
                 history.commit(&branch, &[fork], &[one]);
             }
         }
+        if index % CLASSES.len() < 3 {
+            // The target keeps editing the files that the unique lanes edit
+            // (the ones `shared` maps lane 3 of every five to), after those
+            // lanes forked, so their paths overlap with the target's.
+            let tip = *main.last().unwrap();
+            let overlap = shared(index - index % CLASSES.len() + 3);
+            main.push(history.commit("main", &[tip], &[(overlap, format!("main {index}\n"))]));
+        }
     }
     history
 }
@@ -262,8 +270,73 @@ fn apply_streams_the_outcome_of_each_removal() {
     assert!(!fixture.lane(0).exists() && fixture.lane(1).exists());
 }
 
+/// Kills and reaps the child when dropped, so a failed assertion never leaves
+/// a prune (or the Git it is waiting on) running.
+struct Reaper(std::process::Child);
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        let _ = self.0.kill(); // best-effort: test cleanup of a child that may already be gone
+        let _ = self.0.wait(); // best-effort: test cleanup of a child that may already be gone
+    }
+}
+
+/// Opens a FIFO for reading and writing when dropped: with both ends open
+/// nothing blocks on it, which releases a Git left waiting on it.
+struct ReleaseFifo(PathBuf);
+
+impl Drop for ReleaseFifo {
+    fn drop(&mut self) {
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.0);
+        drop(opened);
+    }
+}
+
+/// The exit status of a child that is exiting now, with a bounded wait.
+fn exit_status(child: &mut std::process::Child) -> std::process::ExitStatus {
+    for _ in 0..600 {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("the child did not exit after its stdout closed");
+}
+
+fn terminate(child: &std::process::Child) {
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+/// The lines a child's stdout holds until it closes, read on a thread so the
+/// test can bound how long it waits.
+fn lines_of(stdout: std::process::ChildStdout) -> std::sync::mpsc::Receiver<String> {
+    let (sender, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    lines
+}
+
+/// Generous: a bound that only fails a hung run, never a slow one.
+const WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// One worktree blocks Git forever, so the run cannot finish on its own: every
-/// other result must already be on stdout when the process is terminated.
+/// other result must already be on stdout when the process is terminated. The
+/// pool never shrinks below two workers, so this holds on one CPU too.
 #[test]
 fn terminated_run_leaves_valid_partial_ndjson() {
     let fixture = Fixture::new(20);
@@ -275,37 +348,85 @@ fn terminated_run_leaves_valid_partial_ndjson() {
             .unwrap()
             .success()
     );
+    // Dropped after the child is reaped, passing or not.
+    let _release = ReleaseFifo(fifo);
     let mut child = fixture
         .prune(&["--merged"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let mut output: Vec<String> = lines.by_ref().take(19).map(Result::unwrap).collect();
-    assert!(
-        Command::new("kill")
-            .args(["-TERM", &child.id().to_string()])
-            .status()
-            .unwrap()
-            .success()
-    );
-    output.extend(lines.map(Result::unwrap));
-    assert!(!child.wait().unwrap().success());
-    // Both ends open never blocks; closing them releases the orphaned Git.
-    drop(
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&fifo)
-            .unwrap(),
-    );
+    let lines = lines_of(child.stdout.take().unwrap());
+    let mut child = Reaper(child);
+    let mut output: Vec<String> = Vec::new();
+    while output.len() < 19 {
+        output.push(lines.recv_timeout(WAIT).expect("19 rows without the FIFO"));
+    }
+    terminate(&child.0);
+    // Closed stdout (the child is gone) ends the stream.
+    while let Ok(line) = lines.recv_timeout(WAIT) {
+        output.push(line);
+    }
+    assert!(!exit_status(&mut child.0).success());
 
     assert_eq!(output.len(), 19);
     for line in output {
         let row: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(row["type"], "worktree", "no summary: {row}");
         assert_ne!(row["path"], fixture.lane(0).to_str().unwrap());
+    }
+}
+
+/// SIGTERM while the child is blocked writing to a full pipe: the record being
+/// written is finished, no later one starts, and every line is whole.
+#[cfg(target_os = "linux")]
+#[test]
+fn termination_while_stdout_is_full_leaves_only_whole_lines() {
+    let fixture = Fixture::new(60);
+    let mut child = fixture
+        .prune(&["--merged"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    // The smallest pipe, so about twenty rows fill it and the child blocks in a
+    // write. A pipe that already holds data cannot shrink; the test then only
+    // checks that the lines are whole.
+    let _ = nix::fcntl::fcntl(&stdout, nix::fcntl::FcntlArg::F_SETPIPE_SZ(4096)); // best-effort: see above
+    let mut child = Reaper(child);
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    terminate(&child.0);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let rows = lines_of(stdout);
+    let mut lines = Vec::new();
+    while let Ok(line) = rows.recv_timeout(WAIT) {
+        lines.push(line);
+    }
+    let status = exit_status(&mut child.0);
+
+    assert!(!status.success(), "{lines:?}");
+    assert!(lines.len() < 60, "stopped before the summary: {}", lines.len());
+    for line in &lines {
+        let row: Value = serde_json::from_str(line).expect("a whole JSON line");
+        assert_eq!(row["type"], "worktree", "no summary: {row}");
+    }
+}
+
+/// A repository whose worktrees are mostly gone reports progress while those
+/// are listed, not only once the present ones are inspected.
+#[test]
+fn missing_worktrees_report_progress() {
+    let fixture = Fixture::new(60);
+    for index in 0..50 {
+        std::fs::remove_dir_all(fixture.lane(index)).unwrap();
+    }
+    let output = fixture.prune(&["--merged"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    for done in [25, 50, 60] {
+        let line = format!("Inspected {done}/60 worktrees for prune");
+        assert!(stderr.contains(&line), "{line} in {stderr}");
     }
 }
 

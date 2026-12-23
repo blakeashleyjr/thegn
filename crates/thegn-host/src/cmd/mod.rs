@@ -165,9 +165,18 @@ impl std::error::Error for Retryable {
 /// terminal never receives them raw (THE-507); the parsed value is unchanged.
 /// The `--json` convention for list-shaped read commands: exactly one document
 /// per invocation, shape treated as a stable API. (`notify list --json`
-/// predates this and stays NDJSON; `doctor --json` keeps its object.)
+/// predates this and stays NDJSON; `doctor --json` keeps its object; `wt prune
+/// --json` streams NDJSON through [`emit_json_record`].)
 pub fn emit_json<T: serde::Serialize>(value: &T) -> anyhow::Result<()> {
     thegn_core::outln!("{}", serialize_terminal_json(value)?);
+    Ok(())
+}
+
+/// [`emit_json`] for one line of a stream that may be cut short (`wt prune
+/// --json`). The line and its newline reach stdout in a single write, so the
+/// caller can stop between records and leave only whole lines behind.
+pub fn emit_json_record<T: serde::Serialize>(value: &T) -> anyhow::Result<()> {
+    thegn_core::out::record(&serialize_terminal_json(value)?);
     Ok(())
 }
 

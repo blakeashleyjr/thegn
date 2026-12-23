@@ -268,6 +268,7 @@ struct ContainmentInventory {
 }
 
 /// A ref that may contain a candidate: the target, or a branch merged into it.
+#[derive(Clone)]
 struct ContainmentRef {
     name: String,
     commit: String,
@@ -281,6 +282,18 @@ const CONTAINMENT_BATCH: usize = 64;
 /// Read the target and every local branch merged into it, one entry per
 /// commit, target first. `target_label` is how the target is reported.
 fn containment_inventory(dir: &Path, target: &str, target_label: &str) -> ContainmentInventory {
+    let merged = head_refs(dir, &[&format!("--merged={target}")]).unwrap_or_default();
+    containment_inventory_from(dir, target, target_label, merged)
+}
+
+/// [`containment_inventory`] over branches already listed: the caller read the
+/// local branches merged into `target`, so they are not listed again.
+fn containment_inventory_from(
+    dir: &Path,
+    target: &str,
+    target_label: &str,
+    merged: Vec<ContainmentRef>,
+) -> ContainmentInventory {
     let git = GitLoc::Local(dir.to_path_buf());
     let safe_merge_driver = git
         .git_text(&["config", "--get-regexp", r"^merge\..*\.driver$"])
@@ -298,7 +311,7 @@ fn containment_inventory(dir: &Path, target: &str, target_label: &str) -> Contai
             tree,
         });
     }
-    for head in head_refs(dir, &[&format!("--merged={target}")]).unwrap_or_default() {
+    for head in merged {
         if seen.insert(head.commit.clone()) {
             refs.push(head);
         }
@@ -409,12 +422,12 @@ fn parse_merged_trees(output: &str, expected: usize) -> Option<Vec<Option<String
 }
 
 /// Run a guarded read-only Git batch command; `None` on any failure.
-fn git_with_input(dir: &Path, args: &[&str], input: &str) -> Option<Vec<u8>> {
+fn git_with_input(dir: &Path, args: &[&str], input: impl AsRef<[u8]>) -> Option<Vec<u8>> {
     let mut command = GitLoc::Local(dir.to_path_buf()).git_command(&guarded_raw_git_args(args));
     match thegn_core::git_run::run_command_with_input(
         &mut command,
         &GitPolicy::read(std::time::Duration::from_secs(60)),
-        input.as_bytes(),
+        input.as_ref(),
         &std::sync::atomic::AtomicBool::new(false),
     ) {
         GitOutcome::Ok(bytes) => Some(bytes),
@@ -432,23 +445,41 @@ struct TargetWalk {
     target: HashMap<String, Vec<String>>,
     /// Every target commit outside `target` is an ancestor of every candidate.
     target_is_bounded: bool,
-    /// `None` when the changed paths could not be read.
+    /// Git's patch ids of the non-merge commits in `target` (`""` for an empty
+    /// diff); `None` when they could not be read.
+    target_patches: Option<HashSet<String>>,
+    /// `None` when the changed paths could not be read, or when Git may move a
+    /// path into a renamed directory (so an untouched path proves nothing).
     target_paths: Option<TargetPaths>,
 }
 
 /// Hashed paths changed by the commits in [`TargetWalk::target`]. A collision
 /// only sends a branch to the exact Git comparison.
 struct TargetPaths {
-    /// The whole changed-path set of each non-merge commit.
-    sets: HashSet<Vec<u64>>,
-    /// Every path some commit changed, conflict resolutions included.
-    touched: HashSet<u64>,
+    /// Every path some commit changed, conflict resolutions included, numbered
+    /// for the bit sets of `reach`.
+    index: HashMap<u64, usize>,
+    /// For each walked target commit, the paths changed anywhere in its walked
+    /// history, as a bit set over `index`. `None` when that would be too large.
+    reach: Option<HashMap<String, Vec<u64>>>,
 }
+
+/// Most `u64` words the per-commit path sets may use together (128 MiB).
+const MAX_REACH_WORDS: usize = 16 * 1024 * 1024;
+
+/// How many commits one patch-id read covers, bounding the diff text in memory.
+const PATCH_ID_BATCH: usize = 200;
+
+/// Most target commits whose patches are read for the shared comparison.
+const MAX_PATCH_WALK: usize = 20_000;
 
 struct WalkedCommit {
     parents: Vec<String>,
     /// Sorted hashes of the changed paths; `None` for merges and unread commits.
     paths: Option<Vec<u64>>,
+    /// Git's patch id (`""` for an empty diff); `None` for merges and unread
+    /// commits.
+    patch: Option<String>,
 }
 
 impl TargetWalk {
@@ -468,25 +499,41 @@ impl TargetWalk {
         let exclude = base.as_ref().map(|base| format!("^{base}\n"));
         let input = format!("{target}\n{}", exclude.unwrap_or_default());
         let walked_target = rev_list_parents(dir, &input)?;
-        let target_paths = changed_paths(dir, &walked_target).map(|paths| TargetPaths {
-            touched: paths.values().flatten().copied().collect(),
-            sets: paths
-                .into_iter()
-                .filter(|(commit, _)| walked_target[commit].len() < 2)
-                .map(|(_, paths)| paths)
-                .collect(),
-        });
+        let target_paths = if directory_renames_move_paths(dir) {
+            None
+        } else {
+            changed_paths(dir, &walked_target)
+                .map(|paths| TargetPaths::new(&walked_target, &paths))
+        };
+        // Patch ids and changed paths of every candidate commit, read once.
         let mut unique_paths = changed_paths(dir, &unique).unwrap_or_default();
+        let mut unique_patches = patch_ids(dir, &unique).unwrap_or_default();
+        // Diffing a target walk with no common base, which is its whole
+        // history, would cost more than the per-branch comparisons it replaces.
+        let target_patches = (walked_target.len() <= MAX_PATCH_WALK)
+            .then(|| patch_ids(dir, &walked_target))
+            .flatten()
+            .map(|ids| ids.into_values().collect::<HashSet<_>>());
         Some(Self {
             unique: unique
                 .into_iter()
                 .map(|(commit, parents)| {
-                    let paths = unique_paths.remove(&commit).filter(|_| parents.len() < 2);
-                    (commit, WalkedCommit { parents, paths })
+                    let merge = parents.len() >= 2;
+                    let paths = unique_paths.remove(&commit).filter(|_| !merge);
+                    let patch = unique_patches.remove(&commit).filter(|_| !merge);
+                    (
+                        commit,
+                        WalkedCommit {
+                            parents,
+                            paths,
+                            patch,
+                        },
+                    )
                 })
                 .collect(),
             target: walked_target,
             target_is_bounded: base.is_some(),
+            target_patches,
             target_paths,
         })
     }
@@ -499,13 +546,14 @@ impl TargetWalk {
         if commits.len() > MAX_CHERRY_COMMITS || forks.is_empty() {
             return Some(MergeClass::Unknown);
         }
-        let target_paths = self.target_paths.as_ref()?;
-        // Equal patches touch equal paths, so a path set the target never
-        // changed in one commit has no equivalent there.
+        let target_patches = self.target_patches.as_ref()?;
+        // `git cherry` matches commits by patch id, so a commit whose patch no
+        // target commit has no equivalent there. Every candidate is answered
+        // from the one patch-id set of the target: nothing here runs Git.
         commits
             .iter()
-            .filter_map(|commit| self.unique.get(*commit)?.paths.as_ref())
-            .any(|paths| !target_paths.sets.contains(paths))
+            .filter_map(|commit| self.unique.get(*commit)?.patch.as_ref())
+            .any(|patch| !target_patches.contains(patch))
             .then_some(MergeClass::Unique)
     }
 
@@ -545,34 +593,66 @@ impl TargetWalk {
         Some(seen)
     }
 
-    /// Whether `tip` changes a path that no target commit it lacks has touched.
-    /// Merging it into any ref on the target then changes that path, so no ref
-    /// contains it. (Git's opt-in `merge.directoryRenames=true` could move such
-    /// a path; the branch is then kept, never wrongly removed.)
-    fn changes_untouched_path(&self, tip: &str) -> bool {
-        let Some(target_paths) = &self.target_paths else {
-            return false;
-        };
-        let Some((commits, _)) = self.unique_history(tip, MAX_CHERRY_COMMITS) else {
-            return false;
-        };
+    /// Hashes of the paths `tip` surely changes: each was changed exactly once
+    /// in its merge-free history, so it differs from the fork point (one
+    /// changed twice may have been reverted). `None` when that is not known.
+    fn surely_changed(&self, tip: &str) -> Option<Vec<u64>> {
+        let (commits, _) = self.unique_history(tip, MAX_CHERRY_COMMITS)?;
         if commits.len() > MAX_CHERRY_COMMITS {
-            return false;
+            return None;
         }
-        // A path changed exactly once in a merge-free history surely differs
-        // from the fork point; one changed twice may have been reverted.
         let mut changes = HashMap::<u64, usize>::new();
         for commit in commits {
-            let Some(paths) = self.unique.get(commit).and_then(|c| c.paths.as_ref()) else {
-                return false;
-            };
-            for path in paths {
+            for path in self.unique.get(commit)?.paths.as_ref()? {
                 *changes.entry(*path).or_default() += 1;
             }
         }
-        changes
-            .iter()
-            .any(|(path, count)| *count == 1 && !target_paths.touched.contains(path))
+        Some(
+            changes
+                .into_iter()
+                .filter(|(_, count)| *count == 1)
+                .map(|(path, _)| path)
+                .collect(),
+        )
+    }
+
+    /// The refs that can still contain `tip`; `None` when none can.
+    ///
+    /// Merging `tip` into a ref only leaves the ref's tree unchanged when the
+    /// ref already has `tip`'s changes. A path `tip` surely changes that the
+    /// ref never changed since their merge base is merged in as `tip`'s
+    /// version, so such a ref is not a container. Every ref is on the target's
+    /// history, so what each one changed is known from the one shared walk, and
+    /// a path no target commit touched rules out every ref. Anything the walk
+    /// cannot show stays in the list for the exact merge.
+    fn refs_that_may_contain<'a>(
+        &self,
+        tip: &str,
+        refs: Vec<&'a ContainmentRef>,
+    ) -> Option<Vec<&'a ContainmentRef>> {
+        let Some(target_paths) = &self.target_paths else {
+            return Some(refs);
+        };
+        let Some(changed) = self.surely_changed(tip) else {
+            return Some(refs);
+        };
+        let mut bits = Vec::with_capacity(changed.len());
+        for hash in changed {
+            bits.push(*target_paths.index.get(&hash)?);
+        }
+        let Some(reach) = &target_paths.reach else {
+            return Some(refs);
+        };
+        Some(
+            refs.into_iter()
+                .filter(|candidate| {
+                    reach.get(&candidate.commit).is_none_or(|set| {
+                        bits.iter()
+                            .all(|bit| ((set[bit / 64] >> (bit % 64)) & 1) == 1)
+                    })
+                })
+                .collect(),
+        )
     }
 
     /// [`contained_by_refs`] for an unmerged tip. Merging `tip` into one of its
@@ -606,8 +686,8 @@ impl TargetWalk {
             .find(|candidate| candidate.tree == tip_tree)
             .map(|candidate| candidate.name.clone())
             .or_else(|| {
-                (!self.changes_untouched_path(tip))
-                    .then(|| contained_by_refs(dir, tip, others.into_iter()))?
+                let others = self.refs_that_may_contain(tip, others)?;
+                contained_by_refs(dir, tip, others.into_iter())
             })
     }
 }
@@ -668,26 +748,179 @@ fn changed_paths(
             ],
             &input,
         )?;
-        let mut fields = output
-            .split(|byte| *byte == 0)
-            .filter(|field| !field.is_empty())
-            .peekable();
-        for (index, id) in chunk.iter().enumerate() {
-            if fields.next()? != id.as_bytes() {
-                return None;
-            }
-            let next = chunk.get(index + 1).map(|next| next.as_bytes());
-            let mut paths = Vec::new();
-            while let Some(path) = fields.next_if(|field| Some(*field) != next) {
-                let mut hasher = std::hash::DefaultHasher::new();
-                path.hash(&mut hasher);
-                paths.push(hasher.finish());
-            }
-            paths.sort_unstable();
+        for (id, paths) in chunk.iter().zip(parse_changed_paths(&output, chunk)?) {
             sets.insert((*id).to_owned(), paths);
         }
     }
     Some(sets)
+}
+
+fn path_hash(path: &[u8]) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    path.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Split `diff-tree --stdin -z --name-only` output into the sorted path hashes
+/// of each commit in `ids`, in order. A commit's paths run up to the next
+/// commit id, which a path could also be named, so output where any id turns up
+/// other than once as its own header is refused (`None`): the caller then
+/// classifies from exact Git reads.
+fn parse_changed_paths(output: &[u8], ids: &[&str]) -> Option<Vec<Vec<u64>>> {
+    let headers: HashSet<&[u8]> = ids.iter().map(|id| id.as_bytes()).collect();
+    let fields: Vec<&[u8]> = output
+        .split(|byte| *byte == 0)
+        .filter(|field| !field.is_empty())
+        .collect();
+    if fields
+        .iter()
+        .filter(|field| headers.contains(**field))
+        .count()
+        != ids.len()
+    {
+        return None;
+    }
+    let mut fields = fields.into_iter().peekable();
+    let mut sets = Vec::with_capacity(ids.len());
+    for id in ids {
+        if fields.next()? != id.as_bytes() {
+            return None;
+        }
+        let mut paths = Vec::new();
+        while let Some(path) = fields.next_if(|field| !headers.contains(*field)) {
+            paths.push(path_hash(path));
+        }
+        paths.sort_unstable();
+        sets.push(paths);
+    }
+    fields.next().is_none().then_some(sets)
+}
+
+impl TargetPaths {
+    /// The paths each of `walked` changed, with what its whole history changed.
+    fn new(walked: &HashMap<String, Vec<String>>, paths: &HashMap<String, Vec<u64>>) -> Self {
+        let mut index = HashMap::new();
+        for hash in paths.values().flatten() {
+            let next = index.len();
+            index.entry(*hash).or_insert(next);
+        }
+        let words = index.len().div_ceil(64);
+        let reach = (walked.len().saturating_mul(words) <= MAX_REACH_WORDS)
+            .then(|| reach_sets(walked, paths, &index, words));
+        Self { index, reach }
+    }
+}
+
+/// For each commit of `walked`, the bit set of every path changed by it or an
+/// ancestor in `walked`. Parents are filled before their children.
+fn reach_sets(
+    walked: &HashMap<String, Vec<String>>,
+    paths: &HashMap<String, Vec<u64>>,
+    index: &HashMap<u64, usize>,
+    words: usize,
+) -> HashMap<String, Vec<u64>> {
+    let mut reach: HashMap<String, Vec<u64>> = HashMap::with_capacity(walked.len());
+    for start in walked.keys() {
+        let mut stack = vec![(start.as_str(), false)];
+        while let Some((commit, expanded)) = stack.pop() {
+            if reach.contains_key(commit) {
+                continue;
+            }
+            let Some(parents) = walked.get(commit) else {
+                continue;
+            };
+            if !expanded {
+                stack.push((commit, true));
+                stack.extend(
+                    parents
+                        .iter()
+                        .filter(|parent| {
+                            walked.contains_key(*parent) && !reach.contains_key(*parent)
+                        })
+                        .map(|parent| (parent.as_str(), false)),
+                );
+                continue;
+            }
+            let mut set = vec![0u64; words];
+            for parent_set in parents.iter().filter_map(|parent| reach.get(parent)) {
+                for (word, bits) in set.iter_mut().zip(parent_set) {
+                    *word |= bits;
+                }
+            }
+            for bit in paths
+                .get(commit)
+                .into_iter()
+                .flatten()
+                .filter_map(|hash| index.get(hash))
+            {
+                set[bit / 64] |= 1 << (bit % 64);
+            }
+            reach.insert(commit.to_owned(), set);
+        }
+    }
+    reach
+}
+
+/// Git's patch id of each non-merge commit in `commits`, as `git cherry`
+/// compares them (`""` for a commit with an empty diff). `None` when Git
+/// cannot read them all.
+fn patch_ids(
+    dir: &Path,
+    commits: &HashMap<String, Vec<String>>,
+) -> Option<HashMap<String, String>> {
+    let ids: Vec<&str> = commits
+        .iter()
+        .filter(|(_, parents)| parents.len() < 2)
+        .map(|(commit, _)| commit.as_str())
+        .collect();
+    let mut patches = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(PATCH_ID_BATCH) {
+        let input: String = chunk.iter().map(|id| format!("{id}\n")).collect();
+        let diffs = git_with_input(
+            dir,
+            &[
+                "log",
+                "--no-walk=unsorted",
+                "--stdin",
+                "--root",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "-U3",
+                "-p",
+                "--format=commit %H",
+            ],
+            &input,
+        )?;
+        let listed = String::from_utf8(git_with_input(dir, &["patch-id"], &diffs)?).ok()?;
+        let mut found = HashMap::new();
+        for line in listed.lines() {
+            let (patch, commit) = line.split_once(' ')?;
+            found.insert(commit, patch);
+        }
+        for id in chunk {
+            patches.insert(
+                (*id).to_owned(),
+                found.get(id).map_or_else(String::new, |patch| (*patch).to_owned()),
+            );
+        }
+    }
+    Some(patches)
+}
+
+/// Whether `merge.directoryRenames` lets Git move a path a branch adds into a
+/// directory the target renamed. The target never touched that path, so the
+/// untouched-path proofs in [`TargetWalk`] do not hold then.
+fn directory_renames_move_paths(dir: &Path) -> bool {
+    GitLoc::Local(dir.to_path_buf())
+        .git_text(&["config", "--get", "merge.directoryRenames"])
+        .is_ok_and(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "false" | "no" | "off" | "0" | "conflict"
+            )
+        })
 }
 
 #[cfg(test)]
@@ -1303,19 +1536,45 @@ fn merged_branch_names(root: &Path, target: &str) -> Result<HashMap<String, Stri
 const MAX_INSPECT_WORKERS: usize = 16;
 
 fn inspect_workers(worktrees: usize) -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(MAX_INSPECT_WORKERS)
-        .min(worktrees)
+    workers_for(
+        std::thread::available_parallelism().map_or(1, usize::from),
+        worktrees,
+    )
 }
 
+/// Progress goes to stderr every this many worktrees.
+const PROGRESS_EVERY: usize = 25;
+
+/// The stderr progress line after `done` of `total` worktrees, when one is due.
+fn inspect_progress(done: usize, total: usize) -> Option<String> {
+    (done.is_multiple_of(PROGRESS_EVERY) || done == total)
+        .then(|| format!("Inspected {done}/{total} worktrees for prune"))
+}
+
+fn report_inspect_progress(done: usize, total: usize) {
+    if let Some(line) = inspect_progress(done, total) {
+        thegn_core::msg::info(&line);
+    }
+}
+
+/// Inspections wait on Git, not the CPU, so even one CPU gets two workers: a
+/// pool of one would let a single stalled worktree hold up every other result.
+fn workers_for(cpus: usize, worktrees: usize) -> usize {
+    cpus.max(2).min(MAX_INSPECT_WORKERS).min(worktrees)
+}
+
+/// How often the calling thread looks up from waiting for a result.
+const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Run `inspect` over `items` on one thread per element of `states`, handing
-/// each result to `consume` on the calling thread as it completes.
+/// each result to `consume` on the calling thread as it completes. `poll` runs
+/// on the calling thread between results, at least every [`POLL_INTERVAL`].
 fn inspect_in_parallel<T: Sync, S: Send, R: Send>(
     items: &[T],
     states: Vec<S>,
     inspect: impl Fn(&mut S, &T) -> R + Sync,
     mut consume: impl FnMut(usize, R),
+    mut poll: impl FnMut(),
 ) {
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -1335,8 +1594,13 @@ fn inspect_in_parallel<T: Sync, S: Send, R: Send>(
             });
         }
         drop(sender);
-        for (index, result) in results {
-            consume(index, result);
+        loop {
+            poll();
+            match results.recv_timeout(POLL_INTERVAL) {
+                Ok((index, result)) => consume(index, result),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
         }
     });
 }
@@ -1491,15 +1755,29 @@ impl InspectContext<'_> {
 struct JsonStream {
     enabled: bool,
     written: HashSet<String>,
+    /// Set when SIGINT or SIGTERM arrives (see [`exit_if_interrupted`]).
+    interrupt: Option<&'static std::sync::atomic::AtomicBool>,
+}
+
+/// Exit status of a run stopped by SIGINT or SIGTERM, as a shell reports it.
+const EXIT_INTERRUPTED: i32 = 130;
+
+/// Stop here when SIGINT or SIGTERM arrived. Called only between records, so
+/// every line already written is whole, and no summary line follows.
+fn exit_if_interrupted(interrupt: Option<&'static std::sync::atomic::AtomicBool>) {
+    if interrupt.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst)) {
+        std::process::exit(EXIT_INTERRUPTED);
+    }
 }
 
 impl JsonStream {
     /// Write a worktree's line, unless it already has one.
     fn worktree(&mut self, path: &str, mut row: serde_json::Value) -> Result<()> {
+        exit_if_interrupted(self.interrupt);
         if self.enabled && self.written.insert(path.to_owned()) {
             row["type"] = "worktree".into();
             row["path"] = path.into();
-            super::emit_json(&row)?;
+            super::emit_json_record(&row)?;
         }
         Ok(())
     }
@@ -1707,15 +1985,28 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
         .as_secs();
     let mut stale_wip = HashMap::<String, bool>::new();
     let mut missing_rows = Vec::<thegn_core::models::WorktreeRow>::new();
+    // A `--json` run is cut short at a record boundary, not mid-line.
+    let interrupt_guard = args.json.then(crate::platform::InterruptGuard::install);
+    let interrupt = interrupt_guard.as_ref().map(|guard| guard.flag());
     let mut stream = JsonStream {
         enabled: args.json,
         written: HashSet::new(),
+        interrupt,
     };
     let mut present = Vec::new();
+    let mut inspected = 0;
     for worktree in worktrees {
         if worktree.exists {
             present.push(worktree);
-        } else if !args.missing {
+            if args.missing {
+                inspected += 1;
+                report_inspect_progress(inspected, candidate_count);
+            }
+            continue;
+        }
+        inspected += 1;
+        report_inspect_progress(inspected, candidate_count);
+        if !args.missing {
             stream.kept(&worktree.path, "missing")?;
             skipped.push((worktree.path, "missing".to_string()));
         } else if let Ok(Some(row)) = db.worktree_record(&worktree.path) {
@@ -1735,17 +2026,25 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
             })
             .collect();
         let walk = TargetWalk::read(&root, &target, &unmerged);
-        let containment = args
-            .contained
-            .then(|| containment_inventory(&root, &target, &target_name));
-        let tip_trees = if args.contained {
+        // One listing of the local branches serves the containment refs (the
+        // branches already known to be merged) and the tree of every tip.
+        let heads = if args.contained {
             head_refs(&root, &[])?
-                .into_iter()
-                .map(|head| (head.commit, head.tree))
-                .collect()
         } else {
-            HashMap::new()
+            Vec::new()
         };
+        let containment = args.contained.then(|| {
+            let merged = heads
+                .iter()
+                .filter(|head| merged_branches.get(&head.name) == Some(&head.commit))
+                .cloned()
+                .collect();
+            containment_inventory_from(&root, &target, &target_name, merged)
+        });
+        let tip_trees: HashMap<String, String> = heads
+            .into_iter()
+            .map(|head| (head.commit, head.tree))
+            .collect();
         let context = InspectContext {
             cfg,
             args: &args,
@@ -1770,7 +2069,6 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
                 None => Db::open_memory(),
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut inspected = candidate_count - present.len();
         let mut results = Vec::with_capacity(present.len());
         let mut written = Ok(());
         inspect_in_parallel(
@@ -1781,16 +2079,13 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
             },
             |index, result| {
                 inspected += 1;
-                if inspected.is_multiple_of(25) || inspected == candidate_count {
-                    thegn_core::msg::info(&format!(
-                        "Inspected {inspected}/{candidate_count} worktrees for prune"
-                    ));
-                }
+                report_inspect_progress(inspected, candidate_count);
                 if written.is_ok() {
                     written = stream_inspected(&mut stream, &args, &present[index].path, &result);
                 }
                 results.push((index, result));
             },
+            || exit_if_interrupted(interrupt),
         );
         written?;
         results.sort_unstable_by_key(|(index, _)| *index);
@@ -1812,7 +2107,15 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
         }
     }
     if args.missing {
-        for row in db.worktrees()? {
+        let rows = db.worktrees()?;
+        let row_count = rows.len();
+        for (index, row) in rows.into_iter().enumerate() {
+            if (index + 1).is_multiple_of(PROGRESS_EVERY) || index + 1 == row_count {
+                thegn_core::msg::info(&format!(
+                    "Checked {}/{row_count} database rows for prune",
+                    index + 1
+                ));
+            }
             if row.repo_root != root_s {
                 continue;
             }
@@ -2066,7 +2369,9 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
         for (path, reason) in &skipped {
             stream.kept(path, reason)?;
         }
-        super::emit_json(&serde_json::json!({
+        // A stopped run never reports a summary, even when its work was done.
+        exit_if_interrupted(interrupt);
+        super::emit_json_record(&serde_json::json!({
             "type": "summary",
             "target": target,
             "applied": args.apply,
@@ -3178,7 +3483,13 @@ mod tests {
     fn worktrees_are_inspected_concurrently_by_a_bounded_pool() {
         assert_eq!(inspect_workers(0), 0);
         assert_eq!(inspect_workers(1), 1);
-        assert!((1..=MAX_INSPECT_WORKERS).contains(&inspect_workers(5000)));
+        assert!((2..=MAX_INSPECT_WORKERS).contains(&inspect_workers(5000)));
+        // A one-CPU quota still gets two workers, so one stalled worktree
+        // cannot hold up the rest; never more workers than worktrees.
+        assert_eq!(workers_for(1, 5000), 2);
+        assert_eq!(workers_for(1, 2), 2);
+        assert_eq!(workers_for(64, 5000), MAX_INSPECT_WORKERS);
+        assert_eq!(workers_for(8, 3), 3);
         // Three workers each wait for the other two: this only returns if they
         // really run at the same time.
         let barrier = std::sync::Barrier::new(3);
@@ -3195,9 +3506,184 @@ mod tests {
                 item * 2
             },
             |index, doubled| seen.push((index, doubled)),
+            || {},
         );
         seen.sort_unstable();
         assert_eq!(seen, (0..30).map(|i| (i, i * 2)).collect::<Vec<_>>());
+    }
+
+    /// The calling thread keeps polling while every worker is stuck, so a
+    /// signal is seen without waiting for a result.
+    #[test]
+    fn calling_thread_polls_while_workers_are_busy() {
+        let release = std::sync::atomic::AtomicBool::new(false);
+        let mut polls = 0usize;
+        inspect_in_parallel(
+            &[0usize],
+            vec![0u8],
+            |_state, _item| {
+                while !release.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            },
+            |_index, _result| {},
+            || {
+                polls += 1;
+                if polls >= 3 {
+                    release.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            },
+        );
+        assert!(polls >= 3);
+    }
+
+    #[test]
+    fn progress_is_reported_every_twenty_five_and_at_the_end() {
+        assert_eq!(inspect_progress(1, 60), None);
+        assert_eq!(
+            inspect_progress(25, 60).as_deref(),
+            Some("Inspected 25/60 worktrees for prune")
+        );
+        assert!(inspect_progress(50, 60).is_some());
+        assert_eq!(
+            inspect_progress(60, 60).as_deref(),
+            Some("Inspected 60/60 worktrees for prune")
+        );
+        assert!(inspect_progress(3, 3).is_some());
+    }
+
+    #[test]
+    fn path_batches_with_a_file_named_like_a_commit_id_are_refused() {
+        let ids = ["aaaa", "bbbb"];
+        let sets = parse_changed_paths(b"aaaa\0x\0y\0bbbb\0z\0", &ids).unwrap();
+        assert_eq!(
+            sets,
+            vec![
+                {
+                    let mut both = vec![path_hash(b"x"), path_hash(b"y")];
+                    both.sort_unstable();
+                    both
+                },
+                vec![path_hash(b"z")],
+            ]
+        );
+        // A top-level file called `bbbb` in the first commit: the two readings
+        // of this output differ, so neither is trusted.
+        assert_eq!(parse_changed_paths(b"aaaa\0bbbb\0bbbb\0z\0", &ids), None);
+        // The same holds for a file named like the commit's own id.
+        assert_eq!(parse_changed_paths(b"aaaa\0aaaa\0bbbb\0", &ids), None);
+        // A missing header is not tolerated either.
+        assert_eq!(parse_changed_paths(b"aaaa\0x\0", &ids), None);
+    }
+
+    #[test]
+    fn batched_changed_paths_match_one_commit_at_a_time() {
+        let repo = repo();
+        let dir = repo.path();
+        commit_file(dir, "a", "1\n");
+        commit_file(dir, "b", "1\n");
+        git(dir, &["switch", "-q", "-c", "side", "main~1"]);
+        commit_file(dir, "c", "1\n");
+        git(dir, &["switch", "-q", "main"]);
+        git(dir, &["merge", "--no-ff", "-q", "side"]);
+        let all = rev_list_parents(dir, "main\n").unwrap();
+        let batched = changed_paths(dir, &all).unwrap();
+        assert_eq!(batched.len(), all.len());
+        for (commit, parents) in &all {
+            let one = HashMap::from([(commit.clone(), parents.clone())]);
+            assert_eq!(changed_paths(dir, &one).unwrap()[commit], batched[commit]);
+        }
+    }
+
+    /// Many candidates that edit a path the target edited too are all settled
+    /// from the one shared walk, without asking Git about any of them: the
+    /// classification takes no repository, and each candidate's container
+    /// refs are narrowed from the walk alone.
+    #[test]
+    fn target_side_facts_are_shared_by_many_candidates_on_overlapping_paths() {
+        let repo = repo();
+        let dir = repo.path();
+        commit_file(dir, "shared", "base\n");
+        let base = resolve_commit(dir, "main").unwrap();
+        for index in 0..30 {
+            git(dir, &["switch", "-q", "-c", &format!("lane{index}"), &base]);
+            commit_file(dir, "shared", &format!("lane {index}\n"));
+        }
+        git(dir, &["switch", "-q", "main"]);
+        commit_file(dir, "other", "unrelated\n");
+        git(dir, &["branch", "before-shared"]);
+        commit_file(dir, "shared", "target edit\n");
+        git(dir, &["branch", "after-shared"]);
+        commit_file(dir, "later", "more\n");
+
+        let target = resolve_commit(dir, "main").unwrap();
+        let tips: Vec<String> = (0..30)
+            .map(|index| {
+                branch_tip(dir, &format!("lane{index}"))
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect();
+        let tips: Vec<&str> = tips.iter().map(String::as_str).collect();
+        let walk = TargetWalk::read(dir, &target, &tips).unwrap();
+        let inventory = containment_inventory(dir, &target, "main");
+        assert!(inventory.refs.len() >= 3);
+        for tip in &tips {
+            // Every lane's commits have patches the target lacks, even though
+            // the target edited the same file.
+            assert_eq!(walk.classify(tip), Some(MergeClass::Unique));
+            // The ref that predates the target's edit of `shared` cannot
+            // contain a lane that changes `shared`; the others stay for the
+            // exact merge.
+            let kept = walk
+                .refs_that_may_contain(tip, inventory.refs.iter().collect())
+                .unwrap();
+            let names: Vec<&str> = kept
+                .iter()
+                .map(|candidate| candidate.name.as_str())
+                .collect();
+            assert!(!names.contains(&"before-shared"), "{names:?}");
+            assert!(
+                names.contains(&"after-shared") && names.contains(&"main"),
+                "{names:?}"
+            );
+        }
+    }
+
+    /// With `merge.directoryRenames=true` Git can move a path a lane adds into a
+    /// directory the target renamed, where the target already has the same
+    /// file: the lane is contained although the target never touched the path
+    /// it added. The shared walk must agree with the exact merge.
+    #[test]
+    fn directory_renames_do_not_hide_a_contained_branch() {
+        let repo = repo();
+        let dir = repo.path();
+        std::fs::create_dir(dir.join("old")).unwrap();
+        commit_file(dir, "old/a", "a\n");
+        git(dir, &["switch", "-q", "-c", "lane", "main"]);
+        commit_file(dir, "old/new", "same\n");
+        git(dir, &["switch", "-q", "main"]);
+        git(dir, &["mv", "old", "renamed"]);
+        std::fs::write(dir.join("renamed/new"), "same\n").unwrap();
+        git(dir, &["add", "renamed/new"]);
+        git(dir, &["commit", "-q", "-m", "rename the directory and add the file"]);
+        git(dir, &["config", "merge.directoryRenames", "true"]);
+        assert!(directory_renames_move_paths(dir));
+
+        let target = resolve_commit(dir, "main").unwrap();
+        let tip = branch_tip(dir, "lane").unwrap().unwrap();
+        let inventory = containment_inventory(dir, &target, "main");
+        let exact = contained_by_refs(dir, &tip, inventory.refs.iter());
+        let walk = TargetWalk::read(dir, &target, &[tip.as_str()]).unwrap();
+        let trees: HashMap<String, String> = head_refs(dir, &[])
+            .unwrap()
+            .into_iter()
+            .map(|head| (head.commit, head.tree))
+            .collect();
+        let shared = walk.containing_ref(dir, &tip, &trees[&tip], &inventory.refs);
+        assert_eq!(shared, exact);
+        git(dir, &["config", "merge.directoryRenames", "conflict"]);
+        assert!(!directory_renames_move_paths(dir));
     }
 
     #[test]

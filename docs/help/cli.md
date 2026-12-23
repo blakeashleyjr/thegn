@@ -577,7 +577,8 @@ are kept unless `--delete-branch` is passed. `--wip --stale-days N` commits old 
 worktrees to their own branch as `wip: preserved before prune` before removal;
 that WIP branch is kept even with `--delete-branch` so the commit stays reachable.
 `--json` writes NDJSON: one line per worktree as it is decided, then a summary
-line. See [[workspaces-and-worktrees]].
+line. SIGINT or SIGTERM stops the run between lines (exit status 130): every
+line written is whole and no summary follows. See [[workspaces-and-worktrees]].
 
 `thegn wt disk --lanes [--worktree PATH] [--json]` explains the build lane
 directories under one checkout's `target/lanes/`: apparent bytes, the
