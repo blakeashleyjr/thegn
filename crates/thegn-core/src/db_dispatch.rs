@@ -74,6 +74,16 @@ pub const MAX_LEASE_TTL_SECS: i64 = 86_400;
 pub const MAX_PIPELINE_LEASE_ROWS: i64 = 10_000;
 pub const FORCE_REASON_MAX_CHARS: usize = 512;
 pub const OVERRIDE_FORCE_DONE: &str = "force_done";
+/// The note `automations.halt` leaves on a row it abandoned. While it is the
+/// row's newest note, `thegn lead resume --relaunch` may revive the row.
+pub const HALTED_NOTE: &str =
+    "halted by automations.halt; resumable with thegn lead resume --relaunch";
+/// The note a revival leaves; it replaces [`HALTED_NOTE`] as the newest one.
+pub const HALT_RELAUNCHED_NOTE: &str = "relaunched by thegn lead resume --relaunch";
+/// The note on a halted row whose worker could not be killed. It replaces
+/// [`HALTED_NOTE`] as the newest one, so a live worker is never duplicated.
+pub const HALT_KILL_FAILED_NOTE: &str =
+    "automations.halt could not kill this worker; not resumable";
 
 /// Immutable stage-open intent persisted before the daemon is asked to open.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1727,6 +1737,128 @@ impl Db {
             }));
         }
         self.cas_dispatch_status(run.id, Some(run), None, expected, status, note)
+    }
+
+    /// Abandon the exact run `automations.halt` is about to kill, with
+    /// [`HALTED_NOTE`] as its resumable marker. Called before the kill, so the
+    /// exit observer finds a terminal row and parks nothing. `false` means a
+    /// newer verdict or run won and is preserved.
+    pub fn halt_abandon_run(
+        &self,
+        run: &crate::issue::DispatchRunRef,
+        expected: AgentDispatchStatus,
+    ) -> Result<bool> {
+        if !expected.is_active() {
+            return Err(anyhow::Error::new(DispatchTransitionConflict::Illegal {
+                id: run.id,
+                from: expected,
+                to: AgentDispatchStatus::Abandoned,
+            }));
+        }
+        self.compare_and_set_dispatch_status_run(
+            run,
+            expected,
+            AgentDispatchStatus::Abandoned,
+            Some(HALTED_NOTE),
+        )
+    }
+
+    /// Rows a halt abandoned that can still be revived, oldest first: status
+    /// `abandoned` with [`HALTED_NOTE`] as the newest note.
+    pub fn halted_dispatches(&self, limit: usize) -> Result<Vec<crate::issue::AgentDispatch>> {
+        let ids = {
+            let mut stmt = self.conn().prepare(
+                "SELECT d.id FROM agent_dispatches d WHERE d.status=?1 \
+                 AND ?2=(SELECT text FROM agent_dispatch_notes \
+                 WHERE dispatch_id=d.id ORDER BY id DESC LIMIT 1) \
+                 ORDER BY d.id LIMIT ?3",
+            )?;
+            stmt.query_map(
+                rusqlite::params![
+                    AgentDispatchStatus::Abandoned.as_str(),
+                    HALTED_NOTE,
+                    i64::try_from(limit).unwrap_or(i64::MAX)
+                ],
+                |row| row.get::<_, i64>(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut rows = Vec::with_capacity(ids.len());
+        for id in ids {
+            rows.extend(self.get_dispatch(id)?);
+        }
+        Ok(rows)
+    }
+
+    /// Move one halted run back to `spawning` so it can be relaunched. This is
+    /// the only `abandoned` to active path and it is deliberately narrow (the
+    /// transition table still refuses the move everywhere else): the exact run
+    /// must be unchanged, its newest note must be [`HALTED_NOTE`], and no
+    /// active row for the same issue may have been dispatched since the halt.
+    /// Older active rows do not block: chunk siblings of one issue ran side by
+    /// side before the halt. Success consumes the marker, so a second call
+    /// returns `false`.
+    pub fn revive_halted_run(&self, run: &crate::issue::DispatchRunRef) -> Result<bool> {
+        let conn = self.conn();
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<bool> {
+            let marker: Option<(String, i64)> = conn
+                .query_row(
+                    "SELECT text, created_at_ms FROM agent_dispatch_notes \
+                     WHERE dispatch_id=?1 ORDER BY id DESC LIMIT 1",
+                    [run.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((_, halted_at)) = marker.filter(|(text, _)| text == HALTED_NOTE) else {
+                return Ok(false);
+            };
+            let newer = {
+                let mut stmt = conn.prepare(
+                    "SELECT issue_id FROM agent_dispatches \
+                     WHERE id<>?1 AND dispatched_at_ms>=?2 \
+                     AND trim(status) IN (?3, ?4, ?5, ?6, ?7)",
+                )?;
+                stmt.query_map(
+                    rusqlite::params![
+                        run.id,
+                        halted_at,
+                        AgentDispatchStatus::Queued.as_str(),
+                        AgentDispatchStatus::Spawning.as_str(),
+                        AgentDispatchStatus::Running.as_str(),
+                        AgentDispatchStatus::WaitingHuman.as_str(),
+                        AgentDispatchStatus::PrOpen.as_str(),
+                    ],
+                    |row| row.get::<_, String>(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if newer
+                .iter()
+                .any(|issue| crate::pipeline_identity::same_issue(issue, &run.issue_id))
+            {
+                return Ok(false);
+            }
+            let changed = conn.execute(
+                "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND status=?3 \
+                 AND COALESCE(session_id,'')=?4 AND run_gen=?5 \
+                 AND COALESCE(task_kind,'') <> 'cloud_worker'",
+                rusqlite::params![
+                    AgentDispatchStatus::Spawning.as_str(),
+                    run.id,
+                    AgentDispatchStatus::Abandoned.as_str(),
+                    run.session_id,
+                    run.run_gen
+                ],
+            )?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            self.insert_dispatch_note(run.id, HALT_RELAUNCHED_NOTE.into(), util::now_ms())?;
+            Ok(true)
+        })();
+        let commit = matches!(result, Ok(true));
+        end_immediate(conn, result, commit)
     }
 
     /// Compare-and-set a run's status only while the latest dispatch note is
@@ -10715,5 +10847,139 @@ mod tests {
             db.get_dispatch(old).unwrap().unwrap().status,
             AgentDispatchStatus::Running
         );
+    }
+
+    /// A running row on session `s1` with a native id, halted.
+    fn halted_row(db: &Db, issue: &str) -> (i64, crate::issue::DispatchRunRef) {
+        let id = plain_row_with_status(db, issue, AgentDispatchStatus::Running);
+        db.stamp_dispatch_run(id, "s1", "a.md").unwrap();
+        let run = db.dispatch_run_ref(id).unwrap().unwrap();
+        assert!(db.set_dispatch_native_session(&run, "native-1").unwrap());
+        assert!(
+            db.halt_abandon_run(&run, AgentDispatchStatus::Running)
+                .unwrap()
+        );
+        (id, run)
+    }
+
+    #[test]
+    fn halt_abandon_frees_the_issue_and_marks_it_resumable() {
+        let (db, _dir) = temp_db();
+        let (id, run) = halted_row(&db, "linear:X-4052");
+        let row = db.get_dispatch(id).unwrap().unwrap();
+        assert_eq!(row.status, AgentDispatchStatus::Abandoned);
+        assert!(!row.status.holds_slot());
+        assert_eq!(latest_note(&db, id), HALTED_NOTE);
+        let halted: Vec<i64> = db
+            .halted_dispatches(10)
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(halted, vec![id]);
+        let (active, _) = db
+            .list_roster_dispatches_with_status(
+                &[
+                    AgentDispatchStatus::Queued,
+                    AgentDispatchStatus::Spawning,
+                    AgentDispatchStatus::Running,
+                    AgentDispatchStatus::WaitingHuman,
+                    AgentDispatchStatus::PrOpen,
+                ],
+                10,
+            )
+            .unwrap();
+        assert!(active.is_empty());
+        // A stale observation loses, and a terminal one is a caller bug.
+        assert!(
+            !db.halt_abandon_run(&run, AgentDispatchStatus::Running)
+                .unwrap()
+        );
+        assert!(
+            db.halt_abandon_run(&run, AgentDispatchStatus::Done)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn an_ordinary_abandoned_row_is_not_halted() {
+        let (db, _dir) = temp_db();
+        let id = plain_row_with_status(&db, "linear:X-4052", AgentDispatchStatus::Abandoned);
+        let run = db.dispatch_run_ref(id).unwrap().unwrap();
+        assert!(db.halted_dispatches(10).unwrap().is_empty());
+        assert!(!db.revive_halted_run(&run).unwrap());
+    }
+
+    #[test]
+    fn revive_halted_run_consumes_the_marker_once() {
+        let (db, _dir) = temp_db();
+        let (id, run) = halted_row(&db, "linear:X-4052");
+        assert!(db.revive_halted_run(&run).unwrap());
+        assert_eq!(
+            db.get_dispatch(id).unwrap().unwrap().status,
+            AgentDispatchStatus::Spawning
+        );
+        assert_eq!(latest_note(&db, id), HALT_RELAUNCHED_NOTE);
+        assert_eq!(
+            db.dispatch_native_session(&run).unwrap().as_deref(),
+            Some("native-1"),
+            "exact resume needs the native id to survive the halt"
+        );
+        assert!(!db.revive_halted_run(&run).unwrap());
+        assert!(db.halted_dispatches(10).unwrap().is_empty());
+        // Abandoned again by hand: the marker is spent.
+        db.update_dispatch_status(id, AgentDispatchStatus::Abandoned)
+            .unwrap();
+        assert!(!db.revive_halted_run(&run).unwrap());
+    }
+
+    #[test]
+    fn revive_refuses_when_another_active_row_exists() {
+        let (db, _dir) = temp_db();
+        let (id, run) = halted_row(&db, "linear:X-4052");
+        // Admitted after the halt, under an alias of the same issue.
+        let newer = plain_row_with_status(&db, "x-4052", AgentDispatchStatus::Running);
+        assert!(!db.revive_halted_run(&run).unwrap());
+        assert_eq!(
+            db.get_dispatch(id).unwrap().unwrap().status,
+            AgentDispatchStatus::Abandoned
+        );
+        // The marker survives a refusal, so it works once the issue is free.
+        db.update_dispatch_status(newer, AgentDispatchStatus::Done)
+            .unwrap();
+        assert!(db.revive_halted_run(&run).unwrap());
+    }
+
+    #[test]
+    fn revive_restores_chunk_siblings_that_ran_side_by_side() {
+        let (db, _dir) = temp_db();
+        let (_, first) = halted_row(&db, "linear:X-4052");
+        let (_, second) = halted_row(&db, "linear:X-4052");
+        // Both were dispatched before either was halted.
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET dispatched_at_ms=dispatched_at_ms-60000",
+                [],
+            )
+            .unwrap();
+        assert!(db.revive_halted_run(&first).unwrap());
+        assert!(db.revive_halted_run(&second).unwrap());
+    }
+
+    #[test]
+    fn revive_refuses_after_kill_failed_note() {
+        let (db, _dir) = temp_db();
+        let (id, run) = halted_row(&db, "linear:X-4052");
+        db.append_dispatch_note(id, HALT_KILL_FAILED_NOTE).unwrap();
+        assert!(db.halted_dispatches(10).unwrap().is_empty());
+        assert!(!db.revive_halted_run(&run).unwrap());
+    }
+
+    #[test]
+    fn revive_refuses_a_stale_run_gen() {
+        let (db, _dir) = temp_db();
+        let (_, mut run) = halted_row(&db, "linear:X-4052");
+        run.run_gen += 1;
+        assert!(!db.revive_halted_run(&run).unwrap());
     }
 }

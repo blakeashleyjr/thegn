@@ -10,6 +10,7 @@ All notable changes to **thegn** are documented here. The format follows
 ### Fixed
 
 - The server image now takes ownership of a fresh, root-owned `/data` volume before it drops to uid 1000, so a first `fly deploy` onto a new volume can write its state.
+- `thegn lead pause` now records the lanes it kills as abandoned, so their issues are free again after `thegn lead resume`, and it cancels a running headless Lead turn. `thegn lead resume --relaunch` restarts the halted lanes.
 
 ## [0.1.0-alpha.183] — 2026-12-19
 

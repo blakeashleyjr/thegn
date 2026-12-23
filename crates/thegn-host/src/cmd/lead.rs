@@ -2,9 +2,10 @@
 //!
 //! `pause` posts `automations.halt` (Admin), which sets the pause flag and,
 //! unless `--keep-sessions`, kills every automation-started and Lead-opened
-//! session, cancels executor validations, and reports what stopped. `resume`
-//! posts `automations.resume` (Admin; the Lead cannot); killed sessions are
-//! not restarted. `status` prints the flag, budget usage vs limits, pending
+//! session (recording its lane as halted), cancels executor validations and a
+//! running headless Lead turn, and reports what stopped. `resume` posts
+//! `automations.resume` (Admin; the Lead cannot); halted lanes restart only
+//! with `--relaunch`. `status` prints the flag, budget usage vs limits, pending
 //! approvals and live automation lanes.
 //!
 //! Both mutating verbs talk to the daemon the way `thegn automations` does
@@ -27,7 +28,11 @@ pub enum Action {
         keep_sessions: bool,
     },
     /// Resume paused automations (operator only).
-    Resume,
+    Resume {
+        /// Also relaunch the lanes `thegn lead pause` halted.
+        #[arg(long)]
+        relaunch: bool,
+    },
     /// Show the pause flag, budget usage, pending approvals and live lanes.
     Status {
         /// Print JSON.
@@ -46,7 +51,7 @@ pub enum Action {
 pub fn run(cfg: &Config, a: Action) -> Result<()> {
     match a {
         Action::Pause { keep_sessions } => pause(keep_sessions),
-        Action::Resume => resume(),
+        Action::Resume { relaunch } => resume(relaunch),
         Action::Status { json } => status(cfg, json),
         Action::Login { mcp } => crate::lead::login::run(cfg, mcp.as_deref()),
     }
@@ -220,6 +225,22 @@ fn format_halt(reply: &serde_json::Value) -> Vec<String> {
             killed.join(", ")
         ));
     }
+    let abandoned = reply
+        .get("rows_abandoned")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if abandoned > 0 {
+        out.push(format!("recorded {abandoned} lane(s) as halted"));
+    }
+    if reply
+        .get("rows_unrecorded")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        out.push(
+            "some killed lanes could not be recorded as halted; check `thegn dispatch list`".into(),
+        );
+    }
     if !kept && lanes_unreadable {
         out.push(
             "dispatch roster unreadable; other automation sessions may still be running".into(),
@@ -240,11 +261,63 @@ fn format_halt(reply: &serde_json::Value) -> Vec<String> {
     out
 }
 
-fn resume() -> Result<()> {
-    call_daemon("/v1/automations/resume", serde_json::json!({})).context("automations.resume")?;
-    thegn_core::outln!("automations resumed");
-    thegn_core::outln!("sessions killed by `thegn lead pause` are not restarted");
+fn resume(relaunch: bool) -> Result<()> {
+    // A plain resume sends no field, so a daemon older than `--relaunch`
+    // still accepts it.
+    let body = if relaunch {
+        serde_json::json!({ "relaunch": true })
+    } else {
+        serde_json::json!({})
+    };
+    let reply = call_daemon("/v1/automations/resume", body).context("automations.resume")?;
+    for line in format_resume(&reply, relaunch) {
+        thegn_core::outln!("{line}");
+    }
     Ok(())
+}
+
+/// What `resume` prints from the `automations.resume` reply.
+fn format_resume(reply: &serde_json::Value, relaunch: bool) -> Vec<String> {
+    let mut out = vec!["automations resumed".to_string()];
+    if !relaunch {
+        out.push(
+            "halted lanes stay abandoned; relaunch them with `thegn lead resume --relaunch`".into(),
+        );
+        return out;
+    }
+    let list = |key: &str| {
+        reply
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let relaunched: Vec<String> = list("relaunched")
+        .iter()
+        .filter_map(serde_json::Value::as_i64)
+        .map(|id| format!("#{id}"))
+        .collect();
+    out.push(if relaunched.is_empty() {
+        "relaunched 0 lane(s)".into()
+    } else {
+        format!(
+            "relaunched {} lane(s): {}",
+            relaunched.len(),
+            relaunched.join(", ")
+        )
+    });
+    for row in list("skipped") {
+        let id = row
+            .get("id")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_default();
+        let reason = row
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown reason");
+        out.push(format!("skipped #{id}: {}", single_line_field(reason)));
+    }
+    out
 }
 
 /// One live automation lane row.
@@ -511,7 +584,14 @@ mod tests {
                 keep_sessions: true
             }
         ));
-        assert!(matches!(parse(&["resume"]).unwrap(), Action::Resume));
+        assert!(matches!(
+            parse(&["resume"]).unwrap(),
+            Action::Resume { relaunch: false }
+        ));
+        assert!(matches!(
+            parse(&["resume", "--relaunch"]).unwrap(),
+            Action::Resume { relaunch: true }
+        ));
         assert!(matches!(
             parse(&["status"]).unwrap(),
             Action::Status { json: false }
@@ -542,12 +622,18 @@ mod tests {
             "killed": ["s1", "s2"],
             "validations_cancelled": 1,
             "kept_sessions": false,
-            "headless_lead_turn": "may still finish",
+            "rows_abandoned": 2,
+            "headless_lead_turn": "a running headless Lead turn was cancelled",
         }));
         assert_eq!(lines[0], "automations paused");
         assert!(lines.iter().any(|l| l == "killed 2 sessions: s1, s2"));
         assert!(lines.iter().any(|l| l.contains("cancelled 1 executor")));
-        assert!(lines.iter().any(|l| l.contains("may still finish")));
+        assert!(lines.iter().any(|l| l == "recorded 2 lane(s) as halted"));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "note: a running headless Lead turn was cancelled")
+        );
 
         let kept = format_halt(&serde_json::json!({
             "paused": true, "killed": [], "validations_cancelled": 0, "kept_sessions": true,
@@ -574,6 +660,30 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("may still be running"))
         );
+    }
+
+    #[test]
+    fn resume_reply_formatting() {
+        let reply = serde_json::json!({
+            "paused": false,
+            "relaunched": [3, 5],
+            "skipped": [{"id": 7, "reason": "relaunch failed: x\n#9 ok\u{202e}\x1b[31m"}],
+        });
+        let lines = format_resume(&reply, true);
+        assert_eq!(lines[0], "automations resumed");
+        assert_eq!(lines[1], "relaunched 2 lane(s): #3, #5");
+        assert!(lines[2].starts_with("skipped #7: relaunch failed: x"));
+        assert_eq!(lines.len(), 3);
+        assert!(
+            !lines[2]
+                .chars()
+                .any(|c| { c.is_control() || thegn_core::pipeline_report::is_format_control(c) })
+        );
+
+        let plain = format_resume(&serde_json::json!({"paused": false}), false);
+        assert!(plain[1].contains("--relaunch"));
+        let none = format_resume(&serde_json::json!({"paused": false}), true);
+        assert_eq!(none[1], "relaunched 0 lane(s)");
     }
 
     #[test]
@@ -688,7 +798,7 @@ mod tests {
             "killed": ["s1\u{202e}\x1b[31m"],
             "validations_cancelled": 0,
             "kept_sessions": false,
-            "headless_lead_turn": "may\u{202e}\x1b[31m finish",
+            "headless_lead_turn": "turn\u{202e}\x1b[31m cancelled",
         }));
         for line in halt {
             assert!(

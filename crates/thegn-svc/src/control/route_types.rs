@@ -214,13 +214,17 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
     ),
     ("approvals.resolve", "{ApprovalResolve}", "{resolved}"),
     ("merge.drain", "{worktree}", "{started, repo, pid}"),
-    // Automation kill switch (THE-2197): no arguments.
+    // Automation kill switch (THE-2197).
     ("automations.pause", "{}", "{paused}"),
-    ("automations.resume", "{}", "{paused}"),
+    ("automations.resume", "{relaunch}", "{paused}"),
     // b155 Lead spine.
     ("approvals.redeem", "{nonce, decision}", "{resolved}"),
     ("approvals.answer", "ApprovalAnswer", "{resolved, issue_id, stage}"),
-    ("automations.halt", "{keep_sessions}", "{paused, killed}"),
+    (
+        "automations.halt",
+        "{keep_sessions}",
+        "{paused, killed, rows_abandoned}",
+    ),
     // Agent-only cloud worker requests (THE-2878) are registered below;
     // response DTOs still need schema-backed snapshot coverage.
     (

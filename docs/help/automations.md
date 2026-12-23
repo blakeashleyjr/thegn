@@ -319,21 +319,30 @@ started:
 - it sets the pause flag (as `thegn automations pause` does), so rules are
   audited `paused`, the stage executor and approval effects do nothing, and a
   Lead's `sessions.open` and `dispatches.put` are refused;
-- it kills every live session an automation rule opened or a Lead opened;
-- it cancels in-flight executor validations;
+- it kills every live session an automation rule opened or a Lead opened, and
+  records each one's lane as `abandoned` (halted), so the issue is free for new
+  work;
+- it cancels in-flight executor validations and a running headless Lead turn (a
+  `lead.wake` with no tab open);
 - it prints what it stopped.
 
 If the dispatch roster cannot be read, pause warns that other automation
 sessions may still be running.
 
 `--keep-sessions` sets the flag but leaves running sessions alone. The Lead
-tab itself stays open: it is your chat. A headless Lead turn (a `lead.wake`
-with no tab open) cannot be cancelled yet; it ends at its own timeout, and
-every spawn it asks for while paused is refused.
+tab itself stays open: it is your chat. A running headless Lead turn is
+cancelled either way.
 
-`thegn lead resume` clears the flag. Sessions the pause killed are not
-restarted. The Lead can pause, but it cannot halt sessions or resume: both
-are operator-only (admin scope, never over MCP).
+`thegn lead resume` clears the flag and leaves halted lanes abandoned.
+`thegn lead resume --relaunch` also restarts them, oldest first: a lane whose
+agent can resume by session id continues its own conversation, any other starts
+its stage again in the same worktree. A lane is skipped, with the reason
+printed, when it has no pipeline stage, when its row changed, or when its issue
+got new active work after the pause. A lane that fails to relaunch stays halted,
+so you can run the command again.
+
+The Lead can pause, but it cannot halt sessions or resume: both are
+operator-only (admin scope, never over MCP).
 
 `thegn lead status [--json]` prints the flag, budget usage, pending approvals
 and live automation lanes. It reads the database directly, so it still answers

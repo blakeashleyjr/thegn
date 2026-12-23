@@ -1728,6 +1728,7 @@ pub use crate::db_dispatch::ResumeDispatchConflict;
 pub use crate::db_dispatch::StageLaunchIntent;
 pub use crate::db_dispatch::{DispatchNoteQuotaExceeded, NoteQuotaKind};
 pub use crate::db_dispatch::{DispatchOverride, FORCE_REASON_MAX_CHARS};
+pub use crate::db_dispatch::{HALT_KILL_FAILED_NOTE, HALT_RELAUNCHED_NOTE, HALTED_NOTE};
 pub use crate::db_dispatch::{
     DispatchTransitionConflict, DoneEvidenceChanged, DoneFence, LeadLeaseConflict, LeadProof,
     MissingDispatch, ReportRunChanged, set_status_transition_allowed,

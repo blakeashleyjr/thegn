@@ -823,7 +823,7 @@ fn exact_resume_id(
     Some(id.to_string())
 }
 
-/// Relaunch a failed row (exact resume or cold), through [`DaemonService::open`], so the
+/// Relaunch a failed or halted row (exact resume or cold), through [`DaemonService::open`], so the
 /// relaunch takes the same sandbox/credential/cap/seeder path every launch
 /// takes. The stage prompt is re-rendered through the shared helpers — the CLI
 /// dispatch path and this path render identically by construction — plus a
@@ -857,6 +857,130 @@ async fn relaunch(
     svc.open(spec)
         .await
         .map_err(|e| anyhow::anyhow!("open: {e}"))
+}
+
+/// How one halted row fared under `thegn lead resume --relaunch`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HaltRelaunch {
+    Relaunched,
+    /// Not relaunched, and why. The row stays halted unless a newer verdict
+    /// or run owns it.
+    Skipped(String),
+}
+
+impl HaltRelaunch {
+    fn skipped(why: &str) -> Self {
+        Self::Skipped(why.into())
+    }
+}
+
+/// The automations were paused (again) while a halted row was being relaunched.
+const PAUSED_AGAIN: &str = "automations are paused";
+const ROW_CHANGED: &str = "row changed or issue has another active row";
+
+/// Revive one row `automations.halt` abandoned and relaunch it through the
+/// transport retry's launch path: an exact resume of the run's recorded
+/// native session, else a cold start. The pause flag is read in the same
+/// database closure as the revival and as the publication, so a halt that
+/// lands meanwhile is never outrun. A relaunch that fails puts the row back
+/// as halted: parking it would block its issue and spend the marker.
+pub(crate) async fn relaunch_halted(
+    svc: &DaemonService,
+    row: AgentDispatch,
+) -> anyhow::Result<HaltRelaunch> {
+    // The launch path renders and digests the row's stage; a plain row has none.
+    if row.stage.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        return Ok(HaltRelaunch::skipped("no stage"));
+    }
+    // Registered before the revival so the reaper never sees an unowned
+    // `spawning` row.
+    let _spawning_guard = svc.track_spawning_relaunch(row.id);
+    let id = row.id;
+    let revived = svc
+        .with_db(move |db| {
+            if thegn_core::automation_control::paused_fail_closed(db) {
+                return Ok(Err(PAUSED_AGAIN));
+            }
+            let Some(run) = db.dispatch_run_ref(id)? else {
+                return Ok(Err(ROW_CHANGED));
+            };
+            let native = db.dispatch_native_session(&run)?;
+            let rule = db.dispatch_automation(id)?.1;
+            if !db.revive_halted_run(&run)? {
+                return Ok(Err(ROW_CHANGED));
+            }
+            Ok(Ok((run, native, rule)))
+        })
+        .await?;
+    let (run, native, rule) = match revived {
+        Ok(revived) => revived,
+        Err(why) => return Ok(HaltRelaunch::skipped(why)),
+    };
+    let info = match relaunch(svc, &row, native.as_deref(), rule.as_deref()).await {
+        Ok(info) => info,
+        Err(error) => {
+            // Provider errors may carry arbitrarily long stderr.
+            let why: String = format!("relaunch failed: {error:#}")
+                .chars()
+                .take(thegn_core::pipeline_report::NOTE_MAX_CHARS)
+                .collect();
+            rehalt(svc, &run, Some(why.clone())).await?;
+            return Ok(HaltRelaunch::Skipped(why));
+        }
+    };
+    let artifact = row.artifact_path.clone().unwrap_or_default();
+    let session_id = info.id.clone();
+    let epoch = svc.dispatch_epoch().map(str::to_owned);
+    let published = svc
+        .with_db(move |db| {
+            if thegn_core::automation_control::paused_fail_closed(db) {
+                return Ok(Err(PAUSED_AGAIN));
+            }
+            let won = db.compare_and_set_dispatch_retry_run_in_epoch(
+                id,
+                AgentDispatchStatus::Spawning,
+                &session_id,
+                &artifact,
+                epoch.as_deref(),
+            )?;
+            Ok(if won { Ok(()) } else { Err(ROW_CHANGED) })
+        })
+        .await;
+    if let Ok(Ok(())) = published {
+        tracing::info!(target: "thegn::daemon", row = id, session = %info.id, "relaunched a halted lane");
+        return Ok(HaltRelaunch::Relaunched);
+    }
+    // No row owns this session: a halt or another writer won, or the publish
+    // itself failed. A lost row is terminal or moved on, so `rehalt` (fenced
+    // on `spawning`) then changes nothing.
+    if let Err(error) = svc.kill(&info.id).await {
+        tracing::warn!(target: "thegn::daemon", session = %info.id, %error, "could not kill an unowned relaunch");
+    }
+    rehalt(svc, &run, None).await?;
+    match published? {
+        Ok(()) => Ok(HaltRelaunch::Relaunched),
+        Err(why) => Ok(HaltRelaunch::skipped(why)),
+    }
+}
+
+/// Put a revived row whose relaunch did not happen back as halted, with an
+/// optional note about why under the marker.
+async fn rehalt(
+    svc: &DaemonService,
+    run: &thegn_core::issue::DispatchRunRef,
+    why: Option<String>,
+) -> anyhow::Result<bool> {
+    let run = run.clone();
+    svc.with_db(move |db| {
+        if let Some(why) = why
+            && let Err(error) = db.append_dispatch_note(run.id, &why)
+        {
+            tracing::warn!(target: "thegn::daemon", row = run.id, %error, "could not note a failed relaunch");
+        }
+        db.halt_abandon_run(&run, AgentDispatchStatus::Spawning)
+    })
+    .await
+    .map_err(Into::into)
 }
 
 /// Whether the kill switch holds a transport retry: only an automation lane
@@ -966,7 +1090,7 @@ async fn cold_stage_prompt(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::daemon::service::DaemonService;
     use crate::daemon::session::{IdleTransition, SessionMeta};
@@ -979,7 +1103,9 @@ mod tests {
     use thegn_core::{db::Db, graveyard::Graveyard, issue::AgentDispatchStatus as St};
     use tokio::sync::{broadcast, mpsc};
 
-    fn test_service(config: thegn_core::config::Config) -> (Arc<DaemonService>, TempDir) {
+    pub(crate) fn test_service(
+        config: thegn_core::config::Config,
+    ) -> (Arc<DaemonService>, TempDir) {
         let profile = tempfile::Builder::new()
             .prefix("pipeline-retry-")
             .tempdir()
@@ -1023,7 +1149,7 @@ mod tests {
         (svc, profile)
     }
 
-    async fn bury(svc: &DaemonService, session: &str, screen: &[u8], code: Option<i32>) {
+    pub(crate) async fn bury(svc: &DaemonService, session: &str, screen: &[u8], code: Option<i32>) {
         let tomb = Tombstone {
             meta: SessionMeta {
                 id: session.into(),
@@ -1063,7 +1189,7 @@ mod tests {
             .insert(session.into(), tomb, buried_at_ms);
     }
 
-    fn running_row(svc: &DaemonService, issue: &str, agent: &str) -> i64 {
+    pub(crate) fn running_row(svc: &DaemonService, issue: &str, agent: &str) -> i64 {
         let db = svc.db.lock().unwrap();
         let id = db
             .put_agent_dispatch(NewDispatch {
@@ -1979,5 +2105,74 @@ mod tests {
         })
         .await;
         assert_eq!(passes.load(Ordering::SeqCst), 1);
+    }
+
+    /// A halted row on session `halted-s` with native id `0c1f-uuid`.
+    fn halted_row(svc: &DaemonService, agent: &str, stage: Option<&str>) -> AgentDispatch {
+        let db = svc.db.lock().unwrap();
+        let id = db
+            .put_agent_dispatch(NewDispatch {
+                stage,
+                session_id: Some("halted-s"),
+                ..NewDispatch::new("linear:THE-4052", "/wt/4052", agent)
+            })
+            .unwrap();
+        db.update_dispatch_status(id, St::Running).unwrap();
+        let run = db.dispatch_run_ref(id).unwrap().unwrap();
+        db.set_dispatch_native_session(&run, "0c1f-uuid").unwrap();
+        assert!(db.halt_abandon_run(&run, St::Running).unwrap());
+        db.get_dispatch(id).unwrap().unwrap()
+    }
+
+    /// The id persisted before the halt still names the run after the revival,
+    /// and the relaunch spec resumes exactly it.
+    #[test]
+    fn relaunch_halted_reuses_native_id_for_exact_resume() {
+        let (svc, _profile) = test_service(thegn_core::config::Config::default());
+        let row = halted_row(&svc, "claude", None);
+        let db = svc.db.lock().unwrap();
+        let run = db.dispatch_run_ref(row.id).unwrap().unwrap();
+        assert!(db.revive_halted_run(&run).unwrap());
+        let native = db.dispatch_native_session(&run).unwrap();
+        let resume = exact_resume_id(&svc.config, &row.agent_name, None, native.as_deref());
+        let launch = retry_open_spec(&row, "nudge".into(), resume).agent.unwrap();
+        assert_eq!(launch.resume.as_deref(), Some("0c1f-uuid"));
+        assert!(!launch.continue_last);
+    }
+
+    #[tokio::test]
+    async fn relaunch_halted_skips_plain_rows_and_a_paused_daemon() {
+        let (svc, _profile) = test_service(thegn_core::config::Config::default());
+        let plain = halted_row(&svc, "claude", None);
+        assert_eq!(
+            relaunch_halted(&svc, plain).await.unwrap(),
+            HaltRelaunch::Skipped("no stage".into())
+        );
+        let staged = halted_row(&svc, "claude", Some("code"));
+        svc.with_db(|db| thegn_core::automation_control::set_paused(db, true))
+            .await
+            .unwrap();
+        assert_eq!(
+            relaunch_halted(&svc, staged).await.unwrap(),
+            HaltRelaunch::Skipped(PAUSED_AGAIN.into())
+        );
+        let halted = svc.with_db(|db| db.halted_dispatches(10)).await.unwrap();
+        assert_eq!(halted.len(), 2, "a skipped row stays resumable");
+    }
+
+    #[tokio::test]
+    async fn a_failed_halt_relaunch_leaves_the_row_halted_not_blocking() {
+        let (svc, _profile) = test_service(thegn_core::config::Config::default());
+        let row = halted_row(&svc, "no-such-agent", Some("code"));
+        let id = row.id;
+        let HaltRelaunch::Skipped(why) = relaunch_halted(&svc, row).await.unwrap() else {
+            panic!("an unknown agent cannot relaunch");
+        };
+        assert!(why.starts_with("relaunch failed: "), "{why}");
+        let db = svc.db.lock().unwrap();
+        assert_eq!(db.get_dispatch(id).unwrap().unwrap().status, St::Abandoned);
+        assert_eq!(db.halted_dispatches(10).unwrap().len(), 1);
+        let notes = db.dispatch_notes(id, None, 0).unwrap();
+        assert!(notes.iter().any(|note| note.text == why));
     }
 }

@@ -239,9 +239,10 @@ you first unless the cap is listed in `[lead] outward_allow` (default empty).
 
 Rules the Lead writes may only notify, open sessions, wake the Lead or start a
 pipeline at `propose`. They are bounded by the `[automations]` budgets, and
-`thegn lead pause` stops the Lead's automation and kills the sessions it
-started. `thegn lead resume` and `thegn lead status` are described in
-[[automations]]. The Lead can pause, but only you can resume.
+`thegn lead pause` stops the Lead's automation, kills the sessions it started
+and cancels a headless Lead turn. `thegn lead resume` lifts the pause, and
+`thegn lead resume --relaunch` also restarts the halted lanes. Both, and
+`thegn lead status`, are described in [[automations]]. The Lead can pause, but only you can resume.
 
 The Lead cannot write `autopilot.run`; it is available only to trusted config
 rules and always runs at `review`. A budget refusal leaves an autopilot issue

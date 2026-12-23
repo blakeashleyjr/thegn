@@ -8615,7 +8615,7 @@ pub(crate) mod tests {
         assert!(taken_or_refuse(dir.path()).is_err());
     }
 
-    fn shutdown_test_entry(msg_tx: mpsc::Sender<SessionMsg>) -> SessionEntry {
+    pub(crate) fn shutdown_test_entry(msg_tx: mpsc::Sender<SessionMsg>) -> SessionEntry {
         SessionEntry {
             msg_tx,
             exit_result: Arc::new(std::sync::Mutex::new(None)),

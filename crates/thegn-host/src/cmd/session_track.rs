@@ -171,7 +171,12 @@ fn integration_issue_id(label: &str) -> String {
 
 /// Fail closed when `issue_id` already has an active row, or when the active
 /// roster exceeds `limit` rows so a duplicate cannot be ruled out.
-fn refuse_active_issue(db: &Db, issue_id: &str, limit: usize, supersede_live: bool) -> Result<()> {
+pub(crate) fn refuse_active_issue(
+    db: &Db,
+    issue_id: &str,
+    limit: usize,
+    supersede_live: bool,
+) -> Result<()> {
     // A row bound to a Lead lease is never superseded, exited or not.
     if let Some((id, lease)) = db.lead_bound_active_dispatch(issue_id)? {
         let message = format!(

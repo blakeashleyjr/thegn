@@ -13,11 +13,16 @@
 //!   (a lease in the state database), and its own `lead:wake/<run_id>` token is
 //!   revoked once it ends, whatever the outcome.
 //!
+//! `automations.halt` cancels a running headless turn: through the in-process
+//! slot (`cancel_headless_turns`) when the turn runs in the daemon, and
+//! through the durable pause flag, watched while a turn runs, when it runs in
+//! the UI or CLI process.
+//!
 //! Fails closed: no `[lead]`, no bwrap, or no unix bounded runner means no
 //! turn, never a host shell.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -40,6 +45,12 @@ const LEASE_GRACE_SECS: u64 = 60;
 /// clock that jumps forward can expire the lease while the monotonic turn
 /// deadline has not passed; the turn is cancelled within this interval.
 const LEASE_POLL: Duration = Duration::from_secs(5);
+
+/// How often a running turn re-reads the pause flag, so a halt answered by
+/// another process still stops it promptly.
+const PAUSE_POLL: Duration = Duration::from_millis(500); // mechanism: halt promptness
+/// The refusal of a turn while automations are paused.
+const PAUSED: &str = "automations are paused: the Lead is not woken";
 
 /// The enforced turn timeout: the lease and the bounded runner must agree on
 /// it, so 0 ("none") is resolved once, here.
@@ -239,6 +250,142 @@ impl Drop for LeaseWatch {
     }
 }
 
+/// The cancel flag of this process's running headless turn. One slot: the
+/// turn is single-flight.
+struct CancelSlot(Mutex<Option<Arc<AtomicBool>>>);
+
+static HEADLESS_CANCEL: CancelSlot = CancelSlot::new();
+
+impl CancelSlot {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    /// Register a turn's cancel flag until the returned guard drops.
+    fn register(&self, cancel: Arc<AtomicBool>) -> RegisteredTurn<'_> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(cancel.clone());
+        RegisteredTurn { slot: self, cancel }
+    }
+
+    /// Cancel the registered turn, if any; returns how many were cancelled.
+    fn cancel(&self) -> usize {
+        let taken = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        taken.map_or(0, |cancel| {
+            cancel.store(true, Ordering::Release);
+            1
+        })
+    }
+}
+
+/// Clears its own registration on drop, never a successor's.
+struct RegisteredTurn<'a> {
+    slot: &'a CancelSlot,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for RegisteredTurn<'_> {
+    fn drop(&mut self) {
+        let mut slot = self.slot.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot
+            .as_ref()
+            .is_some_and(|held| Arc::ptr_eq(held, &self.cancel))
+        {
+            *slot = None;
+        }
+    }
+}
+
+/// Cancel the headless Lead turn running in this process (`automations.halt`).
+/// Returns how many were cancelled: 0 or 1.
+pub(crate) fn cancel_headless_turns() -> usize {
+    HEADLESS_CANCEL.cancel()
+}
+
+/// Register `cancel`, then re-check pause before the turn starts. A halt sets
+/// the pause flag before it cancels the slot, so a turn that registers too
+/// late to be cancelled still sees the flag here and never starts.
+fn arm_turn(
+    slot: &CancelSlot,
+    cancel: Arc<AtomicBool>,
+    paused: impl FnOnce() -> bool,
+) -> anyhow::Result<RegisteredTurn<'_>> {
+    let registered = slot.register(cancel);
+    if paused() {
+        bail!(PAUSED);
+    }
+    Ok(registered)
+}
+
+/// The pause flag from the state database; unreadable reads as paused.
+fn paused_now() -> bool {
+    Db::open()
+        .map(|db| thegn_core::automation_control::paused_fail_closed(&db))
+        .unwrap_or(true)
+}
+
+/// Cancels a running turn once automations are paused. A halt is answered by
+/// the daemon, but a turn may run in the UI or CLI process, out of reach of
+/// the daemon's cancel slot. Lives only as long as the turn; stopped and
+/// joined on drop.
+struct PauseWatch {
+    stop: Option<mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PauseWatch {
+    fn start<F>(open: F, interval: Duration, cancel: Arc<AtomicBool>) -> Self
+    where
+        F: FnOnce() -> anyhow::Result<Db> + Send + 'static,
+    {
+        let (stop, stopped) = mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            // One connection for the whole turn. No connection reads as
+            // paused, like an unreadable flag.
+            let db = open();
+            loop {
+                let paused = match &db {
+                    Ok(db) => thegn_core::automation_control::paused_fail_closed(db),
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "thegn::automation",
+                            error = %format!("{error:#}"),
+                            "could not watch the automation pause flag; treating as paused"
+                        );
+                        true
+                    }
+                };
+                if paused {
+                    tracing::warn!(
+                        target: "thegn::automation",
+                        "automations are paused; cancelling the headless Lead turn"
+                    );
+                    cancel.store(true, Ordering::Release);
+                    return;
+                }
+                // Anything but a timeout means the turn ended.
+                if stopped.recv_timeout(interval) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    return;
+                }
+            }
+        });
+        Self {
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for PauseWatch {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            tracing::warn!(target: "thegn::automation", "the Lead pause watcher panicked");
+        }
+    }
+}
+
 /// Sets the shared cancel flag when the awaiting future is dropped (the
 /// executor's deadline or shutdown), so the bounded runner kills the group.
 struct CancelOnDrop(Arc<AtomicBool>);
@@ -292,16 +439,11 @@ pub(crate) async fn wake_escalation(
     };
     let notes = lead.notes_dir_resolved();
     let prompt = escalation_prompt(row, issue_id, stage, reason_token)?;
-    let paused = tokio::task::spawn_blocking(|| {
-        Db::open()
-            .map(|db| thegn_core::automation_control::paused_fail_closed(&db))
-            // Fail closed: an unreadable pause flag reads as paused.
-            .unwrap_or(true)
-    })
-    .await
-    .context("reading the automation pause flag")?;
+    let paused = tokio::task::spawn_blocking(paused_now)
+        .await
+        .context("reading the automation pause flag")?;
     if paused {
-        bail!("automations are paused: the Lead is not woken");
+        bail!(PAUSED);
     }
     let event = AutomationEvent::bare(
         thegn_core::automation::AutomationEventKind::AgentNeedsYou,
@@ -400,6 +542,16 @@ async fn deliver(
             turn_secs,
             &|ended| crate::lead::mcp::revoke_wake_token(ended).map(|_| ()),
         )?;
+        let armed = arm_turn(&HEADLESS_CANCEL, cancel.clone(), paused_now);
+        let _registered = match armed {
+            Ok(registered) => registered,
+            Err(error) => {
+                // Nothing was minted, so the slot needs no later cleanup.
+                flight.mark_cleaned();
+                return Err(error);
+            }
+        };
+        let _pause_watch = PauseWatch::start(Db::open, PAUSE_POLL, cancel.clone());
         let _watch = LeaseWatch::start(Db::open, caller.clone(), LEASE_POLL, cancel.clone());
         let budget = || launch_budget(deadline, flight.still_held(now_ms()));
         let turn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -519,7 +671,7 @@ fn cmd_from(spec: &crate::agent::LaunchSpec) -> anyhow::Result<std::process::Com
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -898,5 +1050,105 @@ mod tests {
         assert_eq!(notes, std::path::PathBuf::from("/srv/notes"));
         assert!(text.starts_with("Summarize overview"));
         assert!(text.ends_with(thegn_core::lead_wake::UNTRUSTED_NOTICE));
+    }
+
+    #[cfg(unix)]
+    fn long_turn(cancel: &AtomicBool) -> Result<(), String> {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 300"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        crate::agent_run::run_command_bounded(&mut cmd, 900, cancel)
+    }
+
+    /// Start a long turn under `cancel`, run `halt`, and assert the turn ended
+    /// as cancelled within the 2 s a halt promises.
+    #[cfg(unix)]
+    fn assert_halt_stops_a_turn(cancel: &Arc<AtomicBool>, halt: impl FnOnce()) {
+        let turn = {
+            let cancel = cancel.clone();
+            std::thread::spawn(move || long_turn(&cancel))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!turn.is_finished(), "the turn runs until it is halted");
+        let halted = Instant::now();
+        halt();
+        let error = turn.join().unwrap().unwrap_err();
+        assert!(error.starts_with("interrupted"), "{error}");
+        assert!(halted.elapsed() < Duration::from_secs(2), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_headless_turns_stops_a_running_turn_within_2s() {
+        let slot = CancelSlot::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _registered = arm_turn(&slot, cancel.clone(), || false).unwrap();
+        assert_halt_stops_a_turn(&cancel, || assert_eq!(slot.cancel(), 1));
+        assert_eq!(slot.cancel(), 0, "one turn is cancelled once");
+    }
+
+    /// The halt is answered by another process: only the database flag moves.
+    #[cfg(unix)]
+    #[test]
+    fn a_pause_written_by_another_process_stops_a_running_turn_within_2s() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("thegn.db");
+        let db = Db::open_at(&path).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _watch = PauseWatch::start(move || Db::open_at(&path), PAUSE_POLL, cancel.clone());
+        assert_halt_stops_a_turn(&cancel, || {
+            thegn_core::automation_control::set_paused(&db, true).unwrap();
+        });
+    }
+
+    #[test]
+    fn the_pause_watch_fails_closed_and_ends_with_its_turn() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut watch = PauseWatch::start(|| bail!("no database"), PAUSE_POLL, cancel.clone());
+        watch.thread.take().unwrap().join().unwrap();
+        assert!(cancel.load(Ordering::Acquire));
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let watch = PauseWatch::start(Db::open_memory, Duration::from_secs(300), cancel.clone());
+        let ended = Instant::now();
+        drop(watch);
+        assert!(ended.elapsed() < Duration::from_secs(30), "no full tick");
+        assert!(!cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn cancel_with_no_turn_returns_0() {
+        let slot = CancelSlot::new();
+        assert_eq!(slot.cancel(), 0);
+        let first = slot.register(Arc::new(AtomicBool::new(false)));
+        let second = slot.register(Arc::new(AtomicBool::new(false)));
+        drop(first);
+        assert_eq!(slot.cancel(), 1, "a guard clears only its own turn");
+        drop(second);
+        assert_eq!(slot.cancel(), 0);
+    }
+
+    #[test]
+    fn a_turn_armed_after_a_halt_never_starts() {
+        let slot = CancelSlot::new();
+        let refused = arm_turn(&slot, Arc::new(AtomicBool::new(false)), || true);
+        assert_eq!(refused.err().unwrap().to_string(), PAUSED);
+        assert_eq!(slot.cancel(), 0, "a refused turn leaves no registration");
+    }
+
+    /// Run a long turn registered in the process-wide slot, for the halt test.
+    #[cfg(unix)]
+    pub(crate) fn spawn_registered_turn() -> std::thread::JoinHandle<Result<(), String>> {
+        let (ready, registered) = mpsc::channel();
+        let turn = std::thread::spawn(move || {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let _registered = HEADLESS_CANCEL.register(cancel.clone());
+            ready.send(()).unwrap();
+            long_turn(&cancel)
+        });
+        registered.recv().unwrap();
+        turn
     }
 }

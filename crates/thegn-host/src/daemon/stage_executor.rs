@@ -128,6 +128,12 @@ static CANCELS: Mutex<Option<HashMap<String, Arc<AtomicBool>>>> = Mutex::new(Non
 #[cfg(test)]
 static REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+/// Serializes tests that touch the process-wide validation registry.
+#[cfg(test)]
+pub(crate) fn registry_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Tasks spawned by kicks; the disabled-supervisor test asserts it stays put.
 #[cfg(test)]
 static SPAWNED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
