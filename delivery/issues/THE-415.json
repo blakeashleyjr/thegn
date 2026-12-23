@@ -1,0 +1,7 @@
+{
+  "issue": "THE-415",
+  "project": "Distribution & Release Readiness",
+  "changes": [
+    "harden-source-installer-desktop-exec"
+  ]
+}

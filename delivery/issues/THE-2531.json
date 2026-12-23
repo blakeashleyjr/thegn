@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2531",
+  "project": "Cross-Platform Support & Verification",
+  "changes": [
+    "fix-linked-worktree-ref-watch"
+  ]
+}

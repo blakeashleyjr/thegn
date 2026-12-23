@@ -1,0 +1,12 @@
+{
+  "change": "the-2972-host-hygiene",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2972",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Prune apply now uses checked teardown admission, exact candidate tips, targeted holds, read-only dry-run DB access and explicit metadata opt-in; workload cgroup collection and full CLI regression coverage remain open."
+}

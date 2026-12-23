@@ -39,8 +39,6 @@
     "docs/api"
     "docs/extending/plugin.md"
     "README.md"
-    "delivery/index.json"
-    "delivery/issues.json"
     "examples/plugins"
     "test/fixtures/automation/autopilot_issue_matched.json"
     "test/network-dependency-ratchet.txt"

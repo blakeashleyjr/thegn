@@ -1,0 +1,12 @@
+{
+  "change": "add-claude-cloud-dispatch",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2854",
+      "project": "Thegn hosted execution — pools and recovery"
+    }
+  ],
+  "summary": "Claude Cloud task dispatch, follow-ups, routine triggers, and safe provider diagnostics."
+}

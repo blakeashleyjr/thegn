@@ -18,10 +18,13 @@ from typing import Any
 
 
 ROOT = Path(__file__).resolve().parents[1]
-INDEX = Path("delivery/index.json")
+DELIVERY = Path("delivery")
+PROJECTS = DELIVERY / "projects.json"
+ENTRIES = DELIVERY / "entries"
+ISSUE_ROWS = DELIVERY / "issues"
 SCHEMA = Path("delivery/schema.json")
-ISSUES = Path("delivery/issues.json")
 ISSUES_SCHEMA = Path("delivery/issues-schema.json")
+_PROJECTS_KEYS = {"schema_version", "projects", "issue_scope"}
 ACTIVE_LIFECYCLES = {"proposed", "active", "delivered-awaiting-archive"}
 ARCHIVE_RECONCILIATION_DAYS = 7
 MAX_LINEAR_DRIFT_ITEMS = 100
@@ -62,6 +65,83 @@ def load_json(path: Path) -> Any:
         return json.loads(path.read_text(), object_pairs_hook=_unique_object)
     except (OSError, json.JSONDecodeError, DuplicateKey) as error:
         raise ValueError(f"{path}: invalid JSON: {error}") from error
+
+
+def render_json(value: Any) -> str:
+    return json.dumps(value, indent=2, ensure_ascii=False) + "\n"
+
+
+def _load_rows(directory: Path, key: str) -> list[dict[str, Any]]:
+    if not directory.is_dir():
+        raise ValueError(f"{directory}: missing delivery directory")
+    rows: list[dict[str, Any]] = []
+    for path in sorted(directory.iterdir()):
+        if path.suffix != ".json" or not path.is_file():
+            raise ValueError(f"{path}: unexpected file in delivery directory")
+        row = load_json(path)
+        if not isinstance(row, dict) or row.get(key) != path.stem:
+            raise ValueError(f"{path}: {key} must equal the file name {path.stem!r}")
+        if path.read_text() != render_json(row):
+            raise ValueError(
+                f"{path}: not canonical JSON (2-space indent, UTF-8, trailing newline)"
+            )
+        rows.append(row)
+    return rows
+
+
+def load_ledgers(root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    projects_path = root / PROJECTS
+    meta = load_json(projects_path)
+    if not isinstance(meta, dict) or set(meta) != _PROJECTS_KEYS:
+        raise ValueError(f"{projects_path}: expected exactly keys {sorted(_PROJECTS_KEYS)}")
+    entries = sorted(_load_rows(root / ENTRIES, "change"), key=lambda row: row["change"])
+    issues = sorted(
+        _load_rows(root / ISSUE_ROWS, "issue"), key=lambda row: issue_sort_key(row["issue"])
+    )
+    index = {
+        "$schema": "./schema.json",
+        "schema_version": meta["schema_version"],
+        "projects": meta["projects"],
+        "entries": entries,
+    }
+    inventory = {
+        "$schema": "./issues-schema.json",
+        "schema_version": meta["schema_version"],
+        "scope": meta["issue_scope"],
+        "issues": issues,
+    }
+    return index, inventory
+
+
+def write_ledgers(root: Path, index: dict[str, Any], issues: dict[str, Any]) -> None:
+    delivery = root / DELIVERY
+    entries_dir = root / ENTRIES
+    issues_dir = root / ISSUE_ROWS
+    entries_dir.mkdir(parents=True, exist_ok=True)
+    issues_dir.mkdir(parents=True, exist_ok=True)
+    (delivery / "projects.json").write_text(
+        render_json(
+            {
+                "schema_version": index["schema_version"],
+                "projects": index["projects"],
+                "issue_scope": issues["scope"],
+            }
+        )
+    )
+    written: set[Path] = set()
+    for rows, key, directory, pattern in (
+        (index["entries"], "change", entries_dir, r"[a-z0-9]+(?:-[a-z0-9]+)*"),
+        (issues["issues"], "issue", issues_dir, r"THE-[1-9][0-9]*"),
+    ):
+        for row in rows:
+            name = row.get(key) if isinstance(row, dict) else None
+            if not isinstance(name, str) or re.fullmatch(pattern, name) is None:
+                raise ValueError(f"invalid delivery row name {name!r}")
+            target = directory / f"{name}.json"
+            if target in written or target.exists():
+                raise ValueError(f"duplicate delivery row {name!r}")
+            written.add(target)
+            target.write_text(render_json(row))
 
 
 def _kind(value: Any) -> str:
@@ -559,17 +639,14 @@ def validate_portfolio_links(root: Path) -> list[str]:
 
 def validate_repository(
     root: Path,
-    index_path: Path = INDEX,
-    issue_path: Path = ISSUES,
     *,
     contracts: bool = True,
 ) -> tuple[tuple[dict[str, Any], dict[str, Any]] | None, list[str]]:
     errors: list[str] = []
     try:
         schema = load_json(root / SCHEMA)
-        index = load_json(root / index_path)
         issue_schema = load_json(root / ISSUES_SCHEMA)
-        issue_inventory = load_json(root / issue_path)
+        index, issue_inventory = load_ledgers(root)
     except ValueError as error:
         return None, [str(error)]
     errors.extend(validate_schema(index, schema))
@@ -676,7 +753,6 @@ def materialize_fixture(root: Path, fixture: dict[str, Any], schema_source: Path
     (root / "delivery").mkdir(parents=True)
     shutil.copyfile(schema_source, root / SCHEMA)
     shutil.copyfile(ROOT / ISSUES_SCHEMA, root / ISSUES_SCHEMA)
-    (root / INDEX).write_text(json.dumps(fixture["index"], indent=2) + "\n")
     issue_inventory = fixture.get("issue_inventory")
     if issue_inventory is None:
         aggregated: dict[str, dict[str, Any]] = {}
@@ -693,7 +769,7 @@ def materialize_fixture(root: Path, fixture: dict[str, Any], schema_source: Path
             "scope": "Synthetic active issue inventory for delivery-state validation fixtures.",
             "issues": sorted(aggregated.values(), key=lambda row: issue_sort_key(row["issue"])),
         }
-    (root / ISSUES).write_text(json.dumps(issue_inventory, indent=2) + "\n")
+    write_ledgers(root, fixture["index"], issue_inventory)
     for change, tasks in fixture.get("active_changes", {}).items():
         directory = root / "openspec/changes" / change
         directory.mkdir(parents=True)
@@ -772,7 +848,7 @@ def run_fixtures(root: Path) -> int:
 
 
 def command_validate(args: argparse.Namespace) -> int:
-    _, errors = validate_repository(args.root, args.index, args.issues)
+    _, errors = validate_repository(args.root)
     if errors:
         print_errors(errors)
         return 1
@@ -784,7 +860,7 @@ def command_validate(args: argparse.Namespace) -> int:
 
 
 def command_report(args: argparse.Namespace) -> int:
-    state, errors = validate_repository(args.root, args.index, args.issues)
+    state, errors = validate_repository(args.root)
     if errors or state is None:
         print_errors(errors)
         return 1
@@ -854,8 +930,9 @@ def command_context(args: argparse.Namespace) -> int:
         print("Expected a Linear issue identifier such as THE-21.", file=sys.stderr)
         return 2
     try:
-        issues = load_json(args.root / args.issues)["issues"]
-        entries = load_json(args.root / args.index)["entries"]
+        index, inventory = load_ledgers(args.root)
+        issues = inventory["issues"]
+        entries = index["entries"]
     except ValueError as error:
         print(error, file=sys.stderr)
         return 1
@@ -893,8 +970,6 @@ def command_context(args: argparse.Namespace) -> int:
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
     result.add_argument("--root", type=Path, default=ROOT)
-    result.add_argument("--index", type=Path, default=INDEX)
-    result.add_argument("--issues", type=Path, default=ISSUES)
     subcommands = result.add_subparsers(dest="command", required=True)
     context = subcommands.add_parser("context", help="locate an issue's specs and handoffs")
     context.add_argument("issue")

@@ -164,7 +164,7 @@ possible operating system or package manager is supportable.
 
 The alpha initiative does not silently absorb the entire product idea backlog.
 Every directory currently under `openspec/changes/` is intentionally classified
-in [`delivery/index.json`](../delivery/index.json). The index distinguishes
+in [`delivery/entries/`](../delivery/entries/). The entries distinguish
 proposed, active, delivered-awaiting-archive, superseded, and
 verification-gated work. Live totals are derived with
 `python3 scripts/delivery_state.py report`; this document does not copy them.
