@@ -327,10 +327,16 @@ pub enum UiAction {
     NextWorktree,
     /// The previous worktree.
     PrevWorktree,
+    /// Jump to the worktree at 1-based slot N in visible sidebar order
+    /// (TUI `summon-worktree-N`). Out of range is a no-op.
+    SummonWorktree(u8),
     /// The next project.
     NextProject,
     /// The previous project.
     PrevProject,
+    /// Jump to the project at 1-based slot N in visible sidebar order
+    /// (TUI `summon-project-N`). Out of range is a no-op.
+    SummonProject(u8),
     /// Pick a project from the palette.
     SwitchProject,
     /// Open the account picker.
@@ -651,8 +657,10 @@ impl UiAction {
             Self::NavPane(m) => format!("Navigate {}", dir_word(*m)),
             Self::NextWorktree => "Next worktree".into(),
             Self::PrevWorktree => "Previous worktree".into(),
+            Self::SummonWorktree(n) => format!("Jump to worktree {n}"),
             Self::NextProject => "Next project".into(),
             Self::PrevProject => "Previous project".into(),
+            Self::SummonProject(n) => format!("Jump to project {n}"),
             Self::SwitchProject => "Switch project…".into(),
             Self::SwitchAccount => "Switch agent account".into(),
             Self::SwitchBundle => "Switch environment bundle".into(),
@@ -754,6 +762,12 @@ impl UiAction {
         if let Self::SwitchTab(n) = self {
             return Some(format!("gui-switch-tab-{}", n + 1));
         }
+        if let Self::SummonWorktree(n) = self {
+            return (1..=9).contains(n).then(|| format!("summon-worktree-{n}"));
+        }
+        if let Self::SummonProject(n) = self {
+            return (1..=9).contains(n).then(|| format!("summon-project-{n}"));
+        }
         id_table()
             .into_iter()
             .find(|(_, a)| a == self)
@@ -780,6 +794,22 @@ impl UiAction {
             .and_then(|n| n.parse::<usize>().ok())
         {
             return (1..=9).contains(&n).then(|| Self::SwitchTab(n - 1));
+        }
+        for (prefix, action) in [
+            ("summon-worktree-", true),
+            ("summon-project-", false),
+            ("summon-workspace-", false),
+        ] {
+            if let Some(n) = id.strip_prefix(prefix).and_then(|n| n.parse::<u8>().ok()) {
+                if (1..=9).contains(&n) {
+                    return Some(if action {
+                        Self::SummonWorktree(n)
+                    } else {
+                        Self::SummonProject(n)
+                    });
+                }
+                return None;
+            }
         }
         id_table()
             .into_iter()
@@ -1151,6 +1181,40 @@ mod tests {
             Some(UiAction::PromotePin)
         );
         assert_eq!(UiAction::PromotePin.tui_id(), None);
+    }
+
+    #[test]
+    fn summon_ids_round_trip() {
+        for n in 1..=9 {
+            let worktree_id = format!("summon-worktree-{n}");
+            assert_eq!(
+                UiAction::from_id(&worktree_id),
+                Some(UiAction::SummonWorktree(n))
+            );
+            assert_eq!(
+                UiAction::SummonWorktree(n).id().as_deref(),
+                Some(worktree_id.as_str())
+            );
+
+            let project_id = format!("summon-project-{n}");
+            assert_eq!(
+                UiAction::from_id(&project_id),
+                Some(UiAction::SummonProject(n))
+            );
+            assert_eq!(
+                UiAction::SummonProject(n).id().as_deref(),
+                Some(project_id.as_str())
+            );
+        }
+        assert_eq!(
+            UiAction::from_id("summon-workspace-3"),
+            Some(UiAction::SummonProject(3))
+        );
+        assert_eq!(UiAction::from_id("summon-worktree-0"), None);
+        assert_eq!(UiAction::from_id("summon-worktree-10"), None);
+        assert_eq!(UiAction::from_id("summon-project-x"), None);
+        assert_eq!(UiAction::SummonWorktree(1).tui_id(), None);
+        assert_eq!(super::tui::implemented().len(), 136);
     }
 
     #[test]

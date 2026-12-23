@@ -995,6 +995,38 @@ impl App {
         self.show_worktree(&path, fx);
     }
 
+    /// Show the worktree at 1-based slot `n` of the sidebar's visible order; out of range is a no-op.
+    pub(super) fn summon_worktree(&mut self, n: u8, fx: &mut Vec<Effect>) {
+        let Some((_, path)) = n
+            .checked_sub(1)
+            .and_then(|i| self.worktree_rows().get(i as usize).cloned())
+        else {
+            return;
+        };
+        self.show_worktree(&path, fx);
+    }
+
+    /// Go to the project at 1-based slot `n` of the sidebar's visible repo rows; out of range is a
+    /// no-op. Counting includes collapsed repos, matching the visible project order.
+    pub(super) fn summon_project(&mut self, n: u8, fx: &mut Vec<Effect>) {
+        let Some(root) = n
+            .checked_sub(1)
+            .and_then(|i| {
+                self.rows
+                    .iter()
+                    .filter_map(|row| match &row.key {
+                        RowKey::Repo(root) => Some(root),
+                        _ => None,
+                    })
+                    .nth(i as usize)
+            })
+            .cloned()
+        else {
+            return;
+        };
+        self.dispatch(UiAction::GoProject(root), fx);
+    }
+
     /// The first worktree of the next (or previous) project, wrapping.
     pub(super) fn step_project(&mut self, forward: bool, fx: &mut Vec<Effect>) {
         let mut projects: Vec<(String, String)> = Vec::new();

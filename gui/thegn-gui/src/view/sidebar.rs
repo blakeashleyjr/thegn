@@ -9,7 +9,9 @@ use crate::hit::Hit;
 use crate::layout;
 use crate::model::{Badges, RowKind, SessionState};
 use crate::net::ConnState;
-use crate::sidebar_state::{ChipKind, CiState, PrState, Tier, fit_chips, sync_label};
+use crate::sidebar_state::{
+    ChipKind, CiState, PrState, Tier, fit_chips, summon_digits, sync_label,
+};
 use crate::surfaces::stale;
 use crate::ui::hash::InputHasher;
 use crate::ui::list::VirtualList;
@@ -382,6 +384,7 @@ impl Zone for SidebarRows {
             p.set_dim(size::STALE_DIM);
         }
         let focused_list = sidebar_focused(a);
+        let digits = focused_list.then(|| summon_digits(&a.rows));
         let (body, label, group) = (
             p.style(Type::Body),
             p.style(Type::Label),
@@ -435,14 +438,31 @@ impl Zone for SidebarRows {
                     );
                     let c = worktrees.to_string();
                     let cw = p.text_right(&c, &label, right, r.y, r.h, roles.text_3);
+                    let mut digit_w = 0.0;
+                    if let Some(d) = digits
+                        .as_ref()
+                        .and_then(|digits| digits.get(i))
+                        .copied()
+                        .flatten()
+                    {
+                        digit_w = p.text_right(
+                            &d.to_string(),
+                            &label,
+                            right - cw - p.sp(space::SM),
+                            r.y,
+                            r.h,
+                            roles.text_3,
+                        );
+                    }
                     let tx = x + p.px(size::ICON_BUTTON);
+                    let digit_gap = if digit_w > 0.0 { p.sp(space::SM) } else { 0.0 };
                     p.text_fit(
                         &name.to_uppercase(),
                         &group,
                         tx,
                         r.y,
                         r.h,
-                        right - tx - cw - p.sp(space::SM),
+                        right - tx - cw - p.sp(space::SM) - digit_w - digit_gap,
                         roles.text_2,
                     );
                 }
@@ -536,6 +556,22 @@ impl Zone for SidebarRows {
                         let c = p.content_color(&pr, roles.text_2);
                         p.icon(Icon::Plus, plus_rect, c);
                         text_right = plus_rect.x - p.sp(space::SM);
+                    }
+                    if let Some(d) = digits
+                        .as_ref()
+                        .and_then(|digits| digits.get(i))
+                        .copied()
+                        .flatten()
+                    {
+                        let dw = p.text_right(
+                            &d.to_string(),
+                            &label,
+                            text_right,
+                            r.y,
+                            r.h,
+                            roles.text_3,
+                        );
+                        text_right -= dw + p.sp(space::SM);
                     }
                     let color = if selected { roles.text } else { roles.text_2 };
                     let tx = x + mark + p.sp(space::SM);
