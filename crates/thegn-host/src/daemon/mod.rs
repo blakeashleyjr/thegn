@@ -1513,6 +1513,17 @@ impl IrohListen {
 }
 
 #[cfg(feature = "iroh")]
+impl From<thegn_core::config_daemon::ServeIrohListen> for IrohListen {
+    fn from(listen: thegn_core::config_daemon::ServeIrohListen) -> Self {
+        match listen {
+            thegn_core::config_daemon::ServeIrohListen::Off => Self::Off,
+            thegn_core::config_daemon::ServeIrohListen::Direct => Self::Direct,
+            thegn_core::config_daemon::ServeIrohListen::Relay => Self::Relay,
+        }
+    }
+}
+
+#[cfg(feature = "iroh")]
 fn relay_policy_from_config(
     config: &thegn_core::config_daemon::ServeIrohConfig,
 ) -> Result<thegn_svc::control::iroh::RelayPolicy> {
@@ -3503,6 +3514,7 @@ mod tests {
         let off = ServeIrohConfig {
             relay: ServeRelayMode::Off,
             relay_urls: Vec::new(),
+            ..ServeIrohConfig::default()
         };
         let error = super::relay_policy_from_config(&off).expect_err("off relay is refused");
         assert!(error.to_string().contains("serve.iroh.relay"), "{error}");
@@ -3511,6 +3523,7 @@ mod tests {
         let custom = ServeIrohConfig {
             relay: ServeRelayMode::Custom,
             relay_urls: vec!["https://relay.example.test:3340".into()],
+            ..ServeIrohConfig::default()
         };
         let RelayPolicy::Custom(urls) =
             super::relay_policy_from_config(&custom).expect("custom relay maps")
@@ -3523,6 +3536,7 @@ mod tests {
         let credentialed = ServeIrohConfig {
             relay: ServeRelayMode::Custom,
             relay_urls: vec!["https://user:secret@relay.example.test".into()],
+            ..ServeIrohConfig::default()
         };
         let error = super::relay_policy_from_config(&credentialed)
             .expect_err("credentials in relay URLs are refused");
@@ -3532,6 +3546,7 @@ mod tests {
         let empty_custom = ServeIrohConfig {
             relay: ServeRelayMode::Custom,
             relay_urls: Vec::new(),
+            ..ServeIrohConfig::default()
         };
         let error =
             super::relay_policy_from_config(&empty_custom).expect_err("custom relay requires URLs");
@@ -3540,6 +3555,7 @@ mod tests {
         let n0 = ServeIrohConfig {
             relay: ServeRelayMode::N0,
             relay_urls: Vec::new(),
+            ..ServeIrohConfig::default()
         };
         assert_eq!(
             super::relay_policy_from_config(&n0).expect("n0 maps"),
@@ -3549,6 +3565,7 @@ mod tests {
         let n0_with_url = ServeIrohConfig {
             relay: ServeRelayMode::N0,
             relay_urls: vec!["https://relay.example.test".into()],
+            ..ServeIrohConfig::default()
         };
         let error =
             super::relay_policy_from_config(&n0_with_url).expect_err("n0 rejects custom URLs");

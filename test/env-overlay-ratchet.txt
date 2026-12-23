@@ -515,6 +515,7 @@ serve.cors_origins
 serve.device_token_idle_days
 serve.device_token_max_days
 serve.health_bind
+serve.iroh.listen
 serve.iroh.relay
 serve.iroh.relay_urls
 serve.local_admin

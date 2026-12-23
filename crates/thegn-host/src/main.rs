@@ -3159,18 +3159,35 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             iroh_direct,
             #[cfg(feature = "iroh")]
             iroh_relay,
-        } => daemon::serve_blocking(
-            &cfg,
-            daemon::ServeOpts {
-                bind,
-                no_pair_url,
-                unsafe_allow_plaintext_non_loopback,
-                advertise_host,
-                advertise_port,
-                #[cfg(feature = "iroh")]
-                iroh_listen: daemon::IrohListen::from_flags(iroh_direct, iroh_relay),
-            },
-        ),
+        } => {
+            #[cfg(feature = "iroh")]
+            let iroh_listen = resolve_iroh_listen(
+                iroh_direct,
+                iroh_relay,
+                cfg.serve.iroh.listen,
+                channel,
+            )
+            .map_err(crate::public_refusal)?;
+            #[cfg(not(feature = "iroh"))]
+            if cfg.serve.iroh.listen != thegn_core::config_daemon::ServeIrohListen::Off {
+                return Err(crate::public_refusal(format!(
+                    "`serve.iroh.listen = \"{}\"` needs a thegn built with Iroh support; this build has none. Set it to \"off\".",
+                    cfg.serve.iroh.listen.as_str()
+                )));
+            }
+            daemon::serve_blocking(
+                &cfg,
+                daemon::ServeOpts {
+                    bind,
+                    no_pair_url,
+                    unsafe_allow_plaintext_non_loopback,
+                    advertise_host,
+                    advertise_port,
+                    #[cfg(feature = "iroh")]
+                    iroh_listen,
+                },
+            )
+        },
         Command::Session { action } => cmd::session::run(&cfg, action),
         Command::Events { action } => cmd::events::run(&cfg, action),
         Command::Views { action } => cmd::views::run(&cfg, action),
@@ -3394,11 +3411,125 @@ mod stable_refusal_tests {
             };
         assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn config_relay_without_flag_selects_relay() {
+        assert_eq!(
+            super::resolve_iroh_listen(
+                false,
+                false,
+                thegn_core::config_daemon::ServeIrohListen::Relay,
+                thegn_core::channel::Channel::Dev,
+            ),
+            Ok(crate::daemon::IrohListen::Relay)
+        );
+    }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn config_direct_without_flag_selects_direct() {
+        assert_eq!(
+            super::resolve_iroh_listen(
+                false,
+                false,
+                thegn_core::config_daemon::ServeIrohListen::Direct,
+                thegn_core::channel::Channel::Stable,
+            ),
+            Ok(crate::daemon::IrohListen::Direct)
+        );
+    }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn iroh_direct_flag_overrides_config() {
+        assert_eq!(
+            super::resolve_iroh_listen(
+                true,
+                false,
+                thegn_core::config_daemon::ServeIrohListen::Relay,
+                thegn_core::channel::Channel::Stable,
+            ),
+            Ok(crate::daemon::IrohListen::Direct)
+        );
+    }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn iroh_relay_flag_overrides_config_direct() {
+        assert_eq!(
+            super::resolve_iroh_listen(
+                false,
+                true,
+                thegn_core::config_daemon::ServeIrohListen::Direct,
+                thegn_core::channel::Channel::Dev,
+            ),
+            Ok(crate::daemon::IrohListen::Relay)
+        );
+    }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn stable_refuses_config_relay_with_the_flag_message() {
+        assert_eq!(
+            super::resolve_iroh_listen(
+                false,
+                false,
+                thegn_core::config_daemon::ServeIrohListen::Relay,
+                thegn_core::channel::Channel::Stable,
+            ),
+            Err(stable_refusal_message("serve --iroh-relay", "remote"))
+        );
+    }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn config_off_and_no_flag_is_off() {
+        assert_eq!(
+            super::resolve_iroh_listen(
+                false,
+                false,
+                thegn_core::config_daemon::ServeIrohListen::Off,
+                thegn_core::channel::Channel::Stable,
+            ),
+            Ok(crate::daemon::IrohListen::Off)
+        );
+    }
 }
 
 #[cfg(feature = "iroh")]
 fn relay_mode_allowed_in(channel: thegn_core::channel::Channel) -> bool {
     matches!(channel, thegn_core::channel::Channel::Dev)
+}
+
+/// Pick the Iroh listener for `thegn serve`: an explicit flag wins over
+/// `[serve.iroh] listen`. Relay mode is refused off the dev channel with the
+/// same message as `--iroh-relay`, whichever source asked for it.
+#[cfg(feature = "iroh")]
+fn resolve_iroh_listen(
+    direct: bool,
+    relay: bool,
+    configured: thegn_core::config_daemon::ServeIrohListen,
+    channel: thegn_core::channel::Channel,
+) -> Result<daemon::IrohListen, String> {
+    let listen = if direct || relay {
+        daemon::IrohListen::from_flags(direct, relay)
+    } else {
+        daemon::IrohListen::from(configured)
+    };
+    let verb = match listen {
+        daemon::IrohListen::Off => return Ok(listen),
+        daemon::IrohListen::Direct => "serve --iroh-direct",
+        daemon::IrohListen::Relay => "serve --iroh-relay",
+    };
+    if listen == daemon::IrohListen::Relay && !relay_mode_allowed_in(channel) {
+        return Err(stable_refusal_message(verb, "remote"));
+    }
+    let feature = thegn_core::channel::Feature::Remote;
+    if !feature.allowed_in(channel) {
+        return Err(stable_refusal_message(verb, feature.id()));
+    }
+    Ok(listen)
 }
 
 /// The interactive client is mostly I/O-bound; keep its async scheduler small
