@@ -586,9 +586,17 @@ fn resolved_host_home_with(
     host: &[(OsString, OsString)],
     account_home: Option<PathBuf>,
 ) -> Option<PathBuf> {
+    // Unix variable names are case-sensitive: a stray `home` must not stand in
+    // for `HOME`. Windows names are case-insensitive.
     let from_env = |key: &str| {
         host.iter()
-            .find(|(name, _)| name.to_string_lossy().eq_ignore_ascii_case(key))
+            .find(|(name, _)| {
+                if cfg!(unix) {
+                    name.as_os_str() == OsStr::new(key)
+                } else {
+                    name.to_string_lossy().eq_ignore_ascii_case(key)
+                }
+            })
             .map(|(_, value)| value)
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
@@ -1091,7 +1099,14 @@ where
                     | "localappdata"
                     | "comspec"
             );
-        if key_text.eq_ignore_ascii_case("RUSTUP_HOME") {
+        // rustup on Unix reads only the exact `RUSTUP_HOME`; a lowercase
+        // spelling must not suppress the default below.
+        let names_rustup_home = if cfg!(unix) {
+            key_text == "RUSTUP_HOME"
+        } else {
+            key_text.eq_ignore_ascii_case("RUSTUP_HOME")
+        };
+        if names_rustup_home {
             rustup_home_present = true;
         }
         if keep {
@@ -1402,6 +1417,24 @@ fn write_provenance(staging: &Path, record: &serde_json::Value) -> Result<()> {
 }
 
 fn promote_staging(staging: &Path, managed: &Path, bin_rel: &Path) -> Result<()> {
+    promote_staging_with_cleanup(staging, managed, bin_rel, |previous| {
+        std::fs::remove_dir_all(previous)
+    })
+}
+
+/// `promote_staging` with the removal of the swapped-out previous install
+/// injected. Once the exchange has published the new install, failing to
+/// delete the old copy is only a leftover to warn about: reporting it as an
+/// install failure would leave the live, verified install unmarked.
+fn promote_staging_with_cleanup<F>(
+    staging: &Path,
+    managed: &Path,
+    bin_rel: &Path,
+    remove_previous: F,
+) -> Result<()>
+where
+    F: FnOnce(&Path) -> std::io::Result<()>,
+{
     let expected = staging.join(bin_rel);
     std::fs::symlink_metadata(&expected).with_context(|| {
         format!(
@@ -1440,12 +1473,19 @@ fn promote_staging(staging: &Path, managed: &Path, bin_rel: &Path) -> Result<()>
                 )
                 .map_err(|error| anyhow::anyhow!("rename exchange failed: {error}"))
                 .context("atomically exchange staged and managed tool directories")?;
-                std::fs::remove_dir_all(staging)
-                    .with_context(|| format!("remove previous install at {}", staging.display()))?;
+                if let Err(error) = remove_previous(staging) {
+                    tracing::warn!(
+                        target: "thegn::provision",
+                        path = %staging.display(),
+                        %error,
+                        "could not remove previous managed-tool install"
+                    );
+                }
                 Ok(())
             }
             #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
             {
+                drop(remove_previous);
                 anyhow::bail!(
                     "atomic replacement of an existing managed install is unavailable on this platform"
                 )
@@ -2584,8 +2624,10 @@ mod tests {
         }
     }
 
+    // Absolute: tests that swap the process-wide PATH (`IsolatedState`) run
+    // in parallel, and a bare `sh` lookup can then miss.
     fn sh(script: &str) -> Command {
-        let mut c = Command::new("sh");
+        let mut c = Command::new("/bin/sh");
         c.args(["-c", script]);
         c
     }
@@ -2976,6 +3018,43 @@ mod tests {
             None,
         );
         assert!(toolchains.contains(&resolved_host_home.join(".rustup")));
+    }
+
+    #[test]
+    fn installer_env_defaults_rustup_home_despite_a_lowercase_spelling_on_unix() {
+        let env = installer_env(
+            [(OsString::from("rustup_home"), OsString::from("/srv/other"))],
+            Path::new("/private/install-home"),
+            Some(Path::new("/home/build-host-1")),
+        );
+        let rustup = env
+            .iter()
+            .find(|(key, _)| key == "RUSTUP_HOME")
+            .map(|(_, value)| PathBuf::from(value));
+        assert_eq!(
+            rustup,
+            Some(PathBuf::from("/home/build-host-1/.rustup")),
+            "{env:?}"
+        );
+    }
+
+    #[test]
+    fn resolved_host_home_matches_the_variable_name_exactly_on_unix() {
+        // Environment order is arbitrary; a lowercase `home` listed first must
+        // not be taken for `HOME`, or the wrong tree is hidden and bound.
+        let host = [
+            (OsString::from("home"), OsString::from("/srv/elsewhere")),
+            (OsString::from("HOME"), OsString::from("/home/build-host-1")),
+        ];
+        assert_eq!(
+            resolved_host_home_with(&host, None),
+            Some(PathBuf::from("/home/build-host-1"))
+        );
+        let lowercase_only = [(OsString::from("home"), OsString::from("/srv/elsewhere"))];
+        assert_eq!(
+            resolved_host_home_with(&lowercase_only, Some(PathBuf::from("/home/account"))),
+            Some(PathBuf::from("/home/account"))
+        );
     }
 
     #[test]
@@ -3602,6 +3681,38 @@ mod tests {
         }));
     }
 
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn installer_promote_succeeds_when_previous_install_cleanup_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let managed = root.path().join("tool");
+        let staging = tempfile::Builder::new()
+            .prefix(".tool.staging-")
+            .tempdir_in(root.path())
+            .unwrap();
+        std::fs::create_dir_all(managed.join("bin")).unwrap();
+        std::fs::write(managed.join("bin/old"), b"previous").unwrap();
+        std::fs::create_dir_all(staging.path().join("bin")).unwrap();
+        std::fs::write(staging.path().join("bin/x"), b"new").unwrap();
+        make_executable(&staging.path().join("bin/x")).unwrap();
+
+        // The exchange publishes the new install; only deleting the old copy
+        // fails. That must not turn a live install into a reported failure.
+        promote_staging_with_cleanup(staging.path(), &managed, Path::new("bin/x"), |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected cleanup failure",
+            ))
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(managed.join("bin/x")).unwrap(), b"new");
+        assert_eq!(
+            std::fs::read(staging.path().join("bin/old")).unwrap(),
+            b"previous",
+            "the swapped-out install is left behind for later cleanup"
+        );
+    }
+
     #[test]
     fn installer_stage_root_rejects_unexpected_entries_before_publication() {
         let staging = tempfile::tempdir().unwrap();
@@ -3817,7 +3928,7 @@ mod tests {
     fn cli_setup_output_path_captures_and_redacts_success_and_failure() {
         let canary = format!("gh{}_{}", "p", "abcdefghijklmnopqrstuvwxyz0123456789");
         for (status, expected) in [(0, "install complete"), (7, "install failed")] {
-            let mut command = Command::new("sh");
+            let mut command = Command::new("/bin/sh");
             command.args([
                 "-c",
                 "printf 'stdout diagnostic %s\\n' \"$1\"; printf 'stderr diagnostic %s\\n' \"$1\" >&2; exit \"$2\"",
