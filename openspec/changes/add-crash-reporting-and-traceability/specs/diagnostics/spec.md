@@ -54,7 +54,8 @@ name (bounded retries). A report whose body write fails MUST be removed rather
 than left truncated. Acknowledgement markers MUST be created exclusively, never
 following or truncating an existing path. Report writing MUST NOT itself panic
 or deadlock, MUST work with `THEGN_LOG` unset, and retention MUST be bounded
-(oldest reports pruned). A repeat of a site already reported by the process
+(oldest reports pruned; the process's protected first report is an exception,
+so retention 1 may leave that report plus the newest distinct report). A repeat of a site already reported by the process
 SHALL be counted in the existing report instead of writing another, unless that
 report no longer exists, and a process MUST NOT prune the first report it wrote.
 Before the hook reports or prints panic text, it MUST
@@ -90,7 +91,8 @@ reports.
 
 #### Scenario: Two panics land in the same millisecond within the retention limit
 
-- **WHEN** two threads of one process panic within the same millisecond
+- **WHEN** two threads of one process panic with distinct deduplication keys
+  within the same millisecond
 - **THEN** both crash reports are persisted under distinct names when the
   retention limit permits retaining both
 
@@ -131,7 +133,7 @@ reports.
 
 - **WHEN** more reports exist than the retention limit after a new crash
 - **THEN** the oldest reports other than the process's first are pruned and the
-  newest retained
+  newest retained; retention 1 may therefore leave two reports
 
 ### Requirement: Crash capture is always on; full logging stays opt-in
 

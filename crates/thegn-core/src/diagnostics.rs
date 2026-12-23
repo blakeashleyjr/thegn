@@ -263,6 +263,17 @@ fn panic_dedup_key(panic_line: &str) -> &str {
         .map_or(panic_line, |(_, rest)| rest)
 }
 
+fn panic_dedup_key_owned(panic_line: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let detail = panic_dedup_key(panic_line);
+    let mut parts = detail.splitn(2, ":\n");
+    let location = parts.next().unwrap_or("");
+    let payload = parts.next().unwrap_or("");
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    payload.hash(&mut hasher);
+    format!("{location}:{:016x}", hasher.finish())
+}
+
 /// Dir- and state-explicit core of [`report_panic`].
 fn report_panic_in(
     dir: &Path,
@@ -274,19 +285,20 @@ fn report_panic_in(
     let mut dedup = dedup
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let key = panic_dedup_key(panic_line);
+    let key = panic_dedup_key_owned(panic_line);
     if let Some((path, count)) = dedup.seen.get_mut(key) {
         *count += 1;
         let path = path.clone();
         match append_repeat(&path, *count) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // Deleted or pruned since: report this occurrence in full.
-                dedup.seen.remove(key);
+                dedup.seen.remove(&key);
                 if dedup.first.as_deref() == path.file_name().and_then(|n| n.to_str()) {
                     dedup.first = None;
                 }
             }
-            _ => return Some(path),
+            Ok(()) => return Some(path),
+            Err(_) => return None,
         }
     }
     let thread = std::thread::current()
@@ -309,7 +321,7 @@ fn report_panic_in(
         chrono::Utc::now(),
         dedup.first.as_deref(),
     )?;
-    dedup.seen.insert(key.to_string(), (path.clone(), 1));
+    dedup.seen.insert(key, (path.clone(), 1));
     if dedup.first.is_none() {
         dedup.first = path
             .file_name()
@@ -319,16 +331,12 @@ fn report_panic_in(
     Some(path)
 }
 
-/// Note occurrence `count` at the end of an existing report. Only powers of two
-/// are written, so an endless panic loop grows the report logarithmically; the
-/// file is opened every time, so a report that is gone is always noticed. Never
-/// creates the file.
+/// Note occurrence `count` at the end of an existing report. The file is opened
+/// every time, so a report that is gone is always noticed. Never creates it.
 fn append_repeat(path: &Path, count: u64) -> std::io::Result<()> {
-    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
-    if count.is_power_of_two() {
-        let at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ");
-        file.write_all(format!("repeat: occurrence {count} at {at}\n").as_bytes())?;
-    }
+    let mut file = crate::fsperm::open_log_append(path)?;
+    let at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ");
+    file.write_all(format!("repeat: occurrence {count} at {at}\n").as_bytes())?;
     Ok(())
 }
 
@@ -462,7 +470,8 @@ fn write_crash_report_at(
         let _ = std::fs::remove_file(&path); // best-effort: cleanup: a truncated report must not count as a real one
         return None;
     }
-    prune_reports(dir, retain.max(1), protect);
+    let created_name = path.file_name().and_then(|name| name.to_str());
+    prune_reports(dir, retain.max(1), protect.or(created_name));
     Some(path)
 }
 
@@ -1072,8 +1081,7 @@ mod tests {
         assert!(paths.iter().all(|p| p == &paths[0]), "{paths:?}");
         assert_eq!(report_names(tmp.path()).len(), 1);
         let body = std::fs::read_to_string(&paths[0]).unwrap();
-        assert!(body.contains("repeat: occurrence 16 at "), "{body}");
-        assert!(!body.contains("occurrence 3 "), "{body}");
+        assert!(body.contains("repeat: occurrence 20 at "), "{body}");
     }
 
     #[test]
@@ -1084,6 +1092,16 @@ mod tests {
         let first = report_panic_in(tmp.path(), LOOPING_PANIC, 10, &dedup).unwrap();
         assert_eq!(report_panic_in(tmp.path(), &other, 10, &dedup), Some(first));
         assert_eq!(report_names(tmp.path()).len(), 1);
+    }
+
+    #[test]
+    fn report_panic_different_payload_at_same_location_stays_distinct() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dedup = Mutex::new(PanicDedup::default());
+        let first = report_panic_in(tmp.path(), LOOPING_PANIC, 10, &dedup).unwrap();
+        let other = LOOPING_PANIC.replace("daemon db lock", "different failure");
+        let second = report_panic_in(tmp.path(), &other, 10, &dedup).unwrap();
+        assert_ne!(first, second);
     }
 
     /// THE-4162: the root cause outlives any number of later, distinct panics.

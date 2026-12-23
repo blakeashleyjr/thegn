@@ -94,7 +94,9 @@ dials it (see [[media]]).
   account (0700) and reports to your account (0600). `crash_retention` defaults
   to 10 reports. A panic that repeats at the same place in one run is counted in
   its first report rather than written again, and a run's first report is never
-  pruned by that run. `[diagnostics] crash_sink` is reserved: external forwarding
+  pruned by that run. With distinct reports, the protected first report can
+  make the directory contain one more file than `crash_retention` (two when set
+  to 1). `[diagnostics] crash_sink` is reserved: external forwarding
   is not implemented, and a non-empty value is rejected when config loads.
 - **Logs:** Tracing files are written when `THEGN_LOG` requests them or
   `[log] file = true`; the default is `file = false`. While the compositor owns
