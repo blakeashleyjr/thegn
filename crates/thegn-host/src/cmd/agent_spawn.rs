@@ -40,6 +40,9 @@ pub(crate) struct RunArgs {
     pub prompt: Option<String>,
     pub vars: Vec<String>,
     pub track: Option<String>,
+    /// `--supersede`: abandon the issue's active dispatch row (even a live
+    /// one) when tracking the new run.
+    pub supersede: bool,
     pub wait: bool,
     /// `--pull`: fetch sandbox commits back after the observed exit.
     pub pull: bool,
@@ -979,6 +982,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         prompt,
         vars,
         track,
+        supersede,
         wait,
         pull,
         keep_running,
@@ -1159,6 +1163,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             bind: true,
             adopt: false,
             track: track.as_deref(),
+            supersede,
             permissions: Vec::new(),
             widen_permissions: false,
         },
@@ -1330,6 +1335,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                         bind: true,
                         adopt: false,
                         track: None,
+                        supersede: false,
                         permissions: Vec::new(),
                         widen_permissions: false,
                     },
@@ -2510,6 +2516,7 @@ mod tests {
                 prompt: Some("task".into()),
                 vars: Vec::new(),
                 track: Some("linear:THE-3069".into()),
+                supersede: false,
                 wait: false,
                 pull: false,
                 keep_running: false,
