@@ -100,9 +100,14 @@ request SHALL start it lazily again. The sweep runs off-loop at most once a
 minute after a hydration apply. A spawn or initialize failure MUST be cached
 per key so a missing server is not
 respawned on every request, and clients MUST be shut down when the supervisor
-is dropped. The bridged stdio transport (in-sandbox / remote servers) MUST
-apply to registry entries the same as to built-ins. Requests SHALL be
-admitted FIFO per worktree root,
+is dropped. thegn MUST NOT start a local server for a worktree whose recorded
+location is ssh or provider. While LSP is enabled, such a request SHALL fail
+with `RemoteWorktree` before admission, without invoking the process starter
+or caching a negative slot, and Symbols and hover SHALL report "no language
+server for remote worktrees". When a recorded location cannot be read, the
+request SHALL fail without starting a server. Server-hosted LSP for remote
+worktrees, including the bridged stdio transport for registry entries, is
+deferred to THE-3716. Requests SHALL be admitted FIFO per worktree root,
 with at most four in flight and sixteen queued. A request beyond those limits
 SHALL fail with `Overloaded`. The supervisor SHALL cap live and starting
 server processes at 64 host-wide, 32 per worktree root, and 16 per registry
@@ -125,6 +130,13 @@ even if the initializer has not returned yet.
 - **WHEN** a registry entry's command is not found at spawn
 - **THEN** the failure is cached for that `(root, key)` and later requests
   fail fast to their fallbacks without a new spawn attempt
+
+#### Scenario: Remote worktree skips the local starter
+
+- **GIVEN** a worktree root whose recorded location is ssh or provider
+- **WHEN** a language client is requested for it
+- **THEN** the process starter is not invoked, the result is
+  `RemoteWorktree`, and no slot exists for that root
 
 #### Scenario: Retiring a start releases coalesced callers
 

@@ -382,6 +382,9 @@ pub struct PublishedDiagnostics {
 pub enum LspError {
     /// No server is configured / installed for the language.
     NotAvailable,
+    /// The worktree lives off this host (ssh or provider). Local servers are not
+    /// started for it; server-hosted LSP is THE-3716.
+    RemoteWorktree,
     /// The server process failed to spawn.
     Spawn(String),
     /// No response arrived before the deadline.
@@ -400,6 +403,7 @@ impl std::fmt::Display for LspError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             LspError::NotAvailable => write!(f, "no language server available"),
+            LspError::RemoteWorktree => write!(f, "no language server for remote worktrees"),
             LspError::Spawn(e) => write!(f, "language server spawn failed: {e}"),
             LspError::Timeout => write!(f, "language server request timed out"),
             LspError::Protocol(e) => write!(f, "language server protocol error: {e}"),

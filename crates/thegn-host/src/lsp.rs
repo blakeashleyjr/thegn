@@ -375,6 +375,15 @@ fn teardown_off_loop_with_probe(
     }
 }
 
+/// Whether `root` is an ssh or provider worktree. A language server runs
+/// repository code (build scripts, proc macros), so this uses the op-grade
+/// lookup: a state DB that exists but cannot be read refuses instead of
+/// assuming local.
+fn root_is_off_host(root: &Path) -> Result<bool, String> {
+    thegn_core::remote::GitLoc::for_worktree_op(root, "language server start")
+        .map(|loc| loc.is_remote())
+}
+
 impl LspInner {
     fn registry(&self) -> Arc<Registry> {
         match self.registry.read() {
@@ -446,55 +455,102 @@ impl LspInner {
         key: &str,
         cancel: Option<&CancelToken>,
     ) -> Result<AdmittedClient, LspError> {
-        self.admitted_with(root, key, cancel, |root, key, diagnostics, generation| {
-            let registry = self.registry();
-            let Some(spec) = registry.resolve(key) else {
-                return Err(LspError::NotAvailable);
-            };
-            // Join the shared aggregate slice, like every pane and background
-            // job. rust-analyzer alone can take gigabytes — a language server
-            // is exactly the background hog the slice exists to bound. The
-            // wrap is fail-safe: no published policy / unusable systemd-run ⇒
-            // the server spawns unwrapped, with the degraded case logged once
-            // per process. Off-loop, so the wrap's probe spawn is fine here. The
-            // recorded executable identity is re-checked right before spawn.
-            let (resolved_path, identity) = thegn_svc::lsp::resolve_server_executable(
-                &spec.command,
-                std::env::var_os("PATH").as_deref(),
-            )?;
-            let resolved = resolved_path.to_str().ok_or_else(|| {
-                LspError::Spawn("resolved language server path is not valid UTF-8".into())
-            })?;
-            let mut argv = spec.argv();
-            argv[0] = resolved.to_string();
-            let (argv, wrap) = thegn_core::sandbox_cpucap::wrap_background_argv_reporting(argv);
-            self.containment_gate(wrap)?;
-            if matches!(
-                wrap,
-                thegn_core::sandbox_cpucap::BackgroundWrap::ScopeUnusable
-                    | thegn_core::sandbox_cpucap::BackgroundWrap::NotInSlice
-            ) {
-                static WARNED: AtomicBool = AtomicBool::new(false);
-                if !WARNED.swap(true, Ordering::Relaxed) {
-                    tracing::warn!(
-                        target: "thegn::lsp",
-                        server = %key,
-                        "language servers run outside the thegn slice"
-                    );
-                }
+        self.located_client(
+            root,
+            key,
+            cancel,
+            root_is_off_host,
+            |root, key, diagnostics, generation| {
+                self.start_local_client(root, key, diagnostics, generation)
+            },
+        )
+    }
+
+    /// Whether requests for `root` are refused because the worktree lives off
+    /// this host. For a caller that fails before it would ask for a client,
+    /// such as an outline whose file is not on this host. **Blocks** (state DB
+    /// read) — call off the event loop.
+    pub(crate) fn refuses_remote_root(&self, root: &Path) -> bool {
+        self.enabled.load(Ordering::Acquire) && matches!(root_is_off_host(root), Ok(true))
+    }
+
+    /// Refuse an off-host root before admission: no permit, no slot, no
+    /// starter. The answer is not cached, because a provider bring-up records
+    /// the location after the worktree row exists.
+    fn located_client(
+        &self,
+        root: &Path,
+        key: &str,
+        cancel: Option<&CancelToken>,
+        off_host: impl FnOnce(&Path) -> Result<bool, String>,
+        start: impl FnOnce(&Path, &str, DiagnosticsSender, u64) -> Result<Arc<LspClient>, LspError>,
+    ) -> Result<AdmittedClient, LspError> {
+        // Disabled LSP is not a remote-worktree problem, and needs no DB read.
+        if !self.enabled.load(Ordering::Acquire) {
+            return Err(LspError::NotAvailable);
+        }
+        match off_host(root) {
+            Ok(true) => return Err(LspError::RemoteWorktree),
+            Ok(false) => {}
+            Err(error) => return Err(LspError::Spawn(error)),
+        }
+        self.admitted_with(root, key, cancel, start)
+    }
+
+    fn start_local_client(
+        &self,
+        root: &Path,
+        key: &str,
+        diagnostics: DiagnosticsSender,
+        generation: u64,
+    ) -> Result<Arc<LspClient>, LspError> {
+        let registry = self.registry();
+        let Some(spec) = registry.resolve(key) else {
+            return Err(LspError::NotAvailable);
+        };
+        // Join the shared aggregate slice, like every pane and background
+        // job. rust-analyzer alone can take gigabytes — a language server
+        // is exactly the background hog the slice exists to bound. The
+        // wrap is fail-safe: no published policy / unusable systemd-run ⇒
+        // the server spawns unwrapped, with the degraded case logged once
+        // per process. Off-loop, so the wrap's probe spawn is fine here. The
+        // recorded executable identity is re-checked right before spawn.
+        let (resolved_path, identity) = thegn_svc::lsp::resolve_server_executable(
+            &spec.command,
+            std::env::var_os("PATH").as_deref(),
+        )?;
+        let resolved = resolved_path.to_str().ok_or_else(|| {
+            LspError::Spawn("resolved language server path is not valid UTF-8".into())
+        })?;
+        let mut argv = spec.argv();
+        argv[0] = resolved.to_string();
+        let (argv, wrap) = thegn_core::sandbox_cpucap::wrap_background_argv_reporting(argv);
+        self.containment_gate(wrap)?;
+        if matches!(
+            wrap,
+            thegn_core::sandbox_cpucap::BackgroundWrap::ScopeUnusable
+                | thegn_core::sandbox_cpucap::BackgroundWrap::NotInSlice
+        ) {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    target: "thegn::lsp",
+                    server = %key,
+                    "language servers run outside the thegn slice"
+                );
             }
-            thegn_svc::lsp::reattest_server_executable(&resolved_path, &identity)?;
-            let client = LspClient::start_argv_with_identity(
-                &argv,
-                &spec.language_id,
-                root,
-                diagnostics,
-                key.to_string(),
-                generation,
-            )?;
-            client.initialize(root)?;
-            Ok(Arc::new(client))
-        })
+        }
+        thegn_svc::lsp::reattest_server_executable(&resolved_path, &identity)?;
+        let client = LspClient::start_argv_with_identity(
+            &argv,
+            &spec.language_id,
+            root,
+            diagnostics,
+            key.to_string(),
+            generation,
+        )?;
+        client.initialize(root)?;
+        Ok(Arc::new(client))
     }
 
     fn admitted_with(
@@ -2631,6 +2687,70 @@ mod tests {
             key.to_string(),
             generation,
         )?))
+    }
+
+    #[test]
+    fn remote_root_never_invokes_the_local_starter() {
+        let (inner, _rx) = enabled_inner();
+        let root = Path::new("/remote-root");
+        let started = AtomicBool::new(false);
+        let err = inner
+            .located_client(
+                root,
+                "rust",
+                None,
+                |_| Ok(true),
+                |root, key, diagnostics, generation| {
+                    started.store(true, Ordering::SeqCst);
+                    fake_client(root, key, diagnostics, generation)
+                },
+            )
+            .err()
+            .expect("a remote root must be refused");
+        assert_eq!(err, LspError::RemoteWorktree);
+        assert_eq!(err.to_string(), "no language server for remote worktrees");
+        assert!(!started.load(Ordering::SeqCst));
+        assert!(inner.clients.lock().unwrap().map.is_empty());
+    }
+
+    #[test]
+    fn local_root_still_starts_through_the_located_gate() {
+        let (inner, _rx) = enabled_inner();
+        let starts = std::sync::atomic::AtomicUsize::new(0);
+        let client = inner.located_client(
+            Path::new("/local-root"),
+            "rust",
+            None,
+            |_| Ok(false),
+            |root, key, diagnostics, generation| {
+                starts.fetch_add(1, Ordering::SeqCst);
+                live_fake_client(root, key, diagnostics, generation)
+            },
+        );
+        assert!(client.is_ok());
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn unreadable_placement_refuses_without_a_slot() {
+        let (inner, _rx) = enabled_inner();
+        let started = AtomicBool::new(false);
+        let err = inner
+            .located_client(
+                Path::new("/unknown-root"),
+                "rust",
+                None,
+                |_| Err("x".into()),
+                |root, key, diagnostics, generation| {
+                    started.store(true, Ordering::SeqCst);
+                    fake_client(root, key, diagnostics, generation)
+                },
+            )
+            .err()
+            .expect("an unreadable placement must be refused");
+        assert_eq!(err, LspError::Spawn("x".into()));
+        assert!(!started.load(Ordering::SeqCst));
+        assert!(inner.clients.lock().unwrap().map.is_empty());
     }
 
     fn enabled_inner() -> (Arc<LspInner>, DiagnosticsReceiver) {

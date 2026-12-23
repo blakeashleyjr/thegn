@@ -7,6 +7,10 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Remote and provider worktrees no longer start a local language server; Symbols and hover say "no language server for remote worktrees".
+
 ## [0.1.0-alpha.183] — 2026-12-19
 
 ### Fixed
