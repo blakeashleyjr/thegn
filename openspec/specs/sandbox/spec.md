@@ -1115,6 +1115,12 @@ OCI preflight and Compose startup refusals SHALL retain distinct timeout,
 output-limit, spawn, supervision, wait, and read failure classes; captured output
 exceeding its bound SHALL be reported as an output-limit refusal. A nonzero
 Compose exit SHALL retain its exit status alongside any stderr capture failure.
+Shared subprocess results SHALL distinguish actual stdout/stderr read errors
+from captures that ended without EOF because reader grace elapsed or a helper
+was deliberately detached. Cancellation SHALL remain a distinct process failure
+class through sandbox adapters. User-facing refusal diagnostics SHALL preserve
+the process failure class while redacting supported secret shapes and remaining
+within a bounded rendered length.
 Compose config inspection diagnostics SHALL retain the process failure cause; an
 inspection that cannot verify configured blocked environment keys SHALL refuse
 before `up`, while an availability failure without blocked keys MAY launch with

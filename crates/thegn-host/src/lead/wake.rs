@@ -9,40 +9,233 @@
 //!   process argv carries a Lead MCP config under the Lead control dir) gets
 //!   the envelope as one bracketed paste plus Enter;
 //! - otherwise one bounded headless turn runs under the very same bwrap plan
-//!   as a tab (`lead::launch::headless_spec`), single-flight, and its
-//!   `lead:wake/0` token is revoked once it ends, whatever the outcome.
+//!   as a tab (`lead::launch::headless_spec`), single-flight across processes
+//!   (a lease in the state database), and its own `lead:wake/<run_id>` token is
+//!   revoked once it ends, whatever the outcome.
 //!
 //! Fails closed: no `[lead]`, no bwrap, or no unix bounded runner means no
 //! turn, never a host shell.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use thegn_core::automation::{AutomationEvent, PlannedAction};
 use thegn_core::config::Config;
+use thegn_core::db::Db;
+use thegn_core::util::now_ms;
 
 /// The refusal when a headless turn is already in flight. Recorded on the
 /// run row, so a fast schedule shows its skipped ticks.
 pub(crate) const ALREADY_RUNNING: &str = "a headless Lead turn is already running";
 
-/// At most one headless Lead turn at a time (process-wide).
-static HEADLESS_RUNNING: AtomicBool = AtomicBool::new(false);
+/// The timeout of a turn whose action configures none (`timeout_secs = 0`).
+const DEFAULT_TURN_SECS: u64 = 6 * 3_600;
+/// How much longer than its turn the lease lives: killing and reaping the
+/// process group after the turn deadline. The deadline itself covers lease
+/// acquisition, launch construction and the run, so nothing else is added.
+const LEASE_GRACE_SECS: u64 = 60;
+/// How often a running turn re-checks that it still holds its lease. A wall
+/// clock that jumps forward can expire the lease while the monotonic turn
+/// deadline has not passed; the turn is cancelled within this interval.
+const LEASE_POLL: Duration = Duration::from_secs(5);
 
-/// Holds the single-flight slot; released on drop.
-struct Flight(&'static AtomicBool);
-
-impl Flight {
-    fn acquire(slot: &'static AtomicBool) -> anyhow::Result<Self> {
-        slot.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Self(slot))
-            .map_err(|_| anyhow::anyhow!(ALREADY_RUNNING))
+/// The enforced turn timeout: the lease and the bounded runner must agree on
+/// it, so 0 ("none") is resolved once, here.
+fn turn_secs(timeout_secs: u64) -> u64 {
+    if timeout_secs == 0 {
+        DEFAULT_TURN_SECS
+    } else {
+        timeout_secs
     }
 }
 
-impl Drop for Flight {
+fn lease_ttl_ms(turn_secs: u64) -> i64 {
+    i64::try_from(
+        turn_secs
+            .saturating_add(LEASE_GRACE_SECS)
+            .saturating_mul(1_000),
+    )
+    .unwrap_or(i64::MAX)
+}
+
+/// The monotonic instant the whole turn (lease acquisition, preflight and the
+/// run) must be over by.
+fn turn_deadline(start: Instant, turn_secs: u64) -> Instant {
+    start
+        .checked_add(Duration::from_secs(turn_secs))
+        .unwrap_or_else(|| start + Duration::from_secs(DEFAULT_TURN_SECS))
+}
+
+/// The seconds the bounded runner may still use, or the refusal to launch:
+/// the lease is lost or unreadable, or preflight used up the turn's deadline.
+fn launch_budget(deadline: Instant, held: anyhow::Result<bool>) -> anyhow::Result<u64> {
+    match held {
+        Ok(true) => {}
+        Ok(false) => bail!("the headless Lead turn lost its lease before it launched"),
+        Err(error) => {
+            return Err(error.context("checking the headless Lead turn lease before launch"));
+        }
+    }
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        bail!("the headless Lead turn ran out of time before it launched");
+    }
+    Ok(left.as_secs() + u64::from(left.subsec_nanos() > 0))
+}
+
+/// A caller id no other turn of any process has: the pid, the clock and a
+/// per-process counter. Never all digits, so it cannot parse as a tab index.
+fn new_caller() -> String {
+    static TURNS: AtomicU64 = AtomicU64::new(0);
+    crate::lead::mcp::wake_caller(&format!(
+        "t{:x}-{:x}-{:x}",
+        std::process::id(),
+        now_ms(),
+        TURNS.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// Holds the single-flight lease in the state database, so at most one
+/// headless Lead turn runs across the TUI, CLI and daemon. Released on drop;
+/// a crashed process's lease expires instead. Blocking database I/O: acquire
+/// and drop it off the async executor.
+///
+/// A holder that ended without confirming its token was revoked (a crash, or
+/// a failed revoke) stays recorded in the slot, so the next acquirer revokes
+/// that token first (`reap`).
+struct Flight<F: Fn() -> anyhow::Result<Db>> {
+    open: F,
+    caller: String,
+    cleaned: bool,
+}
+
+impl<F: Fn() -> anyhow::Result<Db>> Flight<F> {
+    fn acquire(
+        open: F,
+        caller: String,
+        now_ms: i64,
+        turn_secs: u64,
+        reap: &dyn Fn(&str) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Self> {
+        let db = open().context("opening the state database for the Lead turn lease")?;
+        // Only a holder whose lease expired or was released uncleaned is
+        // reaped: a live turn is never touched.
+        if let Some(ended) = db
+            .ended_lead_turn_holder(now_ms)
+            .context("looking up the previous headless Lead turn")?
+        {
+            reap(&ended).with_context(|| {
+                format!("revoking the abandoned headless Lead turn token {ended}")
+            })?;
+        }
+        let acquired = db
+            .try_acquire_lead_turn(
+                &caller,
+                i64::from(std::process::id()),
+                now_ms,
+                lease_ttl_ms(turn_secs),
+            )
+            .context("taking the headless Lead turn lease")?;
+        if !acquired {
+            bail!(ALREADY_RUNNING);
+        }
+        Ok(Self {
+            open,
+            caller,
+            cleaned: false,
+        })
+    }
+
+    /// Whether this turn still holds a live lease at `now_ms`.
+    fn still_held(&self, now_ms: i64) -> anyhow::Result<bool> {
+        (self.open)().and_then(|db| db.lead_turn_held(&self.caller, now_ms))
+    }
+
+    /// Record that the turn's token was revoked, so the release frees the
+    /// slot outright instead of leaving the cleanup to the next turn.
+    fn mark_cleaned(&mut self) {
+        self.cleaned = true;
+    }
+}
+
+impl<F: Fn() -> anyhow::Result<Db>> Drop for Flight<F> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        if let Err(error) =
+            (self.open)().and_then(|db| db.release_lead_turn(&self.caller, self.cleaned))
+        {
+            tracing::warn!(
+                target: "thegn::automation",
+                caller = %self.caller,
+                error = %format!("{error:#}"),
+                "the headless Lead turn lease was not released; it blocks new turns until it expires"
+            );
+        }
+    }
+}
+
+/// Cancels a running turn the moment its lease is gone (expired by a clock
+/// jump, or taken over), so an expired holder never runs beside its
+/// successor. Stopped and joined on drop.
+struct LeaseWatch {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LeaseWatch {
+    fn start<F>(open: F, caller: String, interval: Duration, cancel: Arc<AtomicBool>) -> Self
+    where
+        F: Fn() -> anyhow::Result<Db> + Send + 'static,
+    {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let tick = Duration::from_millis(20).min(interval);
+            let mut waited = Duration::ZERO;
+            while !flag.load(Ordering::Acquire) {
+                std::thread::sleep(tick);
+                waited += tick;
+                if waited < interval {
+                    continue;
+                }
+                waited = Duration::ZERO;
+                match open().and_then(|db| db.lead_turn_held(&caller, now_ms())) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(
+                            target: "thegn::automation",
+                            caller = %caller,
+                            "the headless Lead turn lost its lease; cancelling it"
+                        );
+                        cancel.store(true, Ordering::Release);
+                        break;
+                    }
+                    // A busy or unreadable database must not kill a healthy
+                    // turn; the turn deadline still ends it before the lease.
+                    Err(error) => tracing::warn!(
+                        target: "thegn::automation",
+                        error = %format!("{error:#}"),
+                        "could not re-check the headless Lead turn lease"
+                    ),
+                }
+            }
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for LeaseWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            tracing::warn!(target: "thegn::automation", "the Lead lease watcher panicked");
+        }
     }
 }
 
@@ -100,7 +293,7 @@ pub(crate) async fn wake_escalation(
     let notes = lead.notes_dir_resolved();
     let prompt = escalation_prompt(row, issue_id, stage, reason_token)?;
     let paused = tokio::task::spawn_blocking(|| {
-        thegn_core::db::Db::open()
+        Db::open()
             .map(|db| thegn_core::automation_control::paused_fail_closed(&db))
             // Fail closed: an unreadable pause flag reads as paused.
             .unwrap_or(true)
@@ -192,18 +385,34 @@ async fn deliver(
     if let Some(why) = crate::agent_run::headless_unsupported() {
         bail!(why);
     }
-    let flight = Flight::acquire(&HEADLESS_RUNNING)?;
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(cancel.clone());
     tokio::task::spawn_blocking(move || {
-        let _flight = flight;
+        let turn_secs = turn_secs(timeout_secs);
+        // One deadline for acquisition, preflight and the run.
+        let deadline = turn_deadline(Instant::now(), turn_secs);
+        let caller = new_caller();
+        // Declared first, so it is released last: after the token is revoked.
+        let mut flight = Flight::acquire(
+            Db::open,
+            caller.clone(),
+            now_ms(),
+            turn_secs,
+            &|ended| crate::lead::mcp::revoke_wake_token(ended).map(|_| ()),
+        )?;
+        let _watch = LeaseWatch::start(Db::open, caller.clone(), LEASE_POLL, cancel.clone());
+        let budget = || launch_budget(deadline, flight.still_held(now_ms()));
         let turn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            headless_turn(&cfg, &text, timeout_secs, &cancel)
+            headless_turn(&cfg, &text, &caller, &cancel, &budget)
         }))
         .unwrap_or_else(|_| Err(anyhow::anyhow!("the headless Lead turn panicked")));
         // Whatever happened (a refused launch may already have minted), the
-        // turn's token dies with it.
-        let revoked = crate::lead::mcp::revoke_lead_caller(crate::lead::launch::HEADLESS_CALLER);
+        // turn's token dies with it. Until that is confirmed the slot keeps
+        // this holder recorded, and the next turn finishes the cleanup.
+        let revoked = crate::lead::mcp::revoke_wake_token(&caller);
+        if revoked.is_ok() {
+            flight.mark_cleaned();
+        }
         match (turn, revoked) {
             (Ok(()), Ok(_)) => Ok(()),
             (Err(error), Ok(_)) => Err(error),
@@ -265,15 +474,19 @@ fn wake_text(
 }
 
 /// One headless turn: build the sandboxed launch, run it bounded and reaped,
-/// then drop the launch (its prompt file) after the reap.
+/// then drop the launch (its prompt file) after the reap. `budget` is asked
+/// last, right before the spawn: it refuses a turn whose lease was lost or
+/// whose deadline preflight used up, and otherwise gives the seconds left.
 fn headless_turn(
     cfg: &Config,
     text: &str,
-    timeout_secs: u64,
+    caller: &str,
     cancel: &AtomicBool,
+    budget: &dyn Fn() -> anyhow::Result<u64>,
 ) -> anyhow::Result<()> {
-    let launch = crate::lead::launch::headless_spec(cfg, text)?;
+    let launch = crate::lead::launch::headless_spec(cfg, text, caller)?;
     let mut cmd = cmd_from(&launch.spec)?;
+    let timeout_secs = budget()?;
     let result = crate::agent_run::run_command_bounded(&mut cmd, timeout_secs, cancel);
     drop(launch);
     result.map_err(|why| anyhow::anyhow!("the headless Lead turn failed: {why}"))
@@ -330,15 +543,204 @@ mod tests {
     }
 
     #[test]
-    fn single_flight_refuses_a_second_turn_until_the_first_ends() {
-        static SLOT: AtomicBool = AtomicBool::new(false);
-        let first = Flight::acquire(&SLOT).unwrap();
-        let err = Flight::acquire(&SLOT).err().expect("second refused");
+    fn single_flight_refuses_a_second_connection_until_the_first_turn_ends() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("thegn.db");
+        // A fresh connection per call, as each process has: nothing is shared
+        // in memory between the two flights.
+        let open = || Db::open_at(&path);
+        let mut first = Flight::acquire(open, new_caller(), 1_000, 900, &no_reap).unwrap();
+        let err = Flight::acquire(open, new_caller(), 2_000, 900, &no_reap)
+            .err()
+            .expect("second refused");
         assert_eq!(err.to_string(), ALREADY_RUNNING);
+        first.mark_cleaned();
         drop(first);
-        let again = Flight::acquire(&SLOT).expect("released on drop");
-        drop(again);
-        assert!(!SLOT.load(Ordering::Acquire));
+        Flight::acquire(open, new_caller(), 3_000, 900, &no_reap).expect("released on drop");
+    }
+
+    fn no_reap(_: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    #[test]
+    fn the_lease_outlives_its_turn_timeout_then_expires() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("thegn.db");
+        let open = || Db::open_at(&path);
+        // A crashed holder: its drop never runs.
+        std::mem::forget(Flight::acquire(open, new_caller(), 0, 900, &no_reap).unwrap());
+        let expiry = lease_ttl_ms(900);
+        assert!(expiry > 900_000, "never frees before the turn times out");
+        assert!(Flight::acquire(open, new_caller(), expiry - 1, 900, &no_reap).is_err());
+        assert!(Flight::acquire(open, new_caller(), expiry, 900, &no_reap).is_ok());
+    }
+
+    /// Mints a token and its file for `caller` the way a launch does.
+    fn mint_for(db: &Db, state: &std::path::Path, caller: &str, now: i64) -> String {
+        use thegn_core::control::{Scope, ScopeSet};
+        let minted = crate::lead::mcp::mint_lead_token(
+            db,
+            ScopeSet::of(&[Scope::Read]),
+            now,
+            caller,
+            0,
+        )
+        .unwrap();
+        crate::lead::mcp::control_dir_in(state)
+            .unwrap()
+            .write_owner_only_atomic(&crate::lead::mcp::mcp_file_name(caller), b"{}")
+            .unwrap();
+        minted.pairing_id
+    }
+
+    fn token_live(db: &Db, state: &std::path::Path, caller: &str, pairing: &str) -> bool {
+        use thegn_core::store::ControlStore;
+        let live = db.pairing_by_id(pairing).unwrap().unwrap().revoked_at.is_none();
+        let file = state
+            .join(crate::lead::mcp::CONTROL_DIR_REL)
+            .join(crate::lead::mcp::mcp_file_name(caller));
+        assert_eq!(live, file.exists(), "{caller}: token and file go together");
+        live
+    }
+
+    #[test]
+    fn a_crashed_turns_token_and_file_are_cleaned_by_the_next_turn() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let path = temp.path().join("thegn.db");
+        let open = || Db::open_at(&path);
+        let db = open().unwrap();
+        let reap = |ended: &str| -> anyhow::Result<()> {
+            crate::lead::mcp::revoke_launch_token_in(&db, &state, 5_000, ended).map(|_| ())
+        };
+
+        // The crashed holder minted, then never released nor revoked.
+        let crashed = new_caller();
+        let crashed_pairing = mint_for(&db, &state, &crashed, 1);
+        std::mem::forget(Flight::acquire(open, crashed.clone(), 0, 900, &no_reap).unwrap());
+        // An interactive tab's token, which no turn may touch.
+        let tab = mint_for(&db, &state, "lead:lead/1", 1);
+
+        let expiry = lease_ttl_ms(900);
+        let successor_caller = new_caller();
+        let successor = Flight::acquire(open, successor_caller.clone(), expiry, 900, &reap)
+            .expect("the expired slot is taken");
+        assert!(!token_live(&db, &state, &crashed, &crashed_pairing));
+        assert!(token_live(&db, &state, "lead:lead/1", &tab));
+        // The successor mints after taking the slot, and keeps its token.
+        let own = mint_for(&db, &state, &successor_caller, expiry);
+        assert!(token_live(&db, &state, &successor_caller, &own));
+        drop(successor);
+    }
+
+    #[test]
+    fn a_turn_whose_revoke_failed_is_cleaned_up_by_the_next_turn() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("thegn.db");
+        let open = || Db::open_at(&path);
+        let failed = new_caller();
+        // The turn ends but could not confirm its revoke: no `mark_cleaned`.
+        drop(Flight::acquire(open, failed.clone(), 1_000, 900, &no_reap).unwrap());
+        let seen = std::cell::RefCell::new(Vec::new());
+        let reap = |ended: &str| -> anyhow::Result<()> {
+            seen.borrow_mut().push(ended.to_string());
+            Ok(())
+        };
+        // The slot is free at once, and the next turn is told whom to clean.
+        let mut next = Flight::acquire(open, new_caller(), 1_001, 900, &reap).unwrap();
+        assert_eq!(*seen.borrow(), [failed]);
+        next.mark_cleaned();
+        drop(next);
+        // A confirmed release leaves nothing to clean.
+        Flight::acquire(open, new_caller(), 1_002, 900, &reap).unwrap();
+        assert_eq!(seen.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_cleanup_refuses_the_turn_and_keeps_the_holder() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("thegn.db");
+        let open = || Db::open_at(&path);
+        let failed = new_caller();
+        drop(Flight::acquire(open, failed.clone(), 1_000, 900, &no_reap).unwrap());
+        let refuse = |_: &str| -> anyhow::Result<()> { Err(anyhow::anyhow!("keychain locked")) };
+        assert!(Flight::acquire(open, new_caller(), 1_001, 900, &refuse).is_err());
+        // Still recorded, so the cleanup is retried by the following turn.
+        let db = open().unwrap();
+        assert_eq!(
+            db.ended_lead_turn_holder(1_002).unwrap().as_deref(),
+            Some(failed.as_str())
+        );
+    }
+
+    #[test]
+    fn launch_is_refused_after_slow_preflight_or_a_lost_lease() {
+        let now = Instant::now();
+        let ok = launch_budget(now + Duration::from_millis(1_500), Ok(true)).unwrap();
+        assert!((1..=2).contains(&ok), "{ok}");
+        // Preflight used the whole turn: nothing is left to run.
+        let expired = now.checked_sub(Duration::from_millis(1)).unwrap_or(now);
+        assert!(launch_budget(expired, Ok(true)).is_err());
+        // A lost or unreadable lease never launches, whatever time is left.
+        let later = now + Duration::from_secs(60);
+        let err = launch_budget(later, Ok(false)).unwrap_err();
+        assert!(err.to_string().contains("lost its lease"), "{err}");
+        assert!(launch_budget(later, Err(anyhow::anyhow!("db busy"))).is_err());
+    }
+
+    #[test]
+    fn the_deadline_is_one_instant_for_the_whole_turn() {
+        let start = Instant::now();
+        assert_eq!(turn_deadline(start, 30), start + Duration::from_secs(30));
+        // Never panics on a timeout too large for an Instant.
+        assert!(turn_deadline(start, u64::MAX) >= start);
+    }
+
+    #[test]
+    fn a_turn_is_cancelled_when_its_lease_expires_while_it_runs() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("thegn.db");
+        let open = || Db::open_at(&path);
+        let caller = new_caller();
+        // The lease is live at the real clock now, as in a running turn.
+        let mut flight = Flight::acquire(open, caller.clone(), now_ms(), 900, &no_reap).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let watch_path = path.clone();
+        let watch = LeaseWatch::start(
+            move || Db::open_at(&watch_path),
+            caller.clone(),
+            Duration::from_millis(20),
+            cancel.clone(),
+        );
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!cancel.load(Ordering::Acquire), "a held lease is left alone");
+        // The lease lapses mid-turn (a forward clock jump, or a takeover).
+        let db = open().unwrap();
+        assert!(db.release_lead_turn(&caller, false).unwrap());
+        let started = Instant::now();
+        while !cancel.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(cancel.load(Ordering::Acquire), "the turn was cancelled");
+        assert!(!flight.still_held(now_ms()).unwrap());
+        flight.mark_cleaned();
+        drop(watch);
+    }
+
+    #[test]
+    fn an_unset_timeout_still_bounds_the_lease() {
+        assert_eq!(turn_secs(0), DEFAULT_TURN_SECS);
+        assert_eq!(turn_secs(30), 30);
+        assert_eq!(lease_ttl_ms(u64::MAX), i64::MAX);
+    }
+
+    #[test]
+    fn every_turn_gets_its_own_caller() {
+        let (a, b) = (new_caller(), new_caller());
+        assert_ne!(a, b);
+        assert!(a.starts_with("lead:wake/t"), "{a}");
     }
 
     #[test]
@@ -353,7 +755,7 @@ mod tests {
         let spec = crate::agent::LaunchSpec {
             argv: vec!["bwrap".into(), "--".into(), "true".into()],
             cwd: Some(std::path::PathBuf::from("/notes")),
-            env: vec![("THEGN_CALLER".into(), "lead:wake/0".into())],
+            env: vec![("THEGN_CALLER".into(), "lead:wake/t1".into())],
             secret_env_file: None,
             backend: "bwrap".into(),
             warnings: Vec::new(),
@@ -368,7 +770,7 @@ mod tests {
         let envs: Vec<_> = cmd.get_envs().collect();
         assert!(
             envs.iter()
-                .any(|(k, v)| *k == "THEGN_CALLER" && *v == Some("lead:wake/0".as_ref()))
+                .any(|(k, v)| *k == "THEGN_CALLER" && *v == Some("lead:wake/t1".as_ref()))
         );
         for var in thegn_core::util::GIT_ENV_VARS {
             assert!(

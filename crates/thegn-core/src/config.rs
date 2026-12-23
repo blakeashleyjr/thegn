@@ -1970,7 +1970,7 @@ impl Default for MediaConfig {
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct UsageConfig {
-    /// Master switch. Off by default; set to `true` to opt into usage tracking.
+    /// Master switch. On by default; set to `false` to turn off usage tracking.
     /// `false` ⇒ no badge, no panel section, no gathering, and the
     /// `open-usage` overlay reports the feature off.
     pub enabled: bool,
@@ -2045,7 +2045,7 @@ pub struct UsageConfig {
 impl Default for UsageConfig {
     fn default() -> Self {
         UsageConfig {
-            enabled: false,
+            enabled: true,
             allow_network: false,
             hidden: Vec::new(),
             statusbar: true,
@@ -4023,10 +4023,6 @@ pub use crate::config_loc::LocConfig;
 pub use crate::config_pipeline::{OnBlocked, Pipeline, PipelineStage};
 pub use crate::config_presets::{Preset, PresetCommand, PresetMode};
 pub use crate::config_push::{PushConfig, PushInboxConfig, PushKind};
-pub use crate::config_workflow::{
-    Condition, Next, Step, Transition, Workflow, WorkflowConfig, WorkflowSelection,
-    WorkflowStepKind, Workflows,
-};
 
 pub use crate::config_calendar::{
     CalendarAccount, CalendarConfig, CalendarProviderKind, TimeFormat, WeekStart, WorldClock,
@@ -6042,17 +6038,13 @@ pub struct Config {
     /// `[jobs]` — the explicitly selected build/test runner (`thegn job run`):
     /// an `[env.<name>]` whose provider is `sprites` or `vercel`.
     pub jobs: JobsConfig,
-    /// `[pipeline]` — the declarative `[[pipeline.stages]]` org chart a
+    /// `[pipeline]` — the configured declarative `[[pipeline.stages]]` chart a
     /// supervising agent reads (`thegn config get pipeline --json`) to run a
     /// multi-stage pipeline. **Structure, not judgment**: thegn validates and
-    /// displays it and never advances a stage itself. Empty by default; its
-    /// workflow projection uses the shipped minimal chart when no stages exist.
+    /// displays it and never advances a stage itself. Empty by default, with no
+    /// stages configured.
     /// See [`crate::config_pipeline`].
     pub pipeline: Pipeline,
-    /// `[workflow]` selection policy and named `[workflows.<name>]` charts.
-    pub workflow: WorkflowConfig,
-    #[serde(serialize_with = "crate::config_workflow::serialize_user_workflows")]
-    pub workflows: Workflows,
     /// `[skills]` — embedded and configured agent recipes seeded into native
     /// per-project harness layouts. Discovery and path access are host-owned.
     pub skills: SkillsConfig,
@@ -6073,8 +6065,9 @@ pub struct Config {
     /// `[voice]` — opt-in experimental command, embedded, or HTTP dictation. No audio
     /// worker or child process exists while this is disabled.
     pub voice: VoiceConfig,
-    /// `[usage]` — the AI-account usage tracker overlay (`open-usage`). Opt-in,
-    /// additive; the shell never depends on it. See [`UsageConfig`].
+    /// `[usage]` — the AI-account usage tracker overlay (`open-usage`). Local
+    /// gathering and the statusbar gauge are on by default; live fetches need
+    /// separate consent. See [`UsageConfig`].
     pub usage: UsageConfig,
     /// `[model_proxy]` — the opt-in local model proxy (tier routing, failover,
     /// cost accounting). Disabled by default; nothing runs unless enabled. NOT
@@ -6290,14 +6283,6 @@ impl Default for Config {
             autopilot: AutopilotConfig::default(),
             jobs: JobsConfig::default(),
             pipeline: Pipeline::default(),
-            workflow: WorkflowConfig {
-                default: Some("pipeline".to_string()),
-                ..WorkflowConfig::default()
-            },
-            workflows: std::collections::BTreeMap::from([(
-                "pipeline".to_string(),
-                crate::config_workflow::default_pipeline_workflow(),
-            )]),
             skills: SkillsConfig::default(),
             replay: ReplayConfig::default(),
             recording: RecordingConfig::default(),
@@ -7085,10 +7070,6 @@ pub(crate) fn apply_json_overlay(
     cfg: &mut Config,
     overlay: serde_json::Value,
 ) -> Result<(), String> {
-    let explicitly_overlays_pipeline_chart = overlay
-        .get("workflows")
-        .and_then(serde_json::Value::as_object)
-        .is_some_and(|workflows| workflows.contains_key("pipeline"));
     let explicit_model_credentials: Vec<String> = cfg
         .env
         .iter()
@@ -7103,9 +7084,6 @@ pub(crate) fn apply_json_overlay(
     let explicit = overlay.clone();
     deep_merge_json(&mut base, overlay);
     *cfg = serde_json::from_value(base).map_err(|e| e.to_string())?;
-    if !explicitly_overlays_pipeline_chart {
-        crate::config_workflow::install_pipeline_workflow(cfg);
-    }
     for name in explicit_model_credentials {
         if let Some(env) = cfg.env.get_mut(&name) {
             env.provider.mark_model_credentials_explicit();
@@ -7233,7 +7211,15 @@ impl Config {
             if let Ok(raw) = toml::from_str::<toml::Value>(&normalized.body) {
                 for key in crate::config_validate::LEGACY_KEYS {
                     if raw.get(key).is_some() {
-                        config_warn(&format!("[{key}] is no longer supported and is ignored"));
+                        // THE-4024: a static fact about the file, not worth a
+                        // line on every CLI invocation. `thegn config doctor`
+                        // lists it per file until the section is removed;
+                        // `THEGN_LOG=debug` shows it here.
+                        tracing::debug!(
+                            target: "thegn::config",
+                            "[{key}] is no longer supported and is ignored \
+                             (`thegn config doctor` lists it)"
+                        );
                     }
                 }
             }
@@ -7488,9 +7474,8 @@ impl Config {
             }
         }
 
-        let mut new_cfg: Config =
+        let new_cfg: Config =
             serde_json::from_value(tree).map_err(|e| format!("Type error on {}: {}", key, e))?;
-        crate::config_workflow::preserve_internal_pipeline(cfg, &mut new_cfg, &key);
         // Reject a typo'd LEAF key: serde silently drops an unknown struct field,
         // so the override would vanish without a word. Re-serialize and confirm
         // the path survived the round-trip. A known leaf (including an optional
@@ -7560,7 +7545,6 @@ impl Config {
     }
 
     fn post_process_inner(&mut self, emit_runtime_effects: bool, paths: &PathExpansionContext) {
-        crate::config_workflow::install_pipeline_workflow(self);
         if emit_runtime_effects {
             crate::config_drawer::warn_policy_issues(self);
         }
@@ -7681,7 +7665,6 @@ impl Config {
                 },
             ];
         }
-        crate::config_workflow::install_pipeline_workflow(self);
 
         if emit_runtime_effects {
             for diagnostic in crate::custom_cmd::validate_commands(&self.git_commands) {
@@ -9061,13 +9044,18 @@ mod usage_default_tests {
     use super::*;
 
     #[test]
-    fn usage_is_opt_in_by_default_on_stable() {
+    fn usage_is_on_by_default_on_stable_and_can_be_disabled() {
         let cfg = UsageConfig::default();
-        assert!(!cfg.enabled, "fresh stable config does not gather usage");
+        assert!(cfg.enabled, "fresh stable config gathers local usage");
         assert!(
             !cfg.allow_network,
             "no credentialed fetch until the user opts in"
         );
+        let omitted: Config = toml::from_str("profile = \"default\"\n")
+            .expect("config without a usage table parses");
+        assert!(omitted.usage.enabled);
+        assert!(omitted.usage.statusbar);
+        assert!(!omitted.usage.allow_network);
         let mut stable = Config {
             usage: cfg,
             ..Config::default()
@@ -9077,7 +9065,7 @@ mod usage_default_tests {
                 .clamp_to_channel(crate::channel::Channel::Stable)
                 .is_empty()
         );
-        assert!(!stable.usage.enabled);
+        assert!(stable.usage.enabled);
 
         let mut shipped: Config =
             toml::from_str(include_str!("../../../config/config.toml.example"))
@@ -9087,7 +9075,11 @@ mod usage_default_tests {
             clamp_notes.iter().all(|feature| feature.id() != "usage"),
             "usage is not a channel-gated feature"
         );
-        assert!(!shipped.usage.enabled, "fresh installs keep usage disabled");
+        assert!(shipped.usage.enabled, "fresh installs gather local usage");
+
+        let opted_out: Config = toml::from_str("[usage]\nenabled = false\n")
+            .expect("usage opt-out parses");
+        assert!(!opted_out.usage.enabled, "explicit opt-out disables usage");
     }
 
     #[test]
