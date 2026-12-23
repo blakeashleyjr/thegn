@@ -20770,10 +20770,7 @@ async fn event_loop<T: Terminal>(
                             // rule 2): focus the pane — the same two lines the
                             // content-click path uses — and clear the hint.
                             focus.zone = crate::focus::Zone::Center;
-                            if let Some(tab) = session.active_tab_mut() {
-                                let op = crate::session::SessionOp::FocusPane { pane: dragged };
-                                let _ = tab.apply_op(&op);
-                            }
+                            crate::session_handle::SessionHandle::focus_pane(&mut session, dragged);
                             model.status.clear();
                         } else {
                             let committed = match target {
@@ -32931,7 +32928,8 @@ async fn event_loop<T: Terminal>(
                                 }
                             }
                             Action::MovePaneToPrevTab | Action::MovePaneToNextTab => {
-                                if session.move_pane_to_adjacent_tab(
+                                if SessionHandle::move_pane_to_adjacent_tab(
+                                    &mut session,
                                     focused,
                                     action == Action::MovePaneToNextTab,
                                 ) {
@@ -33544,7 +33542,7 @@ async fn event_loop<T: Terminal>(
                                 // shared with the new tab if we don't override it.
                                 tab_lift = None;
                                 crate::chrome::clear_tab_drag_hint(&mut model.status);
-                                let _ = session.add_tab();
+                                SessionHandle::add_tab(&mut session);
                                 // D4: a fresh reserved leaf (never pane-0) overrides
                                 // the Tab::new Leaf(0) placeholder; the active-tab
                                 // materialize opens the shell off-thread (no on-loop
@@ -34036,14 +34034,9 @@ async fn event_loop<T: Terminal>(
                                     .active_group()
                                     .map(|g| g.name.clone())
                                     .unwrap_or_default();
-                                let removed = session
-                                    .active_tab_mut()
-                                    .map(|t| t.center.remove(focused))
-                                    .unwrap_or(false);
+                                // Detaches the leaf; the pin keeps the process.
+                                let removed = SessionHandle::close_pane(&mut session, focused);
                                 if removed {
-                                    if let Some(tab) = session.active_tab_mut() {
-                                        tab.after_pane_closed(focused);
-                                    }
                                     let name = format!("promoted-{focused}");
                                     supervisor.promote(
                                         &name,
