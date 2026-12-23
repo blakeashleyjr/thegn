@@ -20,8 +20,8 @@ fn git(repo: &Path, args: &[&str]) -> String {
 
 /// A repository with `main`, plus a linked worktree on `feat` one commit
 /// ahead, registered and enqueued for `main`.
-fn queued_repo() -> (crate::testenv::IsolatedState, PathBuf, PathBuf) {
-    let state = crate::testenv::IsolatedState::new();
+fn queued_repo() -> (crate::daemon::support::IsolatedState, PathBuf, PathBuf) {
+    let state = crate::daemon::support::IsolatedState::new();
     let repo = state.root().join("repo");
     let feature = state.root().join("feature");
     std::fs::create_dir_all(&repo).unwrap();

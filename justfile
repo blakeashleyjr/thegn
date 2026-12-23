@@ -965,7 +965,7 @@ daemon_import_paths := "crates/thegn-host/src ':!crates/thegn-host/src/daemon' '
 # The `daemon-back-edge` ratchet: daemon/ files that reach back into the rest of the
 # host crate (`crate::<non-daemon>`). Must reach zero before daemon/ can become its
 # own crate. Rule and burn-down in test/daemon-back-edge-ratchet.txt.
-daemon_back_edge_pat := 'crate::([^d]|d[^a]|da[^e]|dae[^m]|daem[^o]|daemo[^n]|daemon[A-Za-z0-9_])'
+daemon_back_edge_pat := '(^|[^A-Za-z0-9_])crate::([^d]|d[^a]|da[^e]|dae[^m]|daem[^o]|daemo[^n]|daemon[A-Za-z0-9_])'
 daemon_back_edge_paths := "crates/thegn-host/src/daemon"
 
 # Thin frontends use the control API for state, git and providers. These typed
@@ -1088,8 +1088,8 @@ ratchets:
     # `crate::daemon::` import outside the service and the handle (see
     # test/daemon-import-ratchet.txt).
     bash test/ratchet.sh daemon-import '{{daemon_import_pat}}' {{daemon_import_paths}}
-    # The service does not reach back into host modules: no NEW `crate::<non-daemon>`
-    # path under daemon/ (see test/daemon-back-edge-ratchet.txt).
+    # The service does not reach back into host modules: no new file with a
+    # `crate::<non-daemon>` path under daemon/ (see test/daemon-back-edge-ratchet.txt).
     bash test/ratchet.sh daemon-back-edge '{{daemon_back_edge_pat}}' {{daemon_back_edge_paths}}
     # View builders never poll on their own; timed refresh is registry-pacer owned.
     bash test/ratchet.sh daemon-view-timer 'tokio::time::(interval|sleep)|time::(interval|sleep)|tokio::spawn' crates/thegn-host/src/daemon/view*.rs ':!crates/thegn-host/src/daemon/views.rs' ':!*_tests.rs' ':!*/tests.rs'

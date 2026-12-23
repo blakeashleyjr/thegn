@@ -418,7 +418,7 @@ async fn an_idle_subscribed_daemon_makes_zero_git_calls() {
     use thegn_core::store::WorkspaceStore as _;
     use thegn_core::view::PanelSection;
 
-    let state = crate::testenv::IsolatedState::new();
+    let state = crate::daemon::support::IsolatedState::new();
     let recording = Arc::new(RecordingGit {
         inner: thegn_svc::git::backend_for(Default::default()),
         calls: std::sync::Mutex::new(Vec::new()),

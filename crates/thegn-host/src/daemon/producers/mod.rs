@@ -676,7 +676,7 @@ mod tests {
 
     #[test]
     fn the_uninstalled_owner_arms_nothing() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         rearm();
         assert!(!armed_any());
         assert!(status().iter().all(|(_, armed)| !armed));
@@ -720,7 +720,7 @@ mod tests {
 
     #[test]
     fn status_reply_lists_every_kind_the_leases_and_inbox_accounts() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         rearm_debounced();
         assert_eq!(
             LAST_DEBOUNCED_REARM_MS.load(Ordering::SeqCst),
@@ -803,7 +803,7 @@ mod tests {
 
     #[test]
     fn take_over_needs_a_dead_or_implausible_holder() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let db = thegn_core::db::Db::open().unwrap();
         let now = now_ms();
         let me = 100;
@@ -836,7 +836,7 @@ mod tests {
 
     #[test]
     fn the_inbox_arms_only_with_an_enabled_implemented_account() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let mut cfg = Config::default();
         cfg.daemon.enabled = true;
         cfg.daemon.headless_producers = true;
@@ -876,7 +876,7 @@ mod tests {
 
     #[test]
     fn nothing_is_wanted_with_headless_producers_off() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let mut cfg = Config::default();
         cfg.pr_queue.enabled = true;
         cfg.daemon.enabled = true;
@@ -889,7 +889,7 @@ mod tests {
     /// that producer on `[pr_queue] enabled` alone; nothing else rides along.
     #[test]
     fn a_serving_daemon_drives_the_pr_queue_without_the_opt_in() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let mut cfg = Config::default();
         cfg.daemon.enabled = true;
         cfg.inbox.enabled = true;
@@ -921,7 +921,7 @@ mod tests {
 
     #[test]
     fn a_second_holder_skips_the_tick() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let cfg = Arc::new(Config::default());
         // A live process that is not us (our parent: the test runner), so the
         // lease is credible and is not taken over.
@@ -973,7 +973,7 @@ mod tests {
 
     #[test]
     fn a_superseded_task_neither_acquires_nor_ticks() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let cfg = Arc::new(Config::default());
         let pid = i64::from(std::process::id());
         let result = pass(
@@ -991,7 +991,7 @@ mod tests {
 
     #[test]
     fn a_paused_runtime_renews_but_does_not_tick() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let cfg = Arc::new(Config::default());
         let pid = i64::from(std::process::id());
         let db = thegn_core::db::Db::open().unwrap();
@@ -1010,7 +1010,7 @@ mod tests {
 
     #[test]
     fn shutdown_during_a_tick_prevents_its_final_lease_renewal() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let cfg = Arc::new(Config::default());
         let pid = i64::from(std::process::id());
         let stop = CancellationToken::new();
@@ -1063,7 +1063,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_disarmed_task_releases_its_lease_but_not_a_successors() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let pid = i64::from(std::process::id());
         let db = thegn_core::db::Db::open().unwrap();
         let acquire = || {

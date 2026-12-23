@@ -1599,7 +1599,7 @@ mod tests {
 
     #[tokio::test]
     async fn scheduled_fresh_daemon_open_refuses_lock_on_an_absent_worktree() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let worktree = tempfile::tempdir().unwrap();
         let root = worktree.path().to_path_buf();
         let source = std::sync::Arc::new(LazyDaemonSource {

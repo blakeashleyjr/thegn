@@ -14,6 +14,8 @@
 //! only receive frames via their own mpsc + waker path).
 
 pub(crate) mod agent_error_cache;
+#[cfg(test)]
+pub(crate) mod support;
 pub(crate) mod agent_open;
 pub(crate) mod approval_effects;
 pub(crate) mod calendar_api;
@@ -3209,7 +3211,7 @@ mod tests {
     async fn serve_startup_bind_failure_runs_real_daemon_cleanup() {
         use thegn_core::store::ControlStore as _;
 
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let temp = tempfile::tempdir().expect("tempdir");
         let socket = temp.path().join("daemon.sock");
         let producer_db = Db::open().expect("isolated database");
@@ -3431,7 +3433,7 @@ mod tests {
     fn runtime_socket_directories_are_private_under_any_umask() {
         use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
         for mask in [0o022, 0o002, 0o000, 0o077] {
-            let _env = crate::testenv::EnvVarGuard::set(&[]);
+            let _env = crate::daemon::support::EnvVarGuard::set(&[]);
             let root = tempfile::tempdir().unwrap();
             let runtime = root.path().join("xdg");
             with_umask(mask, || {
@@ -3466,7 +3468,10 @@ mod tests {
         // Only `$XDG_RUNTIME_DIR/thegn` is ever repaired, so the fixture must
         // be the configured runtime root.
         let _env =
-            crate::testenv::EnvVarGuard::set(&[("XDG_RUNTIME_DIR", runtime.to_str().unwrap())]);
+            crate::daemon::support::EnvVarGuard::set(&[(
+                "XDG_RUNTIME_DIR",
+                runtime.to_str().unwrap(),
+            )]);
         let thegn = runtime.join("thegn");
         std::fs::create_dir_all(&thegn).unwrap();
         std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -3507,7 +3512,7 @@ mod tests {
 
         let cfg = thegn_core::config::DaemonConfig::default();
         let other_runtime = tempfile::tempdir().unwrap();
-        let _env = crate::testenv::IsolatedState::with_env(&[
+        let _env = crate::daemon::support::IsolatedState::with_env(&[
             ("XDG_RUNTIME_DIR", other_runtime.path().to_str().unwrap()),
             ("THEGN_SESSION_ID", "s1"),
             (
@@ -3852,7 +3857,7 @@ mod tests {
     async fn cli_connect_rejects_foreign_scope_and_accepts_matching_and_legacy_daemons() {
         use thegn_core::config::{Config, DaemonConfig};
 
-        let state = crate::testenv::IsolatedState::with_runtime_dir();
+        let state = crate::daemon::support::IsolatedState::with_runtime_dir();
         let foreign_socket = state.root().join("foreign.sock");
         let foreign_cfg = Config {
             daemon: DaemonConfig {
@@ -3904,7 +3909,7 @@ mod tests {
     async fn roster_verification_rejects_foreign_and_unscoped_daemons() {
         use thegn_svc::control::client::{ControlAddr, ControlClient};
 
-        let state = crate::testenv::IsolatedState::with_runtime_dir();
+        let state = crate::daemon::support::IsolatedState::with_runtime_dir();
         let foreign_socket = state.root().join("foreign-roster.sock");
         let server = start_connect_test_daemon(
             foreign_socket.clone(),

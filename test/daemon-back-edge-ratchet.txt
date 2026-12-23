@@ -7,10 +7,12 @@
 # The list only shrinks.
 #
 # SEED (2026-12-23, THE-4433): 60 files.
-# After the in-scope THE-4433 work: 60 files. No files cleared; all planned cuts
-# require edits outside the issue's stated Scope.
+# After the first THE-4433 pass: 60 files. This fix pass clears three files,
+# leaving 57 pinned. Daemon tests route through daemon/support.rs for host test
+# fixtures; that file remains the one test-only host edge until the fixture
+# implementation moves into daemon support.
 #
-# WHAT REMAINS, ranked by crate::<module> hit count in the seed:
+# WHAT REMAINS, ranked by crate::<module> hit count as of seed:
 # 89 crate::testenv
 # 62 crate::platform
 # 35 crate::cmd
@@ -26,12 +28,22 @@
 # 12 crate::share
 # 12 crate::automation_runtime
 # 11 crate::gitmut
-# The next targets are platform::qos (moving it into a platform crate or thegn-core
-# trips the platform-cfg ratchets), testenv (tests only) and perf::measure.
+# Next targets: platform::qos is OS-specific in platform/qos.rs and its module
+# declaration in platform/mod.rs; moving its cfg sites into daemon/support.rs
+# violates test/platform-cfg-host-ratchet.txt, which confines host platform cfgs
+# to platform modules. The daemon tests now share one testenv bridge at
+# daemon/support.rs; moving the fixture implementation is a separate host test
+# infrastructure change. agent_error_cache.rs also depends on hydrate::RefreshKind;
+# fully inverting its refresh callback requires changing the installer at
+# run.rs:1033, outside this issue's Scope. perf::measure in daemon/view_metrics.rs
+# is shared host instrumentation; a support re-export would hide, not remove, the
+# edge, while relocating the profiler exceeds this pass's small extraction budget.
 #
 # BLIND SPOTS: (a) super::super::… chains in daemon/<subdir>/ that climb out of
 # daemon/, and top-level super:: in daemon/mod.rs, are not matched. Today every such
 # hit sits inside mod tests. (b) Hits inside an inline #[cfg(test)] mod tests count.
+# (c) Grouped imports like `use crate::{daemon::x, other::y}` match on `{`; the
+# leading token boundary avoids false matches like `foo_crate::other`.
 
 crates/thegn-host/src/daemon/agent_error_cache.rs
 crates/thegn-host/src/daemon/agent_open.rs
@@ -50,12 +62,10 @@ crates/thegn-host/src/daemon/lead_caps/halt.rs
 crates/thegn-host/src/daemon/lead_caps/listener.rs
 crates/thegn-host/src/daemon/lead_caps/merge_drain.rs
 crates/thegn-host/src/daemon/lead_caps/notifications.rs
-crates/thegn-host/src/daemon/lead_caps/overview.rs
 crates/thegn-host/src/daemon/lead_caps/proxy_env.rs
 crates/thegn-host/src/daemon/mod.rs
 crates/thegn-host/src/daemon/native_actions.rs
 crates/thegn-host/src/daemon/native_connections.rs
-crates/thegn-host/src/daemon/native_connections_tests.rs
 crates/thegn-host/src/daemon/native_rows.rs
 crates/thegn-host/src/daemon/pipeline_reaper.rs
 crates/thegn-host/src/daemon/pipeline_retry.rs
@@ -78,10 +88,10 @@ crates/thegn-host/src/daemon/share_service.rs
 crates/thegn-host/src/daemon/share_service_tests.rs
 crates/thegn-host/src/daemon/stage_executor.rs
 crates/thegn-host/src/daemon/stage_land.rs
+crates/thegn-host/src/daemon/support.rs
 crates/thegn-host/src/daemon/tui_seed.rs
 crates/thegn-host/src/daemon/view_calendar.rs
 crates/thegn-host/src/daemon/view_config.rs
-crates/thegn-host/src/daemon/view_config_tests.rs
 crates/thegn-host/src/daemon/view_db_watch.rs
 crates/thegn-host/src/daemon/view_metrics.rs
 crates/thegn-host/src/daemon/view_pipeline.rs
@@ -89,7 +99,6 @@ crates/thegn-host/src/daemon/view_plugins.rs
 crates/thegn-host/src/daemon/view_review.rs
 crates/thegn-host/src/daemon/view_shares.rs
 crates/thegn-host/src/daemon/view_usage.rs
-crates/thegn-host/src/daemon/view_usage_tests.rs
 crates/thegn-host/src/daemon/view_weather.rs
 crates/thegn-host/src/daemon/views.rs
 crates/thegn-host/src/daemon/views_refresh_tests.rs

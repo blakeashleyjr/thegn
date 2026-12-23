@@ -1853,14 +1853,14 @@ mod tests {
 
     /// A committed repository with one registered feature worktree.
     struct Rig {
-        _state: crate::testenv::IsolatedState,
+        _state: crate::daemon::support::IsolatedState,
         _dir: tempfile::TempDir,
         repo: PathBuf,
         svc: DaemonService,
     }
 
     async fn rig() -> Rig {
-        let state = crate::testenv::IsolatedState::new();
+        let state = crate::daemon::support::IsolatedState::new();
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().canonicalize().unwrap().join("app");
         std::fs::create_dir_all(&repo).unwrap();
