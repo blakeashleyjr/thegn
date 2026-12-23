@@ -2266,17 +2266,22 @@ mod tests {
     #[test]
     fn resolve_order_reorders_hides_and_survives_junk() {
         let mut cfg = thegn_core::config::Config::default();
-        // The gated default omits disabled PrQueue and Usage, while Media is
-        // enabled in the default config and remains in the built-in order.
+        // The gated default omits disabled PrQueue, while Usage and Media are
+        // enabled in the default config and remain in the built-in order.
         let expected: Vec<_> = SECTION_ORDER
             .iter()
             .copied()
-            .filter(|section| !matches!(section, Section::PrQueue | Section::Usage))
+            .filter(|section| *section != Section::PrQueue)
             .collect();
         assert_eq!(
             resolve_order_in(&cfg, thegn_core::channel::Channel::Dev),
             expected
         );
+        cfg.usage.enabled = false;
+        assert!(
+            !resolve_order_in(&cfg, thegn_core::channel::Channel::Dev).contains(&Section::Usage)
+        );
+        cfg.usage.enabled = true;
         // A custom list reorders; omitted sections are hidden; unknown keys
         // and duplicates are ignored. Old "prs" alias still resolves.
         cfg.panel.sections = vec!["prs".into(), "nope".into(), "changes".into(), "prs".into()];

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Defines the opt-in usage gauge and its credential and network boundaries.
+Defines the usage gauge and its credential and network boundaries.
 
 ## Requirements
 
@@ -48,19 +48,34 @@ label from the selected account.
   `[usage] statusbar_window = "worst"`
 - **THEN** the gauge shows the pinned account's 100% window
 
-### Requirement: Usage tracking is opt-in
+### Requirement: Usage tracking is enabled by default
 
-`[usage] enabled` SHALL default to `false`, including in the stable channel.
-When disabled, usage gathering and token rollups SHALL return without scanning
-credential homes, reading credential files, making provider requests, or
-scanning transcripts. An explicit `[usage] enabled = true` opts into local
-usage gathering.
+`[usage] enabled` SHALL default to `true`, including in the stable channel.
+With live fetch disabled by default, fresh configurations SHALL gather only
+local usage data. When `[usage] enabled = false`, usage gathering and token
+rollups SHALL return without scanning credential homes, reading credential
+files, making provider requests, or scanning transcripts.
+When `[usage] allow_network = false`, the Usage overlay SHALL show one inline
+hint naming the `n` shortcut and `[usage] allow_network`, independently of
+whether visible live-provider account rows are available. Hidden accounts SHALL
+not affect whether the hint is shown, and the hint SHALL NOT repeat as a toast.
 
-#### Scenario: Fresh stable configuration leaves usage idle
+#### Scenario: Fresh stable configuration gathers local usage
 
 - **WHEN** a fresh configuration runs in the stable channel
-- **THEN** usage gathering is disabled and makes no provider request or
-  credential-file read
+- **THEN** the usage gauge and overlay are available with local-only data
+
+#### Scenario: Live fetch hint is independent of available account rows
+
+- **WHEN** live consent is off and the Usage overlay is visible
+- **THEN** one inline hint names `n` and `[usage] allow_network`
+- **AND** the hint does not repeat as a toast
+
+#### Scenario: Explicit opt-out leaves usage idle
+
+- **WHEN** `[usage] enabled = false`
+- **THEN** usage gathering makes no provider request, credential-file read, or
+  transcript scan
 
 ### Requirement: Provider sources use documented local interfaces
 

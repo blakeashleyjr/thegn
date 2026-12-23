@@ -2798,6 +2798,13 @@
       "changes": [
         "remote-tui-system-tab"
       ]
+    },
+    {
+      "issue": "THE-4023",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "usage-tracking-opt-in-default"
+      ]
     }
   ]
 }

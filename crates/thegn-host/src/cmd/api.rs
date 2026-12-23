@@ -1,7 +1,7 @@
 //! `thegn api` — the capability catalog as a generic client.
 //!
 //! - `list` — every catalog row: id, required scope, surfaces, summary. What
-//!   you see is what every door (HTTP, gRPC, CLI, MCP, plugin `host.call`)
+//!   you see is what every door (HTTP, CLI, MCP, plugin `host.call`)
 //!   projects, because they all read `thegn_core::capability::CATALOG`.
 //! - `schema` — the committed control wire schema (`docs/api/control-v1.json`,
 //!   pinned by `thegn-svc`'s snapshot test): types + `(cap, method, path)`
@@ -28,7 +28,7 @@ use thegn_svc::control::routes::api_call_for;
 /// The machine-readable coverage document is a local diagnostic contract,
 /// separate from the control wire schema. Increment it when its JSON shape
 /// changes incompatibly; additive keys do not bump it.
-pub(crate) const COVERAGE_SCHEMA_VERSION: u32 = 1;
+pub(crate) const COVERAGE_SCHEMA_VERSION: u32 = 2;
 
 /// The committed wire schema — embedded so `schema` needs no checkout.
 const CONTROL_SCHEMA: &str = include_str!("../../../../docs/api/control-v1.json");
@@ -96,7 +96,6 @@ pub(crate) fn surface_ledgers() -> Vec<thegn_core::capability::SurfaceLedger> {
             Surface::Http,
             &thegn_svc::control::routes::implemented_caps(),
         ),
-        ledger(Surface::Grpc, thegn_svc::control::grpc::GRPC_CAPS),
         ledger(Surface::Cli, &super::session::cli_control_caps()),
         ledger(Surface::Mcp, thegn_core::mcp::state::MCP_STATE_CAPS),
         ledger(Surface::Plugin, &plugin_impl),

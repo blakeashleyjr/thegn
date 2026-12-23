@@ -53,7 +53,6 @@ crates/thegn-host/src/cmd/job.rs
 crates/thegn-host/src/cmd/job_shim.rs
 crates/thegn-host/src/cmd/kaneo.rs
 crates/thegn-host/src/cmd/list.rs
-crates/thegn-host/src/cmd/mcp.rs
 crates/thegn-host/src/cmd/mod.rs
 crates/thegn-host/src/cmd/pr.rs
 crates/thegn-host/src/cmd/release.rs

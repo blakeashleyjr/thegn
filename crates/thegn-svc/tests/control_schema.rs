@@ -327,10 +327,6 @@ fn removed_browser_drive_is_absent_from_generated_contract_inputs() {
     assert!(!schema.contains("browser.drive"));
     assert!(!schema.contains("BrowserCommand"));
     assert!(!schema.contains("BrowserAction"));
-
-    let proto = include_str!("../proto/thegn/control/v1/control.proto");
-    assert!(!proto.contains("DriveBrowser"));
-    assert!(!proto.contains("DriveBrowserRequest"));
 }
 
 #[test]
@@ -341,9 +337,6 @@ fn retired_calendar_ingest_is_absent_from_generated_contract_inputs() {
         route.get("cap").and_then(serde_json::Value::as_str) == Some("calendar.ingest")
     }));
     assert!(!schema.to_string().contains("calendar.ingest"));
-
-    let proto = include_str!("../proto/thegn/control/v1/control.proto");
-    assert!(!proto.contains("CalendarIngest"));
 }
 
 /// Every DTO an HTTP handler accepts must appear in the published contract.

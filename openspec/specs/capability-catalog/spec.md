@@ -2,13 +2,13 @@
 
 ## Purpose
 
-thegn is driven from outside through several doors — the control HTTP/WS API, gRPC, `thegn` CLI control verbs, the MCP server and plugin host calls. The capability catalog is the one list those doors project: each host capability has a stable id, the control `Verb` whose scope policy governs it, and the surfaces it is exposed on, with per-surface coverage tests and a shrink-only list of documented gaps so the doors cannot drift apart.
+thegn is driven from outside through several doors — the control HTTP/WS API, `thegn` CLI control verbs, the MCP server and plugin host calls. The capability catalog is the one list those doors project: each host capability has a stable id, the control `Verb` whose scope policy governs it, and the surfaces it is exposed on, with per-surface coverage tests and a shrink-only list of documented gaps so the doors cannot drift apart.
 
 ## Requirements
 
 ### Requirement: One host capability catalog
 
-`thegn-proto` SHALL define a single `CATALOG` of host capabilities in `crates/thegn-proto/src/capability.rs` (re-exported to the daemon as `thegn_core::capability`), each with a stable dotted id that follows the capability id grammar, the control `Verb` whose scope policy governs it, a one-line summary, the set of surfaces it is exposed on (`Http`, `Grpc`, `Cli`, `Mcp`, `Plugin`), the version it appeared in, and an optional deprecation note. The scope required by a capability MUST be `required_scope(verb)` — the catalog never restates policy.
+`thegn-proto` SHALL define a single `CATALOG` of host capabilities in `crates/thegn-proto/src/capability.rs` (re-exported to the daemon as `thegn_core::capability`), each with a stable dotted id that follows the capability id grammar, the control `Verb` whose scope policy governs it, a one-line summary, the set of surfaces it is exposed on (`Http`, `Cli`, `Mcp`, `Plugin`), the version it appeared in, and an optional deprecation note. The scope required by a capability MUST be `required_scope(verb)` — the catalog never restates policy.
 
 #### Scenario: Every verb has exactly one catalog row
 
@@ -57,8 +57,7 @@ removed.
 ### Requirement: Each surface covers the catalog or documents the gap
 
 Each external surface SHALL be a projection of the catalog: the control HTTP
-router MUST be built from a `ROUTES` table keyed by capability id; gRPC
-methods, CLI verbs, MCP tools and plugin host-calls MUST each carry a table
+router MUST be built from a `ROUTES` table keyed by capability id; CLI verbs, MCP tools and plugin host-calls MUST each carry a table
 mapping to capability ids. A `SURFACE_GAPS` list SHALL record every
 (capability, surface) pair a surface does not implement, with a reason, and it
 MUST only shrink — enforced by a committed shrink-only allowlist
@@ -154,7 +153,7 @@ and requires no daemon.
 
 The catalog SHALL carry `mcp_proxy.status` (read scope) and
 `mcp_proxy.reload` (write scope), each mapped to its own control `Verb` and
-projected on the `Cli`, `Http`, and `Grpc` surfaces per the catalog's
+projected on the `Cli` and `Http` surfaces per the catalog's
 coverage contract. The tools of aggregated third-party upstreams MUST NOT be
 minted as catalog rows — the catalog governs thegn's own capabilities; the
 proxy's default-deny filter governs the third-party surface.
@@ -204,7 +203,7 @@ truncated/redacted indicators) — projected per the catalog's normal
 surface-coverage rules: HTTP and CLI implemented (`thegn ci runs --json`,
 `thegn ci logs` (with `ci log` as a compatibility alias) claim the CLI cells), MCP implemented as
 parameterised state
-tools (`ci_runs`, `ci_logs`), and gRPC/plugin excused in `SURFACE_GAPS` until
+tools (`ci_runs`, `ci_logs`), and plugin excused in `SURFACE_GAPS` until
 mirrored. Both rows answer from the state-DB caches via the daemon —
 unparseable cache rows are skipped, and a `ci.logs` cache miss falls back
 to a provider fetch on the daemon's blocking provider lane. Their scope is
