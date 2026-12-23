@@ -746,7 +746,7 @@ impl IssueRouter {
         let token_ref = SecretRef::parse(&account.token, BareAs::Literal);
         if !token_ref.is_configured() || token_ref.backend_kind() != "keyring" {
             return Err(IssueError::Policy(
-                "issue creation requires a keyring credential reference",
+                "issue creation requires a keyring credential reference; if the daemon config was edited, it may be stale: edit the config and check `thegn config validate`, then retry after the next successful reload",
             ));
         }
         let selected = Self::from_config_at(
@@ -2265,13 +2265,13 @@ mod tests {
         assert!(matches!(
             IssueRouter::for_create(&cfg, None, "linear", Some("excluded-env")),
             Err(IssueError::Policy(
-                "issue creation requires a keyring credential reference"
+                "issue creation requires a keyring credential reference; if the daemon config was edited, it may be stale: edit the config and check `thegn config validate`, then retry after the next successful reload"
             ))
         ));
         assert!(matches!(
             IssueRouter::for_create(&cfg, None, "linear", Some("excluded-file")),
             Err(IssueError::Policy(
-                "issue creation requires a keyring credential reference"
+                "issue creation requires a keyring credential reference; if the daemon config was edited, it may be stale: edit the config and check `thegn config validate`, then retry after the next successful reload"
             ))
         ));
     }
@@ -2292,7 +2292,7 @@ mod tests {
         assert!(matches!(
             IssueRouter::for_create(&cfg, None, "linear", Some("blank-keyring")),
             Err(IssueError::Policy(
-                "issue creation requires a keyring credential reference"
+                "issue creation requires a keyring credential reference; if the daemon config was edited, it may be stale: edit the config and check `thegn config validate`, then retry after the next successful reload"
             ))
         ));
     }
