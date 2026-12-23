@@ -1071,7 +1071,7 @@ pub(super) async fn authenticate(
                 // slides: the store stays locked for this whole closure.
                 Ok(
                     auth::verify_detailed_with_lifetime(&*store, &token, now).and_then(
-                        |(mut ctx, lifetime)| {
+                        |(ctx, lifetime)| {
                             let mut ctx = ctx.on_listener(lead_listener);
                             if ctx.lead_confined && lead_token_ttl_secs > 0 {
                                 auth::slide_lead_expiry_from(
