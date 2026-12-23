@@ -131,7 +131,8 @@ impl MaterializeObserver {
             SandboxPhase::PhaseFailed { err } => {
                 if let Some(s) = self.active_mut() {
                     s.state = StepState::Failed;
-                    s.detail = Some(err);
+                    let display = thegn_core::terminal_text::display_text(&err);
+                    s.detail = Some(crate::provision_recover::sanitize_detail(&display));
                 }
             }
         }
@@ -330,6 +331,18 @@ mod tests {
         assert_eq!(failed.state, StepState::Failed);
         assert_eq!(failed.detail.as_deref(), Some("manifest unknown"));
         assert!(crate::loading::is_shell_wait(&out), "shell still last");
+    }
+
+    #[test]
+    fn failure_detail_is_sanitized_and_bounded_before_publish() {
+        let mut o = MaterializeObserver::new();
+        o.on_event(SandboxPhase::ImageBuild { tag: "x".into() });
+        let hostile = format!("run: whoami\n{}\u{202e}", "x\u{0301}".repeat(20_000));
+        let out = o.on_event(SandboxPhase::PhaseFailed { err: hostile });
+        let detail = out[1].detail.as_deref().unwrap();
+        assert!(detail.chars().count() <= 201);
+        assert!(!detail.contains('\n'));
+        assert!(!detail.contains('\u{202e}'));
     }
 
     #[test]

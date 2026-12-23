@@ -62,13 +62,20 @@ fn env_xdg_dir(env: &dyn Fn(&str) -> Option<OsString>, key: &str) -> Option<Path
     env_nonempty(env, key).filter(|dir| dir.as_os_str().as_encoded_bytes().first() == Some(&b'/'))
 }
 
-pub fn home_for(os: HostOs, env: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
+/// Like [`home_for`], but `None` when the platform's home variable is unset
+/// or empty instead of falling back to `/` or `C:\`.
+pub fn home_optional_for(os: HostOs, env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     match os {
-        HostOs::Windows => {
-            env_nonempty(env, "USERPROFILE").unwrap_or_else(|| PathBuf::from("C:\\"))
-        }
-        _ => env_nonempty(env, "HOME").unwrap_or_else(|| PathBuf::from("/")),
+        HostOs::Windows => env_nonempty(env, "USERPROFILE"),
+        _ => env_nonempty(env, "HOME"),
     }
+}
+
+pub fn home_for(os: HostOs, env: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
+    home_optional_for(os, env).unwrap_or_else(|| match os {
+        HostOs::Windows => PathBuf::from("C:\\"),
+        _ => PathBuf::from("/"),
+    })
 }
 
 pub fn xdg_config_home_for(os: HostOs, env: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
@@ -92,6 +99,12 @@ pub fn xdg_state_home_for(os: HostOs, env: &dyn Fn(&str) -> Option<OsString>) ->
 
 pub fn home() -> PathBuf {
     home_for(host_os(), &env_os)
+}
+
+/// The platform's home directory when set and non-empty, without the fallback
+/// [`home`] uses for missing configuration roots.
+pub fn home_optional() -> Option<PathBuf> {
+    home_optional_for(host_os(), &env_os)
 }
 
 pub fn xdg_config_home() -> PathBuf {
@@ -166,18 +179,36 @@ pub fn expand_tilde(p: &str) -> String {
 /// Pure form of [`expand_tilde`]: expand a leading `~` / `~/` against `home`.
 /// `~user/x` and absolute paths are returned unchanged.
 pub fn expand_tilde_in(p: &str, home: &Path) -> String {
+    expand_tilde_path_in(p, home).to_string_lossy().into_owned()
+}
+
+/// Path form of [`expand_tilde`], for callers that create the directory: the
+/// home prefix is kept as raw OS bytes (a non-UTF-8 `$HOME` stays exact) and
+/// never handed a value that `Path::join` would read as an absolute path.
+pub fn expand_tilde_path(p: &str) -> PathBuf {
+    expand_tilde_path_in(p, &home())
+}
+
+/// Pure form of [`expand_tilde_path`]: `~` and `~/` resolve beneath `home`,
+/// so `~//x` is `$HOME/x` rather than the absolute `/x` that
+/// `home.join("/x")` would select. Separators after the `~/` are collapsed.
+/// `~user/x` and absolute paths are returned unchanged.
+pub fn expand_tilde_path_in(p: &str, home: &Path) -> PathBuf {
     if p == "~" {
-        home.to_string_lossy().into_owned()
+        home.to_path_buf()
     } else if let Some(rest) = p.strip_prefix("~/") {
-        home.join(rest).to_string_lossy().into_owned()
+        match rest.trim_start_matches(std::path::is_separator) {
+            "" => home.to_path_buf(),
+            rest => home.join(rest),
+        }
     } else {
-        p.to_string()
+        PathBuf::from(p)
     }
 }
 
 #[cfg(test)]
 mod expand_tilde_in_tests {
-    use super::expand_tilde_in;
+    use super::{expand_tilde_in, expand_tilde_path_in};
     use std::path::Path;
 
     #[test]
@@ -187,6 +218,29 @@ mod expand_tilde_in_tests {
         assert_eq!(expand_tilde_in("~/x/y", h), "/acct/x/y");
         assert_eq!(expand_tilde_in("~user/x", h), "~user/x");
         assert_eq!(expand_tilde_in("/abs/~/x", h), "/abs/~/x");
+    }
+
+    #[test]
+    fn repeated_separators_stay_beneath_home() {
+        // `home.join(rest)` with rest = "/casts" replaces the home prefix on
+        // Unix, escaping to the filesystem root instead of `$HOME/casts`.
+        let h = Path::new("/acct");
+        assert_eq!(expand_tilde_path_in("~//casts", h), Path::new("/acct/casts"));
+        assert_eq!(expand_tilde_path_in("~///x/y", h), Path::new("/acct/x/y"));
+        assert_eq!(expand_tilde_path_in("~/x/y", h), Path::new("/acct/x/y"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeps_a_non_utf8_home_exact() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        // `to_string_lossy` would fold 0xff to U+FFFD, naming a different
+        // directory than the one the caller meant to record into.
+        let home = Path::new(OsStr::from_bytes(b"/acct/\xff"));
+        assert!(home.to_str().is_none(), "precondition: home is not UTF-8");
+        assert_eq!(expand_tilde_path_in("~/casts", home), home.join("casts"));
     }
 }
 
@@ -769,10 +823,10 @@ impl std::hash::Hasher for IdentityStampHasher {
     }
 }
 
-/// Convert Git's bounded path output to a native path without using lossy
-/// UTF-8 conversion. Git emits UTF-8 on Windows; the native representation is
-/// captured by [`native_path_bytes_bounded`] after that conversion.
-pub(crate) fn path_from_git_bytes(bytes: &[u8]) -> Option<PathBuf> {
+/// Convert raw native path bytes to a native path without using lossy UTF-8
+/// conversion. On Unix the bytes are the filesystem's own path bytes; on
+/// non-Unix targets they must be UTF-8 (Git and SQLite both emit UTF-8 there).
+pub(crate) fn path_from_native_bytes(bytes: &[u8]) -> Option<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
@@ -782,6 +836,13 @@ pub(crate) fn path_from_git_bytes(bytes: &[u8]) -> Option<PathBuf> {
     {
         String::from_utf8(bytes.to_vec()).ok().map(PathBuf::from)
     }
+}
+
+/// Convert Git's bounded path output to a native path without using lossy
+/// UTF-8 conversion. Git emits UTF-8 on Windows; the native representation is
+/// captured by [`native_path_bytes_bounded`] after that conversion.
+pub(crate) fn path_from_git_bytes(bytes: &[u8]) -> Option<PathBuf> {
+    path_from_native_bytes(bytes)
 }
 
 /// A short, STABLE alphanumeric digest of a string — deterministic across runs,
@@ -953,14 +1014,29 @@ pub fn which_pathbuf(cmd: &str) -> Option<PathBuf> {
     let paths = std::env::var_os("PATH")?;
     let pathext = std::env::var_os("PATHEXT");
     let names = executable_file_names(cmd, host_os() == HostOs::Windows, pathext.as_deref());
-    let cwd = std::env::current_dir().ok()?;
-    which_in_by(&paths, &names, is_executable_file).map(|path| {
-        if path.is_absolute() {
-            path
-        } else {
-            cwd.join(path)
-        }
+    which_in_by_from(&paths, &names, is_executable_file, || {
+        std::env::current_dir().ok()
     })
+}
+
+/// `which_in_by` with a relative hit anchored at the current directory.
+///
+/// The current directory is consulted only for a relative hit: thegn's own
+/// working directory can be a worktree that was since removed, and that must
+/// not make a lookup through absolute `PATH` entries fail. A relative hit with
+/// no readable current directory is `None`, since it names nothing reliable.
+fn which_in_by_from(
+    paths: &std::ffi::OsStr,
+    names: &[OsString],
+    usable: impl Fn(&Path) -> bool,
+    cwd: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let path = which_in_by(paths, names, usable)?;
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        cwd().map(|cwd| cwd.join(path))
+    }
 }
 
 /// Pure form of [`which_path`] over an explicit `PATH` value.
@@ -1146,9 +1222,37 @@ pub const HOST_ENV_ALLOW_EXACT: &[&str] = &[
 /// - `NIX_*` — dev-shell plumbing (`NIX_PATH`, `NIX_PROFILES`, …).
 /// - `THEGN_*` — our own non-secret context markers (profile, sandbox flag).
 ///
-/// None of these families carry credentials; secrets ship under distinct names
-/// (`*_TOKEN`/`*_KEY`/…) that no family matches.
+/// A family match is not enough on its own: a credential-shaped name inside a
+/// family (`THEGN_INBOX_SECRET`, the documented inbox HMAC key, or
+/// `THEGN_SIGNING_KEY`) is dropped unless it is one of the instance-routing
+/// variables in [`crate::instance::INSTANCE_VARS`], which panes deliberately
+/// inherit. Exact names and explicit `extra` re-admits are unaffected.
 pub const HOST_ENV_ALLOW_PREFIX: &[&str] = &["LC_", "XDG_", "DBUS_", "NIX_", "THEGN_"];
+
+/// Whether a prefix family admits `key`: it must match a family, and a
+/// credential-shaped name must be an instance-routing variable.
+fn host_env_prefix_admits(key: &str) -> bool {
+    HOST_ENV_ALLOW_PREFIX.iter().any(|p| key.starts_with(p))
+        && (!host_env_credential_shaped(key) || crate::instance::INSTANCE_VARS.contains(&key))
+}
+
+/// Names that carry a secret value rather than infrastructure or a locator.
+fn host_env_credential_shaped(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    [
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "PRIVATE_KEY",
+    ]
+    .iter()
+    .any(|word| upper.contains(word))
+        || ["_KEY", "_APIKEY", "_AUTH", "_PASS"]
+            .iter()
+            .any(|suffix| upper.ends_with(suffix))
+}
 
 /// Process-global extra allowlist (config `[sandbox] host_env_allow`), set once
 /// at startup. Same write-once holder pattern as the render-time caps/palette:
@@ -1179,7 +1283,7 @@ where
     vars.into_iter()
         .filter(|(k, _)| {
             HOST_ENV_ALLOW_EXACT.contains(&k.as_str())
-                || HOST_ENV_ALLOW_PREFIX.iter().any(|p| k.starts_with(p))
+                || host_env_prefix_admits(k)
                 || extra.iter().any(|e| e == k)
         })
         .collect()
@@ -1195,9 +1299,7 @@ where
         .filter(|(key, _)| {
             key.to_str().is_some_and(|key| {
                 HOST_ENV_ALLOW_EXACT.contains(&key)
-                    || HOST_ENV_ALLOW_PREFIX
-                        .iter()
-                        .any(|prefix| key.starts_with(prefix))
+                    || host_env_prefix_admits(key)
                     || extra.iter().any(|allowed| allowed == key)
             })
         })
@@ -1223,9 +1325,22 @@ const DELETED_EXE_MARKER: &str = " (deleted)";
 /// to `Command::new` fails with `ENOENT`, and `canonicalize` fails too. Pure —
 /// the unit-test seam for [`self_exe_path`] / [`self_exe`].
 pub fn strip_deleted_exe_marker(exe: &Path) -> Option<PathBuf> {
-    exe.to_str()
-        .and_then(|s| s.strip_suffix(DELETED_EXE_MARKER))
-        .map(PathBuf::from)
+    // Compare native bytes, not UTF-8: a binary under a non-UTF-8 directory
+    // still gets the marker appended, and `to_str` would miss it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        exe.as_os_str()
+            .as_bytes()
+            .strip_suffix(DELETED_EXE_MARKER.as_bytes())
+            .map(|stripped| PathBuf::from(std::ffi::OsStr::from_bytes(stripped)))
+    }
+    #[cfg(not(unix))]
+    {
+        exe.to_str()
+            .and_then(|s| s.strip_suffix(DELETED_EXE_MARKER))
+            .map(PathBuf::from)
+    }
 }
 
 /// Resolve a raw `current_exe()` result to an on-disk path, deciding existence
@@ -1464,6 +1579,8 @@ fn git_cmd_inner(
     // standard `Command` API directly (`output`, `status`, or `spawn`). Count
     // here so those paths share the same budget as the bounded Git runners.
     GIT_SPAWNS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    THREAD_GIT_SPAWNS.with(|count| count.set(count.get() + 1));
     crate::git_spawn_stats::record_at(args, caller);
     let mut c = Command::new(git_program());
     c.arg("-C").arg(dir);
@@ -1585,7 +1702,7 @@ pub fn resync_ff_checkout(root: &Path, branch: &str, old: &str, new: &str) -> Re
     {
         return ResyncOutcome::Skipped("checkout has uncommitted changes");
     }
-    if git_ok(root, &["read-tree", "-m", "-u", old, new]) {
+    if git_ok_fenced(root, &["read-tree", "-m", "-u", old, new]) {
         ResyncOutcome::Healed
     } else {
         ResyncOutcome::Failed
@@ -1894,7 +2011,7 @@ pub fn resync_branch_checkouts(
             // heals instead of being reported as a manual chore. A genuine
             // overlap still refuses, and is reported.
             if outcome == ResyncOutcome::Skipped("checkout has uncommitted changes") {
-                outcome = if git_ok(&path, &["read-tree", "-m", "-u", old, new]) {
+                outcome = if git_ok_fenced(&path, &["read-tree", "-m", "-u", old, new]) {
                     ResyncOutcome::Healed
                 } else {
                     // git refused: the local edits genuinely overlap the landed
@@ -2224,8 +2341,26 @@ fn git_lock_queue(key: &Path) -> Arc<GitLockQueueEntry> {
     }))
 }
 
+/// Longest a cancellable git-mutation wait sleeps before rechecking its flag.
+const GIT_LOCK_CANCEL_POLL: Duration = Duration::from_millis(50);
+
+fn git_lock_wait_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire))
+}
+
+fn git_lock_wait_cancelled_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Interrupted,
+        "git-mutation lock wait was cancelled",
+    )
+}
+
 impl GitLockQueueTicket {
-    fn acquire(key: &Path, wait: Duration) -> std::io::Result<(Self, Duration)> {
+    fn acquire(
+        key: &Path,
+        wait: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> std::io::Result<(Self, Duration)> {
         let queue = git_lock_queue(key);
         let mut state = queue
             .state
@@ -2252,6 +2387,11 @@ impl GitLockQueueTicket {
                     budget,
                 ));
             }
+            if git_lock_wait_cancelled(cancel) {
+                state.waiting.retain(|queued| *queued != id);
+                queue.changed.notify_all();
+                return Err(git_lock_wait_cancelled_error());
+            }
             let now = Instant::now();
             if now >= deadline {
                 state.waiting.retain(|queued| *queued != id);
@@ -2261,9 +2401,13 @@ impl GitLockQueueTicket {
                     format!("timed out waiting in git-mutation queue at position {position}"),
                 ));
             }
+            let mut slice = deadline.saturating_duration_since(now);
+            if cancel.is_some() {
+                slice = slice.min(GIT_LOCK_CANCEL_POLL);
+            }
             let (next, _) = queue
                 .changed
-                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .wait_timeout(state, slice)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state = next;
         }
@@ -2357,10 +2501,30 @@ pub fn try_lock_git_mutations(worktree: &Path) -> std::io::Result<GitLock> {
 /// Acquire the git-mutation lock, waiting at most `wait` for another thegn
 /// holder. Required write paths should use this bounded API so contention can
 /// never block a worker indefinitely.
+pub fn try_lock_git_mutations_within(worktree: &Path, wait: Duration) -> std::io::Result<GitLock> {
+    lock_git_mutations_within(worktree, wait, None)
+}
+
+/// Like [`try_lock_git_mutations_within`], but also gives up with
+/// [`std::io::ErrorKind::Interrupted`] shortly after `cancel` is set, so an
+/// abandoned waiter (for example a disconnected client's request) stops
+/// queueing instead of running out its whole budget.
+pub fn try_lock_git_mutations_within_cancellable(
+    worktree: &Path,
+    wait: Duration,
+    cancel: &AtomicBool,
+) -> std::io::Result<GitLock> {
+    lock_git_mutations_within(worktree, wait, Some(cancel))
+}
+
 #[allow(deprecated)]
 #[cfg(not(windows))]
-pub fn try_lock_git_mutations_within(worktree: &Path, wait: Duration) -> std::io::Result<GitLock> {
-    try_lock_git_mutations_key_within(git_lock_key(worktree)?, wait)
+fn lock_git_mutations_within(
+    worktree: &Path,
+    wait: Duration,
+    cancel: Option<&AtomicBool>,
+) -> std::io::Result<GitLock> {
+    lock_git_mutations_key_within(git_lock_key(worktree)?, wait, cancel)
 }
 
 /// Acquire the bounded git-mutation lock using a previously captured Git
@@ -2371,16 +2535,29 @@ pub fn try_lock_git_mutations_in_common_dir_within(
     common_dir: &Path,
     wait: Duration,
 ) -> std::io::Result<GitLock> {
-    try_lock_git_mutations_key_within(git_lock_key_from_common_dir(common_dir)?, wait)
+    lock_git_mutations_key_within(git_lock_key_from_common_dir(common_dir)?, wait, None)
+}
+
+/// Cancellable form of [`try_lock_git_mutations_in_common_dir_within`].
+pub fn try_lock_git_mutations_in_common_dir_within_cancellable(
+    common_dir: &Path,
+    wait: Duration,
+    cancel: &AtomicBool,
+) -> std::io::Result<GitLock> {
+    lock_git_mutations_key_within(git_lock_key_from_common_dir(common_dir)?, wait, Some(cancel))
 }
 
 #[allow(deprecated)]
 #[cfg(not(windows))]
-fn try_lock_git_mutations_key_within(key: PathBuf, wait: Duration) -> std::io::Result<GitLock> {
+fn lock_git_mutations_key_within(
+    key: PathBuf,
+    wait: Duration,
+    cancel: Option<&AtomicBool>,
+) -> std::io::Result<GitLock> {
     if mutation_txn_is_active(&key) {
         return Ok(GitLock::reentrant());
     }
-    let (queue, budget) = GitLockQueueTicket::acquire(&key, wait)?;
+    let (queue, budget) = GitLockQueueTicket::acquire(&key, wait, cancel)?;
     let (path, file) = open_git_mutation_lock_file(&key)?;
     let deadline = Instant::now().checked_add(budget).ok_or_else(|| {
         std::io::Error::new(
@@ -2390,6 +2567,9 @@ fn try_lock_git_mutations_key_within(key: PathBuf, wait: Duration) -> std::io::R
     })?;
     let mut backoff = Duration::from_millis(5);
     loop {
+        if git_lock_wait_cancelled(cancel) {
+            return Err(git_lock_wait_cancelled_error());
+        }
         match file.try_lock() {
             Ok(()) => {
                 return GitLock::acquired(file, Some(queue), path);
@@ -2415,18 +2595,26 @@ fn try_lock_git_mutations_key_within(key: PathBuf, wait: Duration) -> std::io::R
 }
 
 #[cfg(windows)]
-pub fn try_lock_git_mutations_within(worktree: &Path, wait: Duration) -> std::io::Result<GitLock> {
-    try_lock_git_mutations_key_within(git_lock_key(worktree)?, wait)
+fn lock_git_mutations_within(
+    worktree: &Path,
+    wait: Duration,
+    cancel: Option<&AtomicBool>,
+) -> std::io::Result<GitLock> {
+    lock_git_mutations_key_within(git_lock_key(worktree)?, wait, cancel)
 }
 
 #[cfg(windows)]
-fn try_lock_git_mutations_key_within(key: PathBuf, wait: Duration) -> std::io::Result<GitLock> {
+fn lock_git_mutations_key_within(
+    key: PathBuf,
+    wait: Duration,
+    cancel: Option<&AtomicBool>,
+) -> std::io::Result<GitLock> {
     use std::os::windows::fs::OpenOptionsExt;
 
     if mutation_txn_is_active(&key) {
         return Ok(GitLock::reentrant());
     }
-    let (queue, budget) = GitLockQueueTicket::acquire(&key, wait)?;
+    let (queue, budget) = GitLockQueueTicket::acquire(&key, wait, cancel)?;
     let path = key.join("thegn-git.lock");
     let deadline = Instant::now().checked_add(budget).ok_or_else(|| {
         std::io::Error::new(
@@ -2436,6 +2624,9 @@ fn try_lock_git_mutations_key_within(key: PathBuf, wait: Duration) -> std::io::R
     })?;
     let mut backoff = Duration::from_millis(5);
     loop {
+        if git_lock_wait_cancelled(cancel) {
+            return Err(git_lock_wait_cancelled_error());
+        }
         let result = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
@@ -2573,6 +2764,19 @@ pub fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
 }
 
 static GIT_SPAWNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static THREAD_GIT_SPAWNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of Git launches requested on the current thread. Test-only, so a
+/// regression can count its own probes without interference from parallel
+/// tests sharing the process-global counter.
+#[cfg(test)]
+pub(crate) fn thread_git_spawn_count() -> u64 {
+    THREAD_GIT_SPAWNS.with(|count| count.get())
+}
 
 /// Number of Git launches requested through core's shared command entry point.
 ///
@@ -2894,6 +3098,15 @@ pub fn git_ok(dir: &Path, args: &[&str]) -> bool {
     git_ok_with_policy(dir, args, &bounded_git_read_policy())
 }
 
+/// [`git_ok`] for host-automatic mutations: repository hooks are fenced off
+/// (THE-225). `read-tree -m -u` runs the repository's `post-index-change` hook,
+/// and the checkout resync fires on its own after a ref move, so an unfenced
+/// run would execute whatever a worker planted in the shared hooks directory.
+fn git_ok_fenced(dir: &Path, args: &[&str]) -> bool {
+    let cancel = AtomicBool::new(false);
+    crate::git_run::git_run_fenced(dir, args, &bounded_git_read_policy(), &cancel).is_success()
+}
+
 fn git_ok_with_policy(dir: &Path, args: &[&str], policy: &crate::git_run::GitPolicy) -> bool {
     let cancel = AtomicBool::new(false);
     crate::git_run::git_run(dir, args, policy, &cancel).is_success()
@@ -3065,14 +3278,14 @@ mod tests {
         let map = GIT_LOCK_QUEUES.get_or_init(|| Mutex::new(HashMap::new()));
         map.lock().unwrap().insert(key.clone(), Arc::clone(&queue));
         let (first, first_budget) =
-            GitLockQueueTicket::acquire(&key, Duration::from_secs(1)).unwrap();
+            GitLockQueueTicket::acquire(&key, Duration::from_secs(1), None).unwrap();
         assert_eq!(first_budget, Duration::from_secs(1));
 
         let second_key = key.clone();
         let (second_sender, second_receiver) = std::sync::mpsc::channel();
         let second = std::thread::spawn(move || {
             let (ticket, budget) =
-                GitLockQueueTicket::acquire(&second_key, Duration::from_secs(1)).unwrap();
+                GitLockQueueTicket::acquire(&second_key, Duration::from_secs(1), None).unwrap();
             second_sender.send((ticket, budget)).unwrap();
         });
         let wait_deadline = Instant::now() + Duration::from_secs(1);
@@ -3084,7 +3297,7 @@ mod tests {
         let (third_sender, third_receiver) = std::sync::mpsc::channel();
         let third = std::thread::spawn(move || {
             let (ticket, budget) =
-                GitLockQueueTicket::acquire(&third_key, Duration::from_secs(1)).unwrap();
+                GitLockQueueTicket::acquire(&third_key, Duration::from_secs(1), None).unwrap();
             third_sender.send((ticket, budget)).unwrap();
         });
         let wait_deadline = Instant::now() + Duration::from_secs(1);
@@ -3198,6 +3411,14 @@ mod tests {
                 })
             );
             assert_eq!(
+                home_optional_for(os, &lookup),
+                Some(PathBuf::from(if windows {
+                    "C:/Users/test"
+                } else {
+                    "/home/test"
+                }))
+            );
+            assert_eq!(
                 xdg_config_home_for(os, &lookup),
                 PathBuf::from(if windows { "C:/roaming" } else { "/cfg" })
             );
@@ -3228,6 +3449,7 @@ mod tests {
             );
 
             let no_home = |_: &str| None;
+            assert_eq!(home_optional_for(os, &no_home), None);
             assert_eq!(
                 home_for(os, &no_home),
                 PathBuf::from(if windows { "C:\\" } else { "/" })
@@ -3273,6 +3495,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         assert_eq!(home(), home_for(host_os(), &env_os));
+        assert_eq!(home_optional(), home_optional_for(host_os(), &env_os));
         assert_eq!(xdg_config_home(), xdg_config_home_for(host_os(), &env_os));
         assert_eq!(xdg_state_home(), xdg_state_home_for(host_os(), &env_os));
         assert_eq!(thegn_config_dir(), thegn_config_dir_for(host_os(), &env_os));
@@ -3946,6 +4169,19 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn strips_the_deleted_marker_from_a_non_utf8_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = std::ffi::OsStr::from_bytes(b"/opt/caf\xe9/thegn (deleted)");
+        assert_eq!(
+            strip_deleted_exe_marker(Path::new(raw)),
+            Some(PathBuf::from(std::ffi::OsStr::from_bytes(
+                b"/opt/caf\xe9/thegn"
+            )))
+        );
+    }
+
     #[test]
     fn resolve_exe_path_prefers_the_live_path() {
         let live = PathBuf::from("/opt/thegn/bin/thegn");
@@ -4158,6 +4394,59 @@ mod tests {
         );
         drop(held);
         worker.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn typed_git_lock_within_cancellable_stops_waiting_when_cancelled() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let worktree = temp.path().join("repo");
+        std::fs::create_dir_all(worktree.join(".git")).unwrap();
+        let held = try_lock_git_mutations(&worktree).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        // One waiter polls the OS lock at the queue head, the other waits
+        // behind it in the local FIFO: both wait paths must observe the flag.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let (worktree, cancel, sender) = (worktree.clone(), cancel.clone(), sender.clone());
+                std::thread::spawn(move || {
+                    let result = try_lock_git_mutations_within_cancellable(
+                        &worktree,
+                        Duration::from_secs(60),
+                        &cancel,
+                    )
+                    .map(|_| ())
+                    .map_err(|error| error.kind());
+                    sender.send(result).unwrap();
+                })
+            })
+            .collect();
+
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            receiver.try_recv().is_err(),
+            "waiters keep waiting while the lock is held and not cancelled"
+        );
+        cancel.store(true, Ordering::Release);
+        for _ in 0..2 {
+            assert_eq!(
+                receiver.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Err(std::io::ErrorKind::Interrupted),
+                "cancellation must end the wait long before the 60 s budget"
+            );
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        drop(held);
+        assert!(
+            try_lock_git_mutations_within(&worktree, Duration::from_millis(100)).is_ok(),
+            "cancelled waiters must leave the queue and the lock usable"
+        );
     }
 
     #[cfg(unix)]
@@ -4388,6 +4677,55 @@ mod tests {
                 "{drop} must NOT leak past the host-env filter"
             );
         }
+    }
+
+    #[test]
+    fn host_env_prefix_families_drop_credential_shaped_names() {
+        let input = vec![
+            ("THEGN_INBOX_SECRET".to_string(), "hmac-key".to_string()),
+            ("THEGN_SIGNING_KEY".to_string(), "k".to_string()),
+            ("THEGN_API_TOKEN".to_string(), "t".to_string()),
+            ("THEGN_SANDBOX_AUTH".to_string(), "a".to_string()),
+            (
+                "NIX_ACCESS_TOKENS".to_string(),
+                "github.com=ghp_x".to_string(),
+            ),
+            ("XDG_DB_PASSWORD".to_string(), "p".to_string()),
+            // Instance routing is a deliberate pane contract and stays.
+            ("THEGN_CONTROL_TOKEN".to_string(), "tgc_x".to_string()),
+            ("THEGN_CONTROL_ADDR".to_string(), "127.0.0.1:1".to_string()),
+            // Non-secret family members stay.
+            ("THEGN_PROFILE".to_string(), "work".to_string()),
+            ("XDG_RUNTIME_DIR".to_string(), "/run/user/1000".to_string()),
+            (
+                "THEGN_DATABASE_MIGRATION_AUTHORITY".to_string(),
+                "x".to_string(),
+            ),
+        ];
+        let kept = |out: Vec<(String, String)>| -> Vec<String> {
+            out.into_iter().map(|(k, _)| k).collect()
+        };
+        let expected = vec![
+            "THEGN_CONTROL_TOKEN".to_string(),
+            "THEGN_CONTROL_ADDR".to_string(),
+            "THEGN_PROFILE".to_string(),
+            "XDG_RUNTIME_DIR".to_string(),
+            "THEGN_DATABASE_MIGRATION_AUTHORITY".to_string(),
+        ];
+        assert_eq!(kept(filter_host_env(input.clone(), &[])), expected);
+        let os_input = input
+            .iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        let os_kept: Vec<String> = filter_host_env_os(os_input, &[])
+            .into_iter()
+            .map(|(k, _)| k.into_string().unwrap())
+            .collect();
+        assert_eq!(os_kept, expected);
+        // An explicit re-admit still wins for a name the operator chose.
+        assert_eq!(
+            kept(filter_host_env(input, &["THEGN_INBOX_SECRET".to_string()]))[0],
+            "THEGN_INBOX_SECRET"
+        );
     }
 
     #[test]
@@ -5244,6 +5582,37 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn which_lookup_through_absolute_path_survives_a_missing_cwd() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let tool = temp.path().join("thegn-cwdless-tool");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths([temp.path()]).unwrap();
+        let names = [OsString::from("thegn-cwdless-tool")];
+        // A deleted working directory makes `current_dir()` fail; an absolute
+        // PATH entry must still resolve without it.
+        assert_eq!(
+            which_in_by_from(&path, &names, is_executable_file, || None),
+            Some(tool)
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn which_lookup_anchors_a_relative_hit_at_the_cwd_only_when_known() {
+        let rel = std::ffi::OsStr::new("relative-bin");
+        let names = [OsString::from("thegn-relative-tool")];
+        let usable = |p: &Path| p == Path::new("relative-bin/thegn-relative-tool");
+        assert_eq!(
+            which_in_by_from(rel, &names, usable, || Some(PathBuf::from("/anchor"))),
+            Some(PathBuf::from("/anchor/relative-bin/thegn-relative-tool"))
+        );
+        assert_eq!(which_in_by_from(rel, &names, usable, || None), None);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn which_path_checks_execute_access_for_the_effective_user() {
         use std::os::unix::fs::PermissionsExt;
         if nix::unistd::geteuid().as_raw() == 0 {
@@ -5357,6 +5726,58 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.join("a.txt")).unwrap(),
             "MINE\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    /// Plant a `post-index-change` hook that records each run in `.git/hook-ran`.
+    #[cfg(unix)]
+    fn plant_index_hook(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let marker = dir.join(".git").join("hook-ran");
+        let hook = dir.join(".git").join("hooks").join("post-index-change");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\necho ran >> '{}'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        marker
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resync_ff_checkout_never_runs_repository_hooks() {
+        let (dir, c0, c1) = drifted_repo("hookfence");
+        let marker = plant_index_hook(&dir);
+        assert_eq!(
+            resync_ff_checkout(&dir, "main", &c0, &c1),
+            ResyncOutcome::Healed
+        );
+        assert!(dir.join("a.txt").exists());
+        assert!(
+            !marker.exists(),
+            "host-automatic read-tree must not run the post-index-change hook"
+        );
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resync_branch_checkouts_dirty_retry_never_runs_repository_hooks() {
+        let (dir, c0, c1) = drifted_repo("hookfence-dirty");
+        let marker = plant_index_hook(&dir);
+        // An unrelated edit makes the guarded path skip, so the retry's own
+        // `read-tree -m -u` is the one that heals.
+        std::fs::write(dir.join("base.txt"), "MY EDIT\n").unwrap();
+        let results = resync_branch_checkouts(&dir, "main", &c0, &c1);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].outcome, ResyncOutcome::Healed);
+        assert!(dir.join("a.txt").exists());
+        assert!(
+            !marker.exists(),
+            "host-automatic read-tree must not run the post-index-change hook"
         );
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
     }

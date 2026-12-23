@@ -228,6 +228,11 @@ impl UiEngine {
     pub fn recovery_count(&self) -> usize {
         self.recoveries().len()
     }
+    /// The inspector's record index clamped to `len` records, so a shrunken
+    /// recovery list never leaves the cursor past its last entry.
+    fn recovery_cursor(&self, len: usize) -> usize {
+        self.recovery_index.min(len.saturating_sub(1))
+    }
     pub fn recoveries(&self) -> Vec<(String, String, String)> {
         let current = self.current_form_fields();
         self.forms
@@ -390,6 +395,11 @@ impl UiEngine {
                         .get(&f.id)
                         .is_none_or(|e| state.baseline.get(&f.id).is_some_and(|b| b == e.text()));
                     if clean {
+                        // A local validation error describes the text it was
+                        // raised against; a refreshed value invalidates it.
+                        if state.fields.get(&f.id).is_none_or(|e| e.text() != f.value) {
+                            state.errors.remove(&f.id);
+                        }
                         state
                             .fields
                             .insert(f.id.clone(), Editor::new(f.value.clone()));
@@ -401,7 +411,15 @@ impl UiEngine {
                     fields.iter().any(|f| &f.id == id)
                         || state.baseline.get(id).is_none_or(|v| v != e.text())
                 });
-                state.baseline.retain(|id, _| state.fields.contains_key(id));
+                // Errors for dropped fields must not reappear if the id returns.
+                let FormState {
+                    fields: kept,
+                    baseline,
+                    errors,
+                    ..
+                } = state;
+                errors.retain(|id, _| kept.contains_key(id));
+                baseline.retain(|id, _| kept.contains_key(id));
                 state.field = state.field.min(fields.len().saturating_sub(1));
             }
             let key = self.selection_key(w.id());
@@ -455,6 +473,8 @@ impl UiEngine {
             );
         }
         self.trim_history();
+        // A refresh can make a removed draft current again, shrinking the list.
+        self.recovery_index = self.recovery_cursor(self.recovery_count());
         Ok(())
     }
     /// Acknowledge only the original form instance/scope and submitted version.
@@ -627,11 +647,10 @@ impl UiEngine {
                                         let input_width = inner
                                             .width
                                             .saturating_sub(if f.multiline { 2 } else { label });
-                                        e.follow_caret(
+                                        let (line, col) = e.follow_caret(
                                             input_width as usize,
                                             if f.multiline { 3 } else { 1 },
                                         );
-                                        let (line, col) = e.line_column();
                                         let x = inner
                                             .x
                                             .saturating_add(if f.multiline { 2 } else { label })
@@ -675,8 +694,7 @@ impl UiEngine {
         {
             let area = inner(*rect);
             let width = area.width.saturating_sub(8);
-            popup.query.follow_caret(width as usize, 1);
-            let (_, column) = popup.query.line_column();
+            let (_, column) = popup.query.follow_caret(width as usize, 1);
             let x = area
                 .x
                 .saturating_add(8)
@@ -726,6 +744,7 @@ impl UiEngine {
         }
         if self.recovery_open {
             let entries = self.recoveries();
+            self.recovery_index = self.recovery_cursor(entries.len());
             if let InputEvent::Key { key, modifiers } = event {
                 match key {
                     Key::Escape => self.recovery_open = false,

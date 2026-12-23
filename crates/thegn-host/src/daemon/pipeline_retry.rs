@@ -960,6 +960,7 @@ async fn cold_stage_prompt(
         row.id,
     );
     crate::stage_prompt::render_stage(&stage_name, &stage.prompt, &vars)
+        .map_err(anyhow::Error::new)
 }
 
 #[cfg(test)]
@@ -1015,6 +1016,7 @@ mod tests {
             profile_root: profile.path().to_path_buf(),
             endpoint: std::sync::RwLock::new("/tmp/test.sock".into()),
             workers: Default::default(),
+            shares: Default::default(),
         });
         (svc, profile)
     }

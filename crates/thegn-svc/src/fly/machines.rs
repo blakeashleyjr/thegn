@@ -253,8 +253,22 @@ impl FlyMachine {
     }
 }
 
+/// A remote Machine ID must be a nonempty, path-safe single segment: it is
+/// interpolated into authenticated Machines API URLs and the ledger.
+fn is_path_safe_machine_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 pub fn parse_machine(v: &serde_json::Value) -> Option<FlyMachine> {
-    let id = v.get("id").and_then(|i| i.as_str())?.to_string();
+    let id = v
+        .get("id")
+        .and_then(|i| i.as_str())
+        .filter(|id| is_path_safe_machine_id(id))?
+        .to_string();
     let name = v
         .get("name")
         .and_then(|n| n.as_str())
@@ -726,6 +740,40 @@ mod tests {
         assert!(m.is_started());
         assert_eq!(m.private_ip.as_deref(), Some("fdaa:0:1:a7b:1:2:3:4"));
         assert_eq!(m.metadata.get("tg-host").map(String::as_str), Some("h9"));
+    }
+
+    #[test]
+    fn parse_machine_refuses_unsafe_machine_ids() {
+        for id in [
+            "",
+            "../../victim/machines/real",
+            "machine-1/stop",
+            "machine-1?state=started",
+            "machine-1#frag",
+            "machine 1",
+            "machine%2f1",
+            "..",
+        ] {
+            let row = serde_json::json!({
+                "id": id,
+                "name": "tg-fly-1",
+                "state": "started",
+                "config": { "metadata": { "managed-by": "thegn" } }
+            });
+            assert!(parse_machine(&row).is_none(), "{id:?}");
+            let inventory = serde_json::json!([row]);
+            assert_eq!(
+                parse_machine_list(&inventory),
+                Err("machine inventory contains a malformed machine"),
+                "{id:?}"
+            );
+        }
+        let valid = serde_json::json!({
+            "id": "machine-1_ok",
+            "state": "started",
+            "config": { "metadata": { "managed-by": "thegn" } }
+        });
+        assert_eq!(parse_machine(&valid).unwrap().id, "machine-1_ok");
     }
 
     #[test]

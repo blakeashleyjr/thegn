@@ -713,6 +713,31 @@ fn enter_never_opens_an_event_that_is_not_drawn() {
 }
 
 #[test]
+fn enter_never_opens_an_agenda_row_clipped_by_a_short_viewport() {
+    use crate::detail::{DetailAction, DetailOutcome};
+    use termwiz::input::{KeyCode, Modifiers};
+    let mut st = busy_day(8, 6);
+    st.agenda_sel = 3;
+    assert!(agenda_titles(&st).contains(&"Event 3".to_string()));
+    let grid = render::sections_of(&st)
+        .first()
+        .map_or(0, crate::detail::Section::height);
+    // Grid + spacer + heading + the first agenda row: rows 1..=3 are clipped.
+    let short = Some(grid + 3);
+    assert_eq!(
+        keys::handle_calendar_key_with_viewport(&mut st, &KeyCode::Enter, Modifiers::NONE, short),
+        DetailOutcome::Pending,
+        "Enter opened the URL of an agenda row that is not painted"
+    );
+    // Tall enough to paint row 3 (offset grid + 2 + 3): Enter opens it.
+    let tall = Some(grid + 6);
+    assert_eq!(
+        keys::handle_calendar_key_with_viewport(&mut st, &KeyCode::Enter, Modifiers::NONE, tall),
+        DetailOutcome::Act(DetailAction::OpenUrl("https://example.invalid/3".into()))
+    );
+}
+
+#[test]
 fn agenda_click_maps_through_the_window() {
     let mut st = busy_day(8, 3);
     st.agenda_sel = 5;

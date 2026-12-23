@@ -92,6 +92,56 @@ fn independent_protobuf_encoder_agrees_on_frame_and_handshake() {
 }
 
 #[test]
+fn negotiate_stays_linear_for_a_frame_sized_peer_capability_list() {
+    // THE-3815: a peer Hello near the frame cap carries ~100k capabilities.
+    // Nested `Vec::contains` made every local capability rescan that list.
+    let peer_caps: Vec<String> = (0..100_000).map(|i| format!("p{i:05}")).collect();
+    let mut local_caps: Vec<String> = (80_000..100_000).map(|i| format!("p{i:05}")).collect();
+    local_caps.push("pty".into());
+    let mut protocol_versions = vec![9; 100_000];
+    protocol_versions.push(PROTOCOL_PREVIOUS);
+    let mut spec_versions = vec!["thegn.dev/jobs/v9".to_owned(); 5_000];
+    spec_versions.push(SPEC_V0.into());
+    let peer = Hello {
+        agent_version: "peer".into(),
+        protocol_versions,
+        spec_versions,
+        capabilities: peer_caps,
+        max_frame_bytes: 4096,
+    };
+    let frame = Envelope {
+        body: Some(Body::Hello(peer.clone())),
+    };
+    write_frame(&mut Vec::new(), &frame, MAX_FRAME_BYTES).expect("peer hello fits in one frame");
+    let local = Hello {
+        agent_version: "host".into(),
+        protocol_versions: vec![PROTOCOL_CURRENT, PROTOCOL_PREVIOUS],
+        spec_versions: vec![SPEC_V0.into()],
+        capabilities: local_caps,
+        max_frame_bytes: 4096,
+    };
+    let started = std::time::Instant::now();
+    let mismatch = peer.negotiate(&local).unwrap_err();
+    let elapsed = started.elapsed();
+    assert_eq!(mismatch.len(), 1, "{mismatch:?}");
+    assert_eq!(mismatch[0].field, "capabilities");
+    assert_eq!(mismatch[0].detail, "missing pty");
+    // Quadratic matching performs ~2e9 string comparisons here and takes many
+    // seconds even optimised; the linear path takes milliseconds.
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "negotiate took {elapsed:?}"
+    );
+
+    let mut accepted = local.clone();
+    accepted.capabilities.pop();
+    let negotiated = peer.negotiate(&accepted).unwrap();
+    assert_eq!(negotiated.protocol_version, PROTOCOL_PREVIOUS);
+    assert_eq!(negotiated.spec_version, SPEC_V0);
+    assert_eq!(negotiated.capabilities, accepted.capabilities);
+}
+
+#[test]
 fn assignment_authentication_binds_attempt_and_epoch() {
     let key = [0x5a; 32];
     let mut assignment = Assignment {
@@ -106,6 +156,57 @@ fn assignment_authentication_binds_attempt_and_epoch() {
     verify_assignment(&assignment, &key, 8999).unwrap();
     assignment.epoch += 1;
     assert!(verify_assignment(&assignment, &key, 8999).is_err());
+}
+
+/// Independent reference: HMAC over prost's own encoding of the assignment
+/// with `authenticator` cleared, which is the wire contract in guest.proto.
+fn reference_authenticator(assignment: &Assignment, key: &[u8]) -> Vec<u8> {
+    use hmac::{Hmac, KeyInit, Mac};
+    use prost::Message;
+    let mut unsigned = assignment.clone();
+    unsigned.authenticator.clear();
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).unwrap();
+    mac.update(&unsigned.encode_to_vec());
+    mac.finalize().into_bytes().to_vec()
+}
+
+#[test]
+fn assignment_authenticator_matches_canonical_unsigned_encoding() {
+    let key = [0x3c; 48];
+    let long = "x".repeat(300);
+    let cases = [
+        ("r", "a", "w", 1, 2),
+        ("run-1", "attempt-1", "worker-1", 7, 9000),
+        // Multi-byte length varints and maximal scalar varints.
+        (
+            long.as_str(),
+            "ä-attempt",
+            long.as_str(),
+            u64::MAX,
+            u64::MAX,
+        ),
+        ("run", "attempt", "worker", 128, 1 << 35),
+    ];
+    for (run_id, attempt_id, worker_id, epoch, lease_deadline_ms) in cases {
+        let mut assignment = Assignment {
+            run_id: run_id.into(),
+            attempt_id: attempt_id.into(),
+            worker_id: worker_id.into(),
+            epoch,
+            lease_deadline_ms,
+            // A stale authenticator must not leak into the signed bytes.
+            authenticator: vec![0xff; 32],
+        };
+        let expected = reference_authenticator(&assignment, &key);
+        sign_assignment(&mut assignment, &key).unwrap();
+        assert_eq!(assignment.authenticator, expected);
+        verify_assignment(&assignment, &key, 0).unwrap();
+        for byte in 0..assignment.authenticator.len() {
+            let mut forged = assignment.clone();
+            forged.authenticator[byte] ^= 1;
+            assert!(verify_assignment(&forged, &key, 0).is_err());
+        }
+    }
 }
 
 #[test]

@@ -13,6 +13,17 @@ seconds). A UI MUST skip its own fetch while the daemon holds the lease.
 - **WHEN** the daemon stops renewing
 - **THEN** the lease lapses after its TTL and the UI resumes polling
 
+### Requirement: Producer arming
+
+A producer kind SHALL be armed only when the daemon can feed it. A notification
+rule filtered to `pr_linked` alone MUST NOT arm the PR poll, because `pr_linked`
+is produced from the UI's open-PR list rather than the daemon PR poll.
+
+#### Scenario: A pr_linked-only rule arms no PR poll
+
+- **WHEN** the only enabled rule is a notification rule filtered to `pr_linked`
+- **THEN** the daemon does not arm the PR poll for it
+
 ### Requirement: Idle exit
 
 The daemon MUST NOT idle-exit while any producer is armed. A producer that

@@ -340,42 +340,38 @@ pub(crate) fn provision_worktree_on_host(
             &repo_root, worktree, worktree,
         ));
 
-    with_sealed_scrub(
-        &mut plan,
-        sealed,
-        home.as_ref().map(String::as_str).map_err(String::as_str),
-        &host_dotfile_digests(&host_home, &host_dotfiles, &selected_dotfiles),
-    );
+    // The scrub step is planned without digests: the generation hashes a
+    // constant tag for it, so hashing every host dotfile is only needed once
+    // the marker probe says this generation must run. Selection above still
+    // reads host dotfiles before the probe.
+    let home_ref = home.as_ref().map(String::as_str).map_err(String::as_str);
+    with_sealed_scrub(&mut plan, sealed, home_ref, &[]);
 
     // The pane-entry hook is derived purely — compute it even when the marker
     // probe refuses an unexpected marker or short-circuits the replay.
     let init = synth_init(&req, cfg, worktree);
     let marker_generation = provision_generation(&plan, toolchain_digest.as_deref());
-    let already = if let Ok(home) = &home {
-        match runner.exec_in_container(
-            &container,
-            &marker_probe_script(home, &marker_generation),
-            secs(30),
-        ) {
-            Ok((true, out, _)) if out.trim() == "HAVE" => true,
-            Ok((true, out, _)) if out.trim() == "NEED" => false,
-            result => {
-                let reason = match result {
-                    Ok((_, _, err)) => err,
-                    Err(error) => error,
-                };
-                thegn_core::msg::warn(&format!(
-                    "host worktree pipeline: could not safely inspect provisioning marker: {reason}"
-                ));
-                return init;
-            }
+    match decide_marker_provisioning(
+        &mut plan,
+        home_ref,
+        &marker_generation,
+        |home, generation| {
+            runner.exec_in_container(
+                &container,
+                &marker_probe_script(home, generation),
+                secs(30),
+            )
+        },
+        || host_dotfile_digests(&host_home, &host_dotfiles, &selected_dotfiles),
+    ) {
+        MarkerDecision::AlreadyProvisioned => return init,
+        MarkerDecision::Uninspectable(reason) => {
+            thegn_core::msg::warn(&format!(
+                "host worktree pipeline: could not safely inspect provisioning marker: {reason}"
+            ));
+            return init;
         }
-    } else {
-        false
-    };
-
-    if already {
-        return init;
+        MarkerDecision::Run => {}
     }
     if sealed && (home_cfg.atuin || dropped_dotfiles > 0) {
         thegn_core::msg::warn(&format!(
@@ -776,6 +772,68 @@ fn with_sealed_scrub(
                 kind: StepKind::Exec(script),
             },
         );
+    }
+}
+
+/// Fill a planned sealed scrub step with the host dotfile digests. Called only
+/// once the marker probe says the plan must run, so an already-provisioned
+/// open never hashes host dotfiles. `dotfiles` runs only when the plan has a
+/// scrub step and the container home is usable; the step id, and so the
+/// provision generation, is unchanged.
+fn complete_sealed_scrub(
+    plan: &mut EnvPlan,
+    home: Result<&str, &str>,
+    dotfiles: impl FnOnce() -> Vec<(String, String)>,
+) {
+    let Ok(home) = home else {
+        return;
+    };
+    if let Some(step) = plan.steps.iter_mut().find(|s| s.id == SEALED_SCRUB_STEP) {
+        step.kind = StepKind::Exec(sealed_scrub_script(home, &dotfiles()));
+    }
+}
+
+/// What the provisioning-marker probe says about a planned pipeline.
+enum MarkerDecision {
+    /// The marker matches this generation: skip the plan.
+    AlreadyProvisioned,
+    /// The marker probe failed or returned an unexpected answer: do not run the plan.
+    Uninspectable(String),
+    /// The plan must run; its deferred inputs have been filled in.
+    Run,
+}
+
+/// Probe the container's provisioning marker and complete the plan only when
+/// it must run. The sealed scrub's digest closure runs after the probe says
+/// `NEED`, so an already-provisioned open and an uninspectable marker never
+/// hash host dotfiles.
+fn decide_marker_provisioning(
+    plan: &mut EnvPlan,
+    home: Result<&str, &str>,
+    generation: &str,
+    probe: impl FnOnce(&str, &str) -> Result<(bool, String, String), String>,
+    dotfile_digests: impl FnOnce() -> Vec<(String, String)>,
+) -> MarkerDecision {
+    let home_path = match home {
+        Ok(home) => home,
+        Err(reason) => {
+            complete_sealed_scrub(plan, Err(reason), dotfile_digests);
+            return MarkerDecision::Run;
+        }
+    };
+    match probe(home_path, generation) {
+        Ok((true, out, _)) if out.trim() == "HAVE" => MarkerDecision::AlreadyProvisioned,
+        Ok((true, out, _)) if out.trim() == "NEED" => {
+            complete_sealed_scrub(plan, Ok(home_path), dotfile_digests);
+            MarkerDecision::Run
+        }
+        result => {
+            let reason = match result {
+                Ok((_, _, err)) => err,
+                Err(error) => error,
+            };
+            MarkerDecision::Uninspectable(reason)
+        }
     }
 }
 
@@ -1612,6 +1670,108 @@ mod tests {
         assert_eq!(
             provision_generation(&with, None),
             provision_generation(&other, None)
+        );
+    }
+
+    #[test]
+    fn sealed_scrub_digests_are_computed_only_when_the_plan_runs() {
+        // Unsealed plans and an unusable home never read host dotfiles.
+        let mut unsealed = personal_plan(vec![], false);
+        let before = unsealed.clone();
+        let generation = provision_generation(&unsealed, None);
+        let decision = decide_marker_provisioning(
+            &mut unsealed,
+            Ok("/home/u"),
+            &generation,
+            |_, _| Ok((true, "NEED".into(), String::new())),
+            || panic!("no scrub step planned: host dotfiles must not be hashed"),
+        );
+        assert!(matches!(decision, MarkerDecision::Run));
+        assert_eq!(
+            provision_generation(&unsealed, None),
+            provision_generation(&before, None)
+        );
+        let mut no_home = personal_plan(vec![], false);
+        with_sealed_scrub(&mut no_home, true, Err("probe failed"), &[]);
+        let generation = provision_generation(&no_home, None);
+        let decision = decide_marker_provisioning(
+            &mut no_home,
+            Err("probe failed"),
+            &generation,
+            |_, _| panic!("unusable home: must not probe a marker"),
+            || panic!("unusable home: host dotfiles must not be hashed"),
+        );
+        assert!(matches!(decision, MarkerDecision::Run));
+        assert!(matches!(&no_home.steps[0].kind, StepKind::Exec(s) if s.contains("probe failed")));
+
+        // A matching HAVE marker skips the plan without computing digests.
+        let mut plan = personal_plan(vec![], false);
+        with_sealed_scrub(&mut plan, true, Ok("/home/u"), &[]);
+        let generation = provision_generation(&plan, None);
+        let mut probed = None;
+        let decision = decide_marker_provisioning(
+            &mut plan,
+            Ok("/home/u"),
+            &generation,
+            |home, probe_generation| {
+                assert_eq!(home, "/home/u");
+                probed = Some(probe_generation.to_string());
+                Ok((true, "HAVE".into(), String::new()))
+            },
+            || panic!("already provisioned: host dotfiles must not be hashed"),
+        );
+        assert!(matches!(decision, MarkerDecision::AlreadyProvisioned));
+        assert_eq!(probed.as_deref(), Some(generation.as_str()));
+        assert_eq!(provision_generation(&plan, None), generation);
+
+        // An uninspectable marker refuses the plan without computing digests.
+        for refused in [
+            Ok((false, String::new(), "marker unreadable".to_string())),
+            Ok((true, "UNEXPECTED".to_string(), String::new())),
+            Err("exec failed".to_string()),
+        ] {
+            let mut plan = personal_plan(vec![], false);
+            with_sealed_scrub(&mut plan, true, Ok("/home/u"), &[]);
+            let generation = provision_generation(&plan, None);
+            let decision = decide_marker_provisioning(
+                &mut plan,
+                Ok("/home/u"),
+                &generation,
+                |_, _| refused.clone(),
+                || panic!("refused marker: host dotfiles must not be hashed"),
+            );
+            assert!(matches!(decision, MarkerDecision::Uninspectable(_)));
+            assert_eq!(provision_generation(&plan, None), generation);
+        }
+
+        // NEED computes the digests exactly once, for the same generation, and
+        // completes the scrub script identically to the eager construction.
+        let mut plan = personal_plan(vec![], false);
+        with_sealed_scrub(&mut plan, true, Ok("/home/u"), &[]);
+        let generation = provision_generation(&plan, None);
+        let mut calls = 0;
+        let decision = decide_marker_provisioning(
+            &mut plan,
+            Ok("/home/u"),
+            &generation,
+            |home, probe_generation| {
+                assert_eq!(home, "/home/u");
+                assert_eq!(probe_generation, generation);
+                Ok((true, "NEED".into(), String::new()))
+            },
+            || {
+                calls += 1;
+                vec![entry(".zshrc", "z")]
+            },
+        );
+        assert!(matches!(decision, MarkerDecision::Run));
+        assert_eq!(calls, 1);
+        assert_eq!(provision_generation(&plan, None), generation);
+        let mut eager = personal_plan(vec![], false);
+        with_sealed_scrub(&mut eager, true, Ok("/home/u"), &[entry(".zshrc", "z")]);
+        assert_eq!(
+            plan.steps[0].kind, eager.steps[0].kind,
+            "the deferred script must equal the eagerly built one"
         );
     }
 

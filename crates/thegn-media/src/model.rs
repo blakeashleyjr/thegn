@@ -540,6 +540,7 @@ fn bounded_field(mut value: String) -> String {
             boundary -= 1;
         }
         value.truncate(boundary);
+        value.shrink_to_fit();
     }
     value
 }
@@ -612,6 +613,7 @@ impl QueuePage {
     pub fn from_rows(mut rows: Vec<QueueItem>) -> QueuePage {
         let total = rows.len();
         rows.truncate(MAX_QUEUE_ITEMS);
+        rows.shrink_to_fit();
         QueuePage { items: rows, total }
     }
 
@@ -633,6 +635,7 @@ impl PlaylistPage {
     pub fn from_rows(mut rows: Vec<Playlist>) -> PlaylistPage {
         let total = rows.len();
         rows.truncate(MAX_PLAYLISTS);
+        rows.shrink_to_fit();
         PlaylistPage { items: rows, total }
     }
 
@@ -681,6 +684,13 @@ mod tests {
         let page = QueuePage::from_rows(vec![QueueItem::default(); 2]);
         assert_eq!(page.total, 2);
         assert_eq!(page.hidden(), 0);
+
+        let oversized = MAX_QUEUE_ITEMS * 4;
+        let page = QueuePage::from_rows(vec![QueueItem::default(); oversized]);
+        assert_eq!(page.items.len(), MAX_QUEUE_ITEMS);
+        assert_eq!(page.total, oversized);
+        assert_eq!(page.hidden(), oversized - MAX_QUEUE_ITEMS);
+        assert!(page.items.capacity() <= MAX_QUEUE_ITEMS);
     }
 
     #[test]
@@ -702,6 +712,18 @@ mod tests {
         let page = PlaylistPage::from_rows((0..2).map(row).collect());
         assert_eq!(page.total, 2);
         assert_eq!(page.hidden(), 0);
+
+        let oversized = MAX_PLAYLISTS * 8;
+        let page = PlaylistPage::from_rows((0..oversized).map(row).collect());
+        assert_eq!(page.items.len(), MAX_PLAYLISTS);
+        assert_eq!(page.total, oversized);
+        assert_eq!(page.hidden(), oversized - MAX_PLAYLISTS);
+        assert_eq!(page.items[0].id, "playlist-0");
+        assert_eq!(
+            page.items[MAX_PLAYLISTS - 1].id,
+            format!("playlist-{}", MAX_PLAYLISTS - 1)
+        );
+        assert!(page.items.capacity() <= MAX_PLAYLISTS);
     }
 
     #[test]
@@ -1046,6 +1068,8 @@ mod tests {
         }
         .admitted();
         assert_eq!(large.title.len(), MAX_FIELD_BYTES);
+        assert_eq!(large.title, "x".repeat(MAX_FIELD_BYTES));
+        assert!(large.title.capacity() <= MAX_FIELD_BYTES);
 
         let oversized_art_url = MediaState {
             art_url: Some("u".repeat(MAX_FIELD_BYTES + 1)),

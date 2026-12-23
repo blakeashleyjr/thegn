@@ -21,7 +21,7 @@ pub enum SourceKind {
     Repo,
     /// Daemon sessions with a live lease.
     Session,
-    /// Registered remote hosts.
+    /// Registered `[host.<name>]` aliases (named hosts recorded in the state DB).
     Host,
 
     // --- implemented, config-derived ----------------------------------------
@@ -850,6 +850,11 @@ pub const CATALOG: &[Slot] = &[
     slot(
         "dispatch wait",
         "row",
+        SourceKind::Reserved(Reserved::DispatchRow),
+    ),
+    slot(
+        "dispatch wait",
+        "rows",
         SourceKind::Reserved(Reserved::DispatchRow),
     ),
     slot(

@@ -63,12 +63,32 @@ pub fn strip_non_speech(text: &str, language: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut removed = false;
     let mut rest = text;
+    // Once a closer is missing from the remaining text it stays missing, so
+    // later openers of that kind skip the search. Without this every
+    // unclosed opener rescans the rest of the text, which is quadratic.
+    let mut no_square_close = false;
+    let mut no_paren_close = false;
     while let Some(pos) = rest.find(['[', '(']) {
         out.push_str(&rest[..pos]);
         let open = rest[pos..].chars().next().unwrap_or('[');
         let close = if open == '[' { ']' } else { ')' };
         let inner_start = pos + open.len_utf8();
-        let Some(rel) = rest[inner_start..].find(close) else {
+        let known_unclosed = if open == '[' {
+            no_square_close
+        } else {
+            no_paren_close
+        };
+        let found = if known_unclosed {
+            None
+        } else {
+            rest[inner_start..].find(close)
+        };
+        let Some(rel) = found else {
+            if open == '[' {
+                no_square_close = true;
+            } else {
+                no_paren_close = true;
+            }
             // Unclosed opener: keep it literally and keep scanning after it.
             out.push_str(&rest[pos..inner_start]);
             rest = &rest[inner_start..];
@@ -147,19 +167,30 @@ fn alnum_lower(text: &str) -> String {
 
 /// Byte index where a trailing credit starts, if `text` ends with one at a
 /// word boundary.
+///
+/// The lowercased alphanumeric suffix is grown one character at a time from
+/// the end, so a long trailing run of punctuation or whitespace costs one step
+/// per character. Only alphanumeric starts are tried: a match starting at a
+/// non-alphanumeric index has the same suffix as the next alphanumeric index,
+/// which is visited first and is always at a word boundary.
 fn trailing_credit_start(text: &str, credits: &[String]) -> Option<usize> {
     let max_len = credits.iter().map(String::len).max()?;
-    for (index, _) in text.char_indices().rev() {
-        // Build at most `max_len + 1` characters so the walk stays bounded.
-        let suffix: String = text[index..]
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .flat_map(char::to_lowercase)
-            .take(max_len + 1)
-            .collect();
-        if suffix.len() > max_len {
+    // Lowercased alphanumeric characters of the suffix, last character first.
+    let mut reversed: Vec<char> = Vec::new();
+    let mut suffix_len = 0;
+    for (index, ch) in text.char_indices().rev() {
+        if !ch.is_alphanumeric() {
+            continue;
+        }
+        let lower: Vec<char> = ch.to_lowercase().collect();
+        for c in lower.into_iter().rev() {
+            suffix_len += c.len_utf8();
+            reversed.push(c);
+        }
+        if suffix_len > max_len {
             break;
         }
+        let suffix: String = reversed.iter().rev().collect();
         if credits.contains(&suffix) {
             let at_boundary = text[..index]
                 .chars()
@@ -250,27 +281,35 @@ impl Replacements {
                 .then(a.start.cmp(&b.start))
                 .then(a.rule.cmp(&b.rule))
         });
-        let mut accepted: Vec<Candidate> = Vec::new();
+        // Accepted spans are disjoint and keyed by start, so their ends rise
+        // with their starts: only the last span starting before a candidate's
+        // end can overlap it. A linear scan here is quadratic in the matches.
+        let mut kept: std::collections::BTreeMap<usize, Candidate> =
+            std::collections::BTreeMap::new();
         for candidate in candidates {
-            let overlaps = accepted
-                .iter()
-                .any(|kept| candidate.start < kept.end && kept.start < candidate.end);
+            let overlaps = kept
+                .range(..candidate.end)
+                .next_back()
+                .is_some_and(|(_, prior)| prior.end > candidate.start);
             if !overlaps {
-                accepted.push(candidate);
+                kept.insert(candidate.start, candidate);
             }
         }
-        accepted.sort_by_key(|candidate| candidate.start);
+        let accepted: Vec<Candidate> = kept.into_values().collect();
 
         let mut out = String::with_capacity(text.len());
         let mut cursor = 0;
-        for candidate in &accepted {
+        for (index, candidate) in accepted.iter().enumerate() {
             out.push_str(&text[cursor..candidate.start]);
             let to = &self.rules[candidate.rule].to;
             if to.is_empty() {
                 // Deletion drops one adjacent space: the following one, or the
                 // preceding one at the end of a sentence. Never consume a space
-                // that belongs to another accepted match.
-                let next_is_match = accepted.iter().any(|other| other.start == candidate.end);
+                // that belongs to another accepted match. Starts are distinct
+                // and sorted, so only the next match can start at this end.
+                let next_is_match = accepted
+                    .get(index + 1)
+                    .is_some_and(|other| other.start == candidate.end);
                 if !next_is_match && text[candidate.end..].starts_with(' ') {
                     cursor = candidate.end + 1;
                 } else {
@@ -453,6 +492,24 @@ mod tests {
         assert_eq!(run(&[rule("", "x")], "hello"), "hello");
         assert_eq!(process(&[], "hello".into()), "hello");
     }
+
+    #[test]
+    fn many_matches_resolve_in_near_linear_time() {
+        // A provider transcript can be 1 MiB and is finalized on the host
+        // event loop. Each candidate used to be checked against every accepted
+        // match, which is quadratic in the match count and stalls the loop.
+        let text = "um ".repeat(300_000);
+        let started = std::time::Instant::now();
+        assert_eq!(run(&[rule("um", "")], &text), "");
+        let text = "a b ".repeat(200_000);
+        let expected = "x y ".repeat(200_000);
+        assert_eq!(run(&[rule("a", "x"), rule("b", "y")], &text), expected);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -546,6 +603,38 @@ mod strip_tests {
     #[test]
     fn unclosed_bracket_is_kept() {
         assert_eq!(en("[hello (music"), "[hello (music");
+    }
+
+    #[test]
+    fn long_trailing_non_alphanumeric_run_is_linear() {
+        // The credit walk used to rescan the whole trailing run from every
+        // index, which is quadratic on a 1 MiB provider transcript.
+        let text = format!("Ship it{}", ".".repeat(1 << 20));
+        let started = std::time::Instant::now();
+        assert_eq!(en(&text), text);
+        let text = format!("Ship it. Thanks for watching{}", "!".repeat(1 << 20));
+        assert_eq!(en(&text), "Ship it.");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn many_unclosed_openers_are_linear() {
+        // Each unclosed opener used to search the rest of the text for its
+        // closer, which is quadratic on a long run of openers.
+        let text = "[(".repeat(1 << 19);
+        let started = std::time::Instant::now();
+        assert_eq!(en(&text), text);
+        let text = format!("{}[music] done", "(".repeat(1 << 20));
+        assert_eq!(en(&text), format!("{} done", "(".repeat(1 << 20)));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
