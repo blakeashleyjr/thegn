@@ -344,7 +344,8 @@ else. A week is how long you have to notice.
   `--json` `warnings` array.
 
 Set `merged_ttl_secs = 0` to keep merged worktrees indefinitely (the same
-as `on_landed = "move"`), or `on_landed = "remove"` to delete immediately
+as `on_landed = "move"`: neither `--force` nor the panel's **`c`** removes
+them; **`c`** clears only the landed rows), or `on_landed = "remove"` to delete immediately
 with no grace period at all.
 
 A one-shot **`thegn land`** (the blessed alternative to `git checkout main

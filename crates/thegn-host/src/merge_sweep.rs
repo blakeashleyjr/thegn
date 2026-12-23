@@ -438,8 +438,9 @@ fn sweep_with_cancel(
     // `expire` is the only mode with a grace period to end. Under `move` the
     // worktree is meant to stay; under `remove`/`detach` it is already gone.
     // A forced sweep still honors this — "clear merged" under `move` would
-    // delete worktrees the config says to keep.
-    if mq.on_landed != OnLanded::Expire {
+    // delete worktrees the config says to keep. `merged_ttl_secs = 0` is the
+    // documented "keep indefinitely" spelling of the same policy.
+    if mq.on_landed != OnLanded::Expire || mq.merged_ttl_secs == 0 {
         return report;
     }
     let db = match Db::open() {
@@ -527,7 +528,9 @@ fn sweep_with_db_cancel(
         return report;
     }
     let mq = cfg.repo_merge_queue(repo_root);
-    if mq.on_landed != OnLanded::Expire {
+    // `merged_ttl_secs = 0` keeps merged worktrees indefinitely, the same as
+    // `move`: a forced sweep must not delete what that setting keeps either.
+    if mq.on_landed != OnLanded::Expire || mq.merged_ttl_secs == 0 {
         return report;
     }
     let target = crate::integrate::resolve_target(&mq, repo_root);
@@ -2160,6 +2163,28 @@ mod tests {
         assert!(!wt.exists());
         assert_eq!(db.list_merge_queue().unwrap().len(), 1);
         assert!(db.worktree_record(wt.to_str().unwrap()).unwrap().is_none());
+    }
+
+    #[test]
+    fn zero_ttl_keeps_landed_worktrees_even_when_forced() {
+        let isolation = crate::merge_lifecycle::TestIsolation::new();
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let db = Db::open_memory().unwrap();
+        let (root, wt) = fixture(&parent, "zero-ttl", &db, &isolation);
+        let mut cfg = local_config();
+        cfg.merge_queue.on_landed = OnLanded::Expire;
+        cfg.merge_queue.target_branch = "main".into();
+        cfg.merge_queue.merged_ttl_secs = 0;
+
+        let before = db.list_merge_queue().unwrap();
+        for force in [false, true] {
+            let report = sweep_with_db(&cfg, &root, force, &db);
+            assert!(report.is_empty(), "force={force}: {report:?}");
+            assert!(wt.exists(), "force={force}");
+            assert_eq!(db.list_merge_queue().unwrap(), before, "force={force}");
+            assert!(db.worktree_record(wt.to_str().unwrap()).unwrap().is_some());
+        }
     }
 
     #[test]

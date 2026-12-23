@@ -56,7 +56,7 @@ pub enum Action {
     /// gesture. A merged worktree you have gone back to and edited is never
     /// swept, with or without `--force`.
     Sweep {
-        /// Collect every merged worktree now, ignoring the remaining grace period.
+        /// Collect merged worktrees with a positive grace period, ignoring the remaining time.
         #[arg(long)]
         force: bool,
         /// Emit a JSON report instead of the human log.
@@ -1272,6 +1272,23 @@ fn sweep(cfg: &Config, force: bool, json: bool) -> Result<()> {
         outln!(
             "Nothing to sweep: [merge_queue] on_landed = \"{}\", so merged worktrees are not held for a grace period.",
             mq.on_landed.as_str()
+        );
+        return Ok(());
+    }
+    // `merged_ttl_secs = 0` keeps merged worktrees indefinitely (like `move`),
+    // so `--force` has nothing to end either; say so instead of an empty sweep.
+    if mq.merged_ttl_secs == 0 {
+        if json {
+            let mut doc =
+                crate::merge_sweep::sweep_json(&crate::merge_sweep::SweepReport::default());
+            doc["skipped"] = serde_json::json!({
+                "reason": "merged_ttl_secs",
+                "merged_ttl_secs": 0,
+            });
+            return super::emit_json(&doc);
+        }
+        outln!(
+            "Nothing to sweep: [merge_queue] merged_ttl_secs = 0, so merged worktrees are kept indefinitely."
         );
         return Ok(());
     }

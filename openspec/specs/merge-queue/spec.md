@@ -699,6 +699,13 @@ honor the per-repo `[workspace.<slug>.merge_queue]` overlay. With
   `merged_folder`, and under `expire` it remains a sweep candidate once
   `merged_ttl_secs` elapses
 
+#### Scenario: A zero grace period keeps merged worktrees like move
+
+- **WHEN** `on_landed = "expire"` and `merged_ttl_secs = 0`, and a sweep runs
+  on the clock, with `thegn merge sweep --force`, or from the panel's clear
+- **THEN** no merged worktree is removed, the same as `on_landed = "move"`;
+  the panel's clear removes only the landed rows
+
 #### Scenario: Dequeue leaves user folders alone
 
 - **WHEN** a queued worktree that the user had hand-filed into their own
