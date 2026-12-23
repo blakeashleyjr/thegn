@@ -420,7 +420,9 @@ fn user_gnupg_mount_never_reaches_a_sealed_argv() {
         "t",
         SandboxProfile::Sealed,
         Placement::Local,
-    ) else {
+    )
+    .ok()
+    .flatten() else {
         assert!(!thegn_core::testenv::require_or_skip(
             "a resolvable sealed bwrap spec",
             false,
@@ -722,6 +724,7 @@ fn sealed_systemd_allowlist_survives_auto_caches_off() {
         SandboxProfile::Sealed,
         Placement::Local,
     )
+    .expect("resolve")
     .expect("ready Systemd should resolve a sealed spec");
     assert_eq!(spec.backend, Backend::Systemd);
     assert!(

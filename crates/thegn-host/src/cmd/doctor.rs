@@ -683,7 +683,11 @@ fn stage_worker_status(cfg: &Config) -> StageWorkerStatus {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("stage-worker");
-    let spec = thegn_core::sandbox::resolve(&cfg.sandbox, &loc, name);
+    // on_missing = "fail" with no backend reads as "no sandbox" here; doctor
+    // diagnoses, never exits.
+    let spec = thegn_core::sandbox::resolve(&cfg.sandbox, &loc, name)
+        .ok()
+        .flatten();
     let git_common_dir = thegn_core::util::git_out_path(
         &worktree,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],

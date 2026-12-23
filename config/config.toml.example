@@ -3309,9 +3309,8 @@ inject_devshell = false
 # chain itself names `host` (the default floor still refuses a host launch):
 #   warn   — open the pane on the host and show a banner (legacy explicit policy).
 #   prompt — currently behaves like warn (the picker layer may offer choices).
-#   fail   — worktree panes: refuse that pane with a halt modal. (Terminal tabs
-#            and queue agent handoffs still use the older behaviour and exit
-#            thegn — known debt.)
+#   fail   — refuse that pane or command with an error; a later backend_chain
+#            entry that works is still used.
 on_missing = "warn"
 
 # ── Failover when the SELECTED environment can't be brought up ─────────────────

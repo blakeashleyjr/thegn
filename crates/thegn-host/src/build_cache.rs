@@ -1063,6 +1063,8 @@ mod tests {
             std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).ok()?;
         let loc = thegn_core::remote::GitLoc::for_worktree(&root);
         thegn_core::sandbox::resolve(&sandbox, &loc, "cache-policy-test")
+            .ok()
+            .flatten()
     }
 
     // The policy tests below render (but never execute) bwrap argv. Keep their
