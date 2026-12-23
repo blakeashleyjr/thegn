@@ -205,9 +205,14 @@ blocker connection is complete.
 Branch-from-issue actions SHALL retain the issue link for each concurrent
 worktree creation, resolve the canonical workspace root off the event loop, and
 retain the issue link when a recoverable sandbox failure keeps the worktree.
-Kaneo label removal SHALL reject an empty label name before calling the
-provider. Agent dispatch failures SHALL be surfaced as alert notifications with
-the failure detail.
+Start-from-issue actions SHALL resolve their workspace candidate to the main
+worktree off the event loop before registering a new worktree, skipping empty
+home candidates. A failed pre-launch agent dispatch SHALL roll back its
+checkout, retire its roster row only while it is still queued so a concurrent
+verdict is preserved, and remove only the issue link the dispatch itself
+inserted, keeping pre-existing and account-scoped links. Kaneo label removal
+SHALL reject an empty label name before calling the provider. Agent dispatch
+failures SHALL be surfaced as alert notifications with the failure detail.
 
 #### Scenario: Concurrent issue branches retain both links
 
@@ -222,6 +227,29 @@ the failure detail.
   workspace
 - **THEN** `b` resolves the canonical main worktree on a blocking worker before
   it starts creation
+
+#### Scenario: Starting from a subdirectory or linked checkout uses the main worktree
+
+- **WHEN** the session names a home subdirectory or a legacy session focuses a
+  linked checkout
+- **THEN** `s` skips any empty home candidate and resolves the canonical main
+  worktree on a blocking worker before it starts creation
+
+#### Scenario: A failed pre-launch dispatch retires its new row and link
+
+- **WHEN** a waiting post-create hook fails after an agent dispatch queued its
+  roster row and inserted its issue link
+- **THEN** the checkout and registry row are rolled back, the queued row becomes
+  terminal, and only the newly inserted link is removed
+- **AND** a pre-existing account-scoped link survives, and a concurrent status
+  verdict is not overwritten
+
+#### Scenario: A failed rollback preserves registry and link state
+
+- **WHEN** rolling back a failed pre-launch dispatch does not remove the
+  checkout
+- **THEN** the queued roster row is retired while the registry row and issue
+  link are left intact
 
 #### Scenario: A halted issue branch retains its link
 

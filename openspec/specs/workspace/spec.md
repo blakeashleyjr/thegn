@@ -211,7 +211,9 @@ indices shift. When a whole group is removed, the host SHALL discard its marks
 from `respawn_crash_count`, `shell_watchdog_fired`, and
 `shell_watchdog_extended`, and shift later groups' marks to their new indices.
 The whole-group guarantee in THE-3604 applies to those three positional
-collections.
+collections. Removing one workspace's groups SHALL keep focus on the surviving
+group that was active when it belonged to a different workspace, rather than
+shifting focus to an unrelated group.
 
 #### Scenario: Close a tab with a neighbor to its right
 
@@ -224,6 +226,13 @@ collections.
 - **WHEN** a live worktree or terminal group is removed from a session
 - **THEN** later groups retain their own respawn and startup-watchdog state at
   their new positions
+
+#### Scenario: Removing another workspace keeps the focused group
+
+- **WHEN** the user removes a workspace while focus is on a group in another
+  workspace
+- **THEN** the surviving focused group remains active instead of shifting to an
+  unrelated group
 
 ### Requirement: Delete a workspace with confirmation, keeping files optional
 
