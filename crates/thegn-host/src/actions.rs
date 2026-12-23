@@ -20,7 +20,7 @@ use crate::hydrate::{RefreshKind, active_tab_path};
 use crate::panes::{Panes, tool_drawer_argv};
 use crate::run::SidebarState;
 use crate::session::Session;
-use thegn_core::store::{CacheStore, NotificationStore};
+use thegn_core::store::CacheStore;
 
 fn split_pane_at(tab: &mut crate::session::Tab, pane: u32, new: u32) -> bool {
     let op = crate::session::SessionOp::SplitPane {

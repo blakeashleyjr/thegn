@@ -120,7 +120,7 @@ fn intrudes_on_sibling(
         .any(|other| in_sibling_namespace(ns, owner, other.name))
         || reserved
             .iter()
-            .any(|other| in_sibling_namespace(ns, owner, *other))
+            .any(|other| in_sibling_namespace(ns, owner, other))
 }
 
 /// Aggregate every upstream's exposed tools into one table. Upstreams are

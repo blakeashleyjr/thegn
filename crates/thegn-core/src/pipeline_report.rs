@@ -646,7 +646,7 @@ fn is_explicit_gate_failure(result: &str) -> bool {
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .filter(|word| !word.is_empty())
         .collect();
-    let has_word = |bad: &str| words.iter().any(|word| *word == bad);
+    let has_word = |bad: &str| words.contains(&bad);
     let has_phrase = |phrase: &[&str]| words.windows(phrase.len()).any(|window| window == phrase);
     has_word("failed")
         || has_word("failure")

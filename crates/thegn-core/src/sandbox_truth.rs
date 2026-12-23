@@ -208,11 +208,10 @@ fn shell_command_body(args: &[String]) -> Option<&str> {
                     };
                 }
                 // These long options consume the next word when not `=value`.
-                "rcfile" | "init-file" => {
-                    if inline_value.is_none() {
+                "rcfile" | "init-file"
+                    if inline_value.is_none() => {
                         index += 1;
                     }
-                }
                 _ => {}
             }
             index += 1;

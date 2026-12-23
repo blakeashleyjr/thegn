@@ -1020,9 +1020,8 @@ fn wait_for_proxy_exit_with(
             return true;
         }
         if target.is_none() {
-            target = load_secret()
-                .ok()
-                .and_then(|secret| listen_addr(old_cfg).ok().map(|addr| (addr, secret)));
+            target = listen_addr(old_cfg).ok().zip(load_secret()
+                .ok());
         }
         target
             .as_ref()

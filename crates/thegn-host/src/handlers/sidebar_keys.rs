@@ -3008,7 +3008,7 @@ mod tests {
             sidebar_rows: git_rows,
             ..Default::default()
         };
-        let mut sb = SidebarState {
+        let sb = SidebarState {
             cursor: git_home,
             ..Default::default()
         };

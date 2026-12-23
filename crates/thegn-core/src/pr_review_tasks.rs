@@ -20,7 +20,7 @@ pub const MAX_REVIEW_EVENT_FIELD_CHARS: usize = 8 * 1024;
 const MAX_IDENTITY_FIELD_CHARS: usize = 2 * 1024;
 const MAX_REVISION_COMMENTS: usize = 64;
 const REVIEW_PROMPT_OMISSION_MARKER: &str = "\n... task data omitted ...\n";
-const REVIEW_FRAME_MARKERS: [(&'static str, bool, &'static str); 6] = [
+const REVIEW_FRAME_MARKERS: [(&str, bool, &str); 6] = [
     ("<remote-body>", true, "remote-body"),
     ("</remote-body>", false, "remote-body"),
     ("<review-comment data>", true, "review-comment data"),
