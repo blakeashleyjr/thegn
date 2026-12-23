@@ -372,9 +372,11 @@ file collision checks against an active sibling. A collision can only be
 waived through the separate authorized scope-override path; the frontmatter
 value itself is descriptive metadata and grants no authority. Frontmatter
 supports full-line `#` comments and trailing comments after a closed inline
-list (for example, `files: [src/a.rs] # core`). Hash characters remain literal
-in block-list items and scalar values, including paths such as
-`docs/Release #1.md`.
+list (for example, `files: [src/a.rs] # core`). Hash and bracket characters
+remain literal in inline-list items, block-list items and scalar values,
+including paths such as `docs/Release [2026] #1.md`. An inline list whose
+closing `]` is ambiguous or is followed by non-comment text MUST be refused
+rather than silently truncating its paths.
 
 #### Scenario: A worker names an active sibling in `overlaps:`
 

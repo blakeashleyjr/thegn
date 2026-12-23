@@ -736,10 +736,21 @@ fetching and signature display.
 
 ### Requirement: Gitlinks are atomic patch entries
 
-Mode `160000` and `Subproject commit` records SHALL classify a change as a
-submodule. A partial gitlink line selection MUST be rejected; a whole-entry
+Mode `160000` header metadata and `Subproject commit` records SHALL classify a
+change as a submodule. Explicit non-gitlink mode metadata (`index` mode, `new
+file mode`, `deleted file mode`, `old mode`, `new mode`) SHALL take precedence
+over the `Subproject commit` body heuristic, so a regular file whose text
+contains pointer-like lines is not classified as a submodule; the
+all-pointer-line heuristic SHALL apply only when a diff carries no explicit
+mode metadata. A partial gitlink line selection MUST be rejected; a whole-entry
 selection SHALL use atomic stage/restore semantics rather than a partial text
 patch.
+
+#### Scenario: A regular file mentioning a pointer line stays stageable
+
+- **WHEN** a patch declares mode `100644` and its hunk replaces a line starting
+  with `Subproject commit`
+- **THEN** it is classified as a regular file and line-stageable
 
 #### Scenario: Half a pointer cannot be staged
 
