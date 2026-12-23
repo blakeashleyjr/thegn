@@ -34,4 +34,5 @@ tokio = { version = "1", features = [
   "sync",
   "time",
 ] }
-url = "2"
+# Invitation parsing (THE-3970) comes from the shared client.
+thegn-client = { path = "../../../crates/thegn-client", features = ["iroh"] }

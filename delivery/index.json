@@ -2483,6 +2483,22 @@
       "summary": "Recognize and group harness-owned worktrees, protect work that needs attention, and add branch-preserving cleanup; sidebar and prune integration remain open."
     },
     {
+      "change": "gui-client-iroh-transport",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-3728",
+          "project": "Client API & Remote Access"
+        },
+        {
+          "issue": "THE-3970",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "The native GUI Iroh transport (caller-persisted peer identity, static stream classes, timed-out upgrade and deadline regressions) and the shared v1/v2 invitation parser are implemented; the direct and relay integration runs, RT-5 session integration and central verification remain pending."
+    },
+    {
       "change": "harden-git-control-pins",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

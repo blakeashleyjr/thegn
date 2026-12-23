@@ -1,0 +1,710 @@
+//! The Iroh transport: the control API over one persistent Iroh QUIC
+//! connection to a `thegn` host's control endpoint.
+//!
+//! The host serves the same HTTP/WebSocket router on its Iroh endpoint as on
+//! its unix socket and TCP listener, one bidirectional QUIC stream per HTTP
+//! exchange or WebSocket (`thegn_svc::control::iroh`). So this transport
+//! differs from [`super::NativeTransport`] only in how it dials: instead of a
+//! socket per request it keeps one QUIC connection (and one local Iroh
+//! endpoint) for its whole life and opens a stream on it per request. The
+//! request framing and the WebSocket wrapper are `native.rs`'s own.
+//!
+//! The connection is dialled lazily on first use and dialled again when the
+//! host closed it (the host expires a connection with no open stream) or when
+//! a request on it failed underneath, so a restarted host is reached on the
+//! next call. Address lookup is never enabled: the endpoint id and its direct
+//! addresses (and, when allowed, the relay URL) come from the caller, normally
+//! from a pairing invitation. Every request carries the bearer token: the host
+//! never treats an Iroh peer as implicit admin.
+//!
+//! Requires a tokio runtime with the `net` and `time` drivers to be current
+//! when the futures are polled.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use iroh::TransportAddr;
+use iroh::endpoint::Connection;
+
+use super::check_bearer_token;
+use super::native::{
+    BoxIo, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_RESPONSE, DEFAULT_REQUEST_TIMEOUT, exchange_over,
+    ws_connection, ws_handshake, ws_request,
+};
+use crate::error::ClientError;
+use crate::transport::{BoxFuture, HttpRequest, HttpResponse, Transport, WsConnection};
+
+/// The ALPN of the host's control endpoint (`thegn_svc::control::iroh`).
+pub const IROH_CONTROL_ALPN: &[u8] = b"thegn/control/v1";
+
+/// The `Host` header (and WebSocket URL authority) sent over Iroh. The peer is
+/// named by its endpoint id, not a host name, so this is a fixed label.
+const IROH_HOST: &str = "thegn-iroh";
+
+/// Whether the transport may reach the host through a relay server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IrohRelay {
+    /// Direct only: the address must carry a concrete IP socket address, and
+    /// a relay URL in it is refused.
+    #[default]
+    Disabled,
+    /// Also dial the relay URLs the address names (and only those); a relay
+    /// URL that carries credentials or a query is refused.
+    FromAddress,
+}
+
+/// The Iroh [`Transport`]. See the module docs.
+pub struct IrohTransport {
+    addr: iroh::EndpointAddr,
+    secret_key: iroh::SecretKey,
+    token: String,
+    relay: IrohRelay,
+    #[cfg(feature = "iroh-test-relay")]
+    trust_test_relay: bool,
+    pub connect_timeout: Duration,
+    pub request_timeout: Duration,
+    pub max_response: usize,
+    session: tokio::sync::Mutex<Session>,
+}
+
+/// The local endpoint (bound once) and the current connection, if any.
+#[derive(Default)]
+struct Session {
+    endpoint: Option<iroh::Endpoint>,
+    connection: Option<Connection>,
+}
+
+impl std::fmt::Debug for IrohTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IrohTransport")
+            .field("endpoint_id", &self.addr.id)
+            .field("relay", &self.relay)
+            .field("token", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl IrohTransport {
+    /// A transport for the host at `addr`, authenticating with `token` and
+    /// using `secret_key` as the stable local Iroh identity. The address and
+    /// token are checked here, before anything is dialled.
+    pub fn new(
+        addr: iroh::EndpointAddr,
+        token: impl Into<String>,
+        relay: IrohRelay,
+        secret_key: iroh::SecretKey,
+    ) -> Result<Self, ClientError> {
+        let token = token.into();
+        if token.is_empty() {
+            return Err(ClientError::InvalidCredential(
+                "an Iroh control endpoint needs a bearer token",
+            ));
+        }
+        check_bearer_token(&token)?;
+        check_address(&addr, relay)?;
+        Ok(Self {
+            addr,
+            secret_key,
+            token,
+            relay,
+            #[cfg(feature = "iroh-test-relay")]
+            trust_test_relay: false,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            max_response: DEFAULT_MAX_RESPONSE,
+            session: tokio::sync::Mutex::new(Session::default()),
+        })
+    }
+
+    /// Test only: accept the self-signed certificate of an in-process relay.
+    #[cfg(feature = "iroh-test-relay")]
+    #[must_use]
+    pub fn trust_test_relay(mut self) -> Self {
+        self.trust_test_relay = true;
+        self
+    }
+
+    /// The host's endpoint id.
+    pub fn endpoint_id(&self) -> iroh::EndpointId {
+        self.addr.id
+    }
+
+    fn relay_mode(&self) -> iroh::endpoint::RelayMode {
+        use iroh::endpoint::RelayMode;
+
+        // Iroh probes every relay in its map, so the map holds only the relays
+        // this address names.
+        let relays = self.addr.relay_urls().cloned().collect::<iroh::RelayMap>();
+        match self.relay {
+            IrohRelay::FromAddress if !relays.is_empty() => RelayMode::Custom(relays),
+            _ => RelayMode::Disabled,
+        }
+    }
+
+    async fn bind(&self) -> Result<iroh::Endpoint, ClientError> {
+        use iroh::endpoint::presets::Minimal;
+
+        // `Minimal`, not the n0 preset: that would turn on n0 DNS lookup.
+        let builder = iroh::Endpoint::builder(Minimal)
+            .secret_key(self.secret_key.clone())
+            .alpns(vec![IROH_CONTROL_ALPN.to_vec()])
+            .relay_mode(self.relay_mode());
+        #[cfg(feature = "iroh-test-relay")]
+        let builder = if self.trust_test_relay {
+            builder.ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
+        } else {
+            builder
+        };
+        builder
+            .clear_address_lookup()
+            .bind()
+            .await
+            .map_err(|e| ClientError::Connect(format!("bind Iroh client endpoint: {e}")))
+    }
+
+    /// The live connection, dialling one when there is none or the host
+    /// closed the last one.
+    async fn connection(&self) -> Result<Connection, ClientError> {
+        let mut session = self.session.lock().await;
+        if let Some(live) = session
+            .connection
+            .as_ref()
+            .filter(|c| c.close_reason().is_none())
+        {
+            return Ok(live.clone());
+        }
+        session.connection = None;
+        let endpoint = match &session.endpoint {
+            Some(endpoint) => endpoint.clone(),
+            None => {
+                let endpoint = self.bind().await?;
+                session.endpoint = Some(endpoint.clone());
+                endpoint
+            }
+        };
+        let connection = endpoint
+            .connect(self.addr.clone(), IROH_CONTROL_ALPN)
+            .await
+            .map_err(|e| ClientError::Connect(format!("connect to Iroh control endpoint: {e}")))?;
+        session.connection = Some(connection.clone());
+        Ok(connection)
+    }
+
+    /// Close `failed` and drop it from the cache if it is still the cached
+    /// connection. A later call then dials afresh without waiting on a dial.
+    fn forget(&self, failed: &Connection) {
+        failed.close(0u32.into(), b"exchange failed");
+        let Ok(mut session) = self.session.try_lock() else {
+            return;
+        };
+        if session
+            .connection
+            .as_ref()
+            .is_some_and(|c| c.stable_id() == failed.stable_id())
+        {
+            session.connection = None;
+        }
+    }
+
+    /// One fresh bidirectional stream, and the connection it is on. A stream
+    /// that cannot be opened on the cached connection gets one retry on a
+    /// fresh connection: the host may have expired it a moment ago.
+    async fn open_stream(
+        &self,
+        priority: i32,
+        used_connection: &mut Option<Connection>,
+    ) -> Result<(BoxIo, Connection), ClientError> {
+        let open = async {
+            let connection = self.connection().await?;
+            *used_connection = Some(connection.clone());
+            match connection.open_bi().await {
+                Ok((send, recv)) => {
+                    send.set_priority(priority).map_err(|_| {
+                        ClientError::Connect("set Iroh stream priority on a closed stream".into())
+                    })?;
+                    return Ok((Box::new(tokio::io::join(recv, send)) as BoxIo, connection));
+                }
+                Err(_) => self.forget(&connection),
+            }
+            let connection = self.connection().await?;
+            *used_connection = Some(connection.clone());
+            let (send, recv) = connection
+                .open_bi()
+                .await
+                .map_err(|e| ClientError::Connect(format!("open Iroh control stream: {e}")))?;
+            send.set_priority(priority)
+                .map_err(|_| {
+                    ClientError::Connect("set Iroh stream priority on a closed stream".into())
+                })?;
+            Ok((Box::new(tokio::io::join(recv, send)) as BoxIo, connection))
+        };
+        tokio::time::timeout(self.connect_timeout, open)
+            .await
+            .map_err(|_| {
+                ClientError::Connect(format!("timed out after {:?}", self.connect_timeout))
+            })?
+    }
+
+    async fn exchange(
+        &self,
+        req: HttpRequest,
+        used_connection: &mut Option<Connection>,
+    ) -> Result<HttpResponse, ClientError> {
+        let (io, connection) = self.open_stream(10, used_connection).await?;
+        let result = exchange_over(io, &req, IROH_HOST, Some(&self.token), self.max_response).await;
+        if matches!(result, Err(ClientError::Transport(_))) {
+            self.forget(&connection);
+        }
+        result
+    }
+
+    async fn open_ws(&self, path: String) -> Result<Box<dyn WsConnection>, ClientError> {
+        let req = ws_request(IROH_HOST, &path, Some(&self.token))?;
+        let priority = websocket_priority(&path);
+        let mut used_connection = None;
+        let handshake = async {
+            let (io, connection) = self.open_stream(priority, &mut used_connection).await?;
+            let result = ws_handshake(req, io).await;
+            if matches!(result, Err(ClientError::Connect(_))) {
+                self.forget(&connection);
+            }
+            result
+        };
+        let ws = match tokio::time::timeout(self.connect_timeout, handshake).await {
+            Ok(result) => result?,
+            Err(_) => {
+                if let Some(connection) = used_connection.as_ref() {
+                    self.forget(connection);
+                }
+                return Err(ClientError::Connect(format!(
+                    "timed out after {:?}",
+                    self.connect_timeout
+                )));
+            }
+        };
+        // QUIC has its own idle timeout, but a host that stops answering
+        // while the connection lingers is found by the same ping/read-idle
+        // bound the TCP transport uses.
+        Ok(ws_connection(ws, true))
+    }
+}
+
+impl Transport for IrohTransport {
+    fn request(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, ClientError>> {
+        Box::pin(async move {
+            let timeout = req.timeout.unwrap_or(self.request_timeout);
+            let mut used_connection = None;
+            match tokio::time::timeout(timeout, self.exchange(req, &mut used_connection)).await {
+                Ok(result) => result,
+                Err(_) => {
+                    if let Some(connection) = used_connection.as_ref() {
+                        self.forget(connection);
+                    }
+                    Err(ClientError::RequestTimeout { timeout })
+                }
+            }
+        })
+    }
+
+    fn websocket(&self, path: String) -> BoxFuture<'_, Result<Box<dyn WsConnection>, ClientError>> {
+        Box::pin(self.open_ws(path))
+    }
+
+    fn sleep(&self, delay: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(tokio::time::sleep(delay))
+    }
+}
+
+impl Drop for IrohTransport {
+    fn drop(&mut self) {
+        let session = std::mem::take(self.session.get_mut());
+        if let Some(connection) = session.connection {
+            connection.close(0u32.into(), b"client closed");
+        }
+        // Closing the endpoint is async; hand it to the runtime when there is
+        // one. Without a runtime the endpoint's own drop releases the socket.
+        if let Some(endpoint) = session.endpoint
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move { endpoint.close().await });
+        }
+    }
+}
+
+/// An [`IrohTransport`] for `addr` as a shareable [`Transport`], using the
+/// caller's stable local Iroh `secret_key`.
+pub fn iroh_transport(
+    addr: iroh::EndpointAddr,
+    token: impl Into<String>,
+    relay: IrohRelay,
+    secret_key: iroh::SecretKey,
+) -> Result<Arc<dyn Transport>, ClientError> {
+    Ok(Arc::new(IrohTransport::new(addr, token, relay, secret_key)?))
+}
+
+/// Refuse an address the transport could not, or must not, dial: an
+/// unspecified IP or port, a relay URL under [`IrohRelay::Disabled`] or one
+/// that carries credentials, or a custom or unknown transport. At least one
+/// dialable path must remain.
+fn check_address(addr: &iroh::EndpointAddr, relay: IrohRelay) -> Result<(), ClientError> {
+    let refuse = |why: &str| Err(ClientError::Connect(format!("Iroh control address: {why}")));
+    let mut dialable = 0usize;
+    for address in &addr.addrs {
+        match address {
+            TransportAddr::Ip(socket) if !socket.ip().is_unspecified() && socket.port() != 0 => {
+                dialable += 1;
+            }
+            TransportAddr::Ip(_) => return refuse("a direct address needs a concrete IP and port"),
+            TransportAddr::Relay(url) => {
+                if relay == IrohRelay::Disabled {
+                    return refuse("a relay URL is refused while relays are disabled");
+                }
+                if !url.username().is_empty() || url.password().is_some() || url.query().is_some() {
+                    return refuse("relay URLs must not contain credentials");
+                }
+                dialable += 1;
+            }
+            _ => return refuse("custom and unknown address transports are refused"),
+        }
+    }
+    if dialable == 0 {
+        return refuse(match relay {
+            IrohRelay::Disabled => "direct control needs an explicit IP socket address",
+            IrohRelay::FromAddress => "needs a direct IP socket address or a relay URL",
+        });
+    }
+    Ok(())
+}
+
+fn websocket_priority(path: &str) -> i32 {
+    if path.starts_with("/v1/views") {
+        10
+    } else if path.starts_with("/v1/events") {
+        0
+    } else {
+        -10
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id() -> iroh::EndpointId {
+        iroh::SecretKey::from_bytes(&[7; 32]).public()
+    }
+
+    fn key() -> iroh::SecretKey {
+        iroh::SecretKey::from_bytes(&[8; 32])
+    }
+
+    fn addr(parts: Vec<TransportAddr>) -> iroh::EndpointAddr {
+        iroh::EndpointAddr::from_parts(id(), parts)
+    }
+
+    fn ip(s: &str) -> TransportAddr {
+        TransportAddr::Ip(s.parse().unwrap())
+    }
+
+    fn relay(s: &str) -> TransportAddr {
+        TransportAddr::Relay(s.parse().unwrap())
+    }
+
+    #[test]
+    fn a_direct_address_is_accepted_and_needs_a_concrete_ip() {
+        assert!(
+            IrohTransport::new(
+                addr(vec![ip("192.0.2.1:4000")]),
+                "tgc1_a",
+                IrohRelay::Disabled,
+                key(),
+            )
+            .is_ok()
+        );
+        for bad in [vec![], vec![ip("0.0.0.0:4000")], vec![ip("192.0.2.1:0")]] {
+            assert!(
+                matches!(
+                    IrohTransport::new(addr(bad.clone()), "tgc1_a", IrohRelay::Disabled, key()),
+                    Err(ClientError::Connect(_))
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn relays_are_refused_unless_allowed_and_never_with_credentials() {
+        let via_relay = || addr(vec![relay("https://relay.example./")]);
+        assert!(matches!(
+            IrohTransport::new(via_relay(), "tgc1_a", IrohRelay::Disabled, key()),
+            Err(ClientError::Connect(m)) if m.contains("relays are disabled")
+        ));
+        let t = IrohTransport::new(via_relay(), "tgc1_a", IrohRelay::FromAddress, key()).unwrap();
+        assert!(matches!(
+            t.relay_mode(),
+            iroh::endpoint::RelayMode::Custom(_)
+        ));
+        for secret in [
+            "https://user:pw@relay.example./",
+            "https://relay.example./?key=1",
+        ] {
+            assert!(matches!(
+                IrohTransport::new(
+                    addr(vec![relay(secret)]),
+                    "tgc1_a",
+                    IrohRelay::FromAddress,
+                    key(),
+                ),
+                Err(ClientError::Connect(m)) if m.contains("credentials")
+            ));
+        }
+        // A direct-only address under FromAddress still has relays off.
+        let direct = IrohTransport::new(
+            addr(vec![ip("192.0.2.1:4000")]),
+            "tgc1_a",
+            IrohRelay::FromAddress,
+            key(),
+        )
+        .unwrap();
+        assert!(matches!(
+            direct.relay_mode(),
+            iroh::endpoint::RelayMode::Disabled
+        ));
+    }
+
+    #[test]
+    fn the_token_is_required_checked_and_never_printed() {
+        let a = || addr(vec![ip("192.0.2.1:4000")]);
+        assert!(matches!(
+            IrohTransport::new(a(), "", IrohRelay::Disabled, key()),
+            Err(ClientError::InvalidCredential(_))
+        ));
+        assert!(matches!(
+            IrohTransport::new(a(), "tgc1_a\r\nX: y", IrohRelay::Disabled, key()),
+            Err(ClientError::InvalidCredential(_))
+        ));
+        let t = IrohTransport::new(a(), "tgc1_secret", IrohRelay::Disabled, key()).unwrap();
+        assert!(!format!("{t:?}").contains("tgc1_secret"));
+        assert_eq!(t.endpoint_id(), id());
+    }
+
+    #[test]
+    fn websocket_paths_select_the_c3_priority_classes() {
+        assert_eq!(websocket_priority("/v1/views"), 10);
+        assert_eq!(websocket_priority("/v1/views?topics=workspaces"), 10);
+        assert_eq!(websocket_priority("/v1/events"), 0);
+        assert_eq!(websocket_priority("/v1/attach/pane-1"), -10);
+    }
+
+    /// A host that answers every stream with `200 {}` and records each QUIC
+    /// connection it accepted and each request's head.
+    struct Host {
+        endpoint: iroh::Endpoint,
+        connections: Arc<std::sync::Mutex<Vec<Connection>>>,
+        heads: Arc<std::sync::Mutex<Vec<String>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    async fn host() -> Host {
+        use thegn_svc::control::iroh::bind_direct;
+        use tokio::io::AsyncWriteExt as _;
+
+        let mut secret = [0u8; 32];
+        getrandom::fill(&mut secret).unwrap();
+        let endpoint = bind_direct(secret).await.unwrap();
+        let connections = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (ep, conns, seen) = (endpoint.clone(), connections.clone(), heads.clone());
+        let task = tokio::spawn(async move {
+            while let Some(incoming) = ep.accept().await {
+                let Ok(connection) = incoming.await else {
+                    continue;
+                };
+                conns.lock().unwrap().push(connection.clone());
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                        let seen = seen.clone();
+                        tokio::spawn(async move {
+                            let mut head = Vec::new();
+                            let mut buf = [0u8; 1024];
+                            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                                match recv.read(&mut buf).await {
+                                    Ok(Some(n)) if n > 0 => head.extend_from_slice(&buf[..n]),
+                                    _ => return,
+                                }
+                            }
+                            seen.lock()
+                                .unwrap()
+                                .push(String::from_utf8_lossy(&head).into_owned());
+                            let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                            send.write_all(reply).await.unwrap();
+                            send.shutdown().await.unwrap();
+                        });
+                    }
+                });
+            }
+        });
+        Host {
+            endpoint,
+            connections,
+            heads,
+            task,
+        }
+    }
+
+    fn get() -> HttpRequest {
+        HttpRequest {
+            method: "GET",
+            path: "/v1/sessions".into(),
+            body: None,
+            timeout: Some(Duration::from_secs(5)),
+            idempotency_key: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_share_one_connection_and_a_closed_one_is_redialled() {
+        let host = host().await;
+        let addr = thegn_svc::control::iroh::direct_address(&host.endpoint).unwrap();
+        let t = IrohTransport::new(addr, "tgc1_secret", IrohRelay::Disabled, key()).unwrap();
+
+        for _ in 0..3 {
+            assert_eq!(t.request(get()).await.unwrap().status, 200);
+        }
+        assert_eq!(
+            host.connections.lock().unwrap().len(),
+            1,
+            "every request rides the one persistent connection"
+        );
+        for head in host.heads.lock().unwrap().iter() {
+            assert!(head.contains("Authorization: Bearer tgc1_secret"), "{head}");
+            assert!(head.contains("Host: thegn-iroh"), "{head}");
+        }
+
+        // The host expires the connection (as its idle timer does). The next
+        // request dials a fresh one instead of failing.
+        let first = host.connections.lock().unwrap()[0].clone();
+        first.close(0u32.into(), b"idle control connection");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(t.request(get()).await.unwrap().status, 200);
+        assert_eq!(t.request(get()).await.unwrap().status, 200);
+        assert_eq!(host.connections.lock().unwrap().len(), 2);
+
+        drop(t);
+        host.task.abort();
+        host.endpoint.close().await;
+    }
+
+    #[tokio::test]
+    async fn deadline_expiring_while_waiting_for_session_keeps_the_live_connection() {
+        let host = host().await;
+        let addr = thegn_svc::control::iroh::direct_address(&host.endpoint).unwrap();
+        let t = Arc::new(
+            IrohTransport::new(addr, "tgc1_secret", IrohRelay::Disabled, key()).unwrap(),
+        );
+        assert_eq!(t.request(get()).await.unwrap().status, 200);
+        let old_id = t.session.lock().await.connection.as_ref().unwrap().stable_id();
+        let guard = t.session.lock().await;
+        let mut req = get();
+        req.timeout = Some(Duration::from_millis(20));
+        let start = tokio::time::Instant::now();
+        let result = t.request(req).await;
+        assert!(matches!(result, Err(ClientError::RequestTimeout { .. })));
+        assert!(start.elapsed() < Duration::from_millis(100));
+        drop(guard);
+        assert_eq!(
+            t.session.lock().await.connection.as_ref().unwrap().stable_id(),
+            old_id,
+            "a request that never acquired the session must not clear its connection"
+        );
+        host.task.abort();
+        host.endpoint.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_old_timed_out_exchange_cannot_clear_a_replacement_connection() {
+        let host = host().await;
+        let addr = thegn_svc::control::iroh::direct_address(&host.endpoint).unwrap();
+        let t = IrohTransport::new(addr, "tgc1_secret", IrohRelay::Disabled, key()).unwrap();
+        assert_eq!(t.request(get()).await.unwrap().status, 200);
+        let old = t.session.lock().await.connection.as_ref().unwrap().clone();
+        t.session.lock().await.connection = None;
+        assert_eq!(t.request(get()).await.unwrap().status, 200);
+        let replacement_id = t.session.lock().await.connection.as_ref().unwrap().stable_id();
+        t.forget(&old);
+        assert_eq!(
+            t.session.lock().await.connection.as_ref().unwrap().stable_id(),
+            replacement_id
+        );
+        host.task.abort();
+        host.endpoint.close().await;
+    }
+
+    #[tokio::test]
+    async fn timed_out_websocket_upgrade_redials_before_the_next_upgrade() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let mut secret = [0u8; 32];
+        getrandom::fill(&mut secret).unwrap();
+        let endpoint = thegn_svc::control::iroh::bind_direct(secret).await.unwrap();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (ep, accepted_count) = (endpoint.clone(), accepted.clone());
+        let task = tokio::spawn(async move {
+            while let Some(incoming) = ep.accept().await {
+                let Ok(connection) = incoming.await else {
+                    continue;
+                };
+                accepted_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let count = accepted_count.clone();
+                tokio::spawn(async move {
+                    while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                        let count = count.clone();
+                        tokio::spawn(async move {
+                            let mut head = Vec::new();
+                            let mut buf = [0u8; 1024];
+                            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                                match recv.read(&mut buf).await {
+                                    Ok(Some(n)) if n > 0 => head.extend_from_slice(&buf[..n]),
+                                    _ => return,
+                                }
+                            }
+                            if count.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                                return;
+                            }
+                            let text = String::from_utf8_lossy(&head);
+                            let key = text
+                                .lines()
+                                .find_map(|line| {
+                                    line.strip_prefix("Sec-WebSocket-Key: ")
+                                        .or_else(|| line.strip_prefix("sec-websocket-key: "))
+                                })
+                                .unwrap_or("")
+                                .trim();
+                            let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+                                key.as_bytes(),
+                            );
+                            let response = format!(
+                                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                            );
+                            send.write_all(response.as_bytes()).await.unwrap();
+                            send.shutdown().await.unwrap();
+                        });
+                    }
+                });
+            }
+        });
+        let addr = thegn_svc::control::iroh::direct_address(&endpoint).unwrap();
+        let mut t = IrohTransport::new(addr, "tgc1_secret", IrohRelay::Disabled, key()).unwrap();
+        t.connect_timeout = Duration::from_millis(150);
+        assert!(matches!(
+            t.websocket("/v1/views".into()).await,
+            Err(ClientError::Connect(message)) if message.contains("timed out")
+        ));
+        assert!(t.websocket("/v1/views".into()).await.is_ok());
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+        task.abort();
+        endpoint.close().await;
+    }
+}

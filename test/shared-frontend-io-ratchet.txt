@@ -1,7 +1,7 @@
 # thegn-proto, thegn-ui-core, thegn-term and thegn-client stay wasm-clean:
-# no tokio outside thegn-client/src/platform/native.rs, and no rusqlite,
-# std::process or std::fs. The native client module is the explicit tokio and
-# process-id exception; browser I/O is confined to platform/web.rs. The only
+# no tokio outside thegn-client/src/platform/{native,iroh_transport}.rs, and no
+# rusqlite, std::process or std::fs. The two native client transports are the
+# explicit tokio and process-id exceptions; browser I/O is confined to platform/web.rs. The only
 # filesystem exceptions are test-only snapshot/fixture code and
 # thegn-client/src/platform/unix_peer.rs owner/mode checks that secure its Unix
 # socket. Move other I/O to the approved platform edge and delete its path; the

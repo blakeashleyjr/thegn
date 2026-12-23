@@ -2,7 +2,9 @@
 //!
 //! ```text
 //! Client ──► Transport (trait) ──► platform::native  (tokio: unix socket / TCP + bearer)
-//!   │                         └──► platform::web     (browser: not yet implemented)
+//!   │                         ├──► platform::IrohTransport (`iroh` feature: one Iroh
+//!   │                         │      QUIC connection, a stream per request + bearer)
+//!   │                         └──► platform::web     (browser: fetch + WebSocket)
 //!   └─► LiveStream ── thegn_proto::attach_stream::StreamState (the contract)
 //! ```
 //!
@@ -31,6 +33,10 @@ mod client;
 mod dto;
 mod error;
 mod http;
+// Invitation parsing needs iroh's endpoint-id and relay types, so it is
+// compiled out with the transport on wasm32 and without the `iroh` feature.
+#[cfg(all(feature = "iroh", not(target_arch = "wasm32")))]
+pub mod invitation;
 pub mod platform;
 mod stream;
 mod transport;
