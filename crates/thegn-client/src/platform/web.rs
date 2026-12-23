@@ -572,6 +572,7 @@ pub fn monotonic_ms() -> u64 {
 }
 
 /// Milliseconds for input freshness. The wall clock counts time spent asleep.
+/// `Date.now()` matches `monotonic_ms()` here, including its wall-clock step behavior.
 pub fn input_clock_ms() -> u64 {
     js_sys::Date::now() as u64
 }

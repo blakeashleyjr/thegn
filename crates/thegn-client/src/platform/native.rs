@@ -597,6 +597,7 @@ pub fn input_clock_ms() -> u64 {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             let clock = libc::CLOCK_BOOTTIME;
             #[cfg(target_vendor = "apple")]
+            // Darwin CLOCK_MONOTONIC counts suspend time; CLOCK_UPTIME_RAW (used by Instant) does not.
             let clock = libc::CLOCK_MONOTONIC;
             libc::clock_gettime(clock, ts.as_mut_ptr())
         };
@@ -787,10 +788,11 @@ mod tests {
 
     #[test]
     fn input_clock_never_runs_backwards_and_is_at_least_monotonic() {
+        let m = monotonic_ms();
         let a = input_clock_ms();
         let b = input_clock_ms();
         assert!(b >= a);
-        assert!(a >= monotonic_ms());
+        assert!(a >= m);
     }
 
     #[cfg(unix)]

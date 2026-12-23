@@ -181,9 +181,9 @@ impl Transport for Scripted {
 
     fn sleep(&self, delay: Duration) -> BoxFuture<'_, ()> {
         self.log.lock().unwrap().sleeps.push(delay);
-        // A frozen test clock moves only here: the sleep "takes" its time.
-        crate::platform::test_clock::advance(delay);
-        Box::pin(async {})
+        // A frozen test clock moves only if the sleep future is polled: a timer
+        // that loses a select must not age input.
+        Box::pin(async move { crate::platform::test_clock::advance(delay) })
     }
 }
 
