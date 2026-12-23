@@ -46,8 +46,9 @@ const T_CLOSE: u8 = 4;
 const T_STDOUT: u8 = 5;
 const T_EXIT: u8 = 6;
 
-/// The agent's opening handshake: proves which sandbox is calling home.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The agent's opening handshake: proves which sandbox is calling home. Its
+/// `Debug` masks the token, so a logged frame never carries the credential.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     /// The per-sandbox auth token minted by the compositor at provision time.
     pub token: String,
@@ -56,9 +57,20 @@ pub struct Hello {
     pub sandbox: String,
 }
 
+impl std::fmt::Debug for Hello {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hello")
+            .field("token", &crate::redact::PLACEHOLDER)
+            .field("sandbox", &self.sandbox)
+            .finish()
+    }
+}
+
 /// What the compositor asks the agent to run on an exec stream (mirrors the
-/// transport-blind `ExecSpec` the pane machinery already consumes).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// transport-blind `ExecSpec` the pane machinery already consumes). Its `Debug`
+/// prints only the argument count and environment variable names, since
+/// credential grants travel in argv and env values.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecReq {
     /// Command + args (e.g. the login shell).
     pub argv: Vec<String>,
@@ -70,6 +82,20 @@ pub struct ExecReq {
     pub env: Vec<(String, String)>,
     /// Working directory inside the sandbox; `None` ⇒ the sandbox default.
     pub cwd: Option<String>,
+}
+
+impl std::fmt::Debug for ExecReq {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let env_keys: Vec<&str> = self.env.iter().map(|(key, _)| key.as_str()).collect();
+        f.debug_struct("ExecReq")
+            .field("argv_len", &self.argv.len())
+            .field("tty", &self.tty)
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .field("env_keys", &env_keys)
+            .field("cwd", &self.cwd)
+            .finish()
+    }
 }
 
 /// One decoded frame. Direction is by convention (see the module doc): `Hello`,
@@ -297,6 +323,44 @@ mod tests {
         roundtrip(Wire::Stdout(vec![0u8, 255, 1, 254, b'\n']));
         roundtrip(Wire::Exit(137));
         roundtrip(Wire::Exit(-1));
+    }
+
+    #[test]
+    fn debug_output_never_carries_the_token_or_secret_env() {
+        let hello = Wire::Hello(Hello {
+            token: "tgi_s3cr3t".into(),
+            sandbox: "wt-abc".into(),
+        });
+        let shown = format!("{hello:?}");
+        assert!(!shown.contains("tgi_s3cr3t"), "{shown}");
+        assert!(shown.contains("wt-abc"), "{shown}");
+
+        let exec = Wire::Exec(ExecReq {
+            argv: vec![
+                "/bin/sh".into(),
+                "-lc".into(),
+                "curl -H 'Authorization: Bearer fixture-secret' https://example.invalid".into(),
+            ],
+            tty: true,
+            cols: 80,
+            rows: 24,
+            env: vec![
+                ("GITHUB_TOKEN".into(), "ghp_s3cr3t".into()),
+                (
+                    "NIX_CONFIG".into(),
+                    "access-tokens = github.com=ghp_nix_s3cr3t".into(),
+                ),
+                ("TERM".into(), "xterm".into()),
+            ],
+            cwd: Some("/work".into()),
+        });
+        let shown = format!("{exec:?}");
+        assert!(!shown.contains("ghp_s3cr3t"), "{shown}");
+        assert!(!shown.contains("ghp_nix_s3cr3t"), "{shown}");
+        assert!(!shown.contains("fixture-secret"), "{shown}");
+        assert!(!shown.contains("xterm"), "{shown}");
+        assert!(shown.contains("TERM"), "{shown}");
+        assert!(shown.contains("NIX_CONFIG"), "{shown}");
     }
 
     #[test]

@@ -1224,6 +1224,14 @@ and preserve its exit status.
 - **THEN** the CLI exits with status 3 and reports known instance names or an
   installation hint
 
+#### Scenario: Non-absolute PATH entries never select an installation
+
+- **WHEN** `PATH` contains a relative or drive-rooted (non-absolute) entry that
+  holds a `thegn` executable
+- **THEN** discovery ignores that entry, falling back to the managed stable
+  binary when no absolute PATH installation exists, and selects an absolute
+  PATH installation when one is present
+
 ### Requirement: Worktree listing uses the configured Git read backend
 
 `wt list` SHALL read status and default-branch-relative ahead/behind metadata
