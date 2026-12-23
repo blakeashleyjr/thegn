@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{config_enum, config_warn};
 use crate::secretref::{BareAs, SecretRef};
+use crate::seam::Kind;
 
 config_enum! {
     /// Which wire protocol a `[[model_proxy.providers]]` entry speaks. `anthropic`
@@ -88,12 +89,14 @@ pub struct ProviderEntry {
     pub inflight_cap: u32,
     /// Known context window in tokens (0 = unknown, never skipped).
     pub context_limit: usize,
-    /// Price per 1M input tokens (USD). Non-zero (and not `subscription`) marks
-    /// the provider cost-bearing.
+    /// Price per 1M input tokens (USD). Required for hard cost caps on routed
+    /// non-subscription lanes; without rates or `subscription = true`, cost is
+    /// unknown and the lane sorts last under `cost_aware`.
     pub input_usd_per_mtok: f64,
     /// Price per 1M output tokens (USD).
     pub output_usd_per_mtok: f64,
     /// Flat-rate subscription/OAuth lane — accounts every request at $0 marginal.
+    /// Without this or a usable price, cost is unknown and `cost_aware` sorts last.
     pub subscription: bool,
     /// Per-provider default request-body params merged for keys the caller left
     /// unset (caller values always win).
@@ -565,6 +568,42 @@ impl ModelProxyConfig {
                     "{section}: cost_usd must be finite and in (0, {}] when set",
                     MAX_BUDGET_USD
                 ));
+            }
+        }
+        let hard_cost_cap = self.budget.enabled
+            && matches!(
+                self.budget.on_breach,
+                BudgetBreach::Refuse | BudgetBreach::Downgrade
+            )
+            && self.budget.scopes.values().any(|limit| limit.cost_usd.is_some());
+        if hard_cost_cap {
+            let mut reported = std::collections::HashSet::new();
+            for route in &self.routes {
+                for backend in &route.backends {
+                    let Some(provider) = self
+                        .providers
+                        .iter()
+                        .rev()
+                        .find(|provider| provider.name == backend.provider)
+                    else {
+                        // The route validation above already reports unknown providers.
+                        continue;
+                    };
+                    if !provider.kind.is_reserved()
+                        && !provider.subscription
+                        && provider.input_usd_per_mtok <= 0.0
+                        && reported.insert((route.name.as_str(), provider.name.as_str()))
+                    {
+                        errs.push(format!(
+                            "[model_proxy.budget] on_breach = {:?} with a cost_usd cap needs priced lanes: \
+                             route {:?} backend provider {:?} has no input_usd_per_mtok \
+                             (set its rates or mark it subscription = true)",
+                            self.budget.on_breach.as_str(),
+                            route.name,
+                            provider.name
+                        ));
+                    }
+                }
             }
         }
         // Aliases must target a real route (or the reserved @auto).
@@ -1227,6 +1266,87 @@ mod tests {
                 .iter()
                 .any(|error| { error.contains("empty-tier") && error.contains("auto_max_tokens") })
         );
+    }
+
+    #[test]
+    fn hard_cost_cap_rejects_unpriced_routed_lane() {
+        for on_breach in [BudgetBreach::Refuse, BudgetBreach::Downgrade] {
+            let mut config = ModelProxyConfig {
+                enabled: true,
+                ..Default::default()
+            };
+            config.providers.push(provider("openrouter", "env:KEY"));
+            config.routes.push(RouteEntry {
+                name: "standard".into(),
+                backends: vec![RouteBackend {
+                    provider: "openrouter".into(),
+                    model: "pro".into(),
+                }],
+                ..Default::default()
+            });
+            config.budget.enabled = true;
+            config.budget.on_breach = on_breach;
+            config.budget.scopes.insert(
+                "global".into(),
+                BudgetLimit {
+                    cost_usd: Some(5.0),
+                    ..Default::default()
+                },
+            );
+
+            let errors = config.validate();
+            assert_eq!(
+                errors.iter().filter(|error| error.contains("has no input_usd_per_mtok")).count(),
+                1,
+                "{on_breach:?}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hard_cost_cap_accepts_priced_or_non_hard_budget_lanes() {
+        let mut config = ModelProxyConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        config.providers.push(provider("openrouter", "env:KEY"));
+        config.routes.push(RouteEntry {
+            name: "standard".into(),
+            backends: vec![RouteBackend {
+                provider: "openrouter".into(),
+                model: "pro".into(),
+            }],
+            ..Default::default()
+        });
+        config.budget.enabled = true;
+        config.budget.on_breach = BudgetBreach::Refuse;
+        config.budget.scopes.insert(
+            "global".into(),
+            BudgetLimit {
+                cost_usd: Some(5.0),
+                ..Default::default()
+            },
+        );
+
+        let mut priced = config.clone();
+        priced.providers[0].input_usd_per_mtok = 1.0;
+        assert!(priced.validate().is_empty(), "{:?}", priced.validate());
+
+        let mut subscription = config.clone();
+        subscription.providers[0].subscription = true;
+        assert!(subscription.validate().is_empty(), "{:?}", subscription.validate());
+
+        let mut warn = config.clone();
+        warn.budget.on_breach = BudgetBreach::Warn;
+        assert!(warn.validate().is_empty(), "{:?}", warn.validate());
+
+        let mut tokens_only = config.clone();
+        tokens_only.budget.scopes.get_mut("global").unwrap().cost_usd = None;
+        assert!(tokens_only.validate().is_empty(), "{:?}", tokens_only.validate());
+
+        let mut disabled = config;
+        disabled.budget.enabled = false;
+        assert!(disabled.validate().is_empty(), "{:?}", disabled.validate());
     }
 
     #[test]

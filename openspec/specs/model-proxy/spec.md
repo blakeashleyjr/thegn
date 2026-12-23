@@ -670,6 +670,14 @@ cannot poison aggregate spend.
 - **THEN** its audit row records the token counts and a $0 cost with source
   `subscription`
 
+#### Scenario: An unpriced pay-per-token lane is not free
+
+- **WHEN** a provider has neither rates nor `subscription = true`
+- **THEN** its audit row records `unknown` cost, or `header` cost when the
+  upstream cost header is present
+- **AND** `cost_aware` orders the lane last
+- **AND** validation rejects a refuse/downgrade cost cap over that routed lane
+
 #### Scenario: The audit row carries no content
 
 - **WHEN** any request is proxied, successfully or not

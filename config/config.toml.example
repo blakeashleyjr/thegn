@@ -5634,7 +5634,7 @@ enabled = false
 # Loopback default. A non-loopback listen draws a `thegn doctor` warning.
 listen = "127.0.0.1:8383"
 # Lane-ordering strategy: sequential (declared order) | load_balanced (rotating
-# first choice) | cost_aware (cheapest lane first by the price table).
+# first choice) | cost_aware (priced lanes first; lanes with unknown cost last).
 routing = "sequential"
 # Factor `[usage]` per-account headroom into ordering: deprioritize lanes past
 # the warn threshold, skip those past crit (never all — at least one stays).
@@ -5658,8 +5658,11 @@ heartbeat_secs = 10
 # kind = "anthropic"
 # base_url = "https://api.anthropic.com"
 # api_key = "env:ANTHROPIC_API_KEY"   # SecretRef only (env:/file:), never a literal
-# input_usd_per_mtok = 3.0            # marks the lane cost-bearing
+# input_usd_per_mtok = 3.0            # input rate; marks the lane cost-bearing
 # output_usd_per_mtok = 15.0
+# A lane with neither rates nor subscription = true records unknown cost and is
+#   tried last by cost_aware. Refuse/downgrade cost caps require
+#   input_usd_per_mtok on every routed non-subscription lane.
 # # api_keys = ["env:KEY_A", "env:KEY_B"]  # multi-key lanes (rate/health isolated)
 # # key_strategy = "roundrobin"       # roundrobin | failover | random | weighted
 # # key_weights = [3, 1]              # weighted strategy only: per-lane weight, in
@@ -5718,6 +5721,8 @@ heartbeat_secs = 10
 # enabled = false
 # on_breach = "warn"
 # window_secs = 86400
+# Cost-based refuse/downgrade enforcement needs an input rate on every routed
+#   non-subscription lane; warn and tokens-only caps do not require rates.
 # Per-scope ceilings for the window. The scope key is `global`, `agent:<name>`,
 # `worktree:<path>`, `workspace:<repo>` or `zone:<name>`; spend rolls up from the
 # most specific scope through every enclosing one, so an enclosing cap refuses a
