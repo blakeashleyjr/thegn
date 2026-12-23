@@ -150,7 +150,8 @@ pub enum ExpansionError {
     InvalidWindow,
     /// The event span or a recurrence value cannot be represented safely.
     InvalidSpan,
-    /// This recurrence form is valid but is not supported by the expander.
+    /// This recurrence form is valid but is not supported by the expander,
+    /// or its walk exceeds a per-rule ceiling (such as the sub-daily step cap).
     UnsupportedRecurrence,
     Arithmetic,
     Budget(ExpansionLimit),
@@ -158,8 +159,9 @@ pub enum ExpansionError {
 
 impl ExpansionError {
     /// Whether this failure is a property of ONE source row rather than of the
-    /// call: a malformed span, or a payload/child-count ceiling that only that
-    /// row exceeded.
+    /// call: a malformed or unrepresentable span/recurrence value, an
+    /// unsupported or over-ceiling recurrence walk, or a payload/child-count
+    /// ceiling that only that row exceeded.
     ///
     /// Row-local failures are skipped and counted (the view reports itself
     /// incomplete) instead of failing the whole expansion: one bad row in a
@@ -505,9 +507,8 @@ impl EventTime {
             // an instant, or a zone east of UTC can shift it by a day.
             EventTime::Date { date } => Some(*date),
             other => {
-                use chrono::TimeZone;
                 let at = other.instant_in(home, GapPolicy::ShiftForward)?;
-                Some(home.from_utc_datetime(&at.naive_utc()).date_naive())
+                Some(local_in(at, home)?.date())
             }
         }
     }
@@ -851,19 +852,29 @@ impl CalEvent {
     }
 }
 
+/// The wall time of `at` in `home`, or `None` when it lies outside the
+/// representable range.
+///
+/// Checked on purpose: an instant within a day of either end of the range is
+/// a valid UTC value whose local time in an offset zone is not, and chrono's
+/// own conversion panics there.
+fn local_in(at: DateTime<Utc>, home: chrono_tz::Tz) -> Option<NaiveDateTime> {
+    use chrono::{Offset, TimeZone};
+    let utc = at.naive_utc();
+    utc.checked_add_offset(home.offset_from_utc_datetime(&utc).fix())
+}
+
 /// Whether an end time is exactly local midnight in `home` (sub-seconds
 /// included: 00:00:00.500 is NOT midnight). An all-day DTEND always is.
 fn ends_at_midnight(end: &EventTime, home: chrono_tz::Tz) -> bool {
     match end {
         EventTime::Date { .. } => true,
         other => {
-            use chrono::{TimeZone, Timelike};
+            use chrono::Timelike;
             other
                 .instant_in(home, GapPolicy::ShiftForward)
-                .map(|at| {
-                    let l = home.from_utc_datetime(&at.naive_utc());
-                    l.hour() == 0 && l.minute() == 0 && l.second() == 0 && l.nanosecond() == 0
-                })
+                .and_then(|at| local_in(at, home))
+                .map(|l| l.hour() == 0 && l.minute() == 0 && l.second() == 0 && l.nanosecond() == 0)
                 .unwrap_or(false)
         }
     }
@@ -1128,6 +1139,12 @@ const BUCKET_KEY_BYTES: usize = std::mem::size_of::<NaiveDate>()
     + std::mem::size_of::<Vec<Arc<CalEvent>>>()
     + MAP_ENTRY_OVERHEAD;
 
+/// Conservative retained bytes of one detached-instance index entry: the outer
+/// map key, the inner set slot, and its normalized recurrence key.
+const DETACHED_INDEX_BYTES: usize = 2 * std::mem::size_of::<&str>()
+    + 2 * std::mem::size_of::<String>()
+    + 2 * MAP_ENTRY_OVERHEAD;
+
 /// DTEND − DTSTART in the event's own frame: calendar days for Date, wall
 /// time for Zoned, and elapsed UTC time for Instant. `None` for a mixed-shape,
 /// inverted, or unrepresentable span.
@@ -1303,9 +1320,17 @@ pub fn expand_calendar_with_budget(
     let mut out: BTreeMap<NaiveDate, Vec<Arc<CalEvent>>> = BTreeMap::new();
     let mut unique = Vec::new();
     let mut skipped = 0usize;
+    let remaining_visits = budget
+        .max_source_visits
+        .saturating_sub(budget.used_source_visits());
+    if events.len() > remaining_visits {
+        return Err(ExpansionError::Budget(ExpansionLimit::SourceVisits));
+    }
     let mut overrides: HashMap<(&str, &str), HashSet<String>> = HashMap::new();
     for event in events {
+        budget.source_visit()?;
         if let Some(recurrence_id) = &event.recurrence_id {
+            budget.bytes(DETACHED_INDEX_BYTES)?;
             overrides
                 .entry((event.source.as_str(), event.uid.as_str()))
                 .or_default()
@@ -1313,7 +1338,6 @@ pub fn expand_calendar_with_budget(
         }
     }
     for e in events {
-        budget.source_visit()?;
         if e.recurrence_id.is_some() && e.status == EventStatus::Cancelled {
             continue;
         }
@@ -1353,10 +1377,9 @@ pub fn expand_calendar_with_budget(
             unique.push(placed.occurrence.event);
         }
     }
-    for v in out.values_mut() {
-        v.sort_by(|a, b| occurrence_order(a, b, home));
-    }
-    unique.sort_by(|a, b| occurrence_order(a, b, home));
+    order_expansion(&mut unique, &mut out, |e| {
+        e.start.instant_in(home, GapPolicy::ShiftForward)
+    });
     Ok(ExpandedCalendar {
         by_date: out,
         occurrences: unique,
@@ -1364,14 +1387,45 @@ pub fn expand_calendar_with_budget(
     })
 }
 
-fn occurrence_order(a: &CalEvent, b: &CalEvent, home: chrono_tz::Tz) -> std::cmp::Ordering {
+/// Sort the unique occurrence list, then every date bucket, by
+/// [`occurrence_order`].
+///
+/// `start_instant` runs exactly once per unique occurrence. Resolving it
+/// inside the comparator instead costs two zone resolutions per comparison,
+/// O(n log n) of them across a saturated expansion. Buckets hold handles to
+/// the same occurrences, inserted in the same relative order, so ordering
+/// each bucket by its members' rank in the sorted list matches a stable
+/// per-bucket sort exactly, ties included.
+fn order_expansion(
+    unique: &mut Vec<Arc<CalEvent>>,
+    by_date: &mut BTreeMap<NaiveDate, Vec<Arc<CalEvent>>>,
+    mut start_instant: impl FnMut(&CalEvent) -> Option<DateTime<Utc>>,
+) {
+    let mut keyed: Vec<(Option<DateTime<Utc>>, Arc<CalEvent>)> = unique
+        .drain(..)
+        .map(|event| (start_instant(&event), event))
+        .collect();
+    keyed.sort_by(|(a_start, a), (b_start, b)| occurrence_order(a, *a_start, b, *b_start));
+    let rank: HashMap<*const CalEvent, usize> = keyed
+        .iter()
+        .enumerate()
+        .map(|(i, (_, event))| (Arc::as_ptr(event), i))
+        .collect();
+    unique.extend(keyed.into_iter().map(|(_, event)| event));
+    for bucket in by_date.values_mut() {
+        bucket.sort_by_key(|event| rank.get(&Arc::as_ptr(event)).copied().unwrap_or(usize::MAX));
+    }
+}
+
+fn occurrence_order(
+    a: &CalEvent,
+    a_start: Option<DateTime<Utc>>,
+    b: &CalEvent,
+    b_start: Option<DateTime<Utc>>,
+) -> std::cmp::Ordering {
     b.all_day()
         .cmp(&a.all_day())
-        .then_with(|| {
-            a.start
-                .instant_in(home, GapPolicy::ShiftForward)
-                .cmp(&b.start.instant_in(home, GapPolicy::ShiftForward))
-        })
+        .then_with(|| a_start.cmp(&b_start))
         .then_with(|| a.title.cmp(&b.title))
         .then_with(|| a.uid.cmp(&b.uid))
         .then_with(|| {

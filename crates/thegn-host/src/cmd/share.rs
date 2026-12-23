@@ -553,7 +553,7 @@ fn list(json: bool) -> Result<()> {
     let db = Db::open().context("share: open the state DB")?;
     let rows = db.list_shares().context("share: read the state DB")?;
     if json {
-        let pending = pending_reader(&rows);
+        let pending = pending_reader();
         return super::emit_json(&listed_shares(
             &rows,
             crate::share::owner_state_of,
@@ -564,36 +564,45 @@ fn list(json: bool) -> Result<()> {
         outln!("no shares");
         return Ok(());
     }
-    let pending = pending_reader(&rows);
+    let pending = pending_reader();
     for line in list_lines(&rows, crate::share::owner_state_of, &pending) {
         outln!("{line}");
     }
     Ok(())
 }
 
-/// Read each listed worktree's pending serve teardowns once. This is a
-/// read-only, lock-free read of the sidecar record. A missing record (the
-/// sandbox never started a sidecar) means nothing is pending; any other failure is kept so the
-/// listing can say the state is unreadable.
-fn pending_reader(rows: &[ShareRow]) -> impl Fn(&str) -> Result<Vec<u16>> {
-    let mut memo: std::collections::BTreeMap<String, std::result::Result<Vec<u16>, String>> =
-        std::collections::BTreeMap::new();
-    for row in rows {
-        memo.entry(row.worktree.clone()).or_insert_with(|| {
-            let sidecar = thegn_core::sandbox::vpn_sidecar_name(
-                &thegn_core::sandbox::container_name_with_profile(
-                    &row.worktree,
-                    Some(&thegn_core::profile::name()),
-                ),
-            );
-            thegn_svc::vpn::pending_teardowns_if_recorded(&sidecar)
-                .map_err(|error| format!("{error:#}"))
-        });
-    }
-    move |wt: &str| match memo.get(wt) {
-        Some(Ok(ports)) => Ok(ports.clone()),
-        Some(Err(message)) => Err(anyhow::anyhow!("{message}")),
-        None => Ok(Vec::new()),
+/// Read a worktree's pending serve teardowns at most once, and only when a
+/// row actually needs them. This is a read-only, lock-free read of the sidecar
+/// record. A missing record (the sandbox never started a sidecar) means nothing
+/// is pending; any other failure is kept so the listing can say the state is
+/// unreadable.
+fn pending_reader() -> impl Fn(&str) -> Result<Vec<u16>> {
+    pending_reader_with(|wt| {
+        let sidecar = thegn_core::sandbox::vpn_sidecar_name(
+            &thegn_core::sandbox::container_name_with_profile(
+                wt,
+                Some(&thegn_core::profile::name()),
+            ),
+        );
+        thegn_svc::vpn::pending_teardowns_if_recorded(&sidecar)
+    })
+}
+
+fn pending_reader_with(
+    read: impl Fn(&str) -> Result<Vec<u16>>,
+) -> impl Fn(&str) -> Result<Vec<u16>> {
+    let memo: std::cell::RefCell<
+        std::collections::BTreeMap<String, std::result::Result<Vec<u16>, String>>,
+    > = std::cell::RefCell::new(std::collections::BTreeMap::new());
+    move |wt: &str| {
+        let mut memo = memo.borrow_mut();
+        let cached = memo
+            .entry(wt.to_owned())
+            .or_insert_with(|| read(wt).map_err(|error| format!("{error:#}")));
+        match cached {
+            Ok(ports) => Ok(ports.clone()),
+            Err(message) => Err(anyhow::anyhow!("{message}")),
+        }
     }
 }
 
@@ -647,19 +656,21 @@ fn stop_with_store_target(
         return Ok(());
     }
     if row.provider != "tailscale" {
-        if crate::share::owner_state_of(&row) == ShareOwnerState::Exited
-            && let Some(owner) = row.owner
-        {
-            bail!(
+        match (crate::share::owner_state_of(&row), row.owner) {
+            (ShareOwnerState::Exited, Some(owner)) => bail!(
                 "share: the `thegn share start` that owned port {port} (pid {}) has exited; its {} client may still be running: check for it, then use `thegn share stop {port} --forget` to drop the stale record",
                 owner.pid,
                 row.provider
-            );
+            ),
+            (ShareOwnerState::Alive, _) => bail!(
+                "share: share on port {port} is owned by a running `thegn share start` (provider {}); interrupt that process, or use --forget to drop a stale record",
+                row.provider
+            ),
+            _ => bail!(
+                "share: share on port {port} (provider {}) has no recorded owner or its owner has exited; check for it, then use `thegn share stop {port} --forget` to drop the stale record",
+                row.provider
+            ),
         }
-        bail!(
-            "share: share on port {port} is owned by a running `thegn share start` (provider {}); interrupt that process, or use --forget to drop a stale record",
-            row.provider
-        );
     }
     let label = thegn_core::share::label_for(wt);
     let share_cfg = thegn_core::config::ShareConfig {
@@ -726,22 +737,32 @@ fn list_lines(
     owner_state: impl Fn(&ShareRow) -> ShareOwnerState,
     pending: impl Fn(&str) -> Result<Vec<u16>>,
 ) -> Vec<String> {
+    list_lines_with_port(rows, owner_state, pending, url_port)
+}
+
+fn list_lines_with_port(
+    rows: &[ShareRow],
+    owner_state: impl Fn(&ShareRow) -> ShareOwnerState,
+    pending: impl Fn(&str) -> Result<Vec<u16>>,
+    port_of: impl Fn(&str) -> Option<u16>,
+) -> Vec<String> {
     let mut lines: Vec<String> = rows
         .iter()
         .map(|row| {
-            let state = if owner_state(row) == ShareOwnerState::Exited {
+            let owner = owner_state(row);
+            let state = if owner == ShareOwnerState::Exited {
                 format!("{} (owner exited)", row.state)
             } else {
                 row.state.clone()
             };
             let hint = ShareState::parse(&row.state)
-                .map(|state| state.recovery(owner_state(row)))
+                .map(|state| state.recovery(owner))
                 .and_then(ShareRecovery::hint);
             let mut hint = match hint {
                 Some(hint) => format!("  ({hint})"),
                 None => String::new(),
             };
-            if row_teardown_pending(row, &pending(&row.worktree)) == Some(true) {
+            if row_teardown_pending(row, || pending(&row.worktree)) == Some(true) {
                 hint.push_str("  (teardown pending; retry with `thegn share stop <local port>`)");
             }
             format!(
@@ -758,12 +779,20 @@ fn list_lines(
             )
         })
         .collect();
-    let mut seen: Vec<&str> = Vec::new();
+    let mut recorded_tailscale: std::collections::BTreeSet<(&str, u16)> =
+        std::collections::BTreeSet::new();
     for row in rows {
-        if seen.contains(&row.worktree.as_str()) {
+        if row.provider == "tailscale"
+            && let Some(port) = row.public_url.as_deref().and_then(&port_of)
+        {
+            recorded_tailscale.insert((row.worktree.as_str(), port));
+        }
+    }
+    let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for row in rows {
+        if !seen.insert(row.worktree.as_str()) {
             continue;
         }
-        seen.push(&row.worktree);
         let wt = thegn_svc::lsp::sanitize_for_terminal(&row.worktree);
         match pending(&row.worktree) {
             Err(error) => lines.push(format!(
@@ -772,12 +801,7 @@ fn list_lines(
             )),
             Ok(ports) => {
                 for port in ports {
-                    let matched = rows.iter().any(|other| {
-                        other.worktree == row.worktree
-                            && other.provider == "tailscale"
-                            && other.public_url.as_deref().and_then(url_port) == Some(port)
-                    });
-                    if !matched {
+                    if !recorded_tailscale.contains(&(row.worktree.as_str(), port)) {
                         lines.push(format!(
                             "{wt}: tailscale serve port {port} teardown pending (no share record)"
                         ));
@@ -789,11 +813,16 @@ fn list_lines(
     lines
 }
 
-fn row_teardown_pending(row: &ShareRow, pending: &Result<Vec<u16>>) -> Option<bool> {
+/// A non-tailscale row never carries a pending serve teardown, so its caller
+/// must not read the sidecar state for it.
+fn row_teardown_pending(
+    row: &ShareRow,
+    pending: impl FnOnce() -> Result<Vec<u16>>,
+) -> Option<bool> {
     if row.provider != "tailscale" {
         return None;
     }
-    let ports = pending.as_ref().ok()?;
+    let ports = pending().ok()?;
     Some(
         row.public_url
             .as_deref()
@@ -808,12 +837,15 @@ fn listed_shares<'a>(
     pending: impl Fn(&str) -> Result<Vec<u16>>,
 ) -> Vec<ListedShare<'a>> {
     rows.iter()
-        .map(|row| ListedShare {
-            row,
-            owner_state: owner_state(row).as_str(),
-            recovery: ShareState::parse(&row.state)
-                .map(|state| state.recovery(owner_state(row)).as_str()),
-            teardown_pending: row_teardown_pending(row, &pending(&row.worktree)),
+        .map(|row| {
+            let owner = owner_state(row);
+            ListedShare {
+                row,
+                owner_state: owner.as_str(),
+                recovery: ShareState::parse(&row.state)
+                    .map(|state| state.recovery(owner).as_str()),
+                teardown_pending: row_teardown_pending(row, || pending(&row.worktree)),
+            }
         })
         .collect()
 }
@@ -1184,6 +1216,189 @@ mod tests {
     }
 
     #[test]
+    fn list_rows_probe_owner_state_once_per_row() {
+        let rows = vec![
+            pending_row("tailscale", Some("https://demo.ts.net:8443"), 3000),
+            pending_row("frp", Some("https://frp.test:8443"), 3001),
+        ];
+        let line_probes = std::cell::Cell::new(0);
+        let lines = list_lines(
+            &rows,
+            |_: &ShareRow| {
+                line_probes.set(line_probes.get() + 1);
+                ShareOwnerState::Alive
+            },
+            |_| Ok(Vec::new()),
+        );
+        assert_eq!(lines.len(), rows.len());
+        assert_eq!(line_probes.get(), rows.len());
+
+        let json_probes = std::cell::Cell::new(0);
+        let listed = listed_shares(
+            &rows,
+            |_: &ShareRow| {
+                json_probes.set(json_probes.get() + 1);
+                ShareOwnerState::Alive
+            },
+            |_| Ok(Vec::new()),
+        );
+        assert_eq!(listed.len(), rows.len());
+        assert_eq!(json_probes.get(), rows.len());
+    }
+
+    #[test]
+    fn list_rows_read_pending_teardown_only_for_tailscale_rows() {
+        let rows = vec![
+            pending_row("tailscale", Some("https://demo.ts.net:8443"), 3000),
+            pending_row("frp", Some("https://frp.test:8443"), 3001),
+        ];
+        let line_lookups = std::cell::Cell::new(0);
+        let lines = list_lines(
+            &rows,
+            |_: &ShareRow| ShareOwnerState::Alive,
+            |_: &str| {
+                line_lookups.set(line_lookups.get() + 1);
+                Ok(vec![8443])
+            },
+        );
+        assert_eq!(lines.len(), 2);
+        // One lookup for the tailscale row's hint, plus one per distinct
+        // worktree for the orphan-port scan.
+        assert_eq!(line_lookups.get(), 2);
+
+        let json_lookups = std::cell::Cell::new(0);
+        let listed = listed_shares(
+            &rows,
+            |_: &ShareRow| ShareOwnerState::Alive,
+            |_: &str| {
+                json_lookups.set(json_lookups.get() + 1);
+                Ok(vec![8443])
+            },
+        );
+        assert_eq!(listed.len(), rows.len());
+        assert_eq!(json_lookups.get(), 1);
+
+        let non_tailscale = vec![pending_row("frp", Some("https://frp.test:8443"), 3001)];
+        let unused_lookups = std::cell::Cell::new(0);
+        let listed = listed_shares(
+            &non_tailscale,
+            |_: &ShareRow| ShareOwnerState::Alive,
+            |_: &str| {
+                unused_lookups.set(unused_lookups.get() + 1);
+                Ok(Vec::new())
+            },
+        );
+        assert_eq!(listed.len(), non_tailscale.len());
+        assert_eq!(unused_lookups.get(), 0);
+    }
+
+    #[test]
+    fn pending_reader_is_lazy_and_memoizes_successful_reads() {
+        let reads = std::cell::Cell::new(0);
+        let pending = pending_reader_with(|_: &str| -> Result<Vec<u16>> {
+            reads.set(reads.get() + 1);
+            Ok(vec![8443])
+        });
+        let frp_only = vec![pending_row("frp", Some("https://frp.test:8443"), 3001)];
+        let listed = listed_shares(
+            &frp_only,
+            |_: &ShareRow| ShareOwnerState::Alive,
+            &pending,
+        );
+        assert_eq!(listed.len(), frp_only.len());
+        assert_eq!(reads.get(), 0);
+
+        let mut first = pending_row("tailscale", Some("https://demo.ts.net:8443"), 3000);
+        first.worktree = "/worktree/first".into();
+        let mut second = pending_row("tailscale", Some("https://demo.ts.net:9443"), 3001);
+        second.worktree = "/worktree/second".into();
+        let rows = vec![first, second];
+        let lines = list_lines(&rows, |_: &ShareRow| ShareOwnerState::Alive, &pending);
+        assert_eq!(lines.len(), rows.len());
+        assert_eq!(reads.get(), 2);
+
+        let lines = list_lines(&rows, |_: &ShareRow| ShareOwnerState::Alive, &pending);
+        assert_eq!(lines.len(), rows.len());
+        let listed = listed_shares(&rows, |_: &ShareRow| ShareOwnerState::Alive, &pending);
+        assert_eq!(listed.len(), rows.len());
+        assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn pending_reader_reuses_a_cached_read_error() {
+        let reads = std::cell::Cell::new(0);
+        let pending = pending_reader_with(|_: &str| -> Result<Vec<u16>> {
+            reads.set(reads.get() + 1);
+            Err(anyhow::anyhow!("sidecar unreadable"))
+        });
+        let mut row = pending_row("tailscale", Some("https://demo.ts.net:8443"), 3000);
+        row.worktree = "/worktree/error".into();
+        let rows = vec![row];
+        let first = list_lines(&rows, |_: &ShareRow| ShareOwnerState::Alive, &pending);
+        assert_eq!(reads.get(), 1);
+        assert_eq!(first.len(), 2);
+        assert_eq!(
+            first[1],
+            "/worktree/error: pending teardown state unreadable (sidecar unreadable)"
+        );
+        let second = list_lines(&rows, |_: &ShareRow| ShareOwnerState::Alive, &pending);
+        assert_eq!(reads.get(), 1);
+        assert_eq!(second, first);
+    }
+
+    #[test]
+    fn orphan_port_matching_inspects_recorded_rows_once() {
+        let mut rows = Vec::new();
+        for (worktree, port) in [
+            ("/worktree/a", 8443u16),
+            ("/worktree/a", 9443),
+            ("/worktree/a", 10443),
+            ("/worktree/b", 8443),
+            ("/worktree/b", 9443),
+        ] {
+            let url = format!("https://demo.ts.net:{port}");
+            let mut row = pending_row("tailscale", Some(&url), port);
+            row.worktree = worktree.into();
+            rows.push(row);
+        }
+        let mut frp = pending_row("frp", Some("https://frp.test:8443"), 7777);
+        frp.worktree = "/worktree/c".into();
+        rows.push(frp);
+
+        let port_inspections = std::cell::Cell::new(0);
+        let lines = list_lines_with_port(
+            &rows,
+            |_: &ShareRow| ShareOwnerState::Alive,
+            |worktree| match worktree {
+                "/worktree/a" => Ok(vec![8443, 9443, 10443]),
+                "/worktree/b" => Ok(vec![8443, 9443]),
+                "/worktree/c" => Ok(vec![8443]),
+                _ => Ok(Vec::new()),
+            },
+            |url| {
+                port_inspections.set(port_inspections.get() + 1);
+                url_port(url)
+            },
+        );
+        // One inspection per recorded tailscale row, not one per pending port
+        // per row in the orphan scan.
+        assert_eq!(port_inspections.get(), 5);
+        // The port 8443 recorded on /worktree/a and /worktree/b must not
+        // suppress the orphan for /worktree/c.
+        assert!(lines.iter().any(|line| {
+            line.as_str()
+                == "/worktree/c: tailscale serve port 8443 teardown pending (no share record)"
+        }));
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("(no share record)"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn begin_stop_records_stopping_and_keeps_the_row_identity() {
         let state = IsolatedState::new();
         let db = isolated_db(&state);
@@ -1243,6 +1458,20 @@ mod tests {
         assert!(message.contains("has exited"));
         assert!(message.contains(&owner.pid.to_string()));
         assert_eq!(db.list_shares().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stop_describes_an_unrecorded_owner_without_claiming_it_is_running() {
+        let state = IsolatedState::new();
+        let db = isolated_db(&state);
+        stored_row(&db, "bore", Some("https://public.example"));
+
+        let result = stop_with_store(&Config::default(), &db, "/worktree/demo", 3000, false);
+
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("no recorded owner"), "{message}");
+        assert!(!message.contains("owned by a running"), "{message}");
+        assert!(message.contains("--forget"), "{message}");
     }
 
     #[test]

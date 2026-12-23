@@ -83,7 +83,10 @@ submodules were not initialized. Set the mode to `"off"` to skip recursive
 clone, initialization, and deeper state reads.
 
 Before initialization, thegn normalizes the configured path/URL pairs and uses
-the repository-trust approval flow for a distinct submodule request. Denial or
+the repository-trust approval flow for a distinct submodule request. A
+`.gitmodules` that quotes or backslash-escapes a name, path or URL, puts an
+inline `#` or `;` comment after a path or URL, or repeats a submodule name is
+refused: Git would read it differently from the text you are asked to approve. Denial or
 an unavailable approval never enables `protocol.file.allow` and never blocks
 the checkout itself. The mode is trusted user/workspace configuration; a repo
 cannot turn it on through its own `.thegn.toml`.
@@ -284,7 +287,9 @@ name, so `feat/a`, `feat-a` and `feat_a` — or two repos that share a basename 
 get distinct checkouts. A digest collision cannot alias two checkouts; it can
 only make a later create refuse. Existing worktrees are never moved and keep
 their longer 64-hex names; they stay where Git has them. A destination that already exists is refused rather than reused, and a rename
-whose `git worktree move` fails rolls the branch rename back. Each rename
+whose `git worktree move` fails rolls the branch rename back. A rename to a
+name beneath an existing branch (such as `tg/new` while `tg` exists) is refused
+without changing anything, after any interrupted rename journal is recovered. Each rename
 writes an owner-only intent record in the repository Git directory; the next
 rename or worktree creation in that repository, and a check at every launch,
 resolve an interrupted move or refuse an ambiguous state, keep the record and
@@ -330,15 +335,24 @@ the repo's merge target). `--json` emits one JSON object with each worktree's
 class. A bare `wt prune` is refused.
 
 A worktree is kept when it is the primary checkout, holds the target branch,
-has a detached HEAD, has patch-equivalent, unique, or unknown commits without
-`--cherry`, has unique or unknown commits with `--cherry`, has a branch tip
-equal to the target without `--cherry`, has uncommitted or untracked files, or
-has a process running inside it (Linux only), is held by a live session or
-dispatch, or is referenced by a queued or running fleet lane or a merge-queue
-row. Changes under the worktree's
-`.thegn/` metadata directory are treated as disposable; on apply, that directory
-is removed only after its canonical path is confirmed inside the worktree, then
-Git removes the clean worktree without force. Each worktree is re-checked just
+is bound to a provider sandbox, is locked in Git, or has a detached HEAD.
+Merge eligibility depends on the selected pruning mode: default mode accepts
+branches whose tips are ancestors of the target; `--cherry` also accepts
+patch-equivalent and empty branches; `--contained` also accepts branches whose
+changes are already present in the target tree or a local branch merged into
+the target; and `--merged-into` accepts branches whose exact tips are ancestors
+of any selected base. Branches classified `unique` or `unknown` remain
+ineligible. A clean branch whose tip equals the target is kept unless it is
+merged into a selected `--merged-into` base or `--cherry` is enabled and
+classifies it as `empty`. A worktree is also kept when it has uncommitted or
+untracked files, has a process running inside it (Linux only), is held by a
+live session or dispatch, or is referenced by a queued or running fleet lane
+or a merge-queue row. Only with
+`--ignore-thegn-metadata` are untracked files under the worktree's root
+`.thegn/` metadata directory treated as disposable (tracked changes there still
+keep it); on apply, that directory is removed only after its canonical path is
+confirmed inside the worktree, then Git removes the clean worktree without
+force. Each worktree is re-checked just
 before removal and skipped if it changed meanwhile. A removal that fails is
 reported and the rest continue; the exit status is non-zero if any failed.
 Git-registered worktrees whose directories are already gone are skipped with

@@ -211,7 +211,9 @@ indices shift. When a whole group is removed, the host SHALL discard its marks
 from `respawn_crash_count`, `shell_watchdog_fired`, and
 `shell_watchdog_extended`, and shift later groups' marks to their new indices.
 The whole-group guarantee in THE-3604 applies to those three positional
-collections.
+collections. Removing one workspace's groups SHALL keep focus on the surviving
+group that was active when it belonged to a different workspace, rather than
+shifting focus to an unrelated group.
 
 #### Scenario: Close a tab with a neighbor to its right
 
@@ -224,6 +226,13 @@ collections.
 - **WHEN** a live worktree or terminal group is removed from a session
 - **THEN** later groups retain their own respawn and startup-watchdog state at
   their new positions
+
+#### Scenario: Removing another workspace keeps the focused group
+
+- **WHEN** the user removes a workspace while focus is on a group in another
+  workspace
+- **THEN** the surviving focused group remains active instead of shifting to an
+  unrelated group
 
 ### Requirement: Delete a workspace with confirmation, keeping files optional
 
@@ -274,7 +283,8 @@ underlying OS or Git error in the status message and worker warning.
 The offline `thegn repo forget` command SHALL resolve a nested path to a
 registered workspace only when that path names an existing directory, and MUST
 refuse an unmatched path without changing the registry. It MUST leave files
-and git worktrees untouched.
+and git worktrees untouched. Its backup and `--copy-from` destination database
+and parent directory SHALL be created owner-private before the copy is written.
 
 #### Scenario: A nonexistent nested path does not forget its parent repo
 
@@ -282,6 +292,12 @@ and git worktrees untouched.
   registered workspace
 - **THEN** the command refuses and leaves the registry and filesystem
   unchanged
+
+#### Scenario: forget backups and copied seeds are owner-private
+
+- **WHEN** `thegn repo forget --apply` writes its backup or seeds the destination
+  from `--copy-from`
+- **THEN** the database file and its parent directory are owner-private
 
 ### Requirement: A workspace may belong to a zone
 
@@ -291,15 +307,31 @@ path. The `thegn zone` command SHALL create, rename, list, delete, and assign
 zones; assigning ensures the workspace is registered (keeping an existing
 workspace's name), and deleting a zone with members is refused unless forced
 (which unassigns its members first). Assigning a path outside any git repository
-MUST be refused without registering a workspace, and a zone MUST NOT be created
-or renamed to an empty name, a whitespace-only name, or to `none` in any casing
-or `-`, which `zone assign` reads as "unassign".
+MUST be refused without registering a workspace. Assigning the user's home
+directory MUST be refused without registering a workspace or recording
+membership even when it is a git repository, while unassigning MUST remain
+allowed so an existing home membership can be cleared. A zone MUST NOT be
+created or renamed to an empty name, a whitespace-only name, or to `none` in
+any casing or `-`, which `zone assign` reads as "unassign".
 
 #### Scenario: Assigning a repo records membership
 
 - **WHEN** `thegn zone assign clientA <repo>` is run
 - **THEN** the repo's workspace belongs to zone `clientA` and the zone's member
   count includes it
+
+#### Scenario: The home repository cannot join a zone
+
+- **WHEN** `thegn zone assign clientA <home>` is run while the user's home
+  directory is a git repository
+- **THEN** the assignment is refused without registering a workspace or
+  recording membership
+
+#### Scenario: An existing home membership can be unassigned
+
+- **WHEN** `thegn zone assign none <home>` is run for a home directory that
+  already has recorded zone membership
+- **THEN** the membership is cleared
 
 #### Scenario: Deleting a non-empty zone is refused
 
@@ -343,7 +375,10 @@ implicitly recursing repo-controlled submodule URLs during the clone itself.
 Remote/provider creation SHALL provide the same accepted/pending/degraded
 outcome semantics. Initialization SHALL reject unsupported per-submodule
 options because the approval covers paths and URLs, while LOC boundary reads
-may ignore options that do not alter those paths.
+may ignore options that do not alter those paths. Both readers SHALL refuse
+`.gitmodules` text that Git reads differently from its literal form: quoted or
+backslash-escaped names and path/URL values, inline `#`/`;` comments in those
+values, and a repeated submodule name.
 
 When a staged clone is promoted, its directory mode SHALL match a directory
 created normally in the same parent under the current umask, including setgid
@@ -355,6 +390,13 @@ or sticky bits inherited by `mkdir` on that platform.
   update fails
 - **THEN** the workspace remains registered and the initialization failure is
   surfaced for recovery
+
+#### Scenario: Metadata Git would read differently is refused
+
+- **WHEN** a root `.gitmodules` declares `path = "../outside"`, a URL followed
+  by an inline comment, or the same submodule name twice
+- **THEN** initialization refuses the metadata instead of approving or running
+  a path or URL other than the one Git would use
 
 #### Scenario: Promoted clone preserves the parent’s normal directory mode
 
@@ -376,6 +418,33 @@ unchanged, and recovery MUST read the journal without following a symlink.
   directory is group-writable
 - **THEN** the common directory mode remains unchanged and the journal is
   published and recovered through the private owner-only directory
+
+### Requirement: Worktree renames refuse ancestor-clashing branch names after recovery
+
+A worktree rename SHALL reconcile any pending rename journal before deciding
+whether the requested branch name collides with an existing branch. When an
+existing branch is a path ancestor of the requested name (for example `tg`
+exists and the user requests `tg/new`), the rename MUST be refused with a
+message naming the ancestor and stating that nothing was changed, rather than
+suffixing the name or failing inside `git branch -m`. The branch being renamed
+MUST NOT count as its own descendant collision. If the apparent ancestor is
+only the temporary branch of an interrupted split rename, recovery MUST run
+first so the rolled-back branch no longer blocks the requested name and the
+rename proceeds.
+
+#### Scenario: Ancestor branch refuses the rename without changes
+
+- **WHEN** branch `tg` exists and a worktree on `feature` requests the name
+  `tg/new`
+- **THEN** the rename is refused with a message naming `tg` and stating that
+  nothing was changed
+
+#### Scenario: Interrupted split rename is recovered before ancestor refusal
+
+- **WHEN** a split rename left a pending journal and temporary branch `tg` and
+  another worktree requests `tg/new`
+- **THEN** recovery rolls `tg` back to its old branch, clears the journal, and
+  the requested rename to `tg/new` succeeds
 
 ### Requirement: Failed creation placeholders restore a nearby focus
 
@@ -709,7 +778,24 @@ Worktree info SHALL report dirty files, ahead of base, upstream name and ahead
 of upstream as independent facts. A failure to measure one fact MUST NOT erase
 other measured values. An upstream with no configured tracking branch SHALL be
 shown as unset, while a failed upstream read SHALL be shown as unknown; ahead of
-upstream SHALL be not measured only when no upstream is configured.
+upstream SHALL be not measured only when no upstream is configured. A workspace
+ahead summary SHALL count only visible worktrees with a measured ahead-of-base
+count in its denominator, and SHALL be shown as not measured when no visible
+worktree has a measured count.
+
+#### Scenario: No visible worktree has a measured base comparison
+
+- **WHEN** Info opens on a workspace whose visible worktree rows all lack a
+  measured ahead-of-base count
+- **THEN** the workspace ahead summary is shown as not measured rather than as
+  zero of zero or zero of some number of worktrees ahead of base
+
+#### Scenario: Mixed measured and unmeasured visible worktrees
+
+- **WHEN** a visible worktree has a measured ahead-of-base count and another
+  visible worktree has an unmeasured count
+- **THEN** the workspace ahead summary excludes the unmeasured worktree from
+  its denominator
 
 #### Scenario: Base comparison fails while the worktree has a tracking branch
 
@@ -729,14 +815,24 @@ upstream SHALL be not measured only when no upstream is configured.
 
 `thegn program assign <name> [repo]` SHALL resolve an omitted path from the
 current directory and SHALL refuse an explicitly empty path instead of
-interpreting it as the current directory. `thegn program assign none [repo]`
-SHALL continue to unassign by the stored path when Git metadata for that
-checkout is unavailable.
+interpreting it as the current directory. It SHALL resolve the target program
+by name and register or refresh the workspace in the same immediate transaction
+as the membership update, so an unknown program name is refused without
+inserting or updating a workspace row or changing existing membership.
+`thegn program assign none [repo]` SHALL continue to unassign by the stored path
+when Git metadata for that checkout is unavailable.
 
 #### Scenario: Empty explicit path is refused
 
 - **WHEN** `thegn program assign <name> ""` runs from inside a checkout
 - **THEN** it refuses without assigning the current checkout
+
+#### Scenario: Unknown program name is refused atomically
+
+- **WHEN** `thegn program assign missing <repo>` runs for an unregistered
+  checkout or an existing workspace
+- **THEN** it fails without registering or refreshing the workspace and leaves
+  any existing workspace metadata and membership unchanged
 
 #### Scenario: Removed checkout metadata does not prevent unassignment
 
@@ -965,7 +1061,7 @@ deletion and leave a branch intact when Git cannot prove it is merged.
 #### Scenario: Only explicitly ignored thegn metadata is dirty
 
 - **WHEN** `--ignore-thegn-metadata` is supplied and all reported changed paths
-  are under `.thegn/`
+  are untracked files under `.thegn/`
 - **THEN** dry run treats those paths as disposable metadata, and apply removes
   the metadata directory only after checking its canonical containment
 

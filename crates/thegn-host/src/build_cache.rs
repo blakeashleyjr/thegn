@@ -131,6 +131,8 @@ struct CompilerCacheDirs {
 }
 
 const FALLBACK_LOG: &str = "fallback.log";
+/// Longest fallback line the doctor repeats; the wrapper's own line is shorter.
+const FALLBACK_LINE_CHARS: usize = 240;
 const WRAPPER_DIR: &str = "compiler-cache-wrapper";
 const LOG_DIR: &str = "compiler-cache-log";
 
@@ -182,6 +184,32 @@ fn compiler_cache_mounts(existing: &[Mount], dirs: &CompilerCacheDirs) -> Vec<Mo
     out
 }
 
+/// Longest fallback line the doctor reports. The host-written wrapper emits a
+/// short fixed ASCII sentence, so anything longer is not its output.
+const FALLBACK_LINE_MAX_CHARS: usize = 160;
+
+/// Reduce one line of a sandbox-writable fallback log to text that is safe to
+/// print on the operator's terminal. The log directory is the one part of the
+/// wrapper plumbing a sandbox may write, so its content is untrusted: control
+/// bytes (ESC, BEL, CR) would otherwise reach `thegn doctor` output verbatim and
+/// drive the host terminal. Only printable ASCII survives; every other
+/// character becomes `?`, and the result is trimmed and length-capped.
+fn display_safe_fallback_line(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .take(FALLBACK_LINE_MAX_CHARS)
+        .map(|c| {
+            if c == ' ' || c.is_ascii_graphic() {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 /// The newest runtime-fallback line any sandbox has recorded under `base`.
 /// Every sandbox writes its own log, so the doctor reports the most recent one.
 fn latest_fallback_line(base: &Path) -> Option<String> {
@@ -193,11 +221,15 @@ fn latest_fallback_line(base: &Path) -> Option<String> {
             let modified = std::fs::symlink_metadata(&log).ok()?.modified().ok()?;
             let bytes = read_bounded_regular_file(&log, 4096)?;
             let text = String::from_utf8(bytes).ok()?;
-            let line = text.lines().last()?.trim();
+            // The sandbox owns this file, and the doctor prints the line on
+            // the host terminal. Apply shared control/bidi/whitespace
+            // sanitization, then enforce the stricter printable-ASCII cap.
+            let line = thegn_core::inbox::sanitize_text(text.lines().last()?, FALLBACK_LINE_CHARS);
+            let line = display_safe_fallback_line(&line);
             if line.is_empty() {
                 return None;
             }
-            Some((modified, line.to_string()))
+            Some((modified, line))
         })
         .max_by_key(|(modified, _)| *modified)
         .map(|(_, line)| line)
@@ -276,21 +308,33 @@ pub(crate) fn record_sandbox_cache_decision(
     if std::fs::create_dir_all(parent).is_err() {
         return;
     }
-    let value = serde_json::json!({
+    let value = sandbox_cache_decision_json(cfg, repo_root, backend, decision);
+    if let Ok(bytes) = serde_json::to_vec_pretty(&value) {
+        let _ = std::fs::write(path, bytes); // best-effort: diagnostic state must never block a launch
+    }
+}
+
+/// The diagnostic record of one launch decision. The repository path is
+/// written lossily: `json!` panics on a value that fails to serialize, and a
+/// `Path` that is not UTF-8 is one.
+fn sandbox_cache_decision_json(
+    cfg: &Config,
+    repo_root: &Path,
+    backend: Backend,
+    decision: &SandboxCacheDecision,
+) -> serde_json::Value {
+    serde_json::json!({
         "authority": "sandbox.compiler_cache",
         "mode": cfg.sandbox.compiler_cache.as_str(),
         "backend": backend.label(),
-        "repo": repo_root,
+        "repo": repo_root.to_string_lossy(),
         "active": decision.active,
         "reason": decision.reason,
         "recorded_at_unix": std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or_default(),
-    });
-    if let Ok(bytes) = serde_json::to_vec_pretty(&value) {
-        let _ = std::fs::write(path, bytes); // best-effort: diagnostic state must never block a launch
-    }
+    })
 }
 
 pub(crate) fn sandbox_cache_doctor_json(
@@ -1044,6 +1088,36 @@ mod tests {
             build_env_vars(&cfg, Path::new("/repo")).is_empty(),
             "no build env injected unless opted in"
         );
+    }
+
+    #[test]
+    fn fallback_line_from_a_sandbox_cannot_carry_terminal_controls() {
+        // The fallback log is sandbox-writable. A hostile sandbox plants escape
+        // sequences in it; the doctor prints the line on the host terminal.
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("hostile").join(LOG_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hostile = format!(
+            "first line\n\u{1b}]0;owned\u{7}\u{1b}[2J\rsccache ok\u{202e}\u{9b}31m {}\n",
+            "x".repeat(4000)
+        );
+        assert!(hostile.len() <= 4096, "fixture must fit the read cap");
+        std::fs::write(dir.join(FALLBACK_LOG), hostile).unwrap();
+
+        let line = latest_fallback_line(base.path()).expect("a line is still reported");
+        assert!(
+            line.chars().all(|c| c == ' ' || c.is_ascii_graphic()),
+            "{line:?}"
+        );
+        assert!(line.contains("sccache ok"), "{line:?}");
+        assert!(line.chars().count() <= FALLBACK_LINE_MAX_CHARS);
+
+        // The wrapper's own sentence is reported unchanged.
+        let genuine = "sccache transport unavailable after exit 2; retried compiler directly";
+        assert_eq!(display_safe_fallback_line(genuine), genuine);
+        // A line of nothing but controls is still a recorded fallback, shown inert.
+        assert_eq!(display_safe_fallback_line("\u{1b}\u{7}"), "??");
+        assert_eq!(display_safe_fallback_line(" \t "), "");
     }
 
     #[test]
@@ -1806,6 +1880,51 @@ mod tests {
             latest_fallback_line(base.path()).as_deref(),
             Some("newer fallback")
         );
+    }
+
+    #[test]
+    fn doctor_fallback_line_drops_terminal_control_sequences() {
+        // The log is the one file a sandbox may write here, and the doctor
+        // prints its last line on the host terminal.
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("hostile").join(LOG_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(FALLBACK_LOG),
+            "first\n\x1b]0;owned\x07\x1b[2Jspoofed\rline\u{9b}31m\n",
+        )
+        .unwrap();
+        let line = latest_fallback_line(base.path()).unwrap();
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        assert_eq!(line, "]0;owned[2Jspoofed line31m");
+
+        std::fs::write(dir.join(FALLBACK_LOG), "x".repeat(4000)).unwrap();
+        let line = latest_fallback_line(base.path()).unwrap();
+        assert_eq!(
+            line.chars().count(),
+            FALLBACK_LINE_CHARS.min(FALLBACK_LINE_MAX_CHARS)
+        );
+
+        // A line with nothing printable is no fallback at all.
+        std::fs::write(dir.join(FALLBACK_LOG), "\x1b\x07\n").unwrap();
+        assert_eq!(latest_fallback_line(base.path()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_decision_record_survives_a_non_utf8_repository_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let repo = Path::new(std::ffi::OsStr::from_bytes(b"/srv/repo-\xff"));
+        let decision = SandboxCacheDecision {
+            active: false,
+            reason: "disabled by [sandbox].compiler_cache=off".to_string(),
+        };
+        // Used to panic inside `json!`: serde refuses a non-UTF-8 `Path`.
+        let value =
+            sandbox_cache_decision_json(&Config::default(), repo, Backend::Bwrap, &decision);
+        assert_eq!(value["repo"], "/srv/repo-\u{fffd}");
+        assert_eq!(value["active"], false);
+        assert_eq!(value["backend"], Backend::Bwrap.label());
     }
 
     #[test]

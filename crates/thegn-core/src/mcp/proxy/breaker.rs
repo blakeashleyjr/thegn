@@ -139,8 +139,14 @@ impl Breaker {
         self.consecutive_failures
     }
 
+    /// Whether the cooldown since `opened_at` has elapsed. A `now_ms` earlier
+    /// than `opened_at` means the injected clock stepped backwards (the host
+    /// samples wall-clock time): treat that as elapsed so a half-open probe
+    /// re-anchors the clock, instead of fencing the upstream until the clock
+    /// catches up with the old opening time.
     fn cooled_down(&self, now_ms: i64) -> bool {
-        now_ms.saturating_sub(self.opened_at) >= self.cfg.cooldown_ms
+        let elapsed = now_ms.saturating_sub(self.opened_at);
+        elapsed < 0 || elapsed >= self.cfg.cooldown_ms
     }
 }
 
@@ -284,6 +290,24 @@ mod tests {
         assert_eq!(b.state(1_600), BreakerState::Open);
         assert!(!b.allow(2_000), "cooldown restarts from 1_500");
         assert!(b.allow(2_500));
+    }
+
+    #[test]
+    fn clock_stepping_backwards_does_not_wedge_the_breaker_open() {
+        let mut b = breaker();
+        for _ in 0..3 {
+            b.on_failure(10_000_000);
+        }
+        assert_eq!(b.state(10_000_000), BreakerState::Open);
+        // The wall clock is stepped back an hour: without re-anchoring the
+        // upstream would stay fenced for an hour plus the cooldown.
+        let earlier = 10_000_000 - 3_600_000;
+        assert_eq!(b.state(earlier), BreakerState::HalfOpen);
+        assert!(b.allow(earlier), "a probe is admitted after the step back");
+        // A failed probe re-opens with a cooldown measured on the new clock.
+        b.on_failure(earlier);
+        assert!(!b.allow(earlier + 500));
+        assert!(b.allow(earlier + 1_000));
     }
 
     #[test]

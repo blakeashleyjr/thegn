@@ -168,24 +168,29 @@ fn parse_quoted(s: &str) -> Option<(String, usize)> {
 /// Filter samples by allowlisted metric names and optional label matchers.
 ///
 /// Allowlist entries are exact metric names. An empty allowlist admits all
-/// samples, but label filters still apply.
+/// samples, but label filters still apply. Takes the parsed samples by value
+/// and keeps the admitted ones in place, so a scrape never deep-copies each
+/// kept sample's name and label map.
 pub fn filter_samples(
-    samples: &[MetricSample],
+    mut samples: Vec<MetricSample>,
     allowlist: &[String],
     labels: &BTreeMap<String, String>,
 ) -> Vec<MetricSample> {
+    samples.retain(|s| {
+        if !allowlist.is_empty() && !allowlist.iter().any(|name| name == &s.name) {
+            return false;
+        }
+        labels
+            .iter()
+            .all(|(key, expected)| s.labels.get(key) == Some(expected))
+    });
+    // `retain` keeps the input vector's allocation. A scrape can parse tens of
+    // thousands of rows and retain a handful; release the excess so the last-good
+    // samples kept in daemon memory do not pin that capacity until the next scrape.
+    if samples.len().saturating_mul(2) < samples.capacity() {
+        samples.shrink_to_fit();
+    }
     samples
-        .iter()
-        .filter(|s| {
-            if !allowlist.is_empty() && !allowlist.iter().any(|name| name == &s.name) {
-                return false;
-            }
-            labels
-                .iter()
-                .all(|(key, expected)| s.labels.get(key) == Some(expected))
-        })
-        .cloned()
-        .collect()
 }
 
 #[cfg(test)]
@@ -232,9 +237,58 @@ go_goroutines 42
         let mut labels = BTreeMap::new();
         labels.insert("method".to_string(), "GET".to_string());
         let allowlist = vec!["http_requests_total".to_string()];
-        let filtered = filter_samples(&samples, &allowlist, &labels);
+        let filtered = filter_samples(samples, &allowlist, &labels);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].value, 10.0);
+    }
+
+    #[test]
+    fn filter_samples_keeps_admitted_samples_without_copying_them() {
+        // Regression: the filter used to `.cloned()` every admitted sample, so a
+        // scrape with an empty allowlist deep-copied every name and label map
+        // it had just parsed. Admitted samples must keep their own allocations.
+        let samples = parse_metrics("a{env=\"prod\"} 1\nb{env=\"dev\"} 2\nc{env=\"prod\"} 3\n");
+        let name_ptrs: Vec<*const u8> = samples.iter().map(|s| s.name.as_ptr()).collect();
+        let label_ptrs: Vec<*const u8> = samples.iter().map(|s| s.labels["env"].as_ptr()).collect();
+        let mut labels = BTreeMap::new();
+        labels.insert("env".to_string(), "prod".to_string());
+        let filtered = filter_samples(samples, &[], &labels);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].name.as_ptr(), name_ptrs[0]);
+        assert_eq!(filtered[1].name.as_ptr(), name_ptrs[2]);
+        assert_eq!(filtered[0].labels["env"].as_ptr(), label_ptrs[0]);
+        assert_eq!(filtered[1].labels["env"].as_ptr(), label_ptrs[2]);
+    }
+
+    #[test]
+    fn filter_samples_releases_capacity_of_rejected_rows() {
+        // Regression: `retain` left the input vector's capacity allocated, so a
+        // scrape that admitted one row out of tens of thousands pinned capacity
+        // for every parsed row in the daemon's last-good samples.
+        let input = (0..10_000)
+            .map(|index| format!("unwanted_{index} 1\n"))
+            .collect::<String>()
+            + "wanted 2\n";
+
+        let allowlist = vec!["wanted".to_string()];
+        let filtered = filter_samples(parse_metrics(&input), &allowlist, &BTreeMap::new());
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].value, 2.0);
+        assert!(
+            filtered.capacity() <= 16,
+            "capacity {} retained for one admitted sample",
+            filtered.capacity()
+        );
+
+        // Zero admitted rows must not keep the parsed vector either.
+        let allowlist = vec!["missing".to_string()];
+        let filtered = filter_samples(parse_metrics(&input), &allowlist, &BTreeMap::new());
+        assert!(filtered.is_empty());
+        assert!(
+            filtered.capacity() <= 16,
+            "capacity {} retained for zero admitted samples",
+            filtered.capacity()
+        );
     }
 
     #[test]
@@ -307,12 +361,12 @@ go_goroutines 42
         let mut labels = BTreeMap::new();
         labels.insert("env".to_string(), "prod".to_string());
         // Empty allowlist → all names admitted, but env=prod required.
-        let filtered = filter_samples(&samples, &[], &labels);
+        let filtered = filter_samples(samples.clone(), &[], &labels);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].name, "a");
 
         // Empty allowlist + empty label filter → everything passes.
-        let all = filter_samples(&samples, &[], &BTreeMap::new());
+        let all = filter_samples(samples, &[], &BTreeMap::new());
         assert_eq!(all.len(), 3);
     }
 

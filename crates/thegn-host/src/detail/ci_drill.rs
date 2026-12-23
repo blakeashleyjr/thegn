@@ -286,9 +286,7 @@ impl DetailOverlay {
                     .flat_map(|entry| {
                         let hline = crate::caps::active_glyphs().box_h;
                         let heading = format!("{hline}{hline} {} {hline}{hline}", entry.job_name);
-                        std::iter::once(heading)
-                            .chain(entry.text.lines().map(str::to_string))
-                            .collect::<Vec<_>>()
+                        std::iter::once(heading).chain(entry.text.lines().map(str::to_string))
                     })
                     .collect();
                 // The producer's `log_tail` is these same entries (heading +
@@ -307,15 +305,16 @@ impl DetailOverlay {
             if let Some(summary) = log_summary {
                 lines.push(glyph_decorated_log_line(summary));
             }
+            // Move each line into its cell: the tail is already owned here.
             let rows: Vec<Vec<Cell>> = lines
-                .iter()
+                .into_iter()
                 .map(|line| {
-                    let tone = if thegn_core::ci::line_is_failure(line) {
+                    let tone = if thegn_core::ci::line_is_failure(&line) {
                         Tok::Hue(Hue::Red)
                     } else {
                         Tok::Slot(S::Dim)
                     };
-                    vec![Cell::Text(line.clone(), tone)]
+                    vec![Cell::Text(line, tone)]
                 })
                 .collect();
             secs.push(Section::Table(TableSection {
@@ -933,6 +932,116 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(rows.contains(&"error: compile failed"));
         assert!(rows.contains(&"served logs for 1 of 2 failed jobs (time limit)"));
+    }
+
+    #[test]
+    fn owned_log_tail_moves_its_buffer_into_the_table_cell() {
+        let run = thegn_core::ci::CiRun {
+            id: "42".into(),
+            state: thegn_core::ci::CiState::Fail,
+            ..Default::default()
+        };
+        let mut overlay = overlay_for_run(&run);
+        assert!(overlay.bind_ci_origin("42", Path::new("/wt/repo")));
+        let mut slot = Some(overlay);
+        let line = String::from("error: compile failed");
+        let line_ptr = line.as_ptr();
+        assert!(apply_ci_detail(
+            &mut slot,
+            CiDetailPayload {
+                run,
+                origin: "/wt/repo".into(),
+                discarded_jobs: 0,
+                incomplete: None,
+                detail_error: None,
+                log_tail: vec![line],
+                log_summary: None,
+                log_entries: Vec::new(),
+                fresh_log_jobs: Vec::new(),
+            }
+        ));
+        let overlay = slot.expect("overlay remains");
+        let DetailContent::Sections(detail) = &overlay.content else {
+            panic!("expected sections");
+        };
+        let Some(Section::Table(log)) = detail.sections.last() else {
+            panic!("expected the log table last");
+        };
+        let Some(Cell::Text(text, _)) = log.rows.first().and_then(|row| row.first()) else {
+            panic!("expected a text log cell");
+        };
+        assert_eq!(
+            text.as_ptr(),
+            line_ptr,
+            "an owned log line must move into its table cell, not clone"
+        );
+        assert_eq!(text.as_str(), "error: compile failed");
+    }
+
+    #[test]
+    fn structured_log_entries_render_without_per_entry_line_vectors() {
+        use thegn_core::ci::{CiRun, CiState};
+        use thegn_core::ci_log::{CiLogEntry, REDACTION_POLICY_VERSION};
+        const ENTRY_COUNT: usize = 512;
+        let run = CiRun {
+            id: "42".into(),
+            state: CiState::Fail,
+            ..Default::default()
+        };
+        let mut overlay = overlay_for_run(&run);
+        assert!(overlay.bind_ci_origin("42", Path::new("/wt/repo")));
+        let mut slot = Some(overlay);
+        let entries: Vec<CiLogEntry> = (0..ENTRY_COUNT)
+            .map(|i| CiLogEntry {
+                worktree: "/wt/repo".into(),
+                run_id: "42".into(),
+                job_id: format!("j{i}"),
+                job_name: format!("job{i}"),
+                text: String::new(),
+                truncated: false,
+                redacted: false,
+                policy_version: REDACTION_POLICY_VERSION,
+                fetched_at: 7,
+                head_sha: String::new(),
+                context: String::new(),
+                attempt: None,
+                redaction_changed: Some(false),
+            })
+            .collect();
+        // Warm any lazy glyph/caps state outside the measured scope.
+        crate::caps::active_glyphs();
+        let payload = CiDetailPayload {
+            run,
+            origin: "/wt/repo".into(),
+            discarded_jobs: 0,
+            incomplete: None,
+            detail_error: None,
+            log_tail: Vec::new(),
+            log_summary: None,
+            log_entries: entries,
+            fresh_log_jobs: Vec::new(),
+        };
+        let (applied, counts) = crate::proc_workload_alloc::measure(|| {
+            apply_ci_detail(&mut slot, payload)
+        });
+        assert!(applied);
+        let overlay = slot.as_ref().expect("overlay remains");
+        let DetailContent::Sections(detail) = &overlay.content else {
+            panic!("expected sections");
+        };
+        let Some(Section::Table(log)) = detail.sections.last() else {
+            panic!("expected the log table last");
+        };
+        assert_eq!(log.rows.len(), ENTRY_COUNT);
+        let count = ENTRY_COUNT as u64;
+        let budget = 5 * count + 128;
+        assert!(
+            counts.allocation_calls <= budget,
+            "structured log rendering allocated {} times for {ENTRY_COUNT} entries \
+             (budget {budget}); each entry must not collect a temporary line vector: \
+             {counts:?}",
+            counts.allocation_calls
+        );
     }
 
     #[test]

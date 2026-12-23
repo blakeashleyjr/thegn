@@ -206,9 +206,14 @@ fn other_pane(st: &CalState, viewport_rows: Option<usize>) -> CalPane {
 
 /// Open the focused event's URL, if it has one.
 fn open_selected(st: &CalState, viewport_rows: Option<usize>) -> DetailOutcome {
-    // Only a rendered (windowed) row can be the focused one.
+    // Only a rendered (windowed) row can be the focused one — and only when
+    // the box is tall enough to paint that row itself: the grid, the spacer
+    // and the agenda heading sit above it, and the calendar never scrolls, so
+    // a short viewport clips the lower rows of the window.
     let window = super::render::agenda_window(st);
-    let row_on_screen = viewport_rows.is_none_or(|rows| rows > grid_rows(st).saturating_add(2));
+    let row_offset = st.agenda_sel.saturating_sub(window.start);
+    let row_on_screen = viewport_rows
+        .is_none_or(|rows| rows > grid_rows(st).saturating_add(2).saturating_add(row_offset));
     match st.selected_events().get(st.agenda_sel) {
         Some(e) if row_on_screen && window.contains(&st.agenda_sel) && !e.url.trim().is_empty() => {
             DetailOutcome::Act(DetailAction::OpenUrl(e.url.clone()))

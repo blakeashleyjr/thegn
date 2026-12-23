@@ -5,7 +5,6 @@ use crate::{
     seg::{StyleTok, Tok},
 };
 use thegn_core::numfmt::{NumFmt, Reading, Unit};
-use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Align {
@@ -62,7 +61,7 @@ pub fn draw(grid: &mut CellGrid, rect: Rect, spec: &TableSpec<'_>) {
             })
         });
         if let Some(mark) = sort_mark {
-            let mark_width = UnicodeWidthStr::width(mark);
+            let mark_width = super::grid::display_width(mark);
             let title_width = width.saturating_sub(mark_width + 1);
             let title_used = super::grid::put_clipped(&mut v, x, 0, col.title, title_width, style);
             if title_used + 1 + mark_width <= width {
@@ -114,7 +113,7 @@ pub fn draw(grid: &mut CellGrid, rect: Rect, spec: &TableSpec<'_>) {
             if let Some(text) = text {
                 v.put_str(x, y, &text, style);
             } else if let TableCell::Text(value) = cell {
-                let text_width = UnicodeWidthStr::width(value);
+                let text_width = super::grid::display_width(value);
                 let pad = if col.align == Align::Right {
                     width.saturating_sub(text_width.min(width))
                 } else {

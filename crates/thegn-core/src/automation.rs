@@ -679,16 +679,22 @@ pub fn evaluate(
     if matching.is_empty() {
         return Vec::new();
     }
-    // Apply accepted transitions to a scratch ledger in config order. This is
-    // what makes max_action_per_hour action-wide when two rules target the same
-    // capability in one event, and mirrors the transactional runtime admission.
-    // Cloning the ledger is deferred until an event actually matches a rule.
-    let mut scratch = state.clone();
+    // Overlay accepted transitions on the borrowed ledger in config order.
+    // This is what makes max_action_per_hour action-wide when two rules target
+    // the same capability in one event, and mirrors the transactional runtime
+    // admission. Only rules that actually planned own an overlay entry, so the
+    // rest of the ledger (each `once_keys` up to 2048 keys) is never cloned.
+    // Matching is collected first so the result capacity is exact and an event
+    // with no matching rules returns without allocating ledger or decisions.
+    let mut ledgers = LedgerView {
+        base: state,
+        planned: BTreeMap::new(),
+    };
     let mut decisions = Vec::with_capacity(matching.len());
     for rule in matching {
-        let decision = evaluate_one(rule, event, &scratch, now_secs);
+        let decision = evaluate_one(rule, event, &ledgers, now_secs);
         if let EvaluationDecision::Planned(action) = &decision {
-            scratch.insert(
+            ledgers.planned.insert(
                 action.transition.rule_id.clone(),
                 action.transition.state.clone(),
             );
@@ -698,23 +704,49 @@ pub fn evaluate(
     decisions
 }
 
+/// The persisted ledger with the transitions planned earlier in the same
+/// evaluation layered on top. A planned entry replaces that rule's persisted
+/// ledger wholesale, exactly as accepting the transition would.
+struct LedgerView<'a> {
+    base: &'a EvaluationState,
+    planned: BTreeMap<String, RuleState>,
+}
+
+impl LedgerView<'_> {
+    fn get(&self, rule_id: &str) -> Option<&RuleState> {
+        self.planned.get(rule_id).or_else(|| self.base.get(rule_id))
+    }
+
+    /// Every rule's effective ledger: persisted ones (shadowed by a planned
+    /// transition where present) followed by rules that only exist planned.
+    fn values(&self) -> impl Iterator<Item = &RuleState> {
+        self.base
+            .iter()
+            .map(|(id, ledger)| self.planned.get(id).unwrap_or(ledger))
+            .chain(
+                self.planned
+                    .iter()
+                    .filter(|(id, _)| !self.base.contains_key(*id))
+                    .map(|(_, ledger)| ledger),
+            )
+    }
+}
+
 fn evaluate_one(
     rule: &AutomationRule,
     event: &AutomationEvent,
-    state: &EvaluationState,
+    state: &LedgerView<'_>,
     now_secs: i64,
 ) -> EvaluationDecision {
-    let current = state.get(&rule.id);
+    let default_ledger = RuleState::default();
+    let current = state.get(&rule.id).unwrap_or(&default_ledger);
     let skip = |reason| EvaluationDecision::Skipped {
         rule_id: rule.id.clone(),
         event_key: event.key.clone(),
         reason,
     };
 
-    if !current
-        .and_then(|current| current.enabled_override)
-        .unwrap_or(rule.enabled)
-    {
+    if !current.enabled_override.unwrap_or(rule.enabled) {
         return skip(SkipReason::Disabled);
     }
     if event.origin.is_some() {
@@ -723,29 +755,25 @@ fn evaluate_one(
     if !SUPPORTED_ACTION_CAPS.contains(&rule.action.cap.as_str()) {
         return skip(SkipReason::UnsupportedAction);
     }
-    if rule.once_per_key
-        && current.is_some_and(|current| current.once_keys.contains(&event.key))
-    {
+    if rule.once_per_key && current.once_keys.contains(&event.key) {
         return skip(SkipReason::OncePerKey);
     }
     // A last fire in the future means the wall clock stepped back; treat it
     // as not debounced rather than holding the rule until the clock catches up.
     if rule.debounce_secs > 0
-        && current
-            .and_then(|current| current.last_fired_at)
-            .is_some_and(|last| {
-                last <= now_secs
-                    && now_secs.saturating_sub(last)
-                        < i64::try_from(rule.debounce_secs).unwrap_or(i64::MAX)
-            })
+        && current.last_fired_at.is_some_and(|last| {
+            last <= now_secs
+                && now_secs.saturating_sub(last)
+                    < i64::try_from(rule.debounce_secs).unwrap_or(i64::MAX)
+        })
     {
         return skip(SkipReason::Debounced);
     }
 
     let window_start = now_secs.saturating_sub(3_600);
     let recent_fires: Vec<i64> = current
-        .into_iter()
-        .flat_map(|current| current.recent_fires.iter())
+        .recent_fires
+        .iter()
         .copied()
         .filter(|ts| *ts > window_start && *ts <= now_secs)
         .collect();
@@ -772,7 +800,8 @@ fn evaluate_one(
         params.insert(name.clone(), value);
     }
 
-    let mut next = current.cloned().unwrap_or_default();
+    // Clone this rule's ledger only once it is known to transition.
+    let mut next = current.clone();
     next.last_fired_at = Some(now_secs);
     next.recent_fires = recent_fires;
     next.recent_fires.push(now_secs);
@@ -1249,6 +1278,54 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn planned_transitions_shadow_persisted_ledgers_within_one_event() {
+        // `first` already has one in-window fire persisted. Its planned
+        // transition must replace that ledger (old fire + new fire = 2), not
+        // be counted on top of it (3), so `second` still fits under a limit of
+        // three. `second` has no persisted ledger at all, so its fire is
+        // visible only through the planned overlay, which must push `third`
+        // over the limit.
+        let rules: Vec<_> = ["first", "second", "third"]
+            .into_iter()
+            .map(|id| {
+                let mut r = rule(id);
+                r.max_action_per_hour = 3;
+                r
+            })
+            .collect();
+        let cap = rules[0].action.cap.clone();
+        let mut state = EvaluationState::new();
+        state.insert(
+            "first".into(),
+            RuleState {
+                action_fires: BTreeMap::from([(cap.clone(), vec![1_990])]),
+                ..RuleState::default()
+            },
+        );
+        state.insert(
+            "unrelated".into(),
+            RuleState {
+                once_keys: vec![EventKey("other".into())],
+                ..RuleState::default()
+            },
+        );
+        let before = state.clone();
+
+        let decisions = evaluate(&rules, &event(), &state, 2_000);
+        assert!(matches!(decisions[0], EvaluationDecision::Planned(_)));
+        assert!(matches!(decisions[1], EvaluationDecision::Planned(_)));
+        assert_eq!(reason(&decisions[2..]), &SkipReason::ActionRateLimited);
+        let EvaluationDecision::Planned(first) = &decisions[0] else {
+            unreachable!()
+        };
+        assert_eq!(
+            first.transition.state.action_fires[&cap],
+            vec![1_990, 2_000]
+        );
+        assert_eq!(state, before, "evaluate must not mutate the ledger");
     }
 
     #[test]

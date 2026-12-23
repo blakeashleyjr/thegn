@@ -2360,3 +2360,160 @@ fn expand_env_ref_refuses_an_oversized_file() {
     crate::fsperm::restrict_to_owner(&path).unwrap();
     assert_eq!(expand_env_ref(&format!("file:{}", path.display())), None);
 }
+
+// ---- perf regressions: one disk read / one probe / no extra parse per call ----
+
+#[test]
+fn issue_scope_accessors_read_the_repo_overlay_once() {
+    let mut cfg = Config::default();
+    cfg.issues.provider = IssueProviderKind::Linear;
+    let dir = tmpdir("issue-scope-loads");
+    std::fs::write(
+        dir.join(".thegn.toml"),
+        "[issues.linear]\nteam_id = \"TEAM-42\"\n",
+    )
+    .unwrap();
+
+    crate::config::REPO_OVERLAY_LOADS.with(|loads| loads.set(0));
+    let accounts = cfg.repo_explicit_issue_scope_accounts(&dir);
+    assert_eq!(
+        crate::config::REPO_OVERLAY_LOADS.with(|loads| loads.get()),
+        1,
+        "resolving the scoped accounts must not re-read the overlay it already holds"
+    );
+    // The pin still resolves through the same restrict-only path as before.
+    assert_eq!(
+        accounts,
+        std::collections::HashSet::from(["linear".to_string()])
+    );
+    assert_eq!(cfg.repo_issues(Some(&dir)).linear.team_id, "TEAM-42");
+
+    crate::config::REPO_OVERLAY_LOADS.with(|loads| loads.set(0));
+    assert!(cfg.repo_has_explicit_issue_scope(&dir));
+    assert!(!cfg.repo_has_explicit_issue_selection(&dir));
+    assert_eq!(
+        crate::config::REPO_OVERLAY_LOADS.with(|loads| loads.get()),
+        2,
+        "one read for the scope question, one for the selection question"
+    );
+
+    // No overlay file: still nothing explicit, and nothing resolved twice.
+    let empty = tmpdir("issue-scope-none");
+    assert!(!cfg.repo_has_explicit_issue_scope(&empty));
+    assert!(cfg.repo_explicit_issue_scope_accounts(&empty).is_empty());
+    // best-effort: test cleanup: scratch removal must never fail the test
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&empty);
+}
+
+#[test]
+fn tab_slug_resolution_probes_the_registered_root_once() {
+    use crate::store::WorkspaceStore;
+    use crate::workspace_overlay::WorkspaceOverlay;
+
+    fn checkout(dir: &std::path::Path, name: &str) -> String {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.join(".git")).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    let db = crate::db::Db::open_memory().unwrap();
+    let root = checkout(&home, "main/foo");
+    assert_eq!(db.slug_for_repo(&root, "foo").unwrap(), "foo");
+
+    // Several trusted blocks bound to OTHER live checkouts: each must be
+    // compared against the registered root by filesystem identity.
+    const BLOCKS: usize = 4;
+    let mut cfg = Config::default();
+    for i in 0..BLOCKS {
+        let other = checkout(&home, &format!("other{i}/repo{i}"));
+        cfg.workspace
+            .entry(format!("bound{i}"))
+            .or_default()
+            .repo_path = Some(other);
+    }
+    cfg.post_process_pure(&PathExpansionContext::from_home(home.clone()));
+    crate::workspace_overlay::capture_repo_identities(&mut cfg.workspace);
+
+    crate::config::LIVE_CHECKOUT_PROBES.with(|probes| probes.set(0));
+    assert!(matches!(
+        cfg.workspace_overlay_for_tab_slug(&db, "foo"),
+        WorkspaceOverlay::Unconfigured
+    ));
+    assert_eq!(
+        crate::config::LIVE_CHECKOUT_PROBES.with(|probes| probes.get()),
+        BLOCKS + 1,
+        "one probe per bound block plus ONE for the shared root, not two per block"
+    );
+
+    // A root that is not a live main checkout can match no block by identity,
+    // so no block is probed at all.
+    let gone = home.join("gone/bar").to_string_lossy().into_owned();
+    assert_eq!(db.slug_for_repo(&gone, "bar").unwrap(), "bar");
+    crate::config::LIVE_CHECKOUT_PROBES.with(|probes| probes.set(0));
+    assert!(matches!(
+        cfg.workspace_overlay_for_tab_slug(&db, "bar"),
+        WorkspaceOverlay::Unconfigured
+    ));
+    assert_eq!(
+        crate::config::LIVE_CHECKOUT_PROBES.with(|probes| probes.get()),
+        1
+    );
+}
+
+#[test]
+fn apply_override_str_still_rejects_a_dropped_leaf_without_the_tree_copy() {
+    let mut cfg = Config::default();
+    // A struct-field typo vanishes in the round-trip and is refused.
+    let err = Config::apply_override_str(&mut cfg, "theme.acent", "#112233").unwrap_err();
+    assert_eq!(err, "Invalid path: theme.acent");
+    // An intermediate typo is refused against the pre-image.
+    let err = Config::apply_override_str(&mut cfg, "thme.accent", "#112233").unwrap_err();
+    assert_eq!(err, "Invalid path: thme.accent");
+    // Valid struct leaves (including an optional one) survive.
+    Config::apply_override_str(&mut cfg, "theme.accent", "#112233").unwrap();
+    assert_eq!(cfg.theme.accent, "#112233");
+    Config::apply_override_str(&mut cfg, "theme.colors.bg1", "#010203").unwrap();
+    assert_eq!(cfg.theme.colors.bg1.as_deref(), Some("#010203"));
+    // A rejected override leaves the config untouched.
+    assert!(Config::apply_override_str(&mut cfg, "repo_scan_depth", "deep").is_err());
+    assert_eq!(cfg.theme.accent, "#112233");
+}
+
+#[test]
+fn layered_load_marks_explicit_model_credentials_only_when_env_tables_exist() {
+    let dir = tmpdir("explicit-model-credentials");
+    let with_env = dir.join("with-env.toml");
+    std::fs::write(
+        &with_env,
+        "[env.set.provider]\nprovider = \"sprites\"\nmodel_credentials = \"none\"\n\
+         [env.unset.provider]\nprovider = \"sprites\"\n",
+    )
+    .unwrap();
+    crate::config::MODEL_CREDENTIALS_RAW_PARSES.with(|parses| parses.set(0));
+    let cfg = Config::try_load_layered(&map_env(&[]), &[], Some(with_env)).unwrap();
+    assert!(cfg.env["set"].provider.model_credentials_is_explicit());
+    assert!(!cfg.env["unset"].provider.model_credentials_is_explicit());
+    assert_eq!(
+        crate::config::MODEL_CREDENTIALS_RAW_PARSES.with(|parses| parses.get()),
+        1,
+        "an `[env.*]` table needs exactly one raw re-parse for the marker"
+    );
+
+    // No `[env.*]` table: the marker pass (and its re-parse) has nothing to do.
+    let without_env = dir.join("without-env.toml");
+    std::fs::write(&without_env, "base_branch = \"trunk\"\n").unwrap();
+    crate::config::MODEL_CREDENTIALS_RAW_PARSES.with(|parses| parses.set(0));
+    let cfg = Config::try_load_layered(&map_env(&[]), &[], Some(without_env)).unwrap();
+    assert!(cfg.env.is_empty());
+    assert_eq!(cfg.base_branch, "trunk");
+    assert_eq!(
+        crate::config::MODEL_CREDENTIALS_RAW_PARSES.with(|parses| parses.get()),
+        0,
+        "an env-free file must skip the marker's raw re-parse"
+    );
+    // best-effort: test cleanup: scratch removal must never fail the test
+    let _ = std::fs::remove_dir_all(&dir);
+}
