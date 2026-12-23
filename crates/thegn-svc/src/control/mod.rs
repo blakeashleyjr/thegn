@@ -56,6 +56,7 @@ mod iroh_session;
 #[cfg(test)]
 mod locality_ratchet_tests;
 pub mod open_fields;
+mod promotion;
 pub mod route_docs;
 pub mod route_types;
 pub mod routes;

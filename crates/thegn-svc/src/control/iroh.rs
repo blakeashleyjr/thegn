@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::http::{ControlState, router};
+use super::promotion::IrohPromotion;
 use crate::ipc::{IpcConnectInfo, PeerIdentity};
 
 pub const CONTROL_ALPN: &[u8] = b"thegn/control/v1";
@@ -321,36 +322,6 @@ impl PeerSlots {
 
 struct PeerSlot { slots: PeerSlots, peer: iroh::EndpointId }
 
-/// Set once any request on this QUIC connection passes credential auth (THE-4101).
-#[derive(Clone, Default)]
-pub(super) struct IrohPromotion(Arc<PromotionInner>);
-
-#[derive(Default)]
-struct PromotionInner {
-    promoted: std::sync::atomic::AtomicBool,
-    notify: tokio::sync::Notify,
-}
-
-impl IrohPromotion {
-    pub(super) fn promote(&self) {
-        if !self.0.promoted.swap(true, Ordering::AcqRel) {
-            self.0.notify.notify_one();
-        }
-    }
-
-    fn is_promoted(&self) -> bool {
-        self.0.promoted.load(Ordering::Acquire)
-    }
-
-    /// Resolves once promoted. `notify_one` stores a permit, so a promotion
-    /// that lands before this is polled is not lost; there is one waiter.
-    async fn promoted(&self) {
-        while !self.is_promoted() {
-            self.0.notify.notified().await;
-        }
-    }
-}
-
 /// Whether `peer` is the bound peer of a live token row. Fails closed: any
 /// store or join error counts as "not bound".
 async fn is_bound_peer(
@@ -476,6 +447,9 @@ impl IrohControlListener {
                             let stream_closed = std::sync::Arc::new(tokio::sync::Notify::new());
                             let idle_since = std::sync::Arc::new(std::sync::Mutex::new(None));
                             let mut idle_deadline = None;
+                            // The stream-accept loop runs until the next `};` at this
+                            // indent (not re-indented, to keep the diff small); a `break`
+                            // inside only ends this future, which still ends the task.
                             let serve_streams = async {
                             'connection: loop {
                                 let accepted = if first_stream {
@@ -1304,26 +1278,28 @@ mod tests {
     }
 
     /// THE-4101: free endpoint ids cannot exhaust the pre-auth pool and lock
-    /// out a client whose endpoint id is bound to a live token.
+    /// out a client whose endpoint id is bound to a live token. The pre-auth
+    /// deadline is long, so the pool stays full while the bound client dials.
     #[tokio::test]
     async fn unbound_peers_cannot_starve_a_bound_client() {
         let (address, server, rig) =
-            start_listener(Duration::from_secs(60), Duration::from_millis(500)).await;
+            start_listener(Duration::from_secs(60), Duration::from_secs(60)).await;
         let mut attackers = Vec::new();
         let mut held = Vec::new();
         for i in 0..40u8 {
             let peer = raw_peer(100 + i).await;
-            let connected = tokio::time::timeout(WAIT, async {
-                let connection = peer.connect(address.clone(), CONTROL_ALPN).await.ok()?;
-                let (mut send, recv) = connection.open_bi().await.ok()?;
-                send.write_all(PARTIAL_HEAD).await.ok()?;
-                Some((connection, send, recv))
-            })
-            .await
-            .ok()
-            .flatten();
-            if let Some(connection) = connected {
-                held.push(connection);
+            if usize::from(i) < MAX_PREAUTH_CONNECTIONS {
+                held.push(open_with(&peer, &address, PARTIAL_HEAD).await);
+            } else {
+                // The pool is full: an unbound peer is refused, not queued.
+                // Do not open a stream: the listener closes straight away.
+                let connection = peer.connect(address.clone(), CONTROL_ALPN).await.unwrap();
+                let reason = close_reason(
+                    tokio::time::timeout(WAIT, connection.closed())
+                        .await
+                        .expect("an unbound peer past the pool must be closed"),
+                );
+                assert_eq!(reason, b"too many unauthenticated connections");
             }
             attackers.push(peer);
         }
@@ -1335,22 +1311,8 @@ mod tests {
         let reply = read_response_head(&mut recv).await;
         assert!(reply.starts_with("HTTP/1.1 200"), "bound client reply: {reply}");
 
-        for (connection, _, _) in &held {
-            // A connection refused at admission may report the close at
-            // once; both close reasons are the pre-auth ones.
-            let reason = close_reason(
-                tokio::time::timeout(WAIT, connection.closed())
-                    .await
-                    .expect("a silent connection must be closed"),
-            );
-            assert!(
-                reason == b"too many unauthenticated connections"
-                    || reason == b"unauthenticated control connection",
-                "unexpected close reason: {}",
-                String::from_utf8_lossy(&reason)
-            );
-        }
         drop(connection);
+        drop(held);
         server.abort();
         bound.close().await;
         for peer in attackers {

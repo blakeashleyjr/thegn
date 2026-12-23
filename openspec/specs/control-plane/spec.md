@@ -2135,6 +2135,32 @@ echoed in peer metadata on both human and JSON paths.
 - **THEN** connection fails with a direct-connect error; the client does not
   query an address lookup service or fall back to a relay
 
+### Requirement: Direct Iroh control listener bounds unauthenticated connections
+
+The direct Iroh control listener SHALL admit at most 8 concurrent connections
+that have not yet passed credential authentication (a bearer token or
+WebSocket ticket) in addition to its per-endpoint and per-peer limits. A
+connection SHALL leave that pre-auth pool once one of its requests passes
+credential authentication, and SHALL be closed if none does within 5 seconds of
+admission. A connection whose endpoint id equals the `bound_peer` of a live
+(approved, unrevoked, unexpired) token SHALL bypass the pre-auth pool and its
+deadline. Unauthenticated `/health` requests and requests awaiting pairing
+approval SHALL NOT promote a connection, so such clients are dropped after 5
+seconds and re-dial.
+
+#### Scenario: Free endpoint ids cannot lock out a bound client
+
+- **WHEN** an attacker holds the 8 pre-auth slots with idle connections from
+  freshly generated endpoint ids and dials further connections
+- **THEN** the further unbound connections are closed with
+  `too many unauthenticated connections`, and a client whose endpoint id is the
+  `bound_peer` of a live token still connects and is served
+
+#### Scenario: Silent connection hits the pre-auth deadline
+
+- **WHEN** a connection sends no credential-authenticated request for 5 seconds
+- **THEN** the listener closes it and frees its pre-auth slot
+
 ### Requirement: Direct Iroh control connections multiplex bounded streams
 
 The direct Iroh control listener SHALL accept multiple bidirectional streams
