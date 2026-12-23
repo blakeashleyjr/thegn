@@ -1611,6 +1611,16 @@ empty).
 - **THEN** a new create with that name is refused until reconciliation or
   destruction settles the existing record
 
+#### Scenario: A Sprites 409 after an ambiguous attempt
+
+- **WHEN** a Sprites create gets a 5xx or transport error and a later POST in
+  the same create answers 409
+- **THEN** the sprite is inspected, and the intent is committed `ready` only if
+  its `created_at` is at or after this create's first POST (minus a small skew)
+- **AND** otherwise the intent is kept as a non-proving `ambiguous` record that
+  `env reap` lists and `env adopt` upgrades
+- **AND** a 409 with no earlier ambiguity still forgets the intent and refuses
+
 #### Scenario: A VPS create timeout or rate limit retains its intent
 
 - **WHEN** a VPS create POST answers HTTP 408 or 429
