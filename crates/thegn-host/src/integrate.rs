@@ -464,17 +464,14 @@ impl FoldGit for PlumbingAdapter {
                 ours,
                 theirs,
             )? {
-                MergeTreeOutcome::Clean { tree } => {
-                    Ok(MergeOutcome::Clean { tree: self.strip(tree)? })
-                }
+                MergeTreeOutcome::Clean { tree } => Ok(MergeOutcome::Clean {
+                    tree: self.strip(tree)?,
+                }),
                 MergeTreeOutcome::Conflict { tree, paths } => {
-                    if !self.strip_paths.is_empty()
-                        && !paths.is_empty()
-                        && paths
-                            .iter()
-                            .all(|path| fold::is_strip_path(path, &self.strip_paths))
-                    {
-                        return Ok(MergeOutcome::Clean { tree: self.strip(tree)? });
+                    if self.conflict_is_strip_only(&paths) {
+                        return Ok(MergeOutcome::Clean {
+                            tree: self.strip(tree)?,
+                        });
                     }
                     let base = CliGit.merge_base(&self.loc, ours, theirs)?;
                     Ok(match self.resolve_conflict(base.as_deref(), ours, theirs, tree, paths) {
@@ -503,19 +500,16 @@ impl FoldGit for PlumbingAdapter {
                 ours,
                 theirs,
             )? {
-                MergeTreeOutcome::Clean { tree } => {
-                    Ok(MergeOutcome::Clean { tree: self.strip(tree)? })
-                }
+                MergeTreeOutcome::Clean { tree } => Ok(MergeOutcome::Clean {
+                    tree: self.strip(tree)?,
+                }),
                 // A per-commit replay conflict is never a lockfile-regeneration
                 // case (that only makes sense for a whole-branch merge), so defer.
                 MergeTreeOutcome::Conflict { tree, paths } => {
-                    if !self.strip_paths.is_empty()
-                        && !paths.is_empty()
-                        && paths
-                            .iter()
-                            .all(|path| fold::is_strip_path(path, &self.strip_paths))
-                    {
-                        return Ok(MergeOutcome::Clean { tree: self.strip(tree)? });
+                    if self.conflict_is_strip_only(&paths) {
+                        return Ok(MergeOutcome::Clean {
+                            tree: self.strip(tree)?,
+                        });
                     }
                     if !self.refused.is_empty() {
                         match configured_conflict_drivers(&self.repo_root, &paths, &self.refused) {
@@ -572,6 +566,13 @@ impl FoldGit for PlumbingAdapter {
 impl PlumbingAdapter {
     fn strip(&self, tree: String) -> Result<String> {
         strip_tree(&self.repo_root, &tree, &self.strip_paths)
+    }
+
+    fn conflict_is_strip_only(&self, paths: &[String]) -> bool {
+        !paths.is_empty()
+            && paths
+                .iter()
+                .all(|path| fold::is_strip_path(path, &self.strip_paths))
     }
 
     fn submodule_conflicts(
@@ -5683,7 +5684,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_strip_paths_restores_old_behaviour() {
+    fn empty_strip_paths_preserves_lane_scratch_add() {
         let added = Repo::new("strip-lane-disabled-add");
         if !added.history_supported_or_refused() {
             return;
@@ -5700,7 +5701,10 @@ mod tests {
             .out(&["ls-tree", "-r", "--name-only", "main"])
             .lines()
             .any(|path| path == ".lane/report.md"));
+    }
 
+    #[test]
+    fn empty_strip_paths_preserves_lane_scratch_modify_delete_conflict() {
         let modified = Repo::new("strip-lane-disabled-modify-delete");
         if !modified.history_supported_or_refused() {
             return;
