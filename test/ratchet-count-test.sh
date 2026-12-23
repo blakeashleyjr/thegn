@@ -87,11 +87,19 @@ grep -qx 'src/a.rs 5' test/pc-ratchet.txt || {
   fails=1
 }
 
-printf 'src/a.rs 9\nsrc/a.rs 9\n' >test/pc-ratchet.txt
+printf 'src/a.rs 5\nsrc/a.rs 5\n' >test/pc-ratchet.txt
 expect fail "duplicate count entry fails" check
+grep -q 'duplicate entry src/a.rs' "$tmp/out" || {
+  echo "ratchet-count-test: FAIL: count duplicate should be the reported failure" >&2
+  fails=1
+}
 printf 'src/a.rs 5\n' >test/pc-ratchet.txt
 printf 'src/a.rs\nsrc/a.rs\n' >test/lt-ratchet.txt
 expect fail "duplicate list entry fails" check_list
+grep -q 'duplicate entry src/a.rs' "$tmp/out" || {
+  echo "ratchet-count-test: FAIL: list duplicate should be the reported failure" >&2
+  fails=1
+}
 
 sed -i 's|^#\[cfg(test)\]$|const POLL: Duration = Duration::from_millis(5);\n&|' src/a.rs
 expect fail "a new untagged Duration const fails" check

@@ -216,6 +216,7 @@ mapfile -t hits < <(git grep --untracked -InE "$pat" -- "$@" |
   cut -d: -f1 | sort -u)
 
 if [[ ${RATCHET_UPDATE:-} == 1 ]]; then
+  # Update rewrites the sorted hit set, removing duplicate entries.
   header="$(header_of "$file")"
   {
     if [[ -n $header ]]; then

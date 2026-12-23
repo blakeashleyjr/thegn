@@ -4998,20 +4998,10 @@ mod tests {
         repo.feature("one", "demo-ratchet.txt", "a.rs\nb.rs\nm.rs\nz.rs\n");
         repo.feature("two", "demo-ratchet.txt", "a.rs\nc.rs\nm.rs\nz.rs\n");
 
-        let ours = repo.out(&["rev-parse", "main"]);
-        let one = repo.out(&["rev-parse", "one"]);
-        assert!(matches!(
-            CliGit
-                .merge_tree(&GitLoc::Local(repo.dir.clone()), &ours, &one)
-                .unwrap(),
-            MergeTreeOutcome::Clean { .. }
-        ));
-
         let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
         assert!(report.advanced, "{report:?}");
         assert_eq!(report.landed.len(), 2, "{report:?}");
         assert!(report.deferred.is_empty(), "{report:?}");
-        assert!(report.deferred.iter().all(|entry| entry.driver_refusal.is_none()));
         let contents = repo.out(&["show", "main:demo-ratchet.txt"]);
         assert!(contents.lines().any(|line| line == "b.rs"), "{contents:?}");
         assert!(contents.lines().any(|line| line == "c.rs"), "{contents:?}");

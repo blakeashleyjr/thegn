@@ -43,10 +43,11 @@ fn ratchet_allowlists_have_no_duplicate_lines() {
         assert!(
             duplicates.is_empty(),
             concat!(
-                "test/{}: duplicate allowlist lines {duplicates:?} — delete the repeats ",
+                "test/{}: duplicate allowlist lines {:?} — delete the repeats ",
                 "(merge=union can double a line)"
             ),
-            name.to_string_lossy()
+            name.to_string_lossy(),
+            duplicates
         );
     }
     assert!(

@@ -1253,7 +1253,7 @@ let newline = '\n'; let unicode = '\u{1f600}'; let byte_quote = b'"';
         let (tmp, manifest) = temp_crate();
         let path = tmp.path().join("test/t.txt");
         std::fs::write(&path, "a.rs\nc.rs\na.rs\n").unwrap();
-        let hit = |key: &str, _| key == "a.rs" || key == "c.rs";
+        let hit = |key: &str, _: &str| key == "a.rs" || key == "c.rs";
         let error = file_ratchet_with(&RealIo, &manifest, "t.txt", &[], hit, "why", false)
             .unwrap_err();
         assert!(error.contains("duplicate entry"), "{error}");
