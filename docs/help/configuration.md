@@ -197,7 +197,8 @@ values do not yet share this lock.
   outside the slice in best-effort mode. thegn logs one warning per run that
   aggregate containment could not be applied. To refuse such a launch, set
   `[lsp] require_containment = true`; the request reports why, and a config
-  reload applies the setting to the next start.
+  reload applies the setting to the next start. A reload that turns it on also
+  cancels server starts still in flight, so none lands uncontained.
   `thegn doctor` shows whether containment is required or best-effort; JSON
   includes `require_containment`.
 - `[sandbox.limits] heavy_slots` and `max_load` serialize heavyweight merge

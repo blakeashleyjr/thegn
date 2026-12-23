@@ -1032,21 +1032,28 @@ impl LspInner {
             Err(poisoned) => *poisoned.into_inner() = Arc::new(next),
         }
         self.enabled.store(enabled, Ordering::Release);
-        if self
+        let previous_containment = self
             .require_containment
-            .swap(require_containment, Ordering::AcqRel)
-            != require_containment
-        {
+            .swap(require_containment, Ordering::AcqRel);
+        if previous_containment != require_containment {
             state
                 .map
                 .retain(|_, slot| !matches!(slot, ClientSlot::Failed { .. }));
         }
+        // A start in flight may have passed the containment gate under the
+        // old best-effort policy; retire it so it cannot land as a live,
+        // uncontained server after the stricter policy has been applied.
+        let containment_tightened = require_containment && !previous_containment;
 
         let stale: Vec<(PathBuf, String)> = state
             .map
-            .keys()
-            .filter(|(_, key)| !enabled || changed.contains(key))
-            .cloned()
+            .iter()
+            .filter(|((_, key), slot)| {
+                !enabled
+                    || changed.contains(key)
+                    || (containment_tightened && matches!(slot, ClientSlot::Starting { .. }))
+            })
+            .map(|(map_key, _)| map_key.clone())
             .collect();
         for map_key in stale {
             let Some(slot) = state.map.remove(&map_key) else {
@@ -2298,10 +2305,14 @@ fn to_panel_item(file: &str, d: thegn_svc::lsp::LspDiagnostic) -> DiagnosticItem
     }
 }
 
-/// Strip `root` from `path` when `path` is under it; otherwise return `path`.
+/// Strip `root` from `path` when `path` is lexically under it; otherwise
+/// return `path`. A server-chosen `root/../outside` shares the root's prefix
+/// but escapes it, so it stays absolute rather than reading as a worktree file.
 fn relativize(path: impl AsRef<Path>, root: &Path) -> String {
     let path = path.as_ref();
-    if let Ok(rel) = path.strip_prefix(root) {
+    if thegn_svc::lsp::classify_location(root, path) == thegn_svc::lsp::LocationScope::InWorktree
+        && let Ok(rel) = path.strip_prefix(root)
+    {
         return rel.to_string_lossy().into_owned();
     }
     path.to_string_lossy().into_owned()
@@ -2365,6 +2376,35 @@ mod tests {
         assert_eq!(dst[0].line, 6); // 0-based 5 → 1-based 6
         assert_eq!(dst[0].source, "lsp:rustc");
         assert_eq!(dst[0].severity, Severity::Error);
+    }
+
+    #[test]
+    fn a_lexical_escape_from_the_root_is_not_shown_as_a_worktree_file() {
+        let mut store = LspDiagnostics::new();
+        store.apply(pd(
+            "/proj",
+            "/proj/../home/user/.ssh/config",
+            vec![diag(0, LspSeverity::Error, "outside")],
+        ));
+        store.apply(pd(
+            "/proj",
+            "/proj/src/../lib.rs",
+            vec![diag(0, LspSeverity::Error, "inside")],
+        ));
+        let mut dst = Vec::new();
+        store.merge_into(Path::new("/proj"), &mut dst);
+        let file_of = |message: &str| {
+            dst.iter()
+                .find(|item| item.message == message)
+                .map(|item| item.file.clone())
+                .unwrap()
+        };
+        assert_eq!(file_of("outside"), "/proj/../home/user/.ssh/config");
+        assert_eq!(file_of("inside"), "src/../lib.rs");
+        assert_eq!(
+            relativize("/other/src/a.rs", Path::new("/proj")),
+            "/other/src/a.rs"
+        );
     }
 
     #[test]
@@ -4940,6 +4980,34 @@ mod tests {
                 .containment_gate(BackgroundWrap::ScopeUnusable)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn requiring_containment_retires_a_start_that_passed_the_old_gate() {
+        use thegn_core::sandbox_cpucap::BackgroundWrap;
+
+        let (inner, rx) = enabled_inner();
+        assert_eq!(inner.reconfigure(1, true, false, &[]), 0);
+        let root = Path::new("/containment-race");
+        let result = inner.client_with(root, "rust", |root, key, diagnostics, generation| {
+            inner
+                .containment_gate(BackgroundWrap::ScopeUnusable)
+                .expect("best-effort policy admits the uncontained start");
+            // The reload lands while the uncontained server is starting.
+            assert_eq!(inner.reconfigure(2, true, true, &[]), 1);
+            live_fake_client(root, key, diagnostics, generation)
+        });
+        assert_eq!(result.err(), Some(LspError::NotAvailable));
+        assert!(inner.clients.lock().unwrap().map.is_empty());
+        assert_eq!(rx.footprint().active_streams, 0);
+
+        // Relaxing the policy does not retire starts.
+        assert_eq!(inner.reconfigure(3, true, false, &[]), 0);
+        let relaxed = inner.client_with(root, "rust", |root, key, diagnostics, generation| {
+            assert_eq!(inner.reconfigure(4, true, false, &[]), 0);
+            live_fake_client(root, key, diagnostics, generation)
+        });
+        assert!(relaxed.is_ok());
     }
 
     #[test]
