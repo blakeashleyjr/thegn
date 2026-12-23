@@ -345,6 +345,7 @@ merge_queue.rerere
 merge_queue.sign_commits
 merge_queue.snapshot_dirty
 merge_queue.target_branch
+model_proxy.allow_non_loopback
 model_proxy.enabled
 model_proxy.first_byte_timeout_secs
 model_proxy.heartbeat_secs

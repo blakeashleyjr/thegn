@@ -261,8 +261,13 @@ overlay shows cost for up to three routes, and the panel shows route costs at
 full width. The block is absent when either setting is disabled. It is hydrated
 off the event loop from the proxy's audit tables on the same refresh cadence as
 the quota gauge, so it never blocks a frame. The numbers are the same rollup
-`thegn proxy stats` prints and the daemon's `/stats` endpoint serves — one
-calculation, three surfaces.
+`thegn proxy stats` prints and the daemon's `/stats` endpoint serves (host token
+required) — one calculation, three surfaces.
+
+The proxy listens on loopback. A non-loopback `listen` is a validation error
+unless you also set `allow_non_loopback = true`. The daemon's `/metrics`,
+`/resolved` and `/stats` endpoints accept only the host token, never the keys
+routed agents hold.
 
 While thegn's UI runs, it supervises the proxy. Editing `[model_proxy]` applies
 on config reload: `enabled = false` stops the proxy it is supervising, enabling

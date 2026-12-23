@@ -5622,11 +5622,15 @@ notify_clear = false
 # validate` and prevents the proxy from starting. No prompt or response content
 # is ever logged or written to the DB; only metadata (route, model, token
 # counts, cost, timings) is audited. The listen socket defaults to loopback; a
-# non-loopback bind is honored but warned about (it meters real spend).
+# non-loopback bind is refused unless `allow_non_loopback = true` (it meters real
+# spend).
 [model_proxy]
 enabled = false
-# Loopback default. A non-loopback listen draws a `thegn doctor` warning.
+# Loopback default. A non-loopback listen fails validation without the opt-in below.
 listen = "127.0.0.1:8383"
+# Permit a non-loopback listen (refused otherwise). /metrics, /resolved and /stats
+# still require the host token; inference still requires attribution keys.
+allow_non_loopback = false
 # Lane-ordering strategy: sequential (declared order) | load_balanced (rotating
 # first choice) | cost_aware (cheapest lane first by the price table).
 routing = "sequential"

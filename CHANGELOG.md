@@ -7,6 +7,10 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- The model proxy refuses a non-loopback `listen` unless `[model_proxy] allow_non_loopback = true`. Its `/metrics`, `/resolved` and `/stats` endpoints now require the host usage-push token, so an external Prometheus scrape of `/metrics` must send it as a bearer token.
+
 ## [0.1.0-alpha.183] — 2026-12-19
 
 ### Fixed

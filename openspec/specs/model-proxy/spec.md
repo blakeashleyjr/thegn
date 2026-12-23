@@ -810,7 +810,8 @@ daemon itself runs), with `--json` output for status and stats.
 ### Requirement: `thegn doctor` probes the proxy and its providers
 
 `thegn doctor` SHALL report the model proxy: enabled state, listen address
-(warning when non-loopback), daemon reachability, and — per provider — kind
+(a non-loopback address is a validation error unless `allow_non_loopback` is
+set, and a warning when it is), daemon reachability, and — per provider — kind
 (implemented or reserved), SecretRef resolvability (never values), and route
 membership. A disabled proxy SHALL print as a single quiet line, not an error.
 
@@ -866,9 +867,13 @@ or upstream dispatch. The host SHALL mint keys for opted-in launches only after
 a challenge response proves the listener's HMAC identity and matching identity
 protocol version. These keys establish the current caller attribution boundary;
 issuer, audience, session revocation, and provenance changes remain separately
-owned work and are not implied here. Health, model-listing, token-estimate,
-metrics, resolved-route, and stats endpoints do not consume this request
-attribution key in the current implementation. The usage-snapshot push endpoint
+owned work and are not implied here. Health, model-listing, and
+token-estimate endpoints do not consume this request attribution key in the
+current implementation. The metrics, resolved-route, and stats endpoints
+(`GET /metrics`, `GET /resolved`, `GET /stats`) SHALL accept only the host
+usage-push token, rejecting a missing or invalid token with HTTP 401 and a valid
+inference attribution key with HTTP 403, because they describe the routing and
+spend of every caller. The usage-snapshot push endpoint
 (`POST /usage`) SHALL accept only the host usage-push token, which is derived
 from the host secret under its own HMAC domain and is never injected into an
 agent environment. It MUST reject a missing or invalid token with HTTP 401 and
@@ -878,8 +883,8 @@ lanes for every caller. The usage-push token MUST NOT be accepted as an
 inference attribution key. The sandbox owner
 accepts each enforced backend against THE-2255 evidence; no backend is accepted
 as enforced by this contract alone. The listener defaults to loopback; a
-non-loopback address is currently accepted with a doctor/config warning, so
-these auxiliary routes have no remote access-control guarantee. A release
+non-loopback address SHALL be a validation error unless `allow_non_loopback` is
+set, and SHALL draw a doctor/config warning when it is. A release
 MUST NOT advertise remote exposure as protected without a separate access
 control boundary and backend-specific evidence.
 
@@ -894,6 +899,19 @@ control boundary and backend-specific evidence.
 - **WHEN** a caller presents a valid, unexpired inference attribution key to
   `POST /usage`
 - **THEN** the proxy answers HTTP 403 and the usage snapshot is unchanged
+
+#### Scenario: An agent key cannot read proxy metrics
+
+- **WHEN** a caller presents a valid, unexpired inference attribution key to
+  `GET /metrics`, `GET /resolved`, or `GET /stats`
+- **THEN** the proxy answers HTTP 403 without returning routing or spend data
+
+#### Scenario: Non-loopback listen requires an opt-in
+
+- **WHEN** an enabled `[model_proxy]` sets a non-loopback `listen` without
+  `allow_non_loopback = true`
+- **THEN** config validation fails, naming `allow_non_loopback`, and the proxy
+  does not start
 
 #### Scenario: Host refuses an untrusted or incompatible listener
 

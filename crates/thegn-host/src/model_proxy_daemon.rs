@@ -2666,6 +2666,13 @@ mod tests {
                     },
                 ),
                 (
+                    "allow_non_loopback",
+                    ModelProxyConfig {
+                        allow_non_loopback: true,
+                        ..base.clone()
+                    },
+                ),
+                (
                     "routing",
                     ModelProxyConfig {
                         routing: RoutingStrategy::CostAware,
@@ -2828,6 +2835,7 @@ mod tests {
             let ModelProxyConfig {
                 enabled: _,
                 listen: _,
+                allow_non_loopback: _,
                 routing: _,
                 usage_aware: _,
                 last_resort: _,

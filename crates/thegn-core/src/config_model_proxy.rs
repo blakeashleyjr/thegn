@@ -241,8 +241,13 @@ impl BudgetConfig {
 pub struct ModelProxyConfig {
     /// Opt-in switch. Nothing runs, spawns, writes, or renders when false.
     pub enabled: bool,
-    /// Listen address. Loopback default; a non-loopback bind draws a warning.
+    /// Listen address. Loopback default; a non-loopback bind is refused unless
+    /// `allow_non_loopback` is set.
     pub listen: String,
+    /// Permit a non-loopback `listen`. Off by default: the proxy meters real spend
+    /// and its auxiliary routes trust only the host token, so exposing it must be
+    /// deliberate.
+    pub allow_non_loopback: bool,
     /// Global lane-ordering strategy (per-route `strategy` overrides it).
     pub routing: RoutingStrategy,
     /// Factor `[usage]` account headroom into lane ordering.
@@ -274,6 +279,7 @@ impl Default for ModelProxyConfig {
         ModelProxyConfig {
             enabled: false,
             listen: "127.0.0.1:8383".to_string(),
+            allow_non_loopback: false,
             routing: RoutingStrategy::Sequential,
             usage_aware: false,
             last_resort: false,
@@ -477,11 +483,19 @@ impl ModelProxyConfig {
                 }
             }
         }
-        if self.listen.parse::<std::net::SocketAddr>().is_err() {
-            errs.push(format!(
+        match self.listen.parse::<std::net::SocketAddr>() {
+            Err(_) => errs.push(format!(
                 "[model_proxy] listen = {:?} is not a valid host:port",
                 self.listen
-            ));
+            )),
+            Ok(addr) if !self.allow_non_loopback && !addr.ip().is_loopback() => {
+                errs.push(format!(
+                    "[model_proxy] listen = {:?} is not loopback; set allow_non_loopback = true \
+                     to expose the metered proxy deliberately",
+                    self.listen
+                ));
+            }
+            Ok(_) => {}
         }
         // SecretRef-only keys: a raw literal is refused, naming the provider.
         for p in &self.providers {
@@ -585,8 +599,9 @@ impl ModelProxyConfig {
         let mut out = Vec::new();
         if self.enabled && !self.listen_is_loopback() {
             out.push(format!(
-                "[model_proxy] listen = {:?} is not loopback — the endpoint meters real \
-                 spend and holds no auth beyond attribution keys; expose it deliberately",
+                "[model_proxy] listen = {:?} is not loopback (allow_non_loopback = true) — the \
+                 endpoint meters real spend; inference needs attribution keys and /metrics, \
+                 /resolved, /stats need the host token",
                 self.listen
             ));
         }
@@ -1035,15 +1050,48 @@ mod tests {
     }
 
     #[test]
-    fn non_loopback_listen_warns_not_errors() {
+    fn non_loopback_listen_is_refused_without_opt_in() {
+        for listen in ["0.0.0.0:8383", "[::]:8383"] {
+            let mut c = ModelProxyConfig {
+                enabled: true,
+                listen: listen.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                c.validate(),
+                [format!(
+                    "[model_proxy] listen = {listen:?} is not loopback; set \
+                     allow_non_loopback = true to expose the metered proxy deliberately"
+                )]
+            );
+
+            c.allow_non_loopback = true;
+            assert!(c.validate().is_empty(), "{:?}", c.validate());
+            assert_eq!(c.warnings().len(), 1);
+            assert!(c.warnings()[0].contains("not loopback"));
+        }
+    }
+
+    #[test]
+    fn disabled_non_loopback_listen_is_not_an_error() {
         let c = ModelProxyConfig {
-            enabled: true,
+            enabled: false,
             listen: "0.0.0.0:8383".into(),
             ..Default::default()
         };
-        assert!(c.validate().is_empty()); // valid host:port, no hard error
-        assert_eq!(c.warnings().len(), 1);
-        assert!(c.warnings()[0].contains("not loopback"));
+        assert!(c.validate().is_empty());
+    }
+
+    #[test]
+    fn unparseable_listen_reports_one_error() {
+        let c = ModelProxyConfig {
+            enabled: true,
+            listen: "not-an-addr".into(),
+            ..Default::default()
+        };
+        let errs = c.validate();
+        assert_eq!(errs.iter().filter(|e| e.contains("listen")).count(), 1);
+        assert!(!errs.iter().any(|e| e.contains("allow_non_loopback")));
     }
 
     #[test]
