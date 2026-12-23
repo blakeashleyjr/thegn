@@ -1,3 +1,4 @@
 [toolchain]
 channel = "1.100.1" # Keep this version in the flake.lock-pinned rust-overlay manifest.
 profile = "minimal"
+components = ["clippy"]

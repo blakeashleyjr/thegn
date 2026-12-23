@@ -241,10 +241,17 @@ async fn run_script(via: Via) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_transport_produces_the_same_transcript() {
+    use std::io::Write as _;
+
     let mut reference: Option<(Via, Vec<String>)> = None;
     for via in every_transport() {
         let transcript = run_script(via).await;
-        println!("transcript over {via:?}:\n{}", transcript.join("\n"));
+        writeln!(
+            std::io::stdout().lock(),
+            "transcript over {via:?}:\n{}",
+            transcript.join("\n")
+        )
+        .expect("write conformance transcript");
         match &reference {
             None => reference = Some((via, transcript)),
             Some((first, want)) => assert_eq!(

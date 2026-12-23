@@ -202,7 +202,6 @@ fn captured(capture: thegn_proc::Capture) -> Captured {
         bytes: capture.bytes,
         truncated: capture.truncated,
         read_error: capture.read_error,
-        ..Captured::default()
     }
 }
 
