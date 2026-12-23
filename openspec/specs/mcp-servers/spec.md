@@ -17,15 +17,23 @@ settings can consume.
 
 #### Scenario: A declared server appears in the settings block
 
-- **WHEN** a `[mcp_servers.<name>]` is configured and the settings block is built
+- **WHEN** a `[mcp_servers.<name>]` is configured with a launch command and the
+  settings block is built
 - **THEN** the block contains an `<name>` entry with its command, args, and env
+
+#### Scenario: Arguments are never promoted to the program
+
+- **WHEN** a `[mcp_servers.<name>]` declares `args` but no `command`
+- **THEN** the settings block omits it and the proxy withholds it, rather than
+  launching its first argument as the program
 
 ### Requirement: MCP server binaries are acquired via the resolver, grant-checked
 
 thegn SHALL acquire a declared server's binary through the shared managed-tool
 resolver only when the server's declared grants permit that acquisition, and MUST
 otherwise refuse with a clear message naming the missing grant. This applies when
-a server specifies an acquisition `source` (npm / cargo / github-release). An
+a server specifies an acquisition `source` (npm or cargo; a GitHub-release
+source is not declarable for MCP servers). An
 optional `source.bin` SHALL select the installed executable; when omitted or
 blank, it defaults to the `[mcp_servers.<name>]` key. The effective value MUST
 be one filename, and installed-binary currentness checks MUST use that value.
