@@ -884,10 +884,11 @@ worktree templates, and single keys such as `jobs.runner`. Entries you name
 yourself, such as `[env.<name>]`, also need the file or `--set`.
 
 About 90 older names, such as `THEGN_BASE_BRANCH`, `THEGN_SANDBOX_BACKEND` and
-`THEGN_LOG_LEVEL`, keep working. If both forms set the same key, the
-`THEGN__SECTION__KEY` form wins. `thegn config explain <key>` shows whether the
-environment set a key, and [[environment-variables]] lists every variable
-thegn reads or sets.
+`THEGN_LOG_LEVEL`, keep working. If both forms set the same key, the generic
+`THEGN__SECTION__KEY` form wins, except for `update.check`: the legacy
+`THEGN_UPDATE_CHECK` value remains authoritative when supplied. `thegn config
+explain <key>` shows whether the environment set a key, and
+[[environment-variables]] lists every variable thegn reads or sets.
 
 Unknown keys depend on where they are. In a **security-relevant** table they
 refuse the launch, because "ignored" there can mean a policy you wrote is

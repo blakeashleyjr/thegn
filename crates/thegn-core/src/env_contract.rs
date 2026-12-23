@@ -76,6 +76,8 @@ pub const GENERIC_DENY: &[&str] = &[
     // Trusted automation policy: these run commands and make forge writes.
     "automations",
     "autopilot",
+    // Trusted agent handoff behavior must come from reviewed configuration.
+    "ci.autofix.mode",
     // Lifecycle hooks run commands.
     "hooks",
     // Which SSH keys thegn manages, and how widely they are shared.
@@ -87,6 +89,8 @@ pub const GENERIC_DENY: &[&str] = &[
     "ci.gitlab",
     // Whether a pane may write the clipboard is a local safety choice.
     "clipboard.allow_pane_writes",
+    // Explicit global-only command collector configuration.
+    "metrics.targets",
     // Reserved for a crash forwarder that is not implemented.
     "diagnostics.crash_sink",
     // Whether the drawer program runs contained.
@@ -155,10 +159,14 @@ pub const GENERIC_DENY: &[&str] = &[
     "usage.statusbar_window",
     // Which accounts and credential homes are read.
     "usage.accounts",
+    // Explicit consent for network access to usage providers.
+    "usage.allow_network",
     "usage.codex_homes",
     "usage.profile_roots",
     // Microphone consent and transcription commands.
     "voice",
+    // Credential reference used by weather integrations.
+    "weather.api_key",
     // Routing, spend limits and model defaults for workers.
     "workers",
     // Workflow policy and definitions.

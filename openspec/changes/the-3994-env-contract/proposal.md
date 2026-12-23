@@ -25,5 +25,5 @@ extension read `THEGN_PANE_ID`, which nothing sets.
 
 - Affected specs: `config`.
 - Existing `THEGN_<SECTION>_<KEY>` names keep working.
-- Not included: turning env-only settings such as `THEGN_GIT_READ_TIMEOUT_SECS`
-  into config keys.
+- J §3.6 env-only settings, including `THEGN_GIT_READ_TIMEOUT_SECS`, are part
+  of this change and are promoted to typed config keys.

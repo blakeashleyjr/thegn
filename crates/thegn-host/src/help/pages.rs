@@ -1,6 +1,6 @@
 //! The embedded help content: every authored page under `docs/help/`,
-//! compiled into the binary, plus the two runtime-generated pages
-//! (keybindings, config reference). `build_registry` is the one place a
+//! compiled into the binary, plus the three runtime-generated pages
+//! (keybindings, config reference, environment reference). `build_registry` is the one place a
 //! help registry comes from — the overlay, the panel tab, and the ratchet
 //! test all see the same page set.
 
