@@ -648,7 +648,7 @@ fn remove(cfg: &Config, name: &str) -> Result<()> {
     let status = remove_env_at(
         &Config::path(),
         name,
-        || Config::try_load_layered(&thegn_core::config::ProcessEnv, &[], None),
+        || Config::try_load_reference_views(&thegn_core::config::ProcessEnv, None),
         crate::secret::forget_with_report,
     )?;
     outln!("{status}");
@@ -661,7 +661,7 @@ fn remove(cfg: &Config, name: &str) -> Result<()> {
 fn remove_env_at(
     path: &Path,
     name: &str,
-    surviving_config: impl FnOnce() -> Result<Config, String>,
+    surviving_config: impl FnOnce() -> Result<Vec<Config>, String>,
     forget_secret: impl FnOnce(&str) -> crate::secret::ForgetReport,
 ) -> Result<String> {
     let token_ref = thegn_core::config_write::remove_env_with_token_ref(path, name)?;
@@ -5811,7 +5811,7 @@ mod env_rm_token_tests {
         let status = remove_env_at(
             &path,
             "fly",
-            || read_config(&path),
+            || read_config(&path).map(|config| vec![config]),
             |account| panic!("forgot shared account {account}"),
         )
         .unwrap();
@@ -5846,7 +5846,7 @@ mod env_rm_token_tests {
         let status = remove_env_at(
             &path,
             "fly",
-            || read_config(&path),
+            || read_config(&path).map(|config| vec![config]),
             |account| {
                 forgotten.borrow_mut().push(account.to_string());
                 forgotten_report()
@@ -5872,7 +5872,7 @@ mod env_rm_token_tests {
         let status = remove_env_at(
             &path,
             "x",
-            || read_config(&path),
+            || read_config(&path).map(|config| vec![config]),
             |account| panic!("forgot unrelated account {account}"),
         )
         .unwrap();
@@ -5888,7 +5888,7 @@ mod env_rm_token_tests {
         let error = remove_env_at(
             &path,
             "fly",
-            || read_config(&path),
+            || read_config(&path).map(|config| vec![config]),
             |_| ForgetReport {
                 keyring: ForgetKeyringOutcome::Failed("locked".into()),
                 file: ForgetFileOutcome::Absent,
@@ -5905,6 +5905,64 @@ mod env_rm_token_tests {
         assert!(!read_config(&path).unwrap().env.contains_key("fly"));
     }
 
+    struct ProfileEnv(&'static str);
+    impl thegn_core::config::EnvSource for ProfileEnv {
+        fn get(&self, key: &str) -> Option<String> {
+            (key == "THEGN_PROFILE").then(|| self.0.to_string())
+        }
+    }
+
+    fn write_profile(name: &str, text: &str) {
+        let dir = Config::path()
+            .parent()
+            .unwrap()
+            .join("profiles")
+            .join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), text).unwrap();
+    }
+
+    #[test]
+    fn env_rm_keeps_a_reference_a_profile_override_hides_in_the_global_file() {
+        // Regression: the profile overrides the surviving env's token ref, so
+        // the merged view no longer references `keyring:fly`, yet the global
+        // file (the default profile's view) still does.
+        let _state = crate::testenv::IsolatedState::new();
+        let path = write_config(&format!(
+            "{}{}",
+            provider_table("fly", "keyring:fly"),
+            provider_table("fly2", "keyring:fly")
+        ));
+        write_profile("work", &provider_table("fly2", "FLY_TOKEN"));
+        let status = remove_env_at(
+            &path,
+            "fly",
+            || Config::try_load_reference_views(&ProfileEnv("work"), None),
+            |account| panic!("forgot account {account} still referenced globally"),
+        )
+        .unwrap();
+        assert_eq!(status, "removed env 'fly'");
+    }
+
+    #[test]
+    fn env_rm_reports_unverified_cleanup_when_surviving_config_is_unreadable() {
+        let _state = crate::testenv::IsolatedState::new();
+        let account = env_create_account();
+        let path = write_config(&provider_table("fly", &format!("keyring:{account}")));
+        let error = remove_env_at(
+            &path,
+            "fly",
+            || Err("profile config unreadable".to_string()),
+            |account| panic!("forgot {account} with unverified references"),
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.starts_with("removed env 'fly', but "), "{message}");
+        assert!(message.contains("profile config unreadable"), "{message}");
+        assert!(!message.contains("secret rm"), "{message}");
+        assert!(!read_config(&path).unwrap().env.contains_key("fly"));
+    }
+
     #[test]
     fn env_rm_errors_for_a_missing_global_table() {
         let _state = crate::testenv::IsolatedState::new();
@@ -5912,7 +5970,7 @@ mod env_rm_token_tests {
         let error = remove_env_at(
             &path,
             "ghost",
-            || read_config(&path),
+            || read_config(&path).map(|config| vec![config]),
             |account| panic!("forgot {account} for a missing env"),
         )
         .unwrap_err();

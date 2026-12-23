@@ -435,7 +435,8 @@ seconds. Worktree-scoped verbs accept the shared `--worktree <path>` selector.
 an environment definition and forgets only the token thegn stored for it; shared
 and foreign credentials stay. It fails when no global `[env.<name>]` table
 exists, or, with a retry command, when the stored token may remain after the
-definition is gone. `env create <name> --provider <kind>` creates or
+definition is gone or when surviving config could not be read to verify that no
+other reference remains (the token is then kept). `env create <name> --provider <kind>` creates or
 updates one; additional provider settings are available as flags. `env forward
 <port|local:remote>` forwards a port to localhost. `env clear [--worktree <path>]`
 clears a worktree selection, while `env clear --workspace [--yes]` clears the

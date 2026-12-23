@@ -2043,6 +2043,21 @@ values entered under another kind.
 - **AND** if secret removal fails or times out, a toast says the secret may
   remain and shows a retry command; backend details are available in System ▸
   Logs.
+- **AND** a reference counts as surviving when the global config file alone or
+  the global file merged with the active profile still names it, and when the
+  surviving config (including the profile overlay) cannot be read or parsed
+  the stored token is kept and reported as unverified without a deletion
+  command
+
+#### Scenario: `thegn env rm` applies the same credential-preservation rules
+
+- **WHEN** `thegn env rm <name>` removes the global `[env.<name>]` table
+- **THEN** it forgets only the token the removed table's reference names under
+  the same ownership and surviving-reference rules as the TUI, never the
+  account named after the env by default
+- **AND** it fails when no global table exists, and fails with the retry
+  command when the stored token may remain, or with an unverified-cleanup
+  message when surviving config could not be read
 
 #### Scenario: Panel token status reflects the secret store
 

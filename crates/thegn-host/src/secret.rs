@@ -698,8 +698,8 @@ fn store_file_in(dir: &std::path::Path, name: &str, token: &str) -> Result<Strin
     Ok(reference)
 }
 
-/// Remove a stored secret (best-effort, both backends) — used when an env is
-/// deleted. Never errors on a missing entry.
+/// Remove a stored secret (best-effort, both backends) — used to roll back a
+/// failed env create. Never errors on a missing entry.
 pub fn forget(name: &str) {
     let report = forget_with_report(name);
     match &report.keyring {

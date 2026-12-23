@@ -7175,6 +7175,39 @@ impl Config {
         Ok(())
     }
 
+    /// Every config view a credential reference can survive in: the shared
+    /// global file alone, then (when `THEGN_PROFILE` names one) the profile
+    /// overlay merged over it. Unlike `try_load_layered`, an unreadable or
+    /// unparsable profile overlay is an `Err`, because a caller deciding
+    /// whether a stored secret is still referenced must not act on an
+    /// incomplete view.
+    pub fn try_load_reference_views(
+        env: &dyn EnvSource,
+        path: Option<PathBuf>,
+    ) -> Result<Vec<Self>, String> {
+        struct WithoutProfile<'a>(&'a dyn EnvSource);
+        impl EnvSource for WithoutProfile<'_> {
+            fn get(&self, key: &str) -> Option<String> {
+                if key == "THEGN_PROFILE" {
+                    None
+                } else {
+                    self.0.get(key)
+                }
+            }
+        }
+        let base = Self::try_load_layered(&WithoutProfile(env), &[], path)?;
+        let mut views = vec![base.clone()];
+        if let Some(pfile) = Self::profile_overlay_path(env) {
+            if let Some(text) = read_tolerant_config_source(&pfile)? {
+                let mut merged = base;
+                Self::apply_toml_overlay(&mut merged, &text)
+                    .map_err(|e| format!("profile config {}: {e}", pfile.display()))?;
+                views.push(merged);
+            }
+        }
+        Ok(views)
+    }
+
     /// Legacy tolerant loader retained until host callers migrate to
     /// [`crate::config_admission::admit`]. Authority-bearing callers must not
     /// use this fallback path; remove it after that migration.
