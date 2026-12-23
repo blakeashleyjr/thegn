@@ -864,7 +864,7 @@ pub enum Command {
         static_: bool,
     },
     /// Serve this machine's thegn to remote thin clients: runs the pane
-    /// daemon in the foreground with a TCP control listener (HTTP/WS + gRPC,
+    /// daemon in the foreground with a TCP control listener (HTTP/WS,
     /// scoped bearer tokens) and prints a single-use pairing URL. The backend
     /// is loopback-only unless a strict terminator/tunnel topology or the
     /// explicitly unsafe plaintext escape hatch is selected.

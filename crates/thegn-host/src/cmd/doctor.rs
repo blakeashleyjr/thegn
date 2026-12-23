@@ -1799,7 +1799,6 @@ fn remote_control_transport_json(cfg: &Config) -> serde_json::Value {
             "advertised_origin": policy.advertised_origin(policy.bind.port()),
             "http": policy.http_scheme(),
             "websocket": policy.websocket_scheme(),
-            "grpc": policy.grpc_scheme(),
             "scoped_tokens_required": true,
             "unsafe_opt_in": cfg.serve.unsafe_allow_plaintext_non_loopback,
         }),
@@ -1857,10 +1856,9 @@ fn control_surface_report(cfg: &Config) {
         );
     } else {
         outln!(
-            "  advertised    {} · WebSocket {} · gRPC {}",
+            "  advertised    {} · WebSocket {}",
             remote["advertised_origin"].as_str().unwrap_or("unknown"),
             remote["websocket"].as_str().unwrap_or("unknown"),
-            remote["grpc"].as_str().unwrap_or("unknown"),
         );
     }
 }
@@ -11869,7 +11867,6 @@ mod tests {
         assert_eq!(safe["status"], "safe-loopback");
         assert_eq!(safe["http"], "http");
         assert_eq!(safe["websocket"], "ws");
-        assert_eq!(safe["grpc"], "grpc");
 
         let mut secure_cfg = Config::default();
         secure_cfg.serve.topology = thegn_core::config::ServeTopology::TlsTerminated;
@@ -11878,7 +11875,6 @@ mod tests {
         assert_eq!(secure["status"], "tls-terminated");
         assert_eq!(secure["http"], "https");
         assert_eq!(secure["websocket"], "wss");
-        assert_eq!(secure["grpc"], "grpcs");
 
         secure_cfg.serve.advertise_host.clear();
         let incomplete = remote_control_transport_json(&secure_cfg);

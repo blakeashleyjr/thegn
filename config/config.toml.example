@@ -4844,13 +4844,13 @@ bind = "127.0.0.1:5380"
 # only on a private network such as a Fly 6PN address (`[::]:8080`).
 health_bind = ""
 # `direct`: plaintext and loopback-only. `tls-terminated`: a TLS reverse proxy
-# on this same machine owns certificates and forwards HTTP, WebSocket, and gRPC
+# on this same machine owns certificates and forwards HTTP and WebSocket
 # to the loopback backend. `tunnel`: an SSH/other encrypted tunnel exposes a
 # client-local plaintext endpoint while the backend remains loopback.
 topology = "direct"
 # Host/port clients actually dial. `advertise_host` is required for
 # tls-terminated/tunnel. Port 0 derives the backend port, except TLS defaults to
-# 443. Pairing URLs derive http/https and ws/wss/grpc/grpcs from this policy.
+# 443. Pairing URLs derive http/https and ws/wss from this policy.
 advertise_host = ""
 advertise_port = 0
 # Emergency-only direct plaintext exposure. Without this exact opt-in, any

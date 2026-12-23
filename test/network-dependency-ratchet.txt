@@ -715,8 +715,6 @@ toml_edit
 toml_parser
 toml_write
 toml_writer
-tonic
-tonic-build
 tower
 tower-http
 tower-layer
@@ -756,8 +754,6 @@ universal-hash
 untrusted
 uom
 url
-tonic-prost
-tonic-prost-build
 utf_types
 utf8_iter
 utf8parse

@@ -191,7 +191,7 @@ For `issues.comment` and `issues.update`, include `account` and, when needed,
 the client sends both in the route's query string on the POST request.
 For example, `folders.assign` assigns or clears a worktree's repo-local sidebar
 folder (`folder` name, or `clear: true`) through `api call` (Git scope), HTTP,
-gRPC, MCP (`folders_assign`, needs `--scopes git`), or plugin `host.call`.
+MCP (`folders_assign`, needs `--scopes git`), or plugin `host.call`.
 `thegn mcp serve` also exposes two additive write tools: `merge_add`
 enqueues a worktree's branch on the merge queue (`worktree` optional,
 defaulting to the server's resolved worktree; needs `--scopes git`), and `notify_push` pushes a tray notification
@@ -801,7 +801,7 @@ fetch when `[ci] log_cache_runs` is greater than zero: concurrent callers wait
 for the first request, then use its cached log instead of starting another
 provider call. With caching off, a waiting caller fetches after the first
 request finishes. A wait that reaches 120 seconds is refused as unavailable
-(HTTP 503 or gRPC `unavailable`) with a message asking you to retry shortly.
+(HTTP 503) with a message asking you to retry shortly.
 Different jobs do not wait on one another. The daemon also runs at most two
 provider log fetches at once; a cache-missing request waits up to 30 seconds
 for a slot and is then refused as busy (`unavailable`).

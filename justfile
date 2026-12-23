@@ -774,11 +774,10 @@ release-gate *args:
     just release-smoke "$candidate"
 
 # Feature matrix: every named feature compiles alone and all together, so a
-# feature nobody enables by default (`control-grpc`, `test-utils`, `profiling`,
-# `standalone`) can't rot. `dev` is covered by `build`.
+# feature nobody enables by default (`test-utils`, `profiling`, `standalone`)
+# can't rot. `dev` is covered by `build`.
 check-features:
     cargo check --workspace --all-features
-    cargo check -p thegn-svc --features control-grpc
     cargo check -p thegn-core --features test-utils
     cargo check -p thegn-host --features profiling
     cargo check -p thegn-host --features iroh
