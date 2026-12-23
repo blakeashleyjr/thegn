@@ -91,9 +91,14 @@ past the first window still revises the task.
 
 Each create/revision SHALL capture the current configured `[pr_queue] agent`
 role and resolved review prompt, using `TaskKind::PrReview` validation and
-THE-27's bounded thread formatter. Only after the upsert is durable, thegn SHALL
-emit a bounded event named `pr.thread_unresolved` containing the source key,
-source revision, PR/thread identity, anchor, head, role, prompt, and worktree.
+THE-27's bounded thread formatter. The stored prompt SHALL stay within 48 KiB
+of UTF-8 bytes: remote metadata SHALL be bounded before interpolation, the
+formatter's balanced feedback and thread location plus the template's trailing
+rules SHALL remain intact, and an oversized template expansion SHALL omit or
+close data frames rather than expose partial framing. Only after the upsert is
+durable, thegn SHALL emit a bounded event named `pr.thread_unresolved`
+containing the source key, source revision, PR/thread identity, anchor, head,
+role, prompt, and worktree.
 
 #### Scenario: A reply revises one task rather than duplicating it
 
@@ -102,6 +107,14 @@ source revision, PR/thread identity, anchor, head, role, prompt, and worktree.
 - **THEN** its source revision and bounded prompt are updated on the same task
   id, the task becomes queued if it was parked, and no second source row is
   created
+
+#### Scenario: Oversized remote review text stays bounded and framed
+
+- **WHEN** multibyte PR metadata and review comments, or an oversized custom
+  prompt template, expand the rendered review prompt past 48 KiB of UTF-8 bytes
+- **THEN** the stored and emitted prompt stays within 48 KiB, metadata is
+  bounded before interpolation, the thread location and trailing rules survive,
+  and every review data frame remains balanced
 
 #### Scenario: A reopened thread is re-tasked
 
