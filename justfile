@@ -432,6 +432,8 @@ ratchet-update:
     RATCHET_UPDATE=1 bash test/ratchet.sh gui-route-literal '{{gui_route_literal_pat}}' {{gui_route_literal_paths}}
     RATCHET_UPDATE=1 bash test/ratchet.sh cli-direct-connect '{{cli_direct_connect_pat}}' {{cli_direct_connect_paths}}
     RATCHET_UPDATE=1 bash test/ratchet.sh shared-frontend-io '{{shared_frontend_io_pat}}' {{shared_frontend_io_paths}}
+    RATCHET_UPDATE=1 RATCHET_EXEMPT='{{policy_const_exempt}}' bash test/ratchet.sh --count policy-const '{{policy_const_pat}}' {{policy_const_paths}}
+    bash test/policy-floors.sh --update crates gui
     RATCHET_UPDATE=1 bash test/ratchet.sh i18n-literal 'jump|type to filter|matches|dismiss|offline|VIM NORMAL|VIM INSERT|NORMAL|EMACS|LOC|New terminal|New folder|Move to folder' crates/thegn-host/src/chrome.rs crates/thegn-host/src/statusbar_left.rs crates/thegn-host/src/statusbar_badges.rs crates/thegn-host/src/run.rs crates/thegn-host/src/handlers/status_line.rs crates/thegn-host/src/palette.rs crates/thegn-host/src/keymap_specs.rs
     THEGN_RATCHET_UPDATE=1 cargo test -p thegn-core --test env_overlay_coverage
     THEGN_RATCHET_UPDATE=1 cargo test -p thegn-core --test fsperm_path_write_ratchet
@@ -971,6 +973,15 @@ cli_direct_connect_paths := "crates/thegn-host/src/cmd ':!crates/thegn-host/src/
 shared_frontend_io_pat := 'rusqlite|std::(fs|process)::|\btokio::|\b(tokio|rusqlite)\s*='
 shared_frontend_io_paths := "crates/thegn-proto/src crates/thegn-ui-core/src crates/thegn-term/src crates/thegn-client/src ':!crates/thegn-client/src/platform/native.rs' ':!crates/thegn-client/src/platform/iroh_transport.rs' ':!crates/thegn-client/src/tests.rs'"
 
+# Policy-constant ratchet inputs (shared by `ratchets` and `ratchet-update`; the
+# rule and tags are in test/policy-const-ratchet.txt). Counts named Duration
+# consts and limit-named integer consts per file; a `// policy: <config key>`,
+# `// mechanism:` or `// floor:` tag exempts one. `// floor:` consts are also
+# listed in docs/help/configuration.md by test/policy-floors.sh.
+policy_const_pat := 'const[[:space:]]+[A-Z][A-Z0-9_]*[[:space:]]*:[[:space:]]*((std::time|core::time|time)::)?Duration([^A-Za-z0-9_]|$)|const[[:space:]]+([A-Z0-9]+_)*(MAX|MIN|LIMIT|CAP|CAPACITY|QUOTA|BUDGET|TIMEOUT|THRESHOLD|CEILING|FLOOR|INTERVAL|DEADLINE|RETRIES|MS|SECS|BYTES)(_[A-Z0-9]+)*[[:space:]]*:[[:space:]]*[ui](8|16|32|64|128|size)([^A-Za-z0-9_]|$)'
+policy_const_exempt := '//[[:space:]]*(policy|mechanism|floor):[[:space:]]*[^[:space:]]'
+policy_const_paths := "crates/thegn-host/src gui/thegn-gui/src crates/thegn-svc/src/control ':!*_tests.rs' ':!*/tests.rs' ':!*/tests/*' ':!*fixture*' ':!*testkit*' ':!*test_support*'"
+
 # --- quality --------------------------------------------------------------
 
 # Comprehensive linting: rust (clippy), bash (shellcheck), yaml (yamllint), toml (taplo).
@@ -1075,6 +1086,13 @@ ratchets:
     bash test/ratchet.sh gui-route-literal '{{gui_route_literal_pat}}' {{gui_route_literal_paths}}
     bash test/ratchet.sh cli-direct-connect '{{cli_direct_connect_pat}}' {{cli_direct_connect_paths}}
     bash test/ratchet.sh shared-frontend-io '{{shared_frontend_io_pat}}' {{shared_frontend_io_paths}}
+    # Hardcoded timings and limits: no NEW untagged `const X: Duration` or
+    # limit-named integer const in render/daemon/GUI/control code (per-file
+    # counts, shrink-only; rule and tags in test/policy-const-ratchet.txt). The
+    # `// floor:` consts are listed in docs/help/configuration.md, drift-checked.
+    bash test/ratchet-count-test.sh
+    RATCHET_EXEMPT='{{policy_const_exempt}}' bash test/ratchet.sh --count policy-const '{{policy_const_pat}}' {{policy_const_paths}}
+    bash test/policy-floors.sh crates gui
     # NOTE: the host-key policy-chokepoint ratchet (THE-66) is enforced as a Rust
     # test in each crate's `platform_ratchet_tests.rs`
     # (`host_key_literals_stay_in_the_chokepoint`, allowlists
