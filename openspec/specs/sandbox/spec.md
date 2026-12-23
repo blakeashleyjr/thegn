@@ -443,6 +443,25 @@ exit nonzero.
   up, and `failover = "auto"`
 - **THEN** the launch halts rather than degrading to a host shell
 
+#### Scenario: Malformed repo overlay halt respects the failover mode
+
+- **WHEN** a malformed repo overlay drops a non-local env selection under
+  `failover = "halt"` or `failover = "ask"`
+- **THEN** the halt modal shows the repo overlay repair before any runtime
+  marker check, does not offer the run-on-host choice under `halt` even when
+  the overlay path contains a runtime marker, and offers it under `ask`
+
+#### Scenario: Provider token halt remedy ignores the token source name
+
+- **WHEN** a provider env halts because its configured `api_key_env` source
+  cannot be resolved and that source contains words such as `balance`,
+  `mosh-server`, or `its selection was dropped`
+- **THEN** the halt is classified as an auth halt whose remedy names the
+  provider token and never advises topping up the account, defining the env,
+  or installing `mosh-server`
+- **AND** the `mosh-server` install hint appears only on a remote halt whose
+  reason reports a missing remote `mosh-server`
+
 #### Scenario: Fallback is reported, not hidden
 
 - **WHEN** an explicit floor has `on_floor_miss = "degrade"` (or the floor is

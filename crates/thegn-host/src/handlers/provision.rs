@@ -588,8 +588,11 @@ fn dormant_halt_body(halt: &crate::agent::SandboxHalt) -> String {
 
 pub(crate) fn sandbox_halt_overlay(halt: &crate::agent::SandboxHalt) -> MenuOverlay {
     let halt_class = crate::env_halt::classify_halt(&halt.placement, &halt.reason);
-    let env_repair = (halt_class == crate::env_halt::HaltClass::UndefinedEnv)
-        .then(|| crate::env_halt::remedy_text_for(halt_class, &halt.env_name, &halt.reason));
+    let env_repair = matches!(
+        halt_class,
+        crate::env_halt::HaltClass::UndefinedEnv | crate::env_halt::HaltClass::RepoOverlay
+    )
+    .then(|| crate::env_halt::remedy_text_for(halt_class, &halt.env_name, &halt.reason));
     if halt.sealed_home {
         let title = format!("⚠ {} unavailable", halt.placement);
         return menu::sandbox_halt_menu(title, sealed_halt_body(halt));
@@ -604,6 +607,47 @@ pub(crate) fn sandbox_halt_overlay(halt: &crate::agent::SandboxHalt) -> MenuOver
             &rt.name,
             rt.start_argv.as_deref(),
         );
+    }
+    // A repo overlay halt names the overlay as the cause; classify before the
+    // runtime-marker checks so user-controlled words in the overlay path can
+    // never route it to a runtime modal or add a host escape the failover mode
+    // did not authorize.
+    if halt_class == crate::env_halt::HaltClass::RepoOverlay {
+        let title = format!("⚠ {} unavailable", halt.placement);
+        let repair = env_repair.as_deref().unwrap_or_default();
+        let conflict = crate::env_halt::overlay_halt_is_conflict(&halt.reason);
+        if halt.ask {
+            let failover_note = if conflict {
+                String::new()
+            } else {
+                format!(
+                    " Set `failover = \"halt\"` under [env.{}] / [sandbox] to skip this \
+                     choice and always refuse a host fallback.",
+                    halt.env_name
+                )
+            };
+            let body = format!(
+                "{} — {repair}; [r] retry after fixing the overlay, or [h] explicitly \
+                 run this worktree on the host for now (you'll see it's degraded in \
+                 the sidebar).{failover_note}",
+                halt.reason
+            );
+            return menu::sandbox_ask_menu(title, body);
+        }
+        let failover_note = if conflict {
+            String::new()
+        } else {
+            format!(
+                ", or set `failover = \"ask\"` under [env.{}] / [sandbox] to offer \
+                 an explicit run-on-host choice",
+                halt.env_name
+            )
+        };
+        let body = format!(
+            "{} — thegn won't drop to the host. {repair} then retry{failover_note}.",
+            halt.reason
+        );
+        return menu::sandbox_halt_menu(title, body);
     }
     // THE-2644: no backend is ready on this host (a clean Mac). The reason
     // already names the backends and their install fix; offer the one-key host
@@ -3621,6 +3665,86 @@ mod tests {
                     && item.choice == menu::MenuChoice::SandboxRunOnHost),
             "the remote halt offers the same one-key run-without-sandbox as the local one"
         );
+    }
+
+    #[test]
+    fn repo_overlay_conflict_modal_shows_overlay_repair_and_no_failover_advice() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo
+            .path()
+            .join(thegn_core::sandbox_floor::NO_BACKEND_MARKER);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".thegn.toml"), "env = \"remote\"\n").unwrap();
+        std::fs::write(root.join(".thegn.yaml"), "env: remote\n").unwrap();
+        let reason = thegn_core::config::repo_overlay_conflict(&root)
+            .expect("conflicting overlay formats must be refused");
+        let halt = crate::agent::SandboxHalt {
+            env_name: "ambiguous repo overlay".into(),
+            placement: "unknown".into(),
+            reason,
+            ask: false,
+            dormant: None,
+            sealed_home: false,
+        };
+        let overlay = sandbox_halt_overlay(&halt);
+        let body = overlay.body().unwrap_or_default();
+        assert!(body.contains("fix the repo overlay"), "{body}");
+        assert!(!body.contains("set its token"), "{body}");
+        assert!(!body.contains("failover"), "{body}");
+        assert!(
+            !body.contains("silently run this pane on the host"),
+            "{body}"
+        );
+        assert_eq!(overlay.title, "⚠ unknown unavailable");
+        let choices = overlay
+            .items()
+            .iter()
+            .map(|item| item.choice.clone())
+            .collect::<Vec<_>>();
+        assert!(choices.contains(&menu::MenuChoice::SandboxRetry), "{choices:?}");
+        assert!(choices.contains(&menu::MenuChoice::Dismiss), "{choices:?}");
+        assert!(
+            !choices.contains(&menu::MenuChoice::SandboxRunOnHost),
+            "{choices:?}"
+        );
+    }
+
+    #[test]
+    fn repo_overlay_parse_modal_respects_ask_flag_even_for_runtime_marker_path() {
+        let path = format!(
+            "/r/{} mosh-server missing/.thegn.toml",
+            thegn_core::sandbox_floor::NO_BACKEND_MARKER
+        );
+        let reason = format!(
+            "{path} failed to parse (unexpected token at line 1); the env selection was dropped"
+        );
+        for ask in [false, true] {
+            let halt = crate::agent::SandboxHalt {
+                env_name: "remote".into(),
+                placement: "provider".into(),
+                reason: reason.clone(),
+                ask,
+                dormant: None,
+                sealed_home: false,
+            };
+            let overlay = sandbox_halt_overlay(&halt);
+            let body = overlay.body().unwrap_or_default();
+            assert!(body.contains("fix the repo overlay"), "{body}");
+            assert!(!body.contains("set its token"), "{body}");
+            assert!(!body.contains("install/start a container runtime"), "{body}");
+            assert!(!body.contains("apt-get install mosh"), "{body}");
+            assert_eq!(overlay.title, "⚠ provider unavailable", "{ask}");
+            let has_host = overlay
+                .items()
+                .iter()
+                .any(|item| item.choice == menu::MenuChoice::SandboxRunOnHost);
+            assert_eq!(has_host, ask, "ask={ask}: {body}");
+            assert_eq!(
+                body.contains("failover = \"ask\""),
+                !ask,
+                "ask={ask}: {body}"
+            );
+        }
     }
 
     #[test]

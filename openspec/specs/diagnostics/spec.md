@@ -34,6 +34,26 @@ Unknown errors SHALL retain the generic command failure message.
 - **THEN** stderr SHALL name the config key and corrective action without the
   configured path
 
+### Requirement: Failed background env pull feedback states the failure
+
+When the panel's background `thegn env pull` child fails, the toast SHALL name
+its last non-empty stderr line, or the child's exit status when stderr is empty
+or whitespace-only, and never show a bare `pull failed:` prefix. The background
+pull SHALL pass the worktree with the `--worktree` flag spelling so a value
+starting with `-` still reaches the worktree selector.
+
+#### Scenario: A pull child fails with empty stderr
+
+- **WHEN** the `thegn env pull` child exits nonzero without any non-empty
+  stderr line
+- **THEN** the failure toast names the child's exit status after `pull failed:`
+
+#### Scenario: A pull child targets a dash-prefixed worktree path
+
+- **WHEN** the background pull targets a worktree path beginning with `-`
+- **THEN** the parsed command reaches the env pull worktree selector with that
+  exact path
+
 ### Requirement: Doctor makes stable Vercel status and recovery steps clear
 
 Doctor SHALL NOT label stable Sprites or Vercel environments experimental. When

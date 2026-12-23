@@ -2190,6 +2190,11 @@ fn env_halt_reason_overlay_parse_halt_honors_run_on_host() {
 
         let halt = env_halt_reason(&cfg, &wt).expect("a dropped overlay selection halts");
         assert!(halt.reason.contains("failed to parse"), "{}", halt.reason);
+        assert_eq!(halt.placement, "provider");
+        assert_eq!(
+            crate::env_halt::classify_halt(&halt.placement, &halt.reason),
+            crate::env_halt::HaltClass::RepoOverlay
+        );
         assert!(halt.ask);
 
         request_force_host(&wt);
@@ -2199,6 +2204,37 @@ fn env_halt_reason_overlay_parse_halt_honors_run_on_host() {
             after.is_none(),
             "run on host must not re-block: {:?}",
             after.map(|h| h.reason)
+        );
+    });
+}
+
+#[test]
+fn env_halt_reason_overlay_parse_keeps_canonical_agent_only_placement_label() {
+    // Regression: the parse-error producer lowercased the Debug enum name
+    // (`agentonly`) instead of the canonical `agent-only` placement label.
+    with_temp_state("halt-overlay-parse-agent-only", || {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(
+            repo.path().join(".thegn.toml"),
+            "env = \"worker\"\n[[[not toml\n",
+        )
+        .unwrap();
+        let cfg: Config =
+            toml::from_str("[env.worker]\nplacement = \"agent-only\"\n").unwrap();
+        let wt = std::env::temp_dir()
+            .join(format!("tg-halt-overlay-worker-{}", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        let root = repo.path().to_string_lossy().into_owned();
+        let db = thegn_core::db::Db::open().unwrap();
+        db.put_worktree("app/worker", &root, &wt, "tg/worker", None, None)
+            .unwrap();
+
+        let halt = env_halt_reason(&cfg, &wt).expect("a dropped overlay selection halts");
+        assert_eq!(halt.placement, "agent-only");
+        assert_eq!(
+            crate::env_halt::classify_halt(&halt.placement, &halt.reason),
+            crate::env_halt::HaltClass::RepoOverlay
         );
     });
 }

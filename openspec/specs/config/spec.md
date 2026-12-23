@@ -485,6 +485,20 @@ candidates MUST remain visible to config validation and health reporting.
 - **WHEN** a repo root contains both `.thegn.toml` and `.thegn.yaml`
 - **THEN** neither file is applied and the diagnostic names both paths
 
+#### Scenario: An ambiguous or malformed repo overlay halts with the overlay repair
+
+- **WHEN** a repo root contains both `.thegn.toml` and `.thegn.yaml`, or its
+  only overlay fails to parse while selecting a non-local env, and pane
+  admission halts
+- **THEN** the halt modal names the repo overlay repair instead of an env
+  token, provider account, missing env, or container runtime remedy
+- **AND** the ambiguous-overlay conflict is unconditional and its modal omits
+  failover advice and the run-on-host choice, while the malformed-overlay halt
+  offers the run-on-host choice only under `failover = "ask"` and otherwise
+  advises setting `failover = "ask"`
+- **AND** user-controlled overlay path words do not change the halt
+  classification or remedy
+
 #### Scenario: An oversized overlay is skipped and reported
 
 - **WHEN** a repo root contains only an oversized `.thegn.toml`
