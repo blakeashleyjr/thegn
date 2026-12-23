@@ -1,6 +1,0 @@
-fix(api): align dogfooding counts with ratchet inputs
-
-Package embedded ratchet files, count unique normalized entries, and replace
-fixed live-count assertions with expectations derived from current inputs.
-
-Refs: THE-3973
