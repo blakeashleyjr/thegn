@@ -236,7 +236,6 @@ class ReleaseSmokeRecipeTests(unittest.TestCase):
         self.assertEqual(len(commands), 1)
 
 
-@unittest.skipUnless(shutil.which("just"), "just is required to exercise recipe arguments")
 def _is_release_serve_tcp(row):
     return (
         row[:3] == ["cargo", "nextest", "run"]
@@ -245,6 +244,7 @@ def _is_release_serve_tcp(row):
     )
 
 
+@unittest.skipUnless(shutil.which("just"), "just is required to exercise recipe arguments")
 class ReleaseGateInvocationTests(unittest.TestCase):
     def _write_executable(self, path, contents):
         path.write_text(contents)
@@ -410,7 +410,7 @@ class ReleaseGateInvocationTests(unittest.TestCase):
             commands.index(["just", "serve-tcp-release"]),
             commands.index(["just", "smoke"]),
         )
-        workflow =(REPO_ROOT / ".github/workflows/ci.yml").read_text()
+        workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
         self.assertIn(
             "just release-gate target/x86_64-unknown-linux-gnu/release/thegn", workflow
         )
@@ -426,8 +426,11 @@ class ReleaseGateInvocationTests(unittest.TestCase):
         self.assertTrue(any(line.startswith("serve-tcp-release:") for line in lines))
 
     def test_pre_tag_release_serve_tcp_failure_blocks_release_gate(self):
-        result, _ = self._run_gate("release-gate", fail="nextest")
+        result, commands = self._run_gate(
+            "release-gate", fail="nextest", candidate="target/release/thegn"
+        )
         self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(["just", "smoke"], commands)
 
     def test_failures_in_each_release_leg_block_both_entrypoints(self):
         for entrypoint in ("integration-check", "release-gate"):
