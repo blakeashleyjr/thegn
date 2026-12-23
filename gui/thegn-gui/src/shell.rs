@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use thegn_gfx::pacing::Instant;
 use thegn_gfx::{
     AcquireFailure, CosmicText, FramePacer, FrameRecorder, FrameWork, GlyphAtlas, Gpu, GpuOptions,
-    LatencyMode, Renderer, Scene, SoftwarePolicy, SurfaceTarget, Visibility, wgpu,
+    LatencyMode, RenderTarget, Renderer, Scene, SoftwarePolicy, SurfaceTarget, Visibility, wgpu,
 };
 use thegn_ui_core::{PaneId, Waker};
 use winit::application::ApplicationHandler;
@@ -383,7 +383,10 @@ impl Painter for FramePainter<'_> {
     }
 
     fn present(&mut self) -> bool {
-        self.present_outcome() == PresentOutcome::Presented
+        matches!(
+            self.present_outcome(),
+            PresentOutcome::Presented | PresentOutcome::Suboptimal
+        )
     }
 
     fn reconfigure(&mut self) {
@@ -416,6 +419,10 @@ impl Painter for FramePainter<'_> {
                 });
             }
         };
+        // The texture, not the config, decides the viewport: they differ while
+        // the surface is catching up with a scale or output change.
+        g.renderer.set_viewport(&g.gpu, frame.size());
+        let suboptimal = frame.suboptimal();
         let mut enc = g
             .gpu
             .device
@@ -467,7 +474,11 @@ impl Painter for FramePainter<'_> {
             log::info!(target: "thegn::gui::frame", "{:?}", g.recorder.summary());
             g.recorder = FrameRecorder::new(true);
         }
-        PresentOutcome::Presented
+        if suboptimal {
+            PresentOutcome::Suboptimal
+        } else {
+            PresentOutcome::Presented
+        }
     }
 }
 

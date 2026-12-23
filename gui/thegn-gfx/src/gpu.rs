@@ -507,23 +507,29 @@ impl<'w> SurfaceTarget<'w> {
     /// surface is outdated or lost; every other outcome is returned as the
     /// reason no texture was acquired, so the caller can apply the right
     /// policy (retry, wait for visibility, give up) instead of guessing.
+    /// A suboptimal texture is still returned, flagged via
+    /// [`SurfaceFrame::suboptimal`]; the caller reconfigures after presenting
+    /// it (never while the texture is held).
     pub fn acquire(&mut self, gpu: &Gpu) -> Result<SurfaceFrame, AcquireFailure> {
+        let view_format = self.view_format;
+        let frame = |t: wgpu::SurfaceTexture, suboptimal: bool| {
+            let view = t.texture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(view_format),
+                ..Default::default()
+            });
+            let size = (t.texture.width(), t.texture.height());
+            SurfaceFrame {
+                texture: t,
+                view,
+                size,
+                suboptimal,
+            }
+        };
         let mut last = AcquireFailure::Lost;
         for _ in 0..2 {
             match self.surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(t)
-                | wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
-                    let view = t.texture.create_view(&wgpu::TextureViewDescriptor {
-                        format: Some(self.view_format),
-                        ..Default::default()
-                    });
-                    let size = (t.texture.width(), t.texture.height());
-                    return Ok(SurfaceFrame {
-                        texture: t,
-                        view,
-                        size,
-                    });
-                }
+                wgpu::CurrentSurfaceTexture::Success(t) => return Ok(frame(t, false)),
+                wgpu::CurrentSurfaceTexture::Suboptimal(t) => return Ok(frame(t, true)),
                 wgpu::CurrentSurfaceTexture::Outdated => {
                     last = AcquireFailure::Outdated;
                     self.surface.configure(&gpu.device, &self.config);
@@ -575,6 +581,15 @@ pub struct SurfaceFrame {
     pub texture: wgpu::SurfaceTexture,
     view: wgpu::TextureView,
     size: (u32, u32),
+    suboptimal: bool,
+}
+
+impl SurfaceFrame {
+    /// The surface said this texture is suboptimal: present it, then
+    /// reconfigure.
+    pub fn suboptimal(&self) -> bool {
+        self.suboptimal
+    }
 }
 
 impl RenderTarget for SurfaceFrame {
