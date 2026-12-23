@@ -73,7 +73,8 @@ pub fn tick(cfg: &Config) {
     if !has_vercel_work(&view) {
         return;
     }
-    static GATE: crate::reaper_policy::ReaperGate = crate::reaper_policy::ReaperGate::new("vercel_reaper");
+    static GATE: crate::reaper_policy::ReaperGate =
+        crate::reaper_policy::ReaperGate::new("vercel_reaper");
     let Some(token) = GATE.try_begin(tick_interval(cfg)) else {
         if let Some(elapsed) =
             GATE.stalled_for(Instant::now(), crate::reaper_policy::STALL_WARN_AFTER)
@@ -456,6 +457,7 @@ enum Outcome {
 
 /// One record: decide from the never-resuming remote view, then act in a
 /// fail-closed order. Every failure keeps the record (and reports why).
+#[allow(clippy::too_many_arguments)] // one decision input per policy knob
 fn reconcile_record(
     rec: &registry::VpsRecord,
     now_secs: i64,

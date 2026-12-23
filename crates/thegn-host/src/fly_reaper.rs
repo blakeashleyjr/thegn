@@ -64,7 +64,8 @@ pub fn tick(cfg: &Config) {
     if !has_fly_work(&view) {
         return;
     }
-    static GATE: crate::reaper_policy::ReaperGate = crate::reaper_policy::ReaperGate::new("fly_reaper");
+    static GATE: crate::reaper_policy::ReaperGate =
+        crate::reaper_policy::ReaperGate::new("fly_reaper");
     let Some(token) = GATE.try_begin(tick_interval(cfg)) else {
         if let Some(elapsed) =
             GATE.stalled_for(Instant::now(), crate::reaper_policy::STALL_WARN_AFTER)

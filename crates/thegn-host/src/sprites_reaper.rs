@@ -127,7 +127,8 @@ pub fn tick(cfg: &Config) {
     if !cfg.env.values().any(is_sprites_provider_env) {
         return;
     }
-    static GATE: crate::reaper_policy::ReaperGate = crate::reaper_policy::ReaperGate::new("sprites_reaper");
+    static GATE: crate::reaper_policy::ReaperGate =
+        crate::reaper_policy::ReaperGate::new("sprites_reaper");
     let Some(token) = GATE.try_begin(tick_interval(cfg)) else {
         if let Some(elapsed) =
             GATE.stalled_for(Instant::now(), crate::reaper_policy::STALL_WARN_AFTER)
