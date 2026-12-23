@@ -42,6 +42,17 @@ Noun-verb namespaces mirror the domain model (repo → workspace → worktree):
 writable per-issue handoff directory. It matches the path from
 `just agent-context THE-123` and does not open the state database.
 
+`issue tracker create --title TITLE [--body-file PATH]` creates a Linear
+tracker issue through the repo-selected account. Optional `--children-file`
+accepts a JSON array of up to 50 child drafts; use `--parent` for an existing
+parent or `--title` to create the parent first. `--account`, `--project`,
+`--parent`, repeatable `--label`, `--priority`, `--dry-run` and `--json` select
+the account and issue fields or print prepared payloads without writing.
+`issue tracker close <provider:key> --account NAME [--comment TEXT-or-@FILE]`
+marks the issue Done before posting the optional comment. A comment failure
+reports the completed close. Agent calls to `issues.create` require an explicit
+sandbox tracker-write grant and are denied by default.
+
 Launch presets stay CLI-only because their configuration and environment
 resolve in the local compositor.
 
@@ -82,25 +93,20 @@ with `--tokens`, host-wide token totals from local transcripts.
 
 `thegn worker spawn --env <agent-only-env> (--prompt <text>|--prompt-file <path>)
 [--worktree <path>] [--billing included|metered] [--model <m>] [--effort <e>]
-`issue tracker create --title TITLE [--body-file PATH]`creates a Linear
-tracker issue through the repo-selected account. Optional`--children-file`accepts a JSON array of up to 50 child drafts; use`--parent`for an existing
-parent or`--title`to create the parent first.`--account`, `--project`,
-`--parent`, repeatable `--label`, `--priority`, `--dry-run`and`--json`select
-the account and issue fields or print prepared payloads without writing.`issue tracker close <provider:key> --account NAME [--comment TEXT-or-@FILE]`marks the issue Done before posting the optional comment. A comment failure
-reports the completed close. Agent calls to`issues.create` require an explicit
-sandbox tracker-write grant and are denied by default.
-
-[--budget-usd <usd>] [--issue <id>] [--wait [--timeout <secs>]] [--json]`starts
+[--budget-usd <usd>] [--issue <id>] [--wait [--timeout <secs>]] [--json]` starts
 a cloud worker: an agent running on a cloud provider that thegn cannot shell
-into.`thegn worker list [--env <env>] [--active]`, `status <id>`,
+into. `thegn worker list [--env <env>] [--active]`, `status <id>`,
 `transcript <id> [--after <seq>] [--limit <n>]`, `send <id> --message <text>`,
-`interrupt <id>`, `collect <id>`, `cancel <id>`and`approve <id> --request <request-id> [--deny]`drive it through the`workers.*`capabilities; each takes`--json`. Provider text (transcript,
+`interrupt <id>`, `collect <id>`, `cancel <id>` and
+`approve <id> --request <request-id> [--deny]` drive it through the
+`workers.*` capabilities; each takes `--json`. Provider text (transcript,
 status note, artifact labels) is untrusted and is wrapped as
 `{"untrusted": true, "text": ...}`. The MCP tools `workers.spawn`, `list`,
-`status`, `transcript`, `send`, `interrupt`, `collect`and`cancel`mirror the
-CLI;`workers.approve`is admin-only and never an MCP tool.`thegn agent run --env <agent-only-env>`and MCP`agents.run`with such an env
-spawn a worker and refuse`--keep-running`, `--pull`, `--backend`and any
-harness other than`worker`.
+`status`, `transcript`, `send`, `interrupt`, `collect` and `cancel` mirror the
+CLI; `workers.approve` is admin-only and never an MCP tool.
+`thegn agent run --env <agent-only-env>` and MCP `agents.run` with such an env
+spawn a worker and refuse `--keep-running`, `--pull`, `--backend` and any
+harness other than `worker`.
 
 `thegn builder status [ENV] [--json]` probes one configured
 `[env.<name>.builder]` SSH environment, or all configured builders when `ENV`
