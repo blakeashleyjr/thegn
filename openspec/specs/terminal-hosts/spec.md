@@ -122,6 +122,13 @@ A terminal's `kind` SHALL determine the spawned process: `local` drops into `$HO
 - **WHEN** the connection binary for a terminal is not installed
 - **THEN** an error is shown rather than crashing the session
 
+#### Scenario: Backslashes survive inside double quotes
+
+- **WHEN** a terminal connection is `ssh -i "C:\keys\id" host`
+- **THEN** the identity argument is `C:\keys\id`
+- **AND** inside double quotes a backslash escapes only `"`, `\`, `$` and a
+  backtick, and is otherwise kept literally
+
 ### Requirement: Tailnet host promotion pins the node identity
 
 An explicit tailnet host promotion SHALL persist the stable node ID together

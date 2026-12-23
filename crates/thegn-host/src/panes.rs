@@ -436,22 +436,41 @@ fn resolve_pane_shell_uncached(shell_env: Option<String>) -> String {
             }
         }
 
-        for shell in [
-            "/etc/profiles/per-user/blake/bin/zsh",
+        let user = std::env::var("USER").ok();
+        for shell in fallback_shell_candidates(user.as_deref()) {
+            if path_is_executable_file(std::path::Path::new(&shell)) {
+                return shell;
+            }
+        }
+
+        "/bin/sh".into()
+    }
+}
+
+/// Well-known shell paths probed after `$SHELL` and `PATH` miss. The NixOS
+/// per-user profile belongs to the *current* user (`$USER`); a user name that
+/// could escape `/etc/profiles/per-user/` is skipped rather than probed.
+#[cfg(not(windows))]
+fn fallback_shell_candidates(user: Option<&str>) -> Vec<String> {
+    let mut candidates = Vec::new();
+    if let Some(user) = user
+        .map(str::trim)
+        .filter(|user| !user.is_empty() && !user.contains('/') && *user != "." && *user != "..")
+    {
+        candidates.push(format!("/etc/profiles/per-user/{user}/bin/zsh"));
+    }
+    candidates.extend(
+        [
             "/run/current-system/sw/bin/zsh",
             "/bin/zsh",
             "/run/current-system/sw/bin/bash",
             "/bin/bash",
             "/run/current-system/sw/bin/sh",
             "/bin/sh",
-        ] {
-            if path_is_executable_file(std::path::Path::new(shell)) {
-                return shell.to_string();
-            }
-        }
-
-        "/bin/sh".into()
-    }
+        ]
+        .map(String::from),
+    );
+    candidates
 }
 
 pub(crate) fn pane_shell_argv(
@@ -505,6 +524,12 @@ pub(crate) fn terminal_connection_words(connection: &str) -> Vec<String> {
     let mut started = false;
     for ch in connection.chars() {
         if escaped {
+            // As in POSIX sh, a backslash inside double quotes escapes only
+            // `"`, `\`, `$` and a backtick; before anything else it is a
+            // literal character (`"C:\keys\id"` keeps its separators).
+            if quote == Some('"') && !matches!(ch, '"' | '\\' | '$' | '`') {
+                word.push('\\');
+            }
             word.push(ch);
             escaped = false;
             started = true;
@@ -2425,10 +2450,16 @@ pub(crate) fn prewarm_requests(
     if session.worktrees.is_empty() {
         return out;
     }
+    // A mid-loop mutation (a background reap shifting groups) can leave the
+    // stored indices out of range; resolve them the way
+    // `Session::active_group` / `WorktreeGroup::active_tab` do (clamp to the
+    // last) instead of indexing past the end.
+    let active = session.active.min(session.worktrees.len() - 1);
     // Sibling tabs within the active worktree.
-    let g = &session.worktrees[session.active];
+    let g = &session.worktrees[active];
     let is_term = g.kind == crate::session::GroupKind::Terminal;
-    for ti in prewarm_targets(g.active_tab, g.tabs.len(), PREWARM_RADIUS) {
+    let active_tab = g.active_tab.min(g.tabs.len().saturating_sub(1));
+    for ti in prewarm_targets(active_tab, g.tabs.len(), PREWARM_RADIUS) {
         let missing = panes.missing_leaves(&g.tabs[ti]);
         if !missing.is_empty() {
             out.push((
@@ -2442,7 +2473,7 @@ pub(crate) fn prewarm_requests(
         }
     }
     // Neighboring worktrees: their remembered active tab.
-    for gi in prewarm_targets(session.active, session.worktrees.len(), PREWARM_RADIUS) {
+    for gi in prewarm_targets(active, session.worktrees.len(), PREWARM_RADIUS) {
         let g = &mut session.worktrees[gi];
         let at = g.active_tab.min(g.tabs.len().saturating_sub(1));
         g.active_tab = at;
@@ -4088,6 +4119,101 @@ mod tests {
         assert!(replace_single_dead_center_pane(&mut tab, 7, 42));
         assert_eq!(tab.center.pane_ids(), vec![42]);
         assert_eq!(tab.focused_pane, 42);
+    }
+
+    #[test]
+    fn prewarm_requests_clamp_a_stale_active_group_index() {
+        // A background reap can leave `session.active` past the end; the
+        // session resolves it to the last group, so prewarm must too instead
+        // of panicking on the out-of-range index.
+        let mut session = Session {
+            id: "s1".into(),
+            worktrees: vec![
+                WorktreeGroup::new("app/home", GroupKind::Home, "/tmp/app"),
+                WorktreeGroup::new("app/b", GroupKind::Branch, "/tmp/app-b"),
+            ],
+            active: 9,
+        };
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
+        let panes = Panes::new(tx);
+
+        let reqs = prewarm_requests(&panes, &mut session);
+
+        let names: Vec<&str> = reqs.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["app/home"],
+            "the clamped active group (the last) pre-warms its neighbor"
+        );
+    }
+
+    #[test]
+    fn prewarm_requests_clamp_a_stale_active_tab_index() {
+        // A stale `active_tab` resolves to the last tab
+        // (`WorktreeGroup::active_tab`), so its left neighbor is pre-warmed.
+        let mut session = one_tab_session();
+        let g = &mut session.worktrees[0];
+        g.add_tab();
+        g.add_tab();
+        g.active_tab = 7;
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
+        let panes = Panes::new(tx);
+
+        let reqs = prewarm_requests(&panes, &mut session);
+
+        let tabs: Vec<usize> = reqs.iter().map(|r| r.2).collect();
+        assert_eq!(tabs, vec![1], "the neighbor of the clamped last tab");
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn fallback_shell_candidates_use_the_current_users_profile() {
+        let candidates = fallback_shell_candidates(Some("build-user"));
+        assert_eq!(candidates[0], "/etc/profiles/per-user/build-user/bin/zsh");
+        assert!(
+            candidates
+                .iter()
+                .filter(|c| c.starts_with("/etc/profiles/per-user/"))
+                .all(|c| c == "/etc/profiles/per-user/build-user/bin/zsh"),
+            "no other user's profile is probed: {candidates:?}"
+        );
+        assert_eq!(candidates.last().map(String::as_str), Some("/bin/sh"));
+
+        for user in [None, Some(""), Some(".."), Some("a/b")] {
+            let candidates = fallback_shell_candidates(user);
+            assert!(
+                !candidates
+                    .iter()
+                    .any(|c| c.starts_with("/etc/profiles/per-user/")),
+                "{user:?} must not produce a per-user probe: {candidates:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_connection_words_keep_backslashes_inside_double_quotes() {
+        assert_eq!(
+            terminal_connection_words(r#"ssh -i "C:\keys\id" host"#),
+            vec!["ssh", "-i", r"C:\keys\id", "host"]
+        );
+        // The POSIX double-quote escapes still apply.
+        assert_eq!(
+            terminal_connection_words(r#"ssh host "a\"b\\c\$d""#),
+            vec!["ssh", "host", r#"a"b\c$d"#]
+        );
+        // Outside quotes a backslash still escapes any character.
+        assert_eq!(
+            terminal_connection_words(r"ssh my\ host"),
+            vec!["ssh", "my host"]
+        );
+        // Single-quoted words stay fully literal.
+        assert_eq!(terminal_connection_words(r"ssh 'a\b'"), vec!["ssh", r"a\b"]);
+        // The persisted encoding still round-trips.
+        let argv = vec!["ssh".to_string(), r#"a b'c"d\e"#.to_string()];
+        assert_eq!(
+            terminal_connection_words(&terminal_connection_string(&argv)),
+            argv
+        );
     }
 
     #[test]
