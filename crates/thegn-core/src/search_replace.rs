@@ -451,12 +451,20 @@ fn utf8_len(first: u8) -> usize {
 
 /// The line as it would read *after* replacing one match's span — the "after"
 /// half of the before/after preview. No filesystem touch.
+///
+/// A hit from [`scan_content_capped`] keeps full-line offsets but a clipped
+/// `line_text`: a span that ends past the clip renders without a tail, and one
+/// that starts past it leaves the shown text unchanged.
 pub fn render_after_line(m: &Match, template: &str, mode: SearchMode) -> String {
+    let Some(head) = m.line_text.get(..m.byte_start) else {
+        return m.line_text.clone();
+    };
+    let tail = m.line_text.get(m.byte_end..).unwrap_or("");
     let repl = render_replacement(&m.captures, template, mode);
     let mut s = String::with_capacity(m.line_text.len());
-    s.push_str(&m.line_text[..m.byte_start]);
+    s.push_str(head);
     s.push_str(&repl);
-    s.push_str(&m.line_text[m.byte_end..]);
+    s.push_str(tail);
     s
 }
 
@@ -761,6 +769,10 @@ fn glob_match_with_evaluations(pattern: &str, path: &str) -> (bool, usize) {
 }
 
 fn glob_match_inner(pat: &[u8], txt: &[u8], evaluations: &mut usize) -> bool {
+    fn is_boundary(bytes: &[u8], i: usize) -> bool {
+        i == bytes.len() || (bytes[i] & 0xc0) != 0x80
+    }
+
     fn match_from(
         pat: &[u8],
         txt: &[u8],
@@ -780,6 +792,12 @@ fn glob_match_inner(pat: &[u8], txt: &[u8], evaluations: &mut usize) -> bool {
             }
             match pat[pi] {
                 b'*' => {
+                    // Wildcards only start and stop on UTF-8 character
+                    // boundaries; a `?` must never be handed a continuation
+                    // byte (paths are valid UTF-8 from `&str`).
+                    if !is_boundary(txt, ti) {
+                        break false;
+                    }
                     let double = pi + 1 < pat.len() && pat[pi + 1] == b'*';
                     let mut after = pi + 1;
                     while after < pat.len() && pat[after] == b'*' {
@@ -792,20 +810,24 @@ fn glob_match_inner(pat: &[u8], txt: &[u8], evaluations: &mut usize) -> bool {
                         (tail.first() == Some(&b'/')
                             && match_from(pat, txt, after + 1, ti, memo, evaluations))
                             || (ti..=txt.len())
+                                .filter(|&k| is_boundary(txt, k))
                                 .any(|k| match_from(pat, txt, after, k, memo, evaluations))
                     } else {
                         (ti..=txt.len())
                             .take_while(|&k| k == ti || txt[k - 1] != b'/')
+                            .filter(|&k| is_boundary(txt, k))
                             .any(|k| match_from(pat, txt, after, k, memo, evaluations))
                     };
                     break matched;
                 }
                 b'?' => {
-                    if ti >= txt.len() || txt[ti] == b'/' {
+                    if ti >= txt.len() || txt[ti] == b'/' || !is_boundary(txt, ti) {
                         break false;
                     }
+                    // One character, not one byte: step over a whole UTF-8
+                    // sequence (paths reach here from `&str`).
                     pi += 1;
-                    ti += 1;
+                    ti = (ti + utf8_len(txt[ti])).min(txt.len());
                 }
                 c => {
                     if ti >= txt.len() || txt[ti] != c {
@@ -1296,6 +1318,25 @@ mod tests {
         assert_eq!(clip_to_boundary("abc", 10), "abc");
     }
 
+    #[test]
+    fn after_line_of_a_clipped_hit_does_not_panic() {
+        let line = format!("{}needle tail", "y".repeat(40));
+        let m = Matcher::build(&lit("needle")).unwrap();
+        // The span lies wholly past the 8-byte clip: the shown text is kept.
+        let past = scan_content_capped("f", &line, &m, 0, 8);
+        assert_eq!(
+            render_after_line(&past[0], "pin", SearchMode::Literal),
+            "yyyyyyyy"
+        );
+        // The span starts inside the clip and ends past it: no tail.
+        let straddle = scan_content_capped("f", &line, &m, 0, 43);
+        assert_eq!(straddle[0].line_text.len(), 43);
+        assert_eq!(
+            render_after_line(&straddle[0], "pin", SearchMode::Literal),
+            format!("{}pin", "y".repeat(40))
+        );
+    }
+
     // ── apply: bottom-up, drift, byte-identity ──────────────────────────────
     fn edit(line: usize, s: usize, e: usize, hash: u64, r: &str) -> Edit {
         Edit {
@@ -1605,7 +1646,18 @@ mod tests {
         assert!(!glob_match("a/**/b", "a/x/y/c"));
         assert!(glob_match("a?c", "abc"));
         assert!(!glob_match("a?c", "a/c"));
+        // `?` is one character, even a multi-byte one.
+        assert!(glob_match("a?c", "aéc"));
+        assert!(glob_match("src/?.rs", "src/ü.rs"));
+        assert!(!glob_match("a?c", "aééc"));
         assert!(!glob_match("*.rs", "src/main.py"));
+        // Wildcard backtracking stays on character boundaries and never lets
+        // `?` step across a `/` inside a multi-byte character's continuation.
+        assert!(!glob_match("src/*?b", "src/é/xyb"));
+        assert!(!glob_match("src/**?ZZ", "src/éab/ZZ"));
+        // Positive mixed `*`/`?` and `**`/`?` matches still consume whole chars.
+        assert!(glob_match("src/*?b", "src/éüb"));
+        assert!(glob_match("src/**/?b", "src/a/üb"));
     }
 
     #[test]
