@@ -241,38 +241,15 @@ fn workspace_repo_path_admission_uses_captured_home_for_validity_and_collisions(
 }
 
 #[test]
-fn ordinary_base_and_profile_workflow_layers_are_admitted() {
-    let env = TestEnv::default();
-    let base = SourceInput::bytes("base", false, b"[workflow]\npaused = true\n");
-    let profile = SourceInput::bytes(
-        "profile",
-        false,
-        b"[workflow]\ndefault = \"profile-chart\"\n[workflows.profile-chart]\n[[workflows.profile-chart.steps]]\nname = \"finish\"\nkind = \"land\"\n",
-    );
-    let admitted = admit_layers(LayerInputs {
-        defaults: Config::default(),
-        base,
-        profile: Some(profile),
-        env: &env,
-        overrides: &[],
-        paths: &path_context(),
-    })
-    .expect("ordinary base and profile workflow configuration should admit");
-    assert!(admitted.config().workflow.paused);
-    assert_eq!(
-        admitted.config().workflow.default.as_deref(),
-        Some("profile-chart")
-    );
-    assert!(admitted.config().workflows.contains_key("profile-chart"));
-}
-
-#[test]
-fn named_agent_workflow_is_admitted() {
+fn removed_workflow_tables_admit_with_one_compatibility_warning() {
+    // Configs written for the removed `[workflow]` / `[workflows.*]` charts,
+    // including the once-reserved `pipeline` name, still load: one warning per
+    // layer, not a refusal.
     let env = TestEnv::default();
     let base = SourceInput::bytes(
         "base",
         false,
-        b"[workflows.custom]\n[[workflows.custom.steps]]\nname = \"implement\"\nkind = \"agent\"\nagent = \"coder\"\nprompt = \"Make the change.\"\nverdicts = [\"pass\", \"fail\"]\n",
+        b"[workflow]\npaused = true\n[workflows.x]\n[[workflows.x.steps]]\nname = \"finish\"\nkind = \"land\"\n[workflows.pipeline]\n",
     );
     let admitted = admit_layers(LayerInputs {
         defaults: Config::default(),
@@ -282,13 +259,15 @@ fn named_agent_workflow_is_admitted() {
         overrides: &[],
         paths: &path_context(),
     })
-    .expect("a named agent chart should admit without prescribed review steps");
-    assert_eq!(
-        admitted.config().workflows["custom"].steps[0]
-            .agent
-            .as_deref(),
-        Some("coder")
-    );
+    .expect("a config with removed workflow tables still admits");
+    let compat: Vec<_> = admitted
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.kind == DiagnosticKind::Compatibility)
+        .collect();
+    assert_eq!(compat.len(), 1, "{compat:?}");
+    assert_eq!(compat[0].severity, DiagnosticSeverity::Warning);
+    assert!(compat[0].message.contains("[workflows.*]"), "{compat:?}");
 }
 
 #[test]
@@ -309,63 +288,9 @@ fn valid_legacy_chart_trims_next_target_during_admission() {
     })
     .expect("legacy stage target whitespace is trimmed before semantic validation");
     assert_eq!(
-        admitted.config().workflows["pipeline"].steps[0].next,
-        Some(crate::config_workflow::Next::Step("review".to_string()))
+        admitted.config().pipeline.stages[0].next_name(),
+        Some("review")
     );
-}
-
-#[test]
-fn reserved_pipeline_chart_is_rejected_in_each_file_layer() {
-    let env = TestEnv::default();
-    let reserved =
-        b"[workflows.pipeline]\n[[workflows.pipeline.steps]]\nname = \"finish\"\nkind = \"land\"\n";
-    let base_result = admit_layers(LayerInputs {
-        defaults: Config::default(),
-        base: SourceInput::bytes("base", false, reserved),
-        profile: None,
-        env: &env,
-        overrides: &[],
-        paths: &path_context(),
-    });
-    assert!(matches!(
-        base_result,
-        Err(ConfigAdmissionError::SchemaInvalid)
-    ));
-
-    let profile_result = admit_layers(LayerInputs {
-        defaults: Config::default(),
-        base: SourceInput::bytes("base", false, b""),
-        profile: Some(SourceInput::bytes("profile", false, reserved)),
-        env: &env,
-        overrides: &[],
-        paths: &path_context(),
-    });
-    assert!(matches!(
-        profile_result,
-        Err(ConfigAdmissionError::ProfileInvalid)
-    ));
-}
-
-#[test]
-fn reserved_pipeline_chart_is_rejected_in_cli_assignments_before_replacement() {
-    let env = TestEnv::default();
-    for overrides in [
-        vec![
-            "workflows.pipeline={}".to_string(),
-            "workflows={}".to_string(),
-        ],
-        vec!["workflows={pipeline={}}".to_string()],
-    ] {
-        let result = admit_layers(LayerInputs {
-            defaults: Config::default(),
-            base: SourceInput::bytes("base", false, b""),
-            profile: None,
-            env: &env,
-            overrides: &overrides,
-            paths: &path_context(),
-        });
-        assert!(matches!(result, Err(ConfigAdmissionError::CliInvalid)));
-    }
 }
 
 #[test]
@@ -2131,156 +2056,4 @@ fn cli_override_with_an_empty_key_is_cli_invalid_not_oversized() {
     );
     let detail = super::rejection_detail(&inputs()).expect("a detail names the refusal");
     assert!(detail.starts_with("--set"), "{detail}");
-}
-
-#[test]
-fn admission_accepts_workflow_next_string_and_conditional_rules() {
-    let env = TestEnv::default();
-    let source = br#"
-[workflow]
-default = "pipeline"
-
-[workflows.named]
-[[workflows.named.steps]]
-name = "implement"
-kind = "implement"
-next = "gate"
-[[workflows.named.steps]]
-name = "gate"
-kind = "gate"
-tasks = ["check"]
-next = [{ if = { label = "ready" }, goto = "land" }, { goto = "land" }]
-[[workflows.named.steps]]
-name = "land"
-kind = "land"
-
-[[tasks]]
-name = "check"
-command = "true"
-"#;
-    let result = admit_layers(LayerInputs {
-        defaults: Config::default(),
-        base: SourceInput::bytes("base", false, source),
-        profile: Some(SourceInput::bytes("profile", true, b"[workflow]\npaused = true\n")),
-        env: &env,
-        overrides: &["workflow.default=named".to_string()],
-        paths: &path_context(),
-    });
-    assert!(
-        result.is_ok(),
-        "both supported next shapes should admit: {result:?}"
-    );
-}
-
-#[test]
-fn admission_preserves_legacy_pipeline_chart_through_unrelated_override() {
-    let env = TestEnv::default();
-    let overrides = ["update.check=true".to_string()];
-    let result = admit_layers(LayerInputs {
-        defaults: Config::default(),
-        base: SourceInput::bytes(
-            "base",
-            false,
-            b"[[agents]]\nname='worker'\ncommand='claude'\n\n[[pipeline.stages]]\nname='code'\nagent='worker'\nprompt='Implement.'\n",
-        ),
-        profile: None,
-        env: &env,
-        overrides: &overrides,
-        paths: &path_context(),
-    })
-    .expect("valid legacy chart plus unrelated override admits");
-    let workflow = &result.config().workflows["pipeline"];
-    assert!(workflow.reserved);
-    assert_eq!(workflow.steps.len(), 1);
-    assert_eq!(workflow.steps[0].name, "code");
-    assert_eq!(workflow.steps[0].prompt.as_deref(), Some("Implement."));
-    assert!(result.config().update.check.unwrap_or(false));
-}
-
-#[test]
-fn admission_rebuilds_legacy_chart_after_profile_changes_pipeline_stages() {
-    let env = TestEnv::default();
-    let result = admit_layers(LayerInputs {
-        defaults: Config::default(),
-        base: SourceInput::bytes(
-            "base",
-            false,
-            b"[[agents]]\nname='worker'\ncommand='claude'\n\n[[pipeline.stages]]\nname='code'\nagent='worker'\nprompt='Implement.'\n",
-        ),
-        profile: Some(SourceInput::bytes(
-            "profile",
-            true,
-            b"[[pipeline.stages]]\nname='review'\nagent='worker'\nprompt='Review.'\n",
-        )),
-        env: &env,
-        overrides: &[],
-        paths: &path_context(),
-    })
-    .expect("profile legacy chart admits");
-    let workflow = &result.config().workflows["pipeline"];
-    assert!(workflow.reserved);
-    assert_eq!(workflow.steps.len(), 1);
-    assert_eq!(workflow.steps[0].name, "review");
-    assert_eq!(workflow.steps[0].prompt.as_deref(), Some("Review."));
-}
-
-#[test]
-fn admission_rejects_user_pipeline_and_unknown_nested_workflow_fields() {
-    let env = TestEnv::default();
-    let sources: [&[u8]; 2] = [
-        b"[workflows.pipeline]\n[[workflows.pipeline.steps]]\nname='user'\nkind='land'\n",
-        b"[workflows.named]\n[[workflows.named.steps]]\nname='step'\nkind='land'\nunknown_nested=true\n",
-    ];
-    for source in sources {
-        let result = admit_layers(LayerInputs {
-            defaults: Config::default(),
-            base: SourceInput::bytes("base", false, source),
-            profile: None,
-            env: &env,
-            overrides: &[],
-            paths: &path_context(),
-        });
-        assert!(
-            matches!(
-                result,
-                Err(ConfigAdmissionError::SchemaInvalid | ConfigAdmissionError::SemanticInvalid)
-            ),
-            "invalid workflow configuration must be rejected: {result:?}"
-        );
-    }
-}
-
-#[test]
-fn generated_config_schema_accepts_next_forms_and_rejects_invalid_next_shape() {
-    let schema = crate::schema_compat::RootSchema::for_type::<Config>();
-    let accepted = serde_json::json!({
-        "workflows": { "named": { "steps": [
-            { "name": "one", "kind": "agent", "next": "two" },
-            { "name": "two", "kind": "gate", "next": [
-                { "if": { "label": "ready" }, "goto": "land" },
-                { "goto": "land" }
-            ], "tasks": ["check"] },
-            { "name": "land", "kind": "land" }
-        ] } }
-    });
-    assert!(
-        crate::config_validate::validate_schema_value_with_root(&accepted, &schema).is_empty()
-    );
-
-    let rejected = serde_json::json!({
-        "workflows": { "named": { "steps": [
-            { "name": "one", "kind": "agent", "next": [
-                { "goto": "two" }
-            ] }
-        ] } }
-    });
-    let invalid_shape = serde_json::json!({
-        "workflows": { "named": { "steps": [
-            { "name": "one", "kind": "implement", "next": 7 }
-        ] } }
-    });
-    assert!(crate::config_validate::validate_schema_value_with_root(&rejected, &schema).is_empty());
-    assert!(
-        !crate::config_validate::validate_schema_value_with_root(&invalid_shape, &schema).is_empty()
-    );
 }

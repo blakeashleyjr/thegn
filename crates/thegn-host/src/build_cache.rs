@@ -360,6 +360,7 @@ pub(crate) fn sandbox_cache_doctor_json(
         cli_overrides,
         config_path,
         "sandbox.compiler_cache",
+        None,
     );
     // An unexplainable source is reported as such, never as a Builtin origin.
     let (origin, source_trace) = match &provenance {

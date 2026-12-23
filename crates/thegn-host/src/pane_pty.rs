@@ -682,16 +682,20 @@ pub(crate) fn open_pty(
     if argv.is_empty() {
         return Err(anyhow::anyhow!("cannot open a PTY with an empty argv"));
     }
-    let mut launch_env = thegn_core::util::host_base_env();
+    let mut inherited = thegn_core::util::host_base_env();
     // Match the existing CommandBuilder environment layering exactly.
     // Terminal defaults, unless the caller (or base env) already set them.
-    launch_env.push(("TERM".to_owned(), "xterm-256color".to_owned()));
+    inherited.push(("TERM".to_owned(), "xterm-256color".to_owned()));
     // The emulator parses 24-bit SGR; advertise it so apps (btop, modern
     // CLIs) pick truecolor instead of degraded 256-color ramps.
-    launch_env.push(("COLORTERM".to_owned(), "truecolor".to_owned()));
-    launch_env.extend(pane_env_overlay(env));
+    inherited.push(("COLORTERM".to_owned(), "truecolor".to_owned()));
+    // Every instance routing variable is stripped from the inherited and the
+    // caller's environment, then this daemon's own instance is installed and a
+    // local shell is rewritten to restore it after its rc files.
     let (argv, launch_env) =
-        pin_outer_launcher(argv, launch_env, std::env::var_os("PATH").as_deref())
+        crate::cmd::instance::pane_launch(argv, inherited, &pane_env_overlay(env));
+    let (argv, launch_env) =
+        pin_outer_launcher(&argv, launch_env, std::env::var_os("PATH").as_deref())
             .map_err(anyhow::Error::new)?;
     let scope_probe_key = argv
         .iter()

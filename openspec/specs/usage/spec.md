@@ -6,6 +6,48 @@ Defines the opt-in usage gauge and its credential and network boundaries.
 
 ## Requirements
 
+### Requirement: Statusbar usage selects the configured window and account
+
+The statusbar gauge SHALL default to a general window from the Claude account
+associated with the running profile. For a configured usage account, the
+association SHALL use its stable `name` and credential home, independent of the
+provider-derived display label and identity key. If no configured home matches,
+the gauge SHALL fall back to a Claude row whose label or key matches the profile
+name, then the first visible Claude account. Model-scoped windows SHALL remain
+available in the overlay but SHALL not drive the default gauge.
+`[usage] statusbar_account`, when set, SHALL resolve a configured account's
+stable `name` to its admitted credential home and SHALL also accept a display
+label or key alias. Duplicate display-label matches SHALL resolve by stable key,
+then credential home. `[usage] statusbar_window = "worst"` SHALL select
+the most-used window across visible accounts, except that when
+`statusbar_account` is set it SHALL select the most-used window only from the
+pinned account. Any other `statusbar_window` value SHALL select an exact window
+label from the selected account.
+
+#### Scenario: General window wins over an unlabeled model-scoped window
+
+- **GIVEN** a Claude account with a general `weekly_all` window at 40% and a
+  `weekly_scoped` window at 100% whose model has no display name
+- **WHEN** the provider snapshot is passed through the usage wire and the
+  default statusbar gauge is rendered
+- **THEN** it shows the general window at 40%
+- **AND** the Usage overlay still lists both windows
+
+#### Scenario: Worst mode retains all-window selection
+
+- **GIVEN** a Claude account with a general window at 40% and `weekly Fable` at
+  100%
+- **WHEN** `[usage] statusbar_window = "worst"` and no account is pinned
+- **THEN** the statusbar gauge shows `weekly Fable` at 100%
+
+#### Scenario: Account pin takes precedence over cross-account worst mode
+
+- **GIVEN** a pinned Claude account with a general window at 40% and a scoped
+  window at 100%, and another visible account with a window at 95%
+- **WHEN** `[usage] statusbar_account` names the pinned account and
+  `[usage] statusbar_window = "worst"`
+- **THEN** the gauge shows the pinned account's 100% window
+
 ### Requirement: Usage tracking is opt-in
 
 `[usage] enabled` SHALL default to `false`, including in the stable channel.
@@ -181,7 +223,17 @@ SHALL scan explicitly configured `[usage] profile_roots` and profile roots
 derived from active credential homes shaped like
 `<root>/<profile>/<provider-default-dir>`. An active credential home whose
 profile directory has the same filesystem identity as `HOME` SHALL NOT derive
-a profile root.
+a profile root. Both ambient Codex homes, `$CODEX_HOME` and `~/.codex`, SHALL
+each be a candidate when they exist, independently of one another, unless an
+enabled `[[usage.accounts]]` entry names a Codex `dir`. Each directory in
+`[usage] codex_homes` SHALL also be a Codex candidate home. A Codex home with
+no login (no `auth.json`, a null account, or an authentication-required reply
+to the account or rate-limit read) and no usable local rollout SHALL be
+reported as signed out, naming its `CODEX_HOME`, regardless of the
+`allow_network` setting, and SHALL NOT be reported as unavailable. Unavailable
+is reserved for failures to start or complete the app-server handshake; a
+signed-in account that is not a ChatGPT sign-in, or a non-authentication
+failure after the handshake, SHALL be reported with its own reason.
 
 #### Scenario: The ambient credential home is enabled
 

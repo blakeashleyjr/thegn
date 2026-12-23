@@ -57,6 +57,27 @@ fn reserved_chords_reach_the_app_from_an_interactive_pane() {
 }
 
 #[test]
+fn copy_has_one_chord_for_the_selection_and_one_for_the_whole_pane() {
+    for ctx in [
+        Ctx::PaneInteractive,
+        Ctx::PaneObserver,
+        Ctx::Chrome,
+        Ctx::Panel,
+    ] {
+        assert_eq!(
+            once(ctx, Key::Char('c'), Mods::CTRL | Mods::ALT),
+            act(UiAction::CopyPane),
+            "{ctx:?} Ctrl+Alt+C"
+        );
+        assert_eq!(
+            once(ctx, Key::Char('C'), cs()),
+            act(UiAction::CopySelection),
+            "{ctx:?} Ctrl+Shift+C"
+        );
+    }
+}
+
+#[test]
 fn tab_and_pane_rearranging_use_the_tuis_chords() {
     let tab = Mods::ALT | Mods::SHIFT;
     let pane = Mods::CTRL | Mods::ALT | Mods::SHIFT;

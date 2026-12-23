@@ -44,7 +44,6 @@ pub const SOURCES: &[&str] = &[
     include_str!("../../../../docs/help/cli.md"),
     include_str!("../../../../docs/help/theming.md"),
     include_str!("../../../../docs/help/workflows.md"),
-    include_str!("../../../../docs/help/workflows-engine.md"),
     include_str!("../../../../docs/help/lead.md"),
     include_str!("../../../../docs/help/inbox.md"),
     include_str!("../../../../docs/help/troubleshooting.md"),

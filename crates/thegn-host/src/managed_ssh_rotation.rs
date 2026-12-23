@@ -1322,6 +1322,14 @@ fn run_sprite_checked(
     )
 }
 
+/// The last `count` lines of `output` in their original order, joined by ` | `.
+#[cfg(test)]
+fn last_lines(output: &str, count: usize) -> String {
+    let mut tail = output.lines().rev().take(count).collect::<Vec<_>>();
+    tail.reverse();
+    tail.join(" | ")
+}
+
 /// The last few lines of remote command output for an error message. The
 /// remote side is untrusted: terminal controls and bidi/invisible formatting
 /// are neutralized so a hostile instance cannot rewrite the operator's
@@ -1739,6 +1747,14 @@ mod tests {
             retiring_started: false,
             retiring_completed: false,
         }
+    }
+
+    #[test]
+    fn last_lines_keeps_original_order() {
+        assert_eq!(last_lines("a\nb\nc\nd\ne", 3), "c | d | e");
+        assert_eq!(last_lines("a\nb", 3), "a | b");
+        assert_eq!(last_lines("", 3), "");
+        assert_eq!(last_lines("a\nb", 0), "");
     }
 
     #[test]

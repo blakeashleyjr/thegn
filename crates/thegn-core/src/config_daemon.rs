@@ -37,7 +37,7 @@ config_enum! {
 }
 
 /// Resolved, valid remote-control exposure. One value drives listener setup,
-/// advertised URLs, pairing, diagnostics, and all HTTP/WS/gRPC surfaces.
+/// advertised URLs, pairing, diagnostics, and all HTTP/WS surfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServeExposure {
     SafeLoopback,
@@ -80,14 +80,6 @@ impl ServeTransportPolicy {
             "wss"
         } else {
             "ws"
-        }
-    }
-
-    pub fn grpc_scheme(&self) -> &'static str {
-        if self.exposure == ServeExposure::TlsTerminated {
-            "grpcs"
-        } else {
-            "grpc"
         }
     }
 
@@ -745,6 +737,31 @@ mod tests {
     }
 
     #[test]
+    fn thegn_state_dir_keys_the_socket_even_when_xdg_names_another_instance() {
+        let daemon = DaemonConfig::default();
+        let socket = |thegn_state_dir: Option<&'static str>| {
+            let env = move |key: &str| match key {
+                "THEGN_STATE_DIR" => thegn_state_dir.map(std::ffi::OsString::from),
+                "XDG_STATE_HOME" => Some(std::ffi::OsString::from("/stable/state")),
+                _ => None,
+            };
+            let state =
+                crate::util::xdg_state_home_for(crate::sandbox_backend::HostOs::Linux, &env)
+                    .join("thegn");
+            daemon.socket_path(Some("/run/user/1000"), &state)
+        };
+        // XDG stays at stable while THEGN_STATE_DIR selects dev: dev's key.
+        assert_ne!(socket(Some("/dev/state")), socket(None));
+        assert_eq!(
+            socket(Some("/dev/state")),
+            daemon.socket_path(
+                Some("/run/user/1000"),
+                &Path::new("/dev/state").join("thegn")
+            )
+        );
+    }
+
+    #[test]
     fn two_state_roots_under_one_runtime_dir_get_distinct_sockets() {
         let daemon = DaemonConfig::default();
         let first = Path::new("/state/one");
@@ -1004,7 +1021,6 @@ mod tests {
         assert_eq!(policy.exposure, ServeExposure::UnsafePlaintext);
         assert_eq!(policy.http_scheme(), "http");
         assert_eq!(policy.websocket_scheme(), "ws");
-        assert_eq!(policy.grpc_scheme(), "grpc");
     }
 
     #[test]
@@ -1115,7 +1131,6 @@ mod tests {
         assert_eq!(policy.exposure, ServeExposure::TlsTerminated);
         assert_eq!(policy.http_scheme(), "https");
         assert_eq!(policy.websocket_scheme(), "wss");
-        assert_eq!(policy.grpc_scheme(), "grpcs");
         assert_eq!(
             policy.advertised_origin(policy.bind.port()),
             "https://control.example.test:443"
