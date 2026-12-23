@@ -151,9 +151,15 @@ At most one headless Lead turn SHALL run at a time across every process sharing
 the state database, enforced by a lease in that database. A turn that cannot
 take the lease SHALL be refused and recorded on its run. The lease SHALL be
 released when the turn ends and SHALL expire shortly after the turn timeout, so
-a crashed process cannot block later turns indefinitely. Each turn SHALL mint
-its token under its own `lead:wake/<run_id>` label, unique to that turn, and
-its end SHALL revoke only that label.
+a crashed process cannot block later turns indefinitely. One deadline SHALL
+cover lease acquisition, launch preparation and the run: a turn that has lost
+its lease or used up its deadline SHALL NOT launch, and a running turn whose
+lease is gone SHALL be cancelled. Each turn SHALL mint its token under its own
+`lead:wake/<run_id>` label, unique to that turn, and its end SHALL revoke only
+that label. A turn that ended without confirming that revocation (a crash, or a
+failed revoke) SHALL be recorded in the lease, and the next turn SHALL revoke
+that label's token and remove its credential file before taking the lease,
+without touching any other turn or tab.
 
 #### Scenario: Another process already runs a turn
 
@@ -165,7 +171,13 @@ its end SHALL revoke only that label.
 #### Scenario: The holder crashes
 
 - **WHEN** a process dies without releasing the lease
-- **THEN** a later turn is admitted once the lease expires
+- **THEN** a later turn is admitted once the lease expires, and revokes the
+  crashed turn's token and credential file first
+
+#### Scenario: The lease is lost mid-turn
+
+- **WHEN** a running turn's lease expires or is taken over
+- **THEN** the turn is cancelled before a successor runs beside it
 
 ### Requirement: Spawn budgets and approvals are atomic
 

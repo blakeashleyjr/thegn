@@ -510,13 +510,58 @@ impl Db {
         Ok(changed == 1)
     }
 
-    /// Free the headless Lead turn slot if `caller` still holds it. `Ok(false)`
-    /// when it does not (its lease expired and a later turn took the slot).
-    pub fn release_lead_turn(&self, caller: &str) -> Result<bool> {
-        let changed = self.conn().execute(
-            "DELETE FROM producer_leases WHERE producer=?1 AND holder=?2",
-            params![LEAD_TURN_SLOT, caller],
-        )?;
+    /// Whether `caller` still holds a live (unexpired at `now_ms`) lease on the
+    /// headless Lead turn slot. A turn checks this before it launches and
+    /// while it runs: `false` means a successor may take the slot, so the
+    /// turn must stop.
+    pub fn lead_turn_held(&self, caller: &str, now_ms: i64) -> Result<bool> {
+        let held: Option<i64> = self
+            .conn()
+            .query_row(
+                "SELECT 1 FROM producer_leases \
+                 WHERE producer=?1 AND holder=?2 AND expires_at_ms > ?3",
+                params![LEAD_TURN_SLOT, caller, now_ms],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(held.is_some())
+    }
+
+    /// The holder of an ended headless Lead turn slot: its lease expired by
+    /// `now_ms`, or its owner released it without confirming that its token
+    /// was revoked (`release_lead_turn(.., false)`). The next acquirer revokes
+    /// that holder's token before it takes the slot, so an abandoned pairing
+    /// never outlives the following turn.
+    pub fn ended_lead_turn_holder(&self, now_ms: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT holder FROM producer_leases \
+                 WHERE producer=?1 AND expires_at_ms <= ?2",
+                params![LEAD_TURN_SLOT, now_ms],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// End `caller`'s hold on the headless Lead turn slot, if it still has
+    /// one. `cleaned` is whether its token was revoked: then the row is
+    /// deleted; otherwise the row stays, already expired, so the next
+    /// acquirer finds the holder via `ended_lead_turn_holder` and finishes
+    /// the cleanup. `Ok(false)` when `caller` does not hold the slot (its
+    /// lease expired and a later turn took it).
+    pub fn release_lead_turn(&self, caller: &str, cleaned: bool) -> Result<bool> {
+        let changed = if cleaned {
+            self.conn().execute(
+                "DELETE FROM producer_leases WHERE producer=?1 AND holder=?2",
+                params![LEAD_TURN_SLOT, caller],
+            )?
+        } else {
+            self.conn().execute(
+                "UPDATE producer_leases SET expires_at_ms=0 WHERE producer=?1 AND holder=?2",
+                params![LEAD_TURN_SLOT, caller],
+            )?
+        };
         Ok(changed == 1)
     }
 
@@ -1867,14 +1912,14 @@ mod tests {
                 .unwrap()
         );
         assert!(
-            !second.release_lead_turn("lead:wake/b").unwrap(),
+            !second.release_lead_turn("lead:wake/b", true).unwrap(),
             "a refused turn must not free the holder's slot"
         );
         assert!(
             second.producer_leases().unwrap().is_empty(),
             "the slot is not a headless producer"
         );
-        assert!(first.release_lead_turn("lead:wake/a").unwrap());
+        assert!(first.release_lead_turn("lead:wake/a", true).unwrap());
         assert!(
             second
                 .try_acquire_lead_turn("lead:wake/b", 2, 3_000, 60_000)
@@ -1897,12 +1942,53 @@ mod tests {
             db.try_acquire_lead_turn("lead:wake/b", 2, 61_000, 60_000)
                 .unwrap()
         );
-        assert!(!db.release_lead_turn("lead:wake/a").unwrap());
+        assert!(!db.release_lead_turn("lead:wake/a", true).unwrap());
         assert!(
             !db.try_acquire_lead_turn("lead:wake/c", 3, 62_000, 60_000)
                 .unwrap(),
             "the successor still holds the slot"
         );
+    }
+
+    #[test]
+    fn lead_turn_lease_reports_held_and_ended_holders() {
+        let db = Db::open_memory().unwrap();
+        assert_eq!(db.ended_lead_turn_holder(1).unwrap(), None);
+        assert!(
+            db.try_acquire_lead_turn("lead:wake/a", 1, 1_000, 60_000)
+                .unwrap()
+        );
+        assert!(db.lead_turn_held("lead:wake/a", 60_999).unwrap());
+        assert!(!db.lead_turn_held("lead:wake/a", 61_000).unwrap());
+        assert!(!db.lead_turn_held("lead:wake/b", 2_000).unwrap());
+        assert_eq!(db.ended_lead_turn_holder(60_999).unwrap(), None);
+        // A crashed holder: its lease expired, nobody released it.
+        assert_eq!(
+            db.ended_lead_turn_holder(61_000).unwrap().as_deref(),
+            Some("lead:wake/a")
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_release_keeps_the_holder_for_cleanup() {
+        let db = Db::open_memory().unwrap();
+        assert!(
+            db.try_acquire_lead_turn("lead:wake/a", 1, 1_000, 60_000)
+                .unwrap()
+        );
+        assert!(db.release_lead_turn("lead:wake/a", false).unwrap());
+        assert!(!db.lead_turn_held("lead:wake/a", 1_001).unwrap());
+        assert_eq!(
+            db.ended_lead_turn_holder(1_001).unwrap().as_deref(),
+            Some("lead:wake/a"),
+            "the next acquirer must still learn whom to clean up after"
+        );
+        assert!(
+            db.try_acquire_lead_turn("lead:wake/b", 2, 1_001, 60_000)
+                .unwrap(),
+            "the slot itself is free at once"
+        );
+        assert_eq!(db.ended_lead_turn_holder(1_002).unwrap(), None);
     }
 
     #[test]

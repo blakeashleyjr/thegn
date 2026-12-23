@@ -180,13 +180,20 @@ fn revoke_lead_pairings(store: &dyn ControlStore, now: i64, label: &str) -> Resu
 /// `lead:wake/<run_id>`. Minting revokes the label's older pairing, so a label
 /// shared between turns would let one turn cut off another's token.
 pub(crate) fn wake_caller(run_id: &str) -> String {
-    format!("lead:wake/{run_id}")
+    format!("{WAKE_CALLER_PREFIX}{run_id}")
 }
+
+const WAKE_CALLER_PREFIX: &str = "lead:wake/";
 
 /// Revoke the token of the ended headless turn `caller` and remove its
 /// `mcp-<label>.json` (the label is never reused, so nothing would overwrite
-/// the file). No other turn or tab is touched.
+/// the file). No other turn or tab is touched: anything that is not a
+/// `lead:wake/<run_id>` label is refused, so a stale lease row can never name
+/// an interactive tab.
 pub(crate) fn revoke_wake_token(caller: &str) -> Result<usize> {
+    if !caller.starts_with(WAKE_CALLER_PREFIX) {
+        anyhow::bail!("{caller:?} is not a headless Lead turn label");
+    }
     let db = thegn_core::db::Db::open()?;
     revoke_launch_token_in(&db, &thegn_core::util::xdg_state_home(), now_ms(), caller)
 }
