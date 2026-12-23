@@ -243,20 +243,50 @@ fn wire_schema() -> serde_json::Value {
         WorkerSendRequest,
         WorkerApproveRequest,
     );
+    // Apply the draft-07 transforms (e.g. tuple `prefixItems` -> `items: [...]`) so the
+    // published document is valid draft-07, as its meta-schema claims.
+    let definitions = serde_json::to_value(generator.take_definitions(true)).unwrap();
+    let definitions_map = definitions.as_object().expect("definitions is an object");
+    // Join each route to its request and reply types from `ROUTE_TYPES` (THE-3969):
+    // a `$ref` into `types`/`definitions`, `{"inline": shape}` for an ad-hoc JSON
+    // shape, or an explicit `null` when the route has no body.
+    let cell = |cell: &str| {
+        route_types::cell_schema(cell, &props, definitions_map)
+            .unwrap_or_else(|| panic!("route type `{cell}` is not in the wire schema"))
+    };
     let routes: Vec<serde_json::Value> = routes::API_CALLS
         .iter()
-        .map(
-            |(cap, method, path)| serde_json::json!({ "cap": cap, "method": method, "path": path }),
-        )
+        .map(|(cap, method, path)| {
+            let (req, reply) = route_types::route_types_for(cap)
+                .unwrap_or_else(|| panic!("ROUTE_TYPES has no row for capability {cap}"));
+            serde_json::json!({
+                "cap": cap,
+                "method": method,
+                "path": path,
+                "req": cell(req),
+                "reply": cell(reply),
+            })
+        })
+        .collect();
+    // Routes outside the capability catalog: the pairing pages, `/health` and the SSE path.
+    let public: Vec<serde_json::Value> = route_types::PUBLIC_ROUTES
+        .iter()
+        .map(|(method, path, req, reply)| {
+            serde_json::json!({
+                "method": method,
+                "path": path,
+                "req": cell(req),
+                "reply": cell(reply),
+            })
+        })
         .collect();
     serde_json::json!({
         "$comment": "thegn control API v1 wire contract — generated; regenerate with THEGN_UPDATE_SNAPSHOTS=1 cargo test -p thegn-svc --test control_schema",
         "version": "1",
         "routes": routes,
-        "types": serde_json::Value::Object(props),
-        // Apply the draft-07 transforms (e.g. tuple `prefixItems` -> `items: [...]`) so the
-        // published document is valid draft-07, as its meta-schema claims.
-        "definitions": serde_json::to_value(generator.take_definitions(true)).unwrap(),
+        "public": public,
+        "types": serde_json::Value::Object(props.clone()),
+        "definitions": definitions,
     })
 }
 
