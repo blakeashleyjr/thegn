@@ -88,6 +88,8 @@ impl NativeTransport {
     /// WebSocket) takes its byte stream from `dial` instead of dialling the
     /// endpoint, which then only supplies the `Host` header and the bearer
     /// token. Used by the conformance suite for its in-process transport.
+    /// Not part of the supported embedding API.
+    #[doc(hidden)]
     #[must_use]
     pub fn with_in_process_dialer<F>(mut self, dial: F) -> Self
     where

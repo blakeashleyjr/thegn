@@ -37,7 +37,7 @@ The test `every_transport_produces_the_same_transcript` runs the script over eac
 cargo nextest run -p thegn-client --features iroh-test-relay --test attach_integration conformance::
 ```
 
-CI runs it as part of the `binary(attach_integration)` selection of the Iroh job (`just` recipe with `iroh-test-relay`).
+CI runs it as part of the `binary(attach_integration)` selection of the `check-features` CI job (`just check-features`, which enables `iroh-test-relay`).
 Each run prints the transcript for every transport.
 
 ## Running it against another client implementation
@@ -48,7 +48,10 @@ To check a different carrier or a re-implementation of the transport:
 1. Implement `Transport` for it, or add a variant to `Via` in `crates/thegn-client/tests/via/mod.rs` that serves the router over your carrier and returns your transport from `Served::transport()`.
 2. Add the variant to `every_transport()`.
 3. Run the command above.
-   A client in another language replays the same steps against a `thegn serve` daemon and compares its own transcript with the lines the Rust run prints.
+
+The script needs the test harness's scripted daemon (fixed session `s1`, snapshots 5 and 20, the stale delta 19 and delta 21, the `/v1/notify` push counter) and its fault injection (lost acknowledgment, severed connection, dropped response).
+A real `thegn serve` daemon provides none of that, so a client in another language cannot yet replay the script against one and match the transcript.
+Packaging the scripted daemon as a runnable fixture is the follow-up that would allow it.
 
 The wire contract the lines pin is documented in `docs/api/control-v1.json` and the wire fixtures under `test/wire-fixtures/v1/`.
 

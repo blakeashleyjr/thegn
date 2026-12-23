@@ -108,6 +108,7 @@ async fn run_script(via: Via) -> Vec<String> {
     // The reconnect resnapshots; the stale delta behind the new snapshot is
     // discarded rather than delivered.
     let mut reconnecting = false;
+    let resnapshot_seq;
     let deadline = tokio::time::Instant::now() + DEADLINE;
     loop {
         match tokio::time::timeout_at(deadline, s.next())
@@ -117,12 +118,15 @@ async fn run_script(via: Via) -> Vec<String> {
             .expect("stream ended")
         {
             StreamItem::Reconnecting { .. } => reconnecting = true,
-            StreamItem::Frame(EventFrame::PaneSnapshot { seq: 20, .. }) => break,
+            StreamItem::Frame(EventFrame::PaneSnapshot { seq: 20, .. }) => {
+                resnapshot_seq = 20;
+                break;
+            }
             _ => {}
         }
     }
     fault.await.unwrap();
-    t.push(format!("reconnect: reconnecting={reconnecting} snapshot seq=20"));
+    t.push(format!("reconnect: reconnecting={reconnecting} snapshot seq={resnapshot_seq}"));
 
     // Drive the stream until the daemon holds every byte of the burst.
     let mut saw_21 = false;
@@ -146,11 +150,18 @@ async fn run_script(via: Via) -> Vec<String> {
     .await
     .expect("the burst never reached the daemon");
     while !saw_21 {
-        if let EventFrame::PaneDelta { seq: 21, .. } = next_frame(&mut s).await {
+        let item = tokio::time::timeout(DEADLINE, s.next())
+            .await
+            .expect("stream stalled")
+            .expect("stream error")
+            .expect("stream ended");
+        if matches!(item, StreamItem::Frame(EventFrame::PaneDelta { seq: 21, .. })) {
             saw_21 = true;
         }
     }
-    // Give a duplicate replay time to show up before counting.
+    // Give a duplicate replay time to show up before counting: a replayed
+    // chunk is resent within one reconnect backoff (`quick_reconnect`, tens of
+    // milliseconds) and the daemon applies it at once, so 300 ms is ample.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let delivered = d.api.inputs.lock().unwrap().concat();
     assert_eq!(
@@ -163,7 +174,7 @@ async fn run_script(via: Via) -> Vec<String> {
         delivered.len(),
         String::from_utf8_lossy(&delivered)
     ));
-    t.push("delta seq=21".to_owned());
+    t.push(format!("delta seq=21 seen={saw_21}"));
     t.push(format!("discarded={}", s.discarded()));
     let attaches = d.api.attaches.lock().unwrap().clone();
     t.push(format!(
@@ -185,17 +196,17 @@ async fn run_script(via: Via) -> Vec<String> {
         .call_json_with("POST", "/v1/notify".into(), Some(&body), options.clone())
         .await;
     assert!(matches!(first, Err(ClientError::Transport(_))), "{first:?}");
-    assert_eq!(d.api.pushes.lock().unwrap().len(), 1);
+    let after_lost = d.api.pushes.lock().unwrap().len();
+    assert_eq!(after_lost, 1);
     keyed
         .call_json_with("POST", "/v1/notify".into(), Some(&body), options)
         .await
         .unwrap();
-    assert_eq!(
-        d.api.pushes.lock().unwrap().len(),
-        1,
-        "the keyed retry executed the mutation twice"
-    );
-    t.push("keyed retry: lost response surfaced, executed once".to_owned());
+    let after_retry = d.api.pushes.lock().unwrap().len();
+    assert_eq!(after_retry, 1, "the keyed retry executed the mutation twice");
+    t.push(format!(
+        "keyed retry: lost response surfaced, pushes {after_lost} then {after_retry}"
+    ));
 
     // An unkeyed mutation is surfaced, never retried behind the caller's back.
     let unkeyed = Client::new(ChaosLink::new(d.served.transport(), Fault::DropResponse));
@@ -208,8 +219,11 @@ async fn run_script(via: Via) -> Vec<String> {
         )
         .await;
     assert!(matches!(first, Err(ClientError::Transport(_))), "{first:?}");
-    assert_eq!(d.api.pushes.lock().unwrap().len(), 2);
-    t.push("unkeyed: lost response surfaced, not retried".to_owned());
+    let after_unkeyed = d.api.pushes.lock().unwrap().len();
+    assert_eq!(after_unkeyed, 2);
+    t.push(format!(
+        "unkeyed: lost response surfaced, pushes {after_unkeyed}"
+    ));
 
     // The scripted attaches are used up, so the daemon has no such session.
     let err = client(&d, ReconnectPolicy::never())
@@ -221,7 +235,7 @@ async fn run_script(via: Via) -> Vec<String> {
         matches!(err, ClientError::Refused(ref m) if m.contains("missing")),
         "{err:?}"
     );
-    t.push("unknown session: refused before the greeting".to_owned());
+    t.push(format!("unknown session: refused: {err}"));
     t
 }
 

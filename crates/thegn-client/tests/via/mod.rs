@@ -6,6 +6,11 @@
 //! mints an admin token and the client sends it on every request, exactly as a
 //! paired device does.
 //!
+//! [`Via`] also has `InProcess`, `Tcp` and `Web` variants (in-memory duplex,
+//! loopback TCP with a bearer token, and a web origin); they are used by the
+//! conformance script through `every_transport()` and are not covered by
+//! [`over_each_transport!`].
+//!
 //! [`over_each_transport!`] turns each `async fn name(via: Via)` into one
 //! test per transport: `over_unix::name`, `over_iroh::name` and
 //! `over_iroh_relay::name`.
