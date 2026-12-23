@@ -1615,7 +1615,7 @@ fn add_all(cfg: &Config, any_path: &Path) -> String {
         Ok(target) => target,
         Err(error) => return format!("Add failed: merge target unavailable: {error}"),
     };
-    let cands =match integrate::candidate_branches(mq, &root, &target) {
+    let cands = match integrate::candidate_branches(mq, &root, &target) {
         Ok(c) => c,
         Err(e) => return format!("Add failed: {e}"),
     };

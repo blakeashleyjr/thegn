@@ -827,7 +827,7 @@ fn resolve_repo_root(worktree: &Path) -> Result<PathBuf> {
 
 /// The target an enqueue writes into a row. Refuses rather than falling back to
 /// `HEAD` when the default-branch probe fails (THE-4178).
-fn write_target(mq: &thegn_core::config::MergeQueueConfig, root: &Path) -> Result<String> {
+pub(crate) fn write_target(mq: &thegn_core::config::MergeQueueConfig, root: &Path) -> Result<String> {
     integrate::resolve_target_checked(mq, root)
         .map_err(|error| anyhow::anyhow!("merge target unavailable: {error}"))
 }

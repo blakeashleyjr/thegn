@@ -647,13 +647,6 @@ fn drain_checked<T>(
     }
 }
 
-/// The drain's effective target. Refuses rather than falling back to `HEAD`:
-/// drain re-stamps every queued row with this value before folding (THE-4178).
-fn drain_target(mq: &thegn_core::config::MergeQueueConfig, root: &Path) -> Result<String> {
-    integrate::resolve_target_checked(mq, root)
-        .map_err(|error| anyhow::anyhow!("merge target unavailable: {error}"))
-}
-
 fn queue_error_json(err: &anyhow::Error) -> serde_json::Value {
     let (kind, retryable) = queue_error_kind(err);
     serde_json::json!({
@@ -1062,8 +1055,8 @@ fn add_with(
         // with "not inside a git repository", pointing at the wrong thing.
         let root = repo_root()?;
         let mq = &cfg.repo_merge_queue(&root);
-        let target = drain_target(mq, &root)?;
-        let cands =integrate::candidate_branches(mq, &root, &target)?;
+        let target = crate::merge_ops::write_target(mq, &root)?;
+        let cands = integrate::candidate_branches(mq, &root, &target)?;
         for s in &cands.skipped_dirty {
             if !quiet {
                 outln!(
@@ -1429,7 +1422,11 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
     }
     // Resolve before `--all` enqueues or any row is re-stamped: a failed probe
     // must not write `HEAD` into the queue (THE-4178).
-    let target = drain_checked(json, || drain_target(mq, &root), super::emit_json)?;
+    let target = drain_checked(
+        json,
+        || crate::merge_ops::write_target(mq, &root),
+        super::emit_json,
+    )?;
     // `--json` means EXACTLY one document on stdout (see `cmd::emit_json`), so
     // every human line below is suppressed under it — including the enqueue
     // chatter from `--all`, the banner, per-branch progress, and the push
@@ -2343,11 +2340,9 @@ mod queue_error_tests {
         );
         // THE-4178: the target resolves (checked) before anything enqueues or
         // re-stamps a row.
-        assert!(
-            body.contains("drain_checked(json, || drain_target(mq, &root), super::emit_json)?")
-        );
+        assert!(body.contains("|| crate::merge_ops::write_target(mq, &root),"));
         assert!(!body.contains("integrate::resolve_target("));
-        let resolve = body.find("drain_target(").expect("resolves target");
+        let resolve = body.find("write_target(").expect("resolves target");
         assert!(resolve < body.find("add_for_drain(").expect("enqueues"));
         assert!(resolve < body.find("set_merge_target(").expect("restamps"));
     }
@@ -3278,18 +3273,20 @@ mod legacy_queue_tests {
     }
 
     #[test]
-    fn drain_target_refuses_instead_of_head() {
+    fn write_target_refuses_instead_of_head() {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("repo");
         init_repo(&repo);
         let mq = Config::default().merge_queue;
-        assert_eq!(super::drain_target(&mq, &repo).unwrap(), "main");
+        assert_eq!(crate::merge_ops::write_target(&mq, &repo).unwrap(), "main");
         // origin/HEAD pointing at a non-remote ref makes the probe fail.
         git(
             &repo,
             &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/heads/main"],
         );
-        let error = super::drain_target(&mq, &repo).unwrap_err().to_string();
+        let error = crate::merge_ops::write_target(&mq, &repo)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("merge target unavailable"), "{error}");
     }
 
