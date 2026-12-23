@@ -1112,12 +1112,13 @@ still render at the workspace root, never vanish from the tree.
 - **THEN** the folder disappears and its worktrees reappear at the
   workspace root
 
-#### Scenario: A folder cannot be deleted while its creation is pending
+#### Scenario: A folder cannot be deleted or renamed while its creation is pending
 
-- **WHEN** the user attempts to delete a folder that still has an optimistic
-  negative id
-- **THEN** the folder remains visible until its persisted id is available and
-  the user can retry the deletion
+- **WHEN** the user attempts to delete or rename a folder that still has an
+  optimistic negative id
+- **THEN** the folder remains visible with its pending name: deletion and
+  rename are refused before any optimistic edit or durable write, and the
+  user can retry once its persisted id is available
 
 #### Scenario: Folder names stay unique after concurrent sidebar changes
 

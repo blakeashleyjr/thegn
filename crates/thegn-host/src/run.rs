@@ -2425,6 +2425,15 @@ fn close_worktree_targets(
         .collect()
 }
 
+/// Durable cleanup for a closed terminal group. Terminal names live outside
+/// the worktree namespace, so this must never touch a same-named worktree's
+/// registry, caches or pin; only the terminal's own exact pin key is cleared.
+pub(crate) fn forget_terminal_group(name: &str) {
+    crate::client_prefs::update(|prefs| {
+        prefs.sidebar.clear_key(&format!("pin:terminals/{name}"));
+    });
+}
+
 pub(crate) fn forget_worktree_group(
     db: &thegn_core::db::Db,
     session_id: &str,
@@ -2432,6 +2441,10 @@ pub(crate) fn forget_worktree_group(
     cleanup_runtime: bool,
     cfg: Option<&thegn_core::config::Config>,
 ) {
+    if group.kind == crate::session::GroupKind::Terminal {
+        forget_terminal_group(&group.name);
+        return;
+    }
     let close_snapshot = (cleanup_runtime && !group.path.is_empty())
         .then(|| crate::close_teardown::capture(db, &group.path));
     if !group.path.is_empty() {
