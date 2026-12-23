@@ -1226,6 +1226,17 @@ and preserve its exit status.
 - **THEN** git and its hooks receive the stable environment and the command's
   exit status is returned unchanged
 
+#### Scenario: Unix no-shell program lookup
+
+- **WHEN** `thegn instance exec` runs a bare program name on Unix
+- **THEN** it searches the child's `PATH` in order, treating an empty program as
+  not found and skipping entries that are missing or not directories
+- **AND** an explicitly empty `PATH` or empty element names the current
+  directory, while a `PATH` absent from the effective environment searches
+  `/bin:/usr/bin`
+- **AND** a program containing `/` is executed as named and reports its own
+  error, including `ENOTDIR`
+
 #### Scenario: Unknown or uninstalled instance
 
 - **WHEN** an unknown instance is selected or its binary is unavailable
