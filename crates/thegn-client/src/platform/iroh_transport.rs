@@ -10,9 +10,9 @@
 //! request framing and the WebSocket wrapper are `native.rs`'s own.
 //!
 //! The connection is dialled lazily on first use and dialled again when the
-//! host closed it (the host expires a connection with no open stream) or when
-//! a request on it failed underneath, so a restarted host is reached on the
-//! next call. Address lookup is never enabled: the endpoint id and its direct
+//! host closed it (the host expires a connection with no open stream), when a
+//! request on it failed underneath, or after the machine resumed from suspend,
+//! so a restarted host is reached on the next call. Address lookup is never enabled: the endpoint id and its direct
 //! addresses (and, when allowed, the relay URL) come from the caller, normally
 //! from a pairing invitation. Every request carries the bearer token: the host
 //! never treats an Iroh peer as implicit admin.
@@ -21,10 +21,11 @@
 //! when the futures are polled.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use iroh::TransportAddr;
 use iroh::endpoint::Connection;
+use thegn_proto::stream_class::{StreamClass, woke_between};
 
 use super::check_bearer_token;
 use super::native::{
@@ -72,6 +73,29 @@ pub struct IrohTransport {
 struct Session {
     endpoint: Option<iroh::Endpoint>,
     connection: Option<Connection>,
+    last_use: Option<ClockMark>,
+}
+
+/// The two clocks at the last use of the connection.
+#[derive(Debug, Clone, Copy)]
+struct ClockMark {
+    monotonic: Instant,
+    wall: SystemTime,
+}
+
+/// Record a use in `last_use` and report whether the machine slept since the
+/// previous one.
+fn note_use(last_use: &mut Option<ClockMark>) -> bool {
+    let now = ClockMark {
+        monotonic: Instant::now(),
+        wall: SystemTime::now(),
+    };
+    last_use.replace(now).is_some_and(|previous| {
+        // A wall clock that went backwards is a clock step, not a wake.
+        now.wall
+            .duration_since(previous.wall)
+            .is_ok_and(|wall| woke_between(now.monotonic - previous.monotonic, wall))
+    })
 }
 
 impl std::fmt::Debug for IrohTransport {
@@ -162,10 +186,17 @@ impl IrohTransport {
             .map_err(|e| ClientError::Connect(format!("bind Iroh client endpoint: {e}")))
     }
 
-    /// The live connection, dialling one when there is none or the host
-    /// closed the last one.
+    /// The live connection, dialling one when there is none, the host closed
+    /// the last one, or the machine slept since its last use.
     async fn connection(&self) -> Result<Connection, ClientError> {
         let mut session = self.session.lock().await;
+        // Under the session lock, so a concurrent open cannot pick up the
+        // stale connection.
+        if note_use(&mut session.last_use)
+            && let Some(stale) = session.connection.take()
+        {
+            stale.close(0u32.into(), b"client resumed from suspend");
+        }
         if let Some(live) = session
             .connection
             .as_ref()
@@ -250,7 +281,9 @@ impl IrohTransport {
         req: HttpRequest,
         used_connection: &mut Option<Connection>,
     ) -> Result<HttpResponse, ClientError> {
-        let (io, connection) = self.open_stream(10, used_connection).await?;
+        let (io, connection) = self
+            .open_stream(StreamClass::Unary.priority(), used_connection)
+            .await?;
         let result = exchange_over(io, &req, IROH_HOST, Some(&self.token), self.max_response).await;
         if matches!(result, Err(ClientError::Transport(_))) {
             self.forget(&connection);
@@ -260,7 +293,7 @@ impl IrohTransport {
 
     async fn open_ws(&self, path: String) -> Result<Box<dyn WsConnection>, ClientError> {
         let req = ws_request(IROH_HOST, &path, Some(&self.token))?;
-        let priority = websocket_priority(&path);
+        let priority = StreamClass::for_websocket_path(&path).priority();
         let mut used_connection = None;
         let handshake = async {
             let (io, connection) = self.open_stream(priority, &mut used_connection).await?;
@@ -376,16 +409,6 @@ fn check_address(addr: &iroh::EndpointAddr, relay: IrohRelay) -> Result<(), Clie
     Ok(())
 }
 
-fn websocket_priority(path: &str) -> i32 {
-    if path.starts_with("/v1/views") {
-        10
-    } else if path.starts_with("/v1/events") {
-        0
-    } else {
-        -10
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,11 +512,23 @@ mod tests {
     }
 
     #[test]
-    fn websocket_paths_select_the_c3_priority_classes() {
-        assert_eq!(websocket_priority("/v1/views"), 10);
-        assert_eq!(websocket_priority("/v1/views?topics=workspaces"), 10);
-        assert_eq!(websocket_priority("/v1/events"), 0);
-        assert_eq!(websocket_priority("/v1/attach/pane-1"), -10);
+    fn stream_priorities_rank_attach_over_unary_over_events() {
+        let priority = |path| StreamClass::for_websocket_path(path).priority();
+        let unary = StreamClass::Unary.priority();
+        // The path the client really attaches on, not a hand-written one.
+        let attach = crate::stream::StreamTarget::Attach {
+            session: "pane-1".into(),
+            client_id: "gui".into(),
+            kind: crate::AttachKind::Interactive,
+            rows: 24,
+            cols: 80,
+        }
+        .path(true);
+        assert!(priority(&attach) > unary, "{attach}");
+        assert!(unary > priority("/v1/events"));
+        assert!(unary > priority("/v1/events?caps=x"));
+        assert_eq!(priority("/v1/views"), unary);
+        assert_eq!(priority("/v1/views?caps=x"), unary);
     }
 
     /// A host that answers every stream with `200 {}` and records each QUIC
@@ -588,6 +623,40 @@ mod tests {
         first.close(0u32.into(), b"idle control connection");
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(t.request(get()).await.unwrap().status, 200);
+        assert_eq!(t.request(get()).await.unwrap().status, 200);
+        assert_eq!(host.connections.lock().unwrap().len(), 2);
+
+        drop(t);
+        host.task.abort();
+        host.endpoint.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_resume_from_suspend_dials_a_fresh_connection() {
+        let host = host().await;
+        let addr = thegn_svc::control::iroh::direct_address(&host.endpoint).unwrap();
+        let t = IrohTransport::new(addr, "tgc1_secret", IrohRelay::Disabled, key()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(t.request(get()).await.unwrap().status, 200);
+        }
+        assert_eq!(host.connections.lock().unwrap().len(), 1);
+
+        // Move the recorded wall clock back, as if the machine had slept.
+        let stale = {
+            let mut session = t.session.lock().await;
+            session.last_use.as_mut().unwrap().wall -= Duration::from_secs(60);
+            session.connection.clone().unwrap()
+        };
+        assert!(stale.close_reason().is_none());
+        assert_eq!(t.request(get()).await.unwrap().status, 200);
+        assert_eq!(
+            host.connections.lock().unwrap().len(),
+            2,
+            "a resume must not reuse the connection from before the suspend"
+        );
+        assert!(stale.close_reason().is_some());
+
+        // The wake is consumed: the fresh connection is shared again.
         assert_eq!(t.request(get()).await.unwrap().status, 200);
         assert_eq!(host.connections.lock().unwrap().len(), 2);
 

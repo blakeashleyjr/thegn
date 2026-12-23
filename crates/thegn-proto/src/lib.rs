@@ -15,6 +15,7 @@ pub mod control;
 pub mod control_dto;
 pub mod control_error;
 pub mod control_wire;
+pub mod stream_class;
 pub mod term_snapshot;
 pub mod termcaps;
 pub mod terminal_text;
