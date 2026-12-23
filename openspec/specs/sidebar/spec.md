@@ -982,6 +982,17 @@ than blind-cycling.
   presses `n`
 - **THEN** the new-worktree wizard opens rooted at that workspace's repo
 
+#### Scenario: Plain-directory projects refuse repo creation and queue actions
+
+- **WHEN** the cursor is on a `dir` (plain-directory) project, including a
+  directory nested inside a Git checkout, and the user presses `n` or `b`, or
+  picks "New worktree" or "Branch from this…" from a row menu
+- **THEN** no wizard opens and the status says the project is a plain
+  directory, not a Git repository
+- **AND** the project menu omits "Open merge queue" and the project-wide queue
+  controls, and stale menu entries refuse dispatch without reaching the
+  enclosing repository
+
 #### Scenario: Creation retains its folder context
 
 - **WHEN** the user starts a worktree from a folder row or a worktree filed in
