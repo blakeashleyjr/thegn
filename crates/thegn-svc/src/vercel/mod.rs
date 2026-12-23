@@ -1470,7 +1470,9 @@ impl VercelProvider {
                 {
                     Ok(Some(view)) => view,
                     Ok(None) => {
-                        return Err(error.context("vercel: a sandbox with this name already exists"));
+                        return Err(
+                            error.context("vercel: a sandbox with this name already exists")
+                        );
                     }
                     Err(adopt_error) => {
                         return Err(adopt_error.context(
