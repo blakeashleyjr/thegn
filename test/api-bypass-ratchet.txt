@@ -129,7 +129,6 @@ crates/thegn-host/src/cmd/land.rs
 crates/thegn-host/src/cmd/lead.rs
 crates/thegn-host/src/cmd/list.rs
 crates/thegn-host/src/cmd/map.rs
-crates/thegn-host/src/cmd/mcp.rs
 crates/thegn-host/src/cmd/mcp_proxy_cmd.rs
 crates/thegn-host/src/cmd/merge.rs
 crates/thegn-host/src/cmd/notify.rs

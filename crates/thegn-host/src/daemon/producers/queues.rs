@@ -215,7 +215,7 @@ pub(crate) fn run_pass(
     worktrees: &std::collections::HashMap<&str, &str>,
 ) {
     drive_blocking(cfg, root, DriveMode::Daemon, |msg| match msg {
-        PrqMsg::Failed(reason) => tracing::warn!(
+        PrqMsg::Failed(reason) | PrqMsg::ConfigRefused(reason) => tracing::warn!(
             target: "thegn::producers",
             repo = %root.display(),
             %reason,

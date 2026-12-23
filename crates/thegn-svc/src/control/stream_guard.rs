@@ -248,7 +248,7 @@ impl PairingWatch {
 pub const MAX_ATTACH_STREAMS_PER_PAIRING: usize = 16;
 /// Live attach streams all remote pairings together may hold.
 pub const MAX_REMOTE_ATTACH_STREAMS: usize = 256;
-/// Events, views, SSE and gRPC events held by one remote pairing.
+/// Events, views and SSE feeds held by one remote pairing.
 pub const MAX_FEED_STREAMS_PER_PAIRING: usize = 4;
 /// Feed streams across all remote pairings.
 pub const MAX_REMOTE_FEED_STREAMS: usize = 128;

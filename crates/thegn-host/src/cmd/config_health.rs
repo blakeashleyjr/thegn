@@ -109,6 +109,12 @@ pub(crate) fn collect(main_path: &Path, repo_context: Option<&Path>) -> ConfigHe
             for warning in crate::agent_run::headless_settings_warnings(&effective_config) {
                 add_warning(&mut health, main_path, warning);
             }
+            // THE-4024: the soft warnings startup prints once per file change
+            // (and the TUI toasts once) stay listed here until fixed.
+            for (table, warning) in soft_post_load_warnings(&effective_config, repo_context) {
+                let source = warning_source(&health, main_path, table);
+                add_warning(&mut health, &source, warning);
+            }
         }
         Err(detail) if health.problems() == 0 => add_problem(
             &mut health,
@@ -128,6 +134,97 @@ pub(crate) fn collect(main_path: &Path, repo_context: Option<&Path>) -> ConfigHe
     }
 
     health
+}
+
+/// The post-load warnings startup emits outside `Config::load` (presets,
+/// pipeline edges) and the trusted `[project.*]` overlay refusal for the
+/// repositories startup has refused. CLI verbs no longer print the first two
+/// on every invocation, so validation is where they stay visible until fixed
+/// (THE-4024). Each item is `(table, warning)`: the top-level config table
+/// that raised it, so the caller can name the file that supplies it.
+///
+/// Refused overlays are discovered for the repository at `repo_context` (or
+/// the current directory) and for every checkout the queues recorded in the
+/// inbox, so they are found from outside the affected checkout too.
+fn soft_post_load_warnings(
+    cfg: &thegn_core::config::Config,
+    repo_context: Option<&Path>,
+) -> Vec<(&'static str, String)> {
+    let mut out: Vec<(&'static str, String)> = thegn_core::config_presets::preset_warnings(cfg)
+        .into_iter()
+        .map(|warning| ("presets", warning))
+        .collect();
+    out.extend(
+        thegn_core::config_pipeline::pipeline_warnings(cfg)
+            .into_iter()
+            .map(|warning| ("pipeline", warning)),
+    );
+    let mut roots: Vec<PathBuf> = repo_context
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .and_then(|path| thegn_core::repo::main_worktree(&path))
+        .into_iter()
+        .collect();
+    // Only `[project.*]` bindings can be refused, so a config without any
+    // never needs the database lookup.
+    if !cfg.workspace.is_empty() {
+        for root in recorded_overlay_roots() {
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+    }
+    for root in roots {
+        if let Some(refusal) = cfg.workspace_overlay_refusal(&root) {
+            out.push((
+                "project",
+                crate::handlers::merge_queue::config_notice_text(&format!(
+                    "{}: {refusal}",
+                    root.display()
+                )),
+            ));
+        }
+    }
+    out
+}
+
+/// Checkouts whose refused overlay the queues filed in the inbox. They are
+/// candidates only: the caller re-evaluates each against the live config.
+fn recorded_overlay_roots() -> Vec<PathBuf> {
+    use thegn_core::store::NotificationStore as _;
+    let Ok(db) = thegn_core::db::Db::open() else {
+        return Vec::new();
+    };
+    let Ok(rows) = db.get_unread_notifications() else {
+        return Vec::new();
+    };
+    rows.into_iter()
+        .filter_map(|row| {
+            row.source_ref
+                .strip_prefix("config-overlay:")
+                .map(PathBuf::from)
+        })
+        .collect()
+}
+
+/// The file that supplies `table` for a soft warning: the active profile when
+/// it defines the table, otherwise the main config.
+fn warning_source(health: &ConfigHealth, main_path: &Path, table: &str) -> PathBuf {
+    let Some(profile) = &health.profile_path else {
+        return main_path.to_path_buf();
+    };
+    let defines = crate::platform::config_file_capture::startup_reader()
+        .read_bounded(profile, thegn_core::config_budget::MAX_SOURCE_BYTES)
+        .ok()
+        .flatten()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|body| toml::from_str::<toml::Value>(&body).ok())
+        .is_some_and(|value| value.get(table).is_some());
+    if defines {
+        profile.clone()
+    } else {
+        main_path.to_path_buf()
+    }
 }
 
 fn validate_toml_file(health: &mut ConfigHealth, layer: Layer, path: &Path) {
@@ -187,6 +284,12 @@ fn validate_toml_file(health: &mut ConfigHealth, layer: Layer, path: &Path) {
                 add_problem(health, layer, path, diagnostic.message);
             }
         }
+    }
+
+    // Retired sections are tolerated by the loader, which says so once per
+    // process; validation lists them for every file that still carries one.
+    for warning in thegn_core::config_validate::retired_section_warnings(&body) {
+        add_warning(health, path, warning);
     }
 
     // Plaintext secrets remain advisory: validation reports them without
@@ -632,6 +735,64 @@ mod tests {
         // The environment layer's own refusal is covered without mutating
         // this process (`just coverage` runs every test in ONE process) by
         // `config_admission::tests::rejection_detail_names_source_and_key…`.
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture invokes git off the event loop")]
+    fn doctor_lists_pipeline_warnings_and_the_unbound_overlay_with_its_fix() {
+        use thegn_core::config_pipeline::PipelineStage;
+        let state = crate::testenv::IsolatedState::new();
+        let repo = state.root().join("thegn");
+        std::fs::create_dir_all(&repo).unwrap();
+        let ok = thegn_core::util::git_cmd(&repo)
+            .args(["init", "-q"])
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !ok {
+            return; // no git on this host
+        }
+        let repo = repo.canonicalize().unwrap();
+        // The owner's case: a `[project.thegn]` block with no `repo_path`.
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.workspace.insert("thegn".into(), Default::default());
+        let stage = |name: &str, next: Option<&str>| PipelineStage {
+            name: name.into(),
+            next: next.map(str::to_string),
+            ..Default::default()
+        };
+        cfg.pipeline.stages = vec![
+            stage("architect", Some("code")),
+            stage("code", None),
+            stage("orphan", None),
+        ];
+        let warnings = soft_post_load_warnings(&cfg, Some(&repo));
+        assert!(
+            warnings
+                .iter()
+                .any(|(table, w)| *table == "pipeline" && w.contains("orphan")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|(table, w)| *table == "project"
+                && w.contains("basename keys do not identify")
+                && w.contains("thegn config doctor")),
+            "{warnings:?}"
+        );
+        // Not in the affected checkout: no repository, no refusal, no crash.
+        let empty = tempfile::tempdir().unwrap();
+        let none =
+            soft_post_load_warnings(&thegn_core::config::Config::default(), Some(empty.path()));
+        assert!(none.is_empty(), "{none:?}");
+    }
+
+    #[test]
+    fn retired_sections_are_listed_per_source_every_time() {
+        let body = "[observe]\nenabled = true\n";
+        for _ in 0..3 {
+            let warnings = thegn_core::config_validate::retired_section_warnings(body);
+            assert_eq!(warnings, ["[observe] is no longer supported and is ignored"]);
+        }
+        assert!(thegn_core::config_validate::retired_section_warnings("[ui]\n").is_empty());
     }
 
     #[test]

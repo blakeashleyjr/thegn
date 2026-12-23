@@ -977,11 +977,13 @@ pending status with an error.
 
 ### Requirement: Doctor previews and removes stale worktree registry rows
 
-`thegn doctor` SHALL preview local worktree registry rows whose repository is
-not registered as a workspace in this instance and whose checkout is not under
-this instance's managed worktree directory, or whose checkout
-path is missing or is not a directory and whose repository's successful
-`git worktree list` omits it.
+`thegn doctor` SHALL preview local worktree registry rows only when the
+checkout path is missing or is not a directory and one of the following holds:
+the row has no recorded repository path; the repository's successful
+`git worktree list` omits it; or the repository is not registered as a
+workspace and its path is confirmed missing.
+Remote classification SHALL use the user's effective configuration, including
+the repository's ambient environment.
 `thegn doctor --fix` SHALL remove only the unchanged rows from that preview,
 under the shared database maintenance lock, and SHALL report the rows actually
 removed. Remote rows, unreadable paths, failed Git probes, and missing paths
@@ -991,8 +993,8 @@ is confirmed missing.
 
 #### Scenario: Doctor previews stale rows without writing
 
-- **WHEN** `thegn doctor` finds a row whose owning repo is not a workspace in
-  this instance or whose local checkout is missing and no longer Git-listed
+- **WHEN** `thegn doctor` finds a row whose local checkout is missing and no
+  longer Git-listed
 - **THEN** the text and JSON reports identify it as a stale-row candidate
   without changing the registry
 
@@ -1041,6 +1043,8 @@ row. It SHALL ignore untracked `.thegn/` files only when
 `--ignore-thegn-metadata` is supplied; tracked metadata changes SHALL remain
 dirty. Before removing such metadata, apply mode SHALL verify its path remains
 inside the worktree and SHALL invoke Git worktree removal without force.
+It SHALL keep a worktree held by an active dispatch or agent session and report
+the reason as `in-flight`.
 `--merged-into A,B` SHALL compare exact candidate tips with the resolved base
 tips and treat a branch as merged when its tip is an ancestor of either selected
 base. Apply mode SHALL re-resolve selected bases and recheck checkout identity,

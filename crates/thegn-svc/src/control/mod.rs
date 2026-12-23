@@ -2,8 +2,8 @@
 //! transport adapts.
 //!
 //! [`ControlApi`] is implemented once (by the daemon's session table, host
-//! side) and adapted thinly: the axum HTTP+WS surface ([`http`]), the tonic
-//! gRPC surface (feature `control-grpc`), and the CLI's [`client`]. Auth is
+//! side) and adapted thinly: the axum HTTP+WS surface ([`http`]) and the
+//! CLI's [`client`]. Auth is
 //! NOT this trait's job — adapters resolve the caller's [`auth::AuthCtx`]
 //! ([`auth`]) and check [`thegn_core::control::required_scope`] *before*
 //! calling in, so a rejected request performs no action.
@@ -58,6 +58,7 @@ mod iroh_session;
 #[cfg(test)]
 mod locality_ratchet_tests;
 pub mod open_fields;
+mod promotion;
 pub mod route_docs;
 pub mod route_types;
 pub mod routes;
