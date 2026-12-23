@@ -774,8 +774,15 @@ mod tests {
         );
         for var in thegn_core::util::GIT_ENV_VARS {
             assert!(
-                envs.iter().any(|(k, v)| *k == var && v.is_none()),
+                !envs.iter().any(|(k, v)| *k == var && v.is_some()),
                 "{var} removed"
+            );
+        }
+        // Cleared to the pane allowlist: no daemon-held secret rides along.
+        for secret in ["GH_TOKEN", "GITHUB_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"] {
+            assert!(
+                !envs.iter().any(|(k, v)| *k == secret && v.is_some()),
+                "{secret} must not reach the Lead"
             );
         }
         let empty = crate::agent::LaunchSpec {

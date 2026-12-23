@@ -590,6 +590,7 @@ fn launch_spec_with(
             ];
             for key in UNSET_ENV
                 .iter()
+                .chain(thegn_core::config_sandbox::GIT_TOKEN_ENV)
                 .map(|key| (*key).to_owned())
                 .chain(plan.unset_env.iter().cloned())
             {

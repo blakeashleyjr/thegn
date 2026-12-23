@@ -432,6 +432,9 @@ pub const HOST_SOCKETS: &[&str] = &[
 /// ssh agent (the Lead never pushes), and the display (X11 and Wayland: an
 /// input-injecting client is host command authority; in the isolated network
 /// the X11 abstract socket is unreachable anyway, and `/tmp` is private).
+/// `bwrap_argv` also unsets every forge token name in
+/// `config_sandbox::GIT_TOKEN_ENV`: the Lead's forge writes go through
+/// `approvals_request`, never a token, even if `host_env_allow` re-admits one.
 pub const UNSET_ENV: &[&str] = &[
     "THEGN_CONTROL_SOCKET",
     "DBUS_SESSION_BUS_ADDRESS",
@@ -821,7 +824,7 @@ pub fn bwrap_argv(plan: &LeadMountPlan, inner: &[String]) -> Result<Vec<String>,
     for w in &plan.writable {
         v.extend(["--bind".into(), s(w), s(w)]);
     }
-    for k in UNSET_ENV {
+    for k in UNSET_ENV.iter().chain(crate::config_sandbox::GIT_TOKEN_ENV) {
         v.extend(["--unsetenv".into(), (*k).to_string()]);
     }
     for k in &plan.unset_env {
@@ -1212,6 +1215,14 @@ mod tests {
     fn bwrap_argv_unsets_every_listed_var() {
         let v = bwrap_argv(&LeadMountPlan::default(), &[]).unwrap();
         for k in UNSET_ENV {
+            pos(&v, &["--unsetenv", k]);
+        }
+    }
+
+    #[test]
+    fn bwrap_argv_unsets_every_forge_token() {
+        let v = bwrap_argv(&LeadMountPlan::default(), &[]).unwrap();
+        for k in crate::config_sandbox::GIT_TOKEN_ENV {
             pos(&v, &["--unsetenv", k]);
         }
     }
