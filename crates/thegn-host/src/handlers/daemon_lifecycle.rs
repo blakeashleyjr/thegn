@@ -692,7 +692,7 @@ mod tests {
     /// `kill_sessions` is best-effort: against an unreachable daemon every
     /// kill fails and the landed count is 0 (no error, no panic). The
     /// kill→SessionExit happy path over the real router is already pinned by
-    /// `daemon::service::tests::ws_warm_attach_pipeline_over_a_real_socket`.
+    /// `daemon::service::tests::sessions::ws_warm_attach_pipeline_over_a_real_socket`.
     #[tokio::test]
     async fn kill_sessions_is_best_effort_against_an_unreachable_daemon() {
         use thegn_svc::control::client::{ControlAddr, ControlClient};

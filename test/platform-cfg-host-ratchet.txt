@@ -64,6 +64,10 @@ daemon/seatbelt_log.rs
 # owner-permission bits to verify session, fork-handoff and shutdown lifecycles.
 # The production paths are platform-free; moving the tests behind a platform
 # helper would stop them from asserting the actual daemon seam.
+daemon/service_tests/events_tests.rs
+daemon/service_tests/fork_tests.rs
+daemon/service_tests/lifecycle_tests.rs
+daemon/service_tests/sessions_tests.rs
 daemon/service_tests/tests.rs
 # TEST-ONLY cfg, not per-OS production code: `collect_command` (the metrics
 # command collector, daemon/view_metrics.rs; it moved from metrics.rs when the
