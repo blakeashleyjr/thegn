@@ -2694,6 +2694,13 @@
       "changes": [
         "harden-remote-sprites-journey"
       ]
+    },
+    {
+      "issue": "THE-3730",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "the-3730-mac-host-recipe"
+      ]
     }
   ]
 }
