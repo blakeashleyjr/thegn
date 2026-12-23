@@ -327,7 +327,7 @@ impl SshPlacement {
 
     /// The multiplexed ssh argv prefix (without host). `batch` selects the
     /// control plane (BatchMode) vs the interactive pane — see [`ssh_base_with`].
-    /// Extra knobs are appended only when set, so a plain target is unchanged.
+    /// Extra knobs are appended only when set.
     pub fn ssh_base(&self, batch: bool) -> Vec<String> {
         let mux = control_mux(&self.mux_key());
         self.ssh_base_mux(batch, self.forward_agent, &mux)
@@ -2191,6 +2191,34 @@ mod tests {
             extra_args: s.extra_args.clone(),
         };
         assert_eq!(s.mux_key(), target.mux_key());
+    }
+
+    #[test]
+    fn a_user_control_socket_is_left_to_the_user() {
+        use crate::remote::{SshTarget, control_path};
+        for words in [&["-S", "/me/sock"][..], &["-qS/me/sock"]] {
+            let extra: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+            let mut placement = SshPlacement::plain("u@h".into(), 22, false, TransportKind::Ssh);
+            placement.extra_args = extra.clone();
+            let target = SshTarget {
+                extra_args: extra,
+                ..SshTarget::plain("u@h".into(), 22, false)
+            };
+            assert_eq!(control_path(&placement.mux_key()), None);
+            assert_eq!(control_path(&target.mux_key()), None);
+            // Win32-OpenSSH has no sharing to manage either way.
+            if crate::sandbox_backend::host_os() == crate::sandbox_backend::HostOs::Windows {
+                continue;
+            }
+            for argv in [placement.ssh_base(true), target.ssh_base(true)] {
+                assert!(
+                    !argv
+                        .iter()
+                        .any(|a| a.starts_with("ControlMaster=") || a.starts_with("ControlPath=")),
+                    "{argv:?}"
+                );
+            }
+        }
     }
 
     #[test]

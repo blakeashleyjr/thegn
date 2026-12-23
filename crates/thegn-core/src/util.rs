@@ -355,6 +355,22 @@ pub fn file_identity(path: &std::path::Path) -> Option<String> {
     }
 }
 
+/// `(device, inode)` of the entry at `path` itself: unlike [`file_identity`],
+/// a symlink is not followed. `None` when nothing is there. Where std exposes no
+/// inode (non-Unix) this reports presence only.
+pub fn link_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::symlink_metadata(path).ok().map(|_| (0, 0))
+    }
+}
+
 /// Volume serial number plus full file ID of `path` (file or directory).
 #[cfg(windows)]
 fn windows_file_identity(path: &std::path::Path) -> Option<String> {

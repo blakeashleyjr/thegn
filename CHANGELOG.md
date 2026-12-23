@@ -7,10 +7,6 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
-### Fixed
-
-- SSH connection sharing is keyed by the full target (host, port, ssh config, identity, jump host, extra args), so master cleanup finds lima-style rewritten hosts and never closes another environment's master.
-
 ## [0.1.0-alpha.183] — 2026-12-19
 
 ### Fixed

@@ -164,6 +164,10 @@ pub enum MuxOffReason {
     NoHost,
     /// A jump route: thegn does not share masters through a bastion.
     JumpHost,
+    /// The extra args name their own control socket (`-S`): that socket and
+    /// its master belong to the user, so thegn passes no multiplexing options
+    /// and hygiene never touches it.
+    UserSocket,
 }
 
 impl MuxOffReason {
@@ -175,6 +179,7 @@ impl MuxOffReason {
             MuxOffReason::UnsafePath => "control socket path has characters ssh cannot take",
             MuxOffReason::NoHost => "no host",
             MuxOffReason::JumpHost => "explicit jump host",
+            MuxOffReason::UserSocket => "extra args set their own control socket (-S)",
         }
     }
 }
@@ -215,10 +220,40 @@ fn control_socket_name(key: &MuxKey<'_>) -> String {
     format!("ssh-{}", &hex[..16])
 }
 
+/// Whether extra ssh args name their own control socket with `-S`, which ssh
+/// applies over any `-o ControlPath`. An `-o ControlPath=` in the extra args
+/// does not count: ssh keeps the first value, which is thegn's.
+fn names_control_socket(args: &[String]) -> bool {
+    // ssh flags that consume a value: the rest of the word, or the next word.
+    const TAKES_VALUE: &str = "BbcDEeFIiJLlmOoPpQRWw";
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        let Some(flags) = arg.strip_prefix('-') else {
+            continue;
+        };
+        let mut flags = flags.chars();
+        while let Some(flag) = flags.next() {
+            if flag == 'S' {
+                return true;
+            }
+            if TAKES_VALUE.contains(flag) {
+                if flags.as_str().is_empty() {
+                    args.next();
+                }
+                break;
+            }
+        }
+    }
+    false
+}
+
 /// The multiplexing decision for `key` on `os`, with sockets under `run_dir`.
-/// Pure. Off on Windows, through a jump host, under a run dir ssh would
-/// mangle, and when the socket path is over [`SUN_PATH_BUDGET`] bytes (warned
-/// once per process).
+/// Pure. Off on Windows, when the extra args set `-S`, through a jump host,
+/// under a run dir ssh would mangle, and when the socket path is over
+/// [`SUN_PATH_BUDGET`] bytes (warned once per process).
 pub fn control_mux_on(
     os: crate::sandbox_backend::HostOs,
     run_dir: &Path,
@@ -226,6 +261,9 @@ pub fn control_mux_on(
 ) -> ControlMux {
     if os == crate::sandbox_backend::HostOs::Windows {
         return ControlMux::Off(MuxOffReason::WindowsOpenSsh);
+    }
+    if names_control_socket(key.extra_args) {
+        return ControlMux::Off(MuxOffReason::UserSocket);
     }
     if key.jump_host.is_some() {
         return ControlMux::Off(MuxOffReason::JumpHost);
@@ -269,7 +307,8 @@ pub fn control_mux(key: &MuxKey<'_>) -> ControlMux {
     )
 }
 
-/// The ssh options for a multiplexing decision.
+/// The ssh options for a multiplexing decision. None for a user-managed
+/// socket: `ControlMaster=no` would override the user's own later options.
 pub fn mux_args(mux: &ControlMux, persist_secs: u64) -> Vec<String> {
     match mux {
         ControlMux::Auto { path } => vec![
@@ -280,6 +319,7 @@ pub fn mux_args(mux: &ControlMux, persist_secs: u64) -> Vec<String> {
             "-o".into(),
             format!("ControlPersist={persist_secs}"),
         ],
+        ControlMux::Off(MuxOffReason::UserSocket) => Vec::new(),
         ControlMux::Off(_) => vec![
             "-o".into(),
             "ControlMaster=no".into(),
@@ -2431,6 +2471,41 @@ mod tests {
             control_mux_on(HostOs::Linux, &short_run(), &jump),
             ControlMux::Off(MuxOffReason::JumpHost)
         );
+    }
+
+    #[test]
+    fn explicit_control_socket_flag_is_user_managed() {
+        let args = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        for words in [
+            &["-S", "/s"][..],
+            &["-S/s"],
+            &["-qS", "/s"],
+            &["-i", "/id", "-S", "none"],
+        ] {
+            assert!(names_control_socket(&args(words)), "{words:?}");
+        }
+        // Not the flag: another option's value, or an `-o` that ssh ignores
+        // because thegn's own ControlPath comes first.
+        for words in [
+            &["-i", "-S"][..],
+            &["-oUser=S"],
+            &["-o", "ControlPath=/s"],
+            &["--", "-S"],
+        ] {
+            assert!(!names_control_socket(&args(words)), "{words:?}");
+        }
+        let extra = args(&["-S", "/s"]);
+        let mux = control_mux_on(
+            HostOs::Linux,
+            &short_run(),
+            &MuxKey {
+                jump_host: Some("bastion"),
+                extra_args: &extra,
+                ..key("u@h", 22)
+            },
+        );
+        assert_eq!(mux, ControlMux::Off(MuxOffReason::UserSocket));
+        assert!(mux_args(&mux, 300).is_empty());
     }
 
     #[test]
