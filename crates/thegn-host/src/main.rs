@@ -1250,10 +1250,24 @@ struct CliProfileEnv<'a> {
     cli_profile: Option<&'a str>,
 }
 
+/// The `THEGN_PROFILE` value the pre-reroot config loads see. A blank
+/// `--profile` falls back to the environment, as `profile::resolve_selector`
+/// (and so the reroot itself) does; otherwise the startup secret/MCP config
+/// would load the default profile's overlay while the process runs another.
+fn cli_profile_value(
+    cli_profile: Option<&str>,
+    env: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    cli_profile
+        .filter(|profile| !profile.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(env)
+}
+
 impl thegn_core::config::EnvSource for CliProfileEnv<'_> {
     fn get(&self, key: &str) -> Option<String> {
         if key == "THEGN_PROFILE" {
-            self.cli_profile.map(str::to_owned).or_else(|| {
+            cli_profile_value(self.cli_profile, || {
                 <thegn_core::config::ProcessEnv as thegn_core::config::EnvSource>::get(
                     &thegn_core::config::ProcessEnv,
                     key,
@@ -3389,6 +3403,32 @@ fn relay_mode_allowed_in(channel: thegn_core::channel::Channel) -> bool {
 /// and cap blocking work so occasional bursts cannot create dozens of threads.
 const CLIENT_RUNTIME_WORKER_THREADS: usize = 4;
 const CLIENT_RUNTIME_MAX_BLOCKING_THREADS: usize = 8;
+
+#[cfg(test)]
+mod cli_profile_env_tests {
+    use super::cli_profile_value;
+
+    #[test]
+    fn blank_cli_profile_falls_back_to_the_environment_like_the_reroot() {
+        let env = || Some("work".to_string());
+        assert_eq!(cli_profile_value(Some("  "), env).as_deref(), Some("work"));
+        assert_eq!(cli_profile_value(Some(""), env).as_deref(), Some("work"));
+        // The reroot resolves the same selector for these inputs.
+        assert_eq!(
+            thegn_core::profile::resolve_selector(Some("  "), Some("work"))
+                .unwrap()
+                .name,
+            "work"
+        );
+        assert_eq!(
+            cli_profile_value(Some("cli"), env).as_deref(),
+            Some("cli"),
+            "a nonblank --profile still wins"
+        );
+        assert_eq!(cli_profile_value(None, env).as_deref(), Some("work"));
+        assert_eq!(cli_profile_value(Some(" "), || None), None);
+    }
+}
 
 #[cfg(test)]
 mod runtime_sizing_tests {
