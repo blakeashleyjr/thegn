@@ -1170,6 +1170,10 @@ changelog-lint:
 test-changelog-lint:
     python3 -B test/changelog_lint.py --selftest
 
+# THE-3233: keep the GUI aggregate gate's recipe coverage hermetic.
+test-gui-gates:
+    python3 -B -m unittest discover -s test/gui -p 'test_gui_gates.py'
+
 # Format everything via treefmt (rust, nix, bash, toml, yaml, markdown).
 fmt:
     nix fmt
@@ -1182,7 +1186,7 @@ fmt-check:
 # `cargo test`. This recipe is the single source of truth shared by the CI
 # `test` job and the pre-push hook. Doctests are `test-doc` (CI-only) — see
 # the note there.
-_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub
+_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub
     @echo "test shell checks passed"
 
 test: _test-shell
@@ -2268,3 +2272,24 @@ gui-gpu-test *args:
 # (test/gui/wasm-size-budget.txt).
 gui-check-wasm *args:
     test/gui/check-wasm.sh {{args}}
+
+# Clippy for the whole GUI workspace: every target, every feature, warnings denied.
+gui-clippy *args:
+    cd gui && cargo clippy --workspace --all-targets --all-features {{args}} -- -D warnings
+
+# The GUI's one aggregate gate (gui/ is its own workspace, so it is NOT in `just ci`).
+# Linux only (gui-gpu-test needs lavapipe). Run it on the Linux VM.
+# The wasm size budget joins this gate in G8a; this is the type-check part only.
+gui-ci: gui-clippy gui-test gui-golden gui-gpu-test
+    test/gui/check-wasm.sh --no-build
+    @command -v cargo-deny >/dev/null 2>&1 || { echo "gui-ci: 'cargo-deny' not found — run inside 'nix develop' (or 'direnv allow')"; exit 1; }
+    cd gui && cargo deny check
+    just _gui-check-windows
+
+# Compile the GUI's library and binaries for Windows MSVC. Missing std is a failure.
+_gui-check-windows:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rustlib="$(rustc --print sysroot)/lib/rustlib"
+    [ -d "$rustlib/x86_64-pc-windows-msvc" ] || { echo "_gui-check-windows: no rust-std for x86_64-pc-windows-msvc; use nix develop" >&2; exit 1; }
+    cd gui && cargo check --workspace --target x86_64-pc-windows-msvc

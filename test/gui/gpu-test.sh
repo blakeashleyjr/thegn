@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Run the renderer's GPU tests for real, on lavapipe (Mesa's software Vulkan):
+# Run the renderer's GPU tests for real, on lavapipe (Mesa's software Vulkan),
+# on Linux only (x86_64 or aarch64):
 # no GPU, no sudo, no system change. Run it where the nix dev shell is
 # (`nix develop --command test/gui/gpu-test.sh`, or on the build box:
 # `target/tools/bx run test/gui/gpu-test.sh`).
@@ -21,10 +22,14 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
+[ "$(uname -s)" = Linux ] || {
+  echo "gpu-test: Linux only (lavapipe)" >&2
+  exit 1
+}
 
 mesa="$(nix build --no-link --print-out-paths --inputs-from "$root" nixpkgs#mesa | head -n1)"
 loader="$(nix build --no-link --print-out-paths --inputs-from "$root" nixpkgs#vulkan-loader | head -n1)"
-icd="$mesa/share/vulkan/icd.d/lvp_icd.x86_64.json"
+icd="$mesa/share/vulkan/icd.d/lvp_icd.$(uname -m).json"
 [ -f "$icd" ] || {
   echo "no lavapipe ICD at $icd" >&2
   exit 1

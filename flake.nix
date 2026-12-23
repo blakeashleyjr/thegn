@@ -262,13 +262,15 @@
         # crates are C-dep-free leaves, so `cargo check --target` typechecks the
         # per-OS code (sysinfo/battery; MPRIS/SMTC/mpv/AppleScript players) on
         # this Linux box without a cross C toolchain (check never links). The
-        # `windows` crate cross-checks fine on -gnu — no -msvc target needed.
+        # `windows` crate cross-checks fine on -gnu. MSVC rust-std is also for
+        # `just gui-ci`'s compile-only Windows check.
         # This is the cross-platform regression gate.
         # wasm32 is for `just check-wasm`: the crates shared with the graphical
         # client (thegn-proto, …) must typecheck for a browser.
         targets = [
           "aarch64-apple-darwin"
           "x86_64-pc-windows-gnu"
+          "x86_64-pc-windows-msvc"
           "wasm32-unknown-unknown"
         ];
       };

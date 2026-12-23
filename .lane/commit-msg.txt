@@ -1,8 +1,7 @@
-test(core): make the attention batch tests detect per-row commits
+feat(gui): add aggregate GUI CI gate
 
-Seed live session hands for every worktree and assert only the targeted ones
-are cleared. Install a commit hook and assert one commit per batch. The
-notification batch test now dismisses two of three rows and checks the
-remaining unread id.
+Add all-target GUI clippy and an aggregate gate for tests, goldens, GPU pixels,
+wasm type-checking, dependency policy, and a Windows MSVC compile check. Select
+lavapipe by host architecture so the GPU gate works on the arm64 Linux VM.
 
-Refs: THE-3816
+Refs: THE-3233
