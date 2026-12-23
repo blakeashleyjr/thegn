@@ -1135,6 +1135,11 @@ impl Machine0Provider {
         if flake.is_empty() {
             return Ok(None);
         }
+        if attribute_is_empty(flake) {
+            return Err(anyhow!(
+                "machine0: provision_flake has an empty output attribute"
+            ));
+        }
         let (loc, attr) = match flake.split_once('#') {
             Some((loc, attr)) => (loc, Some(attr.to_string())),
             None => (flake, None),
@@ -1255,13 +1260,18 @@ impl Machine0Provider {
     /// Suspend the VM (scale-to-zero park). Concrete — called by the warm-pool
     /// park path, not enum-dispatched.
     pub async fn suspend(&self, name: &str) -> Result<()> {
-        let Some(vm) = self.vm_by_name(name).await? else {
+        let vm = self.vm_by_name(name).await?;
+        // A suspended/absent VM must not leave a stale cached endpoint behind
+        // for resolve_endpoint to hand to a new pane. Invalidate after the
+        // lookup so a resolve that ran concurrently during it cannot leave its
+        // freshly cached endpoint behind.
+        *self.endpoint.lock().unwrap() = None;
+        let Some(vm) = vm else {
             return Ok(());
         };
         if vm.id.is_empty() || !status_running(&vm.status) {
             return Ok(()); // already parked / transitioning
         }
-        *self.endpoint.lock().unwrap() = None;
         self.call(tools::VM_SUSPEND, json!({ "id": vm.id }))
             .await
             .map(|_| ())
@@ -1520,6 +1530,7 @@ impl RemoteProvider for Machine0Provider {
                     record.is_none(),
                     "machine0: vm {id} is absent from inventory but its create outcome remains unresolved; keeping its reservation"
                 );
+                *self.endpoint.lock().unwrap() = None;
                 self.retire_local_state(id, &create_guard).await?;
                 thegn_core::managed_ssh::record_revoked("machine0", &custody_account, id)
                     .context("machine0: retire managed SSH custody")?;
@@ -2155,12 +2166,18 @@ pub fn parse_created_id(v: &Value) -> Option<String> {
         .or_else(|| v.get("image"))
         .or_else(|| v.get("machine"))
         .unwrap_or(v);
-    obj.get("id")
-        .or_else(|| obj.get("sshKeyId"))
-        .or_else(|| obj.get("keyId"))
-        .or_else(|| obj.get("name"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
+    [
+        obj.get("id"),
+        obj.get("sshKeyId"),
+        obj.get("keyId"),
+        obj.get("name"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .map(str::trim)
+    .find(|id| !id.is_empty())
+    .map(str::to_string)
 }
 
 /// The first array under any of `keys` at the top level, or `v` itself if it is
@@ -3112,6 +3129,209 @@ mod tests {
         assert_ne!(digest, flake_generation_digest(&files, Some("other")));
     }
 
+    #[tokio::test]
+    async fn plan_flake_refuses_a_local_ref_with_an_empty_attribute() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("flake.nix"), b"{ }").unwrap();
+        let mut provider = provider_for_scope("https://example-host.test/mcp", "k", "acct");
+        provider.spec.provision_flake = format!("{}#  ", root.path().display());
+
+        let error = provider
+            .plan_flake()
+            .await
+            .err()
+            .expect("a local flake with an empty output attribute must be refused");
+        assert!(
+            error.to_string().contains("empty output attribute"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn suspend_clears_an_endpoint_cached_by_a_concurrent_resolve() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let lookup_started = Arc::new(tokio::sync::Notify::new());
+        let release_lookup = Arc::new(tokio::sync::Notify::new());
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let server_lookup_started = Arc::clone(&lookup_started);
+        let server_release_lookup = Arc::clone(&release_lookup);
+        let server_lookups = Arc::clone(&lookups);
+        let _server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let lookup_started = Arc::clone(&server_lookup_started);
+                let release_lookup = Arc::clone(&server_release_lookup);
+                let lookups = Arc::clone(&server_lookups);
+                tokio::spawn(async move {
+                    let mut bytes = Vec::new();
+                    let mut buffer = [0_u8; 4096];
+                    let body_end = loop {
+                        if let Some(header_start) =
+                            bytes.windows(4).position(|window| window == b"\r\n\r\n")
+                        {
+                            let header_end = header_start + 4;
+                            let headers = String::from_utf8_lossy(&bytes[..header_start]);
+                            let Some(content_length) = headers.lines().find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            }) else {
+                                return;
+                            };
+                            let Some(body_end) = header_end.checked_add(content_length) else {
+                                return;
+                            };
+                            if bytes.len() >= body_end {
+                                break body_end;
+                            }
+                        }
+                        let Ok(count) = stream.read(&mut buffer).await else {
+                            return;
+                        };
+                        if count == 0 {
+                            return;
+                        }
+                        bytes.extend_from_slice(&buffer[..count]);
+                    };
+                    bytes.truncate(body_end);
+                    let request = String::from_utf8_lossy(&bytes).into_owned();
+                    let response = if request.contains("tools/call") {
+                        let id = mcp::tests::request_rpc_id(&request);
+                        if request.contains("vm_get_by_name") {
+                            if lookups.fetch_add(1, Ordering::SeqCst) == 0 {
+                                lookup_started.notify_one();
+                                release_lookup.notified().await;
+                            }
+                            let body = format!(
+                                r#"{{"jsonrpc":"2.0","id":{id},"result":{{"structuredContent":{{"id":"vm-1","name":"dev","status":"RUNNING","address":"192.0.2.20","defaultSSHUsername":"root"}}}}}}"#
+                            );
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else {
+                            let body = format!(
+                                r#"{{"jsonrpc":"2.0","id":{id},"result":{{"structuredContent":{{"ok":true}}}}}}"#
+                            );
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    };
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let provider = Arc::new(
+            provider_for_scope(&format!("http://{address}/mcp"), "k", "acct")
+                .with_readiness_check(|_, _, _| Box::pin(async { Ok::<(), anyhow::Error>(()) })),
+        );
+        let suspend_provider = Arc::clone(&provider);
+        let suspend = tokio::spawn(async move { suspend_provider.suspend("dev").await });
+
+        lookup_started.notified().await;
+        let (ip, user) = provider
+            .resolve_endpoint("dev")
+            .await
+            .expect("resolve succeeds while the suspend lookup is in flight");
+        assert_eq!((ip.as_str(), user.as_str()), ("192.0.2.20", "root"));
+        assert!(
+            provider.endpoint.lock().unwrap().is_some(),
+            "the concurrent resolve cached the endpoint"
+        );
+
+        release_lookup.notify_one();
+        suspend
+            .await
+            .expect("suspend task")
+            .expect("suspend succeeds");
+
+        assert!(
+            provider.endpoint.lock().unwrap().is_none(),
+            "suspend must invalidate an endpoint cached by a concurrent resolve"
+        );
+    }
+
+    #[tokio::test]
+    async fn suspend_of_an_already_parked_vm_clears_the_cached_endpoint() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let (endpoint, _server) = mcp::tests::fault_server(|request| {
+            let id = mcp::tests::request_rpc_id(request);
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"result":{{"structuredContent":{{"id":"vm-1","name":"dev","status":"SUSPENDED"}}}}}}"#
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        })
+        .await;
+        let provider = provider_for_scope(&endpoint, "k", "acct");
+        *provider.endpoint.lock().unwrap() =
+            Some(("192.0.2.10".to_string(), "root".to_string()));
+
+        provider
+            .suspend("dev")
+            .await
+            .expect("suspending an already-parked VM is a no-op");
+
+        assert!(
+            provider.endpoint.lock().unwrap().is_none(),
+            "a parked VM must not leave a stale endpoint cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_of_an_already_absent_vm_clears_the_cached_endpoint() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let (endpoint, _server) = mcp::tests::fault_server(|request| {
+            let id = mcp::tests::request_rpc_id(request);
+            let body = if request.contains("vm_get_by_name") {
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"structuredContent":{{"error":"not_found","message":"VM not found"}}}}}}"#
+                )
+            } else {
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"structuredContent":{{"vms":[]}}}}}}"#
+                )
+            };
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        })
+        .await;
+        let provider = provider_for_scope(&endpoint, "k", "acct");
+        *provider.endpoint.lock().unwrap() =
+            Some(("192.0.2.10".to_string(), "root".to_string()));
+
+        provider
+            .destroy("dev")
+            .await
+            .expect("destroying an already-absent VM succeeds");
+
+        assert!(
+            provider.endpoint.lock().unwrap().is_none(),
+            "an absent VM must not leave a stale endpoint cache"
+        );
+    }
+
     fn sample_sizes() -> Vec<Machine0Size> {
         // Trimmed from a live machine0 `size_list`.
         parse_size_list(&json!([
@@ -3390,6 +3610,20 @@ mod tests {
         assert_eq!(
             parse_vm_list(&json!([{ "name": "", "id": "fallback-id" }])).unwrap(),
             vec!["fallback-id"]
+        );
+    }
+
+    #[test]
+    fn parse_created_id_ignores_empty_ids() {
+        assert_eq!(parse_created_id(&json!({ "id": "" })), None);
+        assert_eq!(parse_created_id(&json!({ "id": "   " })), None);
+        assert_eq!(
+            parse_created_id(&json!({ "sshKey": { "id": "" } })),
+            None
+        );
+        assert_eq!(
+            parse_created_id(&json!({ "id": "", "sshKeyId": "sk-9" })).as_deref(),
+            Some("sk-9")
         );
     }
 

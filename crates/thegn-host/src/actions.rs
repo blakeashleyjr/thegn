@@ -20,7 +20,7 @@ use crate::hydrate::{RefreshKind, active_tab_path};
 use crate::panes::{Panes, tool_drawer_argv};
 use crate::run::SidebarState;
 use crate::session::Session;
-use thegn_core::store::{CacheStore, NotificationStore};
+use thegn_core::store::CacheStore;
 
 fn split_pane_at(tab: &mut crate::session::Tab, pane: u32, new: u32) -> bool {
     let op = crate::session::SessionOp::SplitPane {
@@ -428,6 +428,95 @@ pub(crate) fn open_url_with(url: &str, browser: &str) -> Result<(), OpenError> {
 /// `[forward] browser` applies only to the forward surfaces (`open_url_with`).
 pub(crate) fn open_url_detached(url: &str) -> Result<(), OpenError> {
     open_url_with(url, "")
+}
+
+/// Open `url` on the blocking pool so process creation (one spawn per opener
+/// candidate, each waiting on the child-exec pipe) never runs on the event
+/// loop, then deliver the `open_status` line through the refresh channel as
+/// `RefreshKind::PrActionStatus` and pulse the waker. `browser` is the explicit
+/// opener command (`[forward] browser`), or empty for `$BROWSER`/the OS opener.
+/// `ok` is the status shown once a child has actually been spawned.
+pub(crate) fn spawn_open_url(
+    url: String,
+    browser: String,
+    ok: String,
+    refresh_tx: &UnboundedSender<RefreshKind>,
+    waker: &TerminalWaker,
+) {
+    spawn_open_url_with_note(url, browser, ok, String::new(), refresh_tx, waker);
+}
+
+/// Open `url` on the blocking pool and append `note` to either the success or
+/// failure status delivered to the event loop.
+pub(crate) fn spawn_open_url_with_note(
+    url: String,
+    browser: String,
+    ok: String,
+    note: String,
+    refresh_tx: &UnboundedSender<RefreshKind>,
+    waker: &TerminalWaker,
+) {
+    let waker = waker.clone();
+    spawn_open_url_with(
+        url,
+        (ok, note),
+        refresh_tx.clone(),
+        move |url| open_url_with(url, &browser),
+        move || {
+            // best-effort: waker pulse: the status is already queued and is
+            // applied on the loop's next wake either way.
+            let _ = waker.wake();
+        },
+    );
+}
+
+/// Testable core of `spawn_open_url`: the opener and the wake are seams so a
+/// test can observe where the open runs and what status is delivered.
+fn spawn_open_url_with(
+    url: String,
+    ok_and_note: (String, String),
+    refresh_tx: UnboundedSender<RefreshKind>,
+    open: impl FnOnce(&str) -> Result<(), OpenError> + Send + 'static,
+    wake: impl FnOnce() + Send + 'static,
+) {
+    let (ok, note) = ok_and_note;
+    drop(tokio::task::spawn_blocking(move || {
+        let status = format!("{}{note}", open_status(open(&url), || ok));
+        match refresh_tx.send(RefreshKind::PrActionStatus(status)) {
+            Ok(()) => wake(),
+            Err(error) => {
+                tracing::debug!(target: "thegn::actions", %error, "browser open status consumer is gone");
+            }
+        }
+    }));
+}
+
+/// Open a help URL off-loop, copying it only after the opener reports failure.
+pub(crate) fn spawn_help_url(url: String) {
+    spawn_help_url_with(
+        url,
+        open_url_detached,
+        |url| crate::clipboard::copy(url).map_err(|error| error.to_string()),
+    );
+}
+
+fn spawn_help_url_with(
+    url: String,
+    open: impl FnOnce(&str) -> Result<(), OpenError> + Send + 'static,
+    copy: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
+) {
+    drop(tokio::task::spawn_blocking(move || {
+        if let Err(error) = open(&url) {
+            tracing::debug!(
+                target: "thegn::help",
+                error = error.label(),
+                "opening help URL failed; copying it instead"
+            );
+            if let Err(error) = copy(&url) {
+                tracing::debug!(target: "thegn::clipboard", %error, "clipboard request rejected");
+            }
+        }
+    }));
 }
 
 /// Status line for an open attempt: `ok` on success, the truthful failure
@@ -994,7 +1083,7 @@ fn run_ci_detail_request(request: &CiDetailRequest) {
 /// Run a full-screen PR-view action off the loop, posting an in-progress status
 /// and pulsing a `RefreshKind::Pr` on completion (which re-hydrates the panel
 /// cache and, if the view is open, re-fetches its diff + conversation). Mirrors
-/// `run.rs`'s `spawn_pr_action`; `OpenUrl` is handled inline (no `gh`).
+/// `run.rs`'s `spawn_pr_action`; `OpenUrl` runs on a blocking worker.
 pub(crate) fn run_pr_view_action(
     session: &Session,
     refresh_tx: &UnboundedSender<RefreshKind>,
@@ -1006,7 +1095,13 @@ pub(crate) fn run_pr_view_action(
     use thegn_core::forge::{ForgeError, LineComment, PrRef, RepoRef};
 
     if let A::OpenUrl(url) = &action {
-        model.status = open_status(open_url_detached(url), || "Opened PR in the browser".into());
+        spawn_open_url(
+            url.clone(),
+            String::new(),
+            "Opened PR in the browser".into(),
+            refresh_tx,
+            waker,
+        );
         return;
     }
     let (label, status): (&'static str, &'static str) = match &action {
@@ -2257,9 +2352,13 @@ impl CiActionCtx<'_> {
             // overlay; this context has no repository-prompt wiring.
             DetailAction::ExplainConfig { .. } => {}
             DetailAction::OpenUrl(u) => {
-                self.model.status = open_status(open_url_detached(&u), || {
-                    "Opened CI run in the browser".into()
-                });
+                spawn_open_url(
+                    u,
+                    String::new(),
+                    "Opened CI run in the browser".into(),
+                    self.refresh_tx,
+                    self.waker,
+                );
             }
             // Intercepted by the loop's Act arm, which owns the monitor slot
             // and the saved prefs this needs. Unreachable here.
@@ -2377,9 +2476,8 @@ impl CiActionCtx<'_> {
         let optimistic = ids.clone();
         tokio::task::spawn_blocking(move || {
             if let Ok(db) = thegn_core::db::Db::open() {
-                for id in ids {
-                    let _ = db.mark_notification_read(id); // best-effort: DB is a cache
-                }
+                // best-effort: DB is a cache
+                let _ = db.mark_notifications_read_many(&ids);
             }
             crate::hydrate_feed::commit_notification_write(epoch);
             if tx.send(RefreshKind::Model).is_ok() {
@@ -2427,19 +2525,12 @@ impl CiActionCtx<'_> {
         let waker = self.waker.clone();
         tokio::task::spawn_blocking(move || {
             if let Ok(db) = thegn_core::db::Db::open() {
-                for (path, reason, since, episode) in &targets {
-                    // best-effort: DB is a cache
-                    let _ = db.put_attention_ack(path, reason, *since, *episode);
-                    // The worktree's inbox rows are the same item seen from the
-                    // other side; leaving them unread made a quieted needs-you
-                    // entry reappear under Alerts with the ⚑ count unchanged.
-                    let _ = db.mark_notifications_read_for_worktree(path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-                    // Same item from the other side: a quieted needs-you worktree
-                    // must also lower its live raised hand, or the demand returns
-                    // on the very next hydration.
-                    // best-effort: DB is a cache
-                    let _ = db.clear_session_attention_for_worktree(path);
-                }
+                // One transaction for the whole batch: per target it acks, marks
+                // the worktree's inbox rows read (else a quieted needs-you entry
+                // reappears under Alerts) and lowers its live raised hand (else
+                // the demand returns on the next hydration).
+                // best-effort: DB is a cache
+                let _ = db.ack_attention_many(&targets);
             }
             if tx.send(RefreshKind::Model).is_ok() {
                 let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
@@ -2494,7 +2585,7 @@ impl CiActionCtx<'_> {
         .map(|run| (*run).clone())
         {
             *overlay = Some(crate::detail::overlay_for_run(&run));
-            self.drill_ci_detail(run.clone(), overlay.as_mut());
+            self.drill_ci_detail(run, overlay.as_mut());
         }
     }
 
@@ -2527,9 +2618,13 @@ impl CiActionCtx<'_> {
                 .map(|r| r.url.clone())
                     && !url.is_empty()
                 {
-                    self.model.status = open_status(open_url_detached(&url), || {
-                        "Opened CI run in the browser".into()
-                    });
+                    spawn_open_url(
+                        url,
+                        String::new(),
+                        "Opened CI run in the browser".into(),
+                        self.refresh_tx,
+                        self.waker,
+                    );
                 }
                 true
             }
@@ -2991,6 +3086,137 @@ mod tests {
         }
     }
 
+    /// THE-3819: the browser spawn must not run on the caller (the event loop).
+    /// The opener is held until the test releases it; the call has to return
+    /// first, and the truthful status then arrives through the refresh channel.
+    #[tokio::test]
+    async fn spawn_open_url_runs_off_the_caller_and_delivers_status() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (wake_tx, wake_rx) = tokio::sync::oneshot::channel();
+        let opened = Arc::new(AtomicBool::new(false));
+        let caller = std::thread::current().id();
+        let opened_in = opened.clone();
+        spawn_open_url_with(
+            "https://example.com/pr/1".into(),
+            ("Opened PR in the browser".into(), String::new()),
+            tx.clone(),
+            move |url| {
+                assert_eq!(url, "https://example.com/pr/1");
+                assert_ne!(std::thread::current().id(), caller, "opener ran inline");
+                // Inline, this would hold the caller for the full timeout.
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+                opened_in.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            move || {
+                let _ = wake_tx.send(());
+            },
+        );
+        assert!(
+            !opened.load(Ordering::SeqCst),
+            "spawn_open_url returned only after the opener finished"
+        );
+        release_tx.send(()).unwrap();
+        match tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await {
+            Ok(Some(RefreshKind::PrActionStatus(status))) => {
+                assert_eq!(status, "Opened PR in the browser");
+            }
+            other => panic!("expected a status, got {other:?}"),
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(10), wake_rx)
+            .await
+            .expect("wake callback did not run")
+            .expect("wake acknowledgment sender was dropped");
+
+        // A spawn failure is reported truthfully, never as "Opened".
+        spawn_open_url_with(
+            "https://example.com/".into(),
+            ("Opened".into(), String::new()),
+            tx,
+            |_| Err(OpenError::Spawn),
+            || {},
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await {
+            Ok(Some(RefreshKind::PrActionStatus(status))) => {
+                assert_eq!(status, "Could not open link: could not start a browser");
+            }
+            other => panic!("expected a status, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn help_url_opener_runs_off_loop_and_copies_after_failure() {
+        let caller = std::thread::current().id();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let open_tx = tx.clone();
+        spawn_help_url_with(
+            "https://example.com/help".into(),
+            move |url| {
+                assert_eq!(url, "https://example.com/help");
+                assert_ne!(std::thread::current().id(), caller);
+                open_tx.send("open").unwrap();
+                Err(OpenError::Spawn)
+            },
+            move |url| {
+                assert_eq!(url, "https://example.com/help");
+                // The test observes the open before this callback, proving
+                // clipboard fallback remains ordered after opener failure.
+                tx.send("copy").unwrap();
+                Ok(())
+            },
+        );
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+                .await
+                .expect("opener did not run"),
+            Some("open")
+        );
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+                .await
+                .expect("clipboard fallback did not run"),
+            Some("copy")
+        );
+    }
+
+    #[tokio::test]
+    async fn open_url_note_is_kept_on_success_and_failure() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for (result, note, expected) in [
+            (
+                Ok(()),
+                " (server stopped)",
+                "Opened preview (server stopped)",
+            ),
+            (
+                Err(OpenError::Spawn),
+                " (server stopped)",
+                "Could not open link: could not start a browser (server stopped)",
+            ),
+            (
+                Err(OpenError::Spawn),
+                " (not answering yet)",
+                "Could not open link: could not start a browser (not answering yet)",
+            ),
+        ] {
+            spawn_open_url_with(
+                "https://example.com/preview".into(),
+                ("Opened preview".into(), note.into()),
+                tx.clone(),
+                move |_| result,
+                || {},
+            );
+            match tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await {
+                Ok(Some(RefreshKind::PrActionStatus(status))) => assert_eq!(status, expected),
+                other => panic!("expected preview status, got {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn status_for_describes_ci_mutations_only() {
         assert_eq!(
@@ -3029,6 +3255,24 @@ mod tests {
             Some(DetailAction::CiTrigger {
                 workflow: "build.yml".into()
             })
+        );
+    }
+
+    /// THE-3817: `open_view_at` hands the owned run to `drill_ci_detail`
+    /// instead of cloning it again after building the overlay from a borrow.
+    #[test]
+    fn open_view_at_moves_the_selected_ci_run_into_drill_ci_detail() {
+        let production = include_str!("actions.rs")
+            .split_once("\nmod tests {")
+            .map(|(production, _)| production)
+            .unwrap();
+        assert!(
+            production.contains("self.drill_ci_detail(run, overlay.as_mut())"),
+            "open_view_at should move the selected run into drill_ci_detail"
+        );
+        assert!(
+            !production.contains("self.drill_ci_detail(run.clone(), overlay.as_mut())"),
+            "open_view_at must not clone the selected run a second time"
         );
     }
 

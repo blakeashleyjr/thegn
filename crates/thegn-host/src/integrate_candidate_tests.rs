@@ -679,3 +679,65 @@ fn manual_land_refuses_an_ambiguous_trusted_overlay() {
     assert!(format!("{error:#}").contains("refused"), "{error:#}");
     assert_eq!(git(&f.repo, &["rev-parse", "main"]), main_before);
 }
+
+fn disable_repo_queue(f: &mut Fixture) {
+    let mut ws = thegn_core::config::WorkspaceConfig {
+        repo_path: Some(f.repo.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    ws.merge_queue.enabled = Some(false);
+    f.config.workspace.insert("repo".into(), ws);
+    assert!(!f.config.repo_merge_queue(&f.repo).enabled);
+}
+
+#[test]
+fn fold_active_repo_refuses_a_repo_disabled_queue() {
+    let mut f = Fixture::new();
+    if !f.supported_or_refused() {
+        return;
+    }
+    disable_repo_queue(&mut f);
+    let target_before = git(&f.repo, &["rev-parse", "main"]);
+    let error = fold_active_repo(&f.config, &f.repo)
+        .expect_err("a repo-disabled queue must not fold through the shared entry");
+    assert!(format!("{error:#}").contains("disabled"), "{error:#}");
+    assert_eq!(git(&f.repo, &["rev-parse", "main"]), target_before);
+}
+
+#[test]
+fn queue_aware_land_refuses_a_repo_disabled_queue_before_gating() {
+    let mut f = Fixture::new();
+    if !f.supported_or_refused() {
+        return;
+    }
+    git(&f.queued, &["add", "-A"]);
+    git(&f.queued, &["commit", "-q", "-m", "queued change"]);
+    disable_repo_queue(&mut f);
+    let target_before = git(&f.repo, &["rev-parse", "main"]);
+    let error = match crate::cmd::land::land_branch_pinned_pulled(&f.config, &f.queued, None) {
+        Ok(_) => panic!("a repo-disabled queue must refuse queue-aware land"),
+        Err(error) => error,
+    };
+    assert!(format!("{error:#}").contains("disabled"), "{error:#}");
+    assert_eq!(git(&f.repo, &["rev-parse", "main"]), target_before);
+}
+
+#[test]
+fn manual_land_still_lands_when_the_repo_queue_is_disabled() {
+    let mut f = Fixture::new();
+    if !f.supported_or_refused() {
+        return;
+    }
+    git(&f.queued, &["add", "-A"]);
+    git(&f.queued, &["commit", "-q", "-m", "queued change"]);
+    disable_repo_queue(&mut f);
+    let target_before = git(&f.repo, &["rev-parse", "main"]);
+    let (branch, _, outcome) = crate::cmd::land::land_branch(&f.config, &f.queued)
+        .expect("manual land stays available with the queue disabled");
+    assert_eq!(branch, "queued");
+    assert!(matches!(
+        outcome,
+        crate::integrate::AttemptOutcome::Landed { .. }
+    ));
+    assert_ne!(git(&f.repo, &["rev-parse", "main"]), target_before);
+}

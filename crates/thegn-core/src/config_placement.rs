@@ -350,7 +350,9 @@ pub struct ManagedTemplate {
     pub provider: String,
     /// Vendor region/location (empty ⇒ provider default).
     pub region: String,
-    /// Vendor size/plan (e.g. Hetzner `cx32`). Required — it IS the spec.
+    /// Vendor size/plan (e.g. Hetzner `cx32`). Empty or `"auto"` selects the
+    /// provider's default plan; set it explicitly so capacity and price
+    /// accounting name a concrete plan.
     pub size: String,
     /// Declared machine size of this plan — authoritative for the capacity
     /// index from create time.
@@ -568,6 +570,78 @@ impl PlacementConfig {
         errs
     }
 
+    /// Config validation/admission refusals for the spend keys
+    /// (`max_monthly_spend`, `[placement.price]`): a negative or non-finite
+    /// amount is never a usable cap or rate. Unrefused, a negative or `nan`
+    /// cap reads as "uncapped" and a negative or `nan` rate meters at $0
+    /// without the unpriced warning.
+    pub fn spend_errors(&self) -> Vec<String> {
+        let mut errs = Vec::new();
+        if !self.max_monthly_spend.is_finite() || self.max_monthly_spend < 0.0 {
+            errs.push(
+                "placement.max_monthly_spend: must be a finite non-negative USD amount (0 = uncapped)"
+                    .to_string(),
+            );
+        }
+        for (key, rate) in &self.price {
+            if !rate.is_finite() || *rate < 0.0 {
+                errs.push(format!(
+                    "{}: must be a finite non-negative USD/h rate",
+                    crate::config_validate::join_key("placement.price", key)
+                ));
+            }
+        }
+        errs
+    }
+
+    /// Config validation warnings for `[[placement.autoscale.managed]]`: a
+    /// lane the engine can never create a host from (an invalid size slug, no
+    /// parseable spec, a provider that is not a sizable VPS kind), a lane that
+    /// relies on the provider's default plan (omitted or `auto` size), and two
+    /// entries that collapse to one lane key. None of these stop the engine;
+    /// each is found out only when the pool is exhausted or a host is metered.
+    pub fn autoscale_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let lanes = &self.autoscale.managed;
+        let mut first_by_key: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (i, t) in lanes.iter().enumerate() {
+            let label = format!("placement.autoscale.managed[{i}]");
+            if !crate::config::vps_provider_kind(&t.provider) {
+                warnings.push(format!(
+                    "{label}.provider: {:?} is not a sizable VPS provider — this lane can never create a host",
+                    t.provider.trim()
+                ));
+            }
+            if t.size.is_empty() || t.size == "auto" {
+                warnings.push(format!(
+                    "{label}.size: no explicit plan — provisioning falls back to the provider's default size, capacity accounting uses the declared cpu/memory, and [placement.price] looks up `{}:{}` rather than a concrete plan rate; set size explicitly",
+                    t.provider.trim(),
+                    t.size.trim()
+                ));
+            } else if !crate::provider_admission::vps_size_is_admitted(&t.size) {
+                warnings.push(format!(
+                    "{label}.size: {:?} is not a valid plan slug — this lane can never create a host",
+                    t.size
+                ));
+            }
+            if parse_cpu_milli(&t.cpu).is_none() || parse_mem_mb(&t.memory).is_none() {
+                warnings.push(format!(
+                    "{label}: needs parseable cpu + memory — a lane without a declared spec never fits a request"
+                ));
+            }
+            let key = t.lane_key();
+            if let Some(k) = first_by_key.get(&key).copied() {
+                warnings.push(format!(
+                    "{label}: same provider and size as managed[{k}] — both entries share one host count and one create-failure cooldown ({key}), so this is not an independent failover lane"
+                ));
+            } else {
+                first_by_key.insert(key, i);
+            }
+        }
+        warnings
+    }
+
     /// `config validate` warnings for `[placement.fleet_budget]`: a key that
     /// is not a known API provider never matches a fleet row, and a warn
     /// limit above the max limit can never show before the refusal.
@@ -689,6 +763,86 @@ mod tests {
 
     fn cfg_from(toml: &str) -> Config {
         toml::from_str(toml).unwrap()
+    }
+
+    #[test]
+    fn spend_cap_and_price_rates_must_be_finite_and_non_negative() {
+        assert!(PlacementConfig::default().spend_errors().is_empty());
+        // `max_monthly_spend > 0.0` is the "capped" test, so each of these
+        // used to validate clean and mean "uncapped".
+        for bad in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let pl = PlacementConfig {
+                max_monthly_spend: bad,
+                ..PlacementConfig::default()
+            };
+            let errs = pl.spend_errors();
+            assert_eq!(errs.len(), 1, "{bad}: {errs:?}");
+            assert!(errs[0].contains("placement.max_monthly_spend"), "{errs:?}");
+        }
+        // A negative rate is clamped to zero by the ledger, so the host runs
+        // unpriced and its spend never reaches the cap.
+        let cfg = cfg_from(
+            r#"
+            [placement]
+            max_monthly_spend = 20.0
+            [placement.price]
+            "hetzner:cx32" = -0.5
+            hetzner = 0.02
+            "#,
+        );
+        let errs = cfg.placement.spend_errors();
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(
+            errs[0].starts_with("placement.price.\"hetzner:cx32\": "),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn config_validate_names_spend_cap_and_price_rate_by_key() {
+        let errors =
+            crate::config_validate::validate_str("[placement]\nmax_monthly_spend = -1.0\n");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].starts_with("placement.max_monthly_spend: "),
+            "{errors:?}"
+        );
+        assert!(errors[0].contains("finite non-negative"), "{errors:?}");
+        assert!(errors[0].contains("(line 2,"), "{errors:?}");
+
+        let errors = crate::config_validate::validate_str(
+            "[placement.price]\n\"hetzner:cx32\" = -0.5\n",
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].starts_with("placement.price.\"hetzner:cx32\": "),
+            "{errors:?}"
+        );
+        assert!(errors[0].contains("finite non-negative"), "{errors:?}");
+        assert!(errors[0].contains("(line 2,"), "{errors:?}");
+
+        // Finite positive and explicit zero values are valid.
+        assert!(
+            crate::config_validate::validate_str(
+                "[placement]\nmax_monthly_spend = 0.0\n\
+                 [placement.price]\n\"hetzner:cx32\" = 0.0\nhetzner = 12.5\n"
+            )
+            .is_empty()
+        );
+
+        for body in [
+            "[placement]\nmax_monthly_spend = nan\n",
+            "[placement]\nmax_monthly_spend = inf\n",
+            "[placement]\nmax_monthly_spend = -inf\n",
+            "[placement.price]\n\"hetzner:cx32\" = nan\n",
+            "[placement.price]\nhetzner = inf\n",
+        ] {
+            let errors = crate::config_validate::validate_str(body);
+            assert!(
+                errors.iter().any(|error| error.contains("placement.")),
+                "{body:?}: {errors:?}"
+            );
+        }
     }
 
     #[test]
@@ -1038,7 +1192,9 @@ mod tests {
             .insert("claude-managed".into(), FleetBudget::default());
         let warnings = pl.fleet_budget_warnings();
         assert!(
-            warnings.iter().any(|warning| warning.contains("claude-managed")),
+            warnings
+                .iter()
+                .any(|warning| warning.contains("claude-managed")),
             "{warnings:?}"
         );
     }
@@ -1065,6 +1221,159 @@ mod tests {
         assert!(
             !clean.iter().any(|d| d.message.contains("fleet_budget")),
             "{clean:?}"
+        );
+    }
+
+    #[test]
+    fn spend_keys_refuse_negative_and_non_finite_amounts() {
+        let mut pl = PlacementConfig::default();
+        assert!(pl.spend_errors().is_empty());
+        pl.max_monthly_spend = 250.0;
+        pl.price.insert("hetzner:cx32".into(), 0.02);
+        pl.price.insert("sprites".into(), 0.0);
+        assert!(pl.spend_errors().is_empty(), "{:?}", pl.spend_errors());
+
+        // A negative or `nan` cap reads as "uncapped" at use.
+        for bad in [-1.0, f64::NAN, f64::INFINITY] {
+            pl.max_monthly_spend = bad;
+            let errs = pl.spend_errors();
+            assert_eq!(errs.len(), 1, "{bad}: {errs:?}");
+            assert!(errs[0].contains("placement.max_monthly_spend"), "{errs:?}");
+        }
+        pl.max_monthly_spend = 0.0;
+
+        // A negative or `nan` rate meters a paid host at $0.
+        pl.price.insert("hetzner".into(), -0.5);
+        pl.price.insert("fly".into(), f64::NAN);
+        pl.price.insert("hetzner:cx32".into(), -0.5);
+        let errs = pl.spend_errors();
+        assert_eq!(errs.len(), 3, "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("placement.price.hetzner:")));
+        assert!(errs.iter().any(|e| e.contains("placement.price.fly:")));
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("placement.price.\"hetzner:cx32\":")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn config_validate_reports_spend_errors() {
+        use crate::config_validate::{ValidationSeverity, validate_diagnostics};
+        let diags = validate_diagnostics(
+            "[placement]\nmax_monthly_spend = -5.0\n[placement.price]\nhetzner = nan\n\"hetzner:cx32\" = -0.5\n",
+        );
+        let located = |path: &str, location: &str| {
+            diags.iter().any(|d| {
+                matches!(d.severity, ValidationSeverity::Error)
+                    && d.message.contains(path)
+                    && d.message.contains(location)
+            })
+        };
+        assert!(located("placement.max_monthly_spend: must", "(line 2"), "{diags:?}");
+        assert!(located("placement.price.hetzner: must", "(line 4"), "{diags:?}");
+        assert!(
+            located("placement.price.\"hetzner:cx32\": must", "(line 5"),
+            "{diags:?}"
+        );
+        let clean = validate_diagnostics(
+            "[placement]\nmax_monthly_spend = 50\n[placement.price]\nhetzner = 0.02\n",
+        );
+        assert!(
+            !clean.iter().any(|d| d.message.contains("placement.")),
+            "{clean:?}"
+        );
+    }
+
+    #[test]
+    fn autoscale_lanes_that_can_never_create_a_host_warn() {
+        let lane =
+            |provider: &str, size: &str, region: &str, cpu: &str, memory: &str| ManagedTemplate {
+                provider: provider.into(),
+                size: size.into(),
+                region: region.into(),
+                cpu: cpu.into(),
+                memory: memory.into(),
+                max: 1,
+            };
+        let mut pl = PlacementConfig::default();
+        assert!(pl.autoscale_warnings().is_empty());
+        pl.autoscale.managed = vec![
+            lane("hetzner", "cx32", "fsn1", "4", "8g"),
+            lane("hetzner", "cx42", "fsn1", "8", "16g"),
+        ];
+        assert!(
+            pl.autoscale_warnings().is_empty(),
+            "{:?}",
+            pl.autoscale_warnings()
+        );
+
+        pl.autoscale.managed = vec![
+            // Not a sizable VPS kind: the create is refused every time.
+            lane("fly", "cx32", "", "4", "8g"),
+            // Whitespace is not a valid slug, so admission refuses the create.
+            lane("hetzner", " ", "", "4", "8g"),
+            // No spec: the lane never fits a request.
+            lane("hetzner", "cx22", "", "lots", "8g"),
+            lane("hetzner", "cx23", "", "2", ""),
+        ];
+        let warnings = pl.autoscale_warnings();
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        assert!(warnings[0].contains("managed[0].provider") && warnings[0].contains("\"fly\""));
+        assert!(
+            warnings[1].contains("managed[1].size")
+                && warnings[1].contains("never create a host"),
+            "{warnings:?}"
+        );
+        assert!(warnings[2].contains("managed[2]") && warnings[2].contains("cpu + memory"));
+        assert!(warnings[3].contains("managed[3]") && warnings[3].contains("cpu + memory"));
+
+        // An omitted size and the `auto` sentinel resolve to the provider's
+        // default plan: warn about the implicit plan, not an inert lane.
+        pl.autoscale.managed = vec![
+            lane("hetzner", "", "", "2", "4g"),
+            lane("hetzner", "auto", "", "2", "4g"),
+        ];
+        let warnings = pl.autoscale_warnings();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].contains("managed[0].size")
+                && warnings[0].contains("default")
+                && !warnings[0].contains("never create a host"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[1].contains("managed[1].size")
+                && warnings[1].contains("hetzner:auto")
+                && !warnings[1].contains("never create a host"),
+            "{warnings:?}"
+        );
+
+        // Two regions of one plan are ONE lane: the key carries no region, so
+        // they share a host count and a create-failure cooldown.
+        pl.autoscale.managed = vec![
+            lane("hetzner", "cx32", "fsn1", "4", "8g"),
+            lane("hetzner", "cx32", "nbg1", "4", "8g"),
+        ];
+        let warnings = pl.autoscale_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("managed[1]")
+                && warnings[0].contains("managed[0]")
+                && warnings[0].contains("tpl:hetzner/cx32"),
+            "{warnings:?}"
+        );
+
+        use crate::config_validate::{ValidationSeverity, validate_diagnostics};
+        let diags = validate_diagnostics(
+            "[[placement.autoscale.managed]]\nprovider = \"hetzner\"\nsize = \"cx32\"\n",
+        );
+        assert!(
+            diags.iter().any(|d| {
+                matches!(d.severity, ValidationSeverity::Warning)
+                    && d.message.contains("placement.autoscale.managed[0]")
+            }),
+            "{diags:?}"
         );
     }
 

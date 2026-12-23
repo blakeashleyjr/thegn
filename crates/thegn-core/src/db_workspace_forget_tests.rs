@@ -411,6 +411,59 @@ fn backup_copies_a_verified_database_and_refuses_an_existing_target() {
     assert!(error.to_string().contains("already exists"), "{error:#}");
 }
 
+#[cfg(unix)]
+#[test]
+fn backup_directory_and_copy_are_owner_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open_at(&dir.path().join("thegn.db")).unwrap();
+    let dest_dir = dir.path().join("forget-backup-1");
+    std::fs::create_dir(&dest_dir).unwrap();
+    std::fs::set_permissions(&dest_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let dest = dest_dir.join("thegn.db");
+    db.backup_to(&dest).unwrap();
+    assert_eq!(
+        std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(&dest_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_refuses_a_planted_dangling_destination_symlink() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open_at(&dir.path().join("thegn.db")).unwrap();
+    db.put_workspace("/r/app", "app", "repo").unwrap();
+    let dest_dir = dir.path().join("forget-backup-1");
+    std::fs::create_dir(&dest_dir).unwrap();
+    std::fs::set_permissions(&dest_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let outside_dir = dir.path().join("outside");
+    std::fs::create_dir(&outside_dir).unwrap();
+    let outside = outside_dir.join("stolen.db");
+    let dest = dest_dir.join("thegn.db");
+    std::os::unix::fs::symlink(&outside, &dest).unwrap();
+
+    let error = db.backup_to(&dest).unwrap_err();
+    assert!(error.to_string().contains("already exists"), "{error:#}");
+    assert!(
+        !outside.exists(),
+        "backup must not follow a planted dangling destination symlink"
+    );
+    assert!(
+        std::fs::symlink_metadata(&dest)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
 #[test]
 fn nested_transaction_joins_the_outer_one() {
     let db = Db::open_memory().unwrap();

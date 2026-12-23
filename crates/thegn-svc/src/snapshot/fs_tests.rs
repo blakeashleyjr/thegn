@@ -248,3 +248,92 @@ fn list_skips_stray_files_before_validating_their_names() {
 
     assert_eq!(s.list(&k).unwrap(), vec![m]);
 }
+
+#[test]
+fn publication_interrupted_between_link_and_unlink_stays_readable() {
+    // `write_atomic` hard-links its staging file to the final name and then
+    // unlinks the staging name. A crash in between leaves both links; the
+    // published object must stay readable and the key listable.
+    let tmp = tempfile::tempdir().unwrap();
+    let s = store(tmp.path());
+    let k = key();
+    let m = manifest();
+    s.put(&k, &m.id, "bundle", b"data").unwrap();
+    s.put_manifest(&k, &m).unwrap();
+    let dir = tmp.path().join(k.prefix()).join(&m.id);
+    fs::hard_link(
+        dir.join("manifest.json"),
+        dir.join(".tmp-manifest.json-00112233445566778899aabbccddeeff"),
+    )
+    .unwrap();
+    fs::hard_link(
+        dir.join("bundle"),
+        dir.join(".tmp-bundle-00112233445566778899aabbccddeeff"),
+    )
+    .unwrap();
+
+    assert_eq!(s.get_manifest(&k, &m.id).unwrap(), m);
+    assert_eq!(s.get(&k, &m.id, "bundle").unwrap(), b"data");
+    assert_eq!(s.list(&k).unwrap(), vec![m]);
+}
+
+#[test]
+fn reads_still_refuse_a_second_link_that_is_not_our_staging_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = store(tmp.path());
+    let k = key();
+    let m = manifest();
+    s.put(&k, &m.id, "bundle", b"data").unwrap();
+    let dir = tmp.path().join(k.prefix()).join(&m.id);
+    let bundle = dir.join("bundle");
+
+    // An alias outside the snapshot directory is unrelated.
+    let outside = tmp.path().join("alias");
+    fs::hard_link(&bundle, &outside).unwrap();
+    let error = s.get(&k, &m.id, "bundle").unwrap_err();
+    assert!(format!("{error:#}").contains("multiple links"), "{error:#}");
+    fs::remove_file(&outside).unwrap();
+
+    // Another object's staging namespace, malformed suffixes, and overlapping
+    // names are not this file's staging alias.
+    for staging in [
+        ".tmp-patch-00112233445566778899aabbccddeeff",
+        ".tmp-bundle-",
+        ".tmp-bundle-short",
+        ".tmp-bundle-00112233445566778899aabbccddeef",
+        ".tmp-bundle-00112233445566778899aabbccddeeff0",
+        ".tmp-bundle-00112233445566778899AABBCCDDEEFF",
+        ".tmp-bundle-other-00112233445566778899aabbccddeeff",
+    ] {
+        let alias = dir.join(staging);
+        fs::hard_link(&bundle, &alias).unwrap();
+        let error = s.get(&k, &m.id, "bundle").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("multiple links"),
+            "{staging}: {error:#}"
+        );
+        fs::remove_file(&alias).unwrap();
+    }
+
+    // A valid staging alias alongside a third link is still refused.
+    let valid_staging = dir.join(".tmp-bundle-00112233445566778899aabbccddeeff");
+    fs::hard_link(&bundle, &valid_staging).unwrap();
+    fs::hard_link(&bundle, &outside).unwrap();
+    assert!(s.get(&k, &m.id, "bundle").is_err());
+    fs::remove_file(&outside).unwrap();
+    fs::remove_file(&valid_staging).unwrap();
+}
+
+#[test]
+fn list_skips_stray_directories_whose_names_are_not_snapshot_ids() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = store(tmp.path());
+    let k = key();
+    let m = manifest();
+    s.put_manifest(&k, &m).unwrap();
+    let prefix = tmp.path().join(k.prefix());
+    fs::create_dir(prefix.join("stray\\dir")).unwrap();
+    fs::create_dir(prefix.join(OsStr::from_bytes(b"stray-\xff"))).unwrap();
+
+    assert_eq!(s.list(&k).unwrap(), vec![m]);
+}

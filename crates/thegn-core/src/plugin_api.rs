@@ -654,7 +654,33 @@ pub struct NegotiatedManifest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContributionRejection {
     pub contribution: Contribution,
+    /// Machine-checkable class of [`ContributionRejection::reason`].
+    pub kind: RejectionKind,
     pub reason: String,
+}
+
+/// Why negotiation refused a contribution, as a typed class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectionKind {
+    /// The host does not run this extension point. `state` is its support row
+    /// state, or `None` when the point is absent from the host contract.
+    Unsupported { state: Option<SupportState> },
+    /// The point was introduced after the manifest's declared API version.
+    RequiresNewerApi,
+    /// The manifest omits the point's required surface capability.
+    MissingCapability,
+    /// The point needs a `surface` and the contribution has none.
+    MissingSurface,
+    /// The spec's run mode or cadence is outside the point's support row.
+    ModeOrCadence,
+    /// A contribution id, surface, or single-instance slot is already taken.
+    Duplicate,
+}
+
+impl RejectionKind {
+    pub const fn is_unsupported(self) -> bool {
+        matches!(self, Self::Unsupported { .. })
+    }
 }
 
 impl NegotiatedManifest {
@@ -768,25 +794,33 @@ impl HostContract {
         let mut accepted_issue_provider: Option<String> = None;
         for contrib in &manifest.contributions {
             let support = self.support_for(&contrib.extension_point);
-            let reason = if !self
+            let rejection = if !self
                 .available_extension_points
                 .contains(&contrib.extension_point)
             {
-                support
+                let reason = support
                     .map(ExtensionPointSupport::unavailable_reason)
                     .unwrap_or_else(|| {
                         format!(
                             "unsupported extension point {}: not present in this host contract",
                             contrib.extension_point.wire_name()
                         )
-                    })
-                    .into()
+                    });
+                Some((
+                    RejectionKind::Unsupported {
+                        state: support.map(|row| row.state),
+                    },
+                    reason,
+                ))
             } else if support.is_some_and(|row| row.since > manifest.api) {
-                Some(format!(
-                    "extension point {} requires API {}; manifest declares {}",
-                    contrib.extension_point.wire_name(),
-                    support.expect("checked support row").since,
-                    manifest.api
+                Some((
+                    RejectionKind::RequiresNewerApi,
+                    format!(
+                        "extension point {} requires API {}; manifest declares {}",
+                        contrib.extension_point.wire_name(),
+                        support.expect("checked support row").since,
+                        manifest.api
+                    ),
                 ))
             } else if let Some(required) = support.and_then(|row| row.required_capability)
                 && !manifest
@@ -794,45 +828,61 @@ impl HostContract {
                     .iter()
                     .any(|cap| cap.as_str() == required)
             {
-                Some(format!(
-                    "extension point {} requires declared capability {required}",
-                    contrib.extension_point.wire_name()
+                Some((
+                    RejectionKind::MissingCapability,
+                    format!(
+                        "extension point {} requires declared capability {required}",
+                        contrib.extension_point.wire_name()
+                    ),
                 ))
             } else if matches!(
                 contrib.extension_point,
                 ExtensionPoint::AppTab | ExtensionPoint::WorktreeField
             ) && contrib.surface.is_none()
             {
-                Some(format!(
-                    "extension point {} requires a surface",
-                    contrib.extension_point.wire_name()
+                Some((
+                    RejectionKind::MissingSurface,
+                    format!(
+                        "extension point {} requires a surface",
+                        contrib.extension_point.wire_name()
+                    ),
                 ))
             } else if let Some(reason) = mode.and_then(|mode| {
                 support.and_then(|row| mode_or_cadence_rejection(row, contrib, mode))
             }) {
-                Some(reason)
+                Some((RejectionKind::ModeOrCadence, reason))
             } else if accepted_ids.contains(contrib.id.as_str()) {
-                Some(format!("duplicate contribution id {}", contrib.id.as_str()))
+                Some((
+                    RejectionKind::Duplicate,
+                    format!("duplicate contribution id {}", contrib.id.as_str()),
+                ))
             } else if let Some(surface) = &contrib.surface
                 && accepted_surfaces.contains(surface.as_str())
             {
-                Some(format!(
-                    "duplicate surface {} (already declared by another contribution of this plugin)",
-                    surface.as_str()
+                Some((
+                    RejectionKind::Duplicate,
+                    format!(
+                        "duplicate surface {} (already declared by another contribution of this plugin)",
+                        surface.as_str()
+                    ),
                 ))
             } else if contrib.extension_point == ExtensionPoint::IssueProvider
                 && let Some(first) = &accepted_issue_provider
             {
-                Some(format!(
-                    "a plugin may declare one IssueProvider contribution; {first} is already the issue provider"
+                Some((
+                    RejectionKind::Duplicate,
+                    format!(
+                        "a plugin may declare one IssueProvider contribution; {first} is already the issue provider"
+                    ),
                 ))
             } else {
                 None
             };
-            if let Some(reason) = reason {
+            if let Some((kind, reason)) = rejection {
                 neg.unsupported_contributions.push(contrib.clone());
                 neg.rejected_contributions.push(ContributionRejection {
                     contribution: contrib.clone(),
+                    kind,
                     reason,
                 });
             } else {
@@ -1158,8 +1208,11 @@ impl IoRequest {
 /// literals keep their brackets (`[::1]`) and are never split on their colons.
 fn host_from_url(url: &str) -> String {
     let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    // A backslash ends the authority too: WHATWG URL parsers (the `url`
+    // crate, browsers) read `\` as `/` in http(s) URLs, so
+    // `http://evil.example\@good.example/` connects to `evil.example`.
     let authority = after_scheme
-        .split(['/', '?', '#'])
+        .split(['/', '\\', '?', '#'])
         .next()
         .unwrap_or(after_scheme);
     let host_port = authority
@@ -1198,7 +1251,9 @@ pub struct PluginRuntime {
     audit_evicted: u64,
     audit_expired: u64,
     generation: u64,
-    state: BTreeMap<String, (serde_json::Value, usize)>,
+    /// Keyed by `(plugin id, key)` rather than a joined string, so a plugin
+    /// id containing `:` can never alias another plugin's key.
+    state: BTreeMap<(String, String), (serde_json::Value, usize)>,
     state_bytes: usize,
     host_values: BTreeMap<String, serde_json::Value>,
     subscriptions: std::collections::HashSet<(PluginId, EventKind)>,
@@ -1646,7 +1701,7 @@ impl PluginRuntime {
         key: &str,
         val: serde_json::Value,
     ) -> Result<(), PluginApiError> {
-        let state_key = format!("{}:{key}", plugin.as_str());
+        let state_key = (plugin.as_str().to_string(), key.to_string());
         let cap = Capability::new("state", plugin.as_str());
         self.audit(plugin, cap, "state.set")?;
         if key.len() > MAX_STATE_KEY_BYTES {
@@ -1673,7 +1728,13 @@ impl PluginRuntime {
                 ));
             }
         };
-        let entry_bytes = state_key.len().saturating_add(value_bytes);
+        // Accounted as the former `"<plugin>:<key>"` string plus the value.
+        let entry_bytes = state_key
+            .0
+            .len()
+            .saturating_add(1)
+            .saturating_add(state_key.1.len())
+            .saturating_add(value_bytes);
         let old_bytes = self.state.get(&state_key).map_or(0, |(_, bytes)| *bytes);
         if old_bytes == 0 && self.state.len() >= MAX_STATE_KEYS {
             return Err(quota_error(
@@ -1712,7 +1773,7 @@ impl PluginRuntime {
         plugin: PluginId,
         key: &str,
     ) -> Result<Option<serde_json::Value>, PluginApiError> {
-        let state_key = format!("{}:{key}", plugin.as_str());
+        let state_key = (plugin.as_str().to_string(), key.to_string());
         let cap = Capability::new("state", plugin.as_str());
         self.audit(plugin, cap, "state.get")?;
         Ok(self.state.get(&state_key).map(|(value, _)| value.clone()))
@@ -2625,6 +2686,209 @@ pub static HOST_EXTENSION_SUPPORT: &[ExtensionPointSupport] = &[
         owner: "THE-102",
     },
 ];
+
+/// The recorded adoption decision for a non-UI adapter contribution point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdapterDecision {
+    /// Implemented: the support row is wired and conformance fixtures exist.
+    Adopt,
+    /// Wire-compatible but negotiated unsupported until an owner lands it.
+    Defer,
+    /// Scheduled for removal before a stable API commitment.
+    Remove,
+}
+
+impl AdapterDecision {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Adopt => "adopt",
+            Self::Defer => "defer",
+            Self::Remove => "remove",
+        }
+    }
+}
+
+/// One adopt/defer/remove record for a non-UI adapter contribution point.
+/// Like [`ExtensionPointSupport`] this is host metadata, not a wire type; the
+/// committed schema snapshot and the developer guide are generated from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterDisposition {
+    pub extension_point: ExtensionPoint,
+    pub decision: AdapterDecision,
+    pub owner_issue: &'static str,
+    pub capability: &'static str,
+    pub host_call_scopes: &'static [&'static str],
+    pub reason: &'static str,
+    pub lifecycle_and_resources: &'static str,
+    pub trust_boundary: &'static str,
+}
+
+/// Decisions for the non-UI adapter vocabulary. Every non-adopted row MUST
+/// have a non-wired [`HOST_EXTENSION_SUPPORT`] row, so negotiation and
+/// `plugin check` report it as a typed unsupported rejection.
+pub static ADAPTER_DISPOSITIONS: &[AdapterDisposition] = &[
+    AdapterDisposition {
+        extension_point: ExtensionPoint::Automation,
+        decision: AdapterDecision::Defer,
+        owner_issue: "THE-200",
+        capability: "surface:automation",
+        host_call_scopes: &[],
+        reason: "The native automation engine owns rule evaluation; a plugin trigger and authority model is not defined.",
+        lifecycle_and_resources: "Any rejected contribution refuses the enabled plugin before startup; no adapter callback or adapter-specific resources are created.",
+        trust_boundary: "No plugin grants or execution authority are inferred from the contribution.",
+    },
+    AdapterDisposition {
+        extension_point: ExtensionPoint::HarnessAdapter,
+        decision: AdapterDecision::Defer,
+        owner_issue: "THE-200",
+        capability: "surface:harness",
+        host_call_scopes: &[],
+        reason: "THE-117 established the harness seam, but the runtime registry remains closed to plugins.",
+        lifecycle_and_resources: "Any rejected contribution refuses the enabled plugin before startup; no adapter callback or harness/session resources are created.",
+        trust_boundary: "Plugin scope checks do not contain native subprocesses; future adapters need an explicit trust policy.",
+    },
+    AdapterDisposition {
+        extension_point: ExtensionPoint::ProgramAdapter,
+        decision: AdapterDecision::Defer,
+        owner_issue: "THE-200",
+        capability: "surface:program",
+        host_call_scopes: &[],
+        reason: "No plugin-facing program selection or lifecycle contract is defined.",
+        lifecycle_and_resources: "Any rejected contribution refuses the enabled plugin before startup; no adapter callback or program process resources are created.",
+        trust_boundary: "`surface:program` grants no process-launch authority.",
+    },
+    AdapterDisposition {
+        extension_point: ExtensionPoint::CiProvider,
+        decision: AdapterDecision::Defer,
+        owner_issue: "THE-200",
+        capability: "surface:provider",
+        host_call_scopes: &[],
+        reason: "The current CI selector is closed and cannot select dynamic plugin providers; the CI adapter has no production construction path.",
+        lifecycle_and_resources: "Any rejected contribution refuses the enabled plugin before startup; no provider callback or CI resources are created.",
+        trust_boundary: "`surface:provider` grants no network access and does not contain plugin code.",
+    },
+    AdapterDisposition {
+        extension_point: ExtensionPoint::ForgeProvider,
+        decision: AdapterDecision::Defer,
+        owner_issue: "THE-200",
+        capability: "surface:provider",
+        host_call_scopes: &[],
+        reason: "The current forge selector is closed and cannot select dynamic plugin providers.",
+        lifecycle_and_resources: "Any rejected contribution refuses the enabled plugin before startup; no provider callback or forge resources are created.",
+        trust_boundary: "`surface:provider` grants no network access and does not contain plugin code.",
+    },
+];
+
+/// Render rows as a GitHub table padded the way the repository's Markdown
+/// formatter pads it, so generated sections survive `treefmt` unchanged.
+fn markdown_table(header: &[&str], rows: &[Vec<String>]) -> String {
+    let width = |cell: &str| cell.chars().count();
+    let mut widths: Vec<usize> = header.iter().map(|cell| width(cell).max(3)).collect();
+    for row in rows {
+        for (column, cell) in row.iter().enumerate() {
+            widths[column] = widths[column].max(width(cell));
+        }
+    }
+    let line = |cells: Vec<String>| {
+        let padded = cells
+            .iter()
+            .zip(&widths)
+            .map(|(cell, w)| format!("{cell}{}", " ".repeat(w - width(cell))))
+            .collect::<Vec<_>>();
+        format!("| {} |\n", padded.join(" | "))
+    };
+    let mut out = line(header.iter().map(|cell| cell.to_string()).collect());
+    out.push_str(&line(widths.iter().map(|w| "-".repeat(*w)).collect()));
+    for row in rows {
+        out.push_str(&line(row.clone()));
+    }
+    out
+}
+
+fn list_cell<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
+    let items = items
+        .into_iter()
+        .map(|item| item.replace('_', "-"))
+        .collect::<Vec<_>>();
+    if items.is_empty() {
+        "—".to_string()
+    } else {
+        items.join(", ")
+    }
+}
+
+/// The developer-guide capability matrix: every wire extension point with its
+/// runtime state, the API version that introduced it, and its owner.
+pub fn extension_support_markdown() -> String {
+    let rows = HOST_EXTENSION_SUPPORT
+        .iter()
+        .map(|row| {
+            vec![
+                format!("`{}`", row.extension_point.wire_name()),
+                row.state.as_str().replace('_', " "),
+                row.required_capability
+                    .map_or_else(|| "—".to_string(), |cap| format!("`{cap}`")),
+                list_cell(row.mode_names()),
+                list_cell(row.cadence_names()),
+                row.owner.to_string(),
+                row.since.to_string(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    markdown_table(
+        &[
+            "Extension point",
+            "State",
+            "Required capability",
+            "Modes",
+            "Cadence",
+            "Owner",
+            "Since API",
+        ],
+        &rows,
+    )
+}
+
+/// The developer-guide adapter disposition table generated from
+/// [`ADAPTER_DISPOSITIONS`].
+pub fn adapter_disposition_markdown() -> String {
+    let rows = ADAPTER_DISPOSITIONS
+        .iter()
+        .map(|row| {
+            vec![
+                format!("`{}`", row.extension_point.wire_name()),
+                row.decision.as_str().to_string(),
+                row.owner_issue.to_string(),
+                format!("`{}`", row.capability),
+                if row.host_call_scopes.is_empty() {
+                    "none".to_string()
+                } else {
+                    row.host_call_scopes
+                        .iter()
+                        .map(|scope| format!("`{scope}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+                row.reason.to_string(),
+                row.lifecycle_and_resources.to_string(),
+                row.trust_boundary.to_string(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    markdown_table(
+        &[
+            "Extension point",
+            "Decision",
+            "Owner issue",
+            "Declared capability",
+            "Host-call scopes",
+            "Reason",
+            "Lifecycle and resources",
+            "Trust boundary",
+        ],
+        &rows,
+    )
+}
 
 /// Complete plugin→host verb contract. `host.call` is resident-only because a
 /// one-shot process has no reply channel. `emit` remains wire vocabulary only:
@@ -4572,6 +4836,10 @@ timeout_secs = 5
                 .reason
                 .contains("AppTab requires a surface")
         );
+        assert_eq!(
+            no_surface.rejected_contributions[0].kind,
+            RejectionKind::MissingSurface
+        );
     }
 
     #[test]
@@ -4719,6 +4987,47 @@ timeout_secs = 5
         );
         assert_eq!(WORKTREE_SCANNED_EVENT, "thegn.worktree_scanned");
         assert_eq!(MAX_ROW_TTL_SECS, 86_400);
+    }
+
+    #[test]
+    fn state_keys_of_colon_bearing_plugin_ids_do_not_alias() {
+        // Plugin ids may contain `:`; a joined `"<plugin>:<key>"` slot let
+        // plugin `a:b` read and overwrite plugin `a`'s key `b:c`.
+        let mut runtime = PluginRuntime::new(NegotiatedManifest {
+            granted: [
+                Capability::new("state", "a"),
+                Capability::new("state", "a:b"),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        });
+        runtime
+            .state_set(PluginId::new("a"), "b:c", serde_json::json!("secret"))
+            .unwrap();
+        assert_eq!(runtime.state_get(PluginId::new("a:b"), "c").unwrap(), None);
+        runtime
+            .state_set(PluginId::new("a:b"), "c", serde_json::json!("clobber"))
+            .unwrap();
+        assert_eq!(
+            runtime.state_get(PluginId::new("a"), "b:c").unwrap(),
+            Some(serde_json::json!("secret"))
+        );
+    }
+
+    #[test]
+    fn io_capability_host_stops_at_a_backslash_like_whatwg_parsers() {
+        for (url, host) in [
+            ("http://evil.example\\@good.example/", "evil.example"),
+            ("https://evil.example\\good.example", "evil.example"),
+            ("http://u:p@evil.example:80\\x@good.example", "evil.example"),
+        ] {
+            assert_eq!(host_from_url(url), host, "{url}");
+            assert_eq!(
+                IoRequest::network("GET", url).required_capability(),
+                Capability::new("network", host)
+            );
+        }
     }
 
     #[test]
@@ -4992,7 +5301,124 @@ timeout_secs = 5
                 negotiation.rejected_contributions[0].reason,
                 host.support_for(&point).unwrap().unavailable_reason()
             );
+            assert_eq!(
+                negotiation.rejected_contributions[0].kind,
+                RejectionKind::Unsupported {
+                    state: Some(SupportState::Reserved)
+                },
+                "{} must be a typed unsupported rejection",
+                point.wire_name()
+            );
         }
+    }
+
+    #[test]
+    fn adapter_dispositions_record_one_decision_per_non_ui_adapter() {
+        let points = ADAPTER_DISPOSITIONS
+            .iter()
+            .map(|row| row.extension_point.wire_name())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            points,
+            [
+                "Automation",
+                "HarnessAdapter",
+                "ProgramAdapter",
+                "CiProvider",
+                "ForgeProvider"
+            ]
+        );
+        for row in ADAPTER_DISPOSITIONS {
+            let name = row.extension_point.wire_name();
+            let support = HOST_EXTENSION_SUPPORT
+                .iter()
+                .find(|support| support.extension_point == row.extension_point)
+                .unwrap_or_else(|| panic!("{name} has no support row"));
+            assert_eq!(
+                support.required_capability,
+                Some(row.capability),
+                "{name}: disposition capability differs from its support row"
+            );
+            assert_eq!(
+                support.state == SupportState::Wired,
+                row.decision == AdapterDecision::Adopt,
+                "{name}: only adopted adapters may be wired"
+            );
+            assert!(row.owner_issue.starts_with("THE-"), "{name}: owner issue");
+            for text in [row.reason, row.lifecycle_and_resources, row.trust_boundary] {
+                assert!(!text.trim().is_empty(), "{name}: empty disposition field");
+                assert!(!text.contains('|'), "{name}: field breaks the table");
+            }
+            if row.decision != AdapterDecision::Adopt {
+                assert!(
+                    row.host_call_scopes.is_empty(),
+                    "{name}: a non-adopted adapter must not claim host-call scopes"
+                );
+                assert!(support.modes.is_empty() && support.callbacks.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn every_non_wired_point_negotiates_as_typed_unsupported() {
+        let host = current_host_contract();
+        for row in HOST_EXTENSION_SUPPORT
+            .iter()
+            .filter(|row| row.state != SupportState::Wired)
+        {
+            let capability = Capability::parse(row.required_capability.unwrap()).unwrap();
+            for mode in [PluginMode::OneShot, PluginMode::Resident] {
+                let spec =
+                    support_spec(row.extension_point.clone(), vec![capability.clone()], mode);
+                let negotiation = host.negotiate_spec(&spec).unwrap();
+                assert_eq!(
+                    negotiation.rejected_contributions[0].kind,
+                    RejectionKind::Unsupported {
+                        state: Some(row.state)
+                    },
+                    "{} in {}",
+                    row.extension_point.wire_name(),
+                    mode.wire_name()
+                );
+                assert!(
+                    !negotiation
+                        .supported_extension_points
+                        .contains(&row.extension_point)
+                );
+            }
+        }
+        let unknown = support_spec(
+            ExtensionPoint::Unknown("FutureThing".into()),
+            Vec::new(),
+            PluginMode::Resident,
+        );
+        let negotiation = host.negotiate_spec(&unknown).unwrap();
+        assert_eq!(
+            negotiation.rejected_contributions[0].kind,
+            RejectionKind::Unsupported { state: None }
+        );
+    }
+
+    #[test]
+    fn generated_support_markdown_lists_every_point_with_its_api_version() {
+        let matrix = extension_support_markdown();
+        let lines = matrix.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), HOST_EXTENSION_SUPPORT.len() + 2);
+        let width = lines[0].chars().count();
+        assert!(lines.iter().all(|line| line.chars().count() == width));
+        for (line, row) in lines[2..].iter().zip(HOST_EXTENSION_SUPPORT) {
+            let cells = line
+                .trim_matches('|')
+                .split('|')
+                .map(str::trim)
+                .collect::<Vec<_>>();
+            assert_eq!(cells[0], format!("`{}`", row.extension_point.wire_name()));
+            assert_eq!(cells[1], row.state.as_str().replace('_', " "));
+            assert_eq!(cells[6], row.since.to_string());
+        }
+        let dispositions = adapter_disposition_markdown();
+        assert_eq!(dispositions.lines().count(), ADAPTER_DISPOSITIONS.len() + 2);
+        assert!(dispositions.contains("| `CiProvider` "));
     }
 
     #[test]
@@ -5009,6 +5435,10 @@ timeout_secs = 5
             neg.rejected_contributions[0].reason,
             "extension point StatusBarSegment requires declared capability surface:statusbar"
         );
+        assert_eq!(
+            neg.rejected_contributions[0].kind,
+            RejectionKind::MissingCapability
+        );
 
         let reserved = support_spec(
             ExtensionPoint::PanelSection,
@@ -5019,6 +5449,12 @@ timeout_secs = 5
         assert_eq!(
             neg.rejected_contributions[0].reason,
             "unsupported extension point PanelSection: reserved by THE-108"
+        );
+        assert_eq!(
+            neg.rejected_contributions[0].kind,
+            RejectionKind::Unsupported {
+                state: Some(SupportState::Reserved)
+            }
         );
 
         let one_shot_provider = support_spec(
@@ -5036,6 +5472,10 @@ timeout_secs = 5
             neg.rejected_contributions[0]
                 .reason
                 .contains("does not support mode one_shot")
+        );
+        assert_eq!(
+            neg.rejected_contributions[0].kind,
+            RejectionKind::ModeOrCadence
         );
     }
 
@@ -5055,6 +5495,10 @@ timeout_secs = 5
             negotiated.rejected_contributions[0]
                 .reason
                 .contains("requires API 0.2.0")
+        );
+        assert_eq!(
+            negotiated.rejected_contributions[0].kind,
+            RejectionKind::RequiresNewerApi
         );
     }
 
@@ -5076,6 +5520,10 @@ timeout_secs = 5
             negotiated.rejected_contributions[0]
                 .reason
                 .contains("duplicate contribution id support-test.row")
+        );
+        assert_eq!(
+            negotiated.rejected_contributions[0].kind,
+            RejectionKind::Duplicate
         );
     }
 
@@ -5106,6 +5554,10 @@ timeout_secs = 5
             negotiated.rejected_contributions[0]
                 .reason
                 .contains("duplicate surface support-test.surface")
+        );
+        assert_eq!(
+            negotiated.rejected_contributions[0].kind,
+            RejectionKind::Duplicate
         );
     }
 

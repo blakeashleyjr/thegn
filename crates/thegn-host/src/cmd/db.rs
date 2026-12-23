@@ -143,19 +143,16 @@ pub fn run(action: Action) -> Result<()> {
             tidy_failures_result(failed)
         }
         Action::Vacuum { dry_run, json } => {
-            let startup_pruned = if dry_run {
-                0
-            } else {
-                match open_read_only_current_or_immutable(&thegn_core::db::state_db_path())? {
-                    Some(db) => db.expired_read_notification_count(thegn_core::util::now())?,
-                    None => 0,
-                }
-            };
             let db = if dry_run {
                 Db::open_read_only_current()?
                     .ok_or_else(|| anyhow::anyhow!("state database does not exist yet"))?
             } else {
                 Db::open()?
+            };
+            let startup_pruned = if dry_run {
+                0
+            } else {
+                db.startup_pruned_notifications()
             };
             let before = db.space()?;
             if !json {
@@ -217,6 +214,26 @@ fn open_read_only_current_or_immutable(path: &Path) -> Result<Option<Db>> {
             Db::open_read_only_at(path)
         }
         other => other,
+    }
+}
+
+/// How many notifications the writable open is about to prune at startup, so
+/// the report can include them. The count is advisory: a database the
+/// read-only view cannot open or query (no schema yet, a snapshot torn by a
+/// concurrent writer) counts as zero instead of failing the maintenance run,
+/// and the writable open that follows reports any real fault.
+#[cfg(test)]
+fn startup_prunable_notifications(path: &Path, now: i64) -> usize {
+    let counted = open_read_only_current_or_immutable(path).and_then(|db| match db {
+        Some(db) => db.expired_read_notification_count(now),
+        None => Ok(0),
+    });
+    match counted {
+        Ok(count) => count,
+        Err(error) => {
+            tracing::debug!(%error, "could not count notifications awaiting the startup prune");
+            0
+        }
     }
 }
 
@@ -409,6 +426,28 @@ impl BackupCandidate {
 }
 
 fn tidy_backup_candidates(state_dir: &Path, now: i64) -> Result<Vec<BackupCandidate>> {
+    tidy_backup_candidates_with(state_dir, now, directory_size)
+}
+
+/// `measure` sizes one live-backup directory. It runs only for the backups
+/// that survive the age and newest-copy filters: a recursive walk of a copy
+/// that is kept anyway would be wasted on every `thegn db tidy`. A candidate
+/// that vanished before its measurement is discarded, matching the apply
+/// recheck.
+fn tidy_backup_candidates_with(
+    state_dir: &Path,
+    now: i64,
+    measure: impl FnMut(&Path) -> Result<u64>,
+) -> Result<Vec<BackupCandidate>> {
+    tidy_backup_candidates_with_hooks(state_dir, now, |_| {}, measure)
+}
+
+fn tidy_backup_candidates_with_hooks(
+    state_dir: &Path,
+    now: i64,
+    mut after_listed: impl FnMut(&Path),
+    mut measure: impl FnMut(&Path) -> Result<u64>,
+) -> Result<Vec<BackupCandidate>> {
     let root = match state_dir.canonicalize() {
         Ok(root) => root,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -429,7 +468,17 @@ fn tidy_backup_candidates(state_dir: &Path, now: i64) -> Result<Vec<BackupCandid
         let file_name = entry.file_name();
         let name = file_name.to_string_lossy().into_owned();
         let path = root.join(&file_name);
-        let metadata = std::fs::symlink_metadata(&path)?;
+        after_listed(&path);
+        // The state directory is live: a running thegn creates and removes
+        // lock, journal and temporary files here. An entry that vanished
+        // since it was listed is not a backup to plan for.
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect {}", path.display()));
+            }
+        };
         if !thegn_core::fsperm::owned_by_current_user(&metadata) {
             continue;
         }
@@ -454,8 +503,9 @@ fn tidy_backup_candidates(state_dir: &Path, now: i64) -> Result<Vec<BackupCandid
                 report: TidyBackup {
                     kind,
                     name,
+                    // A live backup is measured after filtering, below.
                     bytes: if kind == "live-backup" {
-                        directory_size(&path)?
+                        0
                     } else {
                         metadata.len()
                     },
@@ -496,7 +546,19 @@ fn tidy_backup_candidates(state_dir: &Path, now: i64) -> Result<Vec<BackupCandid
             .cmp(b.report.kind)
             .then_with(|| a.file_name.cmp(&b.file_name))
     });
-    Ok(candidates)
+    let mut sized = Vec::with_capacity(candidates.len());
+    for mut candidate in candidates {
+        if candidate.report.kind == "live-backup" {
+            let path = candidate.directory.join(&candidate.file_name);
+            match measure(&path) {
+                Ok(bytes) => candidate.report.bytes = bytes,
+                Err(error) if candidate_gone_after_not_found(&path, &error)? => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        sized.push(candidate);
+    }
+    Ok(sized)
 }
 
 fn directory_size(path: &Path) -> Result<u64> {
@@ -987,6 +1049,227 @@ mod tests {
             state_dir.join(names[2]).exists(),
             "newest copy is preserved"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tidy_measures_only_the_live_backups_it_would_remove() {
+        use std::time::{Duration as StdDuration, SystemTime};
+
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let now: i64 = 1_800_000_000;
+        // One expired copy, one copy younger than the retention window and the
+        // newest copy. Only the first is a removal candidate.
+        for (name, age_secs) in [
+            ("live-backup-expired", 30 * 86_400_u64),
+            ("live-backup-recent", 2 * 86_400),
+            ("live-backup-newest", 86_400),
+        ] {
+            let path = state_dir.join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("copy"), b"db-copy").unwrap();
+            let time = SystemTime::UNIX_EPOCH + StdDuration::from_secs(now as u64 - age_secs);
+            std::fs::File::open(&path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(time))
+                .unwrap();
+        }
+
+        let mut measured = Vec::new();
+        let candidates = tidy_backup_candidates_with(&state_dir, now, |path| {
+            measured.push(path.file_name().unwrap().to_string_lossy().into_owned());
+            directory_size(path)
+        })
+        .unwrap();
+
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| (candidate.report.name.as_str(), candidate.report.bytes))
+                .collect::<Vec<_>>(),
+            vec![("live-backup-expired", 7)]
+        );
+        assert_eq!(
+            measured,
+            vec!["live-backup-expired".to_string()],
+            "a kept backup must not be walked for its size"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tidy_skips_a_live_backup_that_vanishes_before_measuring_it() {
+        use std::time::{Duration as StdDuration, SystemTime};
+
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let now: i64 = 1_800_000_000;
+        for (name, age_secs) in [
+            ("live-backup-expired-a", 30 * 86_400_u64),
+            ("live-backup-expired-b", 29 * 86_400),
+            ("live-backup-newest", 86_400),
+        ] {
+            let path = state_dir.join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("copy"), b"db-copy").unwrap();
+            let time = SystemTime::UNIX_EPOCH + StdDuration::from_secs(now as u64 - age_secs);
+            std::fs::File::open(&path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(time))
+                .unwrap();
+        }
+
+        let candidates = tidy_backup_candidates_with(&state_dir, now, |path| {
+            if path.file_name().and_then(|name| name.to_str()) == Some("live-backup-expired-a") {
+                std::fs::remove_dir_all(path).unwrap();
+            }
+            directory_size(path)
+        })
+        .unwrap();
+
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| (candidate.report.name.as_str(), candidate.report.bytes))
+                .collect::<Vec<_>>(),
+            vec![("live-backup-expired-b", 7)]
+        );
+        assert!(!state_dir.join("live-backup-expired-a").exists());
+        assert!(state_dir.join("live-backup-newest").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tidy_measures_only_older_expired_live_backups_when_all_are_expired() {
+        use std::time::{Duration as StdDuration, SystemTime};
+
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let now: i64 = 1_800_000_000;
+        for (name, age_secs) in [
+            ("live-backup-older", 40 * 86_400_u64),
+            ("live-backup-newest", 30 * 86_400),
+        ] {
+            let path = state_dir.join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("copy"), b"db-copy").unwrap();
+            let time = SystemTime::UNIX_EPOCH + StdDuration::from_secs(now as u64 - age_secs);
+            std::fs::File::open(&path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(time))
+                .unwrap();
+        }
+
+        let mut measured = Vec::new();
+        let candidates = tidy_backup_candidates_with(&state_dir, now, |path| {
+            measured.push(path.file_name().unwrap().to_string_lossy().into_owned());
+            directory_size(path)
+        })
+        .unwrap();
+
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| (candidate.report.name.as_str(), candidate.report.bytes))
+                .collect::<Vec<_>>(),
+            vec![("live-backup-older", 7)]
+        );
+        assert_eq!(
+            measured,
+            vec!["live-backup-older".to_string()],
+            "the newest expired copy is retained without a size walk"
+        );
+        assert!(state_dir.join("live-backup-newest").exists());
+    }
+
+    #[test]
+    fn tidy_plan_skips_an_entry_that_vanishes_while_the_state_directory_is_listed() {
+        use std::time::{Duration as StdDuration, SystemTime};
+
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        std::fs::create_dir(&state_dir).unwrap();
+        let old_time = SystemTime::UNIX_EPOCH + StdDuration::from_secs(1_700_000_000);
+        for (name, age) in [
+            ("thegn.db.pre-migrate-a.bak", 0),
+            ("thegn.db.pre-migrate-z.bak", 1),
+        ] {
+            let path = state_dir.join(name);
+            std::fs::write(&path, name.as_bytes()).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(
+                    std::fs::FileTimes::new().set_modified(old_time + StdDuration::from_secs(age)),
+                )
+                .unwrap();
+        }
+        // A file a running thegn removes mid-listing, e.g. an atomic-write temporary.
+        let transient = state_dir.join("config-snapshot.tmp");
+        std::fs::write(&transient, b"transient").unwrap();
+
+        let mut vanished = false;
+        let candidates = tidy_backup_candidates_with_hooks(
+            &state_dir,
+            1_800_000_000,
+            |path| {
+                if path.file_name() == transient.file_name() {
+                    std::fs::remove_file(path).unwrap();
+                    vanished = true;
+                }
+            },
+            |_| Ok(0),
+        )
+        .expect("an unrelated entry vanishing must not fail the plan");
+        assert!(vanished, "the transient entry was listed");
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.report.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["thegn.db.pre-migrate-a.bak"]
+        );
+    }
+
+    #[test]
+    fn vacuum_startup_count_never_fails_on_a_database_without_the_notification_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        // No database yet: nothing to count.
+        assert_eq!(
+            startup_prunable_notifications(&dir.path().join("absent.db"), 1_800_000_000),
+            0
+        );
+        // An existing file the first writable open still has to bootstrap.
+        let path = dir.path().join("state.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE unrelated(id INTEGER PRIMARY KEY);")
+            .unwrap();
+        drop(conn);
+        let read_only = open_read_only_current_or_immutable(&path).unwrap().unwrap();
+        assert!(
+            read_only
+                .expired_read_notification_count(1_800_000_000)
+                .is_err(),
+            "fixture: the count query itself fails here"
+        );
+        drop(read_only);
+        assert_eq!(startup_prunable_notifications(&path, 1_800_000_000), 0);
+
+        // A real database still reports what the startup prune will remove.
+        let (live_dir, db) = fixture();
+        db.put_notification("assigned", "fixture", "old and read", "")
+            .unwrap();
+        let state = live_dir.path().join("state.db");
+        let conn = rusqlite::Connection::open(&state).unwrap();
+        conn.execute("UPDATE notifications SET read = 1, created_at_ms = 1", [])
+            .unwrap();
+        drop(conn);
+        assert_eq!(startup_prunable_notifications(&state, 1_800_000_000), 1);
     }
 
     #[test]

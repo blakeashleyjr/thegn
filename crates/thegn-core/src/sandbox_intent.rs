@@ -83,8 +83,11 @@ pub enum IntentMount {
         /// Writable.
         rw: bool,
     },
-    /// The target's tool caches.
-    Caches,
+    /// The target's tool caches. An empty struct variant, not a unit one:
+    /// serde ignores extra keys on an internally tagged unit variant even
+    /// under `deny_unknown_fields`, so `{"role":"caches","host":"/x"}` would
+    /// decode. The wire spelling (`{"role":"caches"}`) is unchanged.
+    Caches {},
     /// A user mount, by its configured name.
     UserMount {
         /// The configured mount name.
@@ -121,7 +124,7 @@ mod tests {
             git_mode: Some("read-only".into()),
             mounts: vec![
                 IntentMount::Worktree { rw: true },
-                IntentMount::Caches,
+                IntentMount::Caches {},
                 IntentMount::UserMount {
                     name: "datasets".into(),
                     rw: false,
@@ -178,6 +181,15 @@ mod tests {
 
         let mount = serde_json::json!({ "role": "worktree", "rw": true, "host": "/wt" });
         assert!(serde_json::from_value::<IntentMount>(mount).is_err());
+
+        // Every role refuses extra keys, the field-less `caches` included.
+        let caches = serde_json::json!({ "role": "caches", "host": "/home/u" });
+        assert!(serde_json::from_value::<IntentMount>(caches).is_err());
+        let caches = serde_json::json!({ "role": "caches" });
+        assert_eq!(
+            serde_json::from_value::<IntentMount>(caches).unwrap(),
+            IntentMount::Caches {}
+        );
 
         let unknown_role = serde_json::json!({ "role": "home" });
         assert!(serde_json::from_value::<IntentMount>(unknown_role).is_err());

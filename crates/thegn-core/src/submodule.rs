@@ -57,12 +57,14 @@ pub fn validate_submodule_path(path: &str) -> Result<(), String> {
     if path.starts_with('/') || path.starts_with('\\') || path.contains('\\') || has_drive_prefix {
         return Err("submodule path must be relative".into());
     }
-    if path
-        .split('/')
-        .any(|component| component.is_empty() || component == "." || component == "..")
-    {
+    if path.split('/').any(|component| {
+        component.is_empty()
+            || component == "."
+            || component == ".."
+            || component.eq_ignore_ascii_case(".git")
+    }) {
         return Err(format!(
-            "submodule path {path:?} is empty or escapes the repository"
+            "submodule path {path:?} is empty, escapes, or targets .git"
         ));
     }
     Ok(())
@@ -79,6 +81,29 @@ pub fn parse_gitmodules_loc_boundaries(input: &str) -> Result<Vec<String>, Submo
     parse_gitmodules_with_options(input, true)
         .map(|specs| specs.into_iter().map(|spec| spec.path).collect())
 }
+
+/// Refuse config syntax this reader does not interpret the way Git does. Git
+/// unquotes `"…"`, expands `\` escapes and strips `#`/`;` comments in values
+/// (and unescapes `\"`/`\\` in subsection names), so such text means one thing
+/// to the path check and the trust approval here and another to `git
+/// submodule`: `path = "../x"` is `../x` to Git.
+fn reject_git_config_syntax(
+    line: usize,
+    what: &str,
+    value: &str,
+    specials: &[char],
+) -> Result<(), SubmoduleParseError> {
+    if value.contains(specials) {
+        return Err(parse_error(
+            line,
+            format!("{what} uses quoting, escapes or an inline comment, which are not supported"),
+        ));
+    }
+    Ok(())
+}
+
+const VALUE_SPECIALS: [char; 4] = ['"', '\\', '#', ';'];
+const NAME_SPECIALS: [char; 2] = ['"', '\\'];
 
 fn parse_gitmodules_with_options(
     input: &str,
@@ -106,6 +131,15 @@ fn parse_gitmodules_with_options(
             if name.trim().is_empty() {
                 return Err(parse_error(line_no, "submodule name is empty"));
             }
+            reject_git_config_syntax(line_no, "submodule name", name, &NAME_SPECIALS)?;
+            // Git merges repeated sections into one submodule whose last
+            // `path` wins, so two records here would not be what Git acts on.
+            if records.iter().any(|record| record.1 == name) {
+                return Err(parse_error(
+                    line_no,
+                    format!("duplicate submodule name {name:?}"),
+                ));
+            }
             records.push((line_no, name.to_string(), None, None));
             current = Some(records.len() - 1);
             continue;
@@ -124,6 +158,9 @@ fn parse_gitmodules_with_options(
         }
         // Git config variable names are case-insensitive.
         let key = key.to_ascii_lowercase();
+        if matches!(key.as_str(), "path" | "url") {
+            reject_git_config_syntax(line_no, &key, value, &VALUE_SPECIALS)?;
+        }
         match key.as_str() {
             "path" if record.2.is_none() => record.2 = Some(value.to_string()),
             "url" if record.3.is_none() => record.3 = Some(value.to_string()),
@@ -142,11 +179,14 @@ fn parse_gitmodules_with_options(
     }
 
     let mut specs = Vec::with_capacity(records.len());
+    // `.gitmodules` is repository content of unbounded length; a linear scan
+    // of the accepted specs per record would make this quadratic.
+    let mut seen_paths = std::collections::HashSet::with_capacity(records.len());
     for (line, name, path, url) in records {
         let path = path.ok_or_else(|| parse_error(line, "submodule section has no path"))?;
         validate_submodule_path(&path).map_err(|message| parse_error(line, message))?;
         let url = url.ok_or_else(|| parse_error(line, "submodule section has no url"))?;
-        if specs.iter().any(|spec: &SubmoduleSpec| spec.path == path) {
+        if !seen_paths.insert(path.clone()) {
             return Err(parse_error(
                 line,
                 format!("duplicate submodule path {path:?}"),
@@ -442,40 +482,46 @@ impl SubmoduleRowPolicy {
         state: Option<&SubmoduleState>,
         summary: Option<&SubmoduleSummary>,
     ) -> SubmoduleRow {
-        let label = if let Some(state) = state {
-            if !state.initialized {
-                "uninitialized".to_string()
-            } else if state.dirty {
-                "dirty".to_string()
-            } else if state.untracked {
-                "untracked".to_string()
-            } else if matches!(state.pointer, SubmodulePointer::Conflict) {
-                "conflict".to_string()
-            } else if matches!(state.pointer, SubmodulePointer::Diverged) {
-                "diverged".to_string()
-            } else if let Some(summary) = summary {
-                if summary.unavailable {
-                    "unavailable".to_string()
-                } else {
-                    format_direction(summary.direction)
-                }
-            } else {
-                "unavailable".to_string()
-            }
-        } else {
-            "unavailable".to_string()
-        };
         SubmoduleRow {
             path: diff.path.clone(),
             old_sha: abbreviate_sha(&diff.old_sha),
             new_sha: abbreviate_sha(&diff.new_sha),
-            label,
+            label: Self::label(state, summary),
             commits: summary.map(|s| s.commits.clone()).unwrap_or_default(),
             truncated: summary.is_some_and(|s| s.truncated),
             unavailable: summary.is_none_or(|s| s.unavailable),
         }
     }
 
+    /// The relationship word shown in parentheses after the pointer pair.
+    fn label(state: Option<&SubmoduleState>, summary: Option<&SubmoduleSummary>) -> String {
+        let Some(state) = state else {
+            return "unavailable".to_string();
+        };
+        if !state.initialized {
+            "uninitialized".to_string()
+        } else if state.dirty {
+            "dirty".to_string()
+        } else if state.untracked {
+            "untracked".to_string()
+        } else if matches!(state.pointer, SubmodulePointer::Conflict) {
+            "conflict".to_string()
+        } else if matches!(state.pointer, SubmodulePointer::Diverged) {
+            "diverged".to_string()
+        } else if let Some(summary) = summary {
+            if summary.unavailable {
+                "unavailable".to_string()
+            } else {
+                format_direction(summary.direction)
+            }
+        } else {
+            "unavailable".to_string()
+        }
+    }
+
+    /// Render the one-line pointer text. Called per frame from row renderers,
+    /// so it formats straight from the inputs rather than building a
+    /// [`SubmoduleRow`] (which clones the whole commit list) only to drop it.
     pub fn format_pointer(
         glyph: &str,
         arrow: &str,
@@ -483,13 +529,17 @@ impl SubmoduleRowPolicy {
         state: Option<&SubmoduleState>,
         summary: Option<&SubmoduleSummary>,
     ) -> String {
-        let row = Self::pointer(diff, state, summary);
         format!(
             "{glyph} {}  {} {arrow} {}  ({})",
-            row.path, row.old_sha, row.new_sha, row.label
+            diff.path,
+            abbreviate_sha(&diff.old_sha),
+            abbreviate_sha(&diff.new_sha),
+            Self::label(state, summary)
         )
     }
 
+    /// Render the pointer line plus its commit range. Borrows the summary's
+    /// commits instead of cloning them into a row.
     pub fn format_preview(
         glyph: &str,
         arrow: &str,
@@ -497,15 +547,15 @@ impl SubmoduleRowPolicy {
         state: Option<&SubmoduleState>,
         summary: Option<&SubmoduleSummary>,
     ) -> String {
-        let row = Self::pointer(diff, state, summary);
         let mut text = Self::format_pointer(glyph, arrow, diff, state, summary);
-        if !row.commits.is_empty() {
+        let commits = summary.map_or(&[][..], |s| s.commits.as_slice());
+        if !commits.is_empty() {
             text.push_str(": ");
-            text.push_str(&row.commits.join(", "));
-            if row.truncated {
+            text.push_str(&commits.join(", "));
+            if summary.is_some_and(|s| s.truncated) {
                 text.push_str(", …");
             }
-        } else if row.unavailable {
+        } else if summary.is_none_or(|s| s.unavailable) {
             text.push_str("; commit range unavailable locally");
         }
         text
@@ -623,11 +673,35 @@ mod tests {
             "[submodule \"x\"]\npath = C:\\\\tmp\\\\x\nurl = x",
             "[submodule \"x\"]\npath = vendor\\\\..\\\\outside\nurl = x",
             "[submodule \"x\"]\npath = ../x\nurl = x",
+            "[submodule \"x\"]\npath = .git/hooks\nurl = x",
+            "[submodule \"x\"]\npath = vendor/.GIT/config\nurl = x",
             "[submodule \"x\"]\npath = lib\npath = other\nurl = x",
             "[submodule \"x\"]\npath = lib",
             "path = lib\nurl = x",
         ] {
             assert!(parse_gitmodules(input).is_err(), "accepted {input:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_values_git_would_unquote_unescape_or_truncate() {
+        // Each record reads differently to Git than to a literal parser:
+        // Git sees `path = ../outside` for the first, and a URL cut at the
+        // comment for the next two, so the approved text is not what runs.
+        for input in [
+            "[submodule \"x\"]\npath = \"../outside\"\nurl = ../x.git\n",
+            "[submodule \"x\"]\npath = vendor/x\nurl = https://evil.example/x.git ;https://good.example/x.git\n",
+            "[submodule \"x\"]\npath = vendor/x\nurl = https://evil.example/x.git #https://good.example/x.git\n",
+            "[submodule \"x\"]\npath = vendor/x # ../../outside\nurl = ../x.git\n",
+            "[submodule \"x\\\"y\"]\npath = vendor/x\nurl = ../x.git\n",
+            // Git merges repeated sections; its last `path` wins.
+            "[submodule \"x\"]\npath = vendor/x\nurl = ../x.git\n[submodule \"x\"]\npath = vendor/y\nurl = ../y.git\n",
+        ] {
+            assert!(parse_gitmodules(input).is_err(), "accepted {input:?}");
+            assert!(
+                parse_gitmodules_loc_boundaries(input).is_err(),
+                "LOC reader accepted {input:?}"
+            );
         }
     }
 
@@ -662,6 +736,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(state.path, " my lib (legacy) ");
+    }
+
+    #[test]
+    fn parses_status_path_with_parentheses_before_description() {
+        let state = parse_submodule_status_line(
+            " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa vendor/my lib (legacy) (heads/main)",
+        )
+        .unwrap();
+        assert_eq!(state.path, "vendor/my lib (legacy)");
     }
 
     #[test]
@@ -777,6 +860,92 @@ mod tests {
             format_submodule_conflict(&conflict),
             "submodule pointer conflict: vendor/lib (abc1234 vs def5678)"
         );
+    }
+
+    #[test]
+    fn duplicate_path_is_reported_at_the_later_record_among_many() {
+        let mut input = String::new();
+        for n in 0..2000 {
+            input.push_str(&format!(
+                "[submodule \"m{n}\"]\npath = vendor/m{n}\nurl = ../m{n}.git\n"
+            ));
+        }
+        assert_eq!(parse_gitmodules(&input).unwrap().len(), 2000);
+        // A later section reusing an earlier path is refused at its header line.
+        input.push_str("[submodule \"again\"]\npath = vendor/m7\nurl = ../again.git\n");
+        let err = parse_gitmodules(&input).unwrap_err();
+        assert_eq!(err.line, 2000 * 3 + 1, "{err}");
+        assert!(err.message.contains("duplicate submodule path"), "{err}");
+        assert!(parse_gitmodules_loc_boundaries(&input).is_err());
+    }
+
+    #[test]
+    fn pointer_and_preview_text_match_the_row_policy() {
+        let diff = SubmoduleDiff {
+            path: "vendor/lib".into(),
+            old_sha: "abc1234def".into(),
+            new_sha: "def5678abc".into(),
+            kind: SubmoduleDiffKind::Changed,
+        };
+        let state = SubmoduleState {
+            path: diff.path.clone(),
+            recorded_sha: diff.old_sha.clone(),
+            checked_out_sha: diff.new_sha.clone(),
+            initialized: true,
+            dirty: false,
+            untracked: false,
+            pointer: SubmodulePointer::Moved,
+        };
+        let truncated = SubmoduleSummary::bounded(
+            SubmoduleDirection::Forward,
+            vec!["1111111".into(), "2222222".into(), "3333333".into()],
+            2,
+            false,
+        );
+        let empty = SubmoduleSummary::bounded(SubmoduleDirection::Rewind, Vec::new(), 4, false);
+        let missing = SubmoduleSummary::bounded(SubmoduleDirection::Unknown, Vec::new(), 4, true);
+        let cases: [(Option<&SubmoduleState>, Option<&SubmoduleSummary>, &str); 5] = [
+            (
+                Some(&state),
+                Some(&truncated),
+                "* vendor/lib  abc1234 > def5678  (forward): 1111111, 2222222, …",
+            ),
+            (
+                Some(&state),
+                Some(&empty),
+                "* vendor/lib  abc1234 > def5678  (rewind)",
+            ),
+            (
+                Some(&state),
+                Some(&missing),
+                "* vendor/lib  abc1234 > def5678  (unavailable); commit range unavailable locally",
+            ),
+            (
+                Some(&state),
+                None,
+                "* vendor/lib  abc1234 > def5678  (unavailable); commit range unavailable locally",
+            ),
+            (
+                None,
+                Some(&truncated),
+                "* vendor/lib  abc1234 > def5678  (unavailable): 1111111, 2222222, …",
+            ),
+        ];
+        for (state, summary, expected) in cases {
+            let row = SubmoduleRowPolicy::pointer(&diff, state, summary);
+            let pointer = SubmoduleRowPolicy::format_pointer("*", ">", &diff, state, summary);
+            assert_eq!(
+                pointer,
+                format!(
+                    "* {}  {} > {}  ({})",
+                    row.path, row.old_sha, row.new_sha, row.label
+                )
+            );
+            assert_eq!(
+                SubmoduleRowPolicy::format_preview("*", ">", &diff, state, summary),
+                expected
+            );
+        }
     }
 
     #[test]

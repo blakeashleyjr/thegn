@@ -125,12 +125,17 @@ fn default_lookup(key: &str, args: Option<&HashMap<Cow<'static, str>, FluentValu
 }
 
 fn clean_lookup(rendered: String, key: &str) -> String {
+    const ISOLATES: [char; 2] = ['\u{2068}', '\u{2069}'];
     if rendered.starts_with("Unknown localization key:") {
         key.to_string()
-    } else {
+    } else if rendered.contains(ISOLATES) {
         // Fluent isolates interpolated values; the TUI composes directionality
         // itself and must not count those zero-width controls as layout cells.
-        rendered.replace(['\u{2068}', '\u{2069}'], "")
+        rendered.replace(ISOLATES, "")
+    } else {
+        // Chrome draw sites look up labels every frame; plain messages carry
+        // no isolates, so keep Fluent's buffer instead of copying it.
+        rendered
     }
 }
 
@@ -165,6 +170,19 @@ mod tests {
         assert_eq!(t!("hello-world"), "Hello World!");
         assert_eq!(t!("workspace-title", name = "thegn"), "Workspace: thegn");
         assert_eq!(t!("missing-key"), "missing-key");
+    }
+
+    #[test]
+    fn clean_lookup_reuses_the_buffer_when_no_isolates_are_present() {
+        let rendered = String::from("Hello World!");
+        let ptr = rendered.as_ptr();
+        let cleaned = clean_lookup(rendered, "hello-world");
+        assert_eq!(cleaned, "Hello World!");
+        assert_eq!(cleaned.as_ptr(), ptr, "plain text must not be copied");
+
+        let isolated = clean_lookup("Workspace: \u{2068}thegn\u{2069}".into(), "k");
+        assert_eq!(isolated, "Workspace: thegn");
+        assert_eq!(clean_lookup("Unknown localization key: k".into(), "k"), "k");
     }
 
     #[test]

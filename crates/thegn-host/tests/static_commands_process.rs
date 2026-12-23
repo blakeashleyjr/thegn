@@ -607,6 +607,41 @@ fn paths_alias_registration_help_and_version_keep_their_output_contract() {
     fixture.close();
 }
 
+#[cfg(unix)]
+#[test]
+fn completions_accept_a_non_utf8_argv0() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::process::CommandExt;
+
+    let mut fixture = Fixture::new();
+    let arg0 = OsString::from_vec(b"/opt/caf\xe9/tg\xe9".to_vec());
+    for args in [
+        &["completions", "bash"][..],
+        &["completions", "bash", "--static"][..],
+    ] {
+        let mut command = fixture.command(&fixture.binary(), args, None, false);
+        command.arg0(&arg0);
+        let output = fixture.run_command(command);
+        success(&output);
+        assert!(
+            output.stdout.contains("tg\u{fffd}"),
+            "registration must target the lossy argv[0] basename: {}",
+            output.stdout
+        );
+        if args.contains(&"--static") {
+            assert!(output.stdout.contains("automations"), "{}", output.stdout);
+        } else {
+            assert!(
+                output.stdout.contains("COMPLETE=\"bash\""),
+                "{}",
+                output.stdout
+            );
+        }
+    }
+    fixture.close();
+}
+
 #[test]
 fn configured_get_still_loads_file_and_runs_legacy_profile_startup() {
     let mut fixture = Fixture::new();
@@ -1168,6 +1203,25 @@ fn search_apply_refusal_reaches_stderr_and_preserves_contents() {
     assert!(output.stderr.contains("capped at 1"), "{}", output.stderr);
     assert!(output.stderr.contains("--max 0"), "{}", output.stderr);
     assert_eq!(fs::read_to_string(file).unwrap(), "foo\nfoo\n");
+    fixture.close();
+}
+
+#[test]
+fn theme_set_writes_the_selected_config_file() {
+    let mut fixture = Fixture::new();
+    let config = fixture.path("custom.toml");
+    fs::write(&config, "[theme]\npreset = \"storm\"\n").unwrap();
+
+    let output = fixture.run(&["theme", "set", "prism"], Some(&config), false);
+    assert!(output.status.success(), "stderr: {}", output.stderr);
+    let selected = fs::read_to_string(&config).unwrap();
+    assert!(selected.contains("preset = \"prism\""), "{selected}");
+    let default_config = fixture.path("config").join("thegn").join("config.toml");
+    assert!(
+        !default_config.exists(),
+        "theme set wrote {} instead of the selected --config file",
+        default_config.display()
+    );
     fixture.close();
 }
 
