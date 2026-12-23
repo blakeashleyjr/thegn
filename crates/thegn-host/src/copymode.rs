@@ -4,6 +4,10 @@
 //! outer terminal (the mouse-drag / keyboard-cursor UX that *builds* a selection
 //! is the terminal-verified layer on top).
 
+use std::borrow::Cow;
+
+use thegn_term::select::{AbsPoint, CellSide, SelectionKind, SelectionRange};
+
 use crate::emulator::GridCell;
 use crate::emulator::PaneEmulator;
 
@@ -39,6 +43,34 @@ pub fn should_copy_mouse_release(is_click: bool, has_selection: bool) -> bool {
     !is_click && has_selection
 }
 
+/// Two presses count as a double click inside this window, on one cell. The
+/// native client uses the same rule (`gui/thegn-gui/src/app/selection.rs`).
+pub const MULTI_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Counts rapid presses on one pane cell: 1 (cell), 2 (word), 3 (line), then
+/// back to 1.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClickTracker {
+    last: Option<(std::time::Instant, (u32, usize, usize), u8)>,
+}
+
+impl ClickTracker {
+    /// Register a press at `cell` (pane, row, column) at `now`; returns the
+    /// click count it completes.
+    pub fn register(&mut self, now: std::time::Instant, cell: (u32, usize, usize)) -> u8 {
+        let count = match self.last {
+            Some((at, last, n))
+                if last == cell && now.saturating_duration_since(at) <= MULTI_CLICK =>
+            {
+                n % 3 + 1
+            }
+            _ => 1,
+        };
+        self.last = Some((now, cell, count));
+        count
+    }
+}
+
 /// The visible, styled cells captured when a mouse drag begins.
 #[derive(Debug, Clone)]
 pub struct MouseFreeze {
@@ -46,6 +78,8 @@ pub struct MouseFreeze {
     pub cols: usize,
     pub display_offset: usize,
     pub cells: Vec<GridCell>,
+    /// Each row's [`PaneEmulator::row_wrap`].
+    pub wraps: Vec<Option<u16>>,
 }
 
 impl MouseFreeze {
@@ -53,7 +87,7 @@ impl MouseFreeze {
     pub fn capture(emu: &dyn PaneEmulator) -> Option<Self> {
         let rows = emu.size().0 as usize;
         let cols = emu.size().1 as usize;
-        let (grid, display_offset) = emu.grid_snapshot_with_offset()?;
+        let (grid, wraps, display_offset) = emu.grid_snapshot_with_offset()?;
         let cells: Vec<GridCell> = grid
             .into_iter()
             .flatten()
@@ -64,6 +98,7 @@ impl MouseFreeze {
             cols,
             display_offset,
             cells,
+            wraps,
         })
     }
 
@@ -80,37 +115,15 @@ impl MouseFreeze {
         if sr < 0 || er < 0 || er as usize >= self.rows || sc as usize >= self.cols {
             return String::new();
         }
-        let mut lines = Vec::new();
-        for row in sr as usize..=er as usize {
-            let (from, to) = if sr == er {
-                (sc as usize, ec.saturating_add(1) as usize)
-            } else if row == sr as usize {
-                (sc as usize, self.cols)
-            } else if row == er as usize {
-                (0, ec.saturating_add(1) as usize)
-            } else {
-                (0, self.cols)
-            };
-            let mut line = String::new();
-            let mut skip_spacer = false;
-            for col in from..to.min(self.cols) {
-                if skip_spacer {
-                    skip_spacer = false;
-                    continue;
-                }
-                match self.cell(row, col) {
-                    Some(cell) if !cell.text.is_empty() => {
-                        if unicode_width::UnicodeWidthStr::width(cell.text.as_str()) > 1 {
-                            skip_spacer = true;
-                        }
-                        line.push_str(&cell.text);
-                    }
-                    _ => line.push(' '),
-                }
-            }
-            lines.push(line.trim_end().to_string());
-        }
-        lines.join("\n")
+        extract_cells(
+            (sr, sc, er, ec),
+            self.cols as u16,
+            |row, col| {
+                self.cell(row as usize, col as usize)
+                    .map(|cell| Cow::Borrowed(cell.text.as_str()))
+            },
+            |row| self.wraps.get(row as usize).copied().flatten(),
+        )
     }
 }
 
@@ -183,45 +196,188 @@ pub fn whole(emu: &dyn PaneEmulator) -> Selection {
 }
 
 /// Extract the selected text from `emu`'s grid, linewise with first/last column
-/// bounds, trailing blanks per line trimmed, rows joined by `\n`.
+/// bounds. Rows the terminal soft-wrapped are joined back into the line the
+/// program printed; hard line ends become `\n`, with trailing blanks trimmed.
 pub fn extract(emu: &dyn PaneEmulator, sel: &Selection) -> String {
-    let (_, cols) = emu.size();
-    let (sr, sc, er, ec) = sel.bounds();
-    let mut lines = Vec::new();
+    extract_cells(
+        sel.bounds(),
+        emu.size().1,
+        |row, col| emu.cell_abs(row, col).map(|cell| Cow::Owned(cell.text)),
+        |row| emu.row_wrap(row),
+    )
+}
+
+/// The visible screen as one text line per grid row: a soft wrap stays a line
+/// break, for callers that show the screen's own layout.
+pub fn screen_rows(emu: &dyn PaneEmulator) -> String {
+    extract_cells(
+        whole(emu).bounds(),
+        emu.size().1,
+        |row, col| emu.cell_abs(row, col).map(|cell| Cow::Owned(cell.text)),
+        |_| None,
+    )
+}
+
+/// The one extraction loop behind [`extract`], [`screen_rows`] and
+/// [`MouseFreeze::extract`]. `wrap` is [`PaneEmulator::row_wrap`] for a row.
+fn extract_cells<'a>(
+    (sr, sc, er, ec): (i32, u16, i32, u16),
+    cols: u16,
+    cell: impl Fn(i32, u16) -> Option<Cow<'a, str>>,
+    wrap: impl Fn(i32) -> Option<u16>,
+) -> String {
+    let mut out = String::new();
     for r in sr..=er {
-        let (from, to) = if sr == er {
-            (sc, ec.saturating_add(1))
-        } else if r == sr {
-            (sc, cols)
-        } else if r == er {
-            (0, ec.saturating_add(1))
-        } else {
-            (0, cols)
-        };
+        let from = if r == sr { sc } else { 0 };
+        let to = if r == er { ec.saturating_add(1) } else { cols };
+        let wrapped = if r < er { wrap(r) } else { None };
+        let to = to.min(wrapped.unwrap_or(cols)).min(cols);
         let mut line = String::new();
         // Skip the spacer cell that trails a double-width glyph: the emulator
         // fills it with a blank, so copying it verbatim inserts a spurious space
         // after every CJK/emoji glyph. Keyed on display width (same reasoning as
         // compose_pane), which is emulator-agnostic.
         let mut skip_spacer = false;
-        for col in from..to.min(cols) {
+        for col in from..to {
             if skip_spacer {
                 skip_spacer = false;
                 continue;
             }
-            match emu.cell_abs(r, col) {
-                Some(c) if !c.text.is_empty() => {
-                    if unicode_width::UnicodeWidthStr::width(c.text.as_str()) > 1 {
+            match cell(r, col) {
+                Some(text) if !text.is_empty() => {
+                    if unicode_width::UnicodeWidthStr::width(text.as_ref()) > 1 {
                         skip_spacer = true;
                     }
-                    line.push_str(&c.text);
+                    line.push_str(&text);
                 }
                 _ => line.push(' '),
             }
         }
-        lines.push(line.trim_end().to_string());
+        if wrapped.is_some() {
+            out.push_str(&line);
+        } else {
+            out.push_str(line.trim_end());
+            if r < er {
+                out.push('\n');
+            }
+        }
     }
-    lines.join("\n")
+    out
+}
+
+// ---- Selections that outlive the button ---------------------------------
+//
+// Grid lines are numbered from the live screen's top, so every line of output
+// renumbers the text above it. The emulator already moves its own selection
+// along with the text (and drops it when the text is erased or leaves
+// history), whichever thread feeds it. The host therefore mirrors the mouse
+// gesture into the emulator and reads the position back before painting.
+
+impl From<SelectionRange> for Selection {
+    fn from(range: SelectionRange) -> Self {
+        Self {
+            anchor: (range.start.line, range.start.col),
+            cursor: (range.end.line, range.end.col),
+        }
+    }
+}
+
+/// Mark the pressed cell (viewport row and column) in the emulator, so the
+/// release can find the same text again after output has scrolled it.
+pub fn mark_press(emu: &mut dyn PaneEmulator, row: usize, col: usize) {
+    let (row, col) = (row as i32, col as u16);
+    emu.selection_start(SelectionKind::Simple, row, col, CellSide::Left);
+    emu.selection_update(row, col, CellSide::Right);
+}
+
+/// The absolute line the marked press (see [`mark_press`]) is on now.
+pub fn marked_line(emu: &dyn PaneEmulator) -> Option<i32> {
+    emu.selection_range().map(|range| range.start.line)
+}
+
+/// Select what a multi-click at viewport `(row, col)` means: the word for
+/// `count == 2`, the whole logical line (soft wraps included) for `3`. A word
+/// ends at any of `separators`; a separator is selected alone, or up to its
+/// partner when it is a matched bracket. `None` over a blank cell for a double
+/// click.
+pub fn select_multi(
+    emu: &mut dyn PaneEmulator,
+    count: u8,
+    row: usize,
+    col: usize,
+    separators: &str,
+) -> Option<Selection> {
+    let (row, col) = (row as i32, col as u16);
+    if count >= 3 {
+        emu.selection_start(SelectionKind::Lines, row, col, CellSide::Left);
+        return emu.selection_range().map(Into::into);
+    }
+    let is_separator =
+        |text: &str| !text.is_empty() && text.chars().all(|c| separators.contains(c));
+    let clicked = emu.cell(row as u16, col)?.text;
+    if clicked.trim().is_empty() && !emu_wide_spacer(emu, row, col) {
+        emu.selection_clear();
+        return None;
+    }
+    emu.set_word_separators(separators);
+    emu.selection_start(SelectionKind::Semantic, row, col, CellSide::Left);
+    let range = emu.selection_range()?;
+    let ends_on_separator = |p: AbsPoint| {
+        emu.cell_abs(p.line, p.col)
+            .is_some_and(|cell| is_separator(&cell.text))
+    };
+    let bracketed =
+        range.start != range.end && ends_on_separator(range.start) && ends_on_separator(range.end);
+    if is_separator(&clicked) && !clicked.trim().is_empty() && !bracketed {
+        mark_press(emu, row as usize, col as usize);
+        return emu.selection_range().map(Into::into);
+    }
+    Some(range.into())
+}
+
+/// Whether viewport `(row, col)` is the blank trailing half of a wide glyph.
+fn emu_wide_spacer(emu: &dyn PaneEmulator, row: i32, col: u16) -> bool {
+    col.checked_sub(1)
+        .and_then(|left| emu.cell(row as u16, left))
+        .is_some_and(|cell| unicode_width::UnicodeWidthStr::width(cell.text.as_str()) > 1)
+}
+
+/// Grow a multi-click selection to viewport `(row, col)`, by whole words or
+/// lines.
+pub fn extend_multi(emu: &mut dyn PaneEmulator, row: usize, col: usize) -> Option<Selection> {
+    emu.selection_update(row as i32, col as u16, CellSide::Right);
+    emu.selection_range().map(Into::into)
+}
+
+/// Keep the released `sel` highlighted: hand its exact cells to the emulator
+/// and return where they are now. `sel.anchor` must be in the coordinates the
+/// press was marked in. `None` when the copied `text` is no longer what those
+/// cells show (output rewrote or dropped it during the drag): a highlight
+/// there would claim text the user never selected.
+pub fn hold_released(emu: &mut dyn PaneEmulator, sel: &Selection, text: &str) -> Option<Selection> {
+    let (sr, sc, er, ec) = sel.bounds();
+    let origin = sel.anchor.0;
+    let held = emu
+        .selection_replace_relative(
+            AbsPoint::new(sr - origin, sc),
+            AbsPoint::new(er - origin, ec),
+        )
+        .map(Selection::from)
+        .filter(|held| extract(emu, held) == text);
+    if held.is_none() {
+        emu.selection_clear();
+    }
+    held
+}
+
+/// Where the held selection `sel` is now, or `None` once any of it is gone:
+/// its text was erased, or its first line scrolled out of history (the
+/// emulator then reports only the part that is left).
+pub fn follow_held(emu: &dyn PaneEmulator, sel: &Selection) -> Option<Selection> {
+    let (sr, sc, er, ec) = sel.bounds();
+    let now = Selection::from(emu.selection_range()?);
+    let (nsr, nsc, ner, nec) = now.bounds();
+    (ner - nsr == er - sr && (nsc, nec) == (sc, ec)).then_some(now)
 }
 
 /// Standard base64 (with padding) — a tiny encoder so we don't pull a dep just
@@ -478,6 +634,175 @@ mod tests {
             cursor: (0, 2),  // first visible line `ccc`
         };
         assert_eq!(extract(&e, &sel), "aaa\nbbb\nccc");
+    }
+
+    const SEPARATORS: &str = ",│`|:\"' ()[]{}<>\t";
+
+    /// The text a multi-click at `(row, col)` copies.
+    fn clicked(emu: &mut AlacrittyEmulator, count: u8, row: usize, col: usize) -> Option<String> {
+        select_multi(emu, count, row, col, SEPARATORS).map(|sel| extract(emu, &sel))
+    }
+
+    #[test]
+    fn rapid_presses_on_one_cell_count_to_three_and_wrap() {
+        let start = std::time::Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        let mut clicks = ClickTracker::default();
+        assert_eq!(clicks.register(at(0), (1, 2, 3)), 1);
+        assert_eq!(clicks.register(at(200), (1, 2, 3)), 2);
+        assert_eq!(clicks.register(at(400), (1, 2, 3)), 3);
+        assert_eq!(clicks.register(at(600), (1, 2, 3)), 1);
+        assert_eq!(clicks.register(at(700), (1, 2, 4)), 1, "another cell");
+        assert_eq!(clicks.register(at(800), (2, 2, 4)), 1, "another pane");
+        assert_eq!(clicks.register(at(1300), (2, 2, 4)), 1, "too slow");
+    }
+
+    #[test]
+    fn double_click_selects_a_word_up_to_its_separators() {
+        let mut e = AlacrittyEmulator::new(2, 40, 0);
+        e.advance(b"open src/main.rs:12 (foo, bar)");
+        assert_eq!(clicked(&mut e, 2, 0, 8).as_deref(), Some("src/main.rs"));
+        assert_eq!(clicked(&mut e, 2, 0, 0).as_deref(), Some("open"));
+        // A lone separator is not glued to the words around it.
+        assert_eq!(clicked(&mut e, 2, 0, 16).as_deref(), Some(":"));
+        // A matched bracket selects through its partner.
+        assert_eq!(clicked(&mut e, 2, 0, 20).as_deref(), Some("(foo, bar)"));
+        // Blank cells hold no word.
+        assert_eq!(clicked(&mut e, 2, 0, 4), None);
+        assert_eq!(clicked(&mut e, 2, 1, 10), None);
+        // The separators are configurable.
+        let sel = select_multi(&mut e, 2, 0, 10, " /").unwrap();
+        assert_eq!(extract(&e, &sel), "main.rs:12");
+    }
+
+    #[test]
+    fn a_multi_click_drag_grows_by_whole_words() {
+        let mut e = AlacrittyEmulator::new(1, 40, 0);
+        e.advance(b"alpha beta gamma");
+        select_multi(&mut e, 2, 0, 7, SEPARATORS).unwrap();
+        let sel = extend_multi(&mut e, 0, 13).unwrap();
+        assert_eq!(extract(&e, &sel), "beta gamma");
+        let sel = extend_multi(&mut e, 0, 2).unwrap();
+        assert_eq!(extract(&e, &sel), "alpha beta");
+    }
+
+    #[test]
+    fn triple_click_selects_the_whole_wrapped_line() {
+        let mut e = AlacrittyEmulator::new(4, 10, 10);
+        e.advance(b"first\r\nhello brave world\r\nlast");
+        for row in [1, 2] {
+            assert_eq!(
+                clicked(&mut e, 3, row, 1).as_deref(),
+                Some("hello brave world")
+            );
+        }
+        // A word cut by the wrap is one word, too: "brave" spans the edge.
+        assert_eq!(clicked(&mut e, 2, 1, 7).as_deref(), Some("brave"));
+    }
+
+    #[test]
+    fn soft_wrapped_rows_are_joined_and_hard_ends_are_not() {
+        let mut e = AlacrittyEmulator::new(4, 5, 10);
+        // "ab cd ef" wraps with a blank in the last column, which must stay.
+        e.advance(b"abcd efgh\r\nxy");
+        let sel = Selection {
+            anchor: (0, 0),
+            cursor: (2, 1),
+        };
+        assert_eq!(extract(&e, &sel), "abcd efgh\nxy");
+        let freeze = MouseFreeze::capture(&e).unwrap();
+        assert_eq!(freeze.extract(&sel), "abcd efgh\nxy");
+        // The plain screen dump keeps the grid's own rows.
+        assert_eq!(screen_rows(&e), "abcd\nefgh\nxy\n");
+    }
+
+    #[test]
+    fn a_wide_glyph_pushed_past_the_edge_adds_no_blank() {
+        // "界" needs two cells and only one is left, so the terminal pads the
+        // row and wraps. The pad is not text.
+        let mut e = AlacrittyEmulator::new(3, 5, 0);
+        e.advance("abcd界x".as_bytes());
+        let sel = Selection {
+            anchor: (0, 0),
+            cursor: (1, 2),
+        };
+        assert_eq!(extract(&e, &sel), "abcd界x");
+        assert_eq!(MouseFreeze::capture(&e).unwrap().extract(&sel), "abcd界x");
+        assert_eq!(clicked(&mut e, 2, 1, 0).as_deref(), Some("abcd界x"));
+        // Clicking the glyph's blank second half still hits the word.
+        assert_eq!(clicked(&mut e, 2, 1, 1).as_deref(), Some("abcd界x"));
+    }
+
+    /// Drag over row 0, columns 0..=4 of a 3-row pane and release.
+    fn hold_first_row(e: &mut AlacrittyEmulator, during: &[u8]) -> Option<Selection> {
+        mark_press(e, 0, 0);
+        let freeze = MouseFreeze::capture(e).unwrap();
+        let sel = Selection {
+            anchor: (0, 0),
+            cursor: (0, 4),
+        };
+        e.advance(during);
+        hold_released(e, &sel, &freeze.extract(&sel))
+    }
+
+    #[test]
+    fn a_held_selection_follows_its_text_and_ends_with_it() {
+        let mut e = AlacrittyEmulator::new(3, 20, 2);
+        e.advance(b"alpha\r\nbeta\r\ngamma");
+        // One line arrives during the drag: the text is already in history.
+        let held = hold_first_row(&mut e, b"\r\none").expect("text is still there");
+        assert_eq!(held.bounds(), (-1, 0, -1, 4));
+        assert_eq!(extract(&e, &held), "alpha");
+
+        e.advance(b"\r\ntwo");
+        let moved = follow_held(&e, &held).expect("still in history");
+        assert_eq!(extract(&e, &moved), "alpha");
+        // Scrolling the view does not move it.
+        e.scroll_up(2);
+        assert_eq!(follow_held(&e, &moved), Some(moved));
+        // The history holds two lines, so a third pushes the text out.
+        e.advance(b"\r\nthree");
+        assert_eq!(follow_held(&e, &moved), None);
+    }
+
+    #[test]
+    fn a_held_selection_ends_when_only_its_first_line_is_gone() {
+        let mut e = AlacrittyEmulator::new(3, 20, 1);
+        e.advance(b"alpha\r\nbeta\r\ngamma");
+        mark_press(&mut e, 0, 0);
+        let sel = Selection {
+            anchor: (0, 0),
+            cursor: (1, 3),
+        };
+        let held = hold_released(&mut e, &sel, "alpha\nbeta").unwrap();
+        e.advance(b"\r\none");
+        let held = follow_held(&e, &held).expect("both lines remain");
+        e.advance(b"\r\ntwo");
+        assert_eq!(follow_held(&e, &held), None);
+    }
+
+    #[test]
+    fn a_release_over_rewritten_text_holds_nothing() {
+        let mut e = AlacrittyEmulator::new(3, 20, 0);
+        e.advance(b"alpha");
+        // Overwritten in place, and erased: neither shows what was copied.
+        assert_eq!(hold_first_row(&mut e, b"\rOTHER"), None);
+        assert_eq!(hold_first_row(&mut e, b"\x1b[2J"), None);
+    }
+
+    #[test]
+    fn an_upward_drag_is_held_over_the_same_cells() {
+        let mut e = AlacrittyEmulator::new(3, 20, 5);
+        e.advance(b"alpha\r\nbeta");
+        mark_press(&mut e, 1, 1);
+        let sel = Selection {
+            anchor: (1, 1),
+            cursor: (0, 2),
+        };
+        let text = extract(&e, &sel);
+        assert_eq!(text, "pha\nbe");
+        let held = hold_released(&mut e, &sel, &text).unwrap();
+        assert_eq!(held.bounds(), sel.bounds());
     }
 
     #[test]

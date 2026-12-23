@@ -113,6 +113,8 @@
           clipboardImagePaste = false;
           clipboardMaxImageBytes = 1048576;
           clipboardAllowPaneWrites = true;
+          clipboardCopyOnSelect = false;
+          clipboardWordSeparators = " ,;";
           clipboardRemoteDir = "~/.cache/thegn/paste-hm";
           clipboardKeepHours = 12;
           clipboardPersistRegisters = true;

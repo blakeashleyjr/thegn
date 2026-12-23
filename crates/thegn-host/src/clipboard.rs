@@ -53,6 +53,8 @@ impl std::fmt::Display for CopyError {
 
 struct CopyJob {
     payload: Arc<[u8]>,
+    /// Also store the payload as the PRIMARY selection (middle-click paste).
+    primary: bool,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -141,6 +143,17 @@ impl Drop for Clipboard {
 /// Queue the latest clipboard value. Replacing a pending or active value
 /// cancels the older helper; cancellation is not reported as a failure.
 pub fn copy(text: &str) -> Result<(), CopyError> {
+    queue(text, false)
+}
+
+/// [`copy`] for text the user selected with the mouse: on platforms that have
+/// one, it also becomes the PRIMARY selection, so a middle click pastes it.
+/// Only the clipboard write is reported; PRIMARY is best-effort.
+pub fn copy_selection(text: &str) -> Result<(), CopyError> {
+    queue(text, true)
+}
+
+fn queue(text: &str, primary: bool) -> Result<(), CopyError> {
     let bytes = text.as_bytes();
     if bytes.len() > MAX_PAYLOAD_BYTES {
         if let Some(inner) = active_slot()
@@ -167,6 +180,7 @@ pub fn copy(text: &str) -> Result<(), CopyError> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let job = CopyJob {
         payload: Arc::from(bytes),
+        primary,
         cancelled,
     };
     let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -222,9 +236,31 @@ fn worker_loop(inner: Arc<ClipboardInner>) {
             state.current = Some(Arc::clone(&job.cancelled));
             job
         };
-        let succeeded = run_job(&job, Instant::now());
+        let succeeded = run_job(&job, &detect(), Instant::now());
         finish_job(&inner, &job, succeeded);
+        if job.primary && begin_primary(&inner, &job) {
+            let candidates = candidates_primary(std::env::consts::OS, on_wayland());
+            if !run_job(&job, &candidates, Instant::now()) {
+                tracing::debug!(target: "thegn::clipboard", "PRIMARY selection was not stored");
+            }
+            inner
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .current = None;
+        }
     }
+}
+
+/// Re-arm `job` as the in-flight one for its PRIMARY write, so a newer copy or
+/// a shutdown still cancels it. `false` when it was already superseded.
+fn begin_primary(inner: &ClipboardInner, job: &CopyJob) -> bool {
+    let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    if state.shutdown || state.pending.is_some() || job.cancelled.load(Ordering::Acquire) {
+        return false;
+    }
+    state.current = Some(Arc::clone(&job.cancelled));
+    true
 }
 
 fn finish_job(inner: &ClipboardInner, job: &CopyJob, succeeded: bool) {
@@ -264,10 +300,31 @@ pub fn candidates(os: &str, wayland: bool) -> Vec<Vec<&'static str>> {
     }
 }
 
+/// Ordered argv candidates that store the PRIMARY selection. Pure. Empty where
+/// the platform has no such selection.
+pub fn candidates_primary(os: &str, wayland: bool) -> Vec<Vec<&'static str>> {
+    match os {
+        "macos" | "windows" => Vec::new(),
+        _ if wayland => vec![
+            vec!["wl-copy", "--primary"],
+            vec!["xclip", "-selection", "primary"],
+            vec!["xsel", "--primary", "--input"],
+        ],
+        _ => vec![
+            vec!["xclip", "-selection", "primary"],
+            vec!["xsel", "--primary", "--input"],
+            vec!["wl-copy", "--primary"],
+        ],
+    }
+}
+
+fn on_wayland() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
 /// The candidate list for the live environment.
 fn detect() -> Vec<Vec<&'static str>> {
-    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-    candidates(std::env::consts::OS, wayland)
+    candidates(std::env::consts::OS, on_wayland())
 }
 
 /// Ordered clipboard-*read* argv candidates for `(os, wayland)` — the paste
@@ -295,14 +352,42 @@ pub fn paste_candidates(os: &str, wayland: bool) -> Vec<Vec<&'static str>> {
     }
 }
 
+/// Ordered argv candidates that read the PRIMARY selection. Pure; the read
+/// counterpart of [`candidates_primary`].
+pub fn paste_candidates_primary(os: &str, wayland: bool) -> Vec<Vec<&'static str>> {
+    match os {
+        "macos" | "windows" => Vec::new(),
+        _ if wayland => vec![
+            vec!["wl-paste", "--primary", "--no-newline"],
+            vec!["xclip", "-selection", "primary", "-o"],
+            vec!["xsel", "--primary", "--output"],
+        ],
+        _ => vec![
+            vec!["xclip", "-selection", "primary", "-o"],
+            vec!["xsel", "--primary", "--output"],
+            vec!["wl-paste", "--primary", "--no-newline"],
+        ],
+    }
+}
+
+/// What a middle click pastes: the PRIMARY selection, or the clipboard when
+/// PRIMARY is empty or the platform has none. Blocking, like [`paste`].
+pub fn paste_primary() -> Option<String> {
+    let deadline = Instant::now() + PASTE_OPERATION_BUDGET;
+    let candidates = paste_candidates_primary(std::env::consts::OS, on_wayland());
+    read_from_candidates(&candidates, deadline).or_else(paste)
+}
+
 /// Read the system clipboard, trying each candidate tool until one produces
 /// output. Returns `None` when no tool is installed or the clipboard is empty.
 /// Synchronous (a short subprocess) — call off the hot path; used for the `"+`
 /// register paste, a deliberate user action.
 pub fn paste() -> Option<String> {
-    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
     let deadline = Instant::now() + PASTE_OPERATION_BUDGET;
-    read_from_candidates(&paste_candidates(std::env::consts::OS, wayland), deadline)
+    read_from_candidates(
+        &paste_candidates(std::env::consts::OS, on_wayland()),
+        deadline,
+    )
 }
 
 /// Ordered clipboard-**image**-read argv candidates for `(os, wayland)`, each of
@@ -369,9 +454,8 @@ pub enum ImageRead {
 /// image read plus the subsequent transfer is not acceptable on the event
 /// loop) — called from the `paste_image` worker.
 pub fn read_image(max_bytes: u64) -> ImageRead {
-    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
     let deadline = Instant::now() + IMAGE_READ_OPERATION_BUDGET;
-    for argv in image_read_candidates(std::env::consts::OS, wayland) {
+    for argv in image_read_candidates(std::env::consts::OS, on_wayland()) {
         if Instant::now() >= deadline {
             return ImageRead::Timeout;
         }
@@ -530,13 +614,13 @@ fn cleanup_clipboard_child(child: &mut std::process::Child, group: &crate::platf
     }
 }
 
-fn run_job(job: &CopyJob, started: Instant) -> bool {
+fn run_job(job: &CopyJob, candidates: &[Vec<&str>], started: Instant) -> bool {
     let deadline = started + OPERATION_BUDGET;
-    for argv in detect() {
+    for argv in candidates {
         if job.cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
             return false;
         }
-        if pipe_to(&argv, Arc::clone(&job.payload), &job.cancelled, deadline) {
+        if pipe_to(argv, Arc::clone(&job.payload), &job.cancelled, deadline) {
             return true;
         }
     }
@@ -850,6 +934,57 @@ mod tests {
     }
 
     #[test]
+    fn candidates_primary_name_the_primary_selection() {
+        let wayland = candidates_primary("linux", true);
+        assert_eq!(wayland[0], vec!["wl-copy", "--primary"]);
+        let x11 = candidates_primary("linux", false);
+        assert_eq!(x11[0], vec!["xclip", "-selection", "primary"]);
+        assert_eq!(
+            paste_candidates_primary("linux", true)[0],
+            vec!["wl-paste", "--primary", "--no-newline"]
+        );
+        assert_eq!(
+            paste_candidates_primary("linux", false)[0],
+            vec!["xclip", "-selection", "primary", "-o"]
+        );
+        for wayland in [true, false] {
+            // Every fallback names PRIMARY: a plain one would read or
+            // overwrite the clipboard instead.
+            for argv in candidates_primary("linux", wayland)
+                .iter()
+                .chain(&paste_candidates_primary("linux", wayland))
+            {
+                assert!(
+                    argv.iter().any(|arg| arg.trim_matches('-') == "primary"),
+                    "{argv:?}"
+                );
+            }
+            for os in ["macos", "windows"] {
+                assert!(candidates_primary(os, wayland).is_empty());
+                assert!(paste_candidates_primary(os, wayland).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_superseded_copy_does_not_start_its_primary_write() {
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let mut clipboard = Clipboard::start(waker);
+        let job = CopyJob {
+            payload: Arc::from(&b"selected"[..]),
+            primary: true,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(begin_primary(&clipboard.inner, &job));
+        // A newer copy cancels the PRIMARY write that is now in flight.
+        supersede(&mut clipboard.inner.state.lock().unwrap());
+        assert!(job.cancelled.load(Ordering::Acquire));
+        assert!(!begin_primary(&clipboard.inner, &job));
+        clipboard.shutdown();
+    }
+
+    #[test]
     fn image_read_candidates_request_png_per_platform() {
         assert_eq!(
             image_read_candidates("macos", false),
@@ -953,6 +1088,7 @@ mod tests {
         clipboard.inner.state.lock().unwrap().current = Some(Arc::clone(&in_flight));
         let old_job = CopyJob {
             payload: Arc::from(&b"older copy"[..]),
+            primary: false,
             cancelled: Arc::clone(&in_flight),
         };
 

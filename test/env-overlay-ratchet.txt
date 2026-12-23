@@ -178,11 +178,15 @@ ci.provider
 ci.ttl_secs
 # clipboard.allow_pane_writes is a local-only safety choice and has no env override.
 clipboard.allow_pane_writes
+# clipboard.copy_on_select, clipboard.word_separators — per-user mouse
+# preferences, not ambient launcher overrides.
+clipboard.copy_on_select
 clipboard.image_paste
 clipboard.keep_hours
 clipboard.max_image_bytes
 clipboard.persist_registers
 clipboard.remote_dir
+clipboard.word_separators
 confirm_delete
 daemon.enabled
 daemon.headless_producers

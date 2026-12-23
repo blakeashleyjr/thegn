@@ -1822,6 +1822,13 @@ pub struct ClipboardConfig {
     /// `false`: enabling this is explicit user consent for pane output to
     /// change the clipboard; OSC 52 reads remain unsupported.
     pub allow_pane_writes: bool,
+    /// Copy text as soon as a mouse selection ends (drag, double or triple
+    /// click), to the clipboard and to the PRIMARY selection where there is
+    /// one. `false`: selecting only highlights; the copy key copies.
+    pub copy_on_select: bool,
+    /// The characters that end a word when a double click selects one. Blank
+    /// cells are spaces, so keep the space in this list.
+    pub word_separators: String,
 }
 
 impl Default for ClipboardConfig {
@@ -1833,6 +1840,8 @@ impl Default for ClipboardConfig {
             keep_hours: 24,
             persist_registers: false,
             allow_pane_writes: false,
+            copy_on_select: true,
+            word_separators: ",│`|:\"' ()[]{}<>\t".to_string(),
         }
     }
 }
