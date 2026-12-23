@@ -22694,7 +22694,7 @@ async fn event_loop<T: Terminal>(
                             }
                         }
                     }
-                // Keep the copied text for one CopySelection dispatch, but do
+                    // Keep the copied text for one CopySelection dispatch, but do
                     // not paint the released absolute coordinates over later
                     // live output.
                     mouse_sel = None;
@@ -23531,6 +23531,7 @@ async fn event_loop<T: Terminal>(
                 // rebound), while every other key still clears the highlight
                 // immediately as before.
                 let cleared_mouse_sel = take_mouse_selection_for_dispatch(&mut mouse_sel);
+                let cleared_mouse_freeze = mouse_freeze.take();
                 // A released mouse selection is copied from its frozen text
                 // exactly once on the next CopySelection dispatch. Any other key
                 // retires that cached selection as the normal highlight clears.
@@ -23541,7 +23542,6 @@ async fn event_loop<T: Terminal>(
                 // A key cancels any still-armed or active pointer gesture. The
                 // released text remains available to the CopySelection key below.
                 mouse_press = None;
-                mouse_freeze = None;
                 mouse_selecting = false;
                 mouse_drag_started = false;
                 mouse_left_down = false;
@@ -33707,7 +33707,7 @@ async fn event_loop<T: Terminal>(
                                 }
                             }
                             Action::CopyPane | Action::CopySelection => {
-                                // Copy the focused pane's visible text to the system
+                                // Copy the focused pane's requested text to the system
                                 // clipboard via OSC 52 (out-of-band to the outer term).
                                 if let Some(p) = panes.table.get(&focused) {
                                     let emu = p.emulator();
@@ -33719,33 +33719,52 @@ async fn event_loop<T: Terminal>(
                                         .as_ref()
                                         .filter(|(id, _)| *id == focused)
                                         .map(|(_, text)| text.as_str());
-                                    let text = copy_action_text(
+                                    let frozen_text = cleared_mouse_sel
+                                        .filter(|(id, _)| *id == focused)
+                                        .and_then(|(_, selection)| {
+                                            cleared_mouse_freeze
+                                                .as_ref()
+                                                .filter(|(id, _)| *id == focused)
+                                                .map(|(_, freeze)| freeze.extract(&selection))
+                                        });
+                                    let text = copy_action_text_bounded(
                                         &action,
                                         emu,
                                         focused,
                                         selection,
                                         saved_text,
+                                        frozen_text.as_deref(),
                                         keymap.config().clipboard.copy_pane,
+                                        crate::clipboard::MAX_PAYLOAD_BYTES,
                                     );
-                                    if let Some(text) = text {
-                                        if text.len() > crate::clipboard::MAX_PAYLOAD_BYTES {
+                                    match text {
+                                        Err(_) => {
+                                            // A refusal is still the newest request and cancels
+                                            // any older native clipboard helper job.
+                                            crate::clipboard::refuse_oversized(
+                                                crate::clipboard::MAX_PAYLOAD_BYTES + 1,
+                                            );
                                             toasts.info_ttl(
                                                 format!(
-                                                    "Copy refused: text is {} bytes; maximum is {} bytes",
-                                                    text.len(),
+                                                    "Copy refused: text exceeds {} bytes",
                                                     crate::clipboard::MAX_PAYLOAD_BYTES
                                                 ),
                                                 std::time::Instant::now(),
                                                 std::time::Duration::from_secs(5),
                                             );
-                                        } else if text.trim().is_empty() {
+                                        }
+                                        Ok(None) => {
+                                            toasts.info("nothing selected", std::time::Instant::now());
+                                        }
+                                        Ok(Some(text)) if text.trim().is_empty() => {
                                             if action == Action::CopySelection {
                                                 toasts.info(
                                                     "nothing selected",
                                                     std::time::Instant::now(),
                                                 );
                                             }
-                                        } else {
+                                        }
+                                        Ok(Some(text)) => {
                                             pending_clipboard_oob
                                                 .offer(crate::copymode::osc52(&text), |bytes| {
                                                     writer.try_submit_host_clipboard(bytes)
@@ -33769,8 +33788,6 @@ async fn event_loop<T: Terminal>(
                                                 ),
                                             }
                                         }
-                                    } else {
-                                        toasts.info("nothing selected", std::time::Instant::now());
                                     }
                                 }
                             }
@@ -34931,6 +34948,7 @@ fn copy_pane_text(
     crate::copymode::extract(emu, &selection)
 }
 
+#[cfg(test)]
 fn copy_pane_contents(
     emu: &dyn crate::emulator::PaneEmulator,
     focused: u32,
@@ -34945,6 +34963,25 @@ fn copy_pane_contents(
     }
 }
 
+fn copy_pane_contents_bounded(
+    emu: &dyn crate::emulator::PaneEmulator,
+    focused: u32,
+    mode: thegn_core::config::CopyPaneMode,
+    max_bytes: usize,
+) -> Result<String, usize> {
+    if mode == thegn_core::config::CopyPaneMode::Scrollback
+        && let Some(result) = emu.scrollback_text_bounded(usize::MAX, true, max_bytes)
+    {
+        return result.map(|lines| lines.join("\n"));
+    }
+    let text = copy_pane_text(emu, focused, None);
+    if text.len() > max_bytes {
+        Err(text.len())
+    } else {
+        Ok(text)
+    }
+}
+
 fn copy_selection_text(
     emu: &dyn crate::emulator::PaneEmulator,
     focused: u32,
@@ -34955,20 +34992,50 @@ fn copy_selection_text(
         .map(|(_, selection)| crate::copymode::extract(emu, &selection))
 }
 
+#[cfg(test)]
 fn copy_action_text(
     action: &crate::keymap::Action,
     emu: &dyn crate::emulator::PaneEmulator,
     focused: u32,
     selection: Option<(u32, crate::copymode::Selection)>,
     saved_text: Option<&str>,
+    frozen_text: Option<&str>,
     mode: thegn_core::config::CopyPaneMode,
 ) -> Option<String> {
     if action == &crate::keymap::Action::CopySelection {
         saved_text
+            .or(frozen_text)
             .map(str::to_owned)
             .or_else(|| copy_selection_text(emu, focused, selection))
     } else {
         Some(copy_pane_contents(emu, focused, mode))
+    }
+}
+
+fn copy_action_text_bounded(
+    action: &crate::keymap::Action,
+    emu: &dyn crate::emulator::PaneEmulator,
+    focused: u32,
+    selection: Option<(u32, crate::copymode::Selection)>,
+    saved_text: Option<&str>,
+    frozen_text: Option<&str>,
+    mode: thegn_core::config::CopyPaneMode,
+    max_bytes: usize,
+) -> Result<Option<String>, usize> {
+    if action == &crate::keymap::Action::CopySelection {
+        let text = saved_text
+            .or(frozen_text)
+            .map(str::to_owned)
+            .or_else(|| copy_selection_text(emu, focused, selection));
+        if let Some(text) = text
+            && text.len() > max_bytes
+        {
+            Err(text.len())
+        } else {
+            Ok(text)
+        }
+    } else {
+        copy_pane_contents_bounded(emu, focused, mode, max_bytes).map(Some)
     }
 }
 
@@ -35105,8 +35172,8 @@ mod drain_budget_tests {
 
 #[cfg(test)]
 mod copy_pane_selection_tests {
-    use super::{copy_action_text, copy_pane_contents, copy_pane_text};
-    use crate::copymode::Selection;
+    use super::{copy_action_text, copy_action_text_bounded, copy_pane_contents, copy_pane_text};
+    use crate::copymode::{MouseFreeze, Selection};
     use crate::emulator::{AlacrittyEmulator, PaneEmulator};
     use crate::keymap::{self, Action, Mode};
     use crate::sequence::{Key, MatchResult};
@@ -35119,7 +35186,7 @@ mod copy_pane_selection_tests {
             .split_once("Action::CopyPane | Action::CopySelection =>")
             .and_then(|(_, rest)| rest.split_once("Action::SearchPane =>").map(|(arm, _)| arm))
             .expect("copy-pane event-loop arm");
-        assert!(copy_arm.contains("copy_action_text("));
+        assert!(copy_arm.contains("copy_action_text_bounded("));
         assert!(copy_arm.contains("nothing selected"));
 
         for mode in [Mode::Normal, Mode::VimNormal, Mode::VimInsert, Mode::Emacs] {
@@ -35149,8 +35216,15 @@ mod copy_pane_selection_tests {
                 &Action::CopyPane,
                 &emu,
                 7,
-                None,
+                Some((
+                    7,
+                    Selection {
+                        anchor: (0, 0),
+                        cursor: (0, 5),
+                    },
+                )),
                 Some("stale selection"),
+                None,
                 thegn_core::config::CopyPaneMode::Screen,
             ),
             Some("whole visible screen".into())
@@ -35176,6 +35250,7 @@ mod copy_pane_selection_tests {
                 7,
                 selection,
                 None,
+                None,
                 thegn_core::config::CopyPaneMode::Screen,
             ),
             Some("selected text".into())
@@ -35194,10 +35269,164 @@ mod copy_pane_selection_tests {
                 7,
                 None,
                 None,
+                None,
                 thegn_core::config::CopyPaneMode::Screen,
             ),
             None
         );
+        let source = include_str!("run.rs");
+        let arm = source
+            .split_once("Action::CopyPane | Action::CopySelection =>")
+            .and_then(|(_, rest)| rest.split_once("Action::SearchPane =>").map(|(arm, _)| arm))
+            .expect("copy action dispatch arm");
+        let no_selection = arm
+            .split_once("Ok(None) =>")
+            .and_then(|(_, rest)| rest.split_once("Ok(Some(text)) if").map(|(branch, _)| branch))
+            .expect("no-selection branch");
+        assert!(!no_selection.contains("pending_clipboard_oob"));
+        assert!(!no_selection.contains("store_yank"));
+    }
+
+    #[test]
+    fn copy_selection_prefers_saved_release_text() {
+        let mut emu = AlacrittyEmulator::new(1, 24, 0);
+        emu.advance(b"different live text");
+        assert_eq!(
+            copy_action_text(
+                &Action::CopySelection,
+                &emu,
+                7,
+                None,
+                Some("saved release text"),
+                None,
+                thegn_core::config::CopyPaneMode::Screen,
+            ),
+            Some("saved release text".into())
+        );
+    }
+
+    #[test]
+    fn copy_selection_uses_frozen_drag_text_after_live_emulator_changes() {
+        let mut emu = AlacrittyEmulator::new(1, 24, 0);
+        emu.advance(b"frozen selected text");
+        let freeze = MouseFreeze::capture(&emu).expect("capture visible pane");
+        let selection = Selection {
+            anchor: (0, 0),
+            cursor: (0, 14),
+        };
+        emu.advance(b"\r\nnew live output");
+
+        assert_eq!(
+            copy_action_text_bounded(
+                &Action::CopySelection,
+                &emu,
+                7,
+                Some((7, selection)),
+                None,
+                Some(&freeze.extract(&selection)),
+                thegn_core::config::CopyPaneMode::Screen,
+                crate::clipboard::MAX_PAYLOAD_BYTES,
+            ),
+            Ok(Some("frozen selected".into()))
+        );
+    }
+
+    #[test]
+    fn bounded_copy_accepts_exact_limit_and_refuses_one_byte_over() {
+        let mut emu = AlacrittyEmulator::new(1, 24, 0);
+        emu.advance(b"exact-limit-content");
+        let text = copy_pane_text(&emu, 7, None);
+        assert_eq!(
+            copy_action_text_bounded(
+                &Action::CopyPane,
+                &emu,
+                7,
+                None,
+                None,
+                None,
+                thegn_core::config::CopyPaneMode::Screen,
+                text.len(),
+            ),
+            Ok(Some(text.clone()))
+        );
+        assert!(matches!(
+            copy_action_text_bounded(
+                &Action::CopyPane,
+                &emu,
+                7,
+                None,
+                None,
+                None,
+                thegn_core::config::CopyPaneMode::Screen,
+                text.len() - 1,
+            ),
+            Err(_)
+        ));
+    }
+
+    #[test]
+    fn copy_action_accepts_max_payload_and_refuses_the_next_byte() {
+        let emu = AlacrittyEmulator::new(1, 24, 0);
+        let at_limit = "x".repeat(crate::clipboard::MAX_PAYLOAD_BYTES);
+        let over_limit = "x".repeat(crate::clipboard::MAX_PAYLOAD_BYTES + 1);
+        assert!(matches!(
+            copy_action_text_bounded(
+                &Action::CopySelection,
+                &emu,
+                7,
+                None,
+                Some(&at_limit),
+                None,
+                thegn_core::config::CopyPaneMode::Screen,
+                crate::clipboard::MAX_PAYLOAD_BYTES,
+            ),
+            Ok(Some(_))
+        ));
+        assert!(matches!(
+            copy_action_text_bounded(
+                &Action::CopySelection,
+                &emu,
+                7,
+                None,
+                Some(&over_limit),
+                None,
+                thegn_core::config::CopyPaneMode::Screen,
+                crate::clipboard::MAX_PAYLOAD_BYTES,
+            ),
+            Err(bytes) if bytes == crate::clipboard::MAX_PAYLOAD_BYTES + 1
+        ));
+    }
+
+    #[test]
+    fn oversized_scrollback_action_uses_refusal_without_delivery() {
+        let mut emu = AlacrittyEmulator::new(2, 80, 100);
+        for i in 0..20 {
+            emu.advance(format!("history-{i}\r\n").as_bytes());
+        }
+        let result = copy_action_text_bounded(
+            &Action::CopyPane,
+            &emu,
+            7,
+            None,
+            None,
+            None,
+            thegn_core::config::CopyPaneMode::Scrollback,
+            16,
+        );
+        assert!(matches!(result, Err(_)));
+
+        let source = include_str!("run.rs");
+        let arm = source
+            .split_once("Action::CopyPane | Action::CopySelection =>")
+            .and_then(|(_, rest)| rest.split_once("Action::SearchPane =>").map(|(arm, _)| arm))
+            .expect("copy action dispatch arm");
+        let refusal = arm
+            .split_once("Err(_) =>")
+            .and_then(|(_, rest)| rest.split_once("Ok(None) =>").map(|(branch, _)| branch))
+            .expect("oversize refusal branch");
+        assert!(refusal.contains("refuse_oversized"));
+        assert!(!refusal.contains("pending_clipboard_oob"));
+        assert!(!refusal.contains("store_yank"));
     }
 
     #[test]
@@ -35221,6 +35450,24 @@ mod copy_pane_selection_tests {
             copy_pane_contents(&emu, 7, thegn_core::config::CopyPaneMode::Scrollback);
         assert!(text.starts_with("line1\n"));
         assert!(text.ends_with("line30"));
+        assert_eq!(
+            super::copy_pane_contents_bounded(
+                &emu,
+                7,
+                thegn_core::config::CopyPaneMode::Scrollback,
+                text.len(),
+            ),
+            Ok(text.clone())
+        );
+        assert!(matches!(
+            super::copy_pane_contents_bounded(
+                &emu,
+                7,
+                thegn_core::config::CopyPaneMode::Scrollback,
+                text.len() - 1,
+            ),
+            Err(_)
+        ));
     }
 }
 

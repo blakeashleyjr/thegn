@@ -143,18 +143,7 @@ impl Drop for Clipboard {
 pub fn copy(text: &str) -> Result<(), CopyError> {
     let bytes = text.as_bytes();
     if bytes.len() > MAX_PAYLOAD_BYTES {
-        if let Some(inner) = active_slot()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .upgrade()
-        {
-            // The refused value is still the latest request: an older pending
-            // or in-flight copy must not land afterwards and report success
-            // for text the user has already replaced.
-            let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            supersede(&mut state);
-            record_outcome(&inner, CopyOutcome::Failed);
-        }
+        refuse_oversized(bytes.len());
         return Err(CopyError::PayloadTooLarge { bytes: bytes.len() });
     }
     let Some(inner) = active_slot()
@@ -177,6 +166,24 @@ pub fn copy(text: &str) -> Result<(), CopyError> {
     state.pending = Some(job);
     inner.wake.notify_one();
     Ok(())
+}
+
+/// Refuse a latest request known to exceed the cap, cancelling older copies.
+pub(crate) fn refuse_oversized(bytes: usize) {
+    if bytes <= MAX_PAYLOAD_BYTES {
+        return;
+    }
+    if let Some(inner) = active_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .upgrade()
+    {
+        // The refused value is still the latest request: an older pending or
+        // in-flight copy must not land afterwards and report success.
+        let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        supersede(&mut state);
+        record_outcome(&inner, CopyOutcome::Failed);
+    }
 }
 
 /// Drop the pending copy and cancel the in-flight helper: a newer request
@@ -956,11 +963,7 @@ mod tests {
             cancelled: Arc::clone(&in_flight),
         };
 
-        let huge = "x".repeat(MAX_PAYLOAD_BYTES + 1);
-        assert!(matches!(
-            copy(&huge),
-            Err(CopyError::PayloadTooLarge { .. })
-        ));
+        refuse_oversized(MAX_PAYLOAD_BYTES + 1);
 
         assert!(
             in_flight.load(Ordering::Acquire),

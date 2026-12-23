@@ -1997,7 +1997,6 @@ fn every_numeric_option_matches_its_destination_range() {
         ("sessionRestoreGraceSecs", "session.restore_grace_secs"),
         ("sessionResidentPoolLimit", "session.resident_pool_limit"),
         ("clipboardMaxImageBytes", "clipboard.max_image_bytes"),
-        ("clipboardCopyPane", "clipboard.copy_pane"),
         ("clipboardKeepHours", "clipboard.keep_hours"),
         ("locScanIntervalSecs", "loc.scan_interval_secs"),
         ("locMaxScanPerRound", "loc.max_scan_per_round"),
