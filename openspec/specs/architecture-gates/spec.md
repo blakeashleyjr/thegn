@@ -99,6 +99,9 @@ by `roots` when shipped code includes it, or by `testRoots` when only test code
 does. `testRoots` SHALL stay out of the package source, and every entry in
 `roots` SHALL be included by shipped code or be a known cargo or nix input. The
 Nix metadata preflight SHALL enforce this before the Cargo release checks run.
+Test code is any item that only `cfg(test)` compiles, and any file that only
+test-gated module references reach.
+An include whose reachability is shared or uncertain SHALL count as shipped.
 
 #### Scenario: A compile-time include is omitted from the Nix source
 
