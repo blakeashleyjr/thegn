@@ -244,7 +244,7 @@ pub(crate) fn check_login(has_credentials: bool) -> Check {
         has_credentials,
         Level::Warn,
         "the Lead's private harness home has credentials",
-        "no credentials in the Lead's private harness home",
+        "no credentials in the Lead's private harness home (file or macOS Keychain)",
         Some("`thegn lead login`"),
     )
 }
@@ -786,12 +786,9 @@ pub(crate) fn inspect(cfg: &Config) -> LeadReadiness {
                 }),
         ));
         let harness_id = harness.as_deref().unwrap_or("claude");
-        let creds = state
-            .join("thegn")
-            .join(thegn_core::lead_sandbox::HARNESS_HOME_DIR)
-            .join(harness_id)
-            .join(".credentials.json");
-        checks.push(check_login(creds.is_file()));
+        checks.push(check_login(crate::lead::keychain::lead_logged_in_now(
+            &state, harness_id,
+        )));
         let mut offenders = Vec::new();
         if let Ok(roots) = crate::lead::launch::masked_roots(cfg) {
             let mut bins = Vec::new();

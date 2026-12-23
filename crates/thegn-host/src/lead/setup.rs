@@ -57,8 +57,9 @@ impl AgentOption {
     }
 }
 
-/// What is true right now. Gathered by [`Host::facts`]; every field is cheap
-/// (config file read, a few `stat`s), so it is safe on the event loop.
+/// What is true right now. Gathered by the host; on macOS, a missing credential
+/// file can require one bounded Keychain probe (up to five seconds) on setup
+/// keypresses. It is not read on a per-frame path.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Facts {
     /// Whether this process runs the dev channel. On stable the Lead is a
@@ -904,12 +905,7 @@ impl Host for RealHost<'_> {
                 .join(crate::lead::mcp::CONTROL_DIR_REL)
                 .join(crate::lead::mcp::CONTROL_ADDR_FILE)
                 .is_file(),
-            logged_in: state
-                .join("thegn")
-                .join(thegn_core::lead_sandbox::HARNESS_HOME_DIR)
-                .join(harness)
-                .join(".credentials.json")
-                .is_file(),
+            logged_in: crate::lead::keychain::lead_logged_in_now(&state, &harness),
             mcp_servers: self
                 .cfg
                 .mcp_proxy

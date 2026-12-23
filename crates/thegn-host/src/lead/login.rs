@@ -98,6 +98,8 @@ pub(crate) struct AgentLogin {
     pub prog: String,
     /// The agent's secret-expanded env plus `CLAUDE_CONFIG_DIR=<tmp>`.
     pub env: Vec<(String, String)>,
+    /// Exact string passed as `CLAUDE_CONFIG_DIR` to Claude Code.
+    pub config_dir: String,
     /// The fresh config dir the login writes into.
     pub tmp: tempfile::TempDir,
 }
@@ -129,11 +131,14 @@ pub(crate) fn agent_login(cfg: &Config) -> anyhow::Result<AgentLogin> {
         .tempdir()
         .context("creating a fresh config dir for the login")?;
     let mut env = eff.expanded_env();
-    env.push((
-        "CLAUDE_CONFIG_DIR".to_string(),
-        tmp.path().to_string_lossy().into_owned(),
-    ));
-    Ok(AgentLogin { prog, env, tmp })
+    let config_dir = tmp.path().to_string_lossy().into_owned();
+    env.push(("CLAUDE_CONFIG_DIR".to_string(), config_dir.clone()));
+    Ok(AgentLogin {
+        prog,
+        env,
+        config_dir,
+        tmp,
+    })
 }
 
 /// The Lead's private harness home as a held handle (created owner-only).
@@ -166,15 +171,59 @@ fn read_regular(from: &Path, name: &str) -> anyhow::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-/// Copy the login's `.credentials.json` (required) into the Lead's private
-/// home `to`, and its `.claude.json` only when `to` has none. Nothing else is
-/// copied and no symlink is followed.
-fn install_login_files(from: &Path, to: &thegn_core::fsperm::PrivateDir) -> anyhow::Result<()> {
-    let Some(creds) = read_regular(from, ".credentials.json")? else {
-        bail!("no credentials were written: run /login before exiting");
+/// Copy the login's credentials into the Lead's private home `to`, and its
+/// `.claude.json` only when `to` has none. Nothing else is copied and no
+/// symlink is followed.
+pub(crate) trait KeychainSource {
+    fn read(&self, config_dir: &str) -> anyhow::Result<Option<Vec<u8>>>;
+    fn delete(&self, config_dir: &str);
+}
+
+struct MacKeychain;
+
+impl KeychainSource for MacKeychain {
+    fn read(&self, config_dir: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let Some(account) = crate::lead::keychain::claude_account() else {
+            return Ok(None);
+        };
+        crate::lead::keychain::read_secret(
+            &crate::lead::keychain::claude_service(config_dir),
+            &account,
+        )
+    }
+
+    fn delete(&self, config_dir: &str) {
+        if let Some(account) = crate::lead::keychain::claude_account() {
+            crate::lead::keychain::delete_item(
+                &crate::lead::keychain::claude_service(config_dir),
+                &account,
+            );
+        }
+    }
+}
+
+fn install_login_files(
+    from: &Path,
+    from_config_dir: &str,
+    to: &thegn_core::fsperm::PrivateDir,
+    to_config_dir: &str,
+    keychain: &dyn KeychainSource,
+) -> anyhow::Result<()> {
+    let (creds, from_keychain) = match read_regular(from, ".credentials.json")? {
+        Some(creds) => (Some(creds), false),
+        None => (keychain.read(from_config_dir)?, true),
+    };
+    let Some(creds) = creds else {
+        bail!(
+            "no credentials were written: run /login before exiting (checked .credentials.json and the macOS Keychain)"
+        );
     };
     to.write_owner_only_atomic(".credentials.json", &creds)
         .context("installing the Lead's credentials")?;
+    if from_keychain {
+        keychain.delete(from_config_dir);
+    }
+    keychain.delete(to_config_dir);
     if !to
         .entry_exists_nofollow(".claude.json")
         .context("checking the Lead's .claude.json")?
@@ -342,7 +391,17 @@ pub(crate) fn run(cfg: &Config, mcp: Option<&str>) -> anyhow::Result<()> {
             tracing::info!(target: "thegn::lead", "lead login: running the Lead agent on the host");
             thegn_core::outln!("log in with /login, then exit");
             let (_status, _interrupted) = wait_interactive(cmd)?;
-            install_login_files(login.tmp.path(), &dest)
+            let dest_config_dir = std::fs::canonicalize(dest.path())
+                .context("resolving the Lead's canonical harness home")?
+                .to_string_lossy()
+                .into_owned();
+            install_login_files(
+                login.tmp.path(),
+                &login.config_dir,
+                &dest,
+                &dest_config_dir,
+                &MacKeychain,
+            )
         }
         Some(server) => {
             let (argv, env, tmp) = mcp_login(cfg, server)?;
@@ -388,6 +447,25 @@ fn wait_interactive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct FakeKeychain {
+        items: RefCell<HashMap<String, Vec<u8>>>,
+        deleted: RefCell<Vec<String>>,
+    }
+
+    impl KeychainSource for FakeKeychain {
+        fn read(&self, config_dir: &str) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(self.items.borrow().get(config_dir).cloned())
+        }
+
+        fn delete(&self, config_dir: &str) {
+            self.items.borrow_mut().remove(config_dir);
+            self.deleted.borrow_mut().push(config_dir.to_owned());
+        }
+    }
 
     #[cfg(unix)]
     #[test]
@@ -645,8 +723,13 @@ mod tests {
         std::fs::create_dir(&from).unwrap();
         let to =
             thegn_core::fsperm::ensure_private_dir_beneath(root.path(), Path::new("to")).unwrap();
+        let from_config = from.to_string_lossy().into_owned();
+        let to_config = to.path().to_string_lossy().into_owned();
+        let keychain = FakeKeychain::default();
         // A missing .credentials.json is an error.
-        let err = install_login_files(&from, &to).unwrap_err().to_string();
+        let err = install_login_files(&from, &from_config, &to, &to_config, &keychain)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("no credentials were written"), "{err}");
         // A symlinked .credentials.json is refused, not followed.
         let secret = root.path().join("secret");
@@ -654,7 +737,7 @@ mod tests {
         if thegn_core::fsperm::create_symlink(&secret, &from.join(".credentials.json"), false)
             .is_ok()
         {
-            assert!(install_login_files(&from, &to).is_err());
+            assert!(install_login_files(&from, &from_config, &to, &to_config, &keychain).is_err());
             assert!(!to.entry_exists_nofollow(".credentials.json").unwrap());
             std::fs::remove_file(from.join(".credentials.json")).unwrap();
         }
@@ -664,7 +747,7 @@ mod tests {
         std::fs::write(from.join(".claude.json"), "new").unwrap();
         std::fs::write(from.join("settings.json"), "{\"hooks\":{}}").unwrap();
         std::fs::write(to.path().join(".claude.json"), "old").unwrap();
-        install_login_files(&from, &to).unwrap();
+        install_login_files(&from, &from_config, &to, &to_config, &keychain).unwrap();
         assert_eq!(
             std::fs::read_to_string(to.path().join(".credentials.json")).unwrap(),
             "creds"
@@ -676,10 +759,60 @@ mod tests {
         assert!(!to.path().join("settings.json").exists());
         // With none at the destination, .claude.json is copied.
         std::fs::remove_file(to.path().join(".claude.json")).unwrap();
-        install_login_files(&from, &to).unwrap();
+        install_login_files(&from, &from_config, &to, &to_config, &keychain).unwrap();
         assert_eq!(
             std::fs::read_to_string(to.path().join(".claude.json")).unwrap(),
             "new"
         );
+    }
+
+    #[test]
+    fn login_installs_keychain_credentials_when_no_file_was_written() {
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("from");
+        std::fs::create_dir(&from).unwrap();
+        let to =
+            thegn_core::fsperm::ensure_private_dir_beneath(root.path(), Path::new("to")).unwrap();
+        let from_config = from.to_string_lossy().into_owned();
+        let to_config = to.path().to_string_lossy().into_owned();
+        let keychain = FakeKeychain::default();
+        keychain
+            .items
+            .borrow_mut()
+            .insert(from_config.clone(), b"keychain credentials".to_vec());
+
+        install_login_files(&from, &from_config, &to, &to_config, &keychain).unwrap();
+
+        assert_eq!(
+            std::fs::read(to.path().join(".credentials.json")).unwrap(),
+            b"keychain credentials"
+        );
+        assert_eq!(*keychain.deleted.borrow(), vec![from_config, to_config]);
+    }
+
+    #[test]
+    fn login_prefers_the_written_file_over_the_keychain() {
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("from");
+        std::fs::create_dir(&from).unwrap();
+        let to =
+            thegn_core::fsperm::ensure_private_dir_beneath(root.path(), Path::new("to")).unwrap();
+        let from_config = from.to_string_lossy().into_owned();
+        let to_config = to.path().to_string_lossy().into_owned();
+        std::fs::write(from.join(".credentials.json"), b"file credentials").unwrap();
+        let keychain = FakeKeychain::default();
+        keychain
+            .items
+            .borrow_mut()
+            .insert(from_config.clone(), b"keychain credentials".to_vec());
+
+        install_login_files(&from, &from_config, &to, &to_config, &keychain).unwrap();
+
+        assert_eq!(
+            std::fs::read(to.path().join(".credentials.json")).unwrap(),
+            b"file credentials"
+        );
+        assert_eq!(*keychain.deleted.borrow(), vec![to_config]);
+        assert!(keychain.items.borrow().contains_key(&from_config));
     }
 }

@@ -117,7 +117,9 @@ open until that evidence is recorded.
 `thegn lead login` runs the Lead agent's own login in your terminal, on the
 host network, from a fresh temporary directory. It copies the credentials
 file into the Lead's private home and seeds `.claude.json` only when that file
-is absent there. `thegn lead login --mcp
+is absent there. On macOS it copies Claude Code's Keychain credential into the
+Lead's private home, which the Lead uses when `macos_keychain = false`.
+`thegn lead login --mcp
 <server>` does the same for one of the Lead's MCP servers (it must be listed in
 `[lead] mcp_profile`), using temporary package caches and copying back only
 token files. The Lead cannot influence either login. The verb is refused
