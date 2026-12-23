@@ -5578,11 +5578,19 @@ allow_network = false
 # Account labels or credential-home paths to hide from the overlay and badge.
 # Press `t` in the Usage overlay to reveal these accounts for this session.
 hidden = []
-# The always-on statusbar gauge (the worst window across all tracked accounts).
+# The always-on statusbar gauge. By default it uses the general Claude window
+# on the first Claude account; "worst" restores the all-window behavior, and
+# another value selects an exact provider window label.
 # Unlike the other badges it is NOT silent when healthy: it is a gauge, not an
 # alarm, and one that only appears when you are nearly out is no use. Turn it off
 # to keep the overlay and panel section without spending statusbar width.
 statusbar = true
+# Which window drives the gauge: "general", "worst", or an exact label such
+# as "weekly Fable". Default: "general".
+statusbar_window = "general"
+# Optional account label to pin the gauge. Empty prefers an account matching
+# the running profile name, then falls back to the first Claude account.
+statusbar_account = ""
 # Percent used at which a window turns amber / red. These also drive the alert
 # thresholds below unless [usage.alerts] overrides them.
 warn_percent = 75.0

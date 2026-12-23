@@ -21,11 +21,14 @@ Three surfaces show the same data, and the same `[usage] warn_percent` /
 `crit_percent` thresholds colour all three — a window that is amber on the
 gauge is amber in the overlay and the panel too:
 
-- **The statusbar gauge** — `◔ 87% 2h14m`: the single most-consumed window
-  across every tracked account, green under 75%, amber past it, red past 90%.
-  It names the provider when all visible accounts use one provider, and names
-  the peaking account when several accounts are visible. Click it, or select it
-  and press Enter, to open the overlay.
+- **The statusbar gauge** — `◔ 87% 2h14m`: by default, the general Claude
+  window on the first Claude account, green under 75%, amber past 75%, and red
+  past 90%. Set `[usage] statusbar_window = "worst"` to consider every window,
+  or set it to an exact label such as `"weekly Fable"`. Set
+  `[usage] statusbar_account` to pin an account label; otherwise the Claude
+  account matching the running profile name is preferred, with the first
+  Claude account as fallback. Click it, or select it and press Enter, to open
+  the overlay.
 - **`Alt-u`** (or the palette's _AI account usage_, action `open-usage`) opens
   the overlay. Its overview uses one row per account, sorted globally by the
   peak window's usage; loading and unavailable accounts follow reporting

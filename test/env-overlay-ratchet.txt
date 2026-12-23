@@ -638,6 +638,10 @@ usage.poll_interval_secs
 usage.profile_roots
 usage.providers
 usage.statusbar
+# Statusbar selection is a user configuration choice; environment overrides
+# would make the active gauge account/window change outside the profile config.
+usage.statusbar_account
+usage.statusbar_window
 usage.token_rollups
 usage.warn_percent
 voice.capture_command

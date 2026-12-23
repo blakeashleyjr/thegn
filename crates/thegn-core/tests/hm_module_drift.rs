@@ -1746,6 +1746,8 @@ fn hm_usage_and_tailnet_keys_are_rendered_and_rest_dispositioned() {
     for path in [
         "usage.enabled",
         "usage.statusbar",
+        "usage.statusbar_window",
+        "usage.statusbar_account",
         "usage.discover_profiles",
         "usage.token_rollups",
         "usage.history_days",

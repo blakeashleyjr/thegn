@@ -1992,6 +1992,13 @@ pub struct UsageConfig {
     /// Show the statusbar badge. The badge is the always-on affordance; turn it
     /// off to keep the overlay and panel section without spending bar width.
     pub statusbar: bool,
+    /// Which Claude window drives the statusbar gauge: `"general"` selects
+    /// the all-model window, `"worst"` considers every window, and any other
+    /// value selects a window by its exact provider label.
+    pub statusbar_window: String,
+    /// Account label to pin for the statusbar gauge. Empty prefers the Claude
+    /// account matching the running profile name, then the first Claude account.
+    pub statusbar_account: String,
     /// Percent used at which a window turns amber.
     pub warn_percent: f32,
     /// Percent used at which a window turns red.
@@ -2037,6 +2044,8 @@ impl Default for UsageConfig {
             allow_network: false,
             hidden: Vec::new(),
             statusbar: true,
+            statusbar_window: "general".into(),
+            statusbar_account: String::new(),
             warn_percent: crate::usage::DEFAULT_WARN_PERCENT,
             crit_percent: crate::usage::DEFAULT_CRIT_PERCENT,
             discover_profiles: true,

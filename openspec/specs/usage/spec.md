@@ -4,6 +4,32 @@
 
 Defines the opt-in usage gauge and its credential and network boundaries.
 
+### Requirement: Statusbar usage selects the configured window
+
+The statusbar gauge SHALL default to the general window of the Claude account
+matching the running profile name, falling back to the first Claude account.
+Model-scoped windows SHALL remain available in the overlay but SHALL
+not drive the default gauge. `[usage] statusbar_window = "worst"` SHALL select
+the most-used window across visible accounts, and any other value SHALL select
+an exact window label. `[usage] statusbar_account`, when set, SHALL pin the
+account by its display label or key. Otherwise, the account matching the running
+profile name SHALL be preferred, with the first Claude account as fallback.
+
+#### Scenario: General window wins over a model-scoped window
+
+- **GIVEN** a Claude account with a general window at 40% and `weekly Fable` at
+  100%
+- **WHEN** the default statusbar gauge is rendered
+- **THEN** it shows the general window at 40%
+- **AND** the Usage overlay still lists both windows
+
+#### Scenario: Worst mode retains all-window selection
+
+- **GIVEN** a Claude account with a general window at 40% and `weekly Fable` at
+  100%
+- **WHEN** `[usage] statusbar_window = "worst"`
+- **THEN** the statusbar gauge shows `weekly Fable` at 100%
+
 ## Requirements
 
 ### Requirement: Usage tracking is opt-in

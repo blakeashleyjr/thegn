@@ -67,7 +67,27 @@ pub struct UsageWindow {
     pub window_minutes: Option<u32>,
 }
 
+/// Whether a provider window applies to every model or only a named model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageWindowScope {
+    General,
+    ModelScoped,
+}
+
 impl UsageWindow {
+    /// Classify a provider window from its display label. Labels such as
+    /// `"weekly Fable"` and `"7d opus"` carry a model qualifier; bare window
+    /// labels apply to the account generally.
+    pub fn scope(&self) -> UsageWindowScope {
+        if self.label.split_once(' ').is_some_and(|(head, tail)| {
+            matches!(head, "session" | "weekly" | "5h" | "7d") && !tail.trim().is_empty()
+        }) {
+            UsageWindowScope::ModelScoped
+        } else {
+            UsageWindowScope::General
+        }
+    }
+
     /// Build a window, clamping `used_percent` to `0..=100` and normalizing a
     /// millisecond `resets_at` to seconds.
     pub fn new(label: &str, used_percent: f32, resets_at: Option<i64>) -> Self {

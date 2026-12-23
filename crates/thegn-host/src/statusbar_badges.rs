@@ -242,9 +242,9 @@ pub(crate) fn push_prq_badge(model: &FrameModel, items: &mut Vec<(BarItemId, Vec
     }
 }
 
-/// AI-account usage chip (`[usage]`): the tightest rate-limit window across
-/// every tracked account, as `claude 82% · 5h`, toned by severity at the
-/// configured thresholds. Activating it opens the full per-account overlay.
+/// AI-account usage chip (`[usage]`): the configured rate-limit window, toned
+/// by severity at the configured thresholds. Activating it opens the full
+/// per-account overlay.
 ///
 /// Unlike the other badges this one is **not** silent when healthy. The rest of
 /// the cluster follows "clean is quiet" because they report exceptions — a
@@ -265,13 +265,57 @@ pub(crate) fn push_usage_badge(model: &FrameModel, items: &mut Vec<(BarItemId, V
         .usage
         .iter()
         .filter(|account| !thegn_core::usage::account_hidden(&cfg.hidden, account))
-        .cloned()
         .collect();
-    let Some((idx, w)) = thegn_core::usage::peak_across(&visible) else {
+    let accounts: Vec<_> = if cfg.statusbar_account.is_empty() && cfg.statusbar_window == "worst" {
+        visible.clone()
+    } else if cfg.statusbar_account.is_empty() {
+        let claude: Vec<_> = visible
+            .iter()
+            .copied()
+            .filter(|account| account.provider == "claude")
+            .collect();
+        let profile = thegn_core::profile::name();
+        claude
+            .iter()
+            .find(|account| account.account_label == profile || account.key == profile)
+            .copied()
+            .or_else(|| claude.first().copied())
+            .into_iter()
+            .collect()
+    } else {
+        visible
+            .iter()
+            .copied()
+            .filter(|account| {
+                account.account_label == cfg.statusbar_account
+                    || account.key == cfg.statusbar_account
+            })
+            .collect()
+    };
+    let Some((account, w)) = accounts
+        .iter()
+        .flat_map(|account| {
+            account.windows.iter().filter_map(move |window| {
+                let selected = match cfg.statusbar_window.as_str() {
+                    "general" => window.scope() == thegn_core::usage::UsageWindowScope::General,
+                    "worst" => true,
+                    label => window.label == label,
+                };
+                selected.then_some((*account, window))
+            })
+        })
+        .fold(
+            None,
+            |best: Option<(&thegn_core::usage::AccountUsage, &thegn_core::usage::UsageWindow)>,
+             candidate| match best {
+                Some((_, current)) if current.used_percent >= candidate.1.used_percent => best,
+                _ => Some(candidate),
+            },
+        )
+    else {
         return;
     };
-    let account = visible.get(idx);
-    let stale = account.is_some_and(|a| a.stale);
+    let stale = account.stale;
     let tone = if stale {
         Tok::Slot(crate::chrome::S::Dim)
     } else {
@@ -285,11 +329,11 @@ pub(crate) fn push_usage_badge(model: &FrameModel, items: &mut Vec<(BarItemId, V
     };
     let now = thegn_core::util::now();
     let age = account
-        .filter(|_| stale)
-        .and_then(|a| a.fetched_at)
+        .fetched_at
         .map(|at| format!(" as of {} ago", thegn_core::usage::fmt_age_ago(at, now)))
+        .filter(|_| stale)
         .unwrap_or_default();
-    let provider_label = account.map(|a| a.provider.as_str()).unwrap_or("usage");
+    let provider_label = account.provider.as_str();
     let segs = vec![Seg::chip(
         tone,
         format!(
@@ -756,9 +800,10 @@ mod tests {
     }
 
     #[test]
-    fn usage_badge_selects_the_tightest_window_across_accounts() {
+    fn usage_badge_worst_mode_selects_the_tightest_window_across_accounts() {
         use thegn_core::usage::{AccountUsage, UsageWindow};
         let mut model = usage_model(&[("calm", 10.0), ("hot", 91.0)]);
+        model.usage_cfg.statusbar_window = "worst".into();
         model.usage[0].provider = "claude".into();
         model.usage[0].windows = vec![UsageWindow::new("5h", 10.0, None)];
         model.usage[1].provider = "codex".into();
@@ -777,6 +822,37 @@ mod tests {
         );
         let (text, _) = usage_chip(&model).unwrap();
         assert_eq!(text.trim(), "codex 91% · 5h");
+    }
+
+    #[test]
+    fn usage_badge_defaults_to_general_window_and_running_profile_account() {
+        use thegn_core::usage::UsageWindow;
+        let mut model = usage_model(&[("other", 22.0), ("main", 40.0)]);
+        model.usage[1].account_label = thegn_core::profile::name();
+        model.usage[1].windows = vec![
+            UsageWindow::new("weekly", 40.0, None),
+            UsageWindow::new("weekly Fable", 100.0, None),
+        ];
+        model.usage[0].windows = vec![UsageWindow::new("weekly", 22.0, None)];
+        let (text, _) = usage_chip(&model).expect("general Claude usage is available");
+        assert_eq!(text.trim(), "claude 40% · weekly");
+
+        model.usage_cfg.statusbar_account = "other".into();
+        let (text, _) = usage_chip(&model).expect("pinned Claude usage is available");
+        assert_eq!(text.trim(), "claude 22% · weekly");
+    }
+
+    #[test]
+    fn usage_badge_label_mode_selects_exact_window_label() {
+        use thegn_core::usage::UsageWindow;
+        let mut model = usage_model(&[("main", 40.0)]);
+        model.usage_cfg.statusbar_window = "weekly Fable".into();
+        model.usage[0].windows = vec![
+            UsageWindow::new("weekly", 40.0, None),
+            UsageWindow::new("weekly Fable", 100.0, None),
+        ];
+        let (text, _) = usage_chip(&model).expect("the requested window is available");
+        assert_eq!(text.trim(), "claude 100% · weekly Fable");
     }
 
     #[test]
