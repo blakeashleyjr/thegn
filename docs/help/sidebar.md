@@ -611,6 +611,7 @@ alike.
 
 Width belongs to the **full** tree. In rail mode `<` / `>` and the drag are
 refused with a pointer instead of quietly persisting a width you would only
-discover on the next restart; press `Ctrl-Alt-s` to grow the rail back
-first. On a window too narrow for the sidebar (under 76 columns) the tree
-auto-hides whatever width you set — the rail survives.
+discover on the next restart; press `Alt-s` to grow the rail back
+first (`Ctrl-Alt-s` cycles on from the rail to hidden). On a window too
+narrow for the sidebar (under 76 columns) the tree auto-hides whatever
+width you set — the rail survives.
