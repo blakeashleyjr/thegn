@@ -212,6 +212,10 @@ resolves symlinks and reports fully resolved paths.
 - **WHEN** an event path falls outside the matcher's root
 - **THEN** it is treated as an ordinary edit, because a filter must not be able
   to kill the thread that feeds it
+- **AND** filtering is limited to confirmed irrelevant siblings of the parent
+  directory watched for a global excludes file (such as shell history), while
+  Git configuration or attributes changes and every unclassifiable event still
+  invalidate coverage and request a refresh
 
 ### Requirement: Terminal capabilities are detected, probed, and reported consistently
 
