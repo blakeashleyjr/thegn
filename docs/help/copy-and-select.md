@@ -55,7 +55,22 @@ viewport and the highlight stays on the lines you picked.
 
 > A pane running a mouse-aware app (htop, lazygit) gets your drags
 > forwarded to it instead. Hold `Shift` to bypass the app and select
-> host-side — the convention every terminal uses.
+> host-side.
+
+Some terminals consume `Ctrl-Shift-c` for their own copy action before thegn
+can receive it. Set the terminal binding to run only when the terminal has a
+selection:
+
+| Terminal | Setting |
+| -------- | ------- |
+| Ghostty | `keybind = performable:ctrl+shift+c=copy_to_clipboard` |
+| kitty | `map ctrl+shift+c copy_to_clipboard` (kitty's copy action already checks its selection) |
+| WezTerm | `keys = { { key = "c", mods = "CTRL|SHIFT", action = wezterm.action.CopyTo("Clipboard") } }` |
+
+Ghostty's default binding copies even when it has no selection, which prevents
+thegn's copy action from running. Add the `performable:` prefix so Ghostty
+passes the key through when there is nothing for it to copy. Shift-drag in a
+pane selects pane text; ordinary drags continue to go to mouse-aware apps.
 
 ## Scrollback
 

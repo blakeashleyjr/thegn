@@ -22,6 +22,10 @@ use termwiz::terminal::buffered::BufferedTerminal;
 use termwiz::terminal::{Terminal, TerminalWaker, new_terminal};
 use tokio::task;
 
+const TERMINAL_MOUSE_ENABLE: &[u8] =
+    b"\x1b[?1003h\x1b[?1002h\x1b[?1006h\x1b[>1s\x1b[?7l";
+const TERMINAL_TEARDOWN: &[u8] = b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[>0s\x1b[?7h\x1b[>4m\x1b[<u\x1b[?25h\x1b[?1049l\x1b[?2004l";
+
 use crate::actions::{CiActionCtx, open_argv_pane, open_command_pane, open_command_tab};
 use crate::chrome::{BarBadge, BarItemId, FrameModel, render_tab};
 use crate::compositor::Rect;
@@ -866,9 +870,9 @@ pub async fn main(
         let mouse_ok =
             thegn_core::termcaps::detect(&thegn_core::termcaps::TermEnv::from_env()).mouse;
         let seq: &[u8] = if mouse_ok {
-            b"\x1b[?1003h\x1b[?1002h\x1b[?1006h\x1b[?7l"
+            TERMINAL_MOUSE_ENABLE
         } else {
-            b"\x1b[?1003l\x1b[?1006l\x1b[?1002l\x1b[?7l"
+            b"\x1b[?1003l\x1b[?1006l\x1b[?1002l\x1b[>0s\x1b[?7l"
         };
         let _ = out.write_all(seq).and_then(|_| out.flush()); // best-effort: stdout write: EPIPE on a closed |head pipe is normal
     }
@@ -1608,7 +1612,7 @@ pub async fn main(
         // no-op in the kitty spec, and it is defensive against an inner app
         // that pushed flags and died without popping them. Leave the bytes.
         let outcome = crate::frame_writer::write_terminal_teardown(
-            b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?7h\x1b[>4m\x1b[<u\x1b[?25h\x1b[?1049l\x1b[?2004l",
+            TERMINAL_TEARDOWN,
         );
         if outcome != crate::frame_writer::TeardownWrite::Written {
             tracing::warn!(
@@ -1634,7 +1638,7 @@ pub async fn main(
 /// the process immediately so the measured time is time-to-first-frame.
 fn bench_first_frame_exit() -> ! {
     let _ = crate::frame_writer::write_terminal_teardown(
-        b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?7h\x1b[>4m\x1b[<u\x1b[?25h\x1b[?1049l\x1b[?2004l",
+        TERMINAL_TEARDOWN,
     ); // best-effort: bench exit; the process is leaving regardless
     thegn_core::log_trace::run_panic_restore_once();
     std::process::exit(0)

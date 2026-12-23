@@ -18,6 +18,24 @@ An oversized copy request SHALL supersede pending and in-flight native
 clipboard work, and its refusal SHALL remain the reported outcome if older
 work completes afterward.
 
+When the compositor enables mouse reporting, it SHALL enable XTSHIFTESCAPE so
+Shift-modified mouse events reach host selection handling. It SHALL reset
+XTSHIFTESCAPE during normal and panic teardown. A Shift drag over a
+mouse-reporting pane SHALL select pane text instead of being forwarded to the
+pane application.
+
+#### Scenario: Shift drag selects text in a mouse-aware pane
+
+- **WHEN** the user Shift-drags inside a pane whose application requested mouse
+  reporting
+- **THEN** the host creates or extends its pane text selection
+
+#### Scenario: Shift escape mode is restored at exit
+
+- **WHEN** the compositor starts and later exits, including through panic
+  restoration
+- **THEN** it emits `CSI > 1 s` on startup and `CSI > 0 s` on teardown
+
 #### Scenario: Copy a selected range with a key binding
 
 - **WHEN** the user selects text in the focused pane and invokes `copy-pane`
