@@ -98,11 +98,20 @@ impl Osc133Parser {
                         }
                         self.state = 0;
                     }
-                    _ => {
-                        self.push_payload(0x1b);
-                        self.push_payload(byte);
+                    // Any other byte after ESC ends the OSC, as in the
+                    // emulator's parser, and begins a new escape: an OSC
+                    // left unterminated must not swallow the next mark.
+                    b']' => {
                         self.state = 2;
+                        self.payload.clear();
+                        self.overflow = false;
                     }
+                    0x1b => {
+                        self.payload.clear();
+                        self.overflow = false;
+                        self.state = 1;
+                    }
+                    _ => self.reset(),
                 },
                 _ => self.reset(),
             }
@@ -209,15 +218,36 @@ fn valid_aid(field: &[u8]) -> bool {
     })
 }
 
+/// Erase the last character of captured input for a backspace, never crossing
+/// a line break. A multi-byte UTF-8 character is erased whole: popping a single
+/// byte would leave a dangling lead byte that decodes as U+FFFD.
+fn erase_last_char(bytes: &mut Vec<u8>) {
+    let Some(&last) = bytes.last() else {
+        return;
+    };
+    if last == b'\n' {
+        return;
+    }
+    let len = bytes.len();
+    // Erase a whole character only when the suffix is exactly one valid UTF-8
+    // scalar; otherwise (orphan or malformed bytes) erase byte-wise.
+    let cut = (len.saturating_sub(4)..len)
+        .rev()
+        .find(|&i| bytes[i] & 0xc0 != 0x80)
+        .filter(|&i| {
+            std::str::from_utf8(&bytes[i..]).is_ok_and(|text| text.chars().count() == 1)
+        })
+        .unwrap_or(len - 1);
+    bytes.truncate(cut);
+}
+
 fn decode_edited_command(bytes: &[u8]) -> String {
     let mut output = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
         match bytes[index] {
             b'\x08' | b'\x7f' => {
-                if output.last().is_some_and(|byte| *byte != b'\n') {
-                    output.pop();
-                }
+                erase_last_char(&mut output);
                 // Common terminal echo for erase is BS, space, BS.
                 if bytes.get(index + 1) == Some(&b' ') && bytes.get(index + 2) == Some(&b'\x08') {
                     index += 2;
@@ -1122,13 +1152,7 @@ impl PtyPane {
             while index < bytes.len() {
                 let byte = bytes[index];
                 if byte == b'\x08' || byte == b'\x7f' {
-                    if capture
-                        .bytes
-                        .last()
-                        .is_some_and(|previous| *previous != b'\n')
-                    {
-                        capture.bytes.pop();
-                    }
+                    erase_last_char(&mut capture.bytes);
                     if bytes.get(index + 1) == Some(&b' ') && bytes.get(index + 2) == Some(&b'\x08')
                     {
                         index += 2;
@@ -1163,11 +1187,12 @@ impl PtyPane {
         match mark {
             Osc133Mark::PromptEnd => {
                 self.command_integration_seen = true;
-                self.command_prompt_ready = true;
                 let continuation = self
                     .command_capture
                     .as_ref()
                     .is_some_and(|capture| capture.ignore_prompt);
+                // `B` after a secondary prompt (PS2) is not an untouched prompt.
+                self.command_prompt_ready = !continuation;
                 if continuation {
                     if let Some(capture) = self.command_capture.as_mut() {
                         capture.ignore_prompt = false;
@@ -1391,7 +1416,11 @@ impl PtyPane {
     }
 
     /// Write host-generated input without treating it as user activity.
+    ///
+    /// The bytes still edit the shell's input line, so the prompt is no longer
+    /// untouched: a captured-command rerun must not be typed on top of them.
     pub fn write_host_input(&mut self, bytes: &[u8]) -> Result<(), StdinSendError> {
+        self.command_prompt_ready = false;
         self.write_bytes(bytes.to_vec())
     }
 
@@ -2836,6 +2865,48 @@ mod tests {
     }
 
     #[test]
+    fn osc_133_scanner_restarts_after_an_osc_ended_by_a_new_escape() {
+        let mut parser = Osc133Parser::default();
+        // An OSC cut short by another escape ends there, as in the emulator;
+        // the following mark must still be recognized.
+        let bytes = b"\x1b]0;unterminated\x1b]133;B\x07";
+        assert_eq!(
+            parser.feed(bytes),
+            vec![(bytes.len(), Osc133Mark::PromptEnd)]
+        );
+        let bytes = b"\x1b]2;title\x1b[0m\x1b]133;C\x07";
+        assert_eq!(
+            parser.feed(bytes),
+            vec![(bytes.len(), Osc133Mark::CommandStart)]
+        );
+        let bytes = b"\x1b]2;title\x1b\x1b]133;D\x07";
+        assert_eq!(
+            parser.feed(bytes),
+            vec![(bytes.len(), Osc133Mark::CommandFinished)]
+        );
+    }
+
+    #[test]
+    fn osc_133_capture_backspace_erases_whole_utf8_characters() {
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel(4);
+        let mut pane = PtyPane::test_stream(ctrl_tx, 24, 80);
+        pane.feed("\x1b]133;B\x07echo é\x08 \x08x\x1b]133;C\x07".as_bytes());
+        assert_eq!(pane.command_history()[0].command, "echo x");
+        // Erase echoed in a later chunk than the character it erases.
+        pane.feed("\x1b]133;B\x07ls ü".as_bytes());
+        pane.feed(b"\x08");
+        pane.feed(b" \x08a\x1b]133;C\x07");
+        assert_eq!(pane.command_history()[1].command, "ls a");
+        assert_eq!(decode_edited_command("cd 日\x08x".as_bytes()), "cd x");
+        // Backspace never crosses a line break, even over orphaned bytes.
+        let mut bytes = b"a\n\xa9".to_vec();
+        erase_last_char(&mut bytes);
+        assert_eq!(bytes, b"a\n");
+        erase_last_char(&mut bytes);
+        assert_eq!(bytes, b"a\n");
+    }
+
+    #[test]
     fn osc_133_captures_multiline_commands_and_prunes_evicted_positions() {
         let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel(4);
         let mut pane = PtyPane::test_stream(ctrl_tx, 24, 80);
@@ -2941,6 +3012,24 @@ mod tests {
         assert!(pane.command_prompt_ready());
         pane.write_input(b"draft").unwrap();
         assert!(!pane.command_prompt_ready());
+        // Host-typed input (an agent relaunch) also touches the prompt.
+        pane.feed(b"\x1b]133;B\x07");
+        assert!(pane.command_prompt_ready());
+        pane.write_host_input(b"relaunch\r").unwrap();
+        assert!(!pane.command_prompt_ready());
+
+        // PS2: `B` after a secondary prompt leaves readiness false.
+        pane.feed(b"\x1b]133;A\x07\x1b]133;B\x07cd /tmp &&\x1b]133;A;k=s\x07\x1b]133;B\x07");
+        assert!(!pane.command_prompt_ready());
+        pane.feed(b"\x1b]133;A\x07\x1b]133;B\x07");
+        assert!(pane.command_prompt_ready());
+        // Orphan continuation byte after a complete multibyte char.
+        let mut bytes = "echo é".as_bytes().to_vec();
+        bytes.push(0x80);
+        erase_last_char(&mut bytes);
+        assert_eq!(bytes, "echo é".as_bytes());
+        assert_eq!(decode_edited_command(b"echo \xc3\xa9\x80\x08x"), "echo éx");
+        pane.feed(b"\x1b]133;C\x07");
 
         pane.feed(b"\x1b]133;B\x07old command\x1b]133;C\x07");
         assert!(!pane.command_prompt_ready());
