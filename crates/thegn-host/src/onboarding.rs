@@ -912,7 +912,12 @@ impl OnboardingWizard {
                     self.forge_account_actions().len(),
                 )
             }
-            Field::IssuesProvider => self.issues_sel = wrap(self.issues_sel, ISSUE_PROVIDERS.len()),
+            Field::IssuesProvider => {
+                self.issues_sel = wrap(self.issues_sel, ISSUE_PROVIDERS.len());
+                // The masked token is shared by every provider: never carry
+                // one provider's credential into another's account.
+                self.issues_token.clear();
+            }
             Field::IssuesAction => {
                 self.issues_action = wrap(self.issues_action, self.issues_actions().len())
             }
@@ -1950,6 +1955,27 @@ mod tests {
             "{:?}",
             e.writes
         );
+    }
+
+    #[test]
+    fn issue_token_does_not_cross_providers() {
+        for (from, to) in [(3usize, 2usize), (2, 3)] {
+            // from/to are provider indexes: 2 = linear, 3 = jira.
+            let mut w = wiz();
+            goto(&mut w, Step::Issues);
+            for _ in 0..from {
+                w.handle_key(&KeyCode::RightArrow, NONE);
+            }
+            w.move_focus(2); // → token
+            typ(&mut w, "SECRET");
+            w.move_focus(-10);
+            let back = if to > from { KeyCode::RightArrow } else { KeyCode::LeftArrow };
+            w.handle_key(&back, NONE);
+            assert_eq!(w.issues_sel, to);
+            assert!(w.issues_token.is_empty());
+            assert!(!w.issue_draft_has_content());
+            assert_eq!(w.issues_actions(), vec!["continue"]);
+        }
     }
 
     #[test]

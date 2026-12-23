@@ -367,3 +367,15 @@ more states than one page holds or omits the pagination metadata.
 - **WHEN** Linear reports another page of the issue's team workflow states
 - **THEN** the status update fails before the write instead of choosing a
   state from the partial catalog
+
+#### Scenario: The onboarding wizard keeps credentials provider-specific
+
+- **WHEN** the user changes the issue provider in the onboarding wizard after typing a token
+- **THEN** the token draft is cleared and is not written to the account for the new provider
+- **AND** fields the chosen provider does not use are written empty
+
+#### Scenario: An issue account changes provider
+
+- **WHEN** the config writer upserts an existing account under a different provider
+- **THEN** the previous provider's token and provider-specific fields are removed from the entry
+- **AND** a same-provider edit keeps fields it does not set

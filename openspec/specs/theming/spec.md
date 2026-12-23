@@ -330,3 +330,8 @@ overrides MUST NOT be gated by the contract; it binds only what thegn ships.
   their background
 - **THEN** the override applies unchanged (the contract gates shipped presets,
   not user configuration)
+
+#### Scenario: A built-in theme is matched by its shared identity
+
+- **WHEN** a configured theme name or preset spelling differs only by case or separators from a built-in preset
+- **THEN** the splash and the onboarding wizard resolve it to that preset through the shared theme identity
