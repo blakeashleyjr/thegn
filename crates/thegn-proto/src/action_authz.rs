@@ -108,6 +108,12 @@ pub fn action_requirements(id: &str) -> Result<ActionRequirements, ActionAuthzEr
     if !scopes.contains(&mapped) {
         scopes.push(mapped);
     }
+    // `POST /v1/merge/drain` also requires `may_route_merge`: for an ordinary
+    // token that is `git` (or `admin`, which `ScopeSet::allows` lets satisfy
+    // it) on top of `merge_add`. The action must not be the narrower door.
+    if cap.verb == Verb::MergeDrain && !scopes.contains(&Scope::Git) {
+        scopes.push(Scope::Git);
+    }
     Ok(ActionRequirements {
         verb: cap.verb,
         scopes,
@@ -161,6 +167,29 @@ mod tests {
             need.first_missing(held(&[Scope::Write, Scope::Git])),
             Some(Scope::Admin)
         );
+    }
+
+    #[test]
+    fn merge_drain_needs_git_on_top_of_merge_add_like_the_direct_route() {
+        let need = action_requirements("merge-drain").unwrap();
+        assert_eq!(need.verb, Verb::MergeDrain);
+        assert_eq!(need.scopes, vec![Scope::Write, Scope::MergeAdd, Scope::Git]);
+        assert_eq!(
+            need.first_missing(held(&[Scope::Write, Scope::MergeAdd])),
+            Some(Scope::Git)
+        );
+        assert_eq!(
+            need.first_missing(held(&[Scope::Write, Scope::MergeAdd, Scope::Git])),
+            None
+        );
+        assert_eq!(need.first_missing(held(&[Scope::Admin])), None);
+    }
+
+    #[test]
+    fn a_zone_assign_action_needs_write_and_git() {
+        let need = action_requirements("zone-assign").unwrap();
+        assert_eq!(need.verb, Verb::ZoneAssign);
+        assert_eq!(need.scopes, vec![Scope::Write, Scope::Git]);
     }
 
     #[test]
