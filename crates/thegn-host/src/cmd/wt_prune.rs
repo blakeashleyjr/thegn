@@ -1251,7 +1251,9 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
             &mut |path, del, preserved_tip| {
                 let branch = branch_of.get(path).copied().unwrap_or_default();
                 let planned_tip = tips.get(path).cloned().flatten();
-                let expected_tip = preserved_tip.map(str::to_owned).or_else(|| planned_tip.clone());
+                let expected_tip = preserved_tip
+                    .map(str::to_owned)
+                    .or_else(|| planned_tip.clone());
                 let revalidate = || -> std::result::Result<(), String> {
                     let dir = Path::new(path);
                     let current_target =
@@ -1329,7 +1331,11 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
                     if preserved_tip.is_some() {
                         // The WIP commit is new work on a tip verified merged at plan and
                         // apply time; only merged-ness is waived, never clean/holds/locks.
-                        fresh.ancestor_of_target = true;
+                        fresh.ancestor_of_target = args.merged_into.is_none()
+                            && planned_tip.as_deref().is_some_and(|tip| {
+                                thegn_core::util::git_is_ancestor(dir, tip, &target)
+                                    == Some(true)
+                            });
                         fresh.tip_equals_target = false;
                     }
                     if !matches!(wt_prune::decide(&fresh), PruneDecision::Remove { .. }) {
