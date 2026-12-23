@@ -6959,6 +6959,104 @@ async fn relayed_peer_identity_is_the_client_endpoint_id() {
 
 #[cfg(feature = "iroh")]
 #[tokio::test]
+async fn direct_peer_relay_only_invitation_redeems_and_me_uses_saved_policy() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        use super::client::ControlPath;
+        use super::direct_peer::{ProfileRelay, me, redeem};
+        use super::iroh::{RelayPolicy, control_address, relay_mode, relay_tls, serve};
+        use iroh::endpoint::presets::Minimal;
+        use thegn_core::control_invite::Invitation;
+        use thegn_core::store::ControlStore;
+
+        let (_map, relay_url, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
+        let policy = RelayPolicy::Custom(vec![relay_url.clone()]);
+        let r = rig(true);
+        let code = auth::mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            None,
+            1_000,
+        );
+        r.db.lock().unwrap().put_pairing(&code.row).unwrap();
+        // No IP transports: the relay is the only route, so the reported path
+        // is deterministic.
+        let endpoint = relay_tls(
+            iroh::Endpoint::builder(Minimal)
+                .alpns(vec![super::iroh::CONTROL_ALPN.to_vec()])
+                .secret_key(iroh::SecretKey::from_bytes(&[6; 32]))
+                .relay_mode(relay_mode(&policy).unwrap())
+                .clear_ip_transports(),
+            &policy,
+        )
+        .clear_address_lookup()
+        .bind()
+        .await
+        .unwrap();
+        let address = control_address(&endpoint, &policy).await.unwrap();
+        let server = tokio::spawn(serve(endpoint, r.state));
+
+        // A relay-only invitation: no direct address, as `pair direct new
+        // --relay-url` writes it, then parsed as `redeem` reads it.
+        let invite = Invitation::new(
+            address.id.to_string(),
+            Vec::new(),
+            vec![relay_url.to_string()],
+            code.token.clone(),
+            "relay peer".into(),
+        )
+        .unwrap();
+        let invite = Invitation::parse(invite.encode().unwrap().as_bytes()).unwrap();
+        let redeemed = redeem(&invite).await.unwrap();
+        assert_eq!(redeemed.scopes, "read");
+        assert_eq!(redeemed.endpoint.ip_addrs().count(), 0);
+        assert_eq!(
+            redeemed.relay,
+            ProfileRelay::Custom {
+                urls: vec![relay_url.to_string()]
+            }
+        );
+
+        // `me` reloads the saved policy from its serialized form.
+        let saved: ProfileRelay =
+            serde_json::from_slice(&serde_json::to_vec(&redeemed.relay).unwrap()).unwrap();
+        let reply = me(&redeemed.endpoint, &saved, redeemed.token.clone())
+            .await
+            .unwrap();
+        assert_eq!(reply.me["scopes"].as_str(), Some("read"));
+        assert!(matches!(
+            &reply.path,
+            Some(ControlPath::Relay(url)) if url == &relay_url.to_string()
+        ));
+
+        // A saved profile that drops its relay policy cannot dial the relay.
+        let error = me(&redeemed.endpoint, &ProfileRelay::Disabled, redeemed.token)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("refuses relay addresses"));
+
+        // Credentialed relay URLs are refused before anything is dialled.
+        let credentialed = ProfileRelay::Custom {
+            urls: vec![format!(
+                "https://user:secret@{}/",
+                relay_url.host_str().unwrap()
+            )],
+        };
+        let error = me(&redeemed.endpoint, &credentialed, String::new())
+            .await
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("index 0"), "{message}");
+        assert!(!message.contains("secret"), "{message}");
+        server.abort();
+    })
+    .await
+    .expect("relay-only redeem and me should complete within 30 seconds");
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
 async fn relay_policy_disabled_matches_bind_direct() {
     use super::iroh::{RelayPolicy, bind_control, bind_direct, control_address, direct_address};
 

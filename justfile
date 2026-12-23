@@ -974,7 +974,7 @@ gui_purity_pat := 'Instant::now|SystemTime::now|std::env|rand::|thread_rng|rando
 gui_purity_paths := "gui/thegn-gui/src/app.rs gui/thegn-gui/src/app gui/thegn-gui/src/view gui/thegn-gui/src/surfaces gui/thegn-gui/src/ui ':!*_tests.rs' ':!*/tests.rs' ':!*/tests/*'"
 gui_route_literal_pat := '"/v1/'
 gui_route_literal_paths := "gui/thegn-gui/src ':!gui/thegn-gui/src/net'"
-cli_direct_connect_pat := 'cmd::session::connect\(|connect_daemon\(|ControlClient::new\('
+cli_direct_connect_pat := 'cmd::session::connect\(|connect_daemon\(|ControlClient::new\(|direct_peer::(redeem|me)\('
 cli_direct_connect_paths := "crates/thegn-host/src/cmd ':!crates/thegn-host/src/cmd/session.rs' ':!crates/thegn-host/src/cmd/daemon.rs' ':!*_tests.rs' ':!*/tests.rs'"
 shared_frontend_io_pat := 'rusqlite|std::(fs|process)::|\btokio::|\b(tokio|rusqlite)\s*='
 shared_frontend_io_paths := "crates/thegn-proto/src crates/thegn-ui-core/src crates/thegn-term/src crates/thegn-client/src ':!crates/thegn-client/src/platform/native.rs' ':!crates/thegn-client/src/platform/iroh_transport.rs' ':!crates/thegn-client/src/tests.rs'"

@@ -501,8 +501,16 @@ on the dev channel only. Supply at least one `--address` or `--relay-url`.
 Set `[serve.iroh] listen = "relay"` to select the same mode without the flag.
 The repeatable `--relay-url` option puts relay URLs in the invitation; redeem
 may use only those relays, plus any direct IP addresses supplied in the
-invitation, and saves the relay URLs in the profile. Invitations are versioned
-JSON (v2), and older files without `v` still redeem.
+invitation. In relay mode, startup prints a `pair direct new` command that
+includes each relay URL. An invitation with `--relay-url` and no `--address`
+is relay-only: redeem and `me` reach the peer through its relays alone.
+Redeem saves the relay policy in the profile, either direct-only or exactly
+the invitation's relay URLs, and reports which. `me` dials under that saved
+policy, so it never uses a relay the invitation did not list. Relay URLs must
+be HTTPS without credentials, a query or a fragment. `pair direct new`,
+redeem and `me` all refuse any other URL, and their errors name only the
+URL's position. Profiles saved by older releases still load. Invitations are
+versioned JSON (v2), and older files without `v` still redeem.
 
 ## Which worktree am I acting on?
 
