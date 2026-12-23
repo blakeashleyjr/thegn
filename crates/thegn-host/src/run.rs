@@ -425,7 +425,7 @@ fn store_yank(
     persist: bool,
 ) {
     use thegn_core::registers::{DEFAULT, is_persistent};
-    if !registers.yank(name, text.clone()) {
+    if !registers.yank(name, text) {
         return;
     }
     // Copied text can carry secrets: it reaches the DB only when the user opted
@@ -435,12 +435,15 @@ fn store_yank(
     }
     // The in-memory register is already updated (same-session paste works now);
     // the client-preferences store coalesces the file write off the loop.
+    let Some(text) = registers.get(name) else {
+        return;
+    };
     crate::client_prefs::update(|prefs| {
         if is_persistent(name) {
-            prefs.registers.set(name, &text);
+            prefs.registers.set(name, text);
         }
         if name != DEFAULT {
-            prefs.registers.set(DEFAULT, &text);
+            prefs.registers.set(DEFAULT, text);
         }
     });
 }
@@ -22664,7 +22667,7 @@ async fn event_loop<T: Terminal>(
                             store_yank(
                                 &mut registers,
                                 thegn_core::registers::DEFAULT,
-                                text.clone(),
+                                text,
                                 keymap.config().clipboard.persist_registers,
                             );
                             match copy_result {
@@ -33723,7 +33726,7 @@ async fn event_loop<T: Terminal>(
                                         store_yank(
                                             &mut registers,
                                             thegn_core::registers::DEFAULT,
-                                            text.clone(),
+                                            text,
                                             keymap.config().clipboard.persist_registers,
                                         );
                                         match copy_result {
