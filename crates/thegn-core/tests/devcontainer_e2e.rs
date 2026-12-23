@@ -3,8 +3,9 @@
 //! Runs the REAL pipeline — parse a `.devcontainer/devcontainer.json`, fold it
 //! onto a `SandboxConfig` via the overlay, resolve a `SandboxSpec`, and
 //! `ensure()` a live container — then execs into it to assert the observable
-//! result. Skips unless `PODMAN_E2E_FORCE` is set (same gate as
-//! `sandbox_lifecycle.rs`), so it never runs in the machine-independent CI.
+//! result. Skips (printing UNSUPPORTED) unless `PODMAN_E2E_FORCE` is set
+//! (same gate as `sandbox_lifecycle.rs`); when it is set, a missing podman or a forced-off
+//! backend fails the test.
 
 use std::path::{Path, PathBuf};
 
@@ -18,11 +19,7 @@ use thegn_core::sandbox::{self, container_name};
 mod bounded_run;
 
 fn skip() -> bool {
-    bounded_run::sandbox_backend_forced_none()
-        || !thegn_core::util::have("podman")
-        || std::env::var("CI").is_ok()
-        || std::env::var("SKIP_PODMAN_E2E").is_ok()
-        || std::env::var("PODMAN_E2E_FORCE").is_err()
+    !thegn_core::testenv::podman_e2e_enabled(module_path!())
 }
 
 fn podman(args: &[&str]) -> (bool, String) {

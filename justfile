@@ -1462,7 +1462,10 @@ release-smoke binary:
     esac
 
 # Sandbox integration tests: require podman (or docker) to be available.
-# Set PODMAN_E2E_FORCE=1 to assert it must pass (CI with podman).
+# They run under `cargo test`, not nextest: nextest forces THEGN_SANDBOX_BACKEND=none
+# (.config/nextest.toml). The recipes set PODMAN_E2E_FORCE=1 when podman is found, which makes
+# the suites run and fail if podman is missing; without it every podman test skips (UNSUPPORTED).
+# Set PODMAN_E2E_FORCE=1 yourself to make the recipe fail when podman is not found.
 # Without the env var the recipe just reports "podman not found, skipping."
 sandbox-e2e: build
     @if command -v podman >/dev/null 2>&1; then \

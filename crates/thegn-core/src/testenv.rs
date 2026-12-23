@@ -552,6 +552,65 @@ pub fn require_or_skip(prereq: &str, available: bool) -> bool {
     require_or_skip_in(required, prereq, available, &mut std::io::stderr().lock())
 }
 
+/// Environment variable that makes the podman sandbox suites run (and fail when they cannot).
+pub const PODMAN_E2E_FORCE_ENV: &str = "PODMAN_E2E_FORCE";
+
+/// Decision for one podman-backed test.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PodmanE2eVerdict {
+    /// Run the test body.
+    Run,
+    /// Not forced: skip, printing this reason.
+    Skip(&'static str),
+    /// Forced but unrunnable: the test must fail with this message.
+    Fail(&'static str),
+}
+
+/// Pure decision for a podman-backed test.
+///
+/// `CI` and `SKIP_PODMAN_E2E` do not matter: without the force the test skips anyway, and with
+/// it the caller asked for a real run.
+pub fn podman_e2e_verdict(
+    forced: bool,
+    backend_forced_none: bool,
+    have_podman: bool,
+) -> PodmanE2eVerdict {
+    match (forced, backend_forced_none, have_podman) {
+        (false, _, _) => PodmanE2eVerdict::Skip("podman e2e (set PODMAN_E2E_FORCE=1 to run)"),
+        (true, true, _) => PodmanE2eVerdict::Fail(
+            "PODMAN_E2E_FORCE is set but THEGN_SANDBOX_BACKEND forces the backend to none \
+             (nextest sets it; run the podman suites with `just sandbox-e2e-full` / cargo test)",
+        ),
+        (true, false, false) => {
+            PodmanE2eVerdict::Fail("PODMAN_E2E_FORCE is set but podman is not on PATH")
+        }
+        (true, false, true) => PodmanE2eVerdict::Run,
+    }
+}
+
+/// Use as `if !podman_e2e_enabled("<test>") { return; }` in a podman-backed test.
+///
+/// Panics when `PODMAN_E2E_FORCE` is set and the test cannot really run; otherwise skips with
+/// an `UNSUPPORTED` line on stderr.
+pub fn podman_e2e_enabled(test: &str) -> bool {
+    let forced = std::env::var_os(PODMAN_E2E_FORCE_ENV).is_some();
+    let backend_none = std::env::var("THEGN_SANDBOX_BACKEND")
+        .is_ok_and(|backend| matches!(backend.trim(), "none" | "host"));
+    let have_podman = forced && crate::util::have("podman");
+    match podman_e2e_verdict(forced, backend_none, have_podman) {
+        PodmanE2eVerdict::Run => true,
+        PodmanE2eVerdict::Skip(reason) => {
+            require_or_skip_in(
+                false,
+                &format!("{test}: {reason}"),
+                false,
+                &mut std::io::stderr().lock(),
+            )
+        }
+        PodmanE2eVerdict::Fail(message) => panic!("{test}: {message}"),
+    }
+}
+
 /// Bind a listening Unix-domain socket at `path` for a test that only needs
 /// one to exist (a shell `[ -S path ]` probe). The returned guard keeps it
 /// bound until dropped. Non-Unix runners get `Unsupported` and skip, so the
@@ -573,8 +632,8 @@ pub fn bind_unix_socket_for_test(path: &Path) -> std::io::Result<Box<dyn std::an
 #[cfg(test)]
 mod tests {
     use super::{
-        IsolatedState, SkipVerdict, ambient_roots_from, git_config_env, is_real_state_path,
-        require_or_skip_in, skip_verdict, state_env_for, symlinked_tempdir,
+        IsolatedState, PodmanE2eVerdict, SkipVerdict, ambient_roots_from, git_config_env,
+        is_real_state_path, podman_e2e_verdict, require_or_skip_in, skip_verdict, state_env_for, symlinked_tempdir,
     };
     use crate::sandbox_backend::HostOs;
     use std::ffi::OsStr;
@@ -879,6 +938,43 @@ mod tests {
         for (required, available, expected) in cases {
             assert_eq!(skip_verdict(required, available), expected);
         }
+    }
+
+    #[test]
+    fn podman_e2e_not_forced_skips_regardless_of_host() {
+        for backend_none in [false, true] {
+            for have_podman in [false, true] {
+                assert!(matches!(
+                    podman_e2e_verdict(false, backend_none, have_podman),
+                    PodmanE2eVerdict::Skip(_)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn podman_e2e_forced_with_backend_none_fails() {
+        for have_podman in [false, true] {
+            match podman_e2e_verdict(true, true, have_podman) {
+                PodmanE2eVerdict::Fail(message) => {
+                    assert!(message.contains("THEGN_SANDBOX_BACKEND"))
+                }
+                other => panic!("expected Fail, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn podman_e2e_forced_without_podman_fails() {
+        match podman_e2e_verdict(true, false, false) {
+            PodmanE2eVerdict::Fail(message) => assert!(message.contains("podman is not on PATH")),
+            other => panic!("expected Fail, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn podman_e2e_forced_with_podman_runs() {
+        assert_eq!(podman_e2e_verdict(true, false, true), PodmanE2eVerdict::Run);
     }
 
     #[test]
