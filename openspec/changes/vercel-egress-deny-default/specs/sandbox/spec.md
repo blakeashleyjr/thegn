@@ -21,3 +21,9 @@ port suffix. A repo overlay MUST NOT be able to set these keys.
 - **WHEN** a stopped sandbox is resumed
 - **THEN** the configured policy is sent before the session is handed out, and
   a failure to send it is an error
+
+#### Scenario: A failed re-apply is retried
+
+- **WHEN** sending the policy fails after a resume and the same provider client
+  asks for the session again while the sandbox is already running
+- **THEN** the configured policy is sent before the session is handed out

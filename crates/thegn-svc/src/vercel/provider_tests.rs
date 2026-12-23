@@ -28,6 +28,8 @@ pub(super) struct FakeApi {
     pub(super) snapshots_pause: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// `run` answers SessionStopped this many times before succeeding.
     pub(super) run_stopped: Mutex<u32>,
+    /// `set_network_policy` fails this many times before succeeding.
+    pub(super) policy_fails: Mutex<u32>,
     /// `run_detached` answers SessionStopped this many times before succeeding.
     pub(super) detached_stopped: Mutex<u32>,
     /// `interactive` answers SessionStopped this many times before succeeding.
@@ -232,6 +234,13 @@ impl Api for FakeApi {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.record(format!("policy {name}"));
+            {
+                let mut left = self.policy_fails.lock().unwrap();
+                if *left > 0 {
+                    *left -= 1;
+                    bail!("fake: policy PUT rate limited (429)");
+                }
+            }
             self.policies
                 .lock()
                 .unwrap()
@@ -2323,4 +2332,55 @@ async fn resume_reapplies_the_configured_egress_policy() {
         fake.policies.lock().unwrap().get(NAME),
         Some(&serde_json::json!({"mode": "deny-all"}))
     );
+}
+
+#[tokio::test]
+async fn failed_resume_policy_put_is_retried_by_the_next_session_for() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    fake.gets.lock().unwrap().extend([
+        Some(view(NAME, SessionStatus::Stopped, None)),
+        Some(view(NAME, SessionStatus::Running, Some("sess_2"))),
+    ]);
+    *fake.resume.lock().unwrap() = Some(view(NAME, SessionStatus::Running, Some("sess_2")));
+    *fake.policy_fails.lock().unwrap() = 1;
+    let p = provider(&fake, ledger.path(), 2);
+
+    let error = p.session_for(NAME, Wake::Allow).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("applying the egress policy on resume failed"),
+        "{error:#}"
+    );
+    assert!(fake.policies.lock().unwrap().get(NAME).is_none());
+
+    // The sandbox is already running, so this call resumes nothing itself.
+    assert_eq!(p.session_for(NAME, Wake::Never).await.unwrap(), "sess_2");
+    assert_eq!(fake.count("resume"), 1, "{:?}", fake.calls());
+    assert_eq!(fake.count("policy"), 2, "{:?}", fake.calls());
+    assert_eq!(
+        fake.policies.lock().unwrap().get(NAME),
+        Some(&serde_json::json!({"mode": "deny-all"}))
+    );
+
+    // Same session, debt paid: no further PUT.
+    assert_eq!(p.session_for(NAME, Wake::Allow).await.unwrap(), "sess_2");
+    assert_eq!(fake.count("policy"), 2, "{:?}", fake.calls());
+}
+
+#[tokio::test]
+async fn running_session_without_a_resume_issues_no_policy_put() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    fake.gets
+        .lock()
+        .unwrap()
+        .push_back(Some(view(NAME, SessionStatus::Running, Some("sess_1"))));
+    let p = provider(&fake, ledger.path(), 2);
+    for _ in 0..2 {
+        assert_eq!(p.session_for(NAME, Wake::Allow).await.unwrap(), "sess_1");
+    }
+    assert_eq!(fake.count("resume"), 0, "{:?}", fake.calls());
+    assert_eq!(fake.count("policy"), 0, "{:?}", fake.calls());
 }
