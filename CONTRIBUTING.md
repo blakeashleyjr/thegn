@@ -298,7 +298,7 @@ fails the run.
   build+test job (`macos-15`), which is opt-in because GitHub bills those
   minutes at 10x. It runs only on a manual dispatch with `extras`:
   `gh workflow run ci.yml --ref <branch> -f extras=true`. (There is **no**
-  `[ci-macos]` commit-message trigger — nor `[ci-windows]` or `[ci-e2e]`; the
+  `[ci-macos]` commit-message trigger — nor `[ci-windows]`; the
   extras jobs are gated on `if: ${{ inputs.extras }}`. Pull requests run the
   lean CI set; pushes do not trigger remote CI.)
 - **State paths** follow XDG conventions (`~/.config/thegn`,
@@ -319,12 +319,10 @@ fails the run.
   `pbcopy` / `fc-list` / `mediaremote-adapter` are actually present. Each of
   those degrades silently at runtime, so check it before reporting a
   "missing feature".
-- **`just ci` does NOT pass on a Mac yet.** Two legs self-skip cleanly and say
-  so — the `check-cross` windows-gnu leg (the mingw cross-cc is gated to Linux)
-  and the podman-backed `sandbox-e2e-*` tiers — but `e2e` does not: all 45
-  committed muse baselines are `__linux`, and `--ci` makes a missing baseline a
-  hard failure. Until darwin baselines are recorded (`just e2e-update` on a
-  Mac), run the other gates individually rather than the `ci` aggregate.
+- Three legs self-skip on a Mac and say so — the `check-cross` windows-gnu leg
+  (the mingw cross-cc is gated to Linux), the podman-backed `sandbox-e2e-*`
+  tiers, and the muse `e2e` snapshot diffs (the committed baselines are all
+  `__linux`; the semantic asserts and the log guard still run).
 
 ### On-device checklist
 
