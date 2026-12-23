@@ -10,6 +10,7 @@ All notable changes to **thegn** are documented here. The format follows
 ### Fixed
 
 - The PR queue no longer merges, enables auto-merge on, or deletes the branch of a queued PR you did not author while `own_prs_only` is on (the default). On forges that cannot prove who wrote a PR (anything other than GitHub and GitHub Enterprise), green PRs now stop at `ready`.
+- The server image now takes ownership of a fresh, root-owned `/data` volume before it drops to uid 1000, so a first `fly deploy` onto a new volume can write its state.
 
 ## [0.1.0-alpha.183] — 2026-12-19
 

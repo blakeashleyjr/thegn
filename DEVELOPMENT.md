@@ -59,7 +59,7 @@ sandboxing — each with the gate that enforces it. Behavioural contracts are
   object-safe trait, caps ⇔ optional ops, `kind` implemented-or-`reserved`,
   `Probe` in `thegn doctor`. Vendor CLIs (`gh`, `glab`, …) only inside their
   implementation files.
-- **One capability catalog.** Control API, gRPC, CLI verbs, MCP tools and
+- **One capability catalog.** Control API, CLI verbs, MCP tools and
   plugin host calls project `thegn_core::capability::CATALOG`.
 - **git is the source of truth** for worktrees, the forge for PRs; SQLite is a
   cache + resurrection layer.

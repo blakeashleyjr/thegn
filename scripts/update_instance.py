@@ -26,6 +26,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -308,7 +309,7 @@ def binary_version(ctx: Ctx, binary: Path) -> str | None:
     """`thegn 0.1.0-alpha.100` -> `0.1.0-alpha.100`; None when absent or not runnable."""
     if not binary.is_file():
         return None
-    env = dict(ctx.environ, THEGN_NO_MIGRATE="1")
+    env = dict(scrubbed_base(ctx), THEGN_NO_MIGRATE="1")
     try:
         result = ctx.run([str(binary), "--version"], text=True, env=env, timeout=30)
     except (OSError, subprocess.SubprocessError):
@@ -460,15 +461,108 @@ def publish_cache_entry(
 
 
 # ---------------------------------------------------------------- restart
-def instance(ctx: Ctx, name: str) -> dict:
-    """Binary, state dir and the environment `thegn daemon stop` / the launcher need, for one instance."""
-    base = {k: v for k, v in ctx.environ.items() if k not in dev_live.PANE_VARS}
+SCRUB_KEEP = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR", "DISPLAY",
+              "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE", "DBUS_SESSION_BUS_ADDRESS",
+              "SSH_AUTH_SOCK")
+
+
+def scrubbed_base(ctx: Ctx) -> dict:
+    """The caller's env cut down to PATH and display vars, with HOME the account home.
+
+    No THEGN_* or XDG_STATE_HOME leaks through, and a pane's or profile's redirected HOME never
+    reaches an instance's config and state lookup."""
+    base = {k: v for k, v in ctx.environ.items() if k in SCRUB_KEEP}
+    base["HOME"] = str(ctx.home)
+    if base.get("XDG_RUNTIME_DIR") == str(dev_live.dev_paths(ctx.home)["runfile"]):
+        base["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
+    return base
+
+
+def instance_binary(ctx: Ctx, name: str) -> Path:
+    return dev_live.dev_paths(ctx.home)["bin"] if name == "dev" else ctx.stable_bin
+
+
+def expected_routing(ctx: Ctx, name: str) -> dict:
+    """Roots an instance's resolver answer must report; the daemon is found and stopped through them."""
     if name == "dev":
         paths = dev_live.dev_paths(ctx.home)
-        env = dev_live.dev_env(ctx.environ, paths, "info", 20, 5)
-        return {"name": name, "binary": paths["bin"], "state": paths["state"], "env": env, "unset_ok": False}
-    base.pop("XDG_STATE_HOME", None)
-    return {"name": name, "binary": ctx.stable_bin, "state": ctx.stable_state, "env": base, "unset_ok": True}
+        return {"HOME": str(ctx.home), "XDG_STATE_HOME": str(paths["state"]), "THEGN_STATE_DIR": str(paths["state"]), "THEGN_DIR": str(paths["thegn_dir"]),
+                "THEGN_CONFIG_DIR": str(paths["config"]), "THEGN_CHANNEL": "dev"}
+    return {"HOME": str(ctx.home), "XDG_STATE_HOME": str(ctx.stable_state), "THEGN_STATE_DIR": str(ctx.stable_state),
+            "THEGN_CONFIG_DIR": str(ctx.home / instance_layout_path("stable_config"))}
+
+
+# Routing variables an instance must not carry beyond its own roots (see expected_routing).
+FORBIDDEN_ROUTING = {
+    "stable": ("THEGN_CHANNEL", "THEGN_DIR", "THEGN_PROFILE", "THEGN_DEVEL_BIN", "THEGN_NO_MIGRATE", "XDG_CONFIG_HOME"),
+    "dev": ("THEGN_PROFILE", "XDG_CONFIG_HOME"),
+}
+KNOWN_INSTANCES = ("stable", "dev")
+
+
+def ask_resolver(ctx: Ctx, binary: Path, name: str, base: dict) -> tuple[dict | None, str]:
+    """`thegn instance env <name> --json` applied over `base`; (None, reason) when it cannot answer."""
+    try:
+        result = ctx.run([str(binary), "instance", "env", name, "--json"], text=True, env=base, timeout=20)
+        data = json.loads(result.stdout or "")
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        return None, f"{type(error).__name__}: {error}"
+    if result.returncode != 0 or not isinstance(data, dict) or not isinstance(data.get("set"), dict):
+        return None, f"exit {result.returncode}, no usable `set` map"
+    # The resolver redacts secret-looking values; never hand a placeholder to a child.
+    values = {k: v for k, v in data["set"].items() if isinstance(v, str) and v != "[REDACTED]"}
+    return {**base, **values}, ""
+
+
+def routing_errors(env: dict, name: str, expected: dict) -> list[str]:
+    errors = []
+    for key, want in expected.items():
+        if key not in env:
+            errors.append(f"{key} missing")
+        elif str(Path(env[key])) != want:
+            errors.append(f"{key}={env[key]!r}, expected {want!r}")
+    errors += [f"{key} must not be set for {name}" for key in FORBIDDEN_ROUTING[name] if key in env and key not in expected]
+    return errors
+
+
+def resolve_env(ctx: Ctx, name: str) -> dict:
+    """The complete routing environment of one instance, from the resolver on a scrubbed base.
+
+    The target binary answers first; an older target without `instance env` (a rollback) is
+    resolved by the other instance's binary. The answer must name the instance's own roots, or
+    nothing is stopped or launched: there is no fallback to the caller's environment."""
+    base = scrubbed_base(ctx)
+    expected = expected_routing(ctx, name)
+    other = "dev" if name == "stable" else "stable"
+    failures = []
+    for binary in (instance_binary(ctx, name), instance_binary(ctx, other)):
+        env, why = ask_resolver(ctx, binary, name, base)
+        if env is None:
+            failures.append(f"{binary}: {why}")
+            continue
+        errors = routing_errors(env, name, expected)
+        if errors:
+            raise Refusal(f"`{binary} instance env {name}` reported the wrong routing ({'; '.join(errors)}); nothing was stopped or started")
+        env["THEGN_INSTANCE"] = name
+        if name == "dev":
+            # The resolver names the roots; the explicit logging/profiling settings stay dev_live's.
+            env = dev_live.dev_env(env, dev_live.dev_paths(ctx.home), "info", 20, 5)
+        return env
+    raise Refusal(f"cannot resolve the {name} instance environment ({' | '.join(failures)}); nothing was stopped or started")
+
+
+def instance(ctx: Ctx, name: str) -> dict:
+    """Binary and state dir of one instance. `env` stays None until bind_env() resolves it."""
+    if name == "dev":
+        paths = dev_live.dev_paths(ctx.home)
+        return {"name": name, "binary": paths["bin"], "state": paths["state"], "env": None, "unset_ok": False}
+    return {"name": name, "binary": ctx.stable_bin, "state": ctx.stable_state, "env": None, "unset_ok": True}
+
+
+def bind_env(ctx: Ctx, inst: dict) -> dict:
+    """Attach the resolved environment before any session query, stop or relaunch; Refusal when it cannot."""
+    inst["env"] = resolve_env(ctx, inst["name"])
+    return inst
 
 
 def instance_procs_of(ctx: Ctx, inst: dict):
@@ -491,8 +585,15 @@ def in_own_pane(ctx: Ctx, inst: dict) -> bool:
     """True when this command runs inside a pane of the instance about to be restarted."""
     if not ctx.environ.get("THEGN_SESSION_ID"):
         return False
-    state = ctx.environ.get("XDG_STATE_HOME")
-    return Path(state) == inst["state"] if state else inst["unset_ok"]
+    # Only the pane's THEGN_INSTANCE marker counts: the channel and state-root variables are runtime
+    # overrides that a pane may carry for another instance. This script exports the marker on
+    # every instance it launches and `just live` exports it for dev. A pane without a known
+    # marker (launched by an older launcher) has an unknown identity, so it takes the detached
+    # helper, which is correct for either instance, instead of stopping its own daemon inline.
+    marker = ctx.environ.get("THEGN_INSTANCE")
+    if marker in KNOWN_INSTANCES:
+        return marker == inst["name"]
+    return True
 
 
 def count_panes(ctx: Ctx, inst: dict) -> int | None:
@@ -510,9 +611,13 @@ def count_panes(ctx: Ctx, inst: dict) -> int | None:
 
 
 def manual_commands(ctx: Ctx, inst: dict) -> list[str]:
+    # Each command selects the instance explicitly through its own binary: a bare `thegn` or `tg`
+    # would use the PATH and environment of whichever pane the operator pastes them into.
+    binary = shlex.quote(str(inst["binary"]))
+    select = f"{binary} instance exec {inst['name']} --"
     if inst["name"] == "dev":
-        return ["eval \"$(just devel-env)\"", "thegn daemon stop", "just live"]
-    return ["thegn daemon stop", "tg"]
+        return [f"{select} thegn daemon stop", "just live"]
+    return [f"{select} thegn daemon stop", f"{select} tg"]
 
 
 def launch_instance(ctx: Ctx, inst: dict) -> None:
@@ -554,6 +659,14 @@ def restart_after_update(ctx: Ctx, name: str, yes: bool, no_launch: bool) -> int
     for p in procs:
         if p.replaced:
             ctx.say(f"{name} {p.kind} pid {p.pid} runs a replaced binary")
+    try:
+        bind_env(ctx, inst)
+    except Refusal as error:
+        ctx.warn(f"the {name} daemon was NOT restarted and still runs the old binary: {error}")
+        ctx.warn("restart it by hand, selecting the instance explicitly:")
+        for line in manual_commands(ctx, inst):
+            ctx.warn(f"  {line}")
+        return 1
     panes = count_panes(ctx, inst)
     what = f"{panes} open panes" if panes is not None else f"all open {name} panes"
     question = f"Restart the {name} daemon now? This closes {what} (shells, agent workers). [Y/n] "
@@ -571,7 +684,7 @@ def restart_after_update(ctx: Ctx, name: str, yes: bool, no_launch: bool) -> int
         log = inst["state"] / LOG_NAME
         argv = [sys.executable, "-B", str(Path(__file__).resolve()), "_restart", name] + (["--no-launch"] if no_launch else [])
         ctx.say(f"this shell is a pane of the {name} instance and will end with the daemon; the stop and relaunch run from a detached helper, log: {log}")
-        ctx.spawn(argv, ctx.environ, log=log)
+        ctx.spawn(argv, scrubbed_base(ctx), log=log)
         return 0
     return do_restart(ctx, inst, not no_launch)
 
@@ -865,7 +978,9 @@ def main(argv: list[str] | None = None, ctx: Ctx | None = None) -> int:
         return cmd_status(ctx)
     command, rest = args[0], args[1:]
     if command == "_restart":  # detached helper spawned by restart_after_update from inside a pane
-        inst = instance(ctx, rest[0])
+        if rest[0] not in KNOWN_INSTANCES:
+            raise Refusal(f"unknown instance {rest[0]!r}")
+        inst = bind_env(ctx, instance(ctx, rest[0]))
         ctx.say(f"restart helper for the {rest[0]} instance")
         return do_restart(ctx, inst, "--no-launch" not in rest)
     if command == "stable":

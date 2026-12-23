@@ -790,7 +790,7 @@ paths with waker delivery, adding zero idle wakes.
 
 `model_proxy.status`, `model_proxy.stats`, `model_proxy.start`, and
 `model_proxy.stop` SHALL be rows in the one capability catalog, exposed on the
-operator surfaces (control HTTP/gRPC and CLI) and not on MCP or plugin
+operator surfaces (control HTTP and CLI) and not on MCP or plugin
 surfaces. Their scopes MUST come from `required_scope(verb)` — `read` for
 status/stats, `admin` for start/stop — with no second policy table, and the
 per-surface coverage tests SHALL hold for all four rows. The CLI verbs are

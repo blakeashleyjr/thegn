@@ -375,6 +375,7 @@ bindings grouped by context for the palette / a future F1 overlay.
 | Shift+PageUp/PageDown · wheel / touchpad                                      | local scrollback (see the wheel rules below)                                                                      |
 | Ctrl+Shift+V · Shift+Insert · Cmd+V · leader v                                | paste (bracketed when the program asked; interactive panes only)                                                  |
 | Ctrl+Shift+C · Cmd+C · leader c                                               | copy the selection (`gui-copy-selection`); never reaches the program as ^C                                        |
+| Ctrl+Alt+C                                                                    | copy the focused pane's visible screen, selection or not (`copy-pane`)                                            |
 | Ctrl+Shift+S · Ctrl+Alt+/ · Cmd+F · leader /                                  | search the pane (`search-pane`): Enter / Shift+Enter next / previous, Esc closes and restores the scroll position |
 | Ctrl+Shift+Home / End                                                         | scroll to the oldest line / the live tail                                                                         |
 | Ctrl+Shift+= / - / 0 · Ctrl+= / - / 0 (observer, sidebar) · leader = / \_ / 0 | terminal font zoom in / out / reset                                                                               |

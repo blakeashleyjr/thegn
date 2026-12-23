@@ -644,6 +644,37 @@ def validate_release_package(release: str, package: str) -> list[str]:
     return problems
 
 
+TOOLCHAIN_CHANNEL = re.compile(r"^\d+\.\d+\.\d+$")
+
+
+def validate_rust_toolchain(
+    toolchain_toml: str | None, flake: str, release_yml: str
+) -> list[str]:
+    problems: list[str] = []
+    if toolchain_toml is None:
+        problems.append("rust-toolchain.toml is missing")
+    else:
+        try:
+            channel = tomllib.loads(toolchain_toml)["toolchain"]["channel"]
+        except (tomllib.TOMLDecodeError, KeyError, TypeError) as exc:
+            problems.append(f"rust-toolchain.toml is unreadable: {exc}")
+        else:
+            if not isinstance(channel, str) or not TOOLCHAIN_CHANNEL.fullmatch(channel):
+                problems.append(
+                    f"rust-toolchain.toml channel {channel!r} is not an exact x.y.z version"
+                )
+
+    if "builtins.readFile ./rust-toolchain.toml" not in flake:
+        problems.append("flake.nix does not read rust-toolchain.toml's channel")
+    for match in re.findall(r"rust-bin\.(?:stable\.latest|beta|nightly)\S*", flake):
+        problems.append(f"flake.nix uses a floating rust-overlay toolchain: {match}")
+    if re.search(r"^\s*toolchain:\s*stable\b", release_yml, re.MULTILINE):
+        problems.append("release.yml installs a floating Rust toolchain (toolchain: stable)")
+    if release_yml.count("Install the pinned Rust toolchain (rust-toolchain.toml)") < 3:
+        problems.append("release.yml does not install the rust-toolchain.toml channel")
+    return problems
+
+
 def validate(root: Path = ROOT) -> list[str]:
     cargo_text = (root / "Cargo.toml").read_text()
     flake = (root / "flake.nix").read_text()
@@ -657,6 +688,11 @@ def validate(root: Path = ROOT) -> list[str]:
     )
     nix_problems += validate_release_package(
         (root / "nix/release-package.nix").read_text(), package
+    )
+    toolchain_path = root / "rust-toolchain.toml"
+    toolchain_toml = toolchain_path.read_text() if toolchain_path.is_file() else None
+    nix_problems += validate_rust_toolchain(
+        toolchain_toml, flake, (root / ".github/workflows/release.yml").read_text()
     )
     if "legacyPackages" not in flake or "releasePackage" not in flake:
         nix_problems.append("flake.nix lacks the legacyPackages.releasePackage output")
@@ -892,6 +928,17 @@ def release_fixture() -> tuple[str, str, str, dict[str, str]]:
     return cargo, release_yml, release_json, templates
 
 
+def toolchain_fixture() -> tuple[str, str, str]:
+    toolchain_toml = '[toolchain]\nchannel = "1.100.1"\nprofile = "minimal"\n'
+    flake = '''
+      rustChannel = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain.channel;
+      rustToolchain = rustStable.default.override {};
+    '''
+    step = "Install the pinned Rust toolchain (rust-toolchain.toml)"
+    release_yml = "\n".join(f"      - name: {step}" for _ in range(3))
+    return toolchain_toml, flake, release_yml
+
+
 def self_test() -> int:
     fixture_problem = include_source_roots_fixture_problem()
     if fixture_problem:
@@ -965,6 +1012,75 @@ def self_test() -> int:
             )
             return 1
         print(f"SELF-TEST OK: rejected {label} drift")
+
+    toolchain_good = toolchain_fixture()
+    toolchain_problems = validate_rust_toolchain(*toolchain_good)
+    if toolchain_problems:
+        print(f"SELF-TEST FAIL: good Rust toolchain fixture rejected: {toolchain_problems}")
+        return 1
+    print("SELF-TEST OK: accepted the pinned Rust toolchain fixture")
+    toolchain_cases = (
+        (
+            "[toolchain\n",
+            toolchain_good[1],
+            toolchain_good[2],
+            "rust-toolchain.toml is unreadable:",
+            "malformed toolchain TOML",
+        ),
+        (
+            toolchain_good[0].replace('channel = "1.100.1"', 'channel = "stable"'),
+            toolchain_good[1],
+            toolchain_good[2],
+            "rust-toolchain.toml channel 'stable' is not an exact x.y.z version",
+            "floating toolchain channel",
+        ),
+        (
+            None,
+            toolchain_good[1],
+            toolchain_good[2],
+            "rust-toolchain.toml is missing",
+            "missing toolchain file",
+        ),
+        (
+            toolchain_good[0],
+            toolchain_good[1] + "\n      rustOther = pkgs.rust-bin.stable.latest.minimal;\n",
+            toolchain_good[2],
+            "flake.nix uses a floating rust-overlay toolchain: rust-bin.stable.latest.minimal",
+            "floating Nix toolchain",
+        ),
+        (
+            toolchain_good[0],
+            toolchain_good[1].replace(
+                "builtins.readFile ./rust-toolchain.toml", "builtins.readFile ./Cargo.toml"
+            ),
+            toolchain_good[2],
+            "flake.nix does not read rust-toolchain.toml's channel",
+            "flake not reading toolchain file",
+        ),
+        (
+            toolchain_good[0],
+            toolchain_good[1],
+            toolchain_good[2] + "\n      toolchain: stable\n",
+            "release.yml installs a floating Rust toolchain (toolchain: stable)",
+            "floating release toolchain",
+        ),
+        (
+            toolchain_good[0],
+            toolchain_good[1],
+            toolchain_good[2].replace("\n      - name:", "", 1),
+            "release.yml does not install the rust-toolchain.toml channel",
+            "missing release toolchain install",
+        ),
+    )
+    for toolchain_toml, flake, release_yml, expected_problem, label in toolchain_cases:
+        problems = validate_rust_toolchain(toolchain_toml, flake, release_yml)
+        if expected_problem not in "\n".join(problems):
+            print(
+                f"SELF-TEST FAIL: {label} did not produce the expected problem: "
+                f"{expected_problem!r}; got {problems!r}"
+            )
+            return 1
+        print(f"SELF-TEST OK: rejected {label}")
 
     run_good = run_fixture()
     run_problems = validate_run_entrypoint(*run_good)

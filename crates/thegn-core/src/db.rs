@@ -284,7 +284,8 @@ mod db_open_memo;
 /// v146: control_idempotency, durable exactly-once claims and replay responses for control API mutations.
 /// v147: index remote_events.at_ms so the global age trim is an indexed range delete
 /// instead of a full journal scan on every append (HUNT2-perf-core-38).
-pub const SCHEMA_VERSION: i64 = 147;
+/// v148: agent_dispatches.daemon_epoch, the boot epoch of the daemon hosting a run (THE-4042).
+pub const SCHEMA_VERSION: i64 = 148;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -1722,6 +1723,7 @@ impl serde::Serialize for PrQueueRow {
 // Share/forward resurrection rows live in `models` (size-capped file); the
 // `crate::db::{ShareRow, ForwardRow}` paths stay valid via this re-export.
 pub use crate::db_dispatch::DispatchAdmissionDecision;
+pub use crate::db_dispatch::PlainAdmission;
 pub use crate::db_dispatch::ResumeDispatchConflict;
 pub use crate::db_dispatch::StageLaunchIntent;
 pub use crate::db_dispatch::{DispatchNoteQuotaExceeded, NoteQuotaKind};
@@ -2604,6 +2606,7 @@ impl Db {
                     crate::db_control::verify_pairing_allow_topics_schema(&conn)?;
                     crate::db_control::verify_control_idempotency_schema(&conn)?;
                     crate::db_migrate::verify_v147_schema(&conn)?;
+                    crate::db_migrate::verify_v148_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -3385,6 +3388,7 @@ impl Db {
         crate::db_control::migrate_pairing_allow_topics(&conn)?;
         crate::db_control::migrate_control_idempotency(&conn)?;
         crate::db_migrate::migrate_v147(&conn)?;
+        crate::db_migrate::migrate_v148(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -3525,6 +3529,7 @@ impl Db {
             crate::db_control::verify_pairing_allow_topics_schema(&conn)?;
             crate::db_control::verify_control_idempotency_schema(&conn)?;
             crate::db_migrate::verify_v147_schema(&conn)?;
+            crate::db_migrate::verify_v148_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {

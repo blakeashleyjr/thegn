@@ -219,6 +219,18 @@ impl Db {
                 a.expires_at_ms,
             ],
         )?;
+        // The request this grant answers needs no further decision: retire its
+        // unread row, whichever path granted it. Bulk notification clears skip
+        // pending approval rows, so without this a request answered through
+        // another route (automation arming, the CLI) would stay unread forever.
+        // Prefix match, case-insensitively, because the grant's sha may be an
+        // abbreviation (a request row always carries the full sha).
+        let prefix = crate::approval_request::source_ref(&a.issue_id, &a.stage, &a.commit_sha);
+        conn.execute(
+            "UPDATE notifications SET read=1 WHERE read IS NOT 1 AND kind='agent_attention' \
+             AND substr(lower(issue_id), 1, length(?1)) = lower(?1)",
+            rusqlite::params![prefix],
+        )?;
         Ok(())
     }
 

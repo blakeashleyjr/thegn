@@ -36,8 +36,20 @@ config_enum! {
     } default = Off;
 }
 
+config_enum! {
+    /// Which Iroh control listener `thegn serve` starts when neither
+    /// `--iroh-direct` nor `--iroh-relay` is given. `off` (default): none.
+    /// `direct`: direct-only, never relays or lookup. `relay`: uses the
+    /// `relay` policy below (dev channel only until M-POL-15).
+    pub enum ServeIrohListen : "serve iroh listener" {
+        Off    = "off",
+        Direct = "direct",
+        Relay  = "relay",
+    } default = Off;
+}
+
 /// Resolved, valid remote-control exposure. One value drives listener setup,
-/// advertised URLs, pairing, diagnostics, and all HTTP/WS/gRPC surfaces.
+/// advertised URLs, pairing, diagnostics, and all HTTP/WS surfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServeExposure {
     SafeLoopback,
@@ -80,14 +92,6 @@ impl ServeTransportPolicy {
             "wss"
         } else {
             "ws"
-        }
-    }
-
-    pub fn grpc_scheme(&self) -> &'static str {
-        if self.exposure == ServeExposure::TlsTerminated {
-            "grpcs"
-        } else {
-            "grpc"
         }
     }
 
@@ -319,12 +323,16 @@ pub fn check_socket_path_len(
     Ok(())
 }
 
-/// `[serve.iroh]` — relay policy for the Iroh listener. Global user config
-/// only: repo overlays have no `[serve]` surface. Validated by
-/// `config validate`; read by `thegn serve --iroh-relay` (dev channel).
+/// `[serve.iroh]` — listener selection and relay policy for the Iroh
+/// listener. Global user config only: repo overlays have no `[serve]` surface.
+/// Validated by `config validate`; `listen` picks the listener and `relay` /
+/// `relay_urls` are read in relay mode.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct ServeIrohConfig {
+    /// Listener started when no `--iroh-direct` or `--iroh-relay` flag is
+    /// given. Explicit flags take precedence.
+    pub listen: ServeIrohListen,
     /// `off` (default): no relay. `custom`: the self-hosted `iroh-relay`
     /// servers in `relay_urls`. `n0`: n0's public relays — third-party servers
     /// that see connection metadata (endpoints, IP addresses, timing, volume)
@@ -745,6 +753,31 @@ mod tests {
     }
 
     #[test]
+    fn thegn_state_dir_keys_the_socket_even_when_xdg_names_another_instance() {
+        let daemon = DaemonConfig::default();
+        let socket = |thegn_state_dir: Option<&'static str>| {
+            let env = move |key: &str| match key {
+                "THEGN_STATE_DIR" => thegn_state_dir.map(std::ffi::OsString::from),
+                "XDG_STATE_HOME" => Some(std::ffi::OsString::from("/stable/state")),
+                _ => None,
+            };
+            let state =
+                crate::util::xdg_state_home_for(crate::sandbox_backend::HostOs::Linux, &env)
+                    .join("thegn");
+            daemon.socket_path(Some("/run/user/1000"), &state)
+        };
+        // XDG stays at stable while THEGN_STATE_DIR selects dev: dev's key.
+        assert_ne!(socket(Some("/dev/state")), socket(None));
+        assert_eq!(
+            socket(Some("/dev/state")),
+            daemon.socket_path(
+                Some("/run/user/1000"),
+                &Path::new("/dev/state").join("thegn")
+            )
+        );
+    }
+
+    #[test]
     fn two_state_roots_under_one_runtime_dir_get_distinct_sockets() {
         let daemon = DaemonConfig::default();
         let first = Path::new("/state/one");
@@ -1004,7 +1037,6 @@ mod tests {
         assert_eq!(policy.exposure, ServeExposure::UnsafePlaintext);
         assert_eq!(policy.http_scheme(), "http");
         assert_eq!(policy.websocket_scheme(), "ws");
-        assert_eq!(policy.grpc_scheme(), "grpc");
     }
 
     #[test]
@@ -1115,7 +1147,6 @@ mod tests {
         assert_eq!(policy.exposure, ServeExposure::TlsTerminated);
         assert_eq!(policy.http_scheme(), "https");
         assert_eq!(policy.websocket_scheme(), "wss");
-        assert_eq!(policy.grpc_scheme(), "grpcs");
         assert_eq!(
             policy.advertised_origin(policy.bind.port()),
             "https://control.example.test:443"
@@ -1186,13 +1217,15 @@ mod tests {
         ServeIrohConfig {
             relay,
             relay_urls: urls.iter().map(|u| (*u).to_string()).collect(),
+            ..ServeIrohConfig::default()
         }
         .diagnostics()
     }
 
     #[test]
-    fn serve_iroh_defaults_to_relay_off() {
+    fn serve_iroh_listen_defaults_off_and_parses() {
         let serve = ServeConfig::default();
+        assert_eq!(serve.iroh.listen, ServeIrohListen::Off);
         assert_eq!(serve.iroh.relay, ServeRelayMode::Off);
         assert!(serve.iroh.relay_urls.is_empty());
         assert_eq!(serve.iroh.diagnostics(), ServeIrohDiagnostics::default());
@@ -1200,6 +1233,10 @@ mod tests {
         assert_eq!(parsed.iroh.relay, ServeRelayMode::Off);
         let parsed: ServeConfig = toml::from_str("[iroh]\nrelay = \"n0\"\n").unwrap();
         assert_eq!(parsed.iroh.relay, ServeRelayMode::N0);
+        let parsed: ServeConfig = toml::from_str("[iroh]\nlisten = \"relay\"\n").unwrap();
+        assert_eq!(parsed.iroh.listen, ServeIrohListen::Relay);
+        let parsed: ServeConfig = toml::from_str("[iroh]\nlisten = \"direct\"\n").unwrap();
+        assert_eq!(parsed.iroh.listen, ServeIrohListen::Direct);
         // Loading is lenient (warn + default, like every `config_enum!`);
         // `config validate` rejects the spelling strictly.
         let parsed: ServeConfig = toml::from_str("[iroh]\nrelay = \"bogus\"\n").unwrap();

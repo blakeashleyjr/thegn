@@ -431,9 +431,30 @@ fn collect_transcripts(
 
 // --- credential-home enumeration -------------------------------------------
 
+/// Both ambient Codex homes that exist on disk: the `$CODEX_HOME` override and
+/// `~/.codex`. `account::effective_config_dir` picks only one of them; usage
+/// wants every login the user might have, and discovery dedupes equal paths.
+fn ambient_codex_dirs(p: &account::Provider) -> Vec<PathBuf> {
+    let env_dir = std::env::var(p.home_env) // best-effort: optional input: the variable may legitimately be unset
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(|value| thegn_core::util::expand_tilde(&value));
+    let default_dir = std::env::var("HOME") // best-effort: optional input: the variable may legitimately be unset
+        .ok()
+        .filter(|home| !home.is_empty())
+        .map(|home| format!("{home}/{}", p.default_dir));
+    env_dir
+        .into_iter()
+        .chain(default_dir)
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_dir())
+        .collect()
+}
+
 /// Every credential home worth considering, before core's
-/// [`usage::discover_homes`] dedupes and orders them. Four sources: the caller's
-/// registry, each harness's own default home, a scan of the profile roots, and
+/// [`usage::discover_homes`] dedupes and orders them. Five sources: the caller's
+/// registry, each harness's own default home (for Codex both `$CODEX_HOME` and
+/// `~/.codex`), the `[usage] codex_homes` list, a scan of the profile roots, and
 /// the explicit `[[usage.accounts]]` entries (which come last so their labels
 /// and `enabled = false` win the dedup).
 ///
@@ -461,15 +482,33 @@ pub(crate) fn candidate_homes(
         }
         // Antigravity has no `account::Provider` entry, so add its default home
         // only when no enabled configured home above suppresses this fallback.
-        let dir = match account::provider(provider_id) {
-            Some(p) => account::effective_config_dir(p).map(PathBuf::from),
-            None if provider_id == "antigravity" => antigravity_home(),
-            None => None,
+        let dirs: Vec<PathBuf> = match account::provider(provider_id) {
+            // Codex's `$CODEX_HOME` and `~/.codex` are independent logins: the
+            // env var does not replace the default home here.
+            Some(p) if provider_id == "codex" => ambient_codex_dirs(p),
+            Some(p) => account::effective_config_dir(p)
+                .map(PathBuf::from)
+                .into_iter()
+                .collect(),
+            None if provider_id == "antigravity" => antigravity_home().into_iter().collect(),
+            None => Vec::new(),
         };
-        if let Some(dir) = dir {
+        for dir in dirs {
             out.push(HomeCandidate {
                 provider: provider_id.clone(),
                 dir,
+                origin: HomeOrigin::Default,
+                label: None,
+                enabled: true,
+            });
+        }
+    }
+
+    if cfg.providers.iter().any(|provider| provider == "codex") {
+        for dir in cfg.codex_homes.iter().filter(|dir| !dir.trim().is_empty()) {
+            out.push(HomeCandidate {
+                provider: "codex".into(),
+                dir: PathBuf::from(thegn_core::util::expand_tilde(dir)),
                 origin: HomeOrigin::Default,
                 label: None,
                 enabled: true,
@@ -689,11 +728,32 @@ fn codex_usage(cfg: &UsageConfig, home: &UsageHome, now: i64) -> AccountUsage {
     codex_usage_with(cfg, home, now, codex_app_server_snapshot)
 }
 
+/// Why a Codex app-server probe produced no snapshot. Only `Unavailable` means
+/// the server could not be started or handshaken; the others are replies from a
+/// running server and must not read as "app-server unavailable".
+#[derive(Debug, PartialEq, Eq)]
+enum CodexProbeError {
+    /// Spawn or `initialize` handshake failure.
+    Unavailable,
+    /// The server answered, but the account is not a ChatGPT sign-in.
+    UnsupportedAccount,
+    /// The server answered the account/rate-limit queries with a non-auth failure
+    /// (or the connection dropped after the handshake).
+    QueryFailed,
+}
+
+fn codex_signed_out_note(dir: &Path) -> String {
+    format!(
+        "signed out — run `codex login` (CODEX_HOME={})",
+        dir.display()
+    )
+}
+
 fn codex_usage_with(
     cfg: &UsageConfig,
     home: &UsageHome,
     now: i64,
-    app_server: impl FnOnce(&Path) -> Result<Option<serde_json::Value>, ()>,
+    app_server: impl FnOnce(&Path) -> Result<Option<serde_json::Value>, CodexProbeError>,
 ) -> AccountUsage {
     let label = home.fallback_label(".codex");
     let unavailable = |reason: thegn_core::usage::UsageReason, note: &str| {
@@ -729,6 +789,15 @@ fn codex_usage_with(
             }
         }
     }
+    // An existing home with no login can never answer a probe, whatever the
+    // consent setting says, so it is signed out rather than "live fetch off" or
+    // "app-server unavailable". A usable local rollout was already returned above.
+    if home.dir.is_dir() && !codex_home_has_login(&home.dir) {
+        return unavailable(
+            thegn_core::usage::UsageReason::SignedOut,
+            &codex_signed_out_note(&home.dir),
+        );
+    }
     if !cfg.allow_network {
         return unavailable(thegn_core::usage::UsageReason::ConsentOff, "live fetch off");
     }
@@ -749,16 +818,106 @@ fn codex_usage_with(
                 "no rate-limit data",
             ),
         },
-        Ok(None) => unavailable(thegn_core::usage::UsageReason::SignedOut, "signed out"),
-        Err(()) => unavailable(
+        Ok(None) => unavailable(
+            thegn_core::usage::UsageReason::SignedOut,
+            &codex_signed_out_note(&home.dir),
+        ),
+        Err(CodexProbeError::Unavailable) => unavailable(
             thegn_core::usage::UsageReason::Other("app-server unavailable".into()),
             "app-server unavailable",
+        ),
+        Err(CodexProbeError::UnsupportedAccount) => unavailable(
+            thegn_core::usage::UsageReason::Other("unsupported account".into()),
+            "unsupported Codex account (not a ChatGPT sign-in)",
+        ),
+        Err(CodexProbeError::QueryFailed) => unavailable(
+            thegn_core::usage::UsageReason::Other("usage query failed".into()),
+            "usage query failed",
         ),
     }
 }
 
-fn codex_app_server_snapshot(home: &Path) -> Result<Option<serde_json::Value>, ()> {
-    use std::io::{BufReader, Write};
+/// Whether `dir` holds a Codex login marker (`auth.json`).
+fn codex_home_has_login(dir: &Path) -> bool {
+    account::provider("codex").is_some_and(|p| dir.join(p.auth_marker).is_file())
+}
+
+/// The Codex JSON-RPC conversation after the process has started: handshake,
+/// `account/read`, then `account/rateLimits/read`. Split from the process
+/// plumbing so replies can be classified without a real `codex`.
+///
+/// A null account or an authentication-required error on either read is signed
+/// out (`Ok(None)`); `Unavailable` is reserved for a failed handshake.
+fn codex_probe_session(
+    mut input: impl std::io::Write,
+    output: &mut impl std::io::BufRead,
+) -> Result<Option<serde_json::Value>, CodexProbeError> {
+    use CodexProbeError::{QueryFailed, Unavailable, UnsupportedAccount};
+    let request = |id: u64, method: &str, params: serde_json::Value| {
+        serde_json::json!({"id": id, "method": method, "params": params}).to_string()
+    };
+    writeln!(input, "{}", request(1, "initialize", serde_json::json!({
+        "clientInfo": {"name": "thegn", "title": "thegn usage", "version": env!("CARGO_PKG_VERSION")}
+    }))).map_err(|_| Unavailable)?;
+    input.flush().map_err(|_| Unavailable)?;
+    read_app_server_response(output, 1).map_err(|()| Unavailable)?;
+    writeln!(
+        input,
+        "{}",
+        serde_json::json!({"method":"initialized","params":{}})
+    )
+    .map_err(|_| QueryFailed)?;
+    writeln!(
+        input,
+        "{}",
+        request(2, "account/read", serde_json::json!({"refreshToken":false}))
+    )
+    .map_err(|_| QueryFailed)?;
+    input.flush().map_err(|_| QueryFailed)?;
+    let reply =
+        read_app_server_message(output, 2, APP_SERVER_LINE_CAP).map_err(|()| QueryFailed)?;
+    if let Some(error) = reply.get("error") {
+        return if app_server_error_is_auth(error) {
+            Ok(None)
+        } else {
+            Err(QueryFailed)
+        };
+    }
+    let account = reply.get("result").ok_or(QueryFailed)?;
+    let Some(account) = account.get("account").filter(|account| !account.is_null()) else {
+        return Ok(None);
+    };
+    if account.get("type").and_then(serde_json::Value::as_str) != Some("chatgpt") {
+        return Err(UnsupportedAccount);
+    }
+    writeln!(
+        input,
+        "{}",
+        request(3, "account/rateLimits/read", serde_json::json!({}))
+    )
+    .map_err(|_| QueryFailed)?;
+    input.flush().map_err(|_| QueryFailed)?;
+    drop(input);
+    let reply =
+        read_app_server_message(output, 3, APP_SERVER_LINE_CAP).map_err(|()| QueryFailed)?;
+    if let Some(error) = reply.get("error") {
+        // A home with no login answers `account/read` with a null account,
+        // and some versions fail the rate-limit read instead.
+        return if app_server_error_is_auth(error) {
+            Ok(None)
+        } else {
+            Err(QueryFailed)
+        };
+    }
+    reply
+        .get("result")
+        .cloned()
+        .map(Some)
+        .ok_or(QueryFailed)
+}
+
+fn codex_app_server_snapshot(home: &Path) -> Result<Option<serde_json::Value>, CodexProbeError> {
+    use std::io::BufReader;
     use std::process::{Command, Stdio};
 
     let child = Command::new("codex")
@@ -768,7 +927,7 @@ fn codex_app_server_snapshot(home: &Path) -> Result<Option<serde_json::Value>, (
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|_| ())?;
+        .map_err(|_| CodexProbeError::Unavailable)?;
     let child = std::sync::Arc::new(Mutex::new(child));
     let watchdog_child = std::sync::Arc::clone(&child);
     let (finish_tx, finish_rx) = std::sync::mpsc::channel();
@@ -792,55 +951,20 @@ fn codex_app_server_snapshot(home: &Path) -> Result<Option<serde_json::Value>, (
         timed_out
     });
     let result = (|| {
-        let (mut input, output) = {
+        let (input, output) = {
             let mut child = child
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             (
-                child.stdin.take().ok_or(())?,
-                child.stdout.take().ok_or(())?,
+                child.stdin.take().ok_or(CodexProbeError::Unavailable)?,
+                child.stdout.take().ok_or(CodexProbeError::Unavailable)?,
             )
         };
-        let mut output = BufReader::new(output);
-        let request = |id: u64, method: &str, params: serde_json::Value| {
-            serde_json::json!({"id": id, "method": method, "params": params}).to_string()
-        };
-        writeln!(input, "{}", request(1, "initialize", serde_json::json!({
-            "clientInfo": {"name": "thegn", "title": "thegn usage", "version": env!("CARGO_PKG_VERSION")}
-        }))).map_err(|_| ())?;
-        input.flush().map_err(|_| ())?;
-        read_app_server_response(&mut output, 1)?;
-        writeln!(
-            input,
-            "{}",
-            serde_json::json!({"method":"initialized","params":{}})
-        )
-        .map_err(|_| ())?;
-        writeln!(
-            input,
-            "{}",
-            request(2, "account/read", serde_json::json!({"refreshToken":false}))
-        )
-        .map_err(|_| ())?;
-        input.flush().map_err(|_| ())?;
-        let account = read_app_server_response(&mut output, 2)?;
-        let Some(account) = account.get("account").filter(|account| !account.is_null()) else {
-            return Ok(None);
-        };
-        if account.get("type").and_then(serde_json::Value::as_str) != Some("chatgpt") {
-            return Err(());
-        }
-        writeln!(
-            input,
-            "{}",
-            request(3, "account/rateLimits/read", serde_json::json!({}))
-        )
-        .map_err(|_| ())?;
-        input.flush().map_err(|_| ())?;
-        drop(input);
-        read_app_server_response(&mut output, 3).map(Some)
+        codex_probe_session(input, &mut BufReader::new(output))
     })();
-    if watchdog_should_warn(finish_watchdog(&finish_tx, watchdog)?) {
+    if watchdog_should_warn(
+        finish_watchdog(&finish_tx, watchdog).map_err(|()| CodexProbeError::Unavailable)?,
+    ) {
         tracing::warn!("Codex app-server usage watchdog stopped unexpectedly");
     }
     let mut child = child
@@ -854,9 +978,9 @@ fn codex_app_server_snapshot(home: &Path) -> Result<Option<serde_json::Value>, (
             false
         }
     };
-    let wait_result = child.wait().map_err(|_| ());
+    let wait_result = child.wait().map_err(|_| CodexProbeError::QueryFailed);
     if !kill_succeeded {
-        return Err(());
+        return Err(CodexProbeError::QueryFailed);
     }
     wait_result?;
     result
@@ -911,6 +1035,30 @@ fn read_app_server_response_capped(
     id: u64,
     cap: usize,
 ) -> Result<serde_json::Value, ()> {
+    let value = read_app_server_message(output, id, cap)?;
+    if value.get("error").is_some() {
+        return Err(());
+    }
+    value.get("result").cloned().ok_or(())
+}
+
+/// Whether a JSON-RPC `error` object says the home has no usable login.
+fn app_server_error_is_auth(error: &serde_json::Value) -> bool {
+    error
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|message| {
+            let message = message.to_ascii_lowercase();
+            message.contains("authentication required") || message.contains("not logged in")
+        })
+}
+
+/// The whole JSON-RPC message answering request `id`, error replies included.
+fn read_app_server_message(
+    output: &mut impl std::io::BufRead,
+    id: u64,
+    cap: usize,
+) -> Result<serde_json::Value, ()> {
     let mut line = Vec::new();
     loop {
         match read_bounded_line(output, &mut line, cap).map_err(|_| ())? {
@@ -921,10 +1069,7 @@ fn read_app_server_response_capped(
             continue;
         };
         if value.get("id").and_then(serde_json::Value::as_u64) == Some(id) {
-            if value.get("error").is_some() {
-                return Err(());
-            }
-            return value.get("result").cloned().ok_or(());
+            return Ok(value);
         }
     }
 }
@@ -1579,6 +1724,7 @@ mod tests {
     #[test]
     fn codex_app_server_signed_out_and_unavailable_are_unknown_rows() {
         let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("auth.json"), b"{}").unwrap();
         let home = UsageHome {
             provider: "codex".into(),
             dir: root.path().to_path_buf(),
@@ -1591,22 +1737,238 @@ mod tests {
         };
         let signed_out = codex_usage_with(&cfg, &home, 1000, |_| Ok(None));
         assert_eq!(signed_out.reason, thegn_core::usage::UsageReason::SignedOut);
-        let unavailable = codex_usage_with(&cfg, &home, 1000, |_| Err(()));
+        let note = signed_out.note.as_deref().unwrap_or_default();
+        assert!(note.starts_with("signed out"), "{note}");
+        assert!(note.contains("codex login"), "{note}");
+        assert!(note.contains(&root.path().display().to_string()), "{note}");
+        assert!(!note.contains("unavailable"), "{note}");
+        let unavailable =
+            codex_usage_with(&cfg, &home, 1000, |_| Err(CodexProbeError::Unavailable));
         assert_eq!(
             unavailable.state,
             thegn_core::usage::UsageState::Unavailable
         );
-        assert!(
-            unavailable
-                .note
-                .as_deref()
-                .unwrap_or_default()
-                .contains("unavailable")
-        );
+        assert_eq!(unavailable.note.as_deref(), Some("app-server unavailable"));
+        for (error, expected) in [
+            (CodexProbeError::UnsupportedAccount, "unsupported Codex account"),
+            (CodexProbeError::QueryFailed, "usage query failed"),
+        ] {
+            let row = codex_usage_with(&cfg, &home, 1000, |_| Err(error));
+            let note = row.note.as_deref().unwrap_or_default();
+            assert!(note.starts_with(expected), "{note}");
+            assert!(!note.contains("app-server unavailable"), "{note}");
+        }
         let offline = codex_usage_with(&hermetic(&["codex"]), &home, 1000, |_| {
             panic!("network-off Codex gather must not start app-server")
         });
         assert_eq!(offline.reason, thegn_core::usage::UsageReason::ConsentOff);
+    }
+
+    #[test]
+    fn app_server_auth_required_error_is_recognised() {
+        let auth = serde_json::json!({"code": -32600, "message": "authentication required"});
+        let other = serde_json::json!({"code": -32603, "message": "boom"});
+        assert!(app_server_error_is_auth(&auth));
+        assert!(!app_server_error_is_auth(&other));
+    }
+
+    #[test]
+    fn codex_homes_are_discovered_and_signed_out_one_is_not_unavailable() {
+        let temp = tempfile::tempdir().unwrap();
+        let ambient = temp.path().join("ambient");
+        let signed_in = temp.path().join("signed-in");
+        let signed_out = temp.path().join("signed-out");
+        for dir in [&ambient, &signed_in, &signed_out] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(signed_in.join("auth.json"), b"{}").unwrap();
+        let env = thegn_core::testenv::IsolatedState::with_env(&[(
+            "CODEX_HOME",
+            ambient.to_str().unwrap(),
+        )]);
+        // `$HOME/.codex` is a second, distinct ambient home.
+        let default_home = env.root().join(".codex");
+        std::fs::create_dir_all(&default_home).unwrap();
+        let cfg = UsageConfig {
+            allow_network: true,
+            codex_homes: vec![
+                signed_in.display().to_string(),
+                signed_out.display().to_string(),
+                // A duplicate of an ambient home must collapse.
+                ambient.display().to_string(),
+            ],
+            ..hermetic(&["codex"])
+        };
+        let mut dirs: Vec<PathBuf> = usage::discover_homes(&candidate_homes(&cfg, &[]))
+            .into_iter()
+            .map(|home| home.dir)
+            .collect();
+        dirs.sort();
+        let mut expected = vec![
+            ambient.clone(),
+            default_home.clone(),
+            signed_in.clone(),
+            signed_out.clone(),
+        ];
+        expected.sort();
+        assert_eq!(dirs, expected);
+
+        // The production row path with the app-server injected at the JSON-RPC
+        // layer: only the signed-in home may start a probe.
+        let rows: Vec<AccountUsage> = usage::discover_homes(&candidate_homes(&cfg, &[]))
+            .iter()
+            .map(|home| {
+                codex_usage_with(&cfg, home, 1000, |dir| {
+                    assert_eq!(dir, signed_in, "only the signed-in home may be probed");
+                    probe_with_replies(&[
+                        serde_json::json!({"id": 1, "result": {}}),
+                        serde_json::json!({"id": 2, "result": {"account": {"type": "chatgpt"}}}),
+                        serde_json::json!({"id": 3, "result": {
+                            "rateLimits": {"primary": {"usedPercent": 10, "windowDurationMins": 300}}
+                        }}),
+                    ])
+                })
+            })
+            .collect();
+        for row in &rows {
+            let home = row.home.as_deref().unwrap();
+            if home == signed_in {
+                assert_eq!(row.state, thegn_core::usage::UsageState::Ok);
+                assert_eq!(row.windows[0].used_percent, 10.0);
+            } else {
+                assert_eq!(row.reason, thegn_core::usage::UsageReason::SignedOut);
+                let note = row.note.as_deref().unwrap_or_default();
+                assert!(note.contains(&home.display().to_string()), "{note}");
+                assert!(!note.contains("unavailable"), "{note}");
+            }
+        }
+    }
+
+    #[test]
+    fn codex_home_without_auth_is_signed_out_regardless_of_consent_or_codex() {
+        let root = tempfile::tempdir().unwrap();
+        let home = UsageHome {
+            provider: "codex".into(),
+            dir: root.path().to_path_buf(),
+            origin: HomeOrigin::Default,
+            label: None,
+        };
+        // No local rollout, no auth.json: signed out with consent off, and with
+        // consent on without ever starting (or needing) a codex executable.
+        for allow_network in [false, true] {
+            let cfg = UsageConfig {
+                allow_network,
+                ..hermetic(&["codex"])
+            };
+            let row = codex_usage_with(&cfg, &home, 1000, |_| {
+                panic!("a home with no login must not start app-server")
+            });
+            assert_eq!(row.reason, thegn_core::usage::UsageReason::SignedOut);
+            let note = row.note.as_deref().unwrap_or_default();
+            assert!(note.contains(&root.path().display().to_string()), "{note}");
+            assert!(!note.contains("unavailable"), "{note}");
+        }
+    }
+
+    /// Feed canned JSON-RPC replies to the production probe conversation.
+    fn probe_with_replies(
+        replies: &[serde_json::Value],
+    ) -> Result<Option<serde_json::Value>, CodexProbeError> {
+        let wire: String = replies.iter().map(|reply| format!("{reply}\n")).collect();
+        codex_probe_session(Vec::<u8>::new(), &mut std::io::Cursor::new(wire.into_bytes()))
+    }
+
+    #[test]
+    fn codex_probe_classifies_replies_without_blaming_the_app_server() {
+        let handshake = serde_json::json!({"id": 1, "result": {}});
+        let chatgpt = serde_json::json!({"id": 2, "result": {"account": {"type": "chatgpt"}}});
+        let auth_error = |id: u64| {
+            serde_json::json!({"id": id, "error": {"code": -32600, "message": "authentication required"}})
+        };
+        let other_error =
+            |id: u64| serde_json::json!({"id": id, "error": {"code": -32603, "message": "boom"}});
+
+        // Signed out: null account, or an authentication-required error.
+        assert_eq!(
+            probe_with_replies(&[
+                handshake.clone(),
+                serde_json::json!({"id": 2, "result": {"account": null}}),
+            ]),
+            Ok(None)
+        );
+        assert_eq!(
+            probe_with_replies(&[handshake.clone(), auth_error(2)]),
+            Ok(None)
+        );
+        assert_eq!(
+            probe_with_replies(&[handshake.clone(), chatgpt.clone(), auth_error(3)]),
+            Ok(None)
+        );
+        // Post-handshake failures keep their own reasons.
+        assert_eq!(
+            probe_with_replies(&[handshake.clone(), other_error(2)]),
+            Err(CodexProbeError::QueryFailed)
+        );
+        assert_eq!(
+            probe_with_replies(&[handshake.clone(), chatgpt.clone(), other_error(3)]),
+            Err(CodexProbeError::QueryFailed)
+        );
+        assert_eq!(
+            probe_with_replies(std::slice::from_ref(&handshake)),
+            Err(CodexProbeError::QueryFailed)
+        );
+        assert_eq!(
+            probe_with_replies(&[
+                handshake.clone(),
+                serde_json::json!({"id": 2, "result": {"account": {"type": "apiKey"}}}),
+            ]),
+            Err(CodexProbeError::UnsupportedAccount)
+        );
+        // Only a failed handshake is "unavailable".
+        assert_eq!(
+            probe_with_replies(&[other_error(1)]),
+            Err(CodexProbeError::Unavailable)
+        );
+        assert_eq!(probe_with_replies(&[]), Err(CodexProbeError::Unavailable));
+        // A good conversation returns the rate-limit result.
+        let limits = serde_json::json!({"rateLimits": {"primary": {"usedPercent": 1}}});
+        assert_eq!(
+            probe_with_replies(&[
+                handshake,
+                chatgpt,
+                serde_json::json!({"id": 3, "result": limits.clone()}),
+            ]),
+            Ok(Some(limits))
+        );
+    }
+
+    #[test]
+    fn codex_probe_signed_out_row_names_the_directory_and_startup_failure_stays_unavailable() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("auth.json"), b"{}").unwrap();
+        let home = UsageHome {
+            provider: "codex".into(),
+            dir: root.path().to_path_buf(),
+            origin: HomeOrigin::Default,
+            label: None,
+        };
+        let cfg = UsageConfig {
+            allow_network: true,
+            ..hermetic(&["codex"])
+        };
+        let signed_out = codex_usage_with(&cfg, &home, 1000, |_| {
+            probe_with_replies(&[
+                serde_json::json!({"id": 1, "result": {}}),
+                serde_json::json!({"id": 2, "error": {"message": "authentication required"}}),
+            ])
+        });
+        assert_eq!(signed_out.reason, thegn_core::usage::UsageReason::SignedOut);
+        assert_eq!(
+            signed_out.note.as_deref(),
+            Some(codex_signed_out_note(root.path()).as_str())
+        );
+        let startup = codex_usage_with(&cfg, &home, 1000, |_| probe_with_replies(&[]));
+        assert_eq!(startup.note.as_deref(), Some("app-server unavailable"));
     }
 
     #[test]
@@ -1688,7 +2050,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_config_skips_usage_and_credential_discovery() {
+    fn disabled_config_skips_usage_and_credential_discovery() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(".credentials.json"),
@@ -1696,6 +2058,7 @@ mod tests {
         )
         .unwrap();
         let cfg = UsageConfig {
+            enabled: false,
             accounts: vec![thegn_core::usage::UsageAccount {
                 name: "fixture".into(),
                 provider: "claude".into(),
@@ -1887,6 +2250,7 @@ mod tests {
     #[test]
     fn codex_app_server_usage_does_not_require_rollout_sessions() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("auth.json"), b"{}").unwrap();
         let home = UsageHome {
             provider: "codex".into(),
             dir: dir.path().to_path_buf(),

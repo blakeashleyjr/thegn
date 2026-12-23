@@ -140,6 +140,12 @@ trait Api: Send + Sync {
         name: &'a str,
         body: &'a serde_json::Value,
     ) -> BoxFuture<'a, Result<()>>;
+    fn set_session_network_policy<'a>(
+        &'a self,
+        name: &'a str,
+        session: &'a str,
+        body: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<()>>;
     fn run_wait<'a>(
         &'a self,
         session: &'a str,
@@ -232,6 +238,16 @@ impl Api for client::VercelClient {
         body: &'a serde_json::Value,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(client::VercelClient::set_network_policy(self, name, body))
+    }
+    fn set_session_network_policy<'a>(
+        &'a self,
+        _name: &'a str,
+        session: &'a str,
+        body: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(client::VercelClient::set_session_network_policy(
+            self, session, body,
+        ))
     }
     fn run_wait<'a>(
         &'a self,
@@ -531,6 +547,9 @@ pub struct VercelProvider {
     expiry: Mutex<HashMap<String, (String, i64)>>,
     /// name -> the network rules last applied by this process.
     policies: Mutex<HashMap<String, Vec<PolicyRule>>>,
+    /// name -> session id whose configured egress policy was confirmed. The
+    /// session id matters because policy requests target one running session.
+    egress_applied: Mutex<HashMap<String, String>>,
     /// The ledger directory (`None` ⇒ `registry::dir()`).
     ledger_dir: Option<PathBuf>,
     poll: Duration,
@@ -572,6 +591,7 @@ impl VercelProvider {
             sessions: Mutex::new(HashMap::new()),
             expiry: Mutex::new(HashMap::new()),
             policies: Mutex::new(HashMap::new()),
+            egress_applied: Mutex::new(HashMap::new()),
             ledger_dir: None,
             poll: POLL_INTERVAL,
             destroy_budget: DESTROY_CONFIRM_BUDGET,
@@ -752,6 +772,7 @@ impl VercelProvider {
     fn forget_session(&self, name: &str) {
         self.sessions.lock().unwrap().remove(name);
         self.expiry.lock().unwrap().remove(name);
+        self.egress_applied.lock().unwrap().remove(name);
     }
 
     /// Whether a session-scoped request was refused because the session stopped
@@ -776,9 +797,7 @@ impl VercelProvider {
             match view.status {
                 SessionStatus::Running => {
                     if let Some(session) = view.session_id.as_deref() {
-                        if resumed {
-                            self.apply_configured_egress(name).await?;
-                        }
+                        self.apply_egress_for_session(name, session).await?;
                         self.remember_session(name, session, resumed);
                         return Ok(session.to_string());
                     }
@@ -791,6 +810,8 @@ impl VercelProvider {
                     }
                     if !resumed {
                         resumed = true;
+                        // `forget_session` invalidates prior policy confirmation,
+                        // even if the control plane reuses its session id.
                         self.forget_session(name);
                         let view =
                             self.api().get(name, true).await?.ok_or_else(|| {
@@ -799,7 +820,7 @@ impl VercelProvider {
                         if view.status == SessionStatus::Running
                             && let Some(session) = view.session_id.as_deref()
                         {
-                            self.apply_configured_egress(name).await?;
+                            self.apply_egress_for_session(name, session).await?;
                             self.remember_session(name, session, true);
                             return Ok(session.to_string());
                         }
@@ -821,13 +842,34 @@ impl VercelProvider {
 
     /// Apply the env's configured egress policy (deny by default) to a sandbox
     /// that just resumed, so a resumed session never runs on a stale policy. A
-    /// failure is an error: the sandbox is not handed out.
-    async fn apply_configured_egress(&self, name: &str) -> Result<()> {
+    /// failure is an error: the sandbox is not handed out, and the next
+    /// `session_for` on this provider tries again until the policy is applied.
+    async fn apply_configured_egress(&self, name: &str, session: &str) -> Result<()> {
         let body = api::network_policy_body(&self.spec.egress);
         self.api()
-            .set_network_policy(name, &body)
+            .set_session_network_policy(name, session, &body)
             .await
             .context("vercel: applying the egress policy on resume failed")?;
+        Ok(())
+    }
+
+    /// Apply the configured egress policy unless this exact session id has
+    /// already been confirmed. Confirmation is recorded only after success.
+    async fn apply_egress_for_session(&self, name: &str, session: &str) -> Result<()> {
+        if self
+            .egress_applied
+            .lock()
+            .unwrap()
+            .get(name)
+            .is_some_and(|confirmed| confirmed == session)
+        {
+            return Ok(());
+        }
+        self.apply_configured_egress(name, session).await?;
+        self.egress_applied
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), session.to_string());
         Ok(())
     }
 
@@ -1096,6 +1138,7 @@ impl VercelProvider {
         }
         self.forget_session(name);
         self.policies.lock().unwrap().remove(name);
+        self.egress_applied.lock().unwrap().remove(name);
         let snapshot_cleanup = async {
             let (snapshots, complete) = self.api().snapshots_for(name).await?;
             let mut failed = 0usize;
@@ -1461,8 +1504,25 @@ impl VercelProvider {
             Err(error) if error_status(&error) == Some(409) => {
                 // The name already exists (perhaps ours from an earlier
                 // attempt, perhaps another host's): never delete it, and
-                // keep the intent so the reaper can reconcile it.
-                return Err(error.context("vercel: a sandbox with this name already exists"));
+                // keep the intent so the reaper can reconcile it. Our own
+                // tagged sandbox (an earlier POST landed before a retry)
+                // is adopted instead.
+                match self
+                    .adopt_conflicting(&name, &controller, &owner, &reserved_intent, &plan.egress)
+                    .await
+                {
+                    Ok(Some(view)) => view,
+                    Ok(None) => {
+                        return Err(
+                            error.context("vercel: a sandbox with this name already exists")
+                        );
+                    }
+                    Err(adopt_error) => {
+                        return Err(adopt_error.context(
+                            "vercel: a sandbox with this name already exists and could not be adopted",
+                        ));
+                    }
+                }
             }
             Err(error) if definite_create_rejection(&error) => {
                 self.retire_record(Some(&reserved_intent)).await;
@@ -1502,6 +1562,10 @@ impl VercelProvider {
             && let Some(session) = created.session_id.as_deref()
         {
             self.remember_session(&name, session, true);
+            self.egress_applied
+                .lock()
+                .unwrap()
+                .insert(name.clone(), session.to_string());
         }
 
         // 6. The handle rides the `vercel-exec` self-bridge.
@@ -1514,6 +1578,52 @@ impl VercelProvider {
                 "--".into(),
             ]),
         })
+    }
+
+    /// A create answered 409 (the name exists; often our own earlier POST that
+    /// landed before a transient failure made `send` retry). `Some(view)` only
+    /// when the sandbox carries this controller's (and owner's) tag and the
+    /// ledger still holds exactly the `creating` intent this call reserved.
+    /// The env's egress is re-applied, because the sandbox may predate a config
+    /// change. `None` keeps the refusal.
+    async fn adopt_conflicting(
+        &self,
+        name: &str,
+        controller: &str,
+        owner: &str,
+        intent: &registry::VpsRecord,
+        egress: &[String],
+    ) -> Result<Option<SandboxView>> {
+        let Some(view) = self.api().get(name, false).await? else {
+            return Ok(None);
+        };
+        if view.name != name
+            || !is_ours(&view, controller)
+            || !policy::tags_prove_ours(&view.tags, controller, owner)
+        {
+            return Ok(None);
+        }
+        let dir = self.ledger_dir();
+        let read_name = name.to_string();
+        let current = tokio::task::spawn_blocking(move || registry::read_at(&dir, &read_name))
+            .await
+            .context("vercel: ledger worker failed")?;
+        let ours = current.is_some_and(|r| {
+            r.state == "creating"
+                && r.provider == LEDGER_PROVIDER
+                && r.owner == intent.owner
+                && r.account == intent.account
+                && r.created_at == intent.created_at
+        });
+        if !ours {
+            return Ok(None);
+        }
+        self.api()
+            .set_network_policy(name, &api::network_policy_body(egress))
+            .await
+            .context("vercel: applying the egress policy to the adopted sandbox failed")?;
+        tracing::info!(sandbox = %name, "vercel: create answered 409 for our own sandbox; adopting it");
+        Ok(Some(view))
     }
 
     /// After a create POST that may have taken effect: best-effort delete,

@@ -4,7 +4,7 @@
 
 The control plane lets a headless daemon own the compositor's PTYs and emulator
 state so panes survive UI clients detaching, and exposes a scoped-token control
-API (HTTP/gRPC plus an SSE/WebSocket event feed) that CLI verbs, thin clients,
+API (HTTP plus an SSE/WebSocket event feed) that CLI verbs, thin clients,
 and a mobile companion use to drive, monitor, and reattach to a running
 instance. All daemon and API work stays off the render loop, preserving the
 ~0%-idle contract, and pairing/serve mode plus persistent relay leases keep
@@ -123,7 +123,7 @@ for THE-2820.
 
 ### Requirement: Internal daemon errors have safe client messages
 
-HTTP and gRPC responses for internal daemon failures SHALL use a concise,
+HTTP responses for internal daemon failures SHALL use a concise,
 actionable message and MUST NOT expose error chains, debug dumps, SQL, secrets,
 or absolute filesystem paths.
 
@@ -138,7 +138,7 @@ or absolute filesystem paths.
 
 - **WHEN** an agent launch cannot open or resolve its state database, or its
   blocking resolution worker fails
-- **THEN** HTTP and gRPC return the internal-error status and code with a
+- **THEN** HTTP returns the internal-error status and code with a
   recovery hint, without exposing database paths or the underlying error chain
 
 #### Scenario: A configured tool name is used as an agent
@@ -149,7 +149,7 @@ or absolute filesystem paths.
 
 #### Scenario: A control request fails internally
 
-- **WHEN** an HTTP or gRPC control request returns an internal error
+- **WHEN** an HTTP control request returns an internal error
 - **THEN** the daemon logs the cause with a request ID and includes that ID in
   the response so the caller can show it to the user
 
@@ -339,7 +339,7 @@ their separate body-size limit.
 
 ### Requirement: Control API drives a running instance
 
-The daemon SHALL expose a control API (HTTP/gRPC plus an SSE/WebSocket event
+The daemon SHALL expose a control API (HTTP plus an SSE/WebSocket event
 feed) gated by scoped tokens. Implemented `thegn` CLI control verbs (including
 open worktree, send-to-terminal, and snapshot) MUST drive a running instance
 through this API and degrade gracefully when no daemon is running. The API
@@ -378,7 +378,7 @@ remain discoverable through the catalog or generated schemas.
 - **WHEN** an older client requests the removed `browser.drive` capability or
   `POST /v1/browser`
 - **THEN** it receives the stable unknown-capability or HTTP 404 behavior and
-  the operation is absent from gRPC and generated schema discovery
+  the operation is absent from the catalog surfaces and generated schema discovery
 
 ### Requirement: Untrusted session input and replies are bounded and sanitized
 
@@ -481,15 +481,13 @@ device-specific fields.
 An authenticated stream remains authorized only while its pairing is approved,
 unrevoked, and unexpired. The server SHALL recheck expiry while streams are
 idle and refuse attach input immediately after revocation. WebSocket streams
-close with the policy close code; SSE terminates its response body; gRPC Attach
-and Events terminate with `PERMISSION_DENIED`.
+close with the policy close code; and SSE terminates its response body.
 
 #### Scenario: Revocation closes established streams
 
 - **WHEN** an operator revokes a pairing with an event or attach stream open
 - **THEN** the WebSocket event and attach streams close with a policy code
-  within five seconds, SSE streams terminate, gRPC Attach and Events terminate
-  with `PERMISSION_DENIED`, and attach input is refused
+  within five seconds, SSE streams terminate, and attach input is refused
 
 #### Scenario: Pairing expires during a stream
 
@@ -578,7 +576,13 @@ Every daemon SHALL sweep merged worktrees on its existing maintenance cadence
 with no timer of its own: one read of the queue table per pass, and Git only
 for a repository that has a local, registered, landed worktree whose grace
 period (`on_landed = "expire"`, `merged_ttl_secs`) has elapsed. The pass at
-daemon start is skipped. A daemon sweep is never forced.
+daemon start is skipped. A daemon sweep is never forced. Each pass SHALL read
+the service's current configuration, so a reload of `[merge_queue]` applies at
+the next pass; the `schedule_due` rules, the armed producers' inputs and each
+stage launch follow a reload the same way. Restart-only: scan cadences, the
+install gates (`[daemon] headless_producers`, server-mode `[pr_queue]`, the
+stage executor's enabled check and permit count), the automation event
+subscriber's config, and the stage executor's planner and landing paths.
 
 A daemon started in server mode SHALL arm the PR-queue producer whenever
 `[pr_queue] enabled` is on, without `[daemon] headless_producers`, under the
@@ -605,6 +609,11 @@ server mode alone.
 
 - **WHEN** a landed worktree is still inside `merged_ttl_secs` at a maintenance pass
 - **THEN** the pass runs no Git for its repository and the worktree stays
+
+#### Scenario: A reloaded on_landed stops the daemon sweep
+
+- **WHEN** `[merge_queue] on_landed` is reloaded from `expire` to `off` while a landed worktree is past its `merged_ttl_secs`
+- **THEN** the daemon's next sweep pass keeps the worktree
 
 #### Scenario: A server drives the PR queue without the opt-in
 
@@ -643,7 +652,7 @@ views MUST require only `read`.
 
 ### Requirement: PR status and notification push are control verbs
 
-The control API SHALL expose `pr.status` (a read-only projection of the cached per-worktree PR state) and `notify.push` (insert a notification through the same store and routing rules as in-process producers) on HTTP, gRPC and the typed client, with wire types published in the control schema.
+The control API SHALL expose `pr.status` (a read-only projection of the cached per-worktree PR state) and `notify.push` (insert a notification through the same store and routing rules as in-process producers) on HTTP and the typed client, with wire types published in the control schema.
 
 #### Scenario: A script pushes a notification
 
@@ -696,7 +705,7 @@ capabilities remain cataloged: MCP does not own a session client id to detach,
 and clearing a repository's entire merge queue is an operator recovery action.
 Each retained gap MUST have a one-line reason in the surface-gap ratchet.
 
-HTTP and gRPC `merge.clear` SHALL resolve its target to a registered local
+HTTP `merge.clear` SHALL resolve its target to a registered local
 worktree before invoking host Git or changing queue rows. An exact registered
 remote worktree identifier MUST be refused because it is opaque to host Git,
 including when the identifier happens to name a local checkout. An
@@ -705,7 +714,7 @@ all merge queue rows unchanged.
 
 #### Scenario: Merge clear refuses remote and unregistered targets
 
-- **WHEN** an HTTP or gRPC client requests `merge.clear` for an exact remote
+- **WHEN** an HTTP client requests `merge.clear` for an exact remote
   worktree identifier or an unregistered target
 - **THEN** the control plane returns not found and does not invoke local Git or
   alter any merge queue row
@@ -824,41 +833,38 @@ established.
 ### Requirement: The control wire schema is pinned
 
 The control API's wire types SHALL derive a JSON schema emitted to `docs/api/control-v1.json`, and a snapshot test SHALL fail on any wire change that does not regenerate the file (`THEGN_UPDATE_SNAPSHOTS=1`).
+Every route object in the schema SHALL carry `req` and `reply`, each a `$ref` to a wire type, an `{"inline": shape}` for an ad-hoc shape, or an explicit `null`.
+The routes outside the capability catalog (`/health`, `/pair`, `/v1/pair`, `/v1/events/sse`) SHALL appear under `public`.
+The number of inline shapes in `ROUTE_TYPES` SHALL be pinned and may only shrink.
 
 #### Scenario: A silent wire change fails
 
 - **WHEN** a control wire type changes shape without the snapshot being regenerated
 - **THEN** the snapshot test fails naming the drift
 
-### Requirement: gRPC coverage is explicit and shrink-ratcheted
+### Requirement: The gRPC transport is retired
 
-Every implemented gRPC capability SHALL have a proto message and handler
-adapting `ControlApi`, scope-checked through `required_scope` before dispatch
-exactly like HTTP. `GRPC_CAPS` SHALL list the implemented set. Every intended
-catalog capability without a gRPC method SHALL appear in `SURFACE_GAPS` with a
-specific reason and in the shrink-only gap ratchet; no unclassified gap is
-allowed. Capabilities deliberately excluded from gRPC policy SHALL be expressed
-by catalog surface declarations rather than excuses.
+The daemon SHALL NOT serve a gRPC transport. The catalog SHALL have no gRPC
+surface, `thegn api coverage` SHALL report only the HTTP, CLI, MCP and plugin
+columns, and the build SHALL NOT depend on `tonic`. The `prost` dependency of
+the content-addressed store's own protobuf encoding is not part of this
+transport retirement; dropping it needs a separate owner-approved change.
+HTTP over the Unix socket,
+TCP or Iroh is the one network transport. Every intended catalog capability
+without a surface SHALL appear in `SURFACE_GAPS` with a specific reason and in
+the shrink-only gap ratchet; no unclassified gap is allowed.
 
-#### Scenario: A mirrored verb behaves like its HTTP twin
+#### Scenario: Split resolves and inherits the same live target
 
-- **WHEN** a client calls the gRPC `MergeAdd` with a token holding `git`
-  scope
-- **THEN** the worktree's branch is enqueued exactly as via
-  `POST /v1/merge/add`, and an under-scoped call is rejected with
-  `PermissionDenied` before any action
-
-#### Scenario: Split resolves and inherits the same live target on every transport
-
-- **WHEN** a client splits a missing or exited session over HTTP or gRPC
+- **WHEN** a client splits a missing or exited session over HTTP
 - **THEN** the request returns `NotFound` and does not open a session; when
   the target is live, the sibling inherits its worktree, cwd and geometry for
   every field the request leaves unset
 
-#### Scenario: An unimplemented intended gRPC method is visible debt
+#### Scenario: The coverage report has no gRPC column
 
-- **WHEN** an intended catalog capability has no gRPC method
-- **THEN** coverage reports it as an excused gap with a written reason and the ratchet prevents the gap set from growing silently
+- **WHEN** a client runs `thegn api coverage`
+- **THEN** the report lists only the HTTP, CLI, MCP and plugin surfaces
 
 ### Requirement: Daemon shutdown is a routed, scoped verb
 
@@ -903,7 +909,7 @@ or the startup log SHALL also remain single-line and terminal-safe.
 
 #### Scenario: A signal stops the daemon while event streams are open
 
-- **WHEN** the daemon receives SIGTERM or SIGINT while SSE or gRPC Events
+- **WHEN** the daemon receives SIGTERM or SIGINT while SSE Events
   streams are open
 - **THEN** those streams terminate so graceful serving can finish and daemon
   teardown stops all owned sessions
@@ -988,14 +994,14 @@ a wildcard origin MUST be rejected at config validation.
 #### Scenario: The bearer scheme is matched case-insensitively
 
 - **WHEN** a client sends `authorization: bearer <token>` (any letter case of
-  the scheme) over HTTP or gRPC
+  the scheme) over HTTP
 - **THEN** the token is verified exactly as for `Authorization: Bearer <token>`
 
-#### Scenario: gRPC applies Lead listener confinement and expiry refresh
+#### Scenario: Lead listener confinement and expiry refresh
 
-- **WHEN** a caller authenticates with a bearer token over gRPC
+- **WHEN** a caller authenticates with a bearer token over HTTP
 - **THEN** the listener's Lead confinement is applied and an active Lead token
-  slides its expiry using the configured Lead token TTL, as over HTTP
+  slides its expiry using the configured Lead token TTL
 
 #### Scenario: An allowed origin drives the API with its token
 
@@ -1078,7 +1084,7 @@ be free when no tracing subscriber is installed.
 #### Scenario: A body-addressed mutation names its resource on every transport
 
 - **WHEN** a client calls `sessions.record` or `dispatches.set_status` over
-  HTTP or gRPC, or calls `worktrees.create` with a repo, `folders.assign` with
+  HTTP, or calls `worktrees.create` with a repo, `folders.assign` with
   a worktree, `zones.assign` with a repo, or `tools.run` with a worktree over
   HTTP
 - **THEN** the audit record's resource is the session id, dispatch id,
@@ -1102,7 +1108,7 @@ be free when no tracing subscriber is installed.
 
 The daemon SHALL record a session's PTY output as an asciicast v2 file on
 request — capability `sessions.record` (`Verb::RecordSession`, scope via
-`required_scope`, surfaces HTTP/gRPC/CLI; deliberately not MCP or plugin in
+`required_scope`, surfaces HTTP/CLI; deliberately not MCP or plugin in
 v1) with start, stop and status operations, and CLI
 `thegn session record <id> [--stop]`. Recording is owned by the session
 actor, so it MUST continue while no client is attached and MUST stop
@@ -1199,7 +1205,7 @@ The compositor SHALL surface the persistent lifecycle: a statusbar chip MUST ind
 
 ### Requirement: Event feeds accept narrowing filters
 
-WebSocket, SSE, and gRPC observer feeds SHALL accept optional event-kind and
+WebSocket and SSE observer feeds SHALL accept optional event-kind and
 session filters applied per connection after the daemon broadcast. Filters MUST
 only narrow authorized data, and an unknown kind MUST fail as a bad request
 rather than silently matching nothing.
@@ -1285,24 +1291,28 @@ busy, an output-match wait MUST consider retained scrollback at registration
 time, and no state transition may be lost between a waiter's registration and
 its first level probe.
 
-The gRPC `Wait` method SHALL treat an empty `condition_kind` as `exited` and
-reject any other unrecognized value with `INVALID_ARGUMENT`. The gRPC `Split`
-method SHALL accept only `right` or `down` for `dir` (empty means `right`),
-require a live target session, and inherit the target's worktree, cwd, rows,
-and columns when the request leaves those fields empty or zero.
+The HTTP wait verb SHALL require an explicit `condition` object whose `kind`
+is one of `exited`, `idle`, `blocked`, `done` or `output_matches`, and SHALL
+reject a missing or unrecognized `kind` as invalid. The HTTP split verb
+SHALL accept only `right` or `down` for `dir` (an omitted `dir` means
+`right`; an empty or unknown string is rejected), require a live target
+session, and inherit the target's worktree, cwd, rows, and columns when the
+request leaves those fields empty or zero.
 
-#### Scenario: gRPC wait defaults and rejects unknown kinds
+#### Scenario: Wait requires an explicit kind
 
-- **WHEN** a caller sends an empty `condition_kind` to gRPC `Wait`
-- **THEN** the request waits for `exited`, while an unrecognized kind returns
-  `INVALID_ARGUMENT`
+- **WHEN** a caller sends a wait request with a missing, empty or unknown
+  `condition.kind`
+- **THEN** the request is rejected as invalid, while an explicit `exited` kind
+  waits for the session to exit
 
-#### Scenario: gRPC split validates and inherits its live target
+#### Scenario: Split validates and inherits its live target
 
-- **WHEN** a caller splits a live session with an empty direction, cwd, and
+- **WHEN** a caller splits a live session with `dir` omitted, an empty cwd, and
   zero rows and columns
 - **THEN** the split uses `right` and inherits the target's worktree, cwd, and
-  geometry, while an invalid direction or non-live target is rejected
+  geometry, while an empty or unknown `dir` string or a non-live target is
+  rejected
 
 #### Scenario: A split stays in a remote worktree
 
@@ -1746,7 +1756,7 @@ dropping one.
 
 The `sessions.fork` capability SHALL be mapped to `Verb::ForkSession`, use the
 same write scope as `sessions.open`, be non-streaming, and have
-`SurfaceSet::ALL`. HTTP, gRPC, CLI, MCP, and plugin generic calls SHALL project
+`SurfaceSet::ALL`. HTTP, CLI, MCP, and plugin generic calls SHALL project
 the same catalog row. MCP SHALL expose flat scope-checked arguments for
 `session`, optional `harness`, `agent`, `cwd`, and `worktree`, and boolean
 `scrollback`, `adopt`, and `tab`; it SHALL NOT accept raw argv or arbitrary env.
@@ -1764,7 +1774,7 @@ The wire request and response SHALL use those fields plus additive optional
 
 On supported Unix platforms, the listener SHALL retrieve each accepted peer's
 effective UID with the native credential API and carry an immutable verified,
-mismatched, or unavailable peer result through HTTP, WebSocket, and gRPC
+mismatched, or unavailable peer result through HTTP and WebSocket
 authorization context. A socket path or listener-level locality flag MUST NOT
 stand in for authenticated peer identity.
 
@@ -1785,8 +1795,7 @@ require an otherwise valid scoped token or be rejected; they MUST NOT be
 silently upgraded. When `local_admin = false`, all peers SHALL use ordinary
 token policy regardless of local identity. Credential selection SHALL precede
 local peer evaluation: HTTP SHALL select a presented bearer or `x-api-key`
-credential, and gRPC SHALL select presented bearer metadata, before considering
-implicit Admin. The private local pairing revoke route SHALL reject any
+credential, before considering implicit Admin. The private local pairing revoke route SHALL reject any
 presented credential, even when the peer matches the daemon identity. These
 precedence rules apply to ordinary credentials as well as device credentials.
 
@@ -1833,12 +1842,12 @@ A policy refusal SHALL return HTTP 403 with the policy refusal text and emit
 an audit record with outcome `device_policy` before any handler action. A
 missing scope SHALL retain the existing `no_scope` outcome. Device policy
 checks the routed verb and the decoded request shape; PTY input length SHALL
-include the appended Enter byte. The gRPC adapter SHALL refuse every call that
-presents a device credential with `UNAUTHENTICATED` and the text
-`invalid or revoked token`, exactly as for an unknown bearer so gRPC does not
-reveal which bearers are valid device tokens, emitting one audit record with
-outcome `device_policy` before scope is checked, implicit Admin is granted, or
-any handler action runs. Ordinary and Lead tokens are unaffected. Session and
+include the appended Enter byte. A device credential presented from a local
+peer or over TCP SHALL be refused with the text `invalid or revoked token`,
+exactly as for an unknown bearer so the daemon does not reveal which bearers
+are valid device tokens, emitting one audit record with outcome
+`device_policy` before scope is checked, implicit Admin is granted, or any
+handler action runs. Ordinary and Lead tokens are unaffected. Session and
 worktree target restrictions are specified by M-POL-6. `actions.invoke`, which
 authorizes outside the shared gate, SHALL apply the same device policy check
 and refusal, both directly and in the durable idempotency middleware before a
@@ -1893,12 +1902,11 @@ feeds SHALL be refused to device credentials.
 - **THEN** HTTP authentication returns the existing unauthorized response,
   even for a same-UID Unix peer
 
-#### Scenario: Device credentials are presented on a local or gRPC transport
+#### Scenario: Device credentials are presented on a local transport
 
-- **WHEN** a device bearer is presented with a matching local peer or to gRPC
+- **WHEN** a device bearer is presented with a matching local peer
 - **THEN** the bearer is evaluated as a credential, never as implicit Admin,
-  and gRPC refuses it with `UNAUTHENTICATED` and a `device_policy` audit
-  record before granting scope
+  and is refused with a `device_policy` audit record before granting scope
 
 #### Scenario: Tokenless same-UID local access remains available
 
@@ -2006,7 +2014,7 @@ not a permissions-only assumption.
 
 The project SHALL persist an architecture decision covering passive observers,
 active interception/downgrade, bearer replay, pairing, terminal streams, event
-feeds, gRPC, reverse proxies/tunnels, and certificate/fingerprint ownership. It
+feeds, reverse proxies/tunnels, and certificate/fingerprint ownership. It
 SHALL select and document native TLS, a strict trusted termination contract, or
 both; each supported topology MUST define which component owns confidentiality
 and how the server establishes that topology.
@@ -2040,7 +2048,7 @@ defaults, repository overlays, or an unrelated bind-address change.
 
 ### Requirement: Every TCP control surface shares confidentiality policy
 
-HTTP requests, WebSocket/SSE event and PTY streams, gRPC, pairing, and advertised
+HTTP requests, WebSocket/SSE event and PTY streams, pairing, and advertised
 control URLs SHALL derive from the same resolved confidentiality policy. No
 surface MAY remain plaintext or advertise an insecure scheme while another
 claims the endpoint is secure.
@@ -2048,7 +2056,7 @@ claims the endpoint is secure.
 #### Scenario: Secure HTTP implies secure streams
 
 - **WHEN** a secure remote topology is selected
-- **THEN** HTTP, WebSocket, and gRPC integration tests all traverse the selected
+- **THEN** HTTP and WebSocket integration tests all traverse the selected
   encryption boundary and retain scoped token authorization
 
 ### Requirement: Pairing and URL handling do not leak bearer material
@@ -2131,6 +2139,32 @@ echoed in peer metadata on both human and JSON paths.
 - **WHEN** the invited peer cannot reach an explicit IP socket address
 - **THEN** connection fails with a direct-connect error; the client does not
   query an address lookup service or fall back to a relay
+
+### Requirement: Direct Iroh control listener bounds unauthenticated connections
+
+The direct Iroh control listener SHALL admit at most 8 concurrent connections
+that have not yet passed credential authentication (a bearer token or
+WebSocket ticket) in addition to its per-endpoint and per-peer limits. A
+connection SHALL leave that pre-auth pool once one of its requests passes
+credential authentication, and SHALL be closed if none does within 5 seconds of
+admission. A connection whose endpoint id equals the `bound_peer` of a live
+(approved, unrevoked, unexpired) token SHALL bypass the pre-auth pool and its
+deadline. Unauthenticated `/health` requests and requests awaiting pairing
+approval SHALL NOT promote a connection, so such clients are dropped after 5
+seconds and re-dial.
+
+#### Scenario: Free endpoint ids cannot lock out a bound client
+
+- **WHEN** an attacker holds the 8 pre-auth slots with idle connections from
+  freshly generated endpoint ids and dials further connections
+- **THEN** the further unbound connections are closed with
+  `too many unauthenticated connections`, and a client whose endpoint id is the
+  `bound_peer` of a live token still connects and is served
+
+#### Scenario: Silent connection hits the pre-auth deadline
+
+- **WHEN** a connection sends no credential-authenticated request for 5 seconds
+- **THEN** the listener closes it and frees its pre-auth slot
 
 ### Requirement: Direct Iroh control connections multiplex bounded streams
 
@@ -2247,7 +2281,7 @@ contract.
 
 ### Requirement: Accepted observer kinds are actually observable
 
-The generic WebSocket, SSE, gRPC, and CLI observer subscriptions SHALL validate
+The generic WebSocket, SSE, and CLI observer subscriptions SHALL validate
 kind filters against one canonical set containing only frames the observer
 broadcast can emit. Pane-attach-only `snapshot` and `delta` kinds MUST NOT be
 accepted by generic observer filters. Rejection SHALL use the stable bad-request
@@ -2305,9 +2339,9 @@ waiting for another output chunk.
 - **THEN** it receives the current emulator snapshot and then pane deltas on the
   attach path, independent of generic observer filters
 
-#### Scenario: gRPC attach honors layout admission
+#### Scenario: Attach honors layout admission
 
-- **WHEN** a gRPC client attaches to a live session
+- **WHEN** a client attaches to a live session
 - **THEN** the API admits its layout before attaching and releases the admission
   after the attachment is detached
 
@@ -2383,10 +2417,10 @@ ids or paths SHALL not create authority. Layout snapshots and updates SHALL
 carry the session identity, a daemon epoch, and a monotonic sequence. A changed
 registration, missing owner admission, unknown pane in a seed or submitted
 update, or stale epoch/sequence SHALL be rejected without changing the layout.
-HTTP and gRPC attach attempts SHALL acquire layout admission before attaching.
+HTTP attach attempts SHALL acquire layout admission before attaching.
 Each admission SHALL have an attempt identity, and cleanup SHALL release only
 the identity acquired by that attempt so a stale reconnect cannot remove its
-replacement's authority. Cancelling gRPC attach setup after admission SHALL
+replacement's authority. Cancelling attach setup after admission SHALL
 release that attempt's authority.
 
 #### Scenario: A stored layout remains editable after one pane exits

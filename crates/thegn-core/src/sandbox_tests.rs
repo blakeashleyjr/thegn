@@ -330,10 +330,10 @@ fn output_and_stderr_with_timeout_runs_the_command_once() {
 fn output_with_timeout_flood_is_bounded() {
     let argv = vec!["sh".into(), "-c".into(), "head -c 4000000 /dev/zero".into()];
     let started = std::time::Instant::now();
-    assert!(
-        output_with_timeout(&argv, Duration::from_secs(2)).is_none(),
-        "output beyond the capture cap must not be reported as complete"
-    );
+    assert!(matches!(
+        output_with_timeout(&argv, Duration::from_secs(2)),
+        Err(thegn_proc::ProcError::OutputLimit(thegn_proc::Which::Stdout))
+    ), "output beyond the capture cap must retain its output-limit class");
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "flooding stdout must not block the bounded runner"
@@ -381,10 +381,10 @@ fn stderr_with_timeout_flood_is_bounded() {
         "head -c 4000000 /dev/zero >&2".into(),
     ];
     let started = std::time::Instant::now();
-    assert!(
-        stderr_with_timeout(&argv, Duration::from_secs(2)).is_none(),
-        "stderr beyond the capture cap must not be reported as complete"
-    );
+    assert!(matches!(
+        stderr_with_timeout(&argv, Duration::from_secs(2)),
+        Err(thegn_proc::ProcError::OutputLimit(thegn_proc::Which::Stderr))
+    ), "stderr beyond the capture cap must retain its output-limit class");
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "flooding stderr must not block the bounded runner"
@@ -5472,7 +5472,7 @@ fn local_oci_stdin_secret_has_no_file_after_spawn_failure_or_child_exit() {
 
     let missing = vec!["/no/such/thegn-runtime".into()];
     assert!(
-        stderr_with_timeout_stdin(&missing, Duration::from_secs(2), payload).is_none(),
+        stderr_with_timeout_stdin(&missing, Duration::from_secs(2), payload).is_err(),
         "failed process creation must be reported"
     );
     assert!(
@@ -5795,11 +5795,10 @@ fn stderr_with_timeout_stdin_keeps_stderr_when_feeder_hits_epipe() {
 #[test]
 fn stderr_with_timeout_stdin_kills_and_reaps_on_timeout() {
     let argv = vec!["sh".into(), "-c".into(), "sleep 5".into()];
-    assert!(
-        stderr_with_timeout_stdin(&argv, Duration::from_millis(100), b"K=canary\n".to_vec())
-            .is_none(),
-        "a command exceeding its deadline returns None"
-    );
+    assert!(matches!(
+        stderr_with_timeout_stdin(&argv, Duration::from_millis(100), b"K=canary\n".to_vec()),
+        Err(thegn_proc::ProcError::TimedOut)
+    ), "a command exceeding its deadline keeps the timeout outcome");
 }
 
 #[cfg(unix)]
@@ -10205,7 +10204,7 @@ fn remote_fence_probe_timeout_disables_every_writable_mount() {
         },
     );
     assert!(matches!(&outcome, super::proc::ProcOutcome::Timeout(_)));
-    assert!(outcome.into_stdout().is_none());
+    assert!(outcome.into_stdout().is_err());
 
     let should_drop_fence = protect_remote_fence_failure(&mut mounts, common, Some(&admin), None);
 

@@ -99,7 +99,7 @@ fn canonical_paths_check_device_names_without_allocating() {
     let paths = [
         "crates/thegn-core/src/pipeline_chunk.rs",
         "docs/help/agent/pipeline.md",
-        "crates/thegn-core/src/config_workflow.rs",
+        "crates/thegn-core/src/config_pipeline.rs",
     ];
     let before = ALLOCS.load(Ordering::SeqCst);
     for path in paths {

@@ -1,6 +1,6 @@
 """Shared by scripts/dev_live.py and scripts/update_instance.py: find the thegn processes of ONE instance
 (its daemon and UI clients) and stop them with an escalation ladder. An instance is identified by its
-state dir (the process's XDG_STATE_HOME) and, when given, its binary path. A process of another
+state dir (the process's THEGN_STATE_DIR, else its XDG_STATE_HOME) and, when given, its binary path. A process of another
 instance is never matched, so it is never signalled. Standard library only."""
 
 import os
@@ -27,6 +27,7 @@ def thegn_processes(state: Path, binary: Path | None = None, proc: Path = Path("
     `binary` any `thegn`/`tg` executable matches (the old `dev_daemons` rule)."""
     found = []
     wanted = b"XDG_STATE_HOME=" + os.fsencode(state)
+    wanted_owned = b"THEGN_STATE_DIR=" + os.fsencode(state)
     for entry in proc.iterdir():
         if not entry.name.isdigit() or int(entry.name) == os.getpid():
             continue
@@ -40,9 +41,15 @@ def thegn_processes(state: Path, binary: Path | None = None, proc: Path = Path("
                 continue
             argv = (entry / "cmdline").read_bytes().split(b"\0")
             environment = (entry / "environ").read_bytes().split(b"\0")
-            has_state = any(item.startswith(b"XDG_STATE_HOME=") for item in environment)
-            if wanted not in environment and not (unset_state_ok and not has_state):
-                continue
+            # THEGN_STATE_DIR is the instance-owned root and outranks XDG_STATE_HOME.
+            owned = [item for item in environment if item.startswith(b"THEGN_STATE_DIR=") and len(item) > 16]
+            if owned:
+                if wanted_owned not in environment:
+                    continue
+            else:
+                has_state = any(item.startswith(b"XDG_STATE_HOME=") for item in environment)
+                if wanted not in environment and not (unset_state_ok and not has_state):
+                    continue
             kind = "daemon" if len(argv) >= 2 and argv[1] == b"daemon" else "client"
             found.append(Proc(int(entry.name), kind, executable, executable.endswith(DELETED)))
         except OSError:
