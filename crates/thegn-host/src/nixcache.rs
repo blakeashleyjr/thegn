@@ -21,9 +21,7 @@
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::process::Stdio;
-use std::task::{Context, Poll};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -432,33 +430,43 @@ async fn nar(
     let Some(stdout) = child.stdout.take() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let stream = NarStream {
-        inner: ReaderStream::new(stdout),
-        _child: child,
-        _permit: permit,
-    };
     (
         [(header::CONTENT_TYPE, "application/x-nix-nar")],
-        Body::from_stream(stream),
+        Body::from_stream(nar_stream(stdout, child, permit)),
     )
         .into_response()
 }
 
 /// A NAR byte stream that owns the `nix-store --dump` child (so it's killed on
 /// client disconnect via `kill_on_drop`) and the concurrency permit (released
-/// when streaming ends). Both `ReaderStream<ChildStdout>` and `Child` are `Unpin`,
-/// so the delegate is a plain forward.
-struct NarStream {
-    inner: ReaderStream<tokio::process::ChildStdout>,
-    _child: Child,
-    _permit: tokio::sync::SemaphorePermit<'static>,
-}
-
-impl Stream for NarStream {
-    type Item = std::io::Result<Bytes>;
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.inner).poll_next(cx)
-    }
+/// when streaming ends). At stdout EOF it reaps the child: a dump that exited
+/// unsuccessfully yields a final error, so the response aborts instead of
+/// ending cleanly with a truncated NAR.
+fn nar_stream(
+    stdout: tokio::process::ChildStdout,
+    child: Child,
+    permit: tokio::sync::SemaphorePermit<'static>,
+) -> impl Stream<Item = std::io::Result<Bytes>> + Send + 'static {
+    use futures::StreamExt as _;
+    futures::stream::unfold(
+        Some((ReaderStream::new(stdout), child, permit)),
+        |state| async move {
+            let (mut inner, mut child, permit) = state?;
+            match inner.next().await {
+                Some(item) => Some((item, Some((inner, child, permit)))),
+                None => match child.wait().await {
+                    Ok(status) if status.success() => None,
+                    Ok(status) => Some((
+                        Err(std::io::Error::other(format!(
+                            "nix-store --dump exited unsuccessfully: {status}"
+                        ))),
+                        None,
+                    )),
+                    Err(error) => Some((Err(error), None)),
+                },
+            }
+        },
+    )
 }
 
 #[cfg(test)]
@@ -707,6 +715,49 @@ mod tests {
                 .as_deref(),
             Some("thegn-test-1")
         );
+    }
+
+    #[cfg(unix)]
+    async fn collect_nar(script: &str) -> Vec<std::io::Result<Bytes>> {
+        use futures::StreamExt as _;
+        let mut child = Command::new("sh")
+            .args(["-c", script])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let permit = NAR_SEM.acquire().await.unwrap();
+        nar_stream(stdout, child, permit).collect().await
+    }
+
+    /// Regression: the NAR body used to end cleanly at stdout EOF whatever the
+    /// dump's exit status, serving a truncated NAR as a complete 200 response.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nar_stream_reports_a_failed_dump_as_a_stream_error() {
+        let items = collect_nar("printf partial; exit 3").await;
+        let data: Vec<u8> = items
+            .iter()
+            .filter_map(|item| item.as_ref().ok())
+            .flat_map(|bytes| bytes.iter().copied())
+            .collect();
+        assert_eq!(data, b"partial");
+        let last = items.last().expect("stream yields items");
+        assert!(last.is_err(), "a failed dump must end in an error");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nar_stream_ends_cleanly_after_a_successful_dump() {
+        let items = collect_nar("printf whole").await;
+        assert!(items.iter().all(Result::is_ok));
+        let data: Vec<u8> = items
+            .into_iter()
+            .flat_map(|item| item.unwrap().to_vec())
+            .collect();
+        assert_eq!(data, b"whole");
     }
 
     #[test]
