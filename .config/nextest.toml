@@ -117,3 +117,10 @@ test-group = 'heavy'
 # trap in mind when adding tests; runtime path checks are not platform checks.
 [profile.wine]
 default-filter = 'all()'
+
+# THE-4212: `THEGN_GATE_TIMINGS=1 just test` selects this profile. It inherits
+# everything from `default` (state-isolation setup script, timeouts, test
+# groups, overrides), the same way `wine` does, and only adds a JUnit report.
+# nextest resolves the path under target/nextest/gate/, so it is junit.xml there.
+[profile.gate.junit]
+path = "junit.xml"
