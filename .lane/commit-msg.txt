@@ -1,5 +1,0 @@
-fix(host): bound the tail extraction of failed rotation output
-
-last_lines now takes lines().rev().take(count) and reverses the result, so very large SSH output is no longer collected line by line before the prefix is dropped. Adds a zero-count assertion.
-
-Refs: THE-HUNT2-bug-host-104
