@@ -1546,6 +1546,17 @@ The code is read from this page's URL and is never sent anywhere but the pairing
   var code = frag("t");
   var go = document.getElementById("go");
   if (!code) { document.getElementById("nocode").hidden = false; go.disabled = true; return; }
+  // When this server also serves the browser client, hand the unspent code to
+  // it (same origin, fragment only) instead of redeeming here. No bundle (or
+  // `&manual=1`) leaves the manual token page below.
+  if (!frag("manual")) {
+    fetch("/", { method: "HEAD", cache: "no-store" }).then(function (r) {
+      var type = r.headers.get("content-type") || "";
+      if (r.ok && type.indexOf("text/html") === 0) {
+        location.replace("/#pair=" + encodeURIComponent(code));
+      }
+    }).catch(function () {});
+  }
   go.addEventListener("click", function () {
     go.disabled = true;
     document.getElementById("failed").hidden = true;
