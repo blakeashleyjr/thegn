@@ -24,10 +24,9 @@ no network calls at all.
 
 The built-in release and usage requests include an unauthenticated release
 lookup to `api.github.com`, enabled on stable builds and disabled by
-`[update] check = false`, and optional AI usage provider requests. Usage
-gathering is disabled by default, and its provider requests are separately
-gated by `[usage] allow_network = true` (also off by default);
-`[usage] enabled = true` enables gathering. The update request is implemented
+`[update] check = false`, and optional AI usage provider requests. Local usage
+gathering is enabled by default; provider requests are separately gated by
+`[usage] allow_network = true` (off by default). The update request is implemented
 in `crates/thegn-host/src/update_notice.rs`; the two
 optional provider requests are implemented in `crates/thegn-svc/src/usage.rs`
 (`api.anthropic.com` and `cloudcode-pa.googleapis.com`). These are the only
@@ -42,7 +41,7 @@ Helper processes inherit the destination rules of their command or service.
 | Feature / operation                           | Client and destination                                                                                    | Trigger, normal idle bound, and unchanged-result cost                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | --------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Release check                                 | `crates/thegn-host/src/update_notice.rs`; `api.github.com`                                                | Stable builds check at startup when the local cache is older than 24 hours; both successful and failed attempts are cached for 24 hours under a state-directory lock. A cached ETag is sent as `If-None-Match`; a `304` preserves the cached version and avoids downloading the release body. `[update] check = false` disables checks. No redirect is followed.                                                                                                                                                                                                                         |
-| AI usage gauge                                | `crates/thegn-svc/src/usage.rs`; `api.anthropic.com` and `cloudcode-pa.googleapis.com`                    | Gathering is off by default. When `[usage] enabled = true`, the default poll is every 300 seconds (up to 12 gather passes per hour), including the startup poll shortly after launch. Claude and Antigravity requests additionally require `[usage] allow_network = true`. Every eligible credential home is fetched on each enabled poll; identity deduplication happens after fetching, so equivalent credentials can still cost multiple requests. No redirect is followed.                                                                                                           |
+| AI usage gauge                                | `crates/thegn-svc/src/usage.rs`; `api.anthropic.com` and `cloudcode-pa.googleapis.com`                    | Local gathering is enabled by default; the default poll is every 300 seconds (up to 12 gather passes per hour), including the startup poll shortly after launch. Claude and Antigravity requests additionally require `[usage] allow_network = true`. Every eligible credential home is fetched on each enabled live poll; identity deduplication happens after fetching, so equivalent credentials can still cost multiple requests. No redirect is followed.                                                                                                           |
 | GitHub PR branch feed                         | `crates/thegn-svc/src/forge/native.rs` (GitHub GraphQL), plus `gh` / `glab` helpers                       | The focused checkout's default safety tick is every 20 seconds, with a 30-second `[pr] ttl_secs` cache (up to 120 passes per hour per checkout). The result is cached per worktree. An unchanged feed still costs the provider operation; one pass can include multiple GraphQL pages. The forge circuit breaker backs off after errors. This feed is separate from My Work's two role searches.                                                                                                                                                                                         |
 | CI run history                                | `crates/thegn-svc/src/ci.rs`, plus `gh` / `glab` helpers                                                  | The focused worktree is polled at the default 30-second `[ci] poll_interval_secs`, with a 30-second `[ci] ttl_secs` (up to 120 passes per hour per focused worktree). Results are cached by repository and branch, so sibling worktrees on that branch share freshness. Unchanged results still cost the provider operation, potentially including pagination; failures back off up to five minutes.                                                                                                                                                                                     |
 | Issue tracker lists and My Work               | `crates/thegn-svc/src/issue/` and configured tracker clients                                              | The UI's scheduled tracker refresh runs every 300 seconds (up to 12 passes per hour) while active or idle; it currently has no separate unfocused pause. A pass starts both Issues and My Work. My Work separately lists assigned issues and runs two PR role searches. The 60-second `[issues] ttl_secs` controls cache freshness, not the UI polling interval; an unchanged result can still cost a full provider request and multiple pages. UI request sharing is limited to each refresh coalescer/cache key and does not guarantee one call per account across Issues and My Work. |
@@ -167,14 +166,13 @@ persist_registers = true` opts in to keeping it across restarts; turning it
   GitLab CI refreshes use `gh` or `glab` when available, with their existing
   authentication, to read PR/CI data; a missing `gh` disables the GitHub CLI
   integration.
-- **AI-account usage — `[usage] enabled = true`:** Codex usage is read from
-  local files. Claude and Antigravity usage use an authenticated request with
-  the OAuth token already stored by that tool **only if you set
-  `allow_network = true`**; it is off by default, so thegn never uses your
-  existing login until you opt in. Polling defaults to 300 seconds and is
-  floored at 60. With `allow_network` off those rows show as unavailable;
-  turning off `enabled` removes the feature. thegn does not ask for or store an
-  API key for this feature.
+- **AI-account usage — `[usage] enabled` (on by default):** Codex usage is read
+  from local files. Claude and Antigravity usage use an authenticated request
+  with the OAuth token already stored by that tool only if you set
+  `allow_network = true`; it is off by default. Polling defaults to 300 seconds
+  and is floored at 60. With `allow_network` off those rows show as unavailable;
+  turning off `enabled` stops all usage polls, transcript scans, and credential
+  reads. thegn does not ask for or store an API key for this feature.
 - **Cover art — `[media] show_art = true`:** when the Now-Playing panel receives
   an HTTP(S) artwork URL from a media player, thegn fetches the image off the UI
   loop with bounded size and address and redirect checks. A `file://` URL or an

@@ -1970,7 +1970,7 @@ impl Default for MediaConfig {
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct UsageConfig {
-    /// Master switch. Off by default; set to `true` to opt into usage tracking.
+    /// Master switch. On by default; set to `false` to turn off usage tracking.
     /// `false` ⇒ no badge, no panel section, no gathering, and the
     /// `open-usage` overlay reports the feature off.
     pub enabled: bool,
@@ -2033,7 +2033,7 @@ pub struct UsageConfig {
 impl Default for UsageConfig {
     fn default() -> Self {
         UsageConfig {
-            enabled: false,
+            enabled: true,
             allow_network: false,
             hidden: Vec::new(),
             statusbar: true,
@@ -9046,9 +9046,9 @@ mod usage_default_tests {
     use super::*;
 
     #[test]
-    fn usage_is_opt_in_by_default_on_stable() {
+    fn usage_is_on_by_default_on_stable_and_can_be_disabled() {
         let cfg = UsageConfig::default();
-        assert!(!cfg.enabled, "fresh stable config does not gather usage");
+        assert!(cfg.enabled, "fresh stable config gathers local usage");
         assert!(
             !cfg.allow_network,
             "no credentialed fetch until the user opts in"
@@ -9062,7 +9062,7 @@ mod usage_default_tests {
                 .clamp_to_channel(crate::channel::Channel::Stable)
                 .is_empty()
         );
-        assert!(!stable.usage.enabled);
+        assert!(stable.usage.enabled);
 
         let mut shipped: Config =
             toml::from_str(include_str!("../../../config/config.toml.example"))
@@ -9072,7 +9072,11 @@ mod usage_default_tests {
             clamp_notes.iter().all(|feature| feature.id() != "usage"),
             "usage is not a channel-gated feature"
         );
-        assert!(!shipped.usage.enabled, "fresh installs keep usage disabled");
+        assert!(shipped.usage.enabled, "fresh installs gather local usage");
+
+        let opted_out: Config = toml::from_str("[usage]\nenabled = false\n")
+            .expect("usage opt-out parses");
+        assert!(!opted_out.usage.enabled, "explicit opt-out disables usage");
     }
 
     #[test]

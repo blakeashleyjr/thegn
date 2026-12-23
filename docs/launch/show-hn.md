@@ -131,8 +131,8 @@ There is no analytics SDK or crash-upload client; crash reports and logs stay
 local. Do not say that the application makes no network requests. Stable
 builds check GitHub for releases once a day by default. Git auto-fetch is on
 by default; forge data, media art and configured services can also use the
-network. AI usage gathering is off by default, and Claude and Antigravity
-provider requests additionally require `[usage] allow_network = true`. See
+network. AI usage gathering is on by default and uses local data; Claude and
+Antigravity provider requests additionally require `[usage] allow_network = true`. See
 [`docs/help/privacy.md`](../help/privacy.md).
 
 ### What is the license?

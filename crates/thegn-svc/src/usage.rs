@@ -1688,7 +1688,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_config_skips_usage_and_credential_discovery() {
+    fn disabled_config_skips_usage_and_credential_discovery() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(".credentials.json"),
@@ -1696,6 +1696,7 @@ mod tests {
         )
         .unwrap();
         let cfg = UsageConfig {
+            enabled: false,
             accounts: vec![thegn_core::usage::UsageAccount {
                 name: "fixture".into(),
                 provider: "claude".into(),

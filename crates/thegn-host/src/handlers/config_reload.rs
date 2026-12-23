@@ -480,8 +480,7 @@ mod tests {
             ),
             (
                 ReloadHook::Bars,
-                // `[usage]` is opt-in on main, so the edit that changes
-                // something is turning it on.
+                // Exercise the config change that enables usage gathering.
                 "[usage]\nenabled = true\n",
                 |fx, out, _, _| {
                     // The badge and the panel section follow `[usage]` at once;

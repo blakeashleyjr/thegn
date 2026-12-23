@@ -563,14 +563,17 @@ fn usage_sections_width(
             keys: Vec::new(),
         });
     }
-    let claude_accounts: Vec<_> = accounts.iter().filter(|a| a.provider == "claude").collect();
-    if !claude_accounts.is_empty()
-        && claude_accounts
+    let live_accounts: Vec<_> = accounts
+        .iter()
+        .filter(|a| matches!(a.provider.as_str(), "claude" | "antigravity"))
+        .collect();
+    if !live_accounts.is_empty()
+        && live_accounts
             .iter()
             .all(|a| a.reason == UsageReason::ConsentOff)
     {
         secs.push(Section::Heading {
-            label: "Live fetch is off. Claude keeps no usage on disk. Press n to allow (sends your saved token to api.anthropic.com)".into(),
+            label: "Live fetch is off. Press n to enable Claude and Antigravity windows (uses saved credentials)".into(),
             note: None,
         });
     }
@@ -1027,12 +1030,16 @@ mod tests {
     }
 
     #[test]
-    fn claude_consent_off_collapses_to_one_banner() {
-        let account = AccountUsage::unavailable("claude", "work", "live fetch off")
-            .with_reason(UsageReason::ConsentOff, "live fetch off");
+    fn live_consent_off_collapses_to_one_banner_for_claude_and_antigravity() {
+        let accounts = vec![
+            AccountUsage::unavailable("claude", "work", "live fetch off")
+                .with_reason(UsageReason::ConsentOff, "live fetch off"),
+            AccountUsage::unavailable("antigravity", "personal", "live fetch off")
+                .with_reason(UsageReason::ConsentOff, "live fetch off"),
+        ];
         let (sections, _) = usage_sections(
             &UsagePayload {
-                accounts: vec![account],
+                accounts,
                 ..Default::default()
             },
             None,
