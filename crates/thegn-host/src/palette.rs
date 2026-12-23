@@ -885,10 +885,14 @@ pub(crate) fn build_palette(
 }
 
 /// Rows that can be shown on the loop while the persisted palette sources load.
+///
+/// `help` is the loop's shared help registry: its topics are reused rather
+/// than rebuilt (a build parses every embedded page) unless it has not loaded.
 pub(crate) fn build_palette_seed(
     session: &crate::session::Session,
     cfg: &thegn_core::config::Config,
     issues: &[thegn_core::issue::Issue],
+    help: &std::sync::Arc<thegn_core::help::HelpRegistry>,
 ) -> Vec<crate::palette::PaletteItem> {
     use crate::palette::PaletteItem;
     let mut items = build_command_palette_items(cfg);
@@ -939,12 +943,19 @@ pub(crate) fn build_palette_seed(
             )),
         );
     }
-    append_help_topics(&mut items, cfg);
+    append_help_topics_from(&mut items, &crate::help::loaded_or_build(help, cfg));
     items
 }
 
 fn append_help_topics(items: &mut Vec<PaletteItem>, cfg: &thegn_core::config::Config) {
     let (registry, _) = crate::help::pages::build_registry(cfg);
+    append_help_topics_from(items, &registry);
+}
+
+fn append_help_topics_from(
+    items: &mut Vec<PaletteItem>,
+    registry: &thegn_core::help::HelpRegistry,
+) {
     for page in registry.pages() {
         if page.meta.id == thegn_core::help::config_ref::PAGE_ID {
             let source = thegn_core::palette_search::Source::Settings;
@@ -2493,7 +2504,7 @@ mod tests {
         };
         let cfg = thegn_core::config::Config::default();
         let issues = Vec::new();
-        let seed = build_palette_seed(&session, &cfg, &issues);
+        let seed = build_palette_seed(&session, &cfg, &issues, &std::sync::Arc::default());
         let full = build_palette(&session, &db, &cfg, &issues, &[]);
         for row in seed {
             assert!(
@@ -2695,7 +2706,7 @@ mod tests {
         let issues = [work, home, solo];
         let session = crate::session::Session::default();
         let cfg = thegn_core::config::Config::default();
-        let seed = build_palette_seed(&session, &cfg, &issues);
+        let seed = build_palette_seed(&session, &cfg, &issues, &std::sync::Arc::default());
         let db = thegn_core::db::Db::open_memory().unwrap();
         let full = build_palette(&session, &db, &cfg, &issues, &[]);
         let rows = seed
@@ -2722,11 +2733,39 @@ mod tests {
         }
     }
 
+    /// Opening the palette runs on the event loop: the seed must reuse the
+    /// loop's loaded help registry, not rebuild every embedded page per open.
+    #[test]
+    fn palette_seed_reuses_the_loaded_help_registry() {
+        let (reg, errors) = thegn_core::help::HelpRegistry::build(
+            &["---\nid: index\ntitle: Probe welcome\n---\n# Probe\n"],
+            &[],
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let loaded = std::sync::Arc::new(reg);
+        let cfg = thegn_core::config::Config::default();
+        let session = crate::session::Session::default();
+        let seed = build_palette_seed(&session, &cfg, &[], &loaded);
+        let help: Vec<&PaletteItem> = seed
+            .iter()
+            .filter(|row| row.key.starts_with("help:"))
+            .collect();
+        assert_eq!(help.len(), 1, "{help:?}");
+        assert_eq!(help[0].key, "help:index");
+        assert_eq!(help[0].label, "Probe welcome");
+
+        let unloaded = build_palette_seed(&session, &cfg, &[], &std::sync::Arc::default());
+        assert!(
+            unloaded.iter().any(|row| row.key == "help:keybindings"),
+            "before the registry loads, the seed still lists the built topics"
+        );
+    }
+
     #[test]
     fn repo_map_is_discoverable_by_cli_spellings_and_dispatches_as_an_action() {
         let cfg = thegn_core::config::Config::default();
         let session = crate::session::Session::default();
-        let row = build_palette_seed(&session, &cfg, &[])
+        let row = build_palette_seed(&session, &cfg, &[], &std::sync::Arc::default())
             .into_iter()
             .find(|row| row.key == "open-repo-map")
             .expect("repo map palette action");

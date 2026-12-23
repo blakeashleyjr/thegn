@@ -207,6 +207,81 @@ pub struct AiSpend {
     pub unpriced: u64,
 }
 
+/// Incremental [`ai_spend`]: feed rows one at a time (any order) so a caller
+/// can stream a whole window from the store without materialising it.
+pub struct AiSpendBuilder {
+    now_ms: i64,
+    day_start_ms: i64,
+    month_start_ms: i64,
+    out: AiSpend,
+    models: std::collections::BTreeMap<String, AiModelSpend>,
+}
+
+impl AiSpendBuilder {
+    /// Creates a builder at `now_ms` with UTC `day_start_ms` and
+    /// `month_start_ms` boundaries.
+    pub fn new(now_ms: i64, day_start_ms: i64, month_start_ms: i64) -> Self {
+        Self {
+            now_ms,
+            day_start_ms,
+            month_start_ms,
+            out: AiSpend::default(),
+            models: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Adds one audit row, applying the same window and provenance filters as
+    /// [`ai_spend`].
+    pub fn push(&mut self, r: &ModelProxyRequestRow) {
+        if r.cost_source == "subscription"
+            || r.ts_ms < self.month_start_ms
+            || r.ts_ms > self.now_ms
+        {
+            return;
+        }
+        if r.cost_source == "unknown" {
+            self.out.unpriced += 1;
+            return;
+        }
+        let cost = if r.cost_usd.is_finite() {
+            r.cost_usd.max(0.0)
+        } else {
+            0.0
+        };
+        if cost <= 0.0 {
+            return;
+        }
+        if r.cost_source == "estimate" {
+            self.out.estimated = true;
+        }
+        let entry = self
+            .models
+            .entry(format!("{}/{}", r.backend, r.backend_model))
+            .or_insert_with_key(|name| AiModelSpend {
+                name: name.clone(),
+                ..AiModelSpend::default()
+            });
+        entry.mtd += cost;
+        self.out.mtd += cost;
+        if r.ts_ms >= self.day_start_ms {
+            entry.today += cost;
+            self.out.today += cost;
+        }
+        if self.now_ms - r.ts_ms < AI_BURN_WINDOW_MS {
+            entry.burn_hourly += cost;
+            self.out.burn_hourly += cost;
+        }
+    }
+
+    /// Finalises the accumulated rows into an [`AiSpend`].
+    pub fn finish(mut self) -> AiSpend {
+        let mut by_model: Vec<AiModelSpend> = self.models.into_values().collect();
+        by_model.sort_by(|a, b| b.mtd.total_cmp(&a.mtd).then(a.name.cmp(&b.name)));
+        self.out.by_model = by_model;
+        self.out
+    }
+}
+
 /// Rolls audit rows (any order) into [`AiSpend`] at `now_ms`; `day_start_ms` and
 /// `month_start_ms` are the UTC boundaries. Pure.
 pub fn ai_spend(
@@ -215,85 +290,65 @@ pub fn ai_spend(
     day_start_ms: i64,
     month_start_ms: i64,
 ) -> AiSpend {
-    use std::collections::BTreeMap;
-    let mut out = AiSpend::default();
-    let mut models: BTreeMap<String, AiModelSpend> = BTreeMap::new();
+    let mut builder = AiSpendBuilder::new(now_ms, day_start_ms, month_start_ms);
     for r in rows {
-        if r.cost_source == "subscription" || r.ts_ms < month_start_ms || r.ts_ms > now_ms {
-            continue;
-        }
-        if r.cost_source == "unknown" {
-            out.unpriced += 1;
-            continue;
-        }
-        let cost = if r.cost_usd.is_finite() {
-            r.cost_usd.max(0.0)
-        } else {
-            0.0
-        };
-        if cost <= 0.0 {
-            continue;
-        }
-        if r.cost_source == "estimate" {
-            out.estimated = true;
-        }
-        let entry = models
-            .entry(format!("{}/{}", r.backend, r.backend_model))
-            .or_insert_with_key(|name| AiModelSpend {
-                name: name.clone(),
-                ..AiModelSpend::default()
-            });
-        entry.mtd += cost;
-        out.mtd += cost;
-        if r.ts_ms >= day_start_ms {
-            entry.today += cost;
-            out.today += cost;
-        }
-        if now_ms - r.ts_ms < AI_BURN_WINDOW_MS {
-            entry.burn_hourly += cost;
-            out.burn_hourly += cost;
-        }
+        builder.push(r);
     }
-    let mut by_model: Vec<AiModelSpend> = models.into_values().collect();
-    by_model.sort_by(|a, b| b.mtd.total_cmp(&a.mtd).then(a.name.cmp(&b.name)));
-    out.by_model = by_model;
-    out
+    builder.finish()
 }
 
 /// Rolls a set of audit rows (any order) into the full stats view.
 pub fn rollup(rows: &[ModelProxyRequestRow]) -> Rollup {
-    use std::collections::BTreeMap;
-    let mut totals = Acc::default();
-    let mut backends: BTreeMap<String, Acc> = BTreeMap::new();
-    let mut routes: BTreeMap<String, Acc> = BTreeMap::new();
-    let mut scopes: BTreeMap<String, Acc> = BTreeMap::new();
+    let mut b = RollupBuilder::default();
     for r in rows {
-        totals.push(r);
-        backends.entry(r.backend.clone()).or_default().push(r);
-        routes.entry(r.route.clone()).or_default().push(r);
-        scopes.entry(scope_of(r)).or_default().push(r);
+        b.push(r);
     }
-    let finish = |m: BTreeMap<String, Acc>| -> Vec<NamedAgg> {
-        let mut v: Vec<NamedAgg> = m
-            .into_iter()
-            .map(|(name, acc)| NamedAgg {
-                name,
-                agg: acc.finish(),
-            })
-            .collect();
-        v.sort_by(|a, b| {
-            b.agg
-                .requests
-                .cmp(&a.agg.requests)
-                .then(a.name.cmp(&b.name))
-        });
-        v
-    };
-    Rollup {
-        totals: totals.finish(),
-        by_backend: finish(backends),
-        by_route: finish(routes),
-        by_scope: finish(scopes),
+    b.finish()
+}
+
+/// Incremental [`rollup`]: feed rows one at a time (any order) so a caller can
+/// stream a whole window from the store without materialising it.
+#[derive(Default)]
+pub struct RollupBuilder {
+    totals: Acc,
+    backends: std::collections::BTreeMap<String, Acc>,
+    routes: std::collections::BTreeMap<String, Acc>,
+    scopes: std::collections::BTreeMap<String, Acc>,
+}
+
+impl RollupBuilder {
+    /// Adds one audit row.
+    pub fn push(&mut self, r: &ModelProxyRequestRow) {
+        self.totals.push(r);
+        self.backends.entry(r.backend.clone()).or_default().push(r);
+        self.routes.entry(r.route.clone()).or_default().push(r);
+        self.scopes.entry(scope_of(r)).or_default().push(r);
+    }
+
+    /// Finalises the accumulated rows into a [`Rollup`].
+    pub fn finish(self) -> Rollup {
+        fn finish(m: std::collections::BTreeMap<String, Acc>) -> Vec<NamedAgg> {
+            let mut v: Vec<NamedAgg> = m
+                .into_iter()
+                .map(|(name, acc)| NamedAgg {
+                    name,
+                    agg: acc.finish(),
+                })
+                .collect();
+            v.sort_by(|a, b| {
+                b.agg
+                    .requests
+                    .cmp(&a.agg.requests)
+                    .then(a.name.cmp(&b.name))
+            });
+            v
+        }
+        Rollup {
+            totals: self.totals.finish(),
+            by_backend: finish(self.backends),
+            by_route: finish(self.routes),
+            by_scope: finish(self.scopes),
+        }
     }
 }
 

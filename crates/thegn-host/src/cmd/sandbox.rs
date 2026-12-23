@@ -487,7 +487,7 @@ fn host_plan(
     {
         let out = host_run(exec, backend, "images", &argv)?;
         for img in manage::parse_owned_images(&out) {
-            rep.bytes += img.size_bytes.unwrap_or(0);
+            rep.bytes = rep.bytes.saturating_add(img.size_bytes.unwrap_or(0));
             rep.images.push(img.reference);
         }
     }
@@ -499,7 +499,7 @@ fn host_plan(
             if vol.is_persistent() {
                 rep.kept_volumes.push(vol.name().to_string());
             } else {
-                rep.bytes += vol.size_bytes.unwrap_or(0);
+                rep.bytes = rep.bytes.saturating_add(vol.size_bytes.unwrap_or(0));
                 rep.volumes.push(vol.name().to_string());
             }
         }
@@ -525,7 +525,9 @@ fn host_execute(
     };
     let removed = |cmd: String| matches!(exec(&cmd), Ok((true, _, _)));
     for c in &plan.containers {
-        if removed(format!("{bin} rm -f {}", sh_quote(c))) {
+        // No `-f`: the plan only holds stopped containers, and a container
+        // that started after the listing must be refused, not killed.
+        if removed(format!("{bin} rm {}", sh_quote(c))) {
             done.containers.push(c.clone());
         } else {
             done.failed.push(format!("container {c}"));
@@ -722,11 +724,98 @@ mod tests {
         assert_eq!(
             removals.into_inner(),
             vec![
-                String::from("docker rm -f 'thegn-stopped'"),
+                String::from("docker rm 'thegn-stopped'"),
                 String::from("docker image rm 'localhost/thegn/base:a'"),
                 String::from("docker image rm 'localhost/thegn/base:b'"),
             ]
         );
+    }
+
+    #[test]
+    fn host_prune_does_not_force_remove_a_container_that_started() {
+        let plan = PruneReport {
+            containers: vec!["thegn-wt".into()],
+            ..Default::default()
+        };
+        let execute = |cmd: &str| -> HostExecResult {
+            assert_eq!(cmd, "podman rm 'thegn-wt'");
+            Ok((false, String::new(), "container is running".into()))
+        };
+        let done = host_execute(&execute, Backend::Podman, &plan);
+        assert!(done.containers.is_empty());
+        assert_eq!(done.failed, vec!["container thegn-wt"]);
+    }
+
+    #[test]
+    fn host_prune_never_forces_a_started_container() {
+        let plan = PruneReport {
+            containers: vec!["thegn-wt".into()],
+            ..Default::default()
+        };
+        let execute = |cmd: &str| -> HostExecResult {
+            assert_eq!(cmd, "podman rm 'thegn-wt'");
+            Ok((false, String::new(), "container is running".into()))
+        };
+        let done = host_execute(&execute, Backend::Podman, &plan);
+        assert!(done.containers.is_empty());
+        assert_eq!(done.failed, vec!["container thegn-wt".to_string()]);
+    }
+
+    #[test]
+    fn host_plan_saturates_absurd_resource_sizes() {
+        let listing = |cmd: &str| -> HostExecResult {
+            if cmd.starts_with("podman 'images'") {
+                Ok((
+                    true,
+                    concat!(
+                        r#"[{"Names":["localhost/thegn/base:a"],"Size":18446744073709551615},"#,
+                        r#"{"Names":["localhost/thegn/base:b"],"Size":1}]"#
+                    )
+                    .into(),
+                    String::new(),
+                ))
+            } else if cmd.starts_with("podman 'volume'") {
+                Ok((
+                    true,
+                    concat!(
+                        r#"[{"Name":"vol-a","Size":18446744073709551615},"#,
+                        r#"{"Name":"vol-b","Size":1}]"#
+                    )
+                    .into(),
+                    String::new(),
+                ))
+            } else {
+                Ok((true, "[]".into(), String::new()))
+            }
+        };
+        let images = host_plan(
+            &listing,
+            Backend::Podman,
+            PruneKinds {
+                containers: false,
+                images: true,
+                volumes: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(images.bytes, u64::MAX);
+        assert_eq!(
+            images.images,
+            vec!["localhost/thegn/base:a", "localhost/thegn/base:b"]
+        );
+
+        let volumes = host_plan(
+            &listing,
+            Backend::Podman,
+            PruneKinds {
+                containers: false,
+                images: false,
+                volumes: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(volumes.bytes, u64::MAX);
+        assert_eq!(volumes.volumes, vec!["vol-a", "vol-b"]);
     }
 
     #[test]

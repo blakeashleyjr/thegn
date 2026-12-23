@@ -125,7 +125,8 @@ The selected runner SHALL be resolvable per project. A trusted
 the global `[jobs] runner` for that project only, and the global key SHALL
 remain the fallback. A repo-root `.thegn.*` overlay MUST NOT set it, and an
 ambiguous or refused project block MUST fail closed (no runner, not the global
-one). An explicit `--runner` SHALL win over both. `thegn job route [--json]`
+one). An explicit `--runner` SHALL win over both; a blank or whitespace-only
+`--runner` SHALL count as no flag. `thegn job route [--json]`
 SHALL print the effective destination and the reason (project binding, global
 default, or local) without resolving a token or dispatching anything.
 
@@ -141,6 +142,21 @@ default, or local) without resolving a token or dispatching anything.
 - **WHEN** neither a project binding nor `[jobs] runner` is set
 - **THEN** `job route` reports destination `local` and `job run` still
   requires `--runner`
+
+#### Scenario: A refused project block fails closed
+
+- **WHEN** a project's trusted block is ambiguous or refused while `[jobs]
+  runner` is set and the operator passes no `--runner` (or only a blank one)
+- **THEN** `job run` stops with the refusal reason and does not use the global
+  `[jobs] runner`, while an explicit non-blank `--runner <env>` still selects
+  that env
+
+#### Scenario: A blank --runner does not override a project binding
+
+- **WHEN** a project binds `[project.a.jobs] runner = "sp"` and the operator
+  passes `--runner ""` or `--runner "  "`
+- **THEN** `job run` selects the project binding `sp` instead of treating the
+  blank flag as an override or falling back to `[jobs] runner`
 
 #### Scenario: SSH submission uses the committed run source
 

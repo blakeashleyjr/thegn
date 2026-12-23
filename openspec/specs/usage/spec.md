@@ -43,7 +43,10 @@ only when `[usage] allow_network = true`, selected through that account's
 OpenAI directly.
 The app-server authentication path SHALL be limited to local use and SHALL NOT
 be used for commercial or hosted services. Missing, signed-out, unsupported, or
-unavailable sources SHALL report unknown headroom.
+unavailable sources SHALL report unknown headroom. A local Codex row SHALL be
+marked stale only when its latest rollout observation is older than two
+effective poll intervals, where the effective interval is floored at 60
+seconds.
 
 Antigravity credential files SHALL be read only when
 `[usage] allow_network = true`. With consent disabled, no provider credential SHALL be read for a
@@ -107,14 +110,33 @@ the rollup's total and its day, model, and project buckets, including CLI JSON.
 - **THEN** the corresponding total saturates at `u64::MAX`
 
 Configured Antigravity homes SHALL provide their own OAuth token and remain
-distinct usage rows, including when quota fetching fails. The default
-`~/.gemini/antigravity-cli` home SHALL be used only when no enabled configured
-home is provided.
+distinct usage rows, including when quota fetching fails. Configured Antigravity
+account labels SHALL be sanitized like other providers' labels before display,
+falling back to the generic `Antigravity` label when nothing remains. The
+default `~/.gemini/antigravity-cli` home SHALL be used only when no enabled
+configured home is provided.
 
-The host-wide token rollup SHALL bound transcript line buffering. When a line
-exceeds the cap, or a transcript line contains invalid UTF-8, valid neighboring
-records SHALL still be counted and the affected transcript SHALL be reported as
-incomplete so displayed totals are identified as a floor.
+The host-wide token rollup SHALL bound transcript line buffering. When a
+transcript cannot be opened after discovery or encounters an I/O read error, or
+a line exceeds the cap or contains invalid UTF-8, valid neighboring records and
+records already folded before the failure SHALL still be counted, and the
+affected transcript SHALL be reported as incomplete so displayed totals are
+identified as a floor.
+
+#### Scenario: A discovered transcript cannot be opened
+
+- **WHEN** a transcript found during discovery cannot be opened
+- **THEN** it is counted as incomplete
+- **AND** readable neighboring transcripts still contribute to the rollup
+- **AND** the displayed totals are identified as a floor
+
+#### Scenario: A transcript read fails partway through
+
+- **WHEN** an I/O error interrupts reading a transcript after valid records were
+  folded
+- **THEN** those preceding valid records remain in the rollup
+- **AND** the transcript is counted as incomplete so the displayed totals are
+  identified as a floor
 
 #### Scenario: Claude status-line data is absent or expired
 
