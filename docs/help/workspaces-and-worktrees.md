@@ -336,6 +336,8 @@ class. A bare `wt prune` is refused.
 
 A worktree is kept when it is the primary checkout, holds the target branch,
 is bound to a provider sandbox, is locked in Git, or has a detached HEAD.
+Worktrees held by an agent session or active dispatch are reported as
+`in-flight` and are not removed.
 Merge eligibility depends on the selected pruning mode: default mode accepts
 branches whose tips are ancestors of the target; `--cherry` also accepts
 patch-equivalent and empty branches; `--contained` also accepts branches whose
