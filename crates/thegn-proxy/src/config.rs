@@ -46,6 +46,10 @@ pub fn build(cfg: &ModelProxyConfig) -> Result<ProxyConfig> {
         "invalid model-proxy config: {}",
         validation_errors.join("; ")
     );
+    // `validate` skips a disabled section, but what is built here is served.
+    if let Some(error) = cfg.listen_error() {
+        anyhow::bail!("invalid model-proxy config: {error}");
+    }
     let listen: SocketAddr = cfg
         .listen
         .parse()
@@ -355,6 +359,22 @@ mod tests {
         assert_eq!(lanes.len(), 1);
         assert_eq!(lanes[0].name, "openai");
         assert_eq!(lanes[0].model, "gpt-test");
+    }
+
+    #[test]
+    fn build_refuses_a_non_loopback_listen_even_when_disabled() {
+        let mut cfg = ModelProxyConfig {
+            listen: "0.0.0.0:8383".into(),
+            ..Default::default()
+        };
+        assert!(!cfg.enabled);
+        let Err(error) = build(&cfg) else {
+            panic!("a disabled section must not build an exposed listener");
+        };
+        assert!(error.to_string().contains("allow_non_loopback"), "{error}");
+
+        cfg.allow_non_loopback = true;
+        assert!(build(&cfg).is_ok());
     }
 
     #[test]

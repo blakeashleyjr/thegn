@@ -269,6 +269,10 @@ unless you also set `allow_non_loopback = true`. The daemon's `/metrics`,
 `/resolved` and `/stats` endpoints accept only the host token, never the keys
 routed agents hold.
 
+Upgrade `tgproxy` together with `thegn`. `thegn` refuses to reuse a daemon from
+an older release and reports an incompatible protocol; install the matching
+`tgproxy`, then run `thegn proxy stop` so the next start replaces the old one.
+
 While thegn's UI runs, it supervises the proxy. Editing `[model_proxy]` applies
 on config reload: `enabled = false` stops the proxy it is supervising, enabling
 starts it, and any other change restarts it. The daemon uses graceful shutdown

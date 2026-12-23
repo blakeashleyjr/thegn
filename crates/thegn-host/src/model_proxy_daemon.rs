@@ -276,6 +276,16 @@ pub fn listen_addr(cfg: &ModelProxyConfig) -> Result<SocketAddr> {
         .with_context(|| format!("invalid [model_proxy] listen address {:?}", cfg.listen))
 }
 
+/// The listen address the host may start a daemon on or accept one at. Stopping
+/// and draining an old daemon use [`listen_addr`], which applies no policy.
+fn admitted_listen_addr(cfg: &ModelProxyConfig) -> Result<SocketAddr> {
+    let addr = listen_addr(cfg)?;
+    if let Some(error) = cfg.listen_error() {
+        anyhow::bail!("{error}");
+    }
+    Ok(addr)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProbeState {
     Down,
@@ -486,6 +496,7 @@ fn spawn_into(
     cfg: &ModelProxyConfig,
     spawned_slot: &std::sync::Mutex<Option<std::process::Child>>,
 ) -> Result<bool> {
+    admitted_listen_addr(cfg)?;
     ensure_spawn_slot(spawned_slot)?;
     let config_file = write_config(cfg)?;
     let secret_file = secret_path();
@@ -528,6 +539,7 @@ fn spawn_into(
 // event loop (the UI path is `spawn` + `spawn_supervisor` above).
 #[expect(clippy::disallowed_methods)]
 pub fn serve_foreground(cfg: &ModelProxyConfig) -> Result<i32> {
+    admitted_listen_addr(cfg)?;
     let config_file = write_config(cfg)?;
     let secret_file = secret_path();
     let _secret = host_secret()?;
@@ -543,7 +555,7 @@ pub fn serve_foreground(cfg: &ModelProxyConfig) -> Result<i32> {
 /// Ensures the proxy is running: a quick probe, then a spawn + short poll if it
 /// is down. Returns `true` when the proxy is up afterwards.
 pub fn ensure_running(cfg: &ModelProxyConfig) -> Result<bool> {
-    listen_addr(cfg)?;
+    admitted_listen_addr(cfg)?;
     let secret = host_secret()
         .with_context(|| format!("cannot load model-proxy secret {}", secret_path().display()))?;
     ensure_running_with_secret(cfg, &secret)
@@ -559,7 +571,7 @@ fn ensure_running_with_secret_using(
     spawned_slot: &std::sync::Mutex<Option<std::process::Child>>,
     spawn_child: impl FnOnce() -> Result<bool>,
 ) -> Result<bool> {
-    let addr = listen_addr(cfg)?;
+    let addr = admitted_listen_addr(cfg)?;
     let probe = || probe_with(addr, secret);
     match probe() {
         ProbeState::Owned => return Ok(true),
@@ -569,7 +581,7 @@ fn ensure_running_with_secret_using(
             cfg.listen
         ),
         ProbeState::Incompatible(version) => anyhow::bail!(
-            "model-proxy port {} is held by incompatible tgproxy protocol {version}; upgrade or stop it",
+            "model-proxy port {} is held by incompatible tgproxy protocol {version}; upgrade tgproxy to match thegn, then run `thegn proxy stop`",
             cfg.listen
         ),
         ProbeState::LocalError(reason) => anyhow::bail!(
@@ -602,7 +614,7 @@ fn ensure_running_with_secret_using(
             cfg.listen
         ),
         ProbeState::Incompatible(version) => anyhow::bail!(
-            "model-proxy port {} is held by incompatible tgproxy protocol {version}; upgrade or stop it",
+            "model-proxy port {} is held by incompatible tgproxy protocol {version}; upgrade tgproxy to match thegn, then run `thegn proxy stop`",
             cfg.listen
         ),
         ProbeState::LocalError(reason) => anyhow::bail!(
@@ -619,7 +631,7 @@ fn probe_diagnostic(cfg: &ModelProxyConfig, state: ProbeState) -> String {
             cfg.listen
         ),
         ProbeState::Incompatible(version) => format!(
-            "model-proxy port {} is held by incompatible tgproxy protocol {version}; upgrade or stop it",
+            "model-proxy port {} is held by incompatible tgproxy protocol {version}; upgrade tgproxy to match thegn, then run `thegn proxy stop`",
             cfg.listen
         ),
         ProbeState::LocalError(reason) => format!(
@@ -673,7 +685,7 @@ pub fn agent_proxy_env(cfg: &Config, choice: &str, worktree: &str) -> ProxyEnvDe
     if !mp.enabled {
         return ProxyEnvDecision::Skipped("[model_proxy] disabled".to_string());
     }
-    if let Err(error) = listen_addr(mp) {
+    if let Err(error) = admitted_listen_addr(mp) {
         return ProxyEnvDecision::Skipped(error.to_string());
     }
     let secret = match host_secret() {
@@ -702,7 +714,7 @@ fn agent_proxy_env_with_secret_scopes(
     scopes: impl FnOnce(&str) -> (Option<String>, Option<String>),
 ) -> ProxyEnvDecision {
     let mp = &cfg.model_proxy;
-    let addr = match listen_addr(mp) {
+    let addr = match admitted_listen_addr(mp) {
         Ok(addr) => addr,
         Err(error) => return ProxyEnvDecision::Skipped(error.to_string()),
     };
@@ -897,7 +909,12 @@ fn supervisor_step(
     desired: &ModelProxyConfig,
     applied: Option<&ModelProxyConfig>,
 ) -> SupervisorStep {
-    if !desired.enabled {
+    // Withdrawing the opt-in must take the exposed daemon down, not keep it as
+    // the last good configuration.
+    let revoked = listen_addr(desired).is_ok()
+        && admitted_listen_addr(desired).is_err()
+        && applied.is_some_and(|applied| !applied.listen_is_loopback());
+    if !desired.enabled || revoked {
         if applied.is_some() {
             SupervisorStep::Stop
         } else {
@@ -925,7 +942,7 @@ fn applied_after_restart(
 }
 
 fn applied_after_ensure(desired: &ModelProxyConfig) -> Option<ModelProxyConfig> {
-    listen_addr(desired).ok().map(|_| desired.clone())
+    admitted_listen_addr(desired).ok().map(|_| desired.clone())
 }
 
 fn reap_spawned_child() -> bool {
@@ -1053,11 +1070,9 @@ fn restart_preflight(
     desired: &ModelProxyConfig,
     probe_new: impl FnOnce(SocketAddr) -> ProbeState,
 ) -> RestartPreflight {
-    let Ok(new_addr) = listen_addr(desired) else {
-        return RestartPreflight::KeepOld(format!(
-            "invalid [model_proxy] listen address {:?}",
-            desired.listen
-        ));
+    let new_addr = match admitted_listen_addr(desired) {
+        Ok(addr) => addr,
+        Err(error) => return RestartPreflight::KeepOld(error.to_string()),
     };
     let Ok(old_addr) = listen_addr(old) else {
         return RestartPreflight::KeepOld(format!(
@@ -1092,11 +1107,9 @@ fn restart_preflight_live(old: &ModelProxyConfig, desired: &ModelProxyConfig) ->
             old.listen
         ));
     };
-    let Ok(desired_addr) = listen_addr(desired) else {
-        return RestartPreflight::KeepOld(format!(
-            "invalid [model_proxy] listen address {:?}",
-            desired.listen
-        ));
+    let desired_addr = match admitted_listen_addr(desired) {
+        Ok(addr) => addr,
+        Err(error) => return RestartPreflight::KeepOld(error.to_string()),
     };
     if old_addr == desired_addr {
         return RestartPreflight::Proceed;
@@ -1476,17 +1489,18 @@ mod tests {
         let secret = b"secret";
         let challenge = "00aa";
         let proof = thegn_core::proxy::attribution::identity_proof(secret, challenge);
-        let wrong_version = format!(r#"{{"protocol":2,"proof":"{proof}"}}"#);
+        // The prior release's daemon (protocol 1) is never reused.
+        let prior_version = format!(r#"{{"protocol":1,"proof":"{proof}"}}"#);
         assert_eq!(
-            verify_probe_response(secret, challenge, 200, wrong_version.as_bytes()),
-            ProbeState::Incompatible(2)
+            verify_probe_response(secret, challenge, 200, prior_version.as_bytes()),
+            ProbeState::Incompatible(1)
         );
-        let wrong_proof = br#"{"protocol":1,"proof":"00"}"#;
+        let wrong_proof = br#"{"protocol":2,"proof":"00"}"#;
         assert!(matches!(
             verify_probe_response(secret, challenge, 200, wrong_proof),
             ProbeState::Foreign(_)
         ));
-        let valid = format!(r#"{{"protocol":1,"proof":"{proof}"}}"#);
+        let valid = format!(r#"{{"protocol":2,"proof":"{proof}"}}"#);
         assert_eq!(
             verify_probe_response(secret, challenge, 200, valid.as_bytes()),
             ProbeState::Owned
@@ -1650,6 +1664,43 @@ mod tests {
             ProxyEnvDecision::Skipped(reason)
                 if reason.contains("invalid [model_proxy] listen address")
         ));
+    }
+
+    #[test]
+    fn a_refused_listen_is_never_started_or_reused() {
+        let exposed = ModelProxyConfig {
+            enabled: true,
+            listen: "0.0.0.0:47998".into(),
+            ..Default::default()
+        };
+        let slot = std::sync::Mutex::new(None);
+        let error = ensure_running_with_secret_using(&exposed, b"secret", &slot, || {
+            panic!("a refused listen must not spawn")
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("allow_non_loopback"), "{error}");
+        assert!(applied_after_ensure(&exposed).is_none());
+
+        let loopback = ModelProxyConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            restart_preflight(&loopback, &exposed, |_| panic!("must not probe")),
+            RestartPreflight::KeepOld(reason) if reason.contains("allow_non_loopback")
+        ));
+        let opted_in = ModelProxyConfig {
+            allow_non_loopback: true,
+            ..exposed.clone()
+        };
+        assert_eq!(
+            supervisor_step(&exposed, Some(&opted_in)),
+            SupervisorStep::Stop
+        );
+        assert_eq!(
+            supervisor_step(&exposed, Some(&loopback)),
+            SupervisorStep::Restart
+        );
     }
 
     #[test]

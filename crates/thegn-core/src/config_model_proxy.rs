@@ -337,13 +337,32 @@ fn daemon_resolvable(secret: &SecretRef) -> bool {
 }
 
 impl ModelProxyConfig {
-    /// Whether `listen` binds a loopback (or unspecified-but-local) address.
+    /// Whether `listen` binds a loopback address. An unspecified address
+    /// (`0.0.0.0`, `[::]`) is not loopback.
     pub fn listen_is_loopback(&self) -> bool {
         match self.listen.parse::<std::net::SocketAddr>() {
             Ok(addr) => addr.ip().is_loopback(),
             // Unparseable is caught by `validate`; treat as non-loopback here so
             // the advisory still fires.
             Err(_) => false,
+        }
+    }
+
+    /// Why `listen` must not be bound: it is unparseable, or it is not loopback
+    /// and `allow_non_loopback` is unset. Ignores `enabled`, so the host and
+    /// the daemon can enforce it wherever a listener is started or accepted.
+    pub fn listen_error(&self) -> Option<String> {
+        match self.listen.parse::<std::net::SocketAddr>() {
+            Err(_) => Some(format!(
+                "[model_proxy] listen = {:?} is not a valid host:port",
+                self.listen
+            )),
+            Ok(addr) if !self.allow_non_loopback && !addr.ip().is_loopback() => Some(format!(
+                "[model_proxy] listen = {:?} is not loopback; set allow_non_loopback = true \
+                 to expose the metered proxy deliberately",
+                self.listen
+            )),
+            Ok(_) => None,
         }
     }
 
@@ -483,20 +502,7 @@ impl ModelProxyConfig {
                 }
             }
         }
-        match self.listen.parse::<std::net::SocketAddr>() {
-            Err(_) => errs.push(format!(
-                "[model_proxy] listen = {:?} is not a valid host:port",
-                self.listen
-            )),
-            Ok(addr) if !self.allow_non_loopback && !addr.ip().is_loopback() => {
-                errs.push(format!(
-                    "[model_proxy] listen = {:?} is not loopback; set allow_non_loopback = true \
-                     to expose the metered proxy deliberately",
-                    self.listen
-                ));
-            }
-            Ok(_) => {}
-        }
+        errs.extend(self.listen_error());
         // SecretRef-only keys: a raw literal is refused, naming the provider.
         for p in &self.providers {
             for raw in std::iter::once(&p.api_key).chain(p.api_keys.iter()) {
@@ -597,7 +603,8 @@ impl ModelProxyConfig {
     /// Soft advisories (surfaced by `thegn doctor` and at startup, never fatal).
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
-        if self.enabled && !self.listen_is_loopback() {
+        // A refused or unparseable listen is an error, not an exposure advisory.
+        if self.enabled && !self.listen_is_loopback() && self.listen_error().is_none() {
             out.push(format!(
                 "[model_proxy] listen = {:?} is not loopback (allow_non_loopback = true) — the \
                  endpoint meters real spend; inference needs attribution keys and /metrics, \

@@ -865,7 +865,8 @@ from `Authorization: Bearer` or `x-api-key`, verify its host HMAC signature and
 expiry, and reject missing, invalid, or expired keys before budget evaluation
 or upstream dispatch. The host SHALL mint keys for opted-in launches only after
 a challenge response proves the listener's HMAC identity and matching identity
-protocol version. These keys establish the current caller attribution boundary;
+protocol version (currently 2; a daemon reporting an earlier version is never
+reused). These keys establish the current caller attribution boundary;
 issuer, audience, session revocation, and provenance changes remain separately
 owned work and are not implied here. Health, model-listing, and
 token-estimate endpoints do not consume this request attribution key in the
@@ -912,6 +913,12 @@ control boundary and backend-specific evidence.
   `allow_non_loopback = true`
 - **THEN** config validation fails, naming `allow_non_loopback`, and the proxy
   does not start
+
+#### Scenario: Withdrawing the opt-in takes the exposed proxy down
+
+- **WHEN** a reload removes `allow_non_loopback` while the supervised proxy
+  listens on a non-loopback address and the new `listen` is also non-loopback
+- **THEN** the supervisor stops the proxy and does not restore it
 
 #### Scenario: Host refuses an untrusted or incompatible listener
 
