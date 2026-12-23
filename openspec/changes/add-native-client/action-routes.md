@@ -69,12 +69,12 @@ covers three different things:
 | `HostOnly`       | 8           | 16      |
 | **Total**        | **136**     | **170** |
 
-| Kind                       | Count | Ids                                                                                 |
-| -------------------------- | ----- | ----------------------------------------------------------------------------------- |
-| Implemented                | 136   | every id in the table above                                                         |
-| of which native equivalent | 4     | `toggle-recorder`, `setup-wizard`, `enter-replay`, `export-cast`                    |
-| of which partial           | 6     | `search-global`, `files-drawer`, `yazi`, `drawer-cycle`, `drawer-pick`, `open-info` |
-| The TUI's own, in full     | 126   | the rest                                                                            |
+| Kind                       | Count | Ids                                                                                                                                 |
+| -------------------------- | ----- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| Implemented                | 136   | every id in the table above                                                                                                         |
+| of which native equivalent | 7     | `toggle-recorder`, `setup-wizard`, `enter-replay`, `export-cast`, `apply-layout`, `import-layout`, `export-layout`                  |
+| of which partial           | 8     | `search-global`, `files-drawer`, `yazi`, `drawer-cycle`, `drawer-pick`, `open-info`, `new-worktree-from-template`, `toggle-sidebar` |
+| The TUI's own, in full     | 121   | the rest                                                                                                                            |
 
 - `sandbox-profile` (`Catalog`, `worktrees.sandbox_profile_set`; **implemented**):
   the pin is read first (`worktrees.sandbox_profile`, read scope) and the picker
@@ -120,6 +120,21 @@ covers three different things:
   file-manager config or systemd memory containment; a missing program shows an
   error in the pane rather than the TUI's shell fallback; and `files-drawer` has
   only its leader form because `Ctrl+Alt+F` is GUI file search.
+- `apply-layout`, `import-layout` (`Session`, `ApplyLayout`) and `export-layout`
+  (`Local`; **native equivalent**): apply offers the GUI's built-in presets
+  (`LAYOUT_PRESETS`), never a saved layout. Export copies the focused tab's split
+  tree (`CenterTree` JSON) to the clipboard, and import applies such JSON from the
+  clipboard. The TUI's saved layouts (DB, `queue_apply_layout`) and its
+  `LayoutSpec` files, which carry each pane's command, are neither read nor
+  written. The real fix is THE-2513 (layout verbs on top of `session.apply`).
+- `new-worktree-from-template` (`Catalog`, `worktrees.create`; **partial**): the
+  picker lists the configured templates and passes `template` on
+  `worktrees.create`. The daemon takes only the template's `base` from it. Its
+  branch prefix, sandbox and agent, and the TUI's post-create step (the layout,
+  commands or preset, and the pins), are not applied.
+- `toggle-sidebar` (`Local`; **partial**): show or hide only (in a narrow window, a
+  focus toggle). There is no rail mode, and the state belongs to this window: it is
+  not persisted as `sidebar_mode`. The fix is tracked as GP-06.
 
 #### Owner decisions on the drawer (not code)
 
@@ -478,7 +493,7 @@ by calling it. Scope uses the existing `control::Scope` levels.
 
 | Proposed id                                          | Scope           | Backing today                                                                                                                                                               | Unblocks                                                |
 | ---------------------------------------------------- | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
-| `git.sync` (`op`: push, pull or fetch)               | git             | `run.rs:3158 enqueue_git_op` → `gitmut::execute_for_worktree` with `GitOp::Push`, `GitOp::Pull` or `GitOp::Fetch` | 3: `git-push`, `git-pull`, `git-fetch` |
+| `git.sync` (`op`: push, pull or fetch)               | git             | `run.rs:3158 enqueue_git_op` → `gitmut::execute_for_worktree` with `GitOp::Push`, `GitOp::Pull` or `GitOp::Fetch`                                                           | 3: `git-push`, `git-pull`, `git-fetch`                  |
 | `bindings.set` (`kind`: account, bundle or identity) | write           | `run/run_pending_db.rs` `persist_account_binding` (619), `persist_bundle_binding` (658), `persist_identity_binding` (678)                                                   | 3: `switch-account`, `switch-bundle`, `switch-identity` |
 | `bindings.list`                                      | read            | `palette::build_account_palette`, `build_bundle_palette`, `build_identity_palette` (the picker rows)                                                                        | 3 (the same pickers)                                    |
 | `git.diff`                                           | read            | `actions::open_diff_view`, `run.rs spawn_hunk_fetch`                                                                                                                        | 2: `show-diff`, `rollback` (preview)                    |
