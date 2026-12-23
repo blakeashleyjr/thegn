@@ -253,6 +253,8 @@ impl LoadingTracker {
     /// the error as its sub-line. Falls back to a single failed step when the
     /// tab has no live plan (the classic `[sandbox failed]` shape).
     pub(crate) fn fail_active(&mut self, key: Key, err: &str) {
+        let display = thegn_core::terminal_text::display_text(err);
+        let err = crate::provision_recover::sanitize_detail(&display);
         let steps = match self.map.get(&key) {
             Some(cur) if !cur.is_empty() => {
                 let at = cur
@@ -266,7 +268,7 @@ impl LoadingTracker {
                         let mut s = s.clone();
                         if i == at {
                             s.state = StepState::Failed;
-                            s = s.with_detail(err);
+                            s = s.with_detail(&err);
                         }
                         s
                     })
@@ -275,7 +277,7 @@ impl LoadingTracker {
             _ => vec![
                 LoadStep::failed("sandbox")
                     .with_kind(StepKind::Resolve)
-                    .with_detail(err),
+                    .with_detail(&err),
             ],
         };
         self.set(key, steps);
@@ -630,6 +632,17 @@ mod tests {
         assert_eq!(steps[0].label, "sandbox");
         assert_eq!(steps[0].state, StepState::Failed);
         assert_eq!(steps[0].detail.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn fail_active_sanitizes_and_bounds_hostile_detail() {
+        let mut t = LoadingTracker::default();
+        let hostile = format!("run: whoami\n{}\u{202e}", "x\u{0301}".repeat(20_000));
+        t.fail_active(key(), &hostile);
+        let detail = t.get(&key()).unwrap()[0].detail.as_deref().unwrap();
+        assert!(detail.chars().count() <= 201);
+        assert!(!detail.contains('\n'));
+        assert!(!detail.contains('\u{202e}'));
     }
 
     #[test]

@@ -229,6 +229,111 @@ fn a_directory_fsync_failure_never_tears_the_ledger_and_a_retry_advances() {
     );
 }
 
+/// Regression (HUNT2-perf-core-64): every publish unlinked the (almost always
+/// absent) legacy row name and then fsynced the directory again. The strict
+/// row write already syncs the directory, so only a real unlink may add a
+/// directory fsync. Revoking an existing ledger always syncs so an interrupted
+/// revoke is made durable by its retry; a missing ledger returns without
+/// syncing.
+#[cfg(unix)]
+#[test]
+fn custody_mutations_fsync_the_directory_only_for_real_changes() {
+    use crate::fsperm::{dir_sync_count, reset_dir_sync_count};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("authorized.d");
+    let expected = row();
+    let (provider, account, instance) = (
+        expected.provider.as_str(),
+        expected.account.as_str(),
+        expected.instance.as_str(),
+    );
+    // Create the ledger directory and lock file outside the measurement.
+    record_authorized_at(&dir, &expected).unwrap();
+
+    // Republish with no legacy row: generation counter + row, nothing more.
+    reset_dir_sync_count();
+    record_authorized_at(&dir, &expected).unwrap();
+    assert_eq!(dir_sync_count(), 2, "publish without a legacy row");
+
+    // A legacy row that is really unlinked still gets its directory fsync.
+    let canonical = record_file_name(provider, account, instance);
+    let legacy = legacy_file_name(provider, account, instance);
+    std::fs::rename(dir.join(&canonical), dir.join(&legacy)).unwrap();
+    reset_dir_sync_count();
+    record_authorized_at(&dir, &expected).unwrap();
+    assert_eq!(dir_sync_count(), 3, "publish that migrates a legacy row");
+    assert!(!dir.join(&legacy).exists(), "legacy row migrated away");
+
+    // Revoking a present row syncs once; revoking it again still syncs the
+    // existing ledger.
+    reset_dir_sync_count();
+    record_revoked_at(&dir, provider, account, instance).unwrap();
+    assert_eq!(dir_sync_count(), 1, "revoke of a present row");
+    reset_dir_sync_count();
+    record_revoked_at(&dir, provider, account, instance).unwrap();
+    assert_eq!(dir_sync_count(), 1, "revoke of an absent row in a ledger");
+    // A missing ledger directory still returns without syncing anything.
+    reset_dir_sync_count();
+    record_revoked_at(&temp.path().join("missing"), provider, account, instance).unwrap();
+    assert_eq!(dir_sync_count(), 0, "revoke with no ledger directory");
+}
+
+/// Regression (HUNT2-perf-core-64 review): a retry must sync the existing
+/// ledger even when both row names are already absent, because an interrupted
+/// first revoke can unlink the row without completing its directory fsync.
+#[cfg(unix)]
+#[test]
+fn revoke_retry_syncs_after_an_unsynced_unlink() {
+    use crate::fsperm::{dir_sync_count, open_private_dir, reset_dir_sync_count};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("authorized.d");
+    let expected = row();
+    let (provider, account, instance) = (
+        expected.provider.as_str(),
+        expected.account.as_str(),
+        expected.instance.as_str(),
+    );
+    record_authorized_at(&dir, &expected).unwrap();
+    let held = open_private_dir(&dir).unwrap();
+    let canonical = record_file_name(provider, account, instance);
+    assert!(
+        held.remove_file(&canonical).unwrap(),
+        "the row is removed without a directory fsync"
+    );
+    reset_dir_sync_count();
+    record_revoked_at(&dir, provider, account, instance).unwrap();
+    assert_eq!(
+        dir_sync_count(),
+        1,
+        "the retry must sync the directory after an unsynced unlink"
+    );
+}
+
+/// Regression (HUNT2-perf-core-64 review): publishing a row without a legacy
+/// entry must fail when the filesystem reports directory sync as unsupported
+/// instead of taking the best-effort fsync path that treats it as success.
+#[cfg(unix)]
+#[test]
+fn publish_without_legacy_row_propagates_unsupported_directory_sync() {
+    use crate::fsperm::{PrivateWriteFault, with_private_write_fault};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("authorized.d");
+    let expected = row();
+    record_authorized_at(&dir, &expected).unwrap();
+
+    let failed = with_private_write_fault(PrivateWriteFault::DirSyncUnsupported, || {
+        record_authorized_at(&dir, &expected)
+    });
+    let error = failed.expect_err("unsupported directory sync must fail custody publish");
+    assert!(
+        error.chain().any(|cause| cause
+            .downcast_ref::<std::io::Error>()
+            .and_then(|error| error.raw_os_error())
+            == Some(nix::libc::EINVAL)),
+        "{error:#}"
+    );
+}
+
 // --- two-process races -------------------------------------------------------
 
 const RACE_ROLE: &str = "THEGN_TEST_MANAGED_SSH_RACE_ROLE";

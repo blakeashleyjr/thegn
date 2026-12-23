@@ -536,6 +536,20 @@ fn diagnostic_skips_banner_and_blank_lines_and_strips_control_bytes() {
 }
 
 #[test]
+fn diagnostic_strips_charset_designations_and_c1_strings_ended_by_esc_backslash() {
+    // Previously `ESC ( B` (emitted by `tput sgr0`) left a stray `B` in the
+    // text, and a C1 OSC ended by the 7-bit `ESC \\` swallowed every later line.
+    assert_eq!(
+        summary(b"\x1b[31mError:\x1b(B\x1b[m image not found\n"),
+        "Error: image not found"
+    );
+    assert_eq!(
+        summary("\u{009d}0;title\x1b\\\nError: pull denied\n".as_bytes()),
+        "Error: pull denied"
+    );
+}
+
+#[test]
 fn nonzero_display_prints_exit_integer_or_signal_not_debug_option() {
     let mut diagnostic = Diagnostic {
         exit_code: Some(23),

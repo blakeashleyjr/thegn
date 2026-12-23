@@ -3,7 +3,6 @@
 //! captured command log that the client only ever read.
 
 use super::*;
-use std::fmt::Write as _;
 use thegn_core::config::InboxKind;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpListener;
@@ -33,6 +32,8 @@ struct Script {
     caps: &'static str,
     continuation: &'static str,
     login_ok: bool,
+    /// The response-code word a rejecting server sends.
+    login_code: &'static str,
     search: &'static str,
     /// (uid, header block)
     messages: Vec<(u32, String)>,
@@ -48,6 +49,7 @@ impl Default for Script {
             caps: "AUTH=PLAIN SASL-IR",
             continuation: "+ go on\r\n",
             login_ok: true,
+            login_code: "AUTHENTICATIONFAILED",
             search: "3 5 9",
             messages: vec![
                 (
@@ -107,7 +109,11 @@ async fn serve(listener: TcpListener, script: Script) -> Vec<String> {
             .and_then(|head| head.rsplit_once('{'))
             .and_then(|(_, n)| n.parse::<usize>().ok())
         {
-            if write.write_all(script.continuation.as_bytes()).await.is_err() {
+            if write
+                .write_all(script.continuation.as_bytes())
+                .await
+                .is_err()
+            {
                 return log;
             }
             let mut literal = vec![0u8; n];
@@ -126,25 +132,31 @@ async fn serve(listener: TcpListener, script: Script) -> Vec<String> {
         let tag = words.next().unwrap_or_default().to_owned();
         let verb = words.next().unwrap_or_default().to_ascii_uppercase();
         let sub = words.next().unwrap_or_default().to_ascii_uppercase();
-        let reply = match (verb.as_str(), sub.as_str()) {
+        let reply: Vec<u8> = match (verb.as_str(), sub.as_str()) {
             ("CAPABILITY", _) => format!(
                 "* CAPABILITY IMAP4rev1 {}\r\n{tag} OK done\r\n",
                 script.caps
-            ),
+            )
+            .into_bytes(),
             ("LOGIN", _) | ("AUTHENTICATE", _) => {
                 if script.login_ok {
-                    format!("{tag} OK logged in\r\n")
+                    format!("{tag} OK logged in\r\n").into_bytes()
                 } else {
                     // A hostile server echoes the credential back.
                     format!(
-                        "{tag} NO [AUTHENTICATIONFAILED] bad password {PASSWORD} for {USER}\r\n"
+                        "{tag} NO [{}] bad password {PASSWORD} for {USER}\r\n",
+                        script.login_code
                     )
+                    .into_bytes()
                 }
             }
             ("EXAMINE", _) => format!(
                 "* 3 EXISTS\r\n* FLAGS (\\Seen)\r\n* OK [UIDVALIDITY 77] UIDs valid\r\n{tag} OK [READ-ONLY] done\r\n"
-            ),
-            ("UID", "SEARCH") => format!("* SEARCH {}\r\n{tag} OK done\r\n", script.search),
+            )
+            .into_bytes(),
+            ("UID", "SEARCH") => {
+                format!("* SEARCH {}\r\n{tag} OK done\r\n", script.search).into_bytes()
+            }
             ("UID", "FETCH") => {
                 let set: Vec<u32> = words
                     .next()
@@ -152,24 +164,36 @@ async fn serve(listener: TcpListener, script: Script) -> Vec<String> {
                     .split(',')
                     .filter_map(|n| n.parse().ok())
                     .collect();
-                let mut out = String::from("* 1 FETCH (FLAGS (\\Seen))\r\n");
+                // A partial fetch (`<0.n>`) is honoured as a real server
+                // does: at most n bytes, and the origin octet in the reply.
+                let partial = line.rsplit_once("]<0.").and_then(|(_, tail)| {
+                    tail.split_once('>')
+                        .and_then(|(n, _)| n.parse::<usize>().ok())
+                });
+                let origin = if partial.is_some() { "<0>" } else { "" };
+                let mut out = b"* 1 FETCH (FLAGS (\\Seen))\r\n".to_vec();
                 for (seq, (uid, header)) in script.messages.iter().enumerate() {
                     if !set.contains(uid) {
                         continue;
                     }
-                    let literal = if script.hostile_literal {
-                        format!("{{{}}}\r\n", proto::MAX_LITERAL + 1)
+                    let all = header.as_bytes();
+                    let header = &all[..partial.map_or(all.len(), |n| n.min(all.len()))];
+                    let announced = if script.hostile_literal {
+                        proto::MAX_LITERAL + 1
                     } else {
-                        format!("{{{}}}\r\n{header}", header.len())
+                        header.len()
                     };
-                    writeln!(
-                        out,
-                        "* {} FETCH (UID {uid} FLAGS () INTERNALDATE \"17-Jul-1996 02:44:25 +0000\" BODY[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID)] {literal})\r",
+                    let meta = format!(
+                        "* {} FETCH (UID {uid} FLAGS () INTERNALDATE \"17-Jul-1996 02:44:25 +0000\" BODY[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID)]{origin} {{{announced}}}\r\n",
                         seq + 1
-                    )
-                    .expect("writing to String cannot fail");
+                    );
+                    out.extend_from_slice(meta.as_bytes());
+                    if !script.hostile_literal {
+                        out.extend_from_slice(header);
+                    }
+                    out.extend_from_slice(b")\r\n");
                 }
-                writeln!(out, "{tag} OK done\r").expect("writing to String cannot fail");
+                out.extend_from_slice(format!("{tag} OK done\r\n").as_bytes());
                 out
             }
             ("LOGOUT", _) => {
@@ -179,9 +203,9 @@ async fn serve(listener: TcpListener, script: Script) -> Vec<String> {
                 }
                 break;
             }
-            _ => format!("{tag} BAD unknown command\r\n"),
+            _ => format!("{tag} BAD unknown command\r\n").into_bytes(),
         };
-        if write.write_all(reply.as_bytes()).await.is_err() {
+        if write.write_all(&reply).await.is_err() {
             break;
         }
     }
@@ -364,7 +388,10 @@ async fn login_accepts_literal_shaped_continuation_text() {
     let page = f.backend.fetch("", 50).await.expect("fetch");
     let log = f.server.await.expect("server");
     assert_read_only(&log);
-    assert_eq!(log[1], format!("A2 LOGIN \"{USER}\" {{10}}<literal pässwörd>"));
+    assert_eq!(
+        log[1],
+        format!("A2 LOGIN \"{USER}\" {{10}}<literal pässwörd>")
+    );
     assert_eq!(page.items.len(), 3);
 }
 
@@ -452,6 +479,33 @@ async fn auth_failure_is_auth_and_never_carries_the_password() {
 }
 
 #[tokio::test]
+async fn auth_failure_never_carries_a_credential_as_the_response_code() {
+    const DUMMY: &str = "DUMMY7PASS";
+    for caps in ["AUTH=PLAIN SASL-IR", "IDLE"] {
+        let script = Script {
+            caps,
+            login_ok: false,
+            login_code: DUMMY,
+            ..Script::default()
+        };
+        let f = fixture_with(script, true, DUMMY, "").await;
+        let err = f.backend.fetch("", 10).await.expect_err("rejected");
+        let log = f.server.await.expect("server");
+        assert_read_only(&log);
+        match &err {
+            InboxError::Auth(message) => {
+                assert!(!message.contains(DUMMY), "credential leaked: {message}");
+            }
+            other => panic!("expected Auth, got {other:?}"),
+        }
+        for rendered in [err.to_string(), format!("{err:?}")] {
+            assert!(!rendered.contains(DUMMY), "credential leaked: {rendered}");
+        }
+        assert_eq!(err.class(), super::super::InboxErrorClass::Auth);
+    }
+}
+
+#[tokio::test]
 async fn logindisabled_sends_no_credentials() {
     let script = Script {
         caps: "LOGINDISABLED AUTH=PLAIN SASL-IR",
@@ -479,6 +533,73 @@ async fn hostile_oversize_literal_is_a_parse_error() {
     }
     let log = f.server.await.expect("server");
     assert_read_only(&log);
+}
+
+/// A sender controls the Subject's length, and a mail server may accept a
+/// header far above [`proto::MAX_LITERAL`]. Such a message must not fail
+/// the poll: the header is fetched in part, and a full batch of header
+/// literals plus the reserved per-response overhead fits the reply budget.
+#[tokio::test]
+async fn oversize_message_headers_do_not_fail_the_poll() {
+    let uids: Vec<u32> = (1..=proto::MAX_UIDS as u32).collect();
+    let search: &'static str = Box::leak(
+        uids.iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .into_boxed_str(),
+    );
+    let padding = "x".repeat(proto::MAX_LITERAL + 4096);
+    let script = Script {
+        search,
+        messages: uids
+            .iter()
+            .map(|uid| {
+                (
+                    *uid,
+                    format!("From: u{uid}@x.org\r\nSubject: Big{uid} {padding}\r\n\r\n"),
+                )
+            })
+            .collect(),
+        ..Script::default()
+    };
+    let f = fixture(script, true).await;
+    let page = f.backend.fetch("", proto::MAX_UIDS).await.expect("fetch");
+    let log = f.server.await.expect("server");
+    assert_read_only(&log);
+    assert_eq!(page.items.len(), proto::MAX_UIDS);
+    let newest = &page.items[0];
+    assert_eq!(newest.id, format!("77-{}", proto::MAX_UIDS));
+    assert_eq!(newest.from, format!("u{}@x.org", proto::MAX_UIDS));
+    assert!(
+        newest
+            .title
+            .starts_with(&format!("Big{} xxx", proto::MAX_UIDS)),
+        "the head of the subject survives"
+    );
+    assert!(newest.title.len() <= proto::FETCH_HEADER_BYTES);
+}
+
+/// A real server returns a byte prefix, which can end in the middle of a
+/// UTF-8 character. The client must decode the partial header lossily.
+#[tokio::test]
+async fn partial_fetch_cutting_a_utf8_character_does_not_panic() {
+    let prefix = "From: a@x.org\r\nSubject: ";
+    let remaining = proto::FETCH_HEADER_BYTES - prefix.len();
+    let pad = if remaining.is_multiple_of(2) { "x" } else { "" };
+    let subject = format!("{pad}{}", "é".repeat(proto::FETCH_HEADER_BYTES));
+    let script = Script {
+        search: "9",
+        messages: vec![(9, format!("From: a@x.org\r\nSubject: {subject}\r\n\r\n"))],
+        ..Script::default()
+    };
+    let f = fixture(script, true).await;
+    let page = f.backend.fetch("", 10).await.expect("fetch");
+    let log = f.server.await.expect("server");
+    assert_read_only(&log);
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].from, "a@x.org");
+    assert!(page.items[0].title.starts_with(&format!("{pad}é")));
 }
 
 #[tokio::test]
@@ -542,6 +663,19 @@ fn gmail_items_link_by_message_id() {
         (item.url.as_str(), item.title.as_str()),
         ("", "(no subject)")
     );
+    // A partial fetch can end inside the Message-ID; that is not a linkable
+    // id, while a complete one above still produces the link.
+    let prefix = "Subject: ";
+    let marker = "\r\nMessage-ID: <abc";
+    let fill = proto::FETCH_HEADER_BYTES - prefix.len() - marker.len();
+    let header = format!(
+        "{prefix}{}\r\nMessage-ID: <abcdef@example.org>\r\n\r\n",
+        "x".repeat(fill)
+    );
+    assert!(header.as_bytes()[proto::FETCH_HEADER_BYTES..].starts_with(b"def@example.org"));
+    let cut = &header.as_bytes()[..proto::FETCH_HEADER_BYTES];
+    let item = backend.item(4, 14, cut, None);
+    assert!(item.url.is_empty());
 }
 
 #[test]
@@ -588,4 +722,16 @@ fn from_account_and_probe_need_host_username_and_a_password_ref() {
     assert_eq!(backend.timeout, Duration::from_secs(30));
     assert_eq!(backend.kind(), "imap");
     assert!(!backend.caps().mark_read);
+}
+
+/// HUNT2-perf-svc-23: the TLS configuration (root store, session cache) is
+/// built once per process, not once per poll.
+#[test]
+fn tls_config_is_built_once_and_shared() {
+    let first = tls_config().expect("the ring configuration builds");
+    let second = tls_config().expect("the ring configuration builds");
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "every connection must share one ClientConfig"
+    );
 }

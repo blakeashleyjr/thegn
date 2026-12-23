@@ -485,3 +485,96 @@ fn write_admission_matches_retained_definitions_only_once() {
 
     assert!(error.starts_with("git_commands[1]:"), "{error}");
 }
+#[test]
+fn leading_dash_selection_cannot_become_an_option() {
+    // A tracked file named like an option must reach the program as a path.
+    let hostile = "--output=owned";
+    let ctx = context(hostile);
+    let mut argv = config("");
+    argv.template_policy = None;
+    argv.argv = vec![
+        "git".into(),
+        "add".into(),
+        "{{.SelectedFile}}".into(),
+        "--pathspec={{.SelectedFile.Name}}".into(),
+    ];
+    assert_eq!(
+        compile(&argv, &ctx).unwrap().terminal_argv(),
+        [
+            "git",
+            "add",
+            "./--output=owned",
+            "--pathspec=--output=owned"
+        ]
+    );
+    let shell = compile(&config("git add {{.SelectedFile}}"), &ctx).unwrap();
+    assert_eq!(shell.shell_script(), "git add ./--output=owned");
+
+    // git refuses such a branch name, so a ref carrying one is refused too.
+    for name in [
+        "SelectedBranch.Name",
+        "SelectedLocalBranch.Upstream",
+        "CheckedOutBranch.Name",
+        "CheckedOutBranch.Upstream",
+    ] {
+        argv.argv = vec!["git".into(), "push".into(), format!("{{{{.{name}}}}}")];
+        assert!(compile(&argv, &ctx).is_err(), "{name}");
+        let shell = config(&format!("git push origin {{{{.{name}}}}}"));
+        assert!(compile(&shell, &ctx).is_err(), "{name}");
+        // Embedded after literal text the value cannot start an option.
+        argv.argv = vec![
+            "git".into(),
+            "log".into(),
+            format!("origin/{{{{.{name}}}}}"),
+        ];
+        assert!(compile(&argv, &ctx).is_ok(), "{name}");
+    }
+
+    // Free text keeps its bytes: `git commit -m {{subject}}` needs them.
+    argv.argv = vec![
+        "git".into(),
+        "commit".into(),
+        "-m".into(),
+        "{{.SelectedCommit.Subject}}".into(),
+    ];
+    assert_eq!(compile(&argv, &ctx).unwrap().terminal_argv()[3], hostile);
+    // Ordinary paths and branches are untouched.
+    let plain = compile(&config("git add {{.SelectedFile}}"), &context("a-b")).unwrap();
+    assert_eq!(plain.shell_script(), "git add a-b");
+}
+
+#[test]
+fn empty_object_names_and_paths_count_as_missing_selections() {
+    // The host builds the context from panel state that starts out empty (no
+    // repository, a read still in flight): `Some("")` is not a selection.
+    let mut cmd = config("");
+    cmd.template_policy = None;
+    for path in [
+        "SelectedCommit.Sha",
+        "SelectedLocalCommit.Short",
+        "SelectedBranch.Name",
+        "SelectedLocalBranch.Upstream",
+        "CheckedOutBranch.Name",
+        "CheckedOutBranch.Upstream",
+        "SelectedFile",
+        "SelectedFile.Name",
+        "WorktreePath",
+    ] {
+        cmd.argv = vec!["printf".into(), format!("{{{{.{path}}}}}")];
+        assert!(compile(&cmd, &context("")).is_err(), "argv {path}");
+        let shell = config(&format!("git push origin {{{{.{path}}}}}"));
+        assert!(compile(&shell, &context("")).is_err(), "shell {path}");
+        assert!(compile(&shell, &context("main")).is_ok(), "shell {path}");
+    }
+    // Free text may be empty, and stays one (empty) argument.
+    for path in [
+        "SelectedCommit.Subject",
+        "SelectedCommit.Author",
+        "SelectedStash.Message",
+        "Form.Answer",
+    ] {
+        cmd.argv = vec!["printf".into(), format!("{{{{.{path}}}}}")];
+        let argv = compile(&cmd, &context("")).unwrap().terminal_argv();
+        assert_eq!(argv, ["printf", ""], "{path}");
+    }
+}

@@ -920,6 +920,10 @@
         {
           "issue": "THE-3133",
           "project": "Client API & Remote Access"
+        },
+        {
+          "issue": "THE-3139",
+          "project": "Client API & Remote Access"
         }
       ],
       "summary": "Relay-capable Iroh control listener and opt-in client dialing with direct mode preserved and address lookup cleared; daemon invitation wiring remains follow-up work."
@@ -1355,6 +1359,18 @@
         }
       ],
       "summary": "Zone policy and config shipped; sidebar, palette, and detail discoverability remain."
+    },
+    {
+      "change": "add-worktree-resource-reader",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2427",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "Serve revision-consistent original bytes for one selected local resource; browser transport integration remains open."
     },
     {
       "change": "admit-set-only-pane-clipboard",
@@ -1914,6 +1930,18 @@
         }
       ],
       "summary": "Filter device session and overview list replies to the paired worktree allowlist; remote verification remains open."
+    },
+    {
+      "change": "device-me-policy-summary",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3152",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Return the bound device policy summary from /v1/me while leaving ordinary replies unchanged; remote verification remains open."
     },
     {
       "change": "device-token-peer-binding",
@@ -4486,6 +4514,19 @@
       "summary": "Unsafe reused-gate directory refusals retain the path, owner UID and octal mode in the fallback diagnostic; ARM VM cause verification remains open."
     },
     {
+      "change": "the-3137-pair-direct-qr",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3137",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Direct Iroh invitations can be printed as a terminal QR code; the shared invitation QR text uses compact JSON and fits an 80-column terminal.",
+      "delivered_at": "2026-12-21"
+    },
+    {
       "change": "the-3316-metrics-hunt-followups",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",
@@ -4534,6 +4575,18 @@
         }
       ],
       "summary": "Build a versioned host-neutral server OCI image with supervised startup and a host-selected registry publication target."
+    },
+    {
+      "change": "the-3721-server-operations",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3721",
+          "project": "Distribution & Release Readiness"
+        }
+      ],
+      "summary": "Add the isolated serve health probe, host-neutral server operating contract and runbook, and the validated Fly server recipe."
     },
     {
       "change": "the-527-s1-s1-version-warm-spares",

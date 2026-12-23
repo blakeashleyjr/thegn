@@ -198,6 +198,25 @@ impl ForwardSupervisor {
         })
     }
 
+    /// Whether no forward is running.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.instances.is_empty()
+    }
+
+    /// Every running forward on every worktree (the service's `shares` topic).
+    pub(crate) fn all_views(&self) -> Vec<ForwardView> {
+        self.instances
+            .iter()
+            .map(|i| ForwardView {
+                worktree: i.worktree.clone(),
+                container_port: i.container_port,
+                host_port: i.host_port,
+                url: i.url.clone(),
+                remapped: i.remapped,
+            })
+            .collect()
+    }
+
     /// Render-facing snapshot of legacy OCI forwards for `worktree` (panel + badge).
     pub fn views(&self, worktree: &str) -> Vec<ForwardView> {
         self.instances

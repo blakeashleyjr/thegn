@@ -133,8 +133,21 @@ impl DbSource {
                  WHERE expires_at IS NULL OR expires_at > strftime('%s', 'now') * 1000 \
                  ORDER BY session_id"
             }
+            // The `host <verb> <name>` slots resolve their argument as a
+            // `[host.<name>]` alias (`HostId::named(name)` /
+            // `Config::host_binding(name)`), while the stored ids
+            // (`host:gpu`, `anon-ssh:…`, `local`, `cloud:…`) do not encode an
+            // alias: an accepted `host:gpu` became `host:host:gpu`. Only
+            // `host:` rows are offered, with the prefix stripped in Rust so
+            // SQLite's NUL-terminated `substr` cannot turn `host:gpu\0other`
+            // into the different alias `gpu`. Configured cloud hosts resolve
+            // to `HostId::cloud` (and `host drain <alias>` can persist the
+            // alias only as `hosts.name`), so their alias remains a gap that
+            // needs config context; follow-up.
             SourceKind::Host => {
-                "SELECT host_id, COALESCE(name, '') FROM hosts ORDER BY last_used DESC"
+                "SELECT host_id, COALESCE(reach_kind, '') FROM hosts \
+                 WHERE substr(host_id, 1, 5) = 'host:' AND length(host_id) > 5 \
+                 ORDER BY last_used DESC"
             }
             // Unreachable via `new`/`at` (debug-asserted); an empty query is
             // the fail-open answer rather than a panic on a <TAB>.
@@ -230,6 +243,19 @@ fn collect_db_candidates(
                     candidates.push(Candidate::described(path, &row.value));
                 }
                 candidates
+            }
+            SourceKind::Host => {
+                let Some(alias) = row.value.strip_prefix("host:") else {
+                    continue;
+                };
+                if alias.is_empty() {
+                    continue;
+                }
+                let alias = alias.to_owned();
+                vec![Candidate::described(
+                    alias,
+                    row.description.unwrap_or_default(),
+                )]
             }
             _ => vec![row],
         };
@@ -462,25 +488,56 @@ fn profile_candidates_from_dir(
 
 // ── in-process ───────────────────────────────────────────────────────────────
 
-/// The selectable merged built-in and local theme catalog.
+/// The selectable merged built-in and local theme catalog, read under a fresh
+/// budget from the environment. A caller that already holds the request's
+/// [`Deadline`] uses [`theme_candidates_within`] instead.
 pub fn theme_candidates() -> Vec<Candidate> {
-    theme_candidates_from_dir(&crate::util::thegn_config_dir().join("themes"))
+    theme_candidates_within(&Deadline::from_env())
 }
 
-fn theme_candidates_from_dir(dir: &Path) -> Vec<Candidate> {
+/// The selectable merged built-in and local theme catalog, giving up on the
+/// local theme directory once `deadline` expires.
+pub fn theme_candidates_within(deadline: &Deadline) -> Vec<Candidate> {
+    theme_candidates_from_dir(&crate::util::thegn_config_dir().join("themes"), deadline)
+}
+
+/// The local theme files are up to `MAX_THEME_FILES` reads and TOML parses.
+/// `expired` is checked between operations: before the scan, per directory
+/// entry, before each file open, after each read before parsing, and after the
+/// file loop before collision counting. Expiry yields the built-in presets
+/// alone rather than a partial local list: which local themes are selectable
+/// depends on all of them (colliding names and ids hide each other), so a
+/// prefix of the scan could offer a theme the full scan would hide.
+fn theme_candidates_from_dir(dir: &Path, deadline: &Deadline) -> Vec<Candidate> {
+    let mut expired = || deadline.expired();
+    let mut normalize: fn(&str) -> String = crate::theme_identity::identity;
+    theme_candidates_from_dir_with(dir, &mut expired, &mut normalize)
+}
+
+fn theme_candidates_from_dir_with(
+    dir: &Path,
+    expired: &mut impl FnMut() -> bool,
+    normalize: &mut impl FnMut(&str) -> String,
+) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = crate::theme::PRESETS
         .iter()
         .map(|p| Candidate::new(*p))
         .collect();
+    if expired() {
+        return out;
+    }
     let mut identities: std::collections::HashSet<String> = crate::theme::PRESETS
         .iter()
-        .map(|name| crate::theme_identity::identity(name))
+        .map(|name| normalize(name))
         .collect();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return out;
     };
     let mut paths = BinaryHeap::with_capacity(MAX_THEME_FILES + 1);
     for entry in entries.flatten() {
+        if expired() {
+            return out;
+        }
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("toml")
             || !entry.file_type().is_ok_and(|kind| kind.is_file())
@@ -501,6 +558,9 @@ fn theme_candidates_from_dir(dir: &Path) -> Vec<Candidate> {
     paths.sort();
     let mut users = Vec::new();
     for path in paths {
+        if expired() {
+            return out;
+        }
         let Ok(mut file) = std::fs::File::open(&path) else {
             continue;
         };
@@ -524,20 +584,29 @@ fn theme_candidates_from_dir(dir: &Path) -> Vec<Candidate> {
         {
             continue;
         }
+        if expired() {
+            return out;
+        }
         let Ok(text) = std::str::from_utf8(&bytes) else {
             continue;
         };
         let Ok(theme) = crate::theme_user::UserTheme::from_toml(text) else {
             continue;
         };
-        let identity = crate::theme_identity::identity(&theme.meta.name);
+        let identity = normalize(&theme.meta.name);
         let expected = format!("{identity}.toml");
         if !identity.is_empty()
             && path.file_name().and_then(|name| name.to_str()) == Some(expected.as_str())
-            && !crate::theme_identity::is_builtin(&theme.meta.name)
+            // `identities` holds exactly the preset identities here, so this is
+            // `theme_identity::is_builtin` without re-normalising every preset
+            // name once per local theme file.
+            && !identities.contains(&identity)
         {
             users.push((identity, theme));
         }
+    }
+    if expired() {
+        return out;
     }
     let mut identity_counts = std::collections::HashMap::<String, usize>::new();
     let mut id_counts = std::collections::HashMap::<crate::theme_identity::ThemeId, usize>::new();
@@ -589,10 +658,17 @@ pub fn skill_candidates() -> Vec<Candidate> {
         .unwrap_or_default()
 }
 
-/// Candidates for a kind that needs neither the DB nor the config.
+/// Candidates for a kind that needs neither the DB nor the config, under a
+/// fresh budget from the environment.
 pub fn in_process_candidates(kind: SourceKind) -> Vec<Candidate> {
+    in_process_candidates_within(kind, &Deadline::from_env())
+}
+
+/// Candidates for a kind that needs neither the DB nor the config. Only the
+/// theme kind does I/O (the local theme directory), and it stops at `deadline`.
+pub fn in_process_candidates_within(kind: SourceKind, deadline: &Deadline) -> Vec<Candidate> {
     match kind {
-        SourceKind::Theme => theme_candidates(),
+        SourceKind::Theme => theme_candidates_within(deadline),
         SourceKind::Capability => capability_candidates(),
         SourceKind::Action => action_candidates(),
         SourceKind::Skill => skill_candidates(),
@@ -604,25 +680,29 @@ pub fn in_process_candidates(kind: SourceKind) -> Vec<Candidate> {
     }
 }
 
-/// A [`CompletionSource`] over a fixed list — the in-process kinds, and a
-/// convenient shape for tests.
+/// A [`CompletionSource`] for the in-process kinds: values produced on demand
+/// under the request's deadline, or an explicit fixed list in tests.
 pub struct StaticSource {
     kind: SourceKind,
-    values: Vec<Candidate>,
+    /// `None` for an in-process kind: its values are produced when asked for,
+    /// under the request's deadline, not when the source is constructed.
+    values: Option<Vec<Candidate>>,
 }
 
 impl StaticSource {
-    /// The in-process source for `kind`.
+    /// The in-process source for `kind`. Constructing it does no work; the
+    /// theme kind reads the local theme directory only in
+    /// [`CompletionSource::candidates`], after the deadline check.
     pub fn new(kind: SourceKind) -> Self {
-        Self {
-            kind,
-            values: in_process_candidates(kind),
-        }
+        Self { kind, values: None }
     }
 
     /// An explicit list (tests).
     pub fn with(kind: SourceKind, values: Vec<Candidate>) -> Self {
-        Self { kind, values }
+        Self {
+            kind,
+            values: Some(values),
+        }
     }
 }
 
@@ -635,7 +715,10 @@ impl CompletionSource for StaticSource {
         if deadline.expired() {
             return Vec::new();
         }
-        self.values.clone()
+        match &self.values {
+            Some(values) => values.clone(),
+            None => in_process_candidates_within(self.kind, deadline),
+        }
     }
 }
 
@@ -654,6 +737,16 @@ mod tests {
             std::time::Instant::now() - std::time::Duration::from_secs(1),
             1,
         )
+    }
+
+    /// A deadline predicate that turns true on its `at`th check (1-based), so
+    /// scan expiry is deterministic rather than timing-dependent.
+    fn expires_on_check(at: usize) -> impl FnMut() -> bool {
+        let mut checks = 0;
+        move || {
+            checks += 1;
+            checks >= at
+        }
     }
 
     #[test]
@@ -709,10 +802,25 @@ mod tests {
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO hosts (host_id, name, last_used) VALUES ('h-1', 'builder', 5)",
+                "INSERT INTO hosts (host_id, name, last_used) \
+                 VALUES ('host:build-host-1', 'build-host-1', 5)",
                 [],
             )
             .unwrap();
+            // Host rows no `host <verb>` can address: the local host, an inline
+            // `[env.*.ssh]` target and a cloud template have no config alias.
+            for id in [
+                "local",
+                "anon-ssh:me@build-host-2:22",
+                "cloud:sprites/base",
+                "host:",
+            ] {
+                conn.execute(
+                    "INSERT INTO hosts (host_id, name, last_used) VALUES (?1, 'x', 9)",
+                    [id],
+                )
+                .unwrap();
+            }
             conn.execute(
                 "INSERT INTO session_leases (session_id, daemon_id, kind, created_at, expires_at) \
                  VALUES ('live-1', 'd', 'relay', 1, NULL)",
@@ -823,10 +931,55 @@ mod tests {
         let (_d, path) = seeded();
         assert!(
             DbSource::at(SourceKind::Host, &path)
-                .candidates("bui", &budget())
+                .candidates("ssh", &budget())
                 .is_empty()
         );
-        assert_eq!(values(SourceKind::Host, &path, "h-"), ["h-1"]);
+        assert_eq!(values(SourceKind::Host, &path, "build-"), ["build-host-1"]);
+    }
+
+    #[test]
+    fn hosts_complete_the_alias_the_host_verbs_take_not_the_stored_id() {
+        // Regression: the source offered `hosts.host_id` verbatim. Every
+        // `host <verb> <name>` slot resolves its argument as a `[host.<name>]`
+        // alias (`HostId::named(name)` / `Config::host_binding(name)`), so an
+        // accepted `host:build-host-1` became `host:host:build-host-1` and the
+        // verb failed. The stored id does not encode an alias: `local`,
+        // `anon-ssh:…` and `cloud:…` rows have none, and a configured cloud
+        // host resolves to `HostId::cloud`, so its alias is a remaining gap
+        // needing config context.
+        let (_d, path) = seeded();
+        let hosts = values(SourceKind::Host, &path, "");
+        assert_eq!(hosts, ["build-host-1"]);
+        for alias in &hosts {
+            let reconstructed = crate::host::HostId::named(alias);
+            assert_eq!(
+                reconstructed.as_str(),
+                "host:build-host-1",
+                "{alias} must reconstruct the seeded host id"
+            );
+            let parsed = crate::host::HostId::parse(reconstructed.as_str());
+            assert_eq!(parsed, Some(reconstructed));
+        }
+        // The stored id spelling completes nothing.
+        assert!(values(SourceKind::Host, &path, "host:").is_empty());
+        assert!(values(SourceKind::Host, &path, "anon-").is_empty());
+    }
+
+    #[test]
+    fn host_ids_with_embedded_nul_do_not_alias_another_host() {
+        let (_d, path) = seeded();
+        {
+            let db = Db::open_at(&path).expect("open");
+            let conn = db.conn();
+            let poisoned = "host:gpu\0other";
+            conn.execute(
+                "INSERT INTO hosts (host_id, name, last_used) VALUES (?1, 'x', 100)",
+                [poisoned],
+            )
+            .unwrap();
+        }
+        assert!(values(SourceKind::Host, &path, "gpu").is_empty());
+        assert_eq!(values(SourceKind::Host, &path, ""), ["build-host-1"]);
     }
 
     #[test]
@@ -850,9 +1003,9 @@ mod tests {
         let (_d, path) = seeded();
         assert_eq!(values(SourceKind::Session, &path, ""), ["live-1"]);
         let hosts = values(SourceKind::Host, &path, "");
-        assert_eq!(hosts, ["h-1"]);
+        assert_eq!(hosts, ["build-host-1"]);
         let described = DbSource::at(SourceKind::Host, &path).candidates("", &budget());
-        assert_eq!(described[0].description.as_deref(), Some("builder"));
+        assert_eq!(described[0].description.as_deref(), Some("ssh"));
     }
 
     #[test]
@@ -939,7 +1092,7 @@ mod tests {
             .unwrap();
         }
 
-        let candidates = theme_candidates_from_dir(dir.path());
+        let candidates = theme_candidates_from_dir(dir.path(), &budget());
         let users = candidates
             .into_iter()
             .map(|candidate| candidate.value)
@@ -949,6 +1102,193 @@ mod tests {
         assert_eq!(users.first().map(String::as_str), Some("user-000"));
         assert_eq!(users.last().map(String::as_str), Some("user-255"));
         assert!(!users.iter().any(|name| name == "user-256"));
+    }
+
+    fn write_user_theme(dir: &Path, name: &str) {
+        let theme = crate::theme_user::UserTheme::from_palette(name, &Config::default().palette());
+        std::fs::write(dir.join(format!("{name}.toml")), theme.to_toml().unwrap()).unwrap();
+    }
+
+    fn scan_theme_dir_with_expiry(
+        dir: &Path,
+        mut expired: impl FnMut() -> bool,
+    ) -> Vec<Candidate> {
+        let mut normalize: fn(&str) -> String = crate::theme_identity::identity;
+        theme_candidates_from_dir_with(dir, &mut expired, &mut normalize)
+    }
+
+    #[test]
+    fn theme_completion_skips_the_local_directory_once_the_deadline_expired() {
+        // Regression: the local theme scan (up to `MAX_THEME_FILES` reads and
+        // TOML parses) ignored the request budget entirely.
+        let dir = tempfile::tempdir().unwrap();
+        write_user_theme(dir.path(), "user-late");
+        let names = |deadline: &Deadline| {
+            theme_candidates_from_dir(dir.path(), deadline)
+                .into_iter()
+                .map(|candidate| candidate.value)
+                .collect::<Vec<_>>()
+        };
+        assert!(names(&budget()).iter().any(|name| name == "user-late"));
+        // Out of budget: the presets alone, in their own order, nothing local.
+        assert_eq!(names(&expired()), crate::theme::PRESETS);
+    }
+
+    #[test]
+    fn theme_scan_expiring_after_the_final_files_read_yields_presets_only() {
+        // Expiring after the final read but before parsing must discard the
+        // local theme rather than parse it and return it alongside presets.
+        let dir = tempfile::tempdir().unwrap();
+        write_user_theme(dir.path(), "user-late");
+        let names: Vec<_> = scan_theme_dir_with_expiry(dir.path(), expires_on_check(4))
+            .into_iter()
+            .map(|candidate| candidate.value)
+            .collect();
+        assert_eq!(names, crate::theme::PRESETS);
+    }
+
+    #[test]
+    fn theme_scan_expiring_after_collecting_a_local_candidate_yields_presets_only() {
+        // By the fifth check the local theme has been parsed and collected;
+        // expiry before collision counting still returns presets alone.
+        let dir = tempfile::tempdir().unwrap();
+        write_user_theme(dir.path(), "user-late");
+        let names: Vec<_> = scan_theme_dir_with_expiry(dir.path(), expires_on_check(5))
+            .into_iter()
+            .map(|candidate| candidate.value)
+            .collect();
+        assert_eq!(names, crate::theme::PRESETS);
+    }
+
+    #[test]
+    fn theme_scan_checks_the_deadline_after_each_read_and_after_the_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        write_user_theme(dir.path(), "user-late");
+        let checks = std::cell::Cell::new(0);
+        let visited = scan_theme_dir_with_expiry(dir.path(), || {
+            checks.set(checks.get() + 1);
+            false
+        });
+        assert!(
+            visited
+                .iter()
+                .any(|candidate| candidate.value == "user-late")
+        );
+        // Initial + one entry + open + post-read + post-loop.
+        assert_eq!(checks.get(), 5);
+    }
+
+    #[test]
+    fn theme_scan_normalizes_presets_once_not_per_local_theme() {
+        // Regression: the per-file `is_builtin` check re-normalized every
+        // preset name for each local theme file. Only one normalization per
+        // preset plus one per local file should happen.
+        let dir = tempfile::tempdir().unwrap();
+        write_user_theme(dir.path(), "user-one");
+        write_user_theme(dir.path(), "user-two");
+        let mut normalize_calls = 0usize;
+        let mut expired = || false;
+        let candidates = theme_candidates_from_dir_with(
+            dir.path(),
+            &mut expired,
+            &mut |name: &str| {
+                normalize_calls += 1;
+                crate::theme_identity::identity(name)
+            },
+        );
+        assert!(
+            candidates
+                .iter()
+                .any(|candidate| candidate.value == "user-one")
+        );
+        assert!(
+            candidates
+                .iter()
+                .any(|candidate| candidate.value == "user-two")
+        );
+        assert_eq!(
+            normalize_calls,
+            crate::theme::PRESETS.len() + 2,
+            "preset identities must be normalized once, plus one per local file"
+        );
+    }
+
+    #[test]
+    fn static_theme_source_reads_the_theme_directory_lazily() {
+        // Regression: `StaticSource::new(Theme)` read and parsed every local
+        // theme at construction, before `candidates` could check the deadline.
+        // A theme written after construction is only visible if the read
+        // happens in `candidates`.
+        let dir = tempfile::tempdir().unwrap();
+        let themes = dir.path().join("themes");
+        std::fs::create_dir(&themes).unwrap();
+        let _g = crate::testenv::EnvGuard::set(&[(
+            crate::util::THEGN_CONFIG_DIR_ENV,
+            dir.path().to_str().unwrap(),
+        )]);
+        let source = StaticSource::new(SourceKind::Theme);
+        write_user_theme(&themes, "user-lazy");
+        assert!(source.candidates("", &expired()).is_empty());
+        assert!(
+            source
+                .candidates("", &budget())
+                .iter()
+                .any(|candidate| candidate.value == "user-lazy")
+        );
+    }
+
+    #[test]
+    fn theme_completion_never_offers_a_local_file_claiming_a_preset_identity() {
+        // Pins the built-in check now done against the preset identity set.
+        let dir = tempfile::tempdir().unwrap();
+        let preset = crate::theme::PRESETS[0];
+        write_user_theme(dir.path(), preset);
+        write_user_theme(dir.path(), "user-own");
+        let candidates = theme_candidates_from_dir(dir.path(), &budget());
+        assert_eq!(
+            candidates.iter().filter(|c| c.value == preset).count(),
+            1,
+            "the preset is offered once, by the built-in list"
+        );
+        assert!(candidates.iter().any(|c| c.value == "user-own"));
+        assert_eq!(
+            candidates.len(),
+            crate::theme::PRESETS.len() + 1,
+            "{candidates:?}"
+        );
+    }
+
+    #[test]
+    fn theme_completion_filters_preset_claimant_before_id_collision_counting() {
+        // A local file whose normalized name claims a preset identity is
+        // filtered before persisted-ID counts. Otherwise it would collide with
+        // a legitimate local theme sharing that ID and hide both.
+        let dir = tempfile::tempdir().unwrap();
+        let preset = crate::theme::PRESETS[0];
+        let cfg = Config::default();
+        let claimant_name = preset.to_uppercase();
+        assert_ne!(claimant_name, preset);
+        assert_eq!(crate::theme_identity::identity(&claimant_name), preset);
+        let mut claimant =
+            crate::theme_user::UserTheme::from_palette(claimant_name, &cfg.palette());
+        let legitimate = crate::theme_user::UserTheme::from_palette("user-local", &cfg.palette());
+        claimant.meta.id = legitimate.meta.id.clone();
+        std::fs::write(
+            dir.path().join(format!("{preset}.toml")),
+            claimant.to_toml().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("user-local.toml"),
+            legitimate.to_toml().unwrap(),
+        )
+        .unwrap();
+
+        let candidates = theme_candidates_from_dir(dir.path(), &budget());
+        let names: Vec<&str> = candidates.iter().map(|c| c.value.as_str()).collect();
+        assert!(names.contains(&"user-local"), "{names:?}");
+        assert_eq!(names.iter().filter(|name| **name == preset).count(), 1);
+        assert_eq!(names.len(), crate::theme::PRESETS.len() + 1, "{names:?}");
     }
 
     #[test]
@@ -971,7 +1311,7 @@ mod tests {
         )
         .unwrap();
 
-        let candidates = theme_candidates_from_dir(dir.path());
+        let candidates = theme_candidates_from_dir(dir.path(), &budget());
         assert!(!candidates.iter().any(|candidate| {
             candidate.value == "First Theme" || candidate.value == "Second Theme"
         }));

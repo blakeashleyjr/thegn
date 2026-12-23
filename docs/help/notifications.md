@@ -92,11 +92,15 @@ Delivery is best-effort and off-loop: queue overflow, provider rate limits, and
 bounded retry failures are dropped or dead-lettered without affecting the
 durable inbox row. Each sink has its own bounded queue and worker, so a slow or
 rate-limited sink never delays another. A sink whose `env:`/`file:` secret
-cannot be resolved is logged by name (never by URL) and its messages count as
-dead letters. Notification text can include branch names, issue titles,
+(including an ntfy `token`) cannot be resolved is logged by name (never by URL)
+and its messages count as dead letters; an empty ntfy token remains a public
+topic for ordinary notifications only. Notification text can include branch names, issue titles,
 and log fragments, so route chat sinks with care. Generic webhook text escapes
 CommonMark HTML and entity syntax, and Discord text escapes masked-link syntax
-such as `[label](url)`. `thegn doctor` performs an
+such as `[label](url)`. Rendered webhook, Discord, and Slack text drops bidi
+formatting controls (such as U+202E) and treats a CRLF line ending as one line
+break; ntfy publishes the raw notification body and does not yet apply this
+sanitization. `thegn doctor` performs an
 offline configuration/request-shape probe and never posts a test message.
 
 ## The notifications overlay
@@ -149,7 +153,7 @@ The available keys are:
 - `chime_file` — the legacy absolute or `~`-expanded file for `mode = "chime"`.
 - `command` — the legacy user-configured shell command for `mode = "command"`.
 - `per_priority` — legacy command-mode overrides keyed by `info`, `notice`, or
-  `alert`.
+  `alert`. Any other key fails config validation.
 - `per_kind` — a map from the single notification catalog's snake_case names
   to sound references. Names must exactly match the catalog; padded or unknown
   names fail config validation.
