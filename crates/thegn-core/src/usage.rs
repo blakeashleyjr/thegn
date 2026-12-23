@@ -65,6 +65,9 @@ pub struct UsageWindow {
     /// sends `window_minutes`; Claude only implies it through the label). Lets
     /// the detail view print "5h window" rather than inferring from a label.
     pub window_minutes: Option<u32>,
+    /// Provider-declared scope. `General` also covers older windows classified
+    /// from their labels by the constructors.
+    pub scope: UsageWindowScope,
 }
 
 /// Whether a provider window applies to every model or only a named model.
@@ -75,17 +78,21 @@ pub enum UsageWindowScope {
 }
 
 impl UsageWindow {
-    /// Classify a provider window from its display label. Labels such as
-    /// `"weekly Fable"` and `"7d opus"` carry a model qualifier; bare window
-    /// labels apply to the account generally.
-    pub fn scope(&self) -> UsageWindowScope {
-        if self.label.split_once(' ').is_some_and(|(head, tail)| {
+    fn inferred_scope(label: &str) -> UsageWindowScope {
+        if label.split_once(' ').is_some_and(|(head, tail)| {
             matches!(head, "session" | "weekly" | "5h" | "7d") && !tail.trim().is_empty()
         }) {
             UsageWindowScope::ModelScoped
         } else {
             UsageWindowScope::General
         }
+    }
+
+    /// Classify a provider window from its display label. Labels such as
+    /// `"weekly Fable"` and `"7d opus"` carry a model qualifier; bare window
+    /// labels apply to the account generally.
+    pub fn scope(&self) -> UsageWindowScope {
+        self.scope
     }
 
     /// Build a window, clamping `used_percent` to `0..=100` and normalizing a
@@ -96,7 +103,14 @@ impl UsageWindow {
             used_percent: used_percent.clamp(0.0, 100.0),
             resets_at: resets_at.map(epoch_secs),
             window_minutes: None,
+            scope: Self::inferred_scope(label),
         }
+    }
+
+    /// Set the provider-declared scope while retaining the display label.
+    pub fn with_scope(mut self, scope: UsageWindowScope) -> Self {
+        self.scope = scope;
+        self
     }
 
     /// [`UsageWindow::new`] plus the provider-stated window length. A zero or
@@ -559,9 +573,11 @@ pub fn used_frac(used_percent: f32) -> f32 {
     (used_percent / 100.0).clamp(0.0, 1.0)
 }
 
-/// The single most-consumed window across every tracked account — what the
-/// statusbar badge shows. Returns the account's row index alongside the window
-/// so the caller can label it. `None` when nothing has readable windows.
+/// The single most-consumed window across every tracked account, used by the
+/// usage panel summary. The statusbar's default selection is narrower: it uses
+/// a general window from one selected Claude account. Returns the account's row
+/// index alongside the window so the caller can label it. `None` when nothing
+/// has readable windows.
 ///
 /// Ties keep the earlier account, so the badge doesn't flip between two equally
 /// loaded accounts on successive polls.
@@ -1353,7 +1369,12 @@ pub fn parse_claude_usage(bytes: &[u8], plan: Option<String>) -> Option<AccountU
                 l.percent? as f32,
                 epoch_of(l.resets_at.as_ref()),
                 l.window_minutes(),
-            ))
+            )
+            .with_scope(if l.scope.is_some() {
+                UsageWindowScope::ModelScoped
+            } else {
+                UsageWindowScope::General
+            }))
         })
         .collect();
     if windows.is_empty() {

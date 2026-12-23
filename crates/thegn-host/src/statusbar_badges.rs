@@ -266,31 +266,47 @@ pub(crate) fn push_usage_badge(model: &FrameModel, items: &mut Vec<(BarItemId, V
         .iter()
         .filter(|account| !thegn_core::usage::account_hidden(&cfg.hidden, account))
         .collect();
-    let accounts: Vec<_> = if cfg.statusbar_account.is_empty() && cfg.statusbar_window == "worst" {
+    let account_for_home = |name: &str| {
+        cfg.accounts
+            .iter()
+            .find(|configured| configured.provider == "claude" && configured.name == name)
+            .and_then(|configured| {
+                let configured_home = thegn_core::util::expand_tilde(&configured.dir);
+                visible.iter().copied().find(|account| {
+                    account.provider == "claude"
+                        && account.home.as_deref().is_some_and(|home| {
+                            lexical_usage_home(home)
+                                == lexical_usage_home(std::path::Path::new(&configured_home))
+                        })
+                })
+            })
+    };
+    let profile = thegn_core::profile::name();
+    let account = if !cfg.statusbar_account.is_empty() {
+        let requested = cfg.statusbar_account.as_str();
+        account_for_home(requested).or_else(|| stable_alias_match(&visible, requested, None))
+    } else if cfg.statusbar_window == "worst" {
+        None
+    } else {
+        account_for_home(&profile).or_else(|| {
+            stable_alias_match(&visible, &profile, Some("claude"))
+        })
+    };
+    let accounts: Vec<_> = if cfg.statusbar_account.is_empty()
+        && cfg.statusbar_window == "worst"
+    {
         visible.clone()
+    } else if let Some(account) = account {
+        vec![account]
     } else if cfg.statusbar_account.is_empty() {
         let claude: Vec<_> = visible
             .iter()
             .copied()
             .filter(|account| account.provider == "claude")
             .collect();
-        let profile = thegn_core::profile::name();
-        claude
-            .iter()
-            .find(|account| account.account_label == profile || account.key == profile)
-            .copied()
-            .or_else(|| claude.first().copied())
-            .into_iter()
-            .collect()
+        claude.first().copied().into_iter().collect()
     } else {
-        visible
-            .iter()
-            .copied()
-            .filter(|account| {
-                account.account_label == cfg.statusbar_account
-                    || account.key == cfg.statusbar_account
-            })
-            .collect()
+        Vec::new()
     };
     let Some((account, w)) = accounts
         .iter()
@@ -328,11 +344,14 @@ pub(crate) fn push_usage_badge(model: &FrameModel, items: &mut Vec<(BarItemId, V
         )
     };
     let now = thegn_core::util::now();
-    let age = account
-        .fetched_at
-        .map(|at| format!(" as of {} ago", thegn_core::usage::fmt_age_ago(at, now)))
-        .filter(|_| stale)
-        .unwrap_or_default();
+    let age = if stale {
+        account
+            .fetched_at
+            .map(|at| format!(" as of {} ago", thegn_core::usage::fmt_age_ago(at, now)))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let provider_label = account.provider.as_str();
     let segs = vec![Seg::chip(
         tone,
@@ -344,6 +363,40 @@ pub(crate) fn push_usage_badge(model: &FrameModel, items: &mut Vec<(BarItemId, V
         ),
     )];
     items.push((BarItemId::Badge(BarBadge::Usage), segs));
+}
+
+fn lexical_usage_home(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut normalized = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn stable_alias_match<'a>(
+    visible: &[&'a thegn_core::usage::AccountUsage],
+    requested: &str,
+    provider: Option<&str>,
+) -> Option<&'a thegn_core::usage::AccountUsage> {
+    visible
+        .iter()
+        .copied()
+        .filter(|account| {
+            provider.is_none_or(|provider| account.provider == provider)
+                && (account.account_label == requested || account.key == requested)
+        })
+        .min_by(|left, right| {
+            left.key
+                .cmp(&right.key)
+                .then_with(|| left.home.cmp(&right.home))
+        })
 }
 
 #[cfg(test)]
@@ -766,6 +819,7 @@ mod tests {
         let mut model = usage_model(&[("work", 13.0), ("test", 99.0)]);
         model.usage[1].account_label = "Work".into();
         model.usage_cfg.hidden = vec!["Work ".into()];
+        model.usage_cfg.statusbar_window = "worst".into();
         let (text, _) = usage_chip(&model).expect("visible account remains");
         assert!(text.contains("13%"), "{text}");
         assert!(!text.contains("99%"), "{text}");
@@ -774,6 +828,7 @@ mod tests {
         let mut model = usage_model(&[("work", 13.0), ("test", 99.0)]);
         model.usage[1] = model.usage[1].clone().with_home("/accounts/test/.claude");
         model.usage_cfg.hidden = vec!["/accounts/test/.claude/".into()];
+        model.usage_cfg.statusbar_window = "worst".into();
         let (text, _) = usage_chip(&model).expect("visible account remains");
         assert!(text.contains("13%"), "{text}");
         assert!(!text.contains("99%"), "{text}");
@@ -794,6 +849,7 @@ mod tests {
         let mut model = usage_model(&[("visible", 13.0), ("hidden", 99.0)]);
         model.usage[1] = model.usage[1].clone().with_home(home);
         model.usage_cfg.hidden = vec![target.join("work/.claude").to_string_lossy().into_owned()];
+        model.usage_cfg.statusbar_window = "worst".into();
         let (text, _) = usage_chip(&model).expect("visible account remains");
         assert!(text.contains("13%"), "{text}");
         assert!(!text.contains("99%"), "{text}");
@@ -826,20 +882,93 @@ mod tests {
 
     #[test]
     fn usage_badge_defaults_to_general_window_and_running_profile_account() {
-        use thegn_core::usage::UsageWindow;
+        use thegn_core::usage::{AccountUsage, UsageWindow};
         let mut model = usage_model(&[("other", 22.0), ("main", 40.0)]);
-        model.usage[1].account_label = thegn_core::profile::name();
-        model.usage[1].windows = vec![
-            UsageWindow::new("weekly", 40.0, None),
-            UsageWindow::new("weekly Fable", 100.0, None),
-        ];
+        let parsed = thegn_core::usage::parse_claude_usage(
+            br#"{"limits":[
+              {"kind":"weekly_all","group":"weekly","percent":40,"scope":null},
+              {"kind":"weekly_scoped","group":"weekly","percent":100,"scope":{"model":{"id":"model-id"}}}
+            ]}"#,
+            None,
+        )
+        .expect("provider limits parsed");
+        assert_eq!(parsed.windows[0].scope(), thegn_core::usage::UsageWindowScope::General);
+        assert_eq!(parsed.windows[1].scope(), thegn_core::usage::UsageWindowScope::ModelScoped);
+        model.usage[1] = AccountUsage {
+            account_label: thegn_core::profile::name(),
+            ..parsed
+        };
         model.usage[0].windows = vec![UsageWindow::new("weekly", 22.0, None)];
+        let view = thegn_core::usage_wire::to_view(&thegn_core::usage_wire::UsageSnapshot {
+            accounts: model.usage.clone(),
+            ..Default::default()
+        });
+        model.usage = thegn_core::usage_wire::from_view(&view).accounts;
+        assert_eq!(model.usage[1].windows.len(), 2); // overlay retains both provider windows
         let (text, _) = usage_chip(&model).expect("general Claude usage is available");
         assert_eq!(text.trim(), "claude 40% · weekly");
 
+        model.usage_cfg.statusbar_window = "worst".into();
+        let (text, _) = usage_chip(&model).expect("worst mode selects scoped usage");
+        assert_eq!(text.trim(), "claude 100% · weekly");
+        model.usage_cfg.statusbar_window = "general".into();
         model.usage_cfg.statusbar_account = "other".into();
         let (text, _) = usage_chip(&model).expect("pinned Claude usage is available");
         assert_eq!(text.trim(), "claude 22% · weekly");
+    }
+
+    #[test]
+    fn usage_badge_resolves_profile_and_configured_name_by_home_after_identity_labels() {
+        use thegn_core::usage::{AccountUsage, ClaudeIdentity, UsageWindow};
+        let profile = thegn_core::profile::name();
+        let mut model = usage_model(&[("other", 90.0), ("active", 40.0)]);
+        model.usage[0] = AccountUsage::ok(
+            "claude",
+            "other",
+            None,
+            vec![UsageWindow::new("weekly", 90.0, None)],
+        )
+        .with_home("/accounts/other/.claude")
+        .with_identity(&ClaudeIdentity {
+            account_uuid: Some("other-id".into()),
+            email: Some("other@example.test".into()),
+            ..Default::default()
+        });
+        model.usage[1] = AccountUsage::ok(
+            "claude",
+            "active",
+            None,
+            vec![UsageWindow::new("weekly", 40.0, None)],
+        )
+        .with_home("/accounts/work/.claude")
+        .with_identity(&ClaudeIdentity {
+            account_uuid: Some("work-id".into()),
+            email: Some("work@example.test".into()),
+            ..Default::default()
+        });
+        model.usage_cfg.accounts = vec![thegn_core::usage::UsageAccount {
+            name: profile,
+            provider: "claude".into(),
+            dir: "/accounts/work/.claude".into(),
+            ..Default::default()
+        }];
+        let (text, _) = usage_chip(&model).expect("profile home has a usage window");
+        assert_eq!(text.trim(), "claude 40% · weekly");
+
+        model.usage_cfg.statusbar_account = "work".into();
+        model.usage_cfg.accounts[0].name = "work".into();
+        model.usage_cfg.accounts[0].label = "Work (Acme)".into();
+        let (text, _) = usage_chip(&model).expect("configured account name resolves by home");
+        assert_eq!(text.trim(), "claude 40% · weekly");
+
+        model.usage_cfg.accounts.clear();
+        model.usage_cfg.statusbar_account = "duplicate".into();
+        model.usage[0].account_label = "duplicate".into();
+        model.usage[0].key = "claude:z".into();
+        model.usage[1].account_label = "duplicate".into();
+        model.usage[1].key = "claude:a".into();
+        let (text, _) = usage_chip(&model).expect("duplicate label resolves deterministically");
+        assert_eq!(text.trim(), "claude 40% · weekly");
     }
 
     #[test]
