@@ -48,7 +48,9 @@ The server image and its per-host recipes share one contract:
   `thegn-admin` (also in `$THEGN_ADMIN_WRAPPER`), for example
   `thegn-admin session list` or `thegn-admin doctor`. It runs `thegn` as uid
   1000 with the server's `HOME`, `XDG_STATE_HOME` and `XDG_RUNTIME_DIR`, so it
-  reaches the serve daemon rather than starting a second one as root.
+  reaches the serve daemon rather than starting a second one as root. A root
+  shell can use the wrapper through `su-exec`; when already running as uid
+  1000, the wrapper runs `thegn` directly.
 - Server configuration sets `[daemon] idle_exit_secs = 0`. `thegn serve` never
   idle-exits even at the default, and pinning zero keeps that intent explicit
   for any daemon on a server host.

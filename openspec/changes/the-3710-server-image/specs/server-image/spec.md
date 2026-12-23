@@ -70,6 +70,8 @@ status when `thegn serve` exits unsuccessfully.
 
 - **WHEN** an operator runs `thegn-admin session list` in a root shell
 - **THEN** it reaches the running serve daemon and does not start another
+- **AND** the image smoke confirms this by checking that the command succeeds
+  and only one `thegn` serve or daemon process is running
 
 ### Requirement: Host-selected publication target
 

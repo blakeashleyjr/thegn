@@ -65,10 +65,11 @@ podman exec "$container" /bin/sh -c '
   for status in /proc/[0-9]*/status; do
     pid="${status#/proc/}"
     pid="${pid%/status}"
+    name="$(awk "/^Name:/{print \$2}" "$status")"
+    [ "$name" = thegn ] || continue
     command="$(tr "\\000" " " <"/proc/$pid/cmdline" 2>/dev/null || true)"
     case "$command" in
       *"thegn serve"*"--bind 127.0.0.1:0"*)
-        [ "$(awk "/^Name:/{print \$2}" "$status")" = thegn ]
         uid="$(awk "/^Uid:/{print \$2}" "$status")"
         [ "$uid" = 1000 ]
         environment="$(tr "\\000" "\\n" <"/proc/$pid/environ")"
@@ -103,10 +104,17 @@ if podman exec "$container" thegn-admin info 2>&1 | grep -q 'no daemon?'; then
   exit 1
 fi
 count="$(podman exec "$container" /bin/sh -c '
-  for command in /proc/[0-9]*/cmdline; do
-    tr "\\000" " " <"$command" 2>/dev/null || true
-    echo
-  done | grep -c -E "/thegn (serve|daemon)( |$)" || true
+  count=0
+  for status in /proc/[0-9]*/status; do
+    [ "$(awk "/^Name:/{print \$2}" "$status")" = thegn ] || continue
+    pid="${status#/proc/}"
+    pid="${pid%/status}"
+    command="$(tr "\\000" " " <"/proc/$pid/cmdline" 2>/dev/null || true)"
+    case "$command" in
+      *"thegn serve "*|*"thegn daemon "*) count=$((count + 1)) ;;
+    esac
+  done
+  echo "$count"
 ')"
 [ "$count" = 1 ] || {
   echo "admin command started another thegn daemon" >&2; exit 1; }
@@ -127,10 +135,24 @@ wait_ready "$container" "server image did not restart over a leftover control so
 podman exec "$container" thegn-admin session list --json >/dev/null || {
   echo "thegn-admin session list did not reach the serve daemon" >&2; exit 1; }
 
+# A second boot over the same /data must not overlap the first daemon.
+podman stop --time 10 "$container" >/dev/null
+status="$(podman wait "$container")"
+[ "$status" = 0 ] || {
+  echo "server image returned $status after SIGTERM, expected 0" >&2
+  exit 1
+}
+
 podman run --detach --name "$second_container" \
   --userns=keep-id:uid=1000,gid=1000 \
   --mount "type=bind,src=$data,dst=/data" "$image" --bind 127.0.0.1:0 >/dev/null
 wait_ready "$second_container" "server image did not start over existing /data"
+podman stop --time 10 "$second_container" >/dev/null
+status="$(podman wait "$second_container")"
+[ "$status" = 0 ] || {
+  echo "second server image returned $status after SIGTERM, expected 0" >&2
+  exit 1
+}
 
 # A bad serve option reaches the supervised server command and must retain its
 # non-zero CLI exit status through tini and the entrypoint.
