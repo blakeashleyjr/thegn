@@ -267,11 +267,14 @@
         # This is the cross-platform regression gate.
         # wasm32 is for `just check-wasm`: the crates shared with the graphical
         # client (thegn-proto, …) must typecheck for a browser.
+        # aarch64-linux-android is for `just check-android`: a check only, so
+        # no NDK is needed (the checked crates are C-free).
         targets = [
           "aarch64-apple-darwin"
           "x86_64-pc-windows-gnu"
           "x86_64-pc-windows-msvc"
           "wasm32-unknown-unknown"
+          "aarch64-linux-android"
         ];
       };
       # Trimmed Linux-only toolchain for the `sprite-full` devShell. Same stable
@@ -299,8 +302,9 @@
       spriteRustToolchain = pkgs.rust-bin.stable.latest.minimal.override {
         extensions = ["clippy" "rustfmt" "llvm-tools-preview"];
       };
-      # Android targets for the dedicated mobile devShell. Keep this separate
-      # so the Android rust-std sets do not enlarge the default or CI shells.
+      # Android targets for the dedicated mobile devShell. Only the aarch64
+      # rust-std is also in the default shell (for `just check-android`);
+      # x86_64-android and the SDK/NDK stay here in `mobile`.
       mobileRustToolchain = pkgs.rust-bin.stable.latest.minimal.override {
         targets = [
           "aarch64-linux-android"

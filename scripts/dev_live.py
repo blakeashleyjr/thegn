@@ -234,6 +234,7 @@ def dev_env(env: dict, paths: dict, level: str, size_mb: int, files: int) -> dic
         result.pop(name, None)
     result.update(
         XDG_STATE_HOME=str(paths["state"]),
+        THEGN_STATE_DIR=str(paths["state"]),
         THEGN_DIR=str(paths["thegn_dir"]),
         THEGN_CONFIG_DIR=str(paths["config"]),
         THEGN_NO_MIGRATE="1",

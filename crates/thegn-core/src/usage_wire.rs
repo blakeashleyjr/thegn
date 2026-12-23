@@ -18,12 +18,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::proxy::stats::{Agg, NamedAgg, Rollup};
-use crate::usage::{AccountUsage, TokenTotals, UsageReason, UsageState, UsageWindow};
+use crate::usage::{
+    AccountUsage, TokenTotals, UsageReason, UsageState, UsageWindow, UsageWindowScope,
+};
 use crate::usage_tokens::{TokenRollup, TranscriptTokens};
 use crate::view::{
     ProxyAggView, ProxyNamedAggView, ProxySpendView, TranscriptTokensView, UsageAccountView,
     UsageReasonView, UsageSamplePoint, UsageStateView, UsageTokenTotalsView, UsageTokensView, UsageView,
-    UsageWindowView,
+    UsageWindowScopeView, UsageWindowView,
 };
 
 /// Recent samples per window, oldest first, keyed `<account key>#<label>`.
@@ -47,6 +49,10 @@ fn window(w: &UsageWindow) -> UsageWindowView {
         used_percent: w.used_percent,
         resets_at: w.resets_at,
         window_minutes: w.window_minutes,
+        scope: Some(match w.scope {
+            UsageWindowScope::General => UsageWindowScopeView::General,
+            UsageWindowScope::ModelScoped => UsageWindowScopeView::ModelScoped,
+        }),
     }
 }
 
@@ -204,12 +210,19 @@ pub fn to_view(snapshot: &UsageSnapshot) -> UsageView {
 }
 
 fn window_back(w: &UsageWindowView) -> UsageWindow {
-    UsageWindow {
-        label: w.label.clone(),
-        used_percent: w.used_percent,
-        resets_at: w.resets_at,
-        window_minutes: w.window_minutes,
+    let mut window = UsageWindow::with_len(
+        &w.label,
+        w.used_percent,
+        w.resets_at,
+        w.window_minutes,
+    );
+    if let Some(scope) = w.scope {
+        window = window.with_scope(match scope {
+            UsageWindowScopeView::General => UsageWindowScope::General,
+            UsageWindowScopeView::ModelScoped => UsageWindowScope::ModelScoped,
+        });
     }
+    window
 }
 
 fn account_back(a: &UsageAccountView) -> AccountUsage {

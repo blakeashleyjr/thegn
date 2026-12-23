@@ -325,8 +325,10 @@ cheap-to-clone handle with typed methods (`sessions`, `open`, `attach`,
 `views`, …) and no knowledge of which transport it holds.
 
 - **Two transports, one interface.** _Socket_ wraps `ControlClient` (the local
-  daemon's unix socket, or a remote TCP/HTTP origin with a token, chosen by the
-  pure `select_transport`: `--connect`/`THEGN_CONNECT`, else `[daemon] enabled`).
+  daemon's unix socket, or a remote TCP/HTTP origin or Iroh peer with a token,
+  chosen by the pure `select_transport` over one parsed remote selection —
+  `--connect`/`THEGN_CONNECT` (`origin` or `peer:NAME`), else the
+  `THEGN_CONTROL_ADDR` alias — else `[daemon] enabled`).
   _In-process_ is `[daemon] enabled = false`: the same `DaemonService`, built by
   `DaemonService::new_in_process` (`daemon/in_process.rs`) and called directly
   through `ControlApi` as `AuthCtx::local_admin()`. Every in-process call is

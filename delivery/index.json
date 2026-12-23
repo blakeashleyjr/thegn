@@ -861,6 +861,19 @@
       "summary": "Resident plugin app tabs: API 0.4 AppView contract, shared widget UI, and a host adapter on the resident runtime, dev-channel only."
     },
     {
+      "change": "add-policy-const-ratchet",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3963",
+          "project": "Spec & Tracker Reconciliation"
+        }
+      ],
+      "summary": "Add a shrink-only source ratchet for hardcoded policy constants and generate the documented floor list.",
+      "delivered_at": "2026-12-23"
+    },
+    {
       "change": "add-pr-review-viewed-stacked",
       "lifecycle": "active",
       "disposition": "strategic-unstarted",
@@ -3902,6 +3915,10 @@
       "owners": [
         {
           "issue": "THE-2977",
+          "project": "Agent & Workflow Platform"
+        },
+        {
+          "issue": "THE-4033",
           "project": "Agent & Workflow Platform"
         }
       ],

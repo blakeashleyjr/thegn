@@ -267,6 +267,13 @@ pub fn build(
 fn note_for(a: &AccountUsage) -> String {
     match a.state {
         UsageState::Loading => "…".to_string(),
+        // A signed-out Codex home is an account state, not an outage, so its
+        // actionable text stands alone without the "unavailable:" prefix.
+        UsageState::Unavailable
+            if a.provider == "codex" && matches!(a.reason, UsageReason::SignedOut) =>
+        {
+            reason_text(a)
+        }
         UsageState::Unavailable => match reason_text(a) {
             // No reason and no note: say "unavailable" once, not
             // "unavailable: unavailable".
@@ -282,15 +289,16 @@ fn reason_text(a: &AccountUsage) -> String {
     match &a.reason {
         UsageReason::ConsentOff => "live fetch off — set [usage] allow_network = true".into(),
         UsageReason::SignedOut => {
-            if a.provider != "claude" {
-                return "signed out".into();
-            }
             let home = a
                 .home
                 .as_deref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "<home>".into());
-            format!("signed out — run `claude /login` in {home}")
+            match a.provider.as_str() {
+                "claude" => format!("signed out — run `claude /login` in {home}"),
+                "codex" => format!("signed out — run `codex login` (CODEX_HOME={home})"),
+                _ => "signed out".into(),
+            }
         }
         UsageReason::SessionExpired if a.provider == "claude" => {
             "session expired — open Claude in this profile to renew".into()
@@ -918,6 +926,18 @@ mod tests {
                 .with_reason(reason, "compatibility note");
             assert_eq!(note_for(&account), format!("unavailable: {expected}"));
         }
+    }
+
+    #[test]
+    fn signed_out_codex_names_its_home_without_the_unavailable_prefix() {
+        let account = AccountUsage::unavailable("codex", "Codex", "compatibility note")
+            .with_home("/homes/pipeline")
+            .with_reason(UsageReason::SignedOut, "compatibility note");
+        let view = build(&[account], &BTreeMap::new(), &opts(0));
+        assert_eq!(
+            view.accounts[0].note,
+            "signed out — run `codex login` (CODEX_HOME=/homes/pipeline)"
+        );
     }
 
     #[test]

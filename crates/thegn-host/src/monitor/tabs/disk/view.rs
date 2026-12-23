@@ -1296,9 +1296,7 @@ fn paint_worktrees(
     rows: &[crate::monitor::build::DiskWtRow],
     sel: usize,
 ) {
-    let reclaimable = rows
-        .iter()
-        .fold(0_u64, |total, row| total.saturating_add(row.target_bytes));
+    let reclaimable = super::worktrees_reclaimable(rows);
     let title = if rows.is_empty() {
         "Worktrees - no cached sizes yet".to_owned()
     } else {

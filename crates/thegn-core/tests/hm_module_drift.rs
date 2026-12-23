@@ -156,6 +156,10 @@ const OMITTED: &[(&str, &str)] = &[
         "session-facing account visibility preference is not exposed",
     ),
     (
+        "usage.codex_homes",
+        "extra Codex credential home paths are not exposed",
+    ),
+    (
         "usage.accounts",
         "usage account credentials and paths are not exposed",
     ),
@@ -1746,6 +1750,8 @@ fn hm_usage_and_tailnet_keys_are_rendered_and_rest_dispositioned() {
     for path in [
         "usage.enabled",
         "usage.statusbar",
+        "usage.statusbar_window",
+        "usage.statusbar_account",
         "usage.discover_profiles",
         "usage.token_rollups",
         "usage.history_days",
