@@ -160,19 +160,27 @@ matches no registered project is refused, because it would forget everything.
 ## Config and secrets
 
 The dev instance reads the shared `~/.config/thegn/config.toml` as its base and
-layers `~/.config/thegn-dev/overlay.toml` over it. The overlay holds only
-instance keys (the `[serve]` and `[model_proxy]` ports, `worktrees_dir`, channel
-opt-ins), and overlay keys win. Theme and keybindings are workspace keys and
-come from the shared file.
+layers `~/.config/thegn-dev/overlay.toml` over it. The launcher writes the
+`[serve]` and `[model_proxy]` ports and, on migration, `worktrees_dir`. You can
+add any other key: every key in the overlay wins over the shared file. Theme
+and keybindings are workspace keys and come from the shared file.
+
+Writes made from the dev instance (`config set`, the env wizard, onboarding)
+go to the overlay, never to the shared file, so they stay dev-only.
+`thegn config explain` and the theme loader follow the same rule. Once
+`overlay.toml` exists, a `config.toml` in the dev config dir is not read.
 
 If an older dev `config.toml` exists, the first `just live` or `just devel`
 migrates it: the file is kept as `config.toml.pre-overlay`, the new overlay
-carries the dev ports and any top-level `worktrees_dir`, and the launcher
-prints what it dropped.
+carries `[serve] bind`, `[model_proxy] listen` and any top-level
+`worktrees_dir` from it, and the launcher prints every other key it dropped,
+marking those whose value differs from the shared config.
 
-The dev instance stores secrets under the keyring service `thegn-dev`; stable
-uses `thegn`. A dev secret write never touches a stable entry, and secrets you
-want in dev must be stored again there.
+The keyring service follows the instance, not the channel: an instance whose
+`THEGN_CONFIG_DIR` is not the shared config dir (the dev instance) stores
+secrets under `thegn-dev`; the default instance uses `thegn`, even when it is
+opened with `THEGN_CHANNEL=dev`. A dev secret write never touches a stable
+entry, and secrets you want in dev must be stored again there.
 
 ## What is shared
 
@@ -181,7 +189,8 @@ These are not separated, and you should know it:
 - The systemd user slice `thegn.slice` has one CPU and memory cap. The last
   instance to write it wins.
 - The workspace config `~/.config/thegn/config.toml` is read by both instances,
-  so a key added there reaches dev without a copy. See "Config" below.
+  so a key added there reaches dev without a copy. See "Config and secrets"
+  above.
 - `thegn serve` (127.0.0.1:5380) and the model proxy (127.0.0.1:8383) use fixed
   default ports when enabled. Only one instance can bind each. The dev
   instance's own live in `~/.config/thegn-dev/overlay.toml`:

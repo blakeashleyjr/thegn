@@ -2494,11 +2494,28 @@ pub fn explain_layers(
     // L0: built-in defaults.
     let defaults = Config::default();
     // L1: file (serde fills defaults, so this is defaults+file).
-    let file = path.unwrap_or_else(Config::path);
+    let explicit = path.is_some();
+    let file = path.unwrap_or_else(Config::base_source_path);
     let s = match std::fs::read_to_string(&file) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(_) => return Err("config source is unreadable; nothing can be explained".into()),
+    };
+    // A second instance's `overlay.toml` is merged over the shared base.
+    let s = match Config::instance_overlay_path().filter(|p| !explicit && p.is_file()) {
+        Some(overlay) => {
+            let overlay_bytes = std::fs::read(&overlay).map_err(|_| {
+                "instance overlay is unreadable; nothing can be explained".to_string()
+            })?;
+            let merged = Config::merge_instance_overlay(Some(s.as_bytes()), &overlay_bytes)
+                .map_err(|_| {
+                    "instance overlay is not valid TOML; nothing can be explained".to_string()
+                })?;
+            String::from_utf8(merged).map_err(|_| {
+                "instance overlay is not valid TOML; nothing can be explained".to_string()
+            })?
+        }
+        None => s,
     };
     let normalized = crate::config_compat::normalize(&s)
         .map_err(|_| "config source is not valid TOML; nothing can be explained".to_string())?;

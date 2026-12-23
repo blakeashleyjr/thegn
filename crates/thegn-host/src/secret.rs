@@ -57,18 +57,17 @@ fn secrets_lock_wait() -> std::time::Duration {
 
 /// The keyring "service" all thegn secrets live under.
 ///
-/// The dev channel (`THEGN_CHANNEL=dev`) uses its own service, so dev secret
-/// writes never touch the stable instance's keyring entries.
+/// Keyed on the *instance*, not the channel: a second instance (one whose
+/// `THEGN_CONFIG_DIR` differs from the shared config dir, the same test that
+/// selects its `overlay.toml`) uses `thegn-dev`, so its secret writes never
+/// touch the stable instance's keyring entries. `THEGN_CHANNEL=dev` alone (how a
+/// stable user opens the stable instance in dev mode) keeps `thegn`.
 fn keyring_service() -> &'static str {
-    keyring_service_for(std::env::var("THEGN_CHANNEL").ok().as_deref())
+    keyring_service_for(thegn_core::config::Config::instance_overlay_path().is_some())
 }
 
-fn keyring_service_for(channel: Option<&str>) -> &'static str {
-    if channel.is_some_and(|c| c.trim().eq_ignore_ascii_case("dev")) {
-        "thegn-dev"
-    } else {
-        "thegn"
-    }
+fn keyring_service_for(second_instance: bool) -> &'static str {
+    if second_instance { "thegn-dev" } else { "thegn" }
 }
 
 /// Resolve a [`SecretRef`](self) string to a token value, with the historic
@@ -5048,10 +5047,34 @@ mod tests {
     }
 
     #[test]
-    fn dev_channel_uses_its_own_keyring_service() {
-        assert_eq!(keyring_service_for(Some("dev")), "thegn-dev");
-        assert_eq!(keyring_service_for(Some(" DEV ")), "thegn-dev");
-        assert_eq!(keyring_service_for(Some("stable")), "thegn");
-        assert_eq!(keyring_service_for(None), "thegn");
+    fn second_instance_uses_its_own_keyring_service() {
+        assert_eq!(keyring_service_for(true), "thegn-dev");
+        assert_eq!(keyring_service_for(false), "thegn");
+    }
+
+    #[test]
+    fn stable_instance_in_dev_channel_keeps_the_stable_keyring_service() {
+        // THEGN_CHANNEL=dev opens the stable instance in dev mode; it must not
+        // fork the keyring. The instance test is the config dir, not the channel.
+        let root = std::env::temp_dir().join("thegn-keyring-service-instance");
+        let shared = root.join("thegn");
+        let shared_str = shared.to_str().expect("UTF-8").to_string();
+        let root_str = root.to_str().expect("UTF-8").to_string();
+        let env = thegn_core::testenv::EnvGuard::set(&[
+            ("XDG_CONFIG_HOME", root_str.as_str()),
+            ("THEGN_CONFIG_DIR", shared_str.as_str()),
+            ("THEGN_CHANNEL", "dev"),
+        ]);
+        assert_eq!(keyring_service(), "thegn");
+        // The guard holds a non-reentrant lock: release it before the second set.
+        drop(env);
+        let dev = root.join("thegn-dev");
+        let dev_str = dev.to_str().expect("UTF-8").to_string();
+        let _dev = thegn_core::testenv::EnvGuard::set(&[
+            ("XDG_CONFIG_HOME", root_str.as_str()),
+            ("THEGN_CONFIG_DIR", dev_str.as_str()),
+            ("THEGN_CHANNEL", "dev"),
+        ]);
+        assert_eq!(keyring_service(), "thegn-dev");
     }
 }

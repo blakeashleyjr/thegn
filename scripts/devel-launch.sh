@@ -107,15 +107,45 @@ check_launch() {
 
 # The dev instance reads the shared ~/.config/thegn/config.toml and layers
 # $cfg/overlay.toml (instance keys only) over it. An old full dev config.toml is
-# migrated once: it is kept as config.toml.pre-overlay and only its top-level
-# worktrees_dir is carried into the overlay.
+# migrated once: it is kept as config.toml.pre-overlay and only the instance keys
+# (top-level worktrees_dir, [serve] bind, [model_proxy] listen) are carried into
+# the overlay; every other key is listed as dropped.
+shared_cfg="$home/.config/thegn/config.toml"
+
+# "table.key<TAB>value" for every single-line assignment (best effort: a
+# multi-line value contributes its first line, repeated [[tables]] collide).
+flatten_toml() {
+  awk '
+  /^[ \t]*#/ || /^[ \t]*$/ { next }
+  /^[ \t]*\[/ {
+    t = $0
+    sub(/^[ \t]*\[+/, "", t)
+    sub(/\]+[ \t]*(#.*)?$/, "", t)
+    gsub(/[ \t]/, "", t)
+    next
+  }
+  /^[ \t]*[A-Za-z0-9_."-]+[ \t]*=/ {
+    k = $0
+    sub(/[ \t]*=.*/, "", k)
+    gsub(/^[ \t]+/, "", k)
+    v = $0
+    sub(/^[^=]*=[ \t]*/, "", v)
+    sub(/[ \t]+$/, "", v)
+    print (t == "" ? k : t "." k) "\t" v
+  }' "$1"
+}
+
+# value of one flattened key from a flat listing on stdin
+flat_value() { awk -F'\t' -v key="$1" '$1 == key { print $2; exit }'; }
+
 write_overlay() {
   tmp="$cfg/.overlay.toml.seed"
   {
     printf '# DEV instance overlay, written %s by scripts/devel-launch.sh.\n' "$(date -u +%Y-%m-%d)"
-    printf '# Instance keys only; everything else comes from the shared %s.\n' "$home/.config/thegn/config.toml"
-    printf '\n[serve]\nbind = "127.0.0.1:5381"\n\n[model_proxy]\nlisten = "127.0.0.1:8384"\n'
-    if [ -n "$carried" ]; then printf '\n%s\n' "$carried"; fi
+    printf '# Instance keys only; everything else comes from the shared %s.\n' "$shared_cfg"
+    # top-level keys must precede the first table header
+    if [ -n "$carried_worktrees" ]; then printf 'worktrees_dir = %s\n' "$carried_worktrees"; fi
+    printf '\n[serve]\nbind = %s\n\n[model_proxy]\nlisten = %s\n' "$carried_bind" "$carried_listen"
   } >"$tmp" || {
     rm -f "$tmp"
     exit 1
@@ -129,15 +159,35 @@ seed_config() {
     echo "devel-launch: cannot create $cfg" >&2
     exit 1
   fi
-  carried=
+  carried_worktrees=
+  carried_bind='"127.0.0.1:5381"'
+  carried_listen='"127.0.0.1:8384"'
   old="$cfg/config.toml"
   if [ -f "$old" ]; then
-    # a top-level worktrees_dir (before the first table header) is an instance key
-    carried=$(awk '/^[ \t]*\[/ {exit} /^[ \t]*worktrees_dir[ \t]*=/ {print}' "$old")
+    oflat=$(flatten_toml "$old")
+    # a top-level worktrees_dir is an instance key; one inside a table is not
+    carried_worktrees=$(printf '%s\n' "$oflat" | flat_value worktrees_dir)
+    v=$(printf '%s\n' "$oflat" | flat_value serve.bind)
+    [ -z "$v" ] || carried_bind=$v
+    v=$(printf '%s\n' "$oflat" | flat_value model_proxy.listen)
+    [ -z "$v" ] || carried_listen=$v
+    sflat=
+    [ -r "$shared_cfg" ] && sflat=$(flatten_toml "$shared_cfg")
     mv -f "$old" "$cfg/config.toml.pre-overlay"
     echo "devel-launch: migrated $old to an overlay; the old file is kept as $cfg/config.toml.pre-overlay" >&2
-    echo "devel-launch: dropped (now read from the shared config): every key except [serve] bind, [model_proxy] listen and worktrees_dir" >&2
-    echo "devel-launch: review with: diff $cfg/config.toml.pre-overlay $home/.config/thegn/config.toml" >&2
+    echo "devel-launch: carried into the overlay: serve.bind, model_proxy.listen${carried_worktrees:+, worktrees_dir}" >&2
+    # every other key is dropped; name the ones the shared config does not
+    # match, which is the drift this layering removes
+    printf '%s\n' "$sflat" >"$cfg/.shared.flat"
+    printf '%s\n' "$oflat" | awk -F'\t' '
+      NR == FNR { shared[$1] = $2; next }
+      $1 == "worktrees_dir" || $1 == "serve.bind" || $1 == "model_proxy.listen" { next }
+      !($1 in shared) { print "devel-launch: dropped (only in the old dev config): " $1; next }
+      shared[$1] != $2 { print "devel-launch: dropped (shared value now applies): " $1 " was " $2 ", shared has " shared[$1]; next }
+      { same++ }
+      END { if (same) print "devel-launch: " same " other key(s) were identical to the shared config" }
+    ' "$cfg/.shared.flat" - >&2
+    rm -f "$cfg/.shared.flat"
   fi
   write_overlay
   echo "devel-launch: wrote $cfg/overlay.toml (instance keys only); shared config is $home/.config/thegn/config.toml" >&2

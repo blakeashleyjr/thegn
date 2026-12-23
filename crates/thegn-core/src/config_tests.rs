@@ -2782,6 +2782,21 @@ fn instance_overlay_layers_over_shared_config() {
 }
 
 #[test]
+fn merge_instance_overlay_deep_merges_and_overlay_wins() {
+    let shared = b"branch_prefix = \"s/\"\n[serve]\nbind = \"127.0.0.1:5380\"\ntopology = \"direct\"\n";
+    let overlay = b"[serve]\nbind = \"127.0.0.1:5381\"\n[model_proxy]\nlisten = \"127.0.0.1:8384\"\n";
+    let merged = Config::merge_instance_overlay(Some(shared), overlay).unwrap();
+    let table: toml::Table = toml::from_str(std::str::from_utf8(&merged).unwrap()).unwrap();
+    assert_eq!(table["branch_prefix"].as_str(), Some("s/"));
+    assert_eq!(table["serve"]["bind"].as_str(), Some("127.0.0.1:5381"));
+    assert_eq!(table["serve"]["topology"].as_str(), Some("direct"));
+    assert_eq!(table["model_proxy"]["listen"].as_str(), Some("127.0.0.1:8384"));
+    // An absent shared file merges over an empty table; bad TOML is refused.
+    assert!(Config::merge_instance_overlay(None, overlay).is_ok());
+    assert!(Config::merge_instance_overlay(Some(shared), b"[serve\n").is_err());
+}
+
+#[test]
 fn repo_sandbox_expands_mount_tildes() {
     let mut cfg = Config::default();
     // A configured tilde

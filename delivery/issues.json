@@ -2777,6 +2777,13 @@
       "changes": [
         "gui-client-iroh-transport"
       ]
+    },
+    {
+      "issue": "THE-4037",
+      "project": "Alpha Reliability & State Compatibility",
+      "changes": [
+        "add-instance-config-overlay"
+      ]
     }
   ]
 }
