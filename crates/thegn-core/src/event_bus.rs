@@ -77,7 +77,12 @@ impl NotificationUrgency {
             Event::LogError { .. } => Self::Critical,
             Event::WorktreeCreated { .. } => Self::Low,
             Event::PrThreadUnresolved(_) => Self::Low,
-            Event::NotificationReceived { .. } => Self::Normal,
+            // Toast urgency follows the effective attention priority
+            // (Alert→Critical, Notice→Normal, Info→Low) after config and rule
+            // overrides, per the notifications spec, so an Info row such as a
+            // landed queue branch never toasts at the default threshold and a
+            // promoted row clears a `critical` one.
+            Event::NotificationReceived { priority, .. } => (*priority).urgency(),
             // A failed non-agent process is worth a toast (Normal); a clean
             // task completion only updates the inbox/badge (Low, below the
             // default desktop threshold).
@@ -307,10 +312,13 @@ impl DesktopNotification {
             // This is an internal automation event. Its user-facing attention
             // path is the separate once-keyed queued notification.
             Event::PrThreadUnresolved(_) => None,
-            Event::NotificationReceived { notification } => Some(Self {
+            Event::NotificationReceived {
+                notification,
+                priority,
+            } => Some(Self {
                 title: notification.kind.label().into(),
                 body: notification.message.clone(),
-                urgency: NotificationUrgency::Normal,
+                urgency: (*priority).urgency(),
                 worktree: notification.worktree_path.clone(),
             }),
             Event::ProcessExited {
@@ -379,9 +387,12 @@ pub enum Event {
     /// deliberately separate from the inbox/desktop notification event.
     #[serde(rename = "pr.thread_unresolved")]
     PrThreadUnresolved(Box<crate::pr_review_tasks::ReviewTaskEvent>),
-    /// A notification was received from the DB.
+    /// A notification was received from the DB. `priority` is the routed
+    /// effective priority (config overrides and rules applied), which drives
+    /// the desktop toast urgency.
     NotificationReceived {
         notification: crate::notification::Notification,
+        priority: crate::notification::Priority,
     },
     /// A non-agent pane's process exited (item 524). `failed` is true for a
     /// crash / non-zero exit (or an unreapable status); `program` is the pane's
@@ -409,7 +420,7 @@ impl Event {
             Event::PrThreadUnresolved(payload) => {
                 (!payload.worktree_path.is_empty()).then_some(payload.worktree_path.as_str())
             }
-            Event::NotificationReceived { notification } => {
+            Event::NotificationReceived { notification, .. } => {
                 if notification.worktree_path.is_empty() {
                     None
                 } else {
@@ -862,6 +873,7 @@ mod tests {
                     read: false,
                     worktree_path: "/wt".into(),
                 },
+                priority: NotificationKind::Assigned.default_priority(),
             },
             Event::ProcessExited {
                 worktree: "/wt".into(),
@@ -954,11 +966,121 @@ mod tests {
                 read: false,
                 worktree_path: String::new(),
             },
+            priority: NotificationKind::Mentioned.default_priority(),
         };
         assert_eq!(event.worktree(), None);
         // Still produces a desktop notification (normal urgency).
         let notif = DesktopNotification::from_event(&event).unwrap();
         assert_eq!(notif.urgency, NotificationUrgency::Normal);
+    }
+
+    #[test]
+    fn notification_received_toast_urgency_follows_kind_priority() {
+        use crate::notification::{Notification, NotificationKind};
+        let event = |kind| Event::NotificationReceived {
+            notification: Notification {
+                id: 0,
+                kind,
+                source_ref: "wt".into(),
+                message: "m".into(),
+                created_at_ms: 0,
+                read: false,
+                worktree_path: "/wt".into(),
+            },
+            priority: kind.default_priority(),
+        };
+        let default_threshold = NotificationUrgency::parse("normal");
+        for kind in NotificationKind::ALL.iter().copied() {
+            let ev = event(kind);
+            let expected = kind.default_priority().urgency();
+            assert_eq!(NotificationUrgency::from_event(&ev), expected, "{kind:?}");
+            let notif = DesktopNotification::from_event(&ev).unwrap();
+            assert_eq!(notif.urgency, expected, "{kind:?}");
+        }
+        // Info rows stay below the default desktop threshold; Alert rows
+        // clear a `critical` one.
+        let landed =
+            DesktopNotification::from_event(&event(NotificationKind::QueueLanded)).unwrap();
+        assert!(!landed.urgency.meets(default_threshold));
+        let held =
+            DesktopNotification::from_event(&event(NotificationKind::QueueNeedsHuman)).unwrap();
+        assert!(held.urgency.meets(NotificationUrgency::Critical));
+    }
+
+    #[test]
+    fn notification_received_toast_uses_effective_priority() {
+        use crate::config::{NotificationRule, NotificationsConfig};
+        use crate::notification::{Notification, NotificationKind, Priority};
+        use crate::notification_route::{RouteCtx, decide};
+
+        let event = |kind, priority| Event::NotificationReceived {
+            notification: Notification {
+                id: 0,
+                kind,
+                source_ref: "wt".into(),
+                message: "m".into(),
+                created_at_ms: 0,
+                read: false,
+                worktree_path: "/wt".into(),
+            },
+            priority,
+        };
+        let default_threshold = NotificationUrgency::parse("normal");
+
+        // A `[notifications.priority]` override promotes an Info kind to Alert:
+        // the routed toast clears the default desktop threshold.
+        let mut promoted = NotificationsConfig::default();
+        promoted
+            .priority
+            .insert("queue_landed".into(), "alert".into());
+        let promoted_decision = decide(
+            NotificationKind::QueueLanded,
+            "wt",
+            "landed",
+            "/wt",
+            &promoted,
+            &RouteCtx::default(),
+        );
+        assert_eq!(promoted_decision.effective_priority, Priority::Alert);
+        let promoted_event = event(
+            NotificationKind::QueueLanded,
+            promoted_decision.effective_priority,
+        );
+        assert_eq!(
+            NotificationUrgency::from_event(&promoted_event),
+            NotificationUrgency::Critical
+        );
+        let promoted_toast = DesktopNotification::from_event(&promoted_event).unwrap();
+        assert!(promoted_toast.urgency.meets(default_threshold));
+
+        // A rule override demotes an Alert kind to Info: the routed toast is
+        // suppressed even at a `critical` threshold.
+        let mut demoted = NotificationsConfig::default();
+        demoted.rules.push(NotificationRule {
+            kind: Some("queue_needs_human".into()),
+            set_priority: Some("info".into()),
+            ..Default::default()
+        });
+        let demoted_decision = decide(
+            NotificationKind::QueueNeedsHuman,
+            "wt",
+            "needs human",
+            "/wt",
+            &demoted,
+            &RouteCtx::default(),
+        );
+        assert_eq!(demoted_decision.effective_priority, Priority::Info);
+        let demoted_event = event(
+            NotificationKind::QueueNeedsHuman,
+            demoted_decision.effective_priority,
+        );
+        assert_eq!(
+            NotificationUrgency::from_event(&demoted_event),
+            NotificationUrgency::Low
+        );
+        let demoted_toast = DesktopNotification::from_event(&demoted_event).unwrap();
+        assert!(!demoted_toast.urgency.meets(default_threshold));
+        assert!(!demoted_toast.urgency.meets(NotificationUrgency::Critical));
     }
 
     #[test]
