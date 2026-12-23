@@ -12,8 +12,31 @@ use std::time::SystemTime;
 
 use crate::panel::{self, TestNode, TestNodeKind, TestState};
 
+/// Largest single report file read. A larger match is skipped rather than
+/// loaded: the run that wrote it is untrusted repository code, and the host
+/// must not buffer an unbounded file (task output is capped the same way).
+const MAX_REPORT_BYTES: u64 = 64 * 1024 * 1024;
+/// Total report bytes read for one run across every matching file.
+const MAX_REPORT_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Read reports matching `glob` that were modified at or after the run start.
 pub fn parse_glob_since(worktree: &Path, glob: &str, started_at: SystemTime) -> Vec<TestNode> {
+    parse_glob_since_within(
+        worktree,
+        glob,
+        started_at,
+        MAX_REPORT_BYTES,
+        MAX_REPORT_TOTAL_BYTES,
+    )
+}
+
+fn parse_glob_since_within(
+    worktree: &Path,
+    glob: &str,
+    started_at: SystemTime,
+    per_file_limit: u64,
+    total_limit: u64,
+) -> Vec<TestNode> {
     // File mtimes come from a coarse kernel clock and can read slightly earlier
     // than a fine-grained `now()` taken before the write; allow for that.
     let since = started_at
@@ -23,25 +46,40 @@ pub fn parse_glob_since(worktree: &Path, glob: &str, started_at: SystemTime) -> 
     let Ok(root) = worktree.canonicalize() else {
         return Vec::new();
     };
+    let mut remaining = total_limit;
     for path in glob_files(&root, glob) {
-        if !std::fs::metadata(root.join(&path))
-            .and_then(|metadata| metadata.modified())
-            .is_ok_and(|modified| modified >= since)
-        {
-            continue;
+        if remaining == 0 {
+            break;
         }
-        let Ok(text) = read_report(&root, &path) else {
+        let limit = per_file_limit.min(remaining);
+        let Ok(metadata) = std::fs::metadata(root.join(&path)) else {
             continue;
         };
+        if !metadata.modified().is_ok_and(|modified| modified >= since) || metadata.len() > limit {
+            continue;
+        }
+        let Ok(text) = read_report(&root, &path, limit) else {
+            continue;
+        };
+        remaining = remaining.saturating_sub(text.len() as u64);
         nodes.extend(parse_report(&text));
     }
     panel::tree_from_flat_tests(nodes)
 }
 
-fn read_report(root: &Path, relative: &Path) -> std::io::Result<String> {
-    let mut file = crate::platform::open_beneath::open_regular_beneath(root, relative)?;
+/// Read one report of at most `limit` bytes; a longer file is an error, never
+/// a truncated parse.
+fn read_report(root: &Path, relative: &Path, limit: u64) -> std::io::Result<String> {
+    let file = crate::platform::open_beneath::open_regular_beneath(root, relative)?;
     let mut text = String::new();
-    file.read_to_string(&mut text)?;
+    file.take(limit.saturating_add(1))
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "report file exceeds the size limit",
+        ));
+    }
     Ok(text)
 }
 
@@ -468,6 +506,45 @@ mod tests {
     }
 
     #[test]
+    fn glob_skips_reports_over_the_size_limit() {
+        let dir = std::env::temp_dir().join(format!("tg-report-big-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = r#"<testsuite><testcase name="small"/></testsuite>"#;
+        let big = format!(
+            r#"<testsuite><testcase name="big"/></testsuite>{}"#,
+            " ".repeat(256)
+        );
+        std::fs::write(dir.join("a.xml"), small).unwrap();
+        std::fs::write(dir.join("b.xml"), &big).unwrap();
+        let limit = small.len() as u64 + 16;
+        let nodes = parse_glob_since_within(&dir, "*.xml", SystemTime::UNIX_EPOCH, limit, 1 << 20);
+        assert!(nodes.iter().any(|n| n.id == "small"));
+        assert!(
+            !nodes.iter().any(|n| n.id == "big"),
+            "an oversized report must not be read: {nodes:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir); // best-effort test cleanup
+    }
+
+    #[test]
+    fn glob_stops_reading_once_the_total_budget_is_spent() {
+        let dir = std::env::temp_dir().join(format!("tg-report-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = r#"<testsuite><testcase name="first"/></testsuite>"#;
+        let second = r#"<testsuite><testcase name="second"/></testsuite>"#;
+        std::fs::write(dir.join("a.xml"), first).unwrap();
+        std::fs::write(dir.join("b.xml"), second).unwrap();
+        let budget = first.len() as u64 + 4;
+        let nodes = parse_glob_since_within(&dir, "*.xml", SystemTime::UNIX_EPOCH, 1 << 20, budget);
+        assert!(nodes.iter().any(|n| n.id == "first"));
+        assert!(
+            !nodes.iter().any(|n| n.id == "second"),
+            "reports past the run's byte budget must not be read: {nodes:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir); // best-effort test cleanup
+    }
+
+    #[test]
     fn checked_report_destination_rejects_symlink_replacement() {
         if !crate::platform::test_symlink_supported() {
             return;
@@ -495,7 +572,7 @@ mod tests {
 
         std::fs::remove_file(&checked).unwrap();
         crate::platform::test_symlink(&outside_report, &checked).unwrap();
-        assert!(read_report(&root, &checked_paths[0]).is_err());
+        assert!(read_report(&root, &checked_paths[0], MAX_REPORT_BYTES).is_err());
 
         let _ = std::fs::remove_dir_all(&dir); // best-effort test cleanup
         let _ = std::fs::remove_dir_all(&outside); // best-effort test cleanup

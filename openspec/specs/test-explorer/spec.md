@@ -44,7 +44,9 @@ Test results SHALL be ingested via text, JSON, and report (JUnit XML / TRX) pars
 Report files SHALL be read and parsed by the test-run worker before its outcome
 is delivered to the host event loop. A report glob SHALL be relative to the
 worktree, and matching files whose canonical paths escape the worktree SHALL
-be ignored. RSpec JSON parsing SHALL recover when preceding output contains
+be ignored. Report reading SHALL be bounded: a matching file larger than
+64 MiB SHALL be skipped unread, and one run SHALL read at most 256 MiB of
+report files in total. RSpec JSON parsing SHALL recover when preceding output contains
 braces, and Dart test result IDs SHALL include the suite path when available.
 
 #### Scenario: Failure is jumpable
@@ -62,6 +64,13 @@ braces, and Dart test result IDs SHALL include the suite path when available.
 - **WHEN** a report glob is absolute, contains a parent-directory component,
   or matches a symlink whose canonical target is outside the worktree
 - **THEN** no report outside the worktree is read
+
+#### Scenario: Oversized report files are not loaded
+
+- **WHEN** a test run writes a matching report file larger than the per-file
+  limit, or more report bytes than the per-run budget
+- **THEN** the oversized file, and any file past the budget, is skipped
+  without being read into memory
 
 #### Scenario: RSpec recovers its JSON document from captured output
 
