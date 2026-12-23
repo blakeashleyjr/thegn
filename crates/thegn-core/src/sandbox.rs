@@ -4763,7 +4763,7 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
     // Keep the create's stderr: it is the only place the runtime says WHY, and
     // for the commonest macOS failure (a bind the VM cannot resolve) it names the
     // exact path. `run_control_owned` would drop it.
-    let envfile_dir = util::xdg_state_home().join("thegn/sandbox-env");
+    let envfile_dir = util::xdg_state_home().join(SECRET_ENV_DIR_REL);
     let envfile = oci_env_file_arg(&argv);
     let create_result = match stdin {
         Some(input) => stderr_with_timeout_stdin(&argv, RUN_TIMEOUT, input),
@@ -6317,13 +6317,13 @@ fn backend_enter_argv_guarded_with_env(
                 let state_home = util::xdg_state_home();
                 if let Some(envfile) = write_secret_env_file_as(
                     &state_home,
-                    std::path::Path::new("thegn/sandbox-env"),
+                    std::path::Path::new(SECRET_ENV_DIR_REL),
                     &spec.name,
                     &secret_env,
                     true,
                     EnvFileSyntax::Systemd,
                 ) {
-                    let dir = state_home.join("thegn/sandbox-env");
+                    let dir = state_home.join(SECRET_ENV_DIR_REL);
                     let guard = SecretEnvFile::adopt(dir, envfile);
                     let envfile_prop = systemd_unit_path(guard.path()).ok_or_else(|| {
                         refusal(
@@ -6534,7 +6534,7 @@ fn write_secret_env_file(
     let anchor = util::xdg_state_home();
     write_secret_env_file_in(
         &anchor,
-        std::path::Path::new("thegn/sandbox-env"),
+        std::path::Path::new(SECRET_ENV_DIR_REL),
         name,
         secret,
         generation,
@@ -6740,6 +6740,11 @@ fn systemd_env_cleanup_prop(rm: &str, path: &std::path::Path) -> Option<String> 
 /// Remove secret env-file residue older than this bound. A crash can therefore
 /// leave plaintext credentials for at most one hour before the next startup GC.
 const SECRET_ENV_FILE_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+/// Secret env-files for systemd and OCI panes, below the daemon's protected
+/// `run/` dir so every backend masks them (THE-4096).
+const SECRET_ENV_DIR_REL: &str = "thegn/run/sandbox-env";
+/// Where releases before THE-4096 wrote them; swept by `run_gc_detailed` only.
+const LEGACY_SECRET_ENV_DIR_REL: &str = "thegn/sandbox-env";
 
 fn sweep_stale_env_files_in(
     anchor: &std::path::Path,
@@ -7002,7 +7007,7 @@ impl SecretEnvFile {
     /// it refuses paths outside the private sandbox-env directory and files
     /// that are not regular, owner-only files owned by this user.
     pub fn adopt_private_path(path: PathBuf) -> Option<Self> {
-        let dir = crate::util::xdg_state_home().join("thegn/sandbox-env");
+        let dir = crate::util::xdg_state_home().join(SECRET_ENV_DIR_REL);
         if path.parent() != Some(dir.as_path())
             || path.extension().and_then(std::ffi::OsStr::to_str) != Some("env")
         {
@@ -7061,7 +7066,7 @@ impl EnterArgv {
     pub fn omitted_secrets_warning(&self) -> Option<String> {
         (!self.omitted_secrets.is_empty()).then(|| {
             format!(
-                "these host-sourced secrets could not be delivered confidentially to sandbox {}, so they were left out of the pane: {}; the pane runs without them (a remote placement has no carrier for them, and a local pane needs $XDG_STATE_HOME/thegn/sandbox-env to be a private directory you own)",
+                "these host-sourced secrets could not be delivered confidentially to sandbox {}, so they were left out of the pane: {}; the pane runs without them (a remote placement has no carrier for them, and a local pane needs $XDG_STATE_HOME/thegn/run/sandbox-env to be a private directory you own)",
                 self.sandbox_name,
                 self.omitted_secrets.join(", ")
             )
@@ -8027,7 +8032,13 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
     let state_home = util::xdg_state_home();
     sweep_stale_env_files_in(
         &state_home,
-        std::path::Path::new("thegn/sandbox-env"),
+        std::path::Path::new(SECRET_ENV_DIR_REL),
+        SystemTime::now(),
+        SECRET_ENV_FILE_MAX_AGE,
+    );
+    sweep_stale_env_files_in(
+        &state_home,
+        std::path::Path::new(LEGACY_SECRET_ENV_DIR_REL),
         SystemTime::now(),
         SECRET_ENV_FILE_MAX_AGE,
     );

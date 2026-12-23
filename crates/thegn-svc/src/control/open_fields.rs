@@ -219,7 +219,7 @@ mod tests {
     #[test]
     fn secret_env_file_path_requires_a_daemon_acknowledgement() {
         let spec = OpenSpec {
-            secret_env_file_path: Some("/state/thegn/sandbox-env/pane.env".into()),
+            secret_env_file_path: Some("/state/thegn/run/sandbox-env/pane.env".into()),
             ..Default::default()
         };
         assert_eq!(spec.security_fields(), vec![OpenField::SecretEnvFile]);

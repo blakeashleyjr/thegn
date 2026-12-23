@@ -5059,7 +5059,7 @@ mod tests {
         let body = serde_json::to_value(&OpenSpec {
             rows: 24,
             cols: 80,
-            secret_env_file_path: Some("/state/thegn/sandbox-env/pane.env".into()),
+            secret_env_file_path: Some("/state/thegn/run/sandbox-env/pane.env".into()),
             ..Default::default()
         })
         .unwrap();
