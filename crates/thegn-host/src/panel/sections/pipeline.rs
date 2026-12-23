@@ -310,14 +310,18 @@ fn lane_rows<'a>(
 }
 
 pub(super) fn selected_worktree_paths(ctx: &SectionCtx) -> Option<HashSet<String>> {
-    let key = ctx.pipeline_lane.as_deref()?;
-    let Some(lane) = ctx
-        .model
-        .dispatches
-        .lanes
-        .iter()
-        .find(|lane| lane.key == key)
-    else {
+    lane_worktree_paths(ctx.model, ctx.pipeline_lane.as_deref())
+}
+
+/// The path identities of the worktrees in the lane keyed `key`, or `None`
+/// when no lane is selected. A selected lane missing from the roster yields
+/// an empty set (it scopes to nothing rather than to everything).
+pub(super) fn lane_worktree_paths(
+    model: &crate::chrome::FrameModel,
+    key: Option<&str>,
+) -> Option<HashSet<String>> {
+    let key = key?;
+    let Some(lane) = model.dispatches.lanes.iter().find(|lane| lane.key == key) else {
         return Some(HashSet::new());
     };
     Some(

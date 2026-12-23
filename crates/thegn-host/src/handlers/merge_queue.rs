@@ -1057,7 +1057,11 @@ fn clear_gate(
 /// on `spawn_blocking`, reports its outcome as a [`DriveMsg::Note`] (or
 /// `Done`/`Failed` for a land), and kicks a model refresh.
 pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
-    let row = ctx.model.panel.merge_queue.get(cursor);
+    // The cursor indexes the section's VISIBLE list, which a selected pipeline
+    // lane narrows; indexing the unfiltered queue acted on another branch.
+    let lane = crate::panel::scope::pipeline_lane();
+    let row =
+        crate::panel::sections::merge_queue::row_at_cursor(ctx.model, lane.as_deref(), cursor);
     let action = match row_action_for(key, row.map(|r| r.status.as_str())) {
         Ok(a) => a,
         Err(hint) => {
@@ -2622,6 +2626,68 @@ mod tests {
             agent_attempts: 0,
             isolated: false,
         }
+    }
+
+    /// `l` at visible cursor 0 under a pipeline lane acts on the lane's row
+    /// (queued, refused), not the unfiltered first row (ready, would land).
+    #[test]
+    fn section_key_uses_the_lane_scoped_row() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let mut model = crate::chrome::FrameModel::default();
+        model.panel.merge_queue = vec![row("/wt/a", "ready"), row("/wt/b", "queued")];
+        model.dispatches.rows = vec![thegn_core::issue::AgentDispatch {
+            id: 1,
+            issue_id: "THE-ISO-1".to_string(),
+            worktree_path: "/wt/b".to_string(),
+            agent_name: "worker".to_string(),
+            dispatched_at_ms: 1_000,
+            status: thegn_core::issue::AgentDispatchStatus::Running,
+            stage: Some("code".to_string()),
+            parent_id: None,
+            session_id: None,
+            artifact_path: None,
+            note: None,
+            chunk_path: None,
+            report: None,
+            exit_code: None,
+            exited_at_ms: None,
+        }];
+        model.dispatches.lanes = crate::sidebar_pipeline::lanes(&model.dispatches.rows);
+        let keys: Vec<String> = model.dispatches.lanes.iter().map(|l| l.key.clone()).collect();
+        assert!(crate::panel::scope::set_pipeline_lane(Some("THE-ISO-1"), &keys));
+
+        let mut cfg = Config::default();
+        cfg.merge_queue.enabled = true;
+        let (refresh_tx, _refresh_rx) = tokio_mpsc::unbounded_channel();
+        let (drive_tx, _drive_rx) = tokio_mpsc::unbounded_channel();
+        let mut fold_inflight = true;
+        let mut toasts = Toasts::default();
+        let mut guard = crate::panel::confirm::TwoPress::default();
+        let handled = section_key(
+            'l',
+            0,
+            MqKeyCtx {
+                model: &mut model,
+                cfg: &cfg,
+                active_wt: PathBuf::from("/wt/b"),
+                refresh_tx: &refresh_tx,
+                waker: &waker,
+                drive_tx: &drive_tx,
+                fold_inflight: &mut fold_inflight,
+                toasts: &mut toasts,
+                guard: &mut guard,
+                now: Instant::now(),
+            },
+        );
+        crate::panel::scope::set_pipeline_lane(None, &[]);
+        assert!(handled);
+        assert_eq!(
+            model.status,
+            "Merge queue: only a ready (gated green) branch can be landed"
+        );
     }
 
     #[test]
