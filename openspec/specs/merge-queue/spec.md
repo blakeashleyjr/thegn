@@ -227,6 +227,13 @@ clobbering uncommitted work.
 - **THEN** it records no expected OID and does not warn that the OID is
   unreadable, even if the checkout contains a file whose path matches the ref
 
+#### Scenario: An unresolvable default branch refuses instead of writing HEAD
+
+- **WHEN** the default-branch probe fails during `merge drain` or any enqueue
+  (`merge add`, lead enqueue, remote enqueue, or the panel add)
+- **THEN** the command refuses with `merge target unavailable` and no queue
+  row's `target_branch` is written
+
 ### Requirement: Queue views prioritize actionable rows
 
 Thegn SHALL order merge-queue view rows by status priority, then by enqueue
