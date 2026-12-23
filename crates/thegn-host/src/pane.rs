@@ -229,16 +229,15 @@ fn erase_last_char(bytes: &mut Vec<u8>) {
         return;
     }
     let len = bytes.len();
-    let start = (len.saturating_sub(4)..len)
+    // Erase a whole character only when the suffix is exactly one valid UTF-8
+    // scalar; otherwise (orphan or malformed bytes) erase byte-wise.
+    let cut = (len.saturating_sub(4)..len)
         .rev()
-        .find(|&i| bytes[i] & 0xc0 != 0x80);
-    let cut = match start {
-        Some(i) if bytes[i] >= 0xc0 || i == len - 1 => i,
-        // Orphaned continuation bytes after ASCII (or a line break): drop
-        // only the orphans.
-        Some(i) => i + 1,
-        None => len - 1,
-    };
+        .find(|&i| bytes[i] & 0xc0 != 0x80)
+        .filter(|&i| {
+            std::str::from_utf8(&bytes[i..]).is_ok_and(|text| text.chars().count() == 1)
+        })
+        .unwrap_or(len - 1);
     bytes.truncate(cut);
 }
 
@@ -1188,11 +1187,12 @@ impl PtyPane {
         match mark {
             Osc133Mark::PromptEnd => {
                 self.command_integration_seen = true;
-                self.command_prompt_ready = true;
                 let continuation = self
                     .command_capture
                     .as_ref()
                     .is_some_and(|capture| capture.ignore_prompt);
+                // `B` after a secondary prompt (PS2) is not an untouched prompt.
+                self.command_prompt_ready = !continuation;
                 if continuation {
                     if let Some(capture) = self.command_capture.as_mut() {
                         capture.ignore_prompt = false;
@@ -3017,6 +3017,19 @@ mod tests {
         assert!(pane.command_prompt_ready());
         pane.write_host_input(b"relaunch\r").unwrap();
         assert!(!pane.command_prompt_ready());
+
+        // PS2: `B` after a secondary prompt leaves readiness false.
+        pane.feed(b"\x1b]133;A\x07\x1b]133;B\x07cd /tmp &&\x1b]133;A;k=s\x07\x1b]133;B\x07");
+        assert!(!pane.command_prompt_ready());
+        pane.feed(b"\x1b]133;A\x07\x1b]133;B\x07");
+        assert!(pane.command_prompt_ready());
+        // Orphan continuation byte after a complete multibyte char.
+        let mut bytes = "echo é".as_bytes().to_vec();
+        bytes.push(0x80);
+        erase_last_char(&mut bytes);
+        assert_eq!(bytes, "echo é".as_bytes());
+        assert_eq!(decode_edited_command(b"echo \xc3\xa9\x80\x08x"), "echo éx");
+        pane.feed(b"\x1b]133;C\x07");
 
         pane.feed(b"\x1b]133;B\x07old command\x1b]133;C\x07");
         assert!(!pane.command_prompt_ready());
