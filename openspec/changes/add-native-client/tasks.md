@@ -76,7 +76,10 @@ unit.
 - [ ] G1 (THE-3230) create the separate GUI workspace and renderer foundation.
 - [ ] G2 (THE-3231) implement native desktop shell, frame pacing and help.
 - [ ] G3 (THE-3232) complete renderer display-list and image coverage.
-- [ ] G4a (THE-3233) implement GPU rendering foundations.
+- [ ] G4a (THE-3233) add the GUI aggregate gate: Linux lavapipe GPU tests with
+      required-adapter failure and CPU pixel comparison, wasm type-check only,
+      GUI dependency policy, and Windows MSVC compile coverage. Keep acceptance
+      evidence pending until the Linux VM checks pass.
 - [ ] G4b (THE-3234) complete GPU surface and rendering behavior.
 - [ ] G5 (THE-3236) add GUI session and terminal presentation.
 - [ ] G6 (THE-3237) implement sidebar and panel presentation.
