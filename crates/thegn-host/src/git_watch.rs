@@ -42,6 +42,10 @@ pub(crate) fn git_state_relative_path(
 /// component is `.git`. The git-path predicates match directory names such as
 /// `refs` and `logs`; reading them from the whole path would also match a
 /// directory of that name ABOVE the repository (`~/logs/repo/.git/index`).
+///
+/// A linked worktree's private gitdir `worktrees/<name>/` is skipped too:
+/// `<name>` is the worktree's directory name, not git structure, so a worktree
+/// named `refs` or `logs` must not make its `index` churn look like git state.
 fn below_dot_git(p: &std::path::Path) -> &std::path::Path {
     let mut tail = p;
     let mut rest = p.components();
@@ -49,6 +53,14 @@ fn below_dot_git(p: &std::path::Path) -> &std::path::Path {
         if component.as_os_str() == ".git" {
             tail = rest.as_path();
         }
+    }
+    let mut linked = tail.components();
+    if linked
+        .next()
+        .is_some_and(|first| first.as_os_str() == "worktrees")
+        && linked.next().is_some()
+    {
+        return linked.as_path();
     }
     tail
 }
@@ -64,7 +76,8 @@ fn below_dot_git(p: &std::path::Path) -> &std::path::Path {
 /// files, `COMMIT_EDITMSG` — never match, so they can never drive a refresh
 /// loop no matter what new files git starts writing.
 pub(crate) fn is_git_state_path(p: &std::path::Path) -> bool {
-    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let tail = below_dot_git(p);
+    let name = tail.file_name().and_then(|s| s.to_str()).unwrap_or("");
     if name.ends_with(".lock") {
         // The transient `*.lock` git writes while preparing a ref/HEAD update;
         // react to the final write that replaces it, not the lock churn.
@@ -72,8 +85,10 @@ pub(crate) fn is_git_state_path(p: &std::path::Path) -> bool {
     }
     // `logs/HEAD` (reflog) is appended on commit/checkout/reset/merge/rebase;
     // `refs/…` + `packed-refs` move on branch/tag updates; the rebase-* dirs
-    // and *_HEAD pseudo-refs track an in-progress sequencer operation.
-    below_dot_git(p).components().any(|c| {
+    // and *_HEAD pseudo-refs track an in-progress sequencer operation. The
+    // basename comes from the normalized tail so a worktree directory named
+    // `HEAD` or `packed-refs` is not mistaken for the state file.
+    tail.components().any(|c| {
         matches!(
             c.as_os_str().to_str(),
             Some("refs") | Some("logs") | Some("rebase-merge") | Some("rebase-apply")
@@ -96,14 +111,15 @@ pub(crate) fn is_git_state_path(p: &std::path::Path) -> bool {
 /// superset ("some ref moved", not specifically `main`) since the heal is a
 /// guarded, idempotent no-op whenever the checkout is already coherent.
 pub(crate) fn is_ref_move_path(p: &std::path::Path) -> bool {
-    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let tail = below_dot_git(p);
+    let name = tail.file_name().and_then(|s| s.to_str()).unwrap_or("");
     if name.ends_with(".lock") {
         return false; // react to the final write, not the lock churn
     }
     if name == "packed-refs" {
         return true;
     }
-    let comps: Vec<&str> = below_dot_git(p)
+    let comps: Vec<&str> = tail
         .components()
         .filter_map(|c| c.as_os_str().to_str())
         .collect();
@@ -138,10 +154,11 @@ pub(crate) fn is_remote_ref_path(p: &std::path::Path) -> bool {
 /// Commits on a branch move `refs/heads/…`, not `HEAD`, so this stays rare;
 /// detached-HEAD churn (a rebase) resolves to `NoPr` without a network call.
 pub(crate) fn is_head_move_path(p: &std::path::Path) -> bool {
-    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let tail = below_dot_git(p);
+    let name = tail.file_name().and_then(|s| s.to_str()).unwrap_or("");
     name == "HEAD"
         && in_dot_git(p)
-        && !below_dot_git(p)
+        && !tail
             .components()
             .any(|c| c.as_os_str() == "logs")
 }
@@ -276,21 +293,55 @@ pub(crate) fn plan_watches_with_cap(
 }
 
 pub(crate) fn count_recursive_watches(dir: &std::path::Path, remaining: usize) -> Option<usize> {
-    let mut count = 1usize;
-    if count > remaining {
+    let mut chain = Vec::new();
+    count_recursive_watches_in(dir, remaining, &mut chain)
+}
+
+/// `chain` holds the directories walked from the counted root down to `dir`.
+fn count_recursive_watches_in(
+    dir: &std::path::Path,
+    remaining: usize,
+    chain: &mut Vec<std::path::PathBuf>,
+) -> Option<usize> {
+    if remaining == 0 {
         return None;
     }
+    chain.push(dir.to_path_buf());
+    let result = count_children(dir, remaining, chain);
+    chain.pop();
+    result
+}
+
+/// `dir`'s own watch plus every directory a recursive watch registers below
+/// it, or `None` past `remaining`.
+fn count_children(
+    dir: &std::path::Path,
+    remaining: usize,
+    chain: &mut Vec<std::path::PathBuf>,
+) -> Option<usize> {
+    let mut count = 1usize;
     if let Ok(rd) = std::fs::read_dir(dir) {
         for entry in rd.flatten() {
-            if !entry.file_type().map(|ty| ty.is_dir()).unwrap_or(false) {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            // `watcher_config` keeps notify's default `follow_symlinks`, so a
+            // recursive watch also walks a linked directory, except a link
+            // back to a directory of the same walk (a loop).
+            let walked = kind.is_dir()
+                || (kind.is_symlink()
+                    && std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_dir())
+                    && !links_into_chain(&path, chain));
+            if !walked {
                 continue;
             }
-            let path = entry.path();
-            // RecursiveMode::Recursive registers every real directory below
-            // this entry, including paths pruned from the explicit plan.
-            count = count.checked_add(count_recursive_watches(
+            // RecursiveMode::Recursive registers every directory below this
+            // entry, including paths pruned from the explicit plan.
+            count = count.checked_add(count_recursive_watches_in(
                 &path,
                 remaining.saturating_sub(count),
+                chain,
             )?)?;
             if count > remaining {
                 return None;
@@ -298,6 +349,17 @@ pub(crate) fn count_recursive_watches(dir: &std::path::Path, remaining: usize) -
         }
     }
     Some(count)
+}
+
+/// Whether the directory symlink `link` resolves to a directory already on
+/// the walk's `chain`, which notify skips as a loop.
+fn links_into_chain(link: &std::path::Path, chain: &[std::path::PathBuf]) -> bool {
+    let Ok(target) = std::fs::canonicalize(link) else {
+        return true;
+    };
+    chain
+        .iter()
+        .any(|walked| std::fs::canonicalize(walked).is_ok_and(|walked| walked == target))
 }
 
 #[cfg(test)]
@@ -313,8 +375,9 @@ fn plan_descend(
         for e in rd.flatten() {
             // Only directories carry watches; a file is covered by its parent.
             // `file_type` on the dirent avoids a stat per entry, and a symlink
-            // is deliberately not followed — recursing through one can leave the
-            // tree, and `notify` does not follow them either.
+            // is deliberately not descended for pruning — recursing through one
+            // can leave the tree. A recursive watch above it still follows it
+            // (see `count_recursive_watches`).
             if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 continue;
             }
@@ -670,6 +733,62 @@ mod tests {
     }
 
     #[test]
+    fn linked_worktree_names_are_not_read_as_git_structure() {
+        use std::path::{Path, PathBuf};
+        // The main checkout's watcher sees every linked worktree's private
+        // gitdir under `.git/worktrees/<name>/` with only `/repo/.git` as its
+        // root. A worktree named `refs` or `logs` must not turn its index
+        // stat-cache churn into a refresh storm or a ref-move heal.
+        let roots = vec![PathBuf::from("/repo/.git")];
+        let ig = crate::diff_watch::IgnoreRules::new(
+            Path::new("/repo"),
+            ignore::gitignore::Gitignore::empty(),
+        );
+        for name in ["refs", "logs", "rebase-merge", "packed-refs", "HEAD", "feat"] {
+            let at = |rel: &str| PathBuf::from(format!("/repo/.git/worktrees/{name}/{rel}"));
+            let rel = |rel: &str| git_state_relative_path(&at(rel), &roots);
+            assert!(!is_git_state_path(&at("index")), "{name}");
+            assert!(!watcher_path_triggers_refresh(&at("index"), &roots, &ig));
+            assert!(!is_ref_move_path(&rel("index")), "{name}");
+            assert!(!is_ref_move_path(&rel("HEAD")), "{name}");
+            assert!(!is_git_state_path(&at("COMMIT_EDITMSG")), "{name}");
+            // Real state in that gitdir still counts.
+            assert!(is_git_state_path(&at("HEAD")), "{name}");
+            assert!(is_git_state_path(&at("logs/HEAD")), "{name}");
+            assert!(is_head_move_path(&rel("HEAD")), "{name}");
+            assert!(!is_head_move_path(&rel("logs/HEAD")), "{name}");
+        }
+        // The worktree directory itself is not the special state file it is
+        // named after: creating/removing it must not look like a ref/HEAD move.
+        for name in ["packed-refs", "HEAD"] {
+            let event = PathBuf::from(format!("/repo/.git/worktrees/{name}"));
+            let rel = git_state_relative_path(&event, &roots);
+            assert!(!is_git_state_path(&event), "{name} dir");
+            assert!(
+                !watcher_path_triggers_refresh(&event, &roots, &ig),
+                "{name} dir"
+            );
+            assert!(!is_ref_move_path(&rel), "{name} dir");
+            assert!(!is_head_move_path(&rel), "{name} dir");
+            // Real state files inside that directory still count.
+            let head = event.join("HEAD");
+            assert!(is_git_state_path(&head), "{name} dir HEAD");
+            assert!(
+                watcher_path_triggers_refresh(&head, &roots, &ig),
+                "{name} dir HEAD"
+            );
+            assert!(
+                is_head_move_path(&git_state_relative_path(&head, &roots)),
+                "{name} dir HEAD"
+            );
+        }
+        // The shared `.git/worktrees` bookkeeping is not a ref move either.
+        assert!(!is_ref_move_path(Path::new("/repo/.git/worktrees/refs")));
+        // Shared refs are unaffected.
+        assert!(is_ref_move_path(Path::new("/repo/.git/refs/heads/main")));
+    }
+
+    #[test]
     fn git_events_use_the_most_specific_resolved_git_root() {
         use std::path::{Path, PathBuf};
 
@@ -896,6 +1015,37 @@ mod tests {
             count_recursive_watches(&recursive, 16),
             Some(4),
             "RecursiveMode::Recursive registers src, a, node_modules, and x"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recursive_watch_count_follows_directory_symlinks_like_notify() {
+        // notify's default config follows a linked directory in a recursive
+        // watch, so a tracked link to a large tree must count against the cap.
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let src = base.join("wt/src");
+        let ext = base.join("ext");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(ext.join("a/b/c")).unwrap();
+        std::os::unix::fs::symlink(&ext, src.join("link")).unwrap();
+        // Links back into the walk are loops that notify skips.
+        std::os::unix::fs::symlink(&src, src.join("self")).unwrap();
+        std::os::unix::fs::symlink(&ext, ext.join("a/b/c/back")).unwrap();
+        // A link to a file is not a watch.
+        std::fs::write(base.join("file"), "x").unwrap();
+        std::os::unix::fs::symlink(base.join("file"), src.join("file-link")).unwrap();
+
+        assert_eq!(
+            count_recursive_watches(&src, 64),
+            Some(5),
+            "src, link, and the linked a, b and c"
+        );
+        assert_eq!(
+            count_recursive_watches(&src, 4),
+            None,
+            "the linked tree counts toward the cap"
         );
     }
 

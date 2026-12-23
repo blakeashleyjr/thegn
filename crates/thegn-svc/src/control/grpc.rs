@@ -220,13 +220,23 @@ impl GrpcControl {
                 move || -> Result<Result<AuthCtx, auth::AuthFailure>, ()> {
                     let store = store.lock().map_err(|_| ())?;
                     let now = now_ms();
-                    Ok(auth::verify_detailed(&*store, &token, now).map(|ctx| {
-                        let ctx = ctx.on_listener(lead_listener);
-                        if ctx.lead_confined && lead_token_ttl_secs > 0 {
-                            auth::slide_lead_expiry(&*store, &ctx, now, lead_token_ttl_secs);
-                        }
-                        ctx
-                    }))
+                    Ok(
+                        auth::verify_detailed_with_lifetime(&*store, &token, now).map(
+                            |(ctx, lifetime)| {
+                                let ctx = ctx.on_listener(lead_listener);
+                                if ctx.lead_confined && lead_token_ttl_secs > 0 {
+                                    auth::slide_lead_expiry_from(
+                                        &*store,
+                                        &ctx,
+                                        lifetime,
+                                        now,
+                                        lead_token_ttl_secs,
+                                    );
+                                }
+                                ctx
+                            },
+                        ),
+                    )
                 },
             )
             .await;
@@ -569,7 +579,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::SearchSessionsRequest>,
     ) -> Result<Response<proto::SessionSearchReply>, Status> {
-        self.authed(&req, Verb::SearchSessions).await?;
+        let ctx = self.authed(&req, Verb::SearchSessions).await?;
         let request = req.into_inner();
         let query = bounded_string(request.query, "query")?;
         if query.trim().is_empty() {
@@ -604,7 +614,10 @@ impl Control for GrpcControl {
             .search_sessions(&query, worktree.as_deref(), request.regex)
             .await
             .map_err(Status::from)?;
-        Ok(Response::new(session_search_to_proto(reply)))
+        // A Lead-confined search has credential shapes redacted, as on HTTP.
+        Ok(Response::new(session_search_to_proto(
+            super::http::redact_search_for(&ctx, reply),
+        )))
     }
 
     type AttachStream = EventStream;

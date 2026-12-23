@@ -5,6 +5,10 @@ Measured numbers only. Nothing here is a target; targets live in
 section records the machine, versions and command, so a number can be reproduced
 or discarded.
 
+## Blocking-pool admission under saturated background work (THE-655)
+
+The checked-in raw records were produced by an earlier harness revision and are retained as historical data only. Corrected paired evidence has not been regenerated, so no latency or sizing conclusion is currently supported. The measurement model, limitations and follow-up are in [pool-sizing-experiment.md](pool-sizing-experiment.md). No default was changed.
+
 ## gix native diff vs Git CLI (THE-673)
 
 ### Method

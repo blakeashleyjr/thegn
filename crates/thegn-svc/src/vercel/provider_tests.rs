@@ -24,6 +24,8 @@ pub(super) struct FakeApi {
     pub(super) stateful: bool,
     pub(super) delete_fails: bool,
     pub(super) snapshots: Vec<String>,
+    /// Pause the next snapshot listing until the test releases it.
+    pub(super) snapshots_pause: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// `run` answers SessionStopped this many times before succeeding.
     pub(super) run_stopped: Mutex<u32>,
     /// `run_detached` answers SessionStopped this many times before succeeding.
@@ -417,6 +419,10 @@ impl Api for FakeApi {
     fn snapshots_for<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(Vec<String>, bool)>> {
         Box::pin(async move {
             self.record(format!("snapshots {name}"));
+            let pause = self.snapshots_pause.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause.notified().await;
+            }
             Ok((self.snapshots.clone(), !self.snapshots_incomplete))
         })
     }
@@ -742,6 +748,216 @@ async fn destroy_deletes_the_snapshots() {
         ]
     );
     assert!(registry::read_at(ledger.path(), NAME).is_none());
+}
+
+/// A sandbox already absent from this account whose ledger record another
+/// Vercel account wrote (here: the env's project id changed after create) is
+/// not ours to clean: its snapshots by name in this project are left alone and
+/// the record survives `destroy` for the account that can still see it.
+#[tokio::test]
+async fn destroy_of_an_absent_sandbox_refuses_another_accounts_record() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let mut foreign = ledger_record(NAME, "ready");
+    foreign.account = "acct1-another-project".into();
+    registry::write_at(ledger.path(), &foreign).unwrap();
+    let fake = Arc::new(FakeApi {
+        snapshots: vec!["snap_1".into()],
+        ..FakeApi::default()
+    });
+    fake.gets.lock().unwrap().push_back(None);
+    let error = provider(&fake, ledger.path(), 2)
+        .destroy(NAME)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("another vercel account"),
+        "{error:#}"
+    );
+    assert_eq!(fake.count("snapshots"), 0, "{:?}", fake.calls());
+    assert_eq!(fake.count("delete_snapshot"), 0, "{:?}", fake.calls());
+    let kept = registry::read_at(ledger.path(), NAME).expect("record kept");
+    assert_eq!(kept.account, "acct1-another-project");
+
+    // This account's own record still clears the snapshots and the record.
+    let fake = Arc::new(FakeApi {
+        snapshots: vec!["snap_1".into()],
+        ..FakeApi::default()
+    });
+    fake.gets.lock().unwrap().push_back(None);
+    let own = provider(&fake, ledger.path(), 2);
+    let mut mine = ledger_record(NAME, "ready");
+    mine.account = own.account().unwrap();
+    registry::write_at(ledger.path(), &mine).unwrap();
+    own.destroy(NAME).await.unwrap();
+    assert_eq!(fake.count("delete_snapshot"), 1, "{:?}", fake.calls());
+    assert!(registry::read_at(ledger.path(), NAME).is_none());
+}
+
+/// A same-name record owned by another provider is never overwritten or
+/// removed by a Vercel destroy, even when the Vercel name is absent.
+#[tokio::test]
+async fn destroy_of_an_absent_sandbox_refuses_a_foreign_provider_record() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let mut foreign = ledger_record(NAME, "ready");
+    foreign.provider = "sprites".into();
+    registry::write_at(ledger.path(), &foreign).unwrap();
+    let fake = Arc::new(FakeApi {
+        snapshots: vec!["snap_1".into()],
+        ..FakeApi::default()
+    });
+    fake.gets.lock().unwrap().push_back(None);
+    let error = provider(&fake, ledger.path(), 2)
+        .destroy(NAME)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("provider sprites"),
+        "{error:#}"
+    );
+    assert_eq!(fake.count("delete"), 0, "{:?}", fake.calls());
+    assert_eq!(fake.count("snapshots"), 0, "{:?}", fake.calls());
+    assert_eq!(fake.count("delete_snapshot"), 0, "{:?}", fake.calls());
+    assert_eq!(registry::read_at(ledger.path(), NAME), Some(foreign));
+}
+
+/// A present controller-tagged sandbox does not make a foreign-account ledger
+/// record ours to delete: refuse before DELETE or snapshot cleanup.
+#[tokio::test]
+async fn destroy_of_a_present_sandbox_refuses_a_foreign_accounts_record() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let controller = crate::vps::controller::controller_id().unwrap();
+    let ledger = tempfile::tempdir().unwrap();
+    let mut foreign = ledger_record(NAME, "ready");
+    foreign.account = "acct1-another-project".into();
+    registry::write_at(ledger.path(), &foreign).unwrap();
+    let fake = Arc::new(FakeApi {
+        snapshots: vec!["snap_1".into()],
+        ..FakeApi::default()
+    });
+    fake.gets
+        .lock()
+        .unwrap()
+        .push_back(Some(tagged(NAME, &controller)));
+    let error = provider(&fake, ledger.path(), 2)
+        .destroy(NAME)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("another vercel account"),
+        "{error:#}"
+    );
+    assert_eq!(fake.count("delete"), 0, "{:?}", fake.calls());
+    assert_eq!(fake.count("snapshots"), 0, "{:?}", fake.calls());
+    assert_eq!(fake.count("delete_snapshot"), 0, "{:?}", fake.calls());
+    assert_eq!(registry::read_at(ledger.path(), NAME), Some(foreign));
+}
+
+/// A malformed ledger entry is not absence: destroy refuses before touching
+/// the remote sandbox or snapshots and leaves the file intact.
+#[tokio::test]
+async fn destroy_refuses_a_malformed_ledger_record() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let controller = crate::vps::controller::controller_id().unwrap();
+    let ledger = tempfile::tempdir().unwrap();
+    std::fs::write(ledger.path().join(format!("{NAME}.json")), b"not json").unwrap();
+    let fake = Arc::new(FakeApi {
+        snapshots: vec!["snap_1".into()],
+        ..FakeApi::default()
+    });
+    fake.gets
+        .lock()
+        .unwrap()
+        .push_back(Some(tagged(NAME, &controller)));
+    let error = provider(&fake, ledger.path(), 2)
+        .destroy(NAME)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("malformed"), "{error:#}");
+    assert_eq!(fake.count("delete"), 0, "{:?}", fake.calls());
+    assert_eq!(fake.count("snapshots"), 0, "{:?}", fake.calls());
+    assert_eq!(fake.count("delete_snapshot"), 0, "{:?}", fake.calls());
+    assert_eq!(
+        std::fs::read(ledger.path().join(format!("{NAME}.json"))).unwrap(),
+        b"not json"
+    );
+}
+
+/// A replacement record published while destroy cleans snapshots survives:
+/// retirement matches only the record captured before cleanup.
+#[tokio::test]
+async fn destroy_keeps_a_replacement_record_published_during_cleanup() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let controller = crate::vps::controller::controller_id().unwrap();
+    let ledger = tempfile::tempdir().unwrap();
+    let original_provider = provider(&Arc::new(FakeApi::default()), ledger.path(), 2);
+    let mut original = ledger_record(NAME, "ready");
+    original.account = original_provider.account().unwrap();
+    registry::write_at(ledger.path(), &original).unwrap();
+    let pause = Arc::new(tokio::sync::Notify::new());
+    let fake = Arc::new(FakeApi {
+        snapshots: vec!["snap_1".into()],
+        snapshots_pause: Mutex::new(Some(pause.clone())),
+        ..FakeApi::default()
+    });
+    {
+        let mut gets = fake.gets.lock().unwrap();
+        gets.push_back(Some(tagged(NAME, &controller)));
+        gets.push_back(None);
+    }
+    let destroy = {
+        let p = Arc::new(provider(&fake, ledger.path(), 2));
+        tokio::spawn(async move { p.destroy(NAME).await })
+    };
+    while fake.count("snapshots") == 0 {
+        tokio::task::yield_now().await;
+    }
+    let mut replacement = ledger_record(NAME, "creating");
+    replacement.account = "acct1-replacement".into();
+    registry::write_at(ledger.path(), &replacement).unwrap();
+    pause.notify_one();
+    destroy.await.unwrap().unwrap();
+    assert_eq!(fake.count("delete_snapshot"), 1, "{:?}", fake.calls());
+    assert_eq!(registry::read_at(ledger.path(), NAME), Some(replacement));
+}
+
+/// Failed-create cleanup captures the intent before DELETE and snapshots, so
+/// a replacement record published during cleanup survives its retirement.
+#[tokio::test]
+async fn failed_create_cleanup_keeps_a_replacement_record_published_during_cleanup() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let controller = crate::vps::controller::controller_id().unwrap();
+    let ledger = tempfile::tempdir().unwrap();
+    let pause = Arc::new(tokio::sync::Notify::new());
+    let fake = Arc::new(FakeApi {
+        snapshots: vec!["snap_1".into()],
+        snapshots_pause: Mutex::new(Some(pause.clone())),
+        ..FakeApi::default()
+    });
+    *fake.create.lock().unwrap() = Some(Err("vercel: connection reset by peer".into()));
+    {
+        let mut gets = fake.gets.lock().unwrap();
+        gets.push_back(Some(tagged(NAME, &controller)));
+        gets.push_back(None);
+    }
+    let create = {
+        let p = Arc::new(provider(&fake, ledger.path(), 2));
+        tokio::spawn(async move { p.create().await })
+    };
+    while fake.count("snapshots") == 0 {
+        tokio::task::yield_now().await;
+    }
+    let mut replacement = ledger_record(NAME, "creating");
+    replacement.account = "acct1-replacement".into();
+    registry::write_at(ledger.path(), &replacement).unwrap();
+    pause.notify_one();
+    let error = create.await.unwrap().unwrap_err();
+    assert!(
+        format!("{error:#}").contains("connection reset"),
+        "{error:#}"
+    );
+    assert_eq!(registry::read_at(ledger.path(), NAME), Some(replacement));
 }
 
 #[tokio::test]
@@ -1633,6 +1849,7 @@ fn env_allowlist_drops_credentials() {
         ("THEGN_API_TOKEN", "t"),
         ("THEGN_SIGNING_KEY", "k"),
         ("THEGN_CLIENT_SECRET", "s"),
+        ("THEGN_DISPATCH_CAPABILITY", "c"),
         (HOME_VAR, "/root"),
         ("TERM", "xterm-256color"),
         ("LANG", "C.UTF-8"),

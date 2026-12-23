@@ -80,7 +80,7 @@ daemon-backed; select it for the full session rollup. See [[bars]].
 
 ## Live sessions from any shell
 
-Scripts that use `api call sessions.open` should confirm the returned id with `thegn session list`.
+Scripts that use `api call sessions.open` should confirm the returned id with `thegn session list`. When an open requests a security-relevant field such as `secret_env_file_path`, the client requires the daemon to echo it in `honoured`; a daemon that predates the field is refused with `daemon-skew` and the fresh session is killed rather than reported as established.
 
 `thegn session list` shows what the daemon is holding. Each row has an id
 the other verbs take:
@@ -134,9 +134,13 @@ can't silently bug another session), and it needs a **write**-scoped token.
 
 Recordings are terminal output and can contain whatever secrets a tool printed,
 so files are written `0600` under a `0700` directory (`[recording] dir`, default
-`$XDG_STATE_HOME/thegn/recordings`), the API returns only the path — never the
+`$XDG_STATE_HOME/thegn/recordings`; a leading `~` or `~/` expands to `$HOME`,
+with the rest kept under it), the API returns only the path — never the
 contents — and a `[recording] max_bytes` cap finalizes a valid file instead of
-filling the disk. When the recording writer falls behind and its queue or the
+filling the disk. A leading `~` in `[recording] dir` expands against your real
+absolute home (a suffix like `~//tmp` stays under home), and when no usable
+home is available the default recordings directory is used instead. When the
+recording writer falls behind and its queue or the
 shared in-flight byte budget is full, recording drops output into marked gaps;
 status reports how many bytes were dropped. This is separate from the
 client-side whole-UI recorder (`Ctrl-Alt-r`) and from per-pane time-travel
@@ -146,7 +150,7 @@ Over the control API the same daemon also answers `GET /v1/worktrees` — the
 worktrees registered with thegn (path, branch, repo root, location) — so a
 thin client can list what it may open before calling `/v1/worktrees/open`.
 
-`thegn attach` with no argument lists sessions to pick from. It normally uses
+`thegn attach` with no argument lists live sessions to pick from. It normally uses
 the local unix socket. When both `THEGN_CONTROL_ADDR` and
 `THEGN_CONTROL_TOKEN` are set, it uses that scoped bearer-authenticated TCP
 endpoint instead.
@@ -169,7 +173,11 @@ refused key name is not echoed back.
 
 `--paste` sends the text as a paste: wrapped in the bracketed-paste markers
 when the pane asked for them, plain otherwise. Text containing the end marker
-is refused. `--paste` needs text and cannot be combined with `--key`.
+(in either its ESC or 8-bit CSI spelling) is refused in both modes. In
+bracketed mode the shared paste sanitizer also removes complete `ESC[200~`
+start markers and every escape and other control character except tab, newline
+and carriage return before wrapping; unbracketed paste of other text is left
+raw. `--paste` needs text and cannot be combined with `--key`.
 
 A send waits while you are typing in the pane. When keys you typed have no
 Enter after them, `session send` holds until the pane has been quiet for 3
@@ -304,13 +312,17 @@ For an ad-hoc plain worker, add `--track <issue-id>` to `session open`.
 This requires `--worktree` and records a plain, running dispatch row bound to
 the opened session, so `dispatch list`, `dispatch wait`, `dispatch verify`,
 and the sidebar can see it. An issue that already has an active dispatch row
-is refused before the session is opened, so no worker is launched only to be
-killed; the row insert re-runs that gate after the open, and a duplicate
-admitted in that gap still kills the new session. A headless worker that exits
-before the row insert completes can outpace the daemon's bounded exit lookup;
-the row is then left for reconciliation. `--track` cannot be combined with
-`--issue` or `--resume-work`; `--stage` may still layer launch settings onto
-the plain open.
+is refused before the session is opened: the reservation is written first and
+the opened session identity is published onto it. If publication fails because
+the row moved concurrently, no longer accepts a session, or is already bound
+to another session, only the new session is torn down and its own reservation
+is failed; a concurrent verdict or competing session binding is preserved.
+The refusal names the dispatch row, the validated new session id, and whether
+teardown succeeded; if teardown failed, it says the session may still be
+running and which row to inspect. A headless worker that exits before
+publication completes can outpace the daemon's bounded exit lookup; the row is
+then left for reconciliation. `--track` cannot be combined with `--issue` or
+`--resume-work`; `--stage` may still layer launch settings onto the plain open.
 
 A plain `session open` can read its prompt from `--brief-file <path>`; repeat
 `--vars key=value` to render bindings (without bindings, braces in the file
@@ -324,9 +336,12 @@ a stale file. The file is git-ignored only in thegn's own repo; elsewhere it
 is untracked unless you ignore it, and a worker's `git add -A` would commit it. If the tracker is unavailable, offline, or
 provider `none` and the stage prompt does not read issue fields, the file
 holds only the issue reference, `"fetched": false` and an error kind; if the
-prompt does read them, the dispatch is refused. A file that cannot be written
-(including a symlinked `.thegn` or `.thegn/maintenance`) refuses the dispatch
-before any roster row is claimed.
+prompt does read them, the dispatch is refused. A destination that is a
+symlink or not a regular file (including a symlinked `.thegn` or
+`.thegn/maintenance`) refuses the dispatch before any roster row is claimed.
+The final atomic publication can still fail if the path changes concurrently
+after admission; the claimed row is then closed `failed` and the refusal names
+the reservation.
 
 Opening a configured agent through the daemon, control API, MCP or automation
 is refused before launch when its rendered command exceeds 100 KiB. The error
@@ -473,6 +488,14 @@ machine (or another window) can attach.
    The code is printed **once**; only its hash is stored.
 3. The client redeems the URL for a token.
 
+When `[serve] health_bind` is set, `thegn serve` opens a second,
+unauthenticated listener that serves only `GET /health` and `GET /ready`. It is
+isolated from the control API, browser bundle, and pairing routes, so it
+cannot expose privileged routes or credentials. `/health` is liveness;
+`/ready` returns HTTP 503 unless the state database answers, the daemon is
+accepting sessions, and any configured Iroh relay is connected. Bind it only
+on a private interface.
+
 `thegn pair list` shows every pairing, its device kind (`phone`, or `-` for
 an ordinary token) and its state; `--json` also reports the device policy and
 the peer a device token is bound to. `thegn pair revoke
@@ -480,6 +503,7 @@ the peer a device token is bound to. `thegn pair revoke
 close within five seconds, terminates SSE and gRPC event/attach streams, and
 rejects attach input as soon as revocation is observed. Expiry has the same
 stream termination behavior.
+What a paired phone can and cannot do is in [[device-pairing-security]].
 
 A phone sees only sessions and overview worktrees in its allowlist; pid, cwd,
 recording paths and fork lineage are hidden.
@@ -546,11 +570,16 @@ For token-only setups (`[serve] local_admin = false`) with a custom
 Keep it out of shared or sandbox-mounted directories. At startup the daemon
 tightens a parent you own to `0700`, which removes any other user's access to
 that directory, and refuses a symlinked parent or one it cannot chmod or
-verify, such as a directory owned by another user. These Unix mode rules are
-Unix-only; Windows uses a named pipe secured by its DACL instead, and the
-Windows client checks that the pipe's server runs as the same user before it
-sends a token. `[daemon] socket` must be an absolute UTF-8 path; the daemon
-refuses to start on a relative or non-UTF-8 value and names it.
+verify, such as a directory owned by another user. An owned parent that lacks
+owner read permission (such as mode `0300`) is still repaired to `0700` through
+a pinned no-follow descriptor. A parent that also lacks owner search permission
+is refused on macOS rather than chmodded through a pathname; on Linux it is
+repaired through the held descriptor's procfs magic link when procfs is
+available and refused otherwise. These Unix mode rules are Unix-only; Windows
+uses a named pipe secured by its DACL instead, and the Windows client checks
+that the pipe's server runs as the same user before it sends a token.
+`[daemon] socket` must be an absolute UTF-8 path; the daemon refuses to start
+on a relative or non-UTF-8 value and names it.
 
 The receiving binary event decoder limits each event payload to 1 MiB.
 Truncated, malformed, and oversized binary messages close that client stream;
@@ -582,6 +611,14 @@ admission first, the open gets "daemon is shutting down". A daemon started by
 `thegn serve` never idle-exits and does not expire relay session leases. It
 continues provider reaping, measurement scans, and reminder evaluation without
 a UI attached.
+
+The queues keep moving without a UI too. Every daemon sweeps merged worktrees
+past their grace period on its maintenance pass (`thegn help merge-queue`),
+and a `thegn serve` daemon drives an enabled PR queue on its own, without
+`[daemon] headless_producers` (`thegn help pr-queue`). A merge-queue drain the
+daemon runs (`merge.drain`) writes each transition to the queue row and the
+outcome to the notification inbox, so it finishes with nobody attached and a
+client that connects later sees where it got to.
 
 ## Turning it off
 

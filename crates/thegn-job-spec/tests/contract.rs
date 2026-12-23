@@ -1010,10 +1010,109 @@ fn secondary_panic_payload_drop_does_not_skip_hooks_or_replace_first_panic() {
 }
 
 #[test]
+fn concurrent_cancel_waits_for_the_first_callers_hooks() {
+    // THE-3779: a second cancel() saw the already-drained hook list and
+    // returned while the first caller's slow hook was still running.
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    let cancel = SelectedCancel::new();
+    let (started_tx, started_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let hook_done = Arc::new(AtomicBool::new(false));
+    let done = hook_done.clone();
+    cancel.on_cancel(move || {
+        started_tx.send(()).unwrap();
+        release_rx.lock().unwrap().recv().unwrap();
+        done.store(true, Ordering::SeqCst);
+    });
+
+    let first = {
+        let cancel = cancel.clone();
+        std::thread::spawn(move || cancel.cancel())
+    };
+    started_rx.recv().unwrap();
+
+    let (returned_tx, returned_rx) = mpsc::channel::<bool>();
+    let second = {
+        let cancel = cancel.clone();
+        let hook_done = hook_done.clone();
+        std::thread::spawn(move || {
+            cancel.cancel();
+            returned_tx.send(hook_done.load(Ordering::SeqCst)).unwrap();
+        })
+    };
+    assert!(
+        returned_rx
+            .recv_timeout(Duration::from_millis(200))
+            .is_err(),
+        "second cancel returned while the first caller's hook was still running"
+    );
+    release_tx.send(()).unwrap();
+    assert!(
+        returned_rx.recv().unwrap(),
+        "second cancel returned before hook delivery completed"
+    );
+    first.join().unwrap();
+    second.join().unwrap();
+}
+
+#[test]
+fn a_hook_that_cancels_its_own_token_does_not_deadlock() {
+    // THE-3779: waiting for an in-progress delivery must not block the
+    // delivering thread when one of its hooks calls cancel() again.
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let cancel = SelectedCancel::new();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let inner = cancel.clone();
+    let count = runs.clone();
+    cancel.on_cancel(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        inner.cancel();
+    });
+    cancel.cancel();
+    cancel.cancel();
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+}
+
+
+#[test]
 fn cache_key_interpolation_hashes_only_a_snapshot_file() {
     let invalid = EXAMPLE.replace("hash(package-lock.json)", "hash(test-results/)");
     assert_ne!(invalid, EXAMPLE);
     assert!(JobSpec::parse_yaml(&invalid).is_err(), "{invalid}");
+}
+
+#[test]
+fn cache_key_hash_argument_cannot_nest_or_reuse_expression_delimiters() {
+    // THE-3878: the validator reads up to the first `}`, so a nested `${` or
+    // a stray delimiter in the file argument would let a brace-matching or
+    // recursive parser derive a different key expression.
+    for file in [
+        "a${hash(b)",
+        "a${hash(b))",
+        "a$b",
+        "a{b",
+        "a(b",
+        "a)b",
+        "${hash(b)}",
+    ] {
+        let invalid = EXAMPLE.replace("hash(package-lock.json)", &format!("hash({file})"));
+        assert_ne!(invalid, EXAMPLE);
+        assert!(JobSpec::parse_yaml(&invalid).is_err(), "{invalid}");
+    }
+    for key in [
+        "pw-${hash(package-lock.json)}",
+        "pw-${hash(a/b.lock)}-${hash(c.lock)}-v1",
+    ] {
+        let valid = EXAMPLE.replace("playwright-${hash(package-lock.json)}", key);
+        assert_ne!(valid, EXAMPLE);
+        JobSpec::parse_yaml(&valid).unwrap();
+    }
 }
 
 #[test]

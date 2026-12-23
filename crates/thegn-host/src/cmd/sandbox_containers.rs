@@ -117,12 +117,14 @@ fn ctl_with(
 ) -> Result<()> {
     if !yes {
         require_confirmation_tty(has_tty)?;
-        if !confirm(&format!("{} {}?", op.core().label(), name)) {
-            thegn_core::outln!("aborted");
-            return Ok(());
-        }
     }
+    // Claim ownership and build the argv before asking: a foreign name is a
+    // hard error, never a prompt the user can decline into a silent no-op.
     let plans = plan()?;
+    if !yes && !confirm(&format!("{} {}?", op.core().label(), name)) {
+        thegn_core::outln!("aborted");
+        return Ok(());
+    }
     execute_plans(
         plans,
         &format!("could not {} {name}", op.core().label()),
@@ -154,17 +156,25 @@ pub fn logs(name: &str, tail: u32) -> Result<()> {
         run_argv(argv, LOG_TIMEOUT, LOG_OUTPUT_CAP)
     })?;
     let mut stdout = std::io::stdout().lock();
-    if let Err(error) = stdout.write_all(&result.stdout) {
+    if let Err(error) = stdout.write_all(render_log_stream(&result.stdout).as_bytes()) {
         tracing::debug!(%error, "container logs stdout closed");
     }
     if let Err(error) = stdout.flush() {
         tracing::debug!(%error, "container logs stdout flush failed");
     }
     let mut stderr = std::io::stderr().lock();
-    if let Err(error) = stderr.write_all(&result.stderr) {
+    if let Err(error) = stderr.write_all(render_log_stream(&result.stderr).as_bytes()) {
         tracing::debug!(%error, "container logs stderr closed");
     }
     Ok(())
+}
+
+/// Render container log bytes for the terminal: logs come from an untrusted
+/// container process, so neutralise controls, DEL, C1, and bidi/invisible
+/// formatting while preserving line breaks and tabs.
+fn render_log_stream(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    thegn_core::ci_log::inert_controls(&text).into_owned()
 }
 
 /// The core listing seam is deliberately passed in, just like
@@ -418,6 +428,21 @@ mod tests {
     }
 
     #[test]
+    fn ctl_claims_ownership_before_prompting() {
+        let error = ctl_with(
+            Control::Stop,
+            "postgres",
+            false,
+            true,
+            || control_plan(Control::Stop, "postgres"),
+            |_| -> bool { panic!("foreign name must fail before prompting") },
+            |_| -> CommandResult { panic!("foreign name must not invoke a runtime") },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("foreign container"), "{error}");
+    }
+
+    #[test]
     fn ctl_without_yes_on_non_tty_renders_hint_without_running_runtime() {
         let mut planned = false;
         let mut invoked = false;
@@ -456,6 +481,20 @@ mod tests {
         let plans = logs_plan("thegn-wt", 25).unwrap();
         assert!(plans.iter().all(|(_, argv)| !argv.contains(&"-f".into())));
         assert!(plans.iter().all(|(_, argv)| argv.contains(&"25".into())));
+    }
+
+    #[test]
+    fn logs_neutralize_terminal_controls_and_keep_line_formatting() {
+        let rendered = render_log_stream(
+            b"ok\r\nline\ttwo\nhostile \x1b]52;c;SGVsbG8=\x07\x1b[31mred\n",
+        );
+        assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+        assert!(!rendered.contains('\u{7}'), "{rendered:?}");
+        assert!(
+            rendered.contains("^[]52;c;SGVsbG8=\\u{7}^[[31mred"),
+            "{rendered:?}"
+        );
+        assert!(rendered.contains("ok\r\nline\ttwo\n"), "{rendered:?}");
     }
 
     #[test]
