@@ -2080,6 +2080,39 @@ mod tests {
         "cancel",
     ];
 
+    /// Reviewed plural resource names for `<plural-resource>.<verb>`. Add a
+    /// resource here only when its name is grammatically plural; a trailing
+    /// `s` alone is not enough (`status`, `process`, and `address` are singular).
+    /// Growing this vocabulary is a deliberate grammar change documented in
+    /// `openspec/specs/capability-catalog/spec.md`.
+    const GRAMMAR_PLURAL_RESOURCES: &[&str] = &[
+        "actions",
+        "agents",
+        "approvals",
+        "automations",
+        "bindings",
+        "connections",
+        "containers",
+        "dispatches",
+        "events",
+        "folders",
+        "forwards",
+        "issues",
+        "leases",
+        "notifications",
+        "pairings",
+        "plugins",
+        "producers",
+        "sessions",
+        "shares",
+        "tools",
+        "views",
+        "workers",
+        "workspaces",
+        "worktrees",
+        "zones",
+    ];
+
     /// Catalog ids that predate the grammar. Shrink-only: a new id outside
     /// the grammar fails `capability_ids_follow_the_grammar`, and an entry
     /// that no longer names a violating catalog row fails it too, so the
@@ -2247,7 +2280,7 @@ mod tests {
         if !snake(resource) || !snake(verb) {
             return Some("resource and verb must be snake_case".into());
         }
-        if !resource.ends_with('s') {
+        if !GRAMMAR_PLURAL_RESOURCES.contains(&resource) {
             return Some(format!("resource `{resource}` is not plural"));
         }
         if !GRAMMAR_CRUD_VERBS.contains(&verb) && !GRAMMAR_DOMAIN_VERBS.contains(&verb) {
@@ -2260,6 +2293,7 @@ mod tests {
     fn grammar_accepts_and_rejects_as_specified() {
         for ok in [
             "sessions.list",
+            "agents.get",
             "sessions.attach",
             "actions.invoke",
             "views.subscribe",
@@ -2277,6 +2311,10 @@ mod tests {
             "sessions.layout_update",
             "Sessions.list",
             "_sessions.list",
+            "status.get",
+            "process.list",
+            "address.create",
+            "session.list",
         ] {
             assert!(grammar_violation(bad).is_some(), "{bad}");
         }

@@ -1,8 +1,27 @@
-Verdict: implementation-ready
+Verdict: partial
 
-Fix pass, test-only change in `crates/thegn-core/src/db_tests.rs`:
-- Added helper `count_commits` (commit_hook counter, same pattern as `resolve_orphan_attention_prepares_one_update`).
-- `ack_attention_many_acks_and_retires_every_target_in_one_commit`: seeds a notification and a live session hand for three worktrees, acks two, asserts exactly one commit, two acks, one unread (`/wt/c`) and only hand `sc` left.
-- `mark_notifications_read_many_marks_only_the_given_ids_in_one_commit`: seeds three rows, dismisses two, asserts one commit and that the remaining unread id is the third.
+## Changes
 
-Unsure points: `conn_mut` is `pub(crate)` and db_tests is in-crate; the `hand(session, path, body, since)` helper signature was read at db_tests.rs:6942. Not compiled or run, per lane rules. The ratchet script was not run.
+- `crates/thegn-proto/src/capability.rs`: Added `GRAMMAR_PLURAL_RESOURCES` as the reviewed vocabulary used by `grammar_violation`. Added a valid plural-resource case and invalid `status.get`, `process.list`, `address.create`, and `session.list` cases. The shrink-only allowlist remains unchanged and is still checked against all catalog violations.
+- `openspec/specs/capability-catalog/spec.md`: Documented the vocabulary location and deliberate extension process. Changed grammar-gate wording from “fails the build” to “fails the catalog test.”
+- `.lane/commit-msg.txt`: Replaced the stale THE-3816 message with a THE-3964 fix-pass message.
+
+## Tests
+
+- `grammar_accepts_and_rejects_as_specified`: Covers a plural resource with a valid verb and rejects three singular resources ending in `s` plus the singular `session` resource.
+- `capability_ids_follow_the_grammar` (existing): Continues to reject new catalog violations and stale or duplicate allowlist entries under the corrected predicate.
+
+No build or tests were run, as required by the lane brief.
+
+## Uncertainty
+
+- `crates/thegn-proto/src/capability.rs`: The new `GRAMMAR_PLURAL_RESOURCES.contains(&resource)` call was checked against the slice `contains` signature and should type-check for `&[&str]` and `&str`, but could not be compiled under the no-build rule.
+- The resource names in the reviewed vocabulary were judged by their English plurality. No runtime or surface behavior changed.
+
+## Ratchets
+
+Ran the requested ratchet command. It printed many `ERROR` lines unrelated to this change, including the global tracked/ignored check, ignored-result and db-open violations, and stale entries across api-bypass, frontend-git, gui-direct-io, gui-route-literal, cli-direct-connect, and shared-frontend-io. The shared-frontend-io ratchet reports `crates/thegn-proto/src/capability.rs` as stale. I left these unrelated ratchets untouched rather than widening or rewriting their allowlists. `git diff --check` was clean.
+
+## Scope
+
+I deliberately left the unrelated workspace-wide ratchet errors untouched. The pre-existing grammar allowlist was not edited; the test validates it against the stricter predicate.

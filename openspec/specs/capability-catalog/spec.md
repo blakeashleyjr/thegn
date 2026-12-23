@@ -23,8 +23,12 @@ thegn is driven from outside through several doors — the control HTTP/WS API, 
 ### Requirement: Capability ids follow one grammar
 
 Every catalog id SHALL have the form `<plural-resource>.<verb>`: exactly one
-`.`, a snake_case resource named in the plural (`sessions`, `worktrees`,
+`.`, a snake_case resource from the reviewed plural-resource vocabulary in
+`crates/thegn-proto/src/capability.rs` (`sessions`, `worktrees`,
 `notifications`, never `session` or `notify`), and a verb from a closed set.
+The vocabulary is extended only by a deliberate grammar change after reviewing
+that the resource name is plural; a trailing `s` alone does not establish
+plurality (`status`, `process`, and `address` are singular).
 The closed set is the CRUD verbs `list`, `get`, `create`, `update`, `delete`
 plus a named domain-verb allowlist: `attach`, `detach`, `input`, `run`,
 `invoke`, `subscribe`, `search`, `cancel`. Synonyms of the CRUD verbs (`rm`,
@@ -32,18 +36,19 @@ plus a named domain-verb allowlist: `attach`, `detach`, `input`, `run`,
 domain-verb allowlist is a deliberate change to this requirement. A catalog
 unit test SHALL reject any id outside the grammar. Ids that predate the
 grammar SHALL be listed in a shrink-only allowlist inside that test: a new
-violating id fails the build, and an allowlist entry that no longer names a
-violating catalog id also fails, so the list only shrinks. Because ids are
-never renamed in place, an allowlisted id is retired by adding a grammatical
-row and keeping the old id as a deprecated alias until it is removed.
+violating id fails the catalog test, and an allowlist entry that no longer
+names a violating catalog id also fails, so the list only shrinks. Because ids
+are never renamed in place, an allowlisted id is retired by adding a
+grammatical row and keeping the old id as a deprecated alias until it is
+removed.
 
-#### Scenario: A new id outside the grammar fails the build
+#### Scenario: A new id outside the grammar fails the catalog test
 
 - **WHEN** a catalog row is added whose id has no `.`, a singular resource, or
   a verb outside the closed set, and it is not in the allowlist
 - **THEN** the grammar test fails naming the id and the rule it breaks
 
-#### Scenario: A stale allowlist entry fails the build
+#### Scenario: A stale allowlist entry fails the catalog test
 
 - **WHEN** an allowlisted id is removed from the catalog or now satisfies the
   grammar
