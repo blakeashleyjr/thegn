@@ -85,8 +85,14 @@ pub(crate) fn footer(bar: &LeadBar, cols: usize, rows: usize, jump_chord: &str) 
     }
     status.extend([sp(2)]);
     status.extend(lanes);
+    let lanes_end = status.len();
     status.extend([sp(2)]);
     status.extend(spawns);
+    if let Some(other) = other_lanes_seg(bar)
+        && seg::seg_width(&status) + seg::seg_width(std::slice::from_ref(&other)) <= cols
+    {
+        status.insert(lanes_end, other);
+    }
 
     let chip_start = seg::seg_width(&[
         sp(1),
@@ -103,6 +109,7 @@ pub(crate) fn footer(bar: &LeadBar, cols: usize, rows: usize, jump_chord: &str) 
         mark_tok,
         seg(word_tok, bar.state.word()),
         lanes_for_single(bar),
+        other_lanes_seg(bar),
         chip_for_single(bar, g),
         cols,
     );
@@ -256,6 +263,13 @@ fn hint_segs(
     out
 }
 
+/// ` +N` after the lanes meter: occupied lanes no automation budget counts.
+/// Callers add it only where the whole row still fits.
+fn other_lanes_seg(bar: &LeadBar) -> Option<Seg> {
+    bar.other_lanes()
+        .map(|n| seg(Tok::Slot(S::Dim), format!(" +{n}")))
+}
+
 fn lanes_for_single(bar: &LeadBar) -> Vec<Seg> {
     match bar.lanes {
         Some(meter) => {
@@ -297,6 +311,7 @@ fn single_line(
     mark_tok: Tok,
     word: Seg,
     lanes: Vec<Seg>,
+    other_lanes: Option<Seg>,
     chip: Option<Seg>,
     cols: usize,
 ) -> (Vec<Seg>, Option<std::ops::Range<usize>>) {
@@ -335,6 +350,11 @@ fn single_line(
     };
     let used = seg::seg_width(&out);
     out.extend(seg::cut(&lanes, cols.saturating_sub(used)));
+    if let Some(other) = other_lanes
+        && used + seg::seg_width(&lanes) + seg::seg_width(std::slice::from_ref(&other)) <= cols
+    {
+        out.push(other);
+    }
     (out, approvals)
 }
 
@@ -353,6 +373,7 @@ mod tests {
             approvals,
             first_request: Some("THE-1 review".into()),
             lanes: Some(Meter { used: 2, limit: 4 }),
+            all_lanes: None,
             spawns: Some(Meter { used: 3, limit: 8 }),
             last: Some("asked THE-1 review".into()),
             last_age: Some("2m".into()),
@@ -417,6 +438,29 @@ mod tests {
         assert!(text(&foot.rows[1].line).contains("y/n"));
         assert!(text(&foot.rows[1].line).contains("Alt i"));
         assert!(range.start < range.end);
+    }
+
+    /// Regression (THE-4047): the footer read `lanes 0/2` while ten lanes
+    /// from `thegn agent run` were running.
+    #[test]
+    fn footer_counts_lanes_from_other_launchers() {
+        let mut lead = bar(LeadState::Idle, Some(0));
+        lead.lanes = Some(Meter { used: 0, limit: 2 });
+        lead.all_lanes = Some(10);
+        // Three rows, two rows, one row.
+        for (cols, rows, status) in [(80, 40, 1), (44, 40, 0), (44, 12, 0)] {
+            let foot = footer(&lead, cols, rows, "Alt i");
+            let line = text(&foot.rows[status].line);
+            assert!(line.contains("lanes 0/2 +10"), "{cols}x{rows}: {line:?}");
+        }
+        // Too narrow for the suffix: the row is the one without it.
+        let with = text(&footer(&lead, 22, 12, "Alt i").rows[0].line);
+        for all_lanes in [Some(0), None] {
+            lead.all_lanes = all_lanes;
+            let line = text(&footer(&lead, 80, 40, "Alt i").rows[1].line);
+            assert!(!line.contains('+'), "{all_lanes:?}: {line:?}");
+            assert_eq!(with, text(&footer(&lead, 22, 12, "Alt i").rows[0].line));
+        }
     }
 
     /// Regression: the one-row footer (rows < 16) dropped the state word the

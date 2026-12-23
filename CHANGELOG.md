@@ -7,6 +7,10 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The automation lane meter and lane admission use one occupancy rule: finished, parked and exited rows no longer hold a slot. `thegn lead status` and the Lead footer also show lanes started by other launchers.
+
 ## [0.1.0-alpha.183] — 2026-12-19
 
 ### Fixed

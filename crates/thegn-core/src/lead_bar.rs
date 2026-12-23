@@ -73,6 +73,8 @@ pub struct LeadBar {
     /// `<issue> <stage>` of the newest pending request.
     pub first_request: Option<String>,
     pub lanes: Option<Meter>,
+    /// Every occupied lane, any launcher; None when usage is unreadable.
+    pub all_lanes: Option<u32>,
     pub spawns: Option<Meter>,
     pub last: Option<String>,
     pub last_age: Option<String>,
@@ -80,6 +82,16 @@ pub struct LeadBar {
 }
 
 impl LeadBar {
+    /// Occupied lanes beyond the budgeted ones the `lanes` meter shows
+    /// (`thegn agent run`, the Lead, a manual dispatch); None when there are
+    /// none or usage is unreadable. Never overstated: a budgeted lane without
+    /// an occupied dispatch row (in flight, or a parked autopilot run) offsets
+    /// one. [`Self::all_lanes`] is exact.
+    pub fn other_lanes(&self) -> Option<u32> {
+        let other = self.all_lanes?.saturating_sub(self.lanes?.used);
+        (other > 0).then_some(other)
+    }
+
     /// "1 approval", "2 approvals", "99+ approvals"; None for 0 or unreadable.
     pub fn approvals_text(&self) -> Option<String> {
         self.approvals
@@ -142,6 +154,7 @@ pub fn summarize(inputs: LeadInputs) -> LeadBar {
         used: usage.spawns_24h,
         limit: inputs.limits.max_spawns_per_day,
     });
+    let all_lanes = usage.map(|usage| usage.all_lanes);
     let error = inputs
         .launch_error
         .map(|error| crate::info_model::clean(&error, ERROR_MAX_CHARS));
@@ -190,6 +203,7 @@ pub fn summarize(inputs: LeadInputs) -> LeadBar {
         approvals,
         first_request,
         lanes,
+        all_lanes,
         spawns,
         last,
         last_age,
@@ -336,6 +350,7 @@ mod tests {
             },
             usage: Ok(BudgetUsage {
                 active_lanes: 2,
+                all_lanes: 5,
                 spawns_24h: 3,
             }),
             pending: Ok(Vec::new()),
@@ -360,6 +375,19 @@ mod tests {
         for (state, word) in words {
             assert_eq!(state.word(), word);
         }
+    }
+
+    #[test]
+    fn summarize_shows_lanes_from_every_launcher() {
+        let bar = summarize(inputs());
+        assert_eq!(bar.all_lanes, Some(5));
+        assert_eq!(bar.other_lanes(), Some(3));
+
+        let mut input = inputs();
+        input.usage = Err("unreadable".to_string());
+        let bar = summarize(input);
+        assert_eq!(bar.all_lanes, None);
+        assert_eq!(bar.other_lanes(), None);
     }
 
     #[test]

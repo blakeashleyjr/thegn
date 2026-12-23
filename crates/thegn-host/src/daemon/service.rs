@@ -9908,6 +9908,7 @@ pub(crate) mod tests {
         let usage = |active_lanes, spawns_24h| {
             Ok(BudgetUsage {
                 active_lanes,
+                all_lanes: 0,
                 spawns_24h,
             })
         };

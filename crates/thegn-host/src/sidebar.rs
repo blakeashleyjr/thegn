@@ -3203,6 +3203,7 @@ mod tests {
             approvals: Some(0),
             first_request: None,
             lanes: None,
+            all_lanes: None,
             spawns: None,
             last: None,
             last_age: None,

@@ -181,6 +181,11 @@ it. Its height follows the panel:
  PROJ-12 review asked 4m              Alt i
 ```
 
+`lanes` is the automation lane budget. `+N` after it counts occupied lanes from
+other launchers, such as `thegn agent run`; those are not budgeted, and the
+suffix is left out where the row has no room for it. `thegn lead status` prints
+the full count as `all lanes`.
+
 The state word is the first of these that applies:
 
 1. **error**: the last launch of the Lead was refused;

@@ -296,6 +296,7 @@ fn status_json(v: &StatusView) -> serde_json::Value {
             "usage": match &v.usage {
                 Ok(u) => serde_json::json!({
                     "active_lanes": u.active_lanes,
+                    "all_lanes": u.all_lanes,
                     "spawns_24h": u.spawns_24h,
                 }),
                 Err(e) => serde_json::json!({ "error": e }),
@@ -319,6 +320,10 @@ fn format_status(v: &StatusView) -> Vec<String> {
             out.push(format!(
                 "lanes:  {} of {} active ([automations] max_concurrent_lanes)",
                 u.active_lanes, v.limits.max_concurrent_lanes
+            ));
+            out.push(format!(
+                "all lanes: {} occupied (every launcher; not budgeted)",
+                u.all_lanes
             ));
             out.push(format!(
                 "spawns: {} of {} in the last 24 h ([automations] max_spawns_per_day)",
@@ -639,6 +644,7 @@ mod tests {
             },
             usage: Ok(BudgetUsage {
                 active_lanes: 1,
+                all_lanes: 10,
                 spawns_24h: 5,
             }),
             pending_approvals: Ok(vec![PendingView {
@@ -736,6 +742,7 @@ mod tests {
         let lines = format_status(&view());
         assert!(lines[0].contains("PAUSED"), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("1 of 2 active")));
+        assert!(lines.iter().any(|l| l.contains("all lanes: 10 occupied")));
         assert!(lines.iter().any(|l| l.contains("5 of 12 in the last 24 h")));
         assert!(lines.iter().any(|l| l == "pending approvals: 1"));
         assert!(
@@ -779,6 +786,8 @@ mod tests {
         let j = status_json(&v);
         assert_eq!(j["paused"], true);
         assert_eq!(j["budget"]["max_concurrent_lanes"], 2);
+        assert_eq!(j["budget"]["usage"]["active_lanes"], 1);
+        assert_eq!(j["budget"]["usage"]["all_lanes"], 10);
         assert_eq!(j["budget"]["usage"]["spawns_24h"], 5);
         assert_eq!(j["pending_approvals"]["error"], "down");
         assert_eq!(j["lanes"][0]["rule"], "nightly");
