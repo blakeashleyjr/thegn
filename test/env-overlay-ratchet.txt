@@ -81,8 +81,6 @@
 # audio or transcription through an environment alias.
 # client.* is reviewed host identity, consent, and placement policy; ambient
 # overrides must not silently change which machine receives client operations.
-# workflow.default and workflow.paused are reviewed workflow policy, not
-# ambient launcher switches.
 
 accounts.dir
 accounts.name
@@ -653,8 +651,6 @@ voice.model
 voice.model_path
 voice.timeout_seconds
 voice.vocabulary
-workflow.default
-workflow.paused
 # workers.* — routing, spend limits, and model defaults are reviewed operator
 # policy; they must not vary through ambient launcher environment.
 workers.agents_may_raise_budget

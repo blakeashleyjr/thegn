@@ -2075,67 +2075,6 @@ command = "git diff"
 # on_blocked = "escalate"
 # requires = []
 
-# ── Declarative workflows ([workflow] and [workflows.<name>]) ───────────────
-# Workflow charts are format-neutral configuration data. `next` can be one
-# destination name or an ordered list of conditional `{ if, goto }` rules.
-# Legacy [[pipeline.stages]] above is projected into the reserved in-memory
-# `pipeline` workflow. Define another name here for a custom chart.
-# [workflow]
-# default = "project"
-# paused = false
-# select = [{ labels_any = ["urgent"], workflow = "project" }]
-#
-# [workflows.project]
-# start = "implement"
-# max_total_step_runs = 20
-# [[workflows.project.steps]]
-# name = "implement"
-# kind = "implement"          # implement | review | docs | agent | gate | approval | lead_decision | land
-# when = { all = [{ label = "urgent" }, { any = [{ path = "src/**" }, { not = { tests = "test-failure" } }] }, { verdict = "pass" }, { cost = ">=10" }, { visits = "<2" }] }
-# agent = "coder"
-# prompt = "Implement the requested change."
-# inputs = []
-# after = []
-# verdicts = ["pass", "fail", "needs_human"]
-# block_verdict = "needs_human"
-# block_severity = "high"
-# failover = "reviewer"
-# next = "review"
-#
-# [[workflows.project.steps]]
-# name = "review"
-# kind = "review"
-# inputs = ["implement"]
-# after = ["implement"]
-# verdict_of = "implement"
-# requires = ["parent_artifact"]
-# use = "implement"
-# max_visits = 2
-# max_step_runs = 4
-# on_exhausted = "gate"
-# verdicts = ["pass", "fail", "needs_human"]
-# next = [
-#   { if = { verdict = "pass" }, goto = "decision" },
-#   { if = { verdict = "fail" }, goto = "implement" },
-#   { goto = "decision" },
-# ]
-#
-# [[workflows.project.steps]]
-# name = "decision"
-# kind = "lead_decision"
-# choices = ["gate", "land"]
-# next = "gate"
-#
-# [[workflows.project.steps]]
-# name = "gate"
-# kind = "gate"
-# tasks = ["nextest"]
-# next = "land"
-#
-# [[workflows.project.steps]]
-# name = "land"
-# kind = "land"
-#
 # Headless transport-error retry (THE-86): the daemon parks nonzero exits for
 # human review unless a future trusted typed exit signal is available. Final
 # terminal screen is ignored as exit evidence and never authorizes a relaunch.

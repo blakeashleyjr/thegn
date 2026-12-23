@@ -531,22 +531,6 @@ impl PipelineStage {
     }
 }
 
-/// Resolve the stage's launch values with the same precedence and diagnostics
-/// used by legacy pipeline launches.
-pub(crate) fn effective_stage_launch(
-    config: &Config,
-    stage: &PipelineStage,
-) -> Result<crate::agent_task::EffectiveAgent, String> {
-    let effective = crate::agent_task::effective_agent_with(
-        config,
-        &stage.agent,
-        stage.stage_name(),
-        &[],
-        false,
-    )?;
-    effective.permission_args().map(|_| effective)
-}
-
 impl Pipeline {
     /// Look up a stage by name (first wins — duplicates are a hard validation
     /// error, so this only differs from "the" stage in an invalid config).

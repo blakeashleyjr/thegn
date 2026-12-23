@@ -98,6 +98,11 @@ warned about, but canonical writes and generated references emit only the
 project spellings. Tracker-owned `workspace_id`, `workspace_slug`, and
 `project_id` keys are unrelated and remain unchanged.
 
+The former `[workflow]` and `[workflows.<name>]` tables were removed: nothing
+ran them. A config that still has them loads with one warning and both tables
+ignored; delete them, and use `[[pipeline.stages]]` (see [[lead]]) for the
+agent-stage chart.
+
 The file is watched, and every key has a reload class. Most display
 settings apply live: the sidebar, theme, bars, weather, calendar, panel,
 keys, voice and LSP. Notification routing and push sinks, `[[plugins]]`
@@ -885,7 +890,7 @@ silently not applied: `[accounts]`, `[actions]`, `[[agents]]`, `[apps]`,
 `[pr_queue]`, `[presets]`, `[profiles]`, `[project.<slug>]`, `[remote]`,
 `[sandbox]` (including nested tables), `[secrets]`, `[serve]`, `[share]`, `[skills]`,
 `[stats]`, `[tasks]`, `[[tools]]`, `[toolchain]`, `[usage]`, `[voice]`, `[watch]`,
-`[weather]`, `[workers]`, `[workflow]`, `[workflows.<name>]`,
+`[weather]`, `[workers]`,
 `[workspace.<slug>]` (the legacy spelling),
 `[worktree_templates]`, and `[zone.*]`. The per-project overlay
 `[project.<slug>]` (also written `[workspace.<slug>]`, which is normalized to

@@ -186,8 +186,6 @@ const SECURITY_RELEVANT_ROOTS: &[&str] = &[
     "usage",
     "voice",
     "workers",
-    "workflow",
-    "workflows",
     "watch",
     "weather",
     "workspace",
@@ -1421,9 +1419,6 @@ pub(crate) fn typed_semantic_errors_with_paths(
     // concurrency, `next` targets and cycles). Structure only — thegn
     // validates the org chart it will never execute.
     batch!(crate::config_pipeline::validate_pipeline(cfg));
-    // Named workflow charts share the config admission boundary with legacy
-    // pipeline stages; the synthesized pipeline chart is marked internal.
-    batch!(crate::config_workflow::validate_workflows(cfg));
     // Compatibility validation entry point; completion policy is generated
     // by the host at runtime and is not inferred from configurable task text.
     batch!(crate::config_pipeline::validate_stage_contracts(cfg));
