@@ -256,6 +256,23 @@ pub fn persist(db: &Db, ev: &RawEvent) -> usize {
     1
 }
 
+/// [`persist`], opening the DB only for a thegn-owned container.
+///
+/// The network stream carries no label filter, so every attach/detach of every
+/// podman container on the host arrives here; a foreign container must be
+/// dropped before paying for a state-DB open (directory create, chmod, SQLite
+/// open, a connection-gate slot), not after. `open` returning `None` (the DB
+/// could not be opened) means no row and no pulse, as before.
+pub fn persist_opening(ev: &RawEvent, open: impl FnOnce() -> Option<Db>) -> usize {
+    if !ev.container.starts_with(CONTAINER_PREFIX) {
+        return 0;
+    }
+    let Some(db) = open() else {
+        return 0;
+    };
+    persist(&db, ev)
+}
+
 /// Map a container locator back to a worktree path, preferring exact names
 /// before checking legacy companion suffixes.
 ///
@@ -427,6 +444,49 @@ mod tests {
             "network events without a Podman label filter still require thegn ownership"
         );
         assert!(db.container_events("/wt/feat", 10).unwrap().is_empty());
+    }
+
+    // The network stream has no label filter: a foreign container's event must
+    // be dropped before the per-event state-DB open, not after it.
+    #[test]
+    fn persist_opening_skips_the_db_open_for_foreign_containers() {
+        let opens = std::cell::Cell::new(0);
+        let written = persist_opening(
+            &RawEvent {
+                container: "nginx".into(),
+                kind: "network".into(),
+                detail: Some("podman".into()),
+                ts: 1,
+            },
+            || {
+                opens.set(opens.get() + 1);
+                Some(db())
+            },
+        );
+        assert_eq!(written, 0);
+        assert_eq!(opens.get(), 0, "a foreign container must not open the DB");
+    }
+
+    #[test]
+    fn persist_opening_writes_owned_containers_and_tolerates_open_failure() {
+        let name = crate::sandbox::container_name("/wt/feat");
+        let ev = RawEvent {
+            container: name,
+            kind: "network".into(),
+            detail: Some("podman".into()),
+            ts: crate::util::now(),
+        };
+        assert_eq!(persist_opening(&ev, || None), 0, "no DB, no pulse");
+
+        let db = db();
+        db.set_worktree_env("/wt/feat", "x").unwrap();
+        let opens = std::cell::Cell::new(0);
+        let written = persist_opening(&ev, || {
+            opens.set(opens.get() + 1);
+            Some(db)
+        });
+        assert_eq!(written, 1, "an owned container's event is written");
+        assert_eq!(opens.get(), 1, "an owned container opens the DB once");
     }
 
     #[test]

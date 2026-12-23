@@ -47,7 +47,7 @@ async fn refresh_provider_cache(
     svc: &std::sync::Arc<DaemonService>,
     cfg: &thegn_core::config_calendar::CalendarConfig,
 ) {
-    if cfg.active_accounts().is_empty() {
+    if !cfg.has_active_accounts() {
         return;
     }
     let path = match svc.with_db(|db| Ok(db.file_path())).await {

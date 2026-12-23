@@ -130,7 +130,7 @@ run nope host=fake >"$tmp/unknown" 2>&1
 rc=$?
 set -e
 [ "$rc" -eq 2 ] || fail "unknown step returned $rc"
-grep -q 'known: doctor rust-check' "$tmp/unknown" || fail "unknown step omitted known steps"
+grep -q 'known: doctor rust-check rust-test' "$tmp/unknown" || fail "unknown step omitted known steps"
 
 : >"$LOG"
 set +e
@@ -173,6 +173,16 @@ run rust-check host=fake ../x >"$tmp/bad-path" 2>&1
 rc=$?
 set -e
 [ "$rc" -eq 2 ] || fail "unsafe rust-check path returned $rc"
+
+: >"$LOG"
+run rust-test host=fake Cargo.toml >"$tmp/rust-test" 2>&1 || fail "rust-test failed: $(cat "$tmp/rust-test")"
+grep -q '^cargo test --manifest-path Cargo.toml$' "$LOG" || \
+  fail "rust-test did not invoke cargo test as specified"
+set +e
+run rust-test host=fake ../x >"$tmp/bad-test-path" 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 2 ] || fail "unsafe rust-test path returned $rc"
 
 : >"$LOG"
 THEGN_MOBILE_FETCH=src/mobile/README.md THEGN_REMOTE_FETCH_DIR="$tmp/fetch" \

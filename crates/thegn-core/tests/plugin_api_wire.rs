@@ -87,6 +87,23 @@ fn wire_schema() -> serde_json::Value {
             })
             .collect(),
     );
+    v["x-thegn-adapter-dispositions"] = serde_json::Value::Array(
+        ADAPTER_DISPOSITIONS
+            .iter()
+            .map(|row| {
+                serde_json::json!({
+                    "extension_point": row.extension_point.wire_name(),
+                    "decision": row.decision.as_str(),
+                    "owner_issue": row.owner_issue,
+                    "capability": row.capability,
+                    "host_call_scopes": row.host_call_scopes,
+                    "reason": row.reason,
+                    "lifecycle_and_resources": row.lifecycle_and_resources,
+                    "trust_boundary": row.trust_boundary,
+                })
+            })
+            .collect(),
+    );
     v["x-thegn-host-verb-support"] = serde_json::Value::Array(
         HOST_VERB_SUPPORT
             .iter()
@@ -163,5 +180,48 @@ fn snapshot_file_is_named_for_the_current_version() {
             .unwrap()
             .to_string_lossy()
             .ends_with(&format!("{}.{}.json", API_VERSION.major, API_VERSION.minor))
+    );
+}
+
+/// The developer guide's support and disposition tables are generated from
+/// [`HOST_EXTENSION_SUPPORT`] and [`ADAPTER_DISPOSITIONS`]; a hand edit or a
+/// table change without regeneration fails here. Regenerate with the same
+/// `THEGN_UPDATE_SNAPSHOTS=1` command as the schema snapshot.
+#[test]
+fn developer_guide_tables_match_the_generated_capability_matrix() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/extending/plugin.md");
+    let mut doc = std::fs::read_to_string(&path).unwrap();
+    let update = std::env::var_os("THEGN_UPDATE_SNAPSHOTS").is_some();
+    let mut drift = Vec::new();
+    for (name, generated) in [
+        ("extension-support", extension_support_markdown()),
+        ("adapter-dispositions", adapter_disposition_markdown()),
+    ] {
+        let begin = format!("<!-- BEGIN GENERATED {name} -->\n");
+        let end = format!("<!-- END GENERATED {name} -->");
+        let start = doc
+            .find(&begin)
+            .unwrap_or_else(|| panic!("{} lacks the {begin:?} marker", path.display()))
+            + begin.len();
+        let stop = start
+            + doc[start..]
+                .find(&end)
+                .unwrap_or_else(|| panic!("{} lacks the {end:?} marker", path.display()));
+        let expected = format!("\n{generated}\n");
+        if doc[start..stop] != expected {
+            drift.push(name);
+            doc.replace_range(start..stop, &expected);
+        }
+    }
+    if update {
+        std::fs::write(&path, doc).unwrap();
+        return;
+    }
+    assert!(
+        drift.is_empty(),
+        "{} generated tables drifted ({drift:?}): regenerate with \
+         THEGN_UPDATE_SNAPSHOTS=1 cargo test -p thegn-core --test plugin_api_wire",
+        path.display()
     );
 }

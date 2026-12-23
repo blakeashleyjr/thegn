@@ -30,6 +30,13 @@ impl std::fmt::Display for RosterActiveCeiling {
 
 impl std::error::Error for RosterActiveCeiling {}
 
+/// Decode a stored snake_case notification kind without splicing the stored
+/// text into JSON source.
+pub(crate) fn decode_notification_kind(kind: &str) -> crate::notification::NotificationKind {
+    serde_json::from_value(serde_json::Value::String(kind.to_string()))
+        .unwrap_or(crate::notification::NotificationKind::StatusChanged)
+}
+
 impl NotificationStore for Db {
     fn record_usage_alert(
         &self,
@@ -227,14 +234,16 @@ impl NotificationStore for Db {
                 let read = i64::from(rows.iter().all(|(_, read)| *read != 0));
                 db.conn().execute(
                     "UPDATE notifications SET message=?2, read=?3
-                     WHERE id=?1",
+                     WHERE id=?1 AND (message IS NOT ?2 OR read IS NOT ?3)",
                     params![keep_id, message, read],
                 )?;
-                db.conn().execute(
-                    "DELETE FROM notifications
-                     WHERE kind=?1 AND issue_id=?2 AND worktree_path=?3 AND id<>?4",
-                    params![kind, source_ref, worktree_path, keep_id],
-                )?;
+                if rows.len() > 1 {
+                    db.conn().execute(
+                        "DELETE FROM notifications
+                         WHERE kind=?1 AND issue_id=?2 AND worktree_path=?3 AND id<>?4",
+                        params![kind, source_ref, worktree_path, keep_id],
+                    )?;
+                }
             } else {
                 db.conn().execute(
                     "INSERT INTO notifications(kind,issue_id,message,created_at_ms,read,worktree_path)
@@ -388,10 +397,10 @@ impl NotificationStore for Db {
                 i64::try_from(limit).unwrap_or(i64::MAX)
             ],
             |row| {
+                let kind = row.get::<_, String>(1)?;
                 Ok(crate::notification::Notification {
                     id: row.get(0)?,
-                    kind: serde_json::from_str(&format!("\"{}\"", row.get::<_, String>(1)?))
-                        .unwrap_or(crate::notification::NotificationKind::StatusChanged),
+                    kind: decode_notification_kind(&kind),
                     source_ref: row.get(2)?,
                     message: row.get(3)?,
                     created_at_ms: row.get(4)?,
@@ -422,8 +431,7 @@ impl NotificationStore for Db {
                 [source_ref],
                 |row| {
                     let kind_name = row.get::<_, String>(1)?;
-                    let kind = serde_json::from_str(&format!("\"{kind_name}\""))
-                        .unwrap_or(crate::notification::NotificationKind::StatusChanged);
+                    let kind = decode_notification_kind(&kind_name);
                     Ok(crate::notification::Notification {
                         id: row.get(0)?,
                         kind,
@@ -486,7 +494,8 @@ impl NotificationStore for Db {
 
     /// Mark all notifications as read.
     fn mark_all_notifications_read(&self) -> Result<()> {
-        self.conn().execute("UPDATE notifications SET read=1", [])?;
+        self.conn()
+            .execute("UPDATE notifications SET read=1 WHERE read IS NOT 1", [])?;
         Ok(())
     }
 
@@ -514,7 +523,7 @@ impl NotificationStore for Db {
         // leaves the statement marking everything read, which is the same
         // answer the display filter gives.
         if all_known.is_empty() {
-            self.conn().execute("UPDATE notifications SET read=1", [])?;
+            self.mark_all_notifications_read()?;
             return Ok(());
         }
         let ph = std::iter::repeat_n("?", all_known.len())
@@ -522,7 +531,7 @@ impl NotificationStore for Db {
             .join(",");
         arms.push(format!("worktree_path NOT IN ({ph})"));
         let sql = format!(
-            "UPDATE notifications SET read=1 WHERE {}",
+            "UPDATE notifications SET read=1 WHERE read IS NOT 1 AND ({})",
             arms.join("\n    OR ")
         );
         let binds = repo_paths.iter().chain(all_known.iter());
@@ -533,7 +542,7 @@ impl NotificationStore for Db {
 
     fn mark_notifications_read_for_worktree(&self, worktree_path: &str) -> Result<()> {
         self.conn().execute(
-            "UPDATE notifications SET read=1 WHERE worktree_path=?1",
+            "UPDATE notifications SET read=1 WHERE worktree_path=?1 AND read IS NOT 1",
             params![worktree_path],
         )?;
         Ok(())
@@ -1077,6 +1086,36 @@ pub type ReapDispatchSnapshot = (
 );
 
 impl Db {
+    /// Mark every id in `ids` read inside one transaction (one commit instead
+    /// of one autocommit per id). Unknown ids are skipped.
+    pub fn mark_notifications_read_many(&self, ids: &[i64]) -> Result<()> {
+        self.transaction(|db| {
+            for id in ids {
+                db.mark_notification_read(*id)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Quiet a batch of worktrees inside one transaction: for each
+    /// `(worktree_path, reason, since, episode)` put the attention ack, mark the
+    /// worktree's inbox rows read and lower its live session hands.
+    pub fn ack_attention_many(
+        &self,
+        targets: &[(String, String, Option<i64>, crate::attention::Episode)],
+    ) -> Result<()> {
+        self.transaction(|db| {
+            for (path, reason, since, episode) in targets {
+                db.put_attention_ack(path, reason, *since, *episode)?;
+                db.mark_notifications_read_for_worktree(path)?;
+                db.clear_session_attention_for_worktree(path)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Db {
     /// List the unbounded dispatch roster for tests and non-display callers.
     /// Display paths should use [`Self::list_dispatch_roster_window`]. This
     /// projection never reads or decodes note and report bodies.
@@ -1282,8 +1321,22 @@ impl Db {
         Ok((rows, truncated))
     }
 
+    /// Whether any dispatch row exists for `issue_id` at `stage`. An indexed
+    /// existence probe (the `issue_id` prefix of
+    /// `idx_agent_dispatches_issue_worktree`), so callers that ask per row
+    /// never scan the roster or decode note and report bodies.
+    pub fn has_dispatch_for_issue_stage(&self, issue_id: &str, stage: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            HAS_DISPATCH_FOR_ISSUE_STAGE_SQL,
+            params![issue_id, stage],
+            |row| row.get::<_, bool>(0),
+        )?)
+    }
+
     /// The newest plain (stage-less) dispatch for `worktree` by `agent`, read
-    /// through a scoped query instead of a whole-roster scan.
+    /// through a scoped query instead of a whole-roster scan. Blank stages are
+    /// matched with Rust's Unicode-aware trim; typed pipeline rows never fall
+    /// back to plain even when their stored stage text is blank.
     pub fn latest_plain_dispatch_for_worktree_agent(
         &self,
         worktree: &str,
@@ -1292,12 +1345,23 @@ impl Db {
         let conn = self.conn();
         let sql = format!(
             "SELECT {DISPATCH_COLS} FROM agent_dispatches \
-             WHERE worktree_path = ?1 AND stage IS NULL AND agent_name = ?2 \
-             ORDER BY id DESC LIMIT 1"
+             WHERE worktree_path = ?1 AND agent_name = ?2 \
+             AND (dispatch_kind IS NULL OR dispatch_kind = 'plain') \
+             ORDER BY id DESC"
         );
-        Ok(conn
-            .query_row(&sql, params![worktree, agent], map_dispatch)
-            .optional()?)
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![worktree, agent], map_dispatch)?;
+        for row in rows {
+            let dispatch = row?;
+            if dispatch
+                .stage
+                .as_deref()
+                .is_none_or(|stage| stage.trim().is_empty())
+            {
+                return Ok(Some(dispatch));
+            }
+        }
+        Ok(None)
     }
 
     /// The newest active dispatch (Queued, Spawning, Running, WaitingHuman or
@@ -1448,15 +1512,22 @@ impl Db {
     pub fn dispatch_child_stages(&self) -> Result<std::collections::BTreeMap<i64, Vec<String>>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT parent_id, stage FROM agent_dispatches \
+            "SELECT parent_id, stage, dispatch_kind FROM agent_dispatches \
              WHERE parent_id IS NOT NULL AND stage IS NOT NULL ORDER BY id",
         )?;
         let mut children = std::collections::BTreeMap::<i64, Vec<String>>::new();
         let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
         })?;
         for child in rows {
-            let (parent, stage) = child?;
+            let (parent, stage, kind) = child?;
+            if stage.trim().is_empty() || kind.as_deref() == Some("plain") {
+                continue;
+            }
             children.entry(parent).or_default().push(stage);
         }
         Ok(children)
@@ -1464,6 +1535,8 @@ impl Db {
 
     /// Pipeline rows for either spelling of a worktree path, newest first.
     /// Plain dispatch rows are excluded because they have no pipeline gate.
+    /// Typed pipeline rows stay included even when their stage or artifact
+    /// identity is incomplete, so they cannot fall back to the plain class.
     pub fn pipeline_rows_for_worktree(
         &self,
         raw: &str,
@@ -1472,8 +1545,11 @@ impl Db {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {DISPATCH_COLS} FROM agent_dispatches \
-             WHERE worktree_path IN (?1, ?2) AND stage IS NOT NULL AND TRIM(stage) <> '' \
-             AND artifact_path IS NOT NULL AND TRIM(artifact_path) <> '' ORDER BY id DESC"
+             WHERE worktree_path IN (?1, ?2) AND ( \
+               (stage IS NOT NULL AND TRIM(stage) <> '') \
+               OR (dispatch_kind IS NOT NULL AND TRIM(dispatch_kind) <> '' \
+                   AND dispatch_kind <> 'plain') \
+             ) ORDER BY id DESC"
         ))?;
         Ok(stmt
             .query_map([raw, canonical], map_dispatch)?
@@ -1486,7 +1562,9 @@ impl Db {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT DISTINCT worktree_path FROM agent_dispatches \
-             WHERE stage IS NOT NULL AND TRIM(stage) <> '' \
+             WHERE (stage IS NOT NULL AND TRIM(stage) <> '') \
+               OR (dispatch_kind IS NOT NULL AND TRIM(dispatch_kind) <> '' \
+                   AND dispatch_kind <> 'plain') \
              ORDER BY worktree_path",
         )?;
         Ok(stmt
@@ -1494,7 +1572,9 @@ impl Db {
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Pipeline rows under any supplied spelling, newest first.
+    /// Pipeline rows under any supplied spelling, newest first. Typed pipeline
+    /// history (including legacy-held rows with a missing artifact) stays in
+    /// the roster even when its stage identity is incomplete.
     pub fn pipeline_rows_for_worktree_paths(
         &self,
         paths: &[&str],
@@ -1512,8 +1592,11 @@ impl Db {
             .join(", ");
         let sql = format!(
             "SELECT {DISPATCH_COLS} FROM agent_dispatches \
-             WHERE worktree_path IN ({placeholders}) AND stage IS NOT NULL AND TRIM(stage) <> '' \
-             AND artifact_path IS NOT NULL AND TRIM(artifact_path) <> '' ORDER BY id DESC"
+             WHERE worktree_path IN ({placeholders}) AND ( \
+               (stage IS NOT NULL AND TRIM(stage) <> '') \
+               OR (dispatch_kind IS NOT NULL AND TRIM(dispatch_kind) <> '' \
+                   AND dispatch_kind <> 'plain') \
+             ) ORDER BY id DESC"
         );
         let conn = self.conn();
         let mut stmt = conn.prepare(&sql)?;
@@ -1568,7 +1651,7 @@ impl Db {
         use crate::store::WorkspaceStore;
         let registered: std::collections::HashSet<String> =
             self.worktrees()?.into_iter().map(|w| w.worktree).collect();
-        let mut resolved = 0;
+        let mut resolved_ids = Vec::new();
         for n in self.get_unread_notifications()? {
             if n.kind != crate::notification::NotificationKind::AgentAttention {
                 continue;
@@ -1577,11 +1660,22 @@ impl Db {
                 && !registered.contains(&n.worktree_path)
                 && !std::path::Path::new(&n.worktree_path).exists();
             if n.orphaned(gone, &session_live) {
-                self.mark_notification_read(n.id)?;
-                resolved += 1;
+                resolved_ids.push(n.id);
             }
         }
-        Ok(resolved)
+        if resolved_ids.is_empty() {
+            return Ok(0);
+        }
+        self.transaction_immediate(|db| -> Result<()> {
+            let mut update = db
+                .conn()
+                .prepare("UPDATE notifications SET read=1 WHERE id=?1 AND read=0")?;
+            for id in &resolved_ids {
+                update.execute(params![*id])?;
+            }
+            Ok(())
+        })?;
+        Ok(resolved_ids.len())
     }
 }
 
@@ -1592,6 +1686,10 @@ impl Db {
 const DISPATCH_COLS: &str = "id, issue_id, worktree_path, agent_name, dispatched_at_ms, status, \
      stage, parent_id, session_id, artifact_path, note, chunk_path, report, exit_code, \
      exited_at_ms";
+
+/// Existence probe behind `Db::has_dispatch_for_issue_stage`.
+const HAS_DISPATCH_FOR_ISSUE_STAGE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM agent_dispatches \
+     WHERE issue_id = ?1 AND stage = ?2)";
 
 /// The text-free dispatch columns used by display and summary readers.
 const ROSTER_DISPATCH_COLS: &str = "id, issue_id, worktree_path, agent_name, dispatched_at_ms, status, \
@@ -1685,35 +1783,39 @@ impl Db {
         worktree_path: &str,
         message: &str,
     ) -> Result<Option<i64>> {
-        let newest: Option<(i64, String)> = self
-            .conn()
-            .query_row(
-                "SELECT id,message FROM notifications WHERE kind=?1 AND worktree_path=?2 AND read=0 \
-                 ORDER BY created_at_ms DESC, id DESC LIMIT 1",
-                params![kind, worktree_path],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((id, existing)) = newest else {
-            return Ok(None);
-        };
-        let (base, count) = split_repeat_count(&existing);
-        let (incoming_base, _) = split_repeat_count(message);
-        if base != incoming_base {
-            return Ok(None);
-        }
-        self.conn().execute(
-            "UPDATE notifications SET message=?2, created_at_ms=?3 WHERE id=?1",
-            // Saturating: the count is parsed from stored text, so a message
-            // already reading `(×4294967295)` must not overflow (a debug panic,
-            // and in release a wrap to 0 that silently drops the count).
-            params![
-                id,
-                with_repeat_count(base, count.saturating_add(1)),
-                util::now()
-            ],
-        )?;
-        Ok(Some(id))
+        self.transaction_immediate(|db| {
+            let newest: Option<(i64, String)> = db
+                .conn()
+                .query_row(
+                    "SELECT id,message FROM notifications \
+                     WHERE kind=?1 AND worktree_path=?2 AND read=0 \
+                     ORDER BY created_at_ms DESC, id DESC LIMIT 1",
+                    params![kind, worktree_path],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((id, existing)) = newest else {
+                return Ok(None);
+            };
+            let (base, count) = split_repeat_count(&existing);
+            let (incoming_base, _) = split_repeat_count(message);
+            if base != incoming_base {
+                return Ok(None);
+            }
+            let changed = db.conn().execute(
+                "UPDATE notifications SET message=?2, created_at_ms=?3 \
+                 WHERE id=?1 AND read=0",
+                // Saturating: the count is parsed from stored text, so a message
+                // already reading `(×4294967295)` must not overflow (a debug panic,
+                // and in release a wrap to 0 that silently drops the count).
+                params![
+                    id,
+                    with_repeat_count(base, count.saturating_add(1)),
+                    util::now()
+                ],
+            )?;
+            Ok((changed == 1).then_some(id))
+        })
     }
 }
 
@@ -1779,6 +1881,218 @@ mod tests {
             .unwrap();
         assert_eq!(acked_at, -123);
         assert_eq!(since, 11);
+    }
+
+    #[test]
+    fn upsert_notification_by_source_does_not_rewrite_unchanged_row() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut db = Db::open_memory().unwrap();
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&deletes);
+        db.conn_mut()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if let AuthAction::Delete {
+                    table_name: "notifications",
+                } = ctx.action
+                {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        db.upsert_notification_by_source("ci_run_failed", "ci-run:1", "first", "/wt/a")
+            .unwrap();
+        let before = db.conn().total_changes();
+        db.upsert_notification_by_source("ci_run_failed", "ci-run:1", "first", "/wt/a")
+            .unwrap();
+        assert_eq!(
+            db.conn().total_changes(),
+            before,
+            "an unchanged source notification must not be rewritten"
+        );
+
+        let id = db.get_all_notifications(10).unwrap()[0].id;
+        db.mark_notification_read(id).unwrap();
+        db.upsert_notification_by_source("ci_run_failed", "ci-run:1", "second", "/wt/a")
+            .unwrap();
+        let rows = db.get_all_notifications(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message, "second");
+        assert!(rows[0].read, "read state is preserved");
+        assert_eq!(
+            deletes.load(Ordering::SeqCst),
+            0,
+            "a single source row must not prepare a duplicate delete"
+        );
+    }
+
+    #[test]
+    fn mark_read_operations_do_not_rewrite_already_read_rows() {
+        let db = Db::open_memory().unwrap();
+        db.put_notification("status_changed", "THE-1", "a", "/wt/a")
+            .unwrap();
+        db.put_notification("status_changed", "THE-2", "b", "/wt/b")
+            .unwrap();
+        db.put_notification("status_changed", "THE-3", "c", "")
+            .unwrap();
+        db.mark_all_notifications_read().unwrap();
+        let before = db.conn().total_changes();
+
+        db.mark_all_notifications_read().unwrap();
+        db.mark_notifications_read_for_worktree("/wt/a").unwrap();
+        db.mark_notifications_read_scoped(
+            &["/wt/a".to_string()],
+            &["/wt/a".to_string(), "/wt/b".to_string()],
+        )
+        .unwrap();
+        db.mark_notifications_read_scoped(&[], &[]).unwrap();
+
+        assert_eq!(
+            db.conn().total_changes(),
+            before,
+            "marking already-read rows must not write them again"
+        );
+    }
+
+    #[test]
+    fn mark_read_operations_normalize_noncanonical_flags_within_scope() {
+        let db = Db::open_memory().unwrap();
+        db.put_notification("status_changed", "THE-1", "a", "/wt/a")
+            .unwrap();
+        db.put_notification("status_changed", "THE-2", "b", "/wt/b")
+            .unwrap();
+        db.put_notification("status_changed", "THE-3", "c", "")
+            .unwrap();
+        let set_read = |issue: &str, value: &str| {
+            db.conn()
+                .execute(
+                    &format!("UPDATE notifications SET read={value} WHERE issue_id=?1"),
+                    params![issue],
+                )
+                .unwrap();
+        };
+        let read_of = |issue: &str| -> (String, String) {
+            db.conn()
+                .query_row(
+                    "SELECT typeof(read), CAST(read AS TEXT) FROM notifications \
+                     WHERE issue_id=?1",
+                    params![issue],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap()
+        };
+        let assert_read = |issue: &str, expected: &str| {
+            assert_eq!(
+                read_of(issue),
+                ("integer".to_string(), expected.to_string()),
+                "{issue} read flag should be the canonical integer {expected}"
+            );
+        };
+
+        set_read("THE-1", "2");
+        set_read("THE-2", "2");
+        db.mark_notifications_read_for_worktree("/wt/a").unwrap();
+        assert_read("THE-1", "1");
+        assert_read("THE-2", "2");
+        assert_read("THE-3", "0");
+
+        set_read("THE-1", "2");
+        set_read("THE-3", "'corrupt'");
+        db.mark_notifications_read_scoped(
+            &["/wt/a".to_string()],
+            &["/wt/a".to_string(), "/wt/b".to_string()],
+        )
+        .unwrap();
+        assert_read("THE-1", "1");
+        assert_read("THE-3", "1");
+        assert_read("THE-2", "2");
+
+        let before = db.conn().total_changes();
+        db.mark_notifications_read_for_worktree("/wt/a").unwrap();
+        db.mark_notifications_read_scoped(
+            &["/wt/a".to_string()],
+            &["/wt/a".to_string(), "/wt/b".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            db.conn().total_changes(),
+            before,
+            "repeating a scoped acknowledgement must not write again"
+        );
+
+        set_read("THE-2", "'corrupt'");
+        set_read("THE-3", "2");
+        db.mark_all_notifications_read().unwrap();
+        assert_read("THE-2", "1");
+        assert_read("THE-3", "1");
+        let before = db.conn().total_changes();
+        db.mark_all_notifications_read().unwrap();
+        assert_eq!(
+            db.conn().total_changes(),
+            before,
+            "repeating mark-all must not write already-normalized rows"
+        );
+    }
+
+    #[test]
+    fn resolve_orphan_attention_prepares_one_update() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut db = Db::open_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone").to_string_lossy().into_owned();
+        for index in 0..3 {
+            db.put_notification(
+                "agent_attention",
+                &format!("orphan-{index}"),
+                "lost",
+                &gone,
+            )
+            .unwrap();
+        }
+        db.put_notification("agent_failed", "", "boom", &gone)
+            .unwrap();
+
+        let updates = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&updates);
+        db.conn_mut()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if let AuthAction::Update {
+                    table_name: "notifications",
+                    column_name: "read",
+                } = ctx.action
+                {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+
+        let commits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&commits);
+        db.conn_mut()
+            .commit_hook(Some(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                false
+            }))
+            .unwrap();
+
+        assert_eq!(db.resolve_orphan_attention(|_| false).unwrap(), 3);
+        assert_eq!(
+            updates.load(Ordering::SeqCst),
+            1,
+            "orphan resolution should prepare one batched update statement"
+        );
+        assert_eq!(
+            commits.load(Ordering::SeqCst),
+            1,
+            "orphan resolution should commit the batch once"
+        );
     }
 
     #[test]
@@ -1863,6 +2177,57 @@ mod tests {
         );
         let rows = db.get_all_notifications(10).unwrap();
         assert_eq!(rows[0].message, full, "the count stays pinned at the max");
+    }
+
+    #[test]
+    fn collapse_repeat_notification_rechecks_unread_after_waiting_for_writer() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static BUSY_SEEN: AtomicBool = AtomicBool::new(false);
+        fn note_busy(_: i32) -> bool {
+            BUSY_SEEN.store(true, Ordering::Release);
+            true
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("collapse-race.sqlite");
+        let mut db = Db::open_at(&path).unwrap();
+        let id = db
+            .put_notification("process_failed", "p", "boom", "/wt")
+            .unwrap();
+
+        let lock_owner = rusqlite::Connection::open(&path).unwrap();
+        lock_owner.execute_batch("BEGIN IMMEDIATE").unwrap();
+        lock_owner
+            .execute(
+                "UPDATE notifications SET read=1 WHERE id=?1",
+                params![id],
+            )
+            .unwrap();
+        BUSY_SEEN.store(false, Ordering::Release);
+        db.conn_mut().busy_handler(Some(note_busy)).unwrap();
+        let collapse = std::thread::spawn(move || {
+            db.collapse_repeat_notification("process_failed", "/wt", "boom")
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !BUSY_SEEN.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(
+            BUSY_SEEN.load(Ordering::Acquire),
+            "collapse never contended for the write lock"
+        );
+        lock_owner.execute_batch("COMMIT").unwrap();
+        assert_eq!(collapse.join().unwrap().unwrap(), None);
+        let (message, read): (String, i64) = lock_owner
+            .query_row(
+                "SELECT message, read FROM notifications WHERE id=?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(message, "boom", "a read row must not be updated");
+        assert_eq!(read, 1);
     }
 
     #[test]
@@ -2044,6 +2409,66 @@ mod tests {
                 ));
                 assert!(db.list_dispatches().unwrap().is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn stored_kind_is_decoded_as_data_not_json_source() {
+        let db = Db::open_memory().unwrap();
+        db.put_notification("agent_done", "normal", "msg", "/wt")
+            .unwrap();
+        db.put_notification("inbox\\u005fitem", "escaped", "msg", "/wt")
+            .unwrap();
+        db.put_notification("inbox_item", "inbox", "msg", "/wt")
+            .unwrap();
+
+        let (rows, _) = db
+            .list_notifications(None, false, None, None, 10)
+            .unwrap();
+        let kind_for = |rows: &[crate::notification::Notification], source: &str| {
+            rows.iter()
+                .find(|row| row.source_ref == source)
+                .map(|row| row.kind)
+        };
+        assert_eq!(
+            kind_for(&rows, "normal"),
+            Some(crate::notification::NotificationKind::AgentDone)
+        );
+        assert_eq!(
+            kind_for(&rows, "escaped"),
+            Some(crate::notification::NotificationKind::StatusChanged),
+            "a JSON escape in the stored text must not select another kind"
+        );
+        assert_eq!(
+            db.get_latest_notification_by_source("escaped")
+                .unwrap()
+                .map(|row| row.kind),
+            Some(crate::notification::NotificationKind::StatusChanged)
+        );
+        let inbox_items = db.get_inbox_item_notifications(10).unwrap();
+        assert_eq!(
+            kind_for(&inbox_items, "inbox"),
+            Some(crate::notification::NotificationKind::InboxItem)
+        );
+        for (label, rows) in [
+            ("unread", db.get_unread_notifications().unwrap()),
+            (
+                "unread limited",
+                db.get_unread_notifications_limited(10).unwrap(),
+            ),
+            ("all", db.get_all_notifications(10).unwrap()),
+            ("inbox", db.get_inbox_notifications(10).unwrap()),
+        ] {
+            assert_eq!(
+                kind_for(&rows, "normal"),
+                Some(crate::notification::NotificationKind::AgentDone),
+                "{label}: normal kind decodes"
+            );
+            assert_eq!(
+                kind_for(&rows, "escaped"),
+                Some(crate::notification::NotificationKind::StatusChanged),
+                "{label}: a JSON escape in the stored text must not select another kind"
+            );
         }
     }
 
@@ -2612,6 +3037,101 @@ mod tests {
     }
 
     #[test]
+    fn blank_stage_dispatches_are_plain_not_pipeline_children() {
+        use crate::issue::{AgentDispatchStatus as S, NewDispatch};
+
+        let db = Db::open_memory().unwrap();
+        let parent = db
+            .put_agent_dispatch(NewDispatch {
+                issue_id: "THE-259",
+                worktree_path: "/wt/parent",
+                agent_name: "codex",
+                stage: Some("code"),
+                parent_id: None,
+                session_id: None,
+                artifact_path: None,
+                chunk_path: None,
+            })
+            .unwrap();
+        let blank = db
+            .put_agent_dispatch(NewDispatch {
+                issue_id: "THE-259",
+                worktree_path: "/wt/blank",
+                agent_name: "codex",
+                stage: Some("   "),
+                parent_id: Some(parent),
+                session_id: None,
+                artifact_path: None,
+                chunk_path: None,
+            })
+            .unwrap();
+        let unicode_blank = db
+            .put_agent_dispatch(NewDispatch {
+                issue_id: "THE-259",
+                worktree_path: "/wt/unicode-blank",
+                agent_name: "codex",
+                stage: Some("\u{00a0}"),
+                parent_id: Some(parent),
+                session_id: None,
+                artifact_path: None,
+                chunk_path: None,
+            })
+            .unwrap();
+        let typed = db
+            .put_agent_dispatch(NewDispatch {
+                issue_id: "THE-259",
+                worktree_path: "/wt/typed",
+                agent_name: "codex",
+                stage: Some("\u{00a0}"),
+                parent_id: None,
+                session_id: None,
+                artifact_path: None,
+                chunk_path: None,
+            })
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET dispatch_kind='stage' WHERE id=?1",
+                params![typed],
+            )
+            .unwrap();
+        db.update_dispatch_status(blank, S::Running).unwrap();
+        db.update_dispatch_status(unicode_blank, S::Running)
+            .unwrap();
+        db.update_dispatch_status(typed, S::Running).unwrap();
+        assert_eq!(db.dispatch_kind(blank).unwrap().as_deref(), Some("plain"));
+        assert_eq!(
+            db.dispatch_kind(unicode_blank).unwrap().as_deref(),
+            Some("plain")
+        );
+        assert_eq!(
+            db.latest_plain_dispatch_for_worktree_agent("/wt/blank", "codex")
+                .unwrap()
+                .map(|row| row.id),
+            Some(blank)
+        );
+        assert_eq!(
+            db.latest_plain_dispatch_for_worktree_agent("/wt/unicode-blank", "codex")
+                .unwrap()
+                .map(|row| row.id),
+            Some(unicode_blank)
+        );
+        assert!(
+            db.latest_plain_dispatch_for_worktree_agent("/wt/typed", "codex")
+                .unwrap()
+                .is_none(),
+            "a typed pipeline row must not fall back to plain"
+        );
+        assert!(
+            !db.dispatch_child_stages()
+                .unwrap()
+                .get(&parent)
+                .is_some_and(|stages| stages.iter().any(|stage| stage.trim().is_empty())),
+            "blank stages are plain, not pipeline children"
+        );
+    }
+
+    #[test]
     fn dispatch_history_page_walks_the_roster_without_gap_or_overlap() {
         use crate::issue::NewDispatch;
 
@@ -2704,6 +3224,60 @@ mod tests {
         assert!(
             !cursor_details.contains("TEMP B-TREE"),
             "cursor query must avoid a temporary sort; plan:\n{cursor_details}"
+        );
+    }
+
+    #[test]
+    fn has_dispatch_for_issue_stage_probes_the_issue_index() {
+        let db = Db::open_memory().unwrap();
+        // 500 rows of an unrelated issue, so the probe has to skip them all.
+        seed_dispatch_rows(&db, 500, "done");
+        db.put_agent_dispatch(crate::issue::NewDispatch {
+            issue_id: "linear:THE-1",
+            worktree_path: "/wt/lane",
+            agent_name: "codex",
+            stage: Some("coder"),
+            parent_id: None,
+            session_id: None,
+            artifact_path: None,
+            chunk_path: None,
+        })
+        .unwrap();
+        assert!(
+            db.has_dispatch_for_issue_stage("linear:THE-1", "coder")
+                .unwrap()
+        );
+        assert!(
+            !db.has_dispatch_for_issue_stage("linear:THE-1", "review")
+                .unwrap()
+        );
+        assert!(
+            !db.has_dispatch_for_issue_stage("linear:THE-2", "coder")
+                .unwrap()
+        );
+        // A stage-less row never matches a named stage.
+        assert!(
+            !db.has_dispatch_for_issue_stage("linear:CAP", "coder")
+                .unwrap()
+        );
+
+        let sql = format!("EXPLAIN QUERY PLAN {HAS_DISPATCH_FOR_ISSUE_STAGE_SQL}");
+        let mut statement = db.conn().prepare(&sql).unwrap();
+        let plan = statement
+            .query_map(params!["linear:THE-1", "coder"], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            plan.contains("idx_agent_dispatches_issue_worktree"),
+            "the probe must seek the issue index, not scan the roster; plan:\n{plan}"
+        );
+        assert!(
+            !plan.contains("SCAN agent_dispatches"),
+            "the probe must not scan the roster; plan:\n{plan}"
         );
     }
 

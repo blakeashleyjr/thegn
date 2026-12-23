@@ -85,7 +85,8 @@ the Git write policy or execution backend, or redirect execution to another
 host. A repo may select a named environment only when its configured sandbox
 does not weaken the current policy. Denied changes are reported and the trusted
 setting remains effective. A resource request is denied when its configured
-trusted ceiling cannot be compared, and approved repo ports add to rather than
+trusted ceiling cannot be compared (with the default `cpu_total = "auto"`, a
+repo may only ask for one core or less), and approved repo ports add to rather than
 replace trusted ports. `[workspace.<slug>]` settings come from your global
 config and are trusted owner policy; use them only for repositories you trust.
 
@@ -163,8 +164,10 @@ hides these paths from the read-only `$HOME` (an empty directory or file
 replaces each one; systemd makes it inaccessible):
 
 - credential locations: `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube`,
-  `~/.docker/config.json`, `~/.netrc`, `~/.git-credentials`,
-  `~/.config/git/credentials`, `~/.config/{gh,hub,glab-cli,doctl,hcloud,op,sops,age,rclone}`,
+  `~/.docker/config.json`, `~/.config/containers/auth.json` (and the registry
+  login named by `REGISTRY_AUTH_FILE` or `DOCKER_CONFIG`), `~/.netrc`,
+  `~/.git-credentials`, `~/.config/git/credentials`,
+  `~/.config/{gh,hub,glab-cli,doctl,hcloud,op,sops,age,rclone}`,
   `~/.secrets`, `~/.password-store`, `~/.vault-token`, `~/.npmrc`, `~/.pypirc`,
   `~/.cargo/credentials*`, `~/.terraform.d/credentials.tfrc.json`, gpg private
   keys, keyrings and browser profiles;
@@ -232,8 +235,8 @@ profile and do not inherit credential locators or runtime sockets. There is no d
 grant; add `"~/.gnupg:rw"` to `[sandbox] mounts` yourself if a pane must sign.
 Mount entries accept `path`, `path:rw`, `host:dest`, or `host:dest:rw`;
 malformed entries are ignored with a warning and listed by
-`thegn config validate`. Its runtime-directory exposure warning resolves
-symlinked mount sources and the runtime path, so aliases such as `/var/run`
+`thegn config validate`. Its runtime-directory exposure warning (also shown by
+`thegn env show`) resolves symlinked mount sources and the runtime path, so aliases such as `/var/run`
 still warn when they reach `$XDG_RUNTIME_DIR`. A mount whose host path is, or
 contains, a protected path (the worktree being `$HOME` itself, a `~` mount)
 refuses the launch.
@@ -458,7 +461,15 @@ Seatbelt (`/usr/bin/sandbox-exec`) on macOS. Its
   `DBUS_SESSION_BUS_ADDRESS`, `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY`
   and `XAUTHORITY` are unset.
   `~/.ssh`, `~/.gnupg`, `~/.config/gh`, `~/.config/glab-cli`,
-  `~/.git-credentials` and `~/.netrc` are hidden too.
+  `~/.git-credentials`, `~/.netrc`, `~/.mcp-auth` and `~/.npmrc` are hidden
+  too, as is every entry in the portable credential list a `standard` pane
+  hides on every platform (`~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube`,
+  `~/.docker/config.json`, token files, password stores, keyrings and the
+  portable browser profiles). The other macOS-only entries under `~/Library`
+  (browser profiles, Cookies, Mail, Messages) and configurable Atuin data
+  directories are not masked; `~/Library/Keychains` follows the
+  `[lead] macos_keychain` policy below. A `file:~/...` secret reference is
+  hidden at both your account home and `$HOME` when they differ.
 - **Other instance state:** the dev instance's `$HOME/.thegn-devel/state/thegn`
   and `$HOME/.thegn-devel/home` are masked even when the Lead belongs to the
   stable instance. The Lead's notes, private agent home and MCP content below
@@ -487,8 +498,10 @@ Seatbelt (`/usr/bin/sandbox-exec`) on macOS. Its
   Lead its own network namespace. Outbound HTTP and HTTPS go through a host
   proxy that resolves names on the host and refuses a destination when any
   resolved address is loopback, unspecified, link-local, RFC1918, carrier-grade
-  NAT or IPv6 unique-local, including such an IPv4 address carried inside an
-  IPv6 one (IPv4-mapped, IPv4-compatible or NAT64 `64:ff9b::/96`). It connects to one of the checked addresses, so a
+  NAT, IPv6 unique-local or site-local, including such an IPv4 address carried
+  inside an IPv6 one (IPv4-mapped, IPv4-compatible, NAT64 `64:ff9b::/96` or
+  6to4 `2002::/16`). The local-use NAT64 prefix `64:ff9b:1::/48` and Teredo
+  `2001::/32` are refused outright. It connects to one of the checked addresses, so a
   second DNS lookup cannot change the destination.
   Host loopback services and abstract unix sockets, including X11, are not
   reachable. A scoped control bridge connects the Lead's loopback control
@@ -536,9 +549,9 @@ listener, as Lead-confined, whatever its scopes. A Lead-confined call:
   sandbox (bwrap, podman, docker, smolmachines or apple). A worktree that
   resolves to `host` (or `systemd`, which only caps resources) is refused with
   a message naming the worktree and its backend. A raw `argv`, an `env`
-  override, a `cwd` outside the worktree, `widen_permissions`, a fork, an
-  in-place `resume` or `continue_last` of a harness session, and prompts over
-  64 KiB are refused.
+  override, a `cwd` outside the worktree, `widen_permissions`, a non-empty
+  per-launch `permissions` grant, a fork, an in-place `resume` or
+  `continue_last` of a harness session, and prompts over 64 KiB are refused.
 - **May type into a worker it opened** (`sessions.input`), to answer a worker
   that is waiting on a question. The daemon records which sessions a
   Lead-confined `sessions.open` launched and allows input only into a live one

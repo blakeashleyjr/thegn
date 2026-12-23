@@ -34,7 +34,12 @@ Plugin IDs SHALL be 1 to 64 ASCII bytes using `[A-Za-z0-9._-]` and SHALL NOT
 be `.` or `..`. `thegn plugin check` SHALL report these invalid IDs, while
 runtime admission refuses only the invalid plugin and permits valid siblings
 to start. Untrusted plugins SHALL receive allowlisted ambient environment
-values as OS strings, preserving non-UTF-8 values.
+values as OS strings, preserving non-UTF-8 values. The host SHALL set
+`THEGN_PLUGIN_STATE_DIR` to the plugin's private state directory; a
+`THEGN_PLUGIN_STATE_DIR` entry in a user `[[plugins]]` config entry SHALL be
+ignored and overwritten without parsing or resolving its value, including an
+unresolved secret reference, while a secret reference for that key in a
+directory `plugin.toml` SHALL still be refused without calling the resolver.
 
 An enabled plugin is capability-gated when its manifest declares any
 non-surface capability or any scope. The host SHALL refuse to run an enabled
@@ -42,9 +47,10 @@ gated plugin unless its user-config `[[plugins]]` entry sets
 `trusted_native = true`; a directory plugin's own `plugin.toml` SHALL NOT
 grant that trust.
 
-Directory-plugin relative `cwd` values SHALL
-resolve beneath the canonical plugin directory; drive-relative, root-relative,
-and canonical targets outside that directory SHALL be refused.
+Directory-plugin relative `cwd` values SHALL resolve beneath the canonical
+plugin directory and SHALL name a directory; drive-relative, root-relative,
+canonical targets outside that directory, and canonical targets that are not
+directories SHALL be refused.
 
 If any enabled plugin fails set validation during startup or config reload, no
 plugin in that set SHALL start. The status line SHALL show a bounded,
@@ -73,11 +79,35 @@ user to `thegn plugin check` for details.
   parent component or symlink outside its canonical plugin directory
 - **THEN** launch validation refuses the plugin before creating its sandbox
 
+#### Scenario: A directory plugin cwd names a non-directory
+
+- **WHEN** a directory plugin's relative `cwd` resolves inside its canonical
+  plugin directory to a regular file
+- **THEN** launch validation refuses the plugin before creating its sandbox
+
+#### Scenario: A user config state-dir entry is overwritten by the host
+
+- **WHEN** a user `[[plugins]]` entry sets `THEGN_PLUGIN_STATE_DIR` to an
+  unresolved secret reference
+- **THEN** the reference is not resolved, the plugin is not refused for it,
+  and the launched plugin receives the host-owned state directory
+
+#### Scenario: A directory manifest state-dir reference is refused
+
+- **WHEN** a directory `plugin.toml` sets `THEGN_PLUGIN_STATE_DIR` to a secret
+  reference
+- **THEN** launch validation refuses the plugin without calling the secret
+  resolver
+
 ### Requirement: Trusted-native launches preserve the ambient environment
 
 Trusted-native launches SHALL preserve the complete ambient environment,
 including non-UTF-8 names and values, while configured plugin environment
-entries override ambient values.
+entries override ambient values. The exception is the repo-targeting Git
+variables (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`,
+`GIT_NAMESPACE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`),
+which SHALL be removed from the launch environment whether inherited or
+configured so a plugin never acts on thegn's repository.
 
 #### Scenario: Trusted-native environment keeps non-UTF-8 variables
 
@@ -97,10 +127,10 @@ entries override ambient values.
 
 Resident plugins SHALL run as one long-lived process each, spoken to over NDJSON (`activate` on start, `render` per their cadence, `deactivate` on shutdown), with stdout parsed on a reader thread that forwards messages over a channel and pulses the terminal waker. One-shot plugins SHALL be executed on their `Interval` cadence by a scheduler thread through `spawn_ndjson`. No plugin work SHALL run on the event loop thread or before the first frame, and an idle session with plugins configured SHALL still make the loop block in `poll_input(None)`.
 
-#### Scenario: A one-shot plugin whose cwd is gone is not started
+#### Scenario: A plugin whose cwd is gone is not started
 
-- **WHEN** a one-shot plugin's configured or default `cwd` does not exist (for example, its plugin directory was renamed)
-- **THEN** the sandbox resolver or `spawn_ndjson` refuses the launch with an error naming the missing working directory, and never starts the program in thegn's own working directory
+- **WHEN** a plugin's configured or default `cwd` does not exist (for example, its plugin directory was renamed)
+- **THEN** the sandbox resolver, `spawn_ndjson`, or the resident session spawn refuses the launch with an error naming the missing working directory, and never starts the program in thegn's own working directory
 
 #### Scenario: A one-shot failure retains the stderr tail
 
@@ -122,6 +152,11 @@ Resident plugins SHALL run as one long-lived process each, spoken to over NDJSON
 - **WHEN** the operation that observes a one-shot plugin's exit status returns an error before the run deadline
 - **THEN** the run is reported as a protocol error, not as a timeout
 
+#### Scenario: An interrupted exit observation is retried
+
+- **WHEN** observing a one-shot plugin's exit status is interrupted by a signal (`EINTR`) before the run deadline
+- **THEN** the observation is retried without failing the run
+
 #### Scenario: A one-shot run deadline expires
 
 - **WHEN** the run deadline expires before the plugin's exit status is observed
@@ -133,6 +168,11 @@ when the delimiter is split across reads. A record whose payload exceeds the
 limit SHALL be discarded through its delimiter, and framing SHALL resume at
 the next record.
 
+Each one-shot run SHALL accept at most 20,000 non-blank records. Blank or
+whitespace-only records SHALL NOT consume that budget and SHALL NOT set
+truncation at the cap or at EOF. A non-blank record past the 20,000-record
+budget, or an oversized record, SHALL be discarded and SHALL set truncation.
+
 #### Scenario: Resident output wakes the loop
 
 - **WHEN** a resident plugin writes an `update` message while the loop is blocked
@@ -142,6 +182,16 @@ the next record.
 
 - **WHEN** a one-shot plugin writes a 1 MiB record followed by LF or CRLF, including a delimiter split across reads
 - **THEN** the record is accepted, while a record with a payload one byte larger is discarded and the next record is parsed
+
+#### Scenario: Blank records at the record cap are not truncation
+
+- **WHEN** a one-shot plugin has written exactly 20,000 non-blank records and then writes only blank or whitespace-only records, including trailing whitespace at EOF
+- **THEN** blank records do not consume the budget and the run does not report truncation
+
+#### Scenario: Extra non-blank and oversized records are truncation
+
+- **WHEN** a one-shot plugin writes a non-blank record past the 20,000-record budget, or writes a record whose payload exceeds 1 MiB
+- **THEN** the excess record is discarded and the run reports truncation
 
 #### Scenario: A crashed resident restarts with backoff
 
@@ -295,12 +345,13 @@ Accepted `PaletteAction` contributions SHALL appear as command-palette rows keye
 
 ### Requirement: A plugin can be an issue provider
 
-A resident plugin with an accepted `IssueProvider` contribution SHALL be bridged onto the issue seam: each `IssueBackend` operation is sent as a `provider.call` request (`{"seam":"issues","op":…,"args":…}`) and the plugin's `RpcResponse` is the operation's result, with `unsupported` errors mapping to the seam's optional-op fall-through and unanswered calls timing out at the plugin's `timeout_secs`. Replies to `get_issue` and `update_issue` SHALL carry the exact issue ID from the corresponding request; the host SHALL reject a reply whose ID differs. Live plugin providers SHALL join every `IssueRouter` composed in the process that owns their resident session, labeled by the contribution's display label. Daemon processes SHALL route only providers enrolled in that daemon process; a UI-owned provider is not implicitly shared across the process boundary. Repo account restrictions SHALL filter plugin providers as well as configured accounts. Daemon reads for an unavailable plugin provider SHALL return bounded `FailedPrecondition`; account-qualified routing SHALL use a routable account key while retaining the contribution label for display. Plugin `issues.update` and `issues.comment` remain refused by the daemon until their write authority is explicitly owned. `CiProvider` SHALL be accepted and adapted to the CI seam, but remain non-selectable by `[ci] provider` until dynamic provider selection is implemented. `ForgeProvider` SHALL remain negotiated unsupported until its seam and selection path are implemented.
+A resident plugin with an accepted `IssueProvider` contribution SHALL be bridged onto the issue seam: each `IssueBackend` operation is sent as a `provider.call` request (`{"seam":"issues","op":…,"args":…}`) and the plugin's `RpcResponse` is the operation's result, with `unsupported` errors mapping to the seam's optional-op fall-through and unanswered calls timing out at the plugin's `timeout_secs`. Replies to `get_issue` and `update_issue` SHALL carry the exact issue ID from the corresponding request; the host SHALL reject a reply whose ID differs. Live plugin providers SHALL join every `IssueRouter` composed in the process that owns their resident session, labeled by the contribution's display label. Daemon processes SHALL route only providers enrolled in that daemon process; a UI-owned provider is not implicitly shared across the process boundary. Repo account restrictions SHALL filter plugin providers as well as configured accounts. Daemon reads for an unavailable plugin provider SHALL return bounded `FailedPrecondition`; account-qualified routing SHALL use a routable account key while retaining the contribution label for display. Plugin `issues.update` and `issues.comment` remain refused by the daemon until their write authority is explicitly owned. `CiProvider` and `ForgeProvider` SHALL remain negotiated unsupported (deferred in the plugin-api adapter dispositions) until dynamic provider selection is implemented; the in-tree plugin CI adapter has no production construction path and MUST NOT be described as an accepted runtime surface.
 
 Plugin CI adapters SHALL refuse local worktree paths that are not UTF-8 before
 sending a provider call. Workflow rows SHALL be exposed only when their ids
 pass the same selector validation used by trigger, and the adapter SHALL keep
-at most 256 rows from one reply. `CiProvider` remains non-selectable via
+at most 256 rows from one reply. These rules bind the in-tree adapter only;
+`CiProvider` contributions stay negotiated unsupported and non-selectable via
 `[ci] provider` until dynamic provider selection is implemented.
 
 #### Scenario: Plugin CI workflows are safe to display and trigger
@@ -472,6 +523,21 @@ only the generation it owns.
 - **WHEN** a plugin writes a complete provider reply immediately before exiting
 - **THEN** the bounded output drain routes the reply to its originating bridge
 - **AND** late responses cannot satisfy a replacement session's correlation id
+
+#### Scenario: Callback panics while cleanup drains buffered stdout
+
+- **WHEN** a resident session's callback panics while owned cleanup drains a
+  buffered stdout frame or a final partial frame at EOF
+- **THEN** the cleanup receipt reports `CallbackPanic` as its reason
+- **AND** cleanup stops invoking the callback while continuing owned
+  termination, pipe settlement and leader reaping
+
+#### Scenario: Unsettled cleanup diagnostics survive a retry
+
+- **WHEN** an owned cleanup attempt is unsettled and its process is retained
+  for a later cleanup retry
+- **THEN** the diagnostics from that attempt are carried on the held process
+- **AND** the retry receipt includes them alongside any retry diagnostics
 
 #### Scenario: Exit-readiness syscall is unavailable
 

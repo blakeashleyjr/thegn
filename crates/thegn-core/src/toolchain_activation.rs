@@ -6,7 +6,7 @@
 //! is always data here; no shell command or vendor process crosses this seam.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -78,7 +78,7 @@ impl DetectedToolchainFiles {
         let mut pin_files = Vec::new();
 
         for path in CONFIG_FILES {
-            if readable_regular_file(worktree, path).is_some() {
+            if is_readable_regular_file(worktree, path) {
                 config_files.push((*path).to_string());
             }
         }
@@ -92,8 +92,7 @@ impl DetectedToolchainFiles {
                     continue;
                 };
                 let relative = format!("conf.d/{name}");
-                if is_config_name(&relative) && readable_regular_file(worktree, &relative).is_some()
-                {
+                if is_config_name(&relative) && is_readable_regular_file(worktree, &relative) {
                     config_files.push(relative);
                 }
             }
@@ -103,7 +102,7 @@ impl DetectedToolchainFiles {
         // inside each selector, so invalid tokens must not be normalized.
         for env in parse_mise_env_selection(mise_env).unwrap_or_default() {
             for relative in mise_env_config_names(&env) {
-                if readable_regular_file(worktree, &relative).is_some() {
+                if is_readable_regular_file(worktree, &relative) {
                     config_files.push(relative);
                 }
             }
@@ -111,7 +110,7 @@ impl DetectedToolchainFiles {
         }
 
         for path in PIN_FILES {
-            if readable_regular_file(worktree, path).is_some() {
+            if is_readable_regular_file(worktree, path) {
                 pin_files.push((*path).to_string());
             }
         }
@@ -180,8 +179,8 @@ fn mise_env_conf_d_files(worktree: &Path, env: &str) -> Vec<String> {
                 continue;
             };
             let relative = format!("{root}/{name}");
-            if readable_regular_file(worktree, &relative).is_some()
-                && is_mise_conf_d_file(&relative, env)
+            // Cheap name filter first: unrelated fragments are never probed.
+            if is_mise_conf_d_file(&relative, env) && is_readable_regular_file(worktree, &relative)
             {
                 files.push(relative);
                 continue;
@@ -192,7 +191,7 @@ fn mise_env_conf_d_files(worktree: &Path, env: &str) -> Vec<String> {
             }
             for file in [format!("mise.{env}.toml"), format!("mise.{env}.local.toml")] {
                 let nested = format!("{relative}/{file}");
-                if readable_regular_file(worktree, &nested).is_some() {
+                if is_readable_regular_file(worktree, &nested) {
                     files.push(nested);
                 }
             }
@@ -382,7 +381,9 @@ fn is_symlink(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn readable_regular_file(worktree: &Path, relative: &str) -> Option<Vec<u8>> {
+/// The path of `relative` beneath `worktree` when it names a regular file
+/// reached without any symlinked component.
+fn regular_file_path(worktree: &Path, relative: &str) -> Option<PathBuf> {
     if !safe_relative(relative) {
         return None;
     }
@@ -401,7 +402,17 @@ fn readable_regular_file(worktree: &Path, relative: &str) -> Option<Vec<u8>> {
     if !meta.file_type().is_file() || meta.file_type().is_symlink() {
         return None;
     }
-    std::fs::read(path).ok()
+    Some(path)
+}
+
+fn readable_regular_file(worktree: &Path, relative: &str) -> Option<Vec<u8>> {
+    std::fs::read(regular_file_path(worktree, relative)?).ok()
+}
+
+/// Detection only needs to know a declaration is readable: open it, but never
+/// pull its bytes (identity hashing reads the ones it needs exactly once).
+fn is_readable_regular_file(worktree: &Path, relative: &str) -> bool {
+    regular_file_path(worktree, relative).is_some_and(|path| std::fs::File::open(path).is_ok())
 }
 
 /// Stable identity of exactly the declaration bytes a provider may evaluate.
@@ -438,11 +449,8 @@ pub fn config_set_identity_with_mise_env(
             Some((relative, bytes))
         })
         .collect::<Option<Vec<_>>>()?;
-    if readable_regular_file(worktree, "mise.lock").is_some() {
-        contents.push((
-            "mise.lock".to_string(),
-            readable_regular_file(worktree, "mise.lock")?,
-        ));
+    if let Some(lock) = readable_regular_file(worktree, "mise.lock") {
+        contents.push(("mise.lock".to_string(), lock));
     }
 
     config_set_identity_from_bytes_with_mise_env(worktree_identity, &contents, mise_env)
@@ -829,6 +837,62 @@ mod tests {
                 ".tool-versions",
             ]
         );
+    }
+
+    /// Detection probes declarations without reading their bytes; the probe
+    /// must admit and refuse exactly what the byte reader would.
+    #[test]
+    fn readability_probe_agrees_with_the_byte_reader() {
+        let dir = temp("probe");
+        write(dir.path(), "mise.toml", "[tools]\n");
+        write(dir.path(), ".config/mise/config.toml", "[tools]\n");
+        std::fs::create_dir_all(dir.path().join("conf.d")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("mise.toml"), dir.path().join(".nvmrc"))
+            .unwrap();
+        for relative in [
+            "mise.toml",
+            ".config/mise/config.toml",
+            "conf.d",
+            "missing.toml",
+            ".nvmrc",
+            "../mise.toml",
+            "/etc/passwd",
+        ] {
+            assert_eq!(
+                is_readable_regular_file(dir.path(), relative),
+                readable_regular_file(dir.path(), relative).is_some(),
+                "{relative}"
+            );
+        }
+        assert!(is_readable_regular_file(dir.path(), "mise.toml"));
+        assert!(!is_readable_regular_file(dir.path(), "conf.d"));
+    }
+
+    /// `mise.lock` is read once and still participates in the identity.
+    #[test]
+    fn identity_includes_the_lock_bytes_once() {
+        let dir = temp("lock");
+        write(dir.path(), "mise.toml", "[tools]\n");
+        let detected = DetectedToolchainFiles::detect(dir.path(), None);
+        let without = config_set_identity("wt", dir.path(), &detected).unwrap();
+        write(dir.path(), "mise.lock", "lock-a");
+        let with_a = config_set_identity("wt", dir.path(), &detected).unwrap();
+        write(dir.path(), "mise.lock", "lock-b");
+        let with_b = config_set_identity("wt", dir.path(), &detected).unwrap();
+        assert_eq!(without.files, ["mise.toml"]);
+        assert_eq!(with_a.files, ["mise.lock", "mise.toml"]);
+        assert_ne!(without.hash, with_a.hash);
+        assert_ne!(with_a.hash, with_b.hash);
+        let from_bytes = config_set_identity_from_bytes(
+            "wt",
+            &[
+                ("mise.toml".into(), b"[tools]\n".to_vec()),
+                ("mise.lock".into(), b"lock-b".to_vec()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(from_bytes, with_b);
     }
 
     #[test]
