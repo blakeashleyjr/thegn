@@ -22,7 +22,7 @@ release candidate from the folded checkout.
 
 ## Queueing
 
-A worktree with pipeline rows is admitted only when its newest row that is not failed or abandoned is finished and has a trusted gate attestation for the enqueued commit. A refusal for a finished row directs the operator to run `thegn dispatch gate <row>` on the committed HEAD. An unfinished or unrecognized row must first be completed or reconciled; its refusal directs the operator to `thegn dispatch verify <row>` and an allowed `thegn dispatch set-status <row> <status>` transition. `thegn merge add <worktree> --admin --why <reason>` records an override on that pipeline row.
+A worktree with pipeline rows is admitted only when its newest row that is not failed, abandoned or superseded is finished and has a trusted gate attestation for the enqueued commit. A worktree whose pipeline rows all failed, were abandoned or were superseded is refused, not treated as a worktree without a pipeline. A refusal for a finished row directs the operator to run `thegn dispatch gate <row>` on the committed HEAD. An unfinished or unrecognized row must first be completed or reconciled; its refusal directs the operator to `thegn dispatch verify <row>` and an allowed `thegn dispatch set-status <row> <status>` transition. `thegn merge add <worktree> --admin --why <reason>` records an override on that pipeline row.
 
 Add the current worktree's branch from the [[panel]]'s _merge_ section,
 the sidebar row menu, or `thegn merge add` in the pane. The queue is

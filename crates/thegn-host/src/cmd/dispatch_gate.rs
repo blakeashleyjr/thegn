@@ -106,6 +106,15 @@ pub(crate) fn pipeline_merge_admission(
             "has an unrecognized status".to_string(),
             false,
         ),
+        GatingRow::NoFinishedRow(row) => (
+            row,
+            "no_finished_row".to_string(),
+            format!(
+                "is {} and no pipeline row for this worktree finished",
+                row.status.as_str()
+            ),
+            false,
+        ),
         GatingRow::Finished(row) => {
             let latest = db.latest_gate_attestation(row.id)?;
             let trusted = trusted_gate_for(row, latest.as_ref());
@@ -196,6 +205,13 @@ pub(crate) fn trusted_land_gate_id(
             return Err(format!(
                 "pipeline gate row {} binding has unrecognized status",
                 row.id
+            ));
+        }
+        GatingRow::NoFinishedRow(row) => {
+            return Err(format!(
+                "pipeline gate row {} binding is {} and no pipeline row for worktree {worktree} finished",
+                row.id,
+                row.status.as_str()
             ));
         }
         GatingRow::Finished(row) => row,
@@ -1799,6 +1815,86 @@ mod tests {
             note.text.contains(&format!("actor {actor}, thegn pid "))
                 && note.text.contains("reason hotfix")
                 && note.text.contains("prior gate verdict missing")
+                && note.text.contains(&candidate)
+        }));
+    }
+
+    #[test]
+    fn merge_admission_refuses_a_worktree_whose_pipeline_rows_all_failed() {
+        // Regression: failed history was skipped and an all-failed roster fell
+        // through to the no-pipeline answer, admitting the worktree ungated.
+        let (_repo_dir, repo_path) = repo();
+        let (db, id, _cfg, _log_dir, _logs) = pipeline_setup(&repo_path);
+        db.update_dispatch_status(id, AgentDispatchStatus::Failed)
+            .unwrap();
+        let candidate = git(&repo_path, &["rev-parse", "HEAD"]);
+        let worktree = repo_path.display().to_string();
+        let result = pipeline_merge_admission(&db, &worktree, &candidate, None);
+        assert!(matches!(
+            &result,
+            Err(error) if error.downcast_ref::<thegn_core::pipeline_merge_admission::PipelineMergeRefused>()
+                .is_some_and(|refusal| refusal.row == id
+                    && refusal.reason.contains("no pipeline row for this worktree finished")
+                    && !refusal.gate_hint)
+        ));
+        let land = trusted_land_gate(&db, &worktree, &candidate, &candidate, &repo_path);
+        assert!(
+            land.as_ref()
+                .is_err_and(|error| error.contains("no pipeline row for worktree")),
+            "{land:?}"
+        );
+    }
+
+    #[test]
+    fn merge_admission_refuses_a_worktree_with_only_a_failed_legacy_held_row() {
+        // Regression: a migrated v109 row with no artifact was excluded from
+        // the pipeline roster, so an all-failed legacy-held worktree admitted
+        // ungated with neither an attestation nor an admin audit note.
+        let (_repo_dir, repo_path) = repo();
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("state.db");
+        drop(Db::open_at(&db_path).unwrap());
+        let worktree = repo_path.display().to_string();
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE agent_dispatches DROP COLUMN dispatch_kind;
+                 PRAGMA user_version=109;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO agent_dispatches
+                   (issue_id,worktree_path,agent_name,dispatched_at_ms,status,stage,artifact_path)
+                 VALUES ('linear:THE-1103-legacy',?1,'fixture',1,'failed','review',NULL)",
+                rusqlite::params![worktree],
+            )
+            .unwrap();
+        }
+        let db = Db::open_at(&db_path).unwrap();
+        let rows = db
+            .pipeline_rows_for_worktree_paths(&[&worktree])
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let id = rows[0].id;
+        assert_eq!(rows[0].status, AgentDispatchStatus::Failed);
+        assert_eq!(
+            db.dispatch_kind(id).unwrap().as_deref(),
+            Some("legacy_held")
+        );
+        let candidate = git(&repo_path, &["rev-parse", "HEAD"]);
+        let result = pipeline_merge_admission(&db, &worktree, &candidate, None);
+        assert!(matches!(
+            &result,
+            Err(error) if error.downcast_ref::<thegn_core::pipeline_merge_admission::PipelineMergeRefused>()
+                .is_some_and(|refusal| refusal.row == id
+                    && refusal.reason.contains("no pipeline row for this worktree finished")
+                    && !refusal.gate_hint)
+        ));
+        pipeline_merge_admission(&db, &worktree, &candidate, Some("legacy override")).unwrap();
+        let notes = db.dispatch_notes(id, None, 0).unwrap();
+        assert!(notes.iter().any(|note| {
+            note.text.contains("reason legacy override")
+                && note.text.contains("prior gate verdict no_finished_row")
                 && note.text.contains(&candidate)
         }));
     }
