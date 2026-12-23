@@ -308,8 +308,7 @@ fn config_certificate_paths(flattened: &str, home: &Path) -> Vec<PathBuf> {
         if t.starts_with('#') {
             continue;
         }
-        let mut parts = t.splitn(2, [' ', '\t', '=']);
-        let (Some(key), Some(value)) = (parts.next(), parts.next()) else {
+        let Some((key, value)) = split_keyword(t) else {
             continue;
         };
         if !key.eq_ignore_ascii_case("certificatefile") {
@@ -815,6 +814,48 @@ mod tests {
                 home.join(".ssh/eq_tight"),
                 PathBuf::from("/abs/cert"),
             ]
+        );
+    }
+
+    #[test]
+    fn config_certificate_paths_accepts_spaced_equals_separator() {
+        let home = PathBuf::from("/home/build-host-1");
+        let cfg = "CertificateFile = ~/.ssh/certs/spaced\n\
+                   CertificateFile\t=\t%d/.ssh/certs/tabbed\n\
+                   CertificateFile=~/.ssh/certs/tight\n\
+                   CertificateFile ~/.ssh/certs/plain\n";
+        assert_eq!(
+            config_certificate_paths(cfg, &home),
+            vec![
+                home.join(".ssh/certs/spaced"),
+                home.join(".ssh/certs/tabbed"),
+                home.join(".ssh/certs/tight"),
+                home.join(".ssh/certs/plain"),
+            ]
+        );
+    }
+
+    #[test]
+    fn prepare_ssh_dir_stages_a_certificate_named_with_spaced_equals() {
+        let root = scratch("prepare-ssh-dir-cert-equals");
+        let home = root.join("home");
+        let ssh = home.join(".ssh");
+        fs::create_dir_all(ssh.join("certs")).unwrap();
+        fs::write(
+            ssh.join("config"),
+            "Host build-host\n  CertificateFile = ~/.ssh/certs/build-cert\n",
+        )
+        .unwrap();
+        fs::write(
+            ssh.join("certs/build-cert"),
+            "ssh-ed25519-cert-v01@openssh.com certificate\n",
+        )
+        .unwrap();
+
+        let staged = prepare_ssh_dir_at(&home, &root.join("state")).unwrap();
+        assert_eq!(
+            fs::read_to_string(staged.join("certs/build-cert")).unwrap(),
+            "ssh-ed25519-cert-v01@openssh.com certificate\n"
         );
     }
 
