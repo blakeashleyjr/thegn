@@ -117,6 +117,8 @@ const NO_OPERATOR_UI: &str = "operator UI state (sidebar order, tray read marks)
 const NO_BINDINGS: &str =
     "account bindings choose which credentials a worktree uses; operator-only";
 const NO_POOL: &str = "resizes the remote pool the operator pays for";
+const NO_EXPOSURE: &str =
+    "changes which worktree ports are reachable from outside; the operator's call";
 const NO_INFO: &str = "the Info report describes the effective sandbox, backend and overrides the Lead is confined by; the Lead reads worktrees.list and me";
 
 /// The confinement table: one explicit row per verb. No wildcard arm, so a new
@@ -233,6 +235,7 @@ pub fn rule(verb: Verb) -> Rule {
         Verb::WorkersCollect => Rule::AllowIf,
         // b155 (6a, 6f).
         Verb::ApprovalsRedeem => Rule::Refuse(NO_REDEEM),
+        Verb::ApprovalsAnswer => Rule::Refuse(NO_REDEEM),
         Verb::AutomationsHalt => Rule::Refuse(NO_HALT),
         // b155 (THE-2171): landing is never a Lead call. The stage executor
         // enqueues and drains with its own (unconfined) authority after a
@@ -278,8 +281,13 @@ pub fn rule(verb: Verb) -> Rule {
         Verb::SidebarReorder | Verb::NotifyMarkRead | Verb::NotifyMarkAllRead => {
             Rule::Refuse(NO_OPERATOR_UI)
         }
-        Verb::BindingsList | Verb::BindingsSet => Rule::Refuse(NO_BINDINGS),
+        Verb::BindingsList | Verb::BindingsSet | Verb::ConnectionsAct => {
+            Rule::Refuse(NO_BINDINGS)
+        }
         Verb::PoolTargetAdjust => Rule::Refuse(NO_POOL),
+        Verb::SharesStart | Verb::SharesStop | Verb::ForwardsAdd | Verb::ForwardsRemove => {
+            Rule::Refuse(NO_EXPOSURE)
+        }
         Verb::SearchReplace | Verb::SkillsSeed | Verb::ProjectNewFeature => {
             Rule::Refuse(NO_HOST_WRITE)
         }
@@ -317,6 +325,10 @@ pub struct AgentShape<'a> {
     pub name: &'a str,
     pub prompt_len: usize,
     pub widen_permissions: bool,
+    /// `AgentLaunch::permissions` is non-empty: a launch-specific grant the
+    /// Lead does not supply (an entry with no configured grants would accept
+    /// the list as its complete allow-list).
+    pub permissions_set: bool,
     pub fork: bool,
     pub native_session_id: bool,
     /// `AgentLaunch::resume` is set: resume a named harness session in place.
@@ -525,8 +537,16 @@ fn check_open(open: &OpenShape<'_>) -> Result<(), ConfineRefusal> {
     if agent.widen_permissions {
         return Err(ConfineRefusal::Field("widen_permissions"));
     }
-    if agent.fork || agent.native_session_id {
+    if agent.permissions_set {
+        return Err(ConfineRefusal::Field("permissions"));
+    }
+    if agent.fork {
         return Err(ConfineRefusal::Field("fork"));
+    }
+    // Refused for the same reason as `fork`, but named as the field the
+    // request actually set so the refusal points at it.
+    if agent.native_session_id {
+        return Err(ConfineRefusal::Field("native_session_id"));
     }
     // An in-place resume reattaches a harness transcript the Lead did not
     // start: a stronger form of what the `fork` refusal blocks (THE-3417).
@@ -851,6 +871,7 @@ mod tests {
         (Verb::AutomationsPause, Allow),
         (Verb::AutomationsResume, Refuse),
         (Verb::ApprovalsRedeem, Refuse),
+        (Verb::ApprovalsAnswer, Refuse),
         (Verb::AutomationsHalt, Refuse),
         (Verb::McpProxyProfileEnv, AllowIf),
         (Verb::ProducersStatus, Allow),
@@ -890,6 +911,7 @@ mod tests {
         (Verb::GitStageLines, Refuse),
         (Verb::BindingsList, Refuse),
         (Verb::BindingsSet, Refuse),
+        (Verb::ConnectionsAct, Refuse),
         (Verb::WorkspacesAdd, Refuse),
         (Verb::WorkspacesRemove, Refuse),
         (Verb::WorktreeRemove, Refuse),
@@ -901,6 +923,10 @@ mod tests {
         (Verb::InfoGet, Refuse),
         (Verb::PrQueueAdd, Refuse),
         (Verb::PrQueueRefresh, Refuse),
+        (Verb::SharesStart, Refuse),
+        (Verb::SharesStop, Refuse),
+        (Verb::ForwardsAdd, Refuse),
+        (Verb::ForwardsRemove, Refuse),
     ];
 
     fn kind(r: Rule) -> Kind {
@@ -969,7 +995,7 @@ mod tests {
 
     #[test]
     fn b155_rows_redeem_and_halt_refused_outward_and_profile_env_daemon_gated() {
-        for verb in [Verb::ApprovalsRedeem, Verb::AutomationsHalt] {
+        for verb in [Verb::ApprovalsRedeem, Verb::ApprovalsAnswer, Verb::AutomationsHalt] {
             let msg = check(verb, &RequestShape::Opaque).unwrap_err().to_string();
             assert!(msg.starts_with(REFUSAL_PREFIX), "{msg}");
         }
@@ -1289,6 +1315,11 @@ mod tests {
             },
             AgentShape {
                 name: "coder",
+                permissions_set: true,
+                ..AgentShape::default()
+            },
+            AgentShape {
+                name: "coder",
                 fork: true,
                 ..AgentShape::default()
             },
@@ -1326,6 +1357,69 @@ mod tests {
             open(big),
             Err(ConfineRefusal::PromptTooLarge { .. })
         ));
+    }
+
+    /// Each refused launch knob is named in the refusal as the field the
+    /// request set; `native_session_id` used to be reported as `fork`.
+    #[test]
+    fn refused_launch_knob_names_the_field_that_was_set() {
+        let cases: [(AgentShape<'static>, &str); 6] = [
+            (
+                AgentShape {
+                    widen_permissions: true,
+                    ..AgentShape::default()
+                },
+                "widen_permissions",
+            ),
+            (
+                AgentShape {
+                    permissions_set: true,
+                    ..AgentShape::default()
+                },
+                "permissions",
+            ),
+            (
+                AgentShape {
+                    fork: true,
+                    ..AgentShape::default()
+                },
+                "fork",
+            ),
+            (
+                AgentShape {
+                    native_session_id: true,
+                    ..AgentShape::default()
+                },
+                "native_session_id",
+            ),
+            (
+                AgentShape {
+                    resume: true,
+                    ..AgentShape::default()
+                },
+                "resume",
+            ),
+            (
+                AgentShape {
+                    continue_last: true,
+                    ..AgentShape::default()
+                },
+                "continue_last",
+            ),
+        ];
+        for (agent, field) in cases {
+            let shape = OpenShape {
+                agent: Some(AgentShape {
+                    name: "coder",
+                    ..agent
+                }),
+                ..good_open()
+            };
+            let got = open(shape);
+            assert_eq!(got, Err(ConfineRefusal::Field(field)), "{field}");
+            let msg = got.unwrap_err().to_string();
+            assert!(msg.contains(&format!("`{field}`")), "{msg}");
+        }
     }
 
     #[test]

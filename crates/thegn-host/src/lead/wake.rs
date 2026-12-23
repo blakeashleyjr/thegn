@@ -79,6 +79,7 @@ const ESCALATION_TOKENS: &[&str] = &[
     "validation-not-permitted",
     "validation-tasks-missing",
     "stage-missing",
+    "unknown-requirement",
 ];
 
 /// Wake the Lead because a pipeline lane escalated (b155). The prompt is a
@@ -426,6 +427,10 @@ mod tests {
             EscalationReason::StageMissing { name: "x".into() },
             EscalationReason::ValidationNotPermitted { stage: "s".into() },
             EscalationReason::ValidationTasksMissing { stage: "s".into() },
+            EscalationReason::UnknownRequirement {
+                gate: "pipeline.supervisor.land_requires".into(),
+                detail: "\"x\" is not a known requirement".into(),
+            },
         ];
         for why in reasons {
             assert!(ESCALATION_TOKENS.contains(&why.token()), "{}", why.token());

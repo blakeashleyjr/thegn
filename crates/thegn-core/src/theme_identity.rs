@@ -103,10 +103,12 @@ impl<'a> ThemeCatalog<'a> {
                 .filter(move |theme| theme.id() == id)
                 .collect::<Vec<_>>()
         });
+        // Normalize the selection once, not once per loaded theme.
+        let key = identity(selection);
         let name_candidates = self
             .users
             .iter()
-            .filter(|theme| matches(&theme.meta.name, selection))
+            .filter(|theme| identity(&theme.meta.name) == key)
             .collect::<Vec<_>>();
         let candidates = match id_candidates {
             Some(ids) if !ids.is_empty() && !name_candidates.is_empty() => {
@@ -147,14 +149,22 @@ pub fn matches(left: &str, right: &str) -> bool {
 
 /// Whether a name claims the identity of a built-in preset.
 pub fn is_builtin(name: &str) -> bool {
+    builtin_named(name).is_some()
+}
+
+/// The built-in preset whose identity `name` claims, normalizing `name` once
+/// rather than once per preset.
+pub fn builtin_named(name: &str) -> Option<&'static str> {
+    let key = identity(name);
     crate::theme::PRESETS
         .iter()
-        .any(|preset| matches(name, preset))
+        .copied()
+        .find(|preset| identity(preset) == key)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ThemeId, identity, is_builtin, matches};
+    use super::{ThemeId, builtin_named, identity, is_builtin, matches};
 
     #[test]
     fn identity_normalizes_case_separators_and_unicode() {
@@ -166,6 +176,25 @@ mod tests {
     #[test]
     fn builtin_identity_uses_the_same_normalization() {
         assert!(is_builtin("STORM"));
+    }
+
+    /// The hoisted single-normalization lookup returns the canonical preset
+    /// for every alias spelling and agrees with pairwise `matches`.
+    #[test]
+    fn builtin_named_resolves_aliases_to_the_canonical_preset() {
+        for preset in crate::theme::PRESETS {
+            let shouted = preset.to_ascii_uppercase().replace('-', "_");
+            assert_eq!(builtin_named(&shouted), Some(*preset), "{shouted}");
+            assert_eq!(
+                builtin_named(&shouted),
+                crate::theme::PRESETS
+                    .iter()
+                    .copied()
+                    .find(|name| matches(name, &shouted))
+            );
+        }
+        assert_eq!(builtin_named("definitely-not-a-theme"), None);
+        assert_eq!(builtin_named(""), None);
     }
 
     #[test]

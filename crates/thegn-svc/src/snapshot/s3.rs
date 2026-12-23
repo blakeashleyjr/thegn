@@ -42,6 +42,45 @@ fn require_success(response: reqwest::Response, what: &str) -> Result<reqwest::R
     Ok(response)
 }
 
+/// A GET answered 404: the object is gone (for example pruned by a concurrent
+/// retention delete after LIST saw it).
+#[derive(Debug)]
+struct ObjectNotFound {
+    object: String,
+}
+
+impl std::fmt::Display for ObjectNotFound {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "GET {}: unexpected HTTP status {}",
+            self.object,
+            reqwest::StatusCode::NOT_FOUND
+        )
+    }
+}
+
+impl std::error::Error for ObjectNotFound {}
+
+/// Reject ids/names that would not stay one key segment: a `/` nests the key
+/// and a dot segment is resolved away when the presigned URL path is built,
+/// escaping the snapshot generation (same rule as the fs backend).
+fn check_component(s: &str) -> Result<()> {
+    if s.is_empty() || s.contains(['/', '\\']) || s == "." || s == ".." {
+        anyhow::bail!("invalid snapshot path component {s:?}");
+    }
+    Ok(())
+}
+
+/// Refuse an upload that `get` could never read back (same limit as the fs
+/// backend, checked before any bytes are sent).
+fn check_size(len: usize, cap: u64) -> Result<()> {
+    if u64::try_from(len).map_or(true, |len| len > cap) {
+        anyhow::bail!("snapshot object exceeds the {cap}-byte snapshot limit");
+    }
+    Ok(())
+}
+
 fn manifest_id_from_key<'a>(root: &str, object: &'a str) -> Option<&'a str> {
     let id = object.strip_prefix(root)?.strip_suffix("/manifest.json")?;
     (!id.is_empty() && id != "." && id != ".." && !id.contains('/') && !id.contains('\\'))
@@ -210,6 +249,13 @@ impl S3SnapshotStore {
     }
 
     fn put_bytes(&self, object: &str, data: &[u8]) -> Result<()> {
+        self.put_bytes_capped(object, data, MAX_SNAPSHOT_OBJECT_BYTES)
+    }
+
+    fn put_bytes_capped(&self, object: &str, data: &[u8], cap: u64) -> Result<()> {
+        if let Err(error) = check_size(data.len(), cap) {
+            anyhow::bail!("PUT {object}: {error}");
+        }
         let request = self.put_request(object, data)?;
         self.rt.block_on(async {
             let response = self
@@ -245,6 +291,11 @@ impl S3SnapshotStore {
                 .await
                 .map_err(reqwest::Error::without_url)
                 .with_context(|| format!("GET {object}"))?;
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                return Err(anyhow::Error::new(ObjectNotFound {
+                    object: object.to_string(),
+                }));
+            }
             let mut response = require_success(response, &format!("GET {object}"))?;
             if response.content_length().is_some_and(|len| len > cap) {
                 anyhow::bail!("GET {object}: object exceeds the {cap}-byte snapshot limit");
@@ -324,14 +375,19 @@ impl S3SnapshotStore {
 
 impl SnapshotStore for S3SnapshotStore {
     fn put(&self, key: &SnapshotKey, id: &str, name: &str, data: &[u8]) -> Result<()> {
+        check_component(id)?;
+        check_component(name)?;
         self.put_bytes(&self.object_key(key, id, name), data)
     }
 
     fn get(&self, key: &SnapshotKey, id: &str, name: &str) -> Result<Vec<u8>> {
+        check_component(id)?;
+        check_component(name)?;
         self.get_bytes(&self.object_key(key, id, name))
     }
 
     fn put_manifest(&self, key: &SnapshotKey, manifest: &SnapshotManifest) -> Result<()> {
+        check_component(&manifest.id)?;
         let data = serde_json::to_vec_pretty(manifest)?;
         self.put_bytes(&self.object_key(key, &manifest.id, "manifest.json"), &data)
     }
@@ -354,9 +410,26 @@ impl SnapshotStore for S3SnapshotStore {
             if !k.ends_with("/manifest.json") {
                 continue;
             }
-            let id = manifest_id_from_key(&root, &k)
-                .ok_or_else(|| anyhow::anyhow!("unexpected snapshot manifest object {k}"))?;
-            let data = self.get_bytes(&k)?;
+            anyhow::ensure!(
+                k.strip_prefix(&root).is_some(),
+                "LIST returned manifest key outside requested snapshot prefix: {k}"
+            );
+            let Some(id) = manifest_id_from_key(&root, &k) else {
+                // A stray object (nested or id-less manifest) is not a
+                // snapshot; it must not block restore or retention.
+                tracing::warn!(
+                    target: "thegn::lifecycle",
+                    object = %k,
+                    "skipping unexpected object in snapshot prefix"
+                );
+                continue;
+            };
+            let data = match self.get_bytes(&k) {
+                Ok(data) => data,
+                // Pruned by a concurrent retention delete after LIST saw it.
+                Err(error) if error.downcast_ref::<ObjectNotFound>().is_some() => continue,
+                Err(error) => return Err(error),
+            };
             out.push(decode_manifest(id, &data)?);
         }
         out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -390,8 +463,12 @@ impl SnapshotStore for S3SnapshotStore {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-    use std::net::{SocketAddr, TcpListener};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::thread::JoinHandle;
+    use std::time::Instant;
+
+    /// A wrong request sequence must fail the test instead of hanging it.
+    const TEST_SERVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
     fn cfg(endpoint: &str) -> SnapshotStoreConfig {
         SnapshotStoreConfig {
@@ -421,23 +498,104 @@ mod tests {
         }
     }
 
+    fn accept_before(listener: &TcpListener, deadline: Instant) -> Option<TcpStream> {
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => return Some(stream),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => panic!("test server accept failed: {error}"),
+            }
+        }
+    }
+
+    fn read_request_head(stream: &mut TcpStream) -> Vec<u8> {
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(TEST_SERVER_TIMEOUT))
+            .unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream
+                .read(&mut buffer)
+                .expect("test server timed out or failed reading request");
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+        }
+        request
+    }
+
+    fn write_response(stream: &mut TcpStream, response: &str) {
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_write_timeout(Some(TEST_SERVER_TIMEOUT))
+            .unwrap();
+        stream
+            .write_all(response.as_bytes())
+            .expect("test server could not write response");
+    }
+
     fn response_server(response: String) -> (SocketAddr, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
         let handle = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut buffer = [0_u8; 1024];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                let read = stream.read(&mut buffer).unwrap();
-                if read == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buffer[..read]);
-            }
-            stream.write_all(response.as_bytes()).unwrap();
+            let deadline = Instant::now() + TEST_SERVER_TIMEOUT;
+            let Some(mut stream) = accept_before(&listener, deadline) else {
+                panic!("test server timed out waiting for a request");
+            };
+            let _request = read_request_head(&mut stream);
+            write_response(&mut stream, &response);
         });
         (address, handle)
+    }
+
+    /// Answer `responses.len()` connections in order, one response each.
+    fn sequence_server(responses: Vec<String>) -> (SocketAddr, JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut request_lines = Vec::new();
+            for response in responses {
+                let deadline = Instant::now() + TEST_SERVER_TIMEOUT;
+                let Some(mut stream) = accept_before(&listener, deadline) else {
+                    panic!(
+                        "test server timed out waiting for request {}",
+                        request_lines.len() + 1
+                    );
+                };
+                let request = read_request_head(&mut stream);
+                let text = String::from_utf8_lossy(&request);
+                request_lines.push(text.lines().next().unwrap_or_default().to_string());
+                write_response(&mut stream, &response);
+            }
+            request_lines
+        });
+        (address, handle)
+    }
+
+    fn list_response(keys: &[&str]) -> String {
+        let contents: String = keys
+            .iter()
+            .map(|key| format!("<Contents><Key>{key}</Key></Contents>"))
+            .collect();
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>tg-snaps</Name><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"
+        );
+        ok_response(&format!("Content-Length: {}\r\n", body.len()), &body)
+    }
+
+    fn manifest_response(manifest: &SnapshotManifest) -> String {
+        let body = serde_json::to_string(manifest).unwrap();
+        ok_response(&format!("Content-Length: {}\r\n", body.len()), &body)
     }
 
     fn ok_response(headers: &str, body: &str) -> String {
@@ -753,5 +911,131 @@ mod tests {
         let s = S3SnapshotStore::new(&cfg(&format!("http://{address}")), &resolver).unwrap();
         assert_eq!(s.get_bytes_capped("thegn/x/bundle", 8).unwrap(), b"data");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn list_skips_a_manifest_pruned_after_listing() {
+        // Retention pruning races with listing: a manifest LIST saw but GET
+        // finds gone is simply absent, never an error (fs backend contract).
+        let kept = SnapshotManifest::new(Some("abcd1234"), "main", 20, Vec::new());
+        let gone = "thegn/v2/repo/wt/hetzner/00000000000000000001-gone/manifest.json";
+        let kept_key = format!("thegn/v2/repo/wt/hetzner/{}/manifest.json", kept.id);
+        let (address, server) = sequence_server(vec![
+            list_response(&[gone, &kept_key]),
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            manifest_response(&kept),
+        ]);
+        let s = S3SnapshotStore::new(&cfg(&format!("http://{address}")), &resolver).unwrap();
+        let listed = s.list(&key()).unwrap();
+        assert_eq!(listed, vec![kept]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn list_skips_stray_manifest_shaped_objects() {
+        // Stray objects in a snapshot prefix are skipped, as documented for
+        // the snapshot store; they must not block restore or retention.
+        let kept = SnapshotManifest::new(Some("abcd1234"), "main", 20, Vec::new());
+        let kept_key = format!("thegn/v2/repo/wt/hetzner/{}/manifest.json", kept.id);
+        let (address, server) = sequence_server(vec![
+            list_response(&[
+                "thegn/v2/repo/wt/hetzner/a/b/manifest.json",
+                "thegn/v2/repo/wt/hetzner/manifest.json",
+                &kept_key,
+            ]),
+            manifest_response(&kept),
+        ]);
+        let s = S3SnapshotStore::new(&cfg(&format!("http://{address}")), &resolver).unwrap();
+        let listed = s.list(&key()).unwrap();
+        assert_eq!(listed, vec![kept]);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+    }
+
+    #[test]
+    fn list_refuses_a_manifest_key_outside_the_requested_prefix() {
+        // A malformed list must not look like an empty one: the hibernator
+        // uses absence from a successful list to authorize garbage cleanup.
+        let (address, server) = sequence_server(vec![list_response(&[
+            "thegn/v2/repo/other/hetzner/id1/manifest.json",
+        ])]);
+        let s = S3SnapshotStore::new(&cfg(&format!("http://{address}")), &resolver).unwrap();
+        let error = s.list(&key()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("LIST returned manifest key outside requested snapshot prefix"),
+            "{error:#}"
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+    }
+
+    #[test]
+    fn get_of_a_missing_artifact_still_reports_the_status() {
+        let (address, server) = sequence_server(vec![
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        ]);
+        let s = S3SnapshotStore::new(&cfg(&format!("http://{address}")), &resolver).unwrap();
+        let error = s.get(&key(), "id1", "bundle").unwrap_err();
+        server.join().unwrap();
+        assert!(
+            format!("{error:#}").contains("unexpected HTTP status 404"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn oversized_uploads_are_refused_before_sending() {
+        let limit = usize::try_from(MAX_SNAPSHOT_OBJECT_BYTES).unwrap();
+        assert!(check_size(limit, MAX_SNAPSHOT_OBJECT_BYTES).is_ok());
+        let error = check_size(limit + 1, MAX_SNAPSHOT_OBJECT_BYTES).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("{MAX_SNAPSHOT_OBJECT_BYTES}-byte snapshot limit")),
+            "{error}"
+        );
+
+        let (address, server) = sequence_server(Vec::new());
+        let s = S3SnapshotStore::new(&cfg(&format!("http://{address}")), &resolver).unwrap();
+        let error = s
+            .put_bytes_capped("thegn/x/bundle", b"0123456789", 8)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "PUT thegn/x/bundle: snapshot object exceeds the 8-byte snapshot limit",
+            "{error:#}"
+        );
+        assert!(server.join().unwrap().is_empty());
+    }
+
+    #[test]
+    fn path_shaped_ids_and_names_are_refused_before_any_request() {
+        // A dot segment is resolved away when the presigned URL is built, so
+        // `../..` would address another worktree's objects.
+        let (address, server) = sequence_server(Vec::new());
+        let s = S3SnapshotStore::new(&cfg(&format!("http://{address}")), &resolver).unwrap();
+        let k = key();
+        let mut manifest = SnapshotManifest::new(Some("abcd1234"), "main", 20, Vec::new());
+        manifest.id = "..".into();
+        let errors = [
+            s.put(&k, "../../other", "bundle", b"x").unwrap_err(),
+            s.put(&k, "..", "bundle", b"x").unwrap_err(),
+            s.put(&k, "id1", "a/b", b"x").unwrap_err(),
+            s.put(&k, "", "bundle", b"x").unwrap_err(),
+            s.get(&k, "..", "bundle").unwrap_err(),
+            s.get(&k, "id1", "..").unwrap_err(),
+            s.put_manifest(&k, &manifest).unwrap_err(),
+        ];
+        for error in errors {
+            assert!(
+                error
+                    .to_string()
+                    .contains("invalid snapshot path component"),
+                "{error:#}"
+            );
+        }
+        assert!(server.join().unwrap().is_empty());
     }
 }

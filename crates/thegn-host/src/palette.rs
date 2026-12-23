@@ -262,11 +262,14 @@ impl Palette {
         if let Some(item) = selected_item {
             let exact = self.matches.iter().position(|candidate| {
                 let candidate = &self.items[*candidate];
+                // When both rows carry an identity it is authoritative: two
+                // rows can share key and label (the same setting name in two
+                // config sections) and only the identity tells them apart.
                 candidate.key == item.key
-                    && (matches!(
-                        (&candidate.identity, &item.identity),
-                        (Some(left), Some(right)) if left == right
-                    ) || candidate.label == item.label)
+                    && match (&candidate.identity, &item.identity) {
+                        (Some(left), Some(right)) => left == right,
+                        _ => candidate.label == item.label,
+                    }
             });
             let same_key = self
                 .matches
@@ -885,10 +888,14 @@ pub(crate) fn build_palette(
 }
 
 /// Rows that can be shown on the loop while the persisted palette sources load.
+///
+/// `help` is the loop's shared help registry: its topics are reused rather
+/// than rebuilt (a build parses every embedded page) unless it has not loaded.
 pub(crate) fn build_palette_seed(
     session: &crate::session::Session,
     cfg: &thegn_core::config::Config,
     issues: &[thegn_core::issue::Issue],
+    help: &std::sync::Arc<thegn_core::help::HelpRegistry>,
 ) -> Vec<crate::palette::PaletteItem> {
     use crate::palette::PaletteItem;
     let mut items = build_command_palette_items(cfg);
@@ -939,12 +946,19 @@ pub(crate) fn build_palette_seed(
             )),
         );
     }
-    append_help_topics(&mut items, cfg);
+    append_help_topics_from(&mut items, &crate::help::loaded_or_build(help, cfg));
     items
 }
 
 fn append_help_topics(items: &mut Vec<PaletteItem>, cfg: &thegn_core::config::Config) {
     let (registry, _) = crate::help::pages::build_registry(cfg);
+    append_help_topics_from(items, &registry);
+}
+
+fn append_help_topics_from(
+    items: &mut Vec<PaletteItem>,
+    registry: &thegn_core::help::HelpRegistry,
+) {
     for page in registry.pages() {
         if page.meta.id == thegn_core::help::config_ref::PAGE_ID {
             let source = thegn_core::palette_search::Source::Settings;
@@ -1003,7 +1017,11 @@ fn config_reference_settings(body: &str) -> Vec<(String, String)> {
         let candidate = line.strip_prefix('#').unwrap_or(line).trim();
         if let Some((key, _)) = candidate.split_once('=') {
             let key = key.trim();
-            if !key.is_empty()
+            // Config keys are snake_case. Requiring a lowercase first letter
+            // drops commented prose and placeholders that merely contain `=`
+            // (`# Y=yazi, Lg=lazygit`, `# 0 = no age bound`,
+            // `#     THEGN_PICKER=fzf`, `# FOO = "bar"`).
+            if key.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
                 && key
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
@@ -2049,6 +2067,75 @@ mod tests {
     }
 
     #[test]
+    fn same_key_and_label_rows_restore_selection_by_identity() {
+        // The same setting name documented in two config sections shares the
+        // `help:config-reference` key and its label; only identity differs.
+        let row = |section: &str| {
+            PaletteItem::new("help:config-reference", "enabled")
+                .with_identity(format!("setting:{section}:enabled"))
+                .with_source(thegn_core::palette_search::Source::Settings)
+        };
+        let rows = vec![row("[merge_queue]"), row("[pr_queue]")];
+        let mut palette = Palette::new(rows.clone());
+        palette.move_down();
+        assert_eq!(
+            palette
+                .selected_item()
+                .and_then(|item| item.identity.as_deref()),
+            Some("setting:[pr_queue]:enabled")
+        );
+        palette.replace_items(rows);
+        assert_eq!(
+            palette
+                .selected_item()
+                .and_then(|item| item.identity.as_deref()),
+            Some("setting:[pr_queue]:enabled")
+        );
+    }
+
+    #[test]
+    fn config_reference_settings_skip_commented_prose_and_placeholders() {
+        let body = "\
+## `[ui]`
+
+```toml
+# Labels (Y=yazi, Lg=lazygit) render in any font.
+# Y=yazi, Lg=lazygit, Ed=editor, D=diff) that render in any font
+#     THEGN_PICKER=fzf        THEGN_SANDBOX_BACKEND=docker
+#                      0 = no age bound). A new commit invalidates
+# Empty  = thegn's built-in default
+# FOO = \"bar\"
+# sidebar_width = 32
+language = \"auto\"
+```
+";
+        assert_eq!(
+            config_reference_settings(body),
+            vec![
+                ("[ui]".to_string(), "sidebar_width".to_string()),
+                ("[ui]".to_string(), "language".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn generated_settings_rows_are_snake_case_config_keys() {
+        let mut rows = Vec::new();
+        append_help_topics(&mut rows, &thegn_core::config::Config::default());
+        let bogus: Vec<&str> = rows
+            .iter()
+            .filter(|row| {
+                row.identity.as_deref().is_some_and(|identity| {
+                    identity.starts_with("setting:") && identity != "setting:config-reference"
+                })
+            })
+            .map(|row| row.label.as_str())
+            .filter(|label| !label.as_bytes().first().is_some_and(u8::is_ascii_lowercase))
+            .collect();
+        assert!(bogus.is_empty(), "prose parsed as settings: {bogus:?}");
+    }
+
+    #[test]
     fn navigation_clamps_and_tracks_selection() {
         let mut p = Palette::new(items());
         assert_eq!(
@@ -2493,7 +2580,7 @@ mod tests {
         };
         let cfg = thegn_core::config::Config::default();
         let issues = Vec::new();
-        let seed = build_palette_seed(&session, &cfg, &issues);
+        let seed = build_palette_seed(&session, &cfg, &issues, &std::sync::Arc::default());
         let full = build_palette(&session, &db, &cfg, &issues, &[]);
         for row in seed {
             assert!(
@@ -2610,11 +2697,20 @@ mod tests {
     fn recent_files_are_capped_to_ten() {
         let db = thegn_core::db::Db::open_memory().unwrap();
         for index in 0..25 {
-            crate::client_prefs::update(|prefs| prefs.palette.bump(&format!("open-file:src/f{index}.rs:1"), thegn_core::util::now()));
+            crate::client_prefs::update(|prefs| {
+                prefs.palette.bump(
+                    &format!("open-file:src/f{index}.rs:1"),
+                    thegn_core::util::now(),
+                )
+            });
         }
         // The heaviest-used file must survive the cap.
         for _ in 0..3 {
-            crate::client_prefs::update(|prefs| prefs.palette.bump("open-file:src/f24.rs:1", thegn_core::util::now()));
+            crate::client_prefs::update(|prefs| {
+                prefs
+                    .palette
+                    .bump("open-file:src/f24.rs:1", thegn_core::util::now())
+            });
         }
         let items = build_palette(
             &crate::session::Session::default(),
@@ -2636,10 +2732,19 @@ mod tests {
         let db = thegn_core::db::Db::open_memory().unwrap();
         for line in 1..=10 {
             for _ in 0..3 {
-                crate::client_prefs::update(|prefs| prefs.palette.bump(&format!("open-file:src/lib.rs:{line}"), thegn_core::util::now()));
+                crate::client_prefs::update(|prefs| {
+                    prefs.palette.bump(
+                        &format!("open-file:src/lib.rs:{line}"),
+                        thegn_core::util::now(),
+                    )
+                });
             }
         }
-        crate::client_prefs::update(|prefs| prefs.palette.bump("open-file:src/main.rs:1", thegn_core::util::now()));
+        crate::client_prefs::update(|prefs| {
+            prefs
+                .palette
+                .bump("open-file:src/main.rs:1", thegn_core::util::now())
+        });
 
         let items = build_palette(
             &crate::session::Session::default(),
@@ -2695,7 +2800,7 @@ mod tests {
         let issues = [work, home, solo];
         let session = crate::session::Session::default();
         let cfg = thegn_core::config::Config::default();
-        let seed = build_palette_seed(&session, &cfg, &issues);
+        let seed = build_palette_seed(&session, &cfg, &issues, &std::sync::Arc::default());
         let db = thegn_core::db::Db::open_memory().unwrap();
         let full = build_palette(&session, &db, &cfg, &issues, &[]);
         let rows = seed
@@ -2722,11 +2827,39 @@ mod tests {
         }
     }
 
+    /// Opening the palette runs on the event loop: the seed must reuse the
+    /// loop's loaded help registry, not rebuild every embedded page per open.
+    #[test]
+    fn palette_seed_reuses_the_loaded_help_registry() {
+        let (reg, errors) = thegn_core::help::HelpRegistry::build(
+            &["---\nid: index\ntitle: Probe welcome\n---\n# Probe\n"],
+            &[],
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let loaded = std::sync::Arc::new(reg);
+        let cfg = thegn_core::config::Config::default();
+        let session = crate::session::Session::default();
+        let seed = build_palette_seed(&session, &cfg, &[], &loaded);
+        let help: Vec<&PaletteItem> = seed
+            .iter()
+            .filter(|row| row.key.starts_with("help:"))
+            .collect();
+        assert_eq!(help.len(), 1, "{help:?}");
+        assert_eq!(help[0].key, "help:index");
+        assert_eq!(help[0].label, "Probe welcome");
+
+        let unloaded = build_palette_seed(&session, &cfg, &[], &std::sync::Arc::default());
+        assert!(
+            unloaded.iter().any(|row| row.key == "help:keybindings"),
+            "before the registry loads, the seed still lists the built topics"
+        );
+    }
+
     #[test]
     fn repo_map_is_discoverable_by_cli_spellings_and_dispatches_as_an_action() {
         let cfg = thegn_core::config::Config::default();
         let session = crate::session::Session::default();
-        let row = build_palette_seed(&session, &cfg, &[])
+        let row = build_palette_seed(&session, &cfg, &[], &std::sync::Arc::default())
             .into_iter()
             .find(|row| row.key == "open-repo-map")
             .expect("repo map palette action");

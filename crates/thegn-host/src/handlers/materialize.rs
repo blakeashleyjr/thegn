@@ -80,6 +80,29 @@ pub(crate) struct MaterializeTx {
     pub rt: tokio::runtime::Handle,
 }
 
+/// Whether `(name, ti)` would be kicked at all: it has missing leaves and no
+/// in-flight, failed or creating owner. Cheap and allocation-free when nothing
+/// is missing (the steady state), so the loop calls it on every turn BEFORE
+/// building the launch inputs (sidebar override scan, leaf walks, channel
+/// handle clones) that `maybe_materialize` would otherwise discard.
+pub(crate) fn needs_kick(
+    materialize_inflight: &HashSet<Key>,
+    materialize_failed: &HashSet<Key>,
+    creating_tabs: &HashSet<Key>,
+    name: &str,
+    ti: usize,
+    missing: &[u32],
+) -> bool {
+    if missing.is_empty() {
+        return false;
+    }
+    let key = (name.to_string(), ti);
+    !(materialize_inflight.contains(&key)
+        || materialize_failed.contains(&key)
+        // A worktree mid-creation owns its splash; don't race it.
+        || creating_tabs.contains(&key))
+}
+
 /// Kick a two-phase materialize for `(name, ti)` when its tab has missing
 /// leaves and nothing else owns the bring-up. One request per (group, tab) at
 /// a time, keyed by the unique group name. Mirrors the historical run.rs
@@ -98,15 +121,17 @@ pub(crate) fn maybe_materialize(
     quiet: bool,
     sandbox_override: Option<&str>,
 ) -> Option<crate::perf_timing::PaneRequestId> {
-    let key = (name.to_string(), ti);
-    if missing.is_empty()
-        || ctx.materialize_inflight.contains(&key)
-        || ctx.materialize_failed.contains(&key)
-        // A worktree mid-creation owns its splash; don't race it.
-        || ctx.creating_tabs.contains(&key)
-    {
+    if !needs_kick(
+        ctx.materialize_inflight,
+        ctx.materialize_failed,
+        ctx.creating_tabs,
+        name,
+        ti,
+        &missing,
+    ) {
         return None;
     }
+    let key = (name.to_string(), ti);
     let connect_failures: Vec<_> = missing
         .iter()
         .filter_map(|leaf_id| ctx.pending_connect_failures.remove(leaf_id))
@@ -228,10 +253,11 @@ pub(crate) fn maybe_materialize(
             // what spawns in the live session.
             let (conn, sandbox) = crate::handlers::terminal::live_choice(&gname)
                 .unwrap_or_else(|| crate::run::terminal_launch_for(&gname));
-            // Honor a host pin (the splash Esc-cancel, keyed by group name or
-            // worktree path): drop the sandbox wrap so the retry opens a plain
-            // host shell instead of re-entering the bring-up the user bailed on.
-            let sandbox = if crate::agent::force_host_requested(&gname)
+            // Honor a host pin (the splash Esc-cancel, keyed by terminal group
+            // name or worktree path): drop the sandbox wrap so the retry opens a
+            // plain host shell instead of re-entering the bring-up the user
+            // bailed on.
+            let sandbox = if crate::agent::force_host_name_requested(&gname)
                 || (!wt.is_empty() && crate::agent::force_host_requested(&wt))
             {
                 String::new()
@@ -453,15 +479,17 @@ pub(crate) fn maybe_materialize(
         };
         // The spawn's per-worktree state reads ride back with the specs, so the
         // compositor loop never opens SQLite to spawn a pane: its placement
-        // (the `loading_remote` watchdog window) and the remembered agent the
-        // provider native-exec/ssh restore relaunches.
+        // (the `loading_remote` watchdog window) and each leaf's provider
+        // launch decision (ssh / native exec / neither).
         let remote = launch_db.as_ref().map_or_else(
             || crate::handlers::provision::worktree_is_remote(&wt),
             |db| crate::handlers::provision::worktree_is_remote_in(db, &wt),
         );
-        let remembered_agent = launch_db.as_ref().map_or_else(
-            || crate::handlers::provision::remembered_agent_row(&cfg, &wt),
-            |db| crate::handlers::provision::remembered_agent_row_in(&cfg, &wt, db),
+        let provider_routes = crate::provider_route::ProviderPaneRoutes::resolve_for_specs(
+            &cfg,
+            &wt,
+            &specs,
+            launch_db.as_ref(),
         );
         if request_ids.is_empty() {
             crate::perf_timing::pane_request_phase(request_id, "spec_worker_complete", None);
@@ -486,7 +514,7 @@ pub(crate) fn maybe_materialize(
                 relaunch,
                 attach,
                 remote,
-                remembered_agent,
+                provider_routes,
             })
             .is_ok()
             && wk.wake().is_err()
@@ -504,6 +532,21 @@ pub(crate) fn maybe_materialize(
 mod tests {
     use super::*;
     use thegn_core::store::WorkspaceStore;
+
+    #[test]
+    fn needs_kick_gates_on_missing_leaves_and_owners() {
+        let none = HashSet::new();
+        let owned: HashSet<Key> = [("app".to_string(), 0)].into_iter().collect();
+        // Steady state: nothing missing ⇒ no kick, so the loop skips building
+        // the launch inputs entirely.
+        assert!(!needs_kick(&none, &none, &none, "app", 0, &[]));
+        assert!(needs_kick(&none, &none, &none, "app", 0, &[7]));
+        // Any owner of (group, tab) blocks the kick; other tabs are unaffected.
+        assert!(!needs_kick(&owned, &none, &none, "app", 0, &[7]));
+        assert!(!needs_kick(&none, &owned, &none, "app", 0, &[7]));
+        assert!(!needs_kick(&none, &none, &owned, "app", 0, &[7]));
+        assert!(needs_kick(&owned, &owned, &owned, "app", 1, &[7]));
+    }
 
     #[test]
     fn fast_failure_is_applied_before_the_respawn_halt_check() {

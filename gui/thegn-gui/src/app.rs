@@ -1996,6 +1996,7 @@ impl App {
             } => self.notification_result(req, all, id, result),
             NetEvent::BindingsList { req, result } => self.binding_list_result(req, result),
             NetEvent::BindingsSet { req, result } => self.binding_set_result(req, result),
+            NetEvent::ConnectionAct { req, result } => self.connection_act_result(req, result, fx),
             NetEvent::Features(f) => {
                 let first = f.views_v1 && !self.daemon_features.views_v1;
                 let review_new = f.review_v1 && !self.daemon_features.review_v1;

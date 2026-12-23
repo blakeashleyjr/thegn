@@ -836,6 +836,10 @@ fn build_sections(model: &FrameModel, ctx: &super::StatusCtx) -> SectionsDetail 
     // --- Both processes' footprint -----------------------------------------
     let (self_rss, _, daemon_rss, daemon_cpu) = ctx.hist.last_proc();
     let has_daemon_proc = d.present && d.pid.is_some();
+    // The sampler follows the registry pid even for a stale (wedged) row, so
+    // the last daemon RSS can be non-zero while no live daemon is shown; the
+    // headline total must count exactly what the footprint table counts.
+    let counted_daemon_rss = if has_daemon_proc { daemon_rss } else { 0 };
     let kids = ctx.hist.children();
     let kids_rss = ctx.hist.children_rss();
     secs.push(spacer());
@@ -848,7 +852,11 @@ fn build_sections(model: &FrameModel, ctx: &super::StatusCtx) -> SectionsDetail 
             (_, true) => format!(
                 "up {} · {} total",
                 fmt_uptime(ctx.uptime_secs),
-                human_bytes(self_rss.saturating_add(daemon_rss).saturating_add(kids_rss))
+                human_bytes(
+                    self_rss
+                        .saturating_add(counted_daemon_rss)
+                        .saturating_add(kids_rss)
+                )
             ),
             (true, false) => format!(
                 "up {} · thegn {} · daemon {}",
@@ -1121,6 +1129,75 @@ mod tests {
             sections.get(sessions_heading + 1),
             Some(Section::Heading { label, note: None }) if label.is_empty()
         ));
+    }
+
+    /// A stale (wedged) registry row keeps its pid, so the sampler still
+    /// reports a daemon RSS; the footprint table leaves that daemon out, and
+    /// the headline total must agree with the table's total row.
+    #[test]
+    fn headline_total_excludes_daemon_rss_the_table_leaves_out() {
+        let mut hist = crate::telemetry::TelemetryHistory::default();
+        hist.push(
+            &thegn_metrics::StatsSnapshot {
+                self_rss_bytes: Some(1024),
+                daemon_rss_bytes: Some(1024 * 1024 * 1024),
+                children: vec![thegn_metrics::ChildGroup {
+                    group: "lsp".into(),
+                    count: 1,
+                    rss_bytes: 1024,
+                    cpu_pct: None,
+                }],
+                ..Default::default()
+            },
+            1_000,
+        );
+        let loop_perf = crate::telemetry::LoopPerfHistory::default();
+        let daemon = DaemonStatus {
+            present: false,
+            stale: true,
+            pid: Some(4242),
+            ..DaemonStatus::default()
+        };
+        let sessions = DaemonSessions::Unknown;
+        let daemon_cfg = thegn_core::config::DaemonConfig::default();
+        let cal = crate::calendar_docs::CalendarDocs::default();
+        let ctx = StatusCtx {
+            hist: &hist,
+            loop_perf: &loop_perf,
+            daemon: &daemon,
+            sessions: &sessions,
+            sessions_age_secs: None,
+            daemon_cfg: &daemon_cfg,
+            cal: &cal,
+            screen: Rect::full(120, 40),
+            now_ms: 0,
+            uptime_secs: 0,
+        };
+        let sections = build_sections(&FrameModel::default(), &ctx).sections;
+        let note = sections
+            .iter()
+            .find_map(|section| match section {
+                Section::Heading {
+                    label,
+                    note: Some(note),
+                } if label == "thegn process" => Some(note.clone()),
+                _ => None,
+            })
+            .expect("process heading");
+        assert_eq!(note, "up 0s · 2.0K total");
+        let table_total = sections
+            .iter()
+            .find_map(|section| match section {
+                Section::Table(table) => table.rows.iter().find_map(|row| match row.as_slice() {
+                    [Cell::Text(label, _), _, Cell::Text(rss, _), ..] if label == "total" => {
+                        Some(rss.clone())
+                    }
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .expect("footprint total row");
+        assert_eq!(table_total, "2.0K");
     }
 
     #[test]

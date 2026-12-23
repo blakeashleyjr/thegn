@@ -152,16 +152,29 @@ impl CalendarConfig {
         Ok((from, to))
     }
 
-    /// Enabled accounts with a real provider.
-    pub fn active_accounts(&self) -> Vec<CalendarAccount> {
-        if !self.enabled {
-            return Vec::new();
-        }
-        self.accounts
+    /// Enabled accounts with a real provider, borrowed. The one definition of
+    /// "active"; the owning and counting accessors below all go through it.
+    fn active_account_refs(&self) -> impl Iterator<Item = &CalendarAccount> {
+        let selected: &[CalendarAccount] = if self.enabled {
+            self.accounts.as_slice()
+        } else {
+            &[]
+        };
+        selected
             .iter()
             .filter(|a| a.enabled && a.provider != CalendarProviderKind::None)
-            .cloned()
-            .collect()
+    }
+
+    /// Enabled accounts with a real provider.
+    pub fn active_accounts(&self) -> Vec<CalendarAccount> {
+        self.active_account_refs().cloned().collect()
+    }
+
+    /// Whether any account is active, without cloning the account list (each
+    /// account owns its URL, token, command and environment). Prefer this
+    /// over `active_accounts().is_empty()` on ticks and view builds.
+    pub fn has_active_accounts(&self) -> bool {
+        self.active_account_refs().next().is_some()
     }
 
     /// The typed per-account admission budget every calendar backend is
@@ -243,13 +256,11 @@ impl CalendarConfig {
     /// in which case the ticker emits no calendar slot at all and a user
     /// without a calendar pays nothing.
     pub fn poll_secs(&self) -> Option<u64> {
-        let accounts = self.active_accounts();
-        if accounts.is_empty() {
-            return None;
-        }
         // The ticker runs one pass for all accounts, so it must tick at the
-        // shortest interval any of them asks for.
-        accounts.iter().map(|a| a.refresh_secs(self)).min()
+        // shortest interval any of them asks for. No active account ⇒ `None`.
+        self.active_account_refs()
+            .map(|a| a.refresh_secs(self))
+            .min()
     }
 
     /// Configured week start, or `None` for `auto`.

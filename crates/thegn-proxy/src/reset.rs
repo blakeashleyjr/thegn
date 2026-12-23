@@ -13,10 +13,19 @@ use regex::bytes::Regex;
 
 static QUOTA_RESET_TIMESTAMP: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"quotaResetTimeStamp\\?"\s*:\s*\\?"([^"\\]+)"#).unwrap());
-static RESETS_AT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"resets_at\\?"\s*:\s*([0-9]+)"#).unwrap());
-static RESETS_IN_SECONDS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"resets_in_seconds\\?"\s*:\s*([0-9]+(?:\.[0-9]+)?)"#).unwrap());
+// Numeric captures must end at a value boundary: a trailing identifier,
+// exponent, sign or extra decimal point (`30e999`, `1700000000abc`) marks the
+// value malformed, and parsing its digit prefix would invent a deadline. The
+// boundary class is positive (ASCII JSON whitespace and closing delimiters, the
+// escaped-quote backslash of a stringified error, or end of input) so stray
+// punctuation or non-ASCII bytes (`30/2`, `1700000000é`) are rejected too.
+static RESETS_AT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"resets_at\\?"\s*:\s*([0-9]+)(?:[ \t\r\n,}\]"\\]|$)"#).unwrap()
+});
+static RESETS_IN_SECONDS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"resets_in_seconds\\?"\s*:\s*([0-9]+(?:\.[0-9]+)?)(?:[ \t\r\n,}\]"\\]|$)"#)
+        .unwrap()
+});
 static QUOTA_RESET_DELAY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"quotaResetDelay\\?"\s*:\s*\\?"([^"\\]+)"#).unwrap());
 static RETRY_DELAY: LazyLock<Regex> =
@@ -228,6 +237,52 @@ mod tests {
     fn escaped_quotes_in_stringified_error() {
         let body = br#"{"error":{"message":"{\"resets_in_seconds\":60}"}}"#;
         assert_eq!(parse_reset_from_body(body, 0), Some(60_000));
+    }
+
+    #[test]
+    fn malformed_numeric_values_are_rejected() {
+        for body in [
+            &br#"{"resets_in_seconds":30e999}"#[..],
+            br#"{"resets_in_seconds":30E2}"#,
+            br#"{"resets_in_seconds":30abc}"#,
+            br#"{"resets_in_seconds":30.5.1}"#,
+            br#"{"resets_in_seconds":30-1}"#,
+            br#"{"resets_in_seconds":30/2}"#,
+            br#"{"resets_in_seconds":30;2}"#,
+            &b"{\"resets_in_seconds\":30\xc3\xa9}"[..],
+            br#"{"resets_at":1700000000abc}"#,
+            br#"{"resets_at":1700000000e3}"#,
+            br#"{"resets_at":1700000000.5}"#,
+            br#"{"resets_at":1700000000/2}"#,
+            &b"{\"resets_at\":1700000000\xc3\xa9}"[..],
+        ] {
+            assert_eq!(
+                parse_reset_from_body(body, 1_699_999_999_000),
+                None,
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    #[test]
+    fn numeric_values_accept_json_delimiters_and_end_of_body() {
+        assert_eq!(
+            parse_reset_from_body(br#"{"resets_in_seconds":30 , "x":1}"#, 1000),
+            Some(31_000)
+        );
+        assert_eq!(
+            parse_reset_from_body(br#"{"resets_in_seconds":1.5}"#, 0),
+            Some(1_500)
+        );
+        assert_eq!(
+            parse_reset_from_body(br#""resets_in_seconds":7"#, 0),
+            Some(7_000)
+        );
+        assert_eq!(
+            parse_reset_from_body(br#"{"resets_at":1700000000,"y":2}"#, 1_699_999_999_000),
+            Some(1_700_000_000_000)
+        );
     }
 
     #[test]

@@ -93,7 +93,8 @@ pub struct StagingUi {
     pub anchor: Option<usize>,
     pub scroll: usize,
     /// The current diff was synthesized from an untracked worktree file.
-    /// Its first stage must establish intent-to-add inside the mutation.
+    /// Its first stage validates the worktree and enters the index in one
+    /// cached apply.
     pub untracked: bool,
     /// A `/` search scoped to the active staged or unstaged diff.
     pub search: Option<StageSearch>,
@@ -1688,14 +1689,8 @@ pub fn todo_toggle_at(todos: &mut [TodoEntry], cursor: usize) {
 /// returns the cursor's new position (unchanged when the move is refused).
 /// Moves by row, not sha, so a commit listed twice moves the copy under the
 /// cursor.
-pub fn todo_move(todos: &mut Vec<TodoEntry>, cursor: usize, up: bool) -> usize {
-    match thegn_core::rebase_todo::move_entry_at(todos, cursor, up) {
-        Ok((moved, at)) => {
-            *todos = moved;
-            at
-        }
-        Err(_) => cursor,
-    }
+pub fn todo_move(todos: &mut [TodoEntry], cursor: usize, up: bool) -> usize {
+    thegn_core::rebase_todo::move_entry_in_place(todos, cursor, up).unwrap_or(cursor)
 }
 
 /// Mirror an externally-driven rebase (started in a shell pane, say) into
@@ -1986,12 +1981,11 @@ pub fn git_key(key: &KeyCode, mods: Modifiers, ui: &crate::panel::PanelUi) -> Op
     let hit = table.iter().find(|ck| chord_matches(ck.chord, key, mods))?;
     let msg = hit.msg.clone();
     if matches!(&msg, GitMsg::SearchNext | GitMsg::SearchPrev)
-        && !ui
+        && ui
             .git
             .staging
             .as_ref()
-            .and_then(|staging| staging.search.as_ref())
-            .is_some_and(|search| !search.editing)
+            .and_then(|staging| staging.search.as_ref()).is_none_or(|search| search.editing)
     {
         return None;
     }
@@ -3472,6 +3466,37 @@ mod tests {
         assert_eq!(todo_move(&mut todos, 2, true), 1);
         let subjects: Vec<&str> = todos.iter().map(|t| t.subject.as_str()).collect();
         assert_eq!(subjects, ["first copy", "second copy", "two"]);
+    }
+
+    /// A reorder keypress runs on the UI loop: it swaps two rows in place
+    /// instead of cloning every entry (each owning its sha and subject).
+    #[test]
+    fn todo_move_swaps_in_place_without_cloning_entries() {
+        let row = |sha: &str, subject: &str| TodoEntry {
+            action: TodoAction::Pick,
+            sha: sha.into(),
+            subject: subject.into(),
+        };
+        let mut todos: Vec<TodoEntry> = (0..64)
+            .map(|i| row(&format!("{i:040x}"), &format!("commit {i}")))
+            .collect();
+        let buffers: Vec<*const u8> = todos.iter().map(|t| t.subject.as_ptr()).collect();
+        let list = todos.as_ptr();
+        assert_eq!(todo_move(&mut todos, 10, true), 9);
+        assert_eq!(todos.as_ptr(), list, "the list was reallocated");
+        assert_eq!(todos[9].subject, "commit 10");
+        assert_eq!(todos[9].subject.as_ptr(), buffers[10]);
+        assert_eq!(todos[10].subject.as_ptr(), buffers[9]);
+        for (i, t) in todos
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !matches!(i, 9 | 10))
+        {
+            assert_eq!(t.subject.as_ptr(), buffers[i], "entry {i} was cloned");
+        }
+        // A refused move leaves every entry where it was.
+        assert_eq!(todo_move(&mut todos, 0, true), 0);
+        assert_eq!(todos[0].subject.as_ptr(), buffers[0]);
     }
 
     #[test]

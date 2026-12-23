@@ -259,6 +259,7 @@ fn report_host_start_failure(tx: &PluginTx, waker: &TerminalWaker, error: &std::
         thegn_svc::plugin::loader::SpecProblem {
             plugin: "plugins".into(),
             problem: format!("plugin host thread failed to start: {error}; no plugin is running"),
+            rejection_kind: None,
         },
     ])) {
         tracing::debug!(target: "thegn::plugin", %send_error, "plugin start failure consumer is gone");
@@ -282,6 +283,7 @@ fn report_poll_start_failure(
         thegn_svc::plugin::loader::SpecProblem {
             plugin: plugin.into(),
             problem: format!("scheduled run failed to start: {error}"),
+            rejection_kind: None,
         },
     ])) {
         tracing::debug!(target: "thegn::plugin", %send_error, "scheduled run failure consumer is gone");
@@ -772,6 +774,7 @@ impl PluginsHost {
             thegn_svc::plugin::loader::SpecProblem {
                 plugin: id.into(),
                 problem: format!("restart worker failed to start: {error}"),
+                rejection_kind: None,
             },
         ])) {
             tracing::debug!(target: "thegn::plugin", plugin = %id, %send_error, "restart failure consumer is gone");

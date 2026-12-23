@@ -12,6 +12,7 @@ AgentDispatch	yes	none:MCP-only, no HTTP route; the roster write happens in the 
 AgentRun	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	yes
 ApplyLayout	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
 ApprovalsList	no	none:read over POST, no state change	none:read over POST	naturally	no	no
+ApprovalsAnswer	yes	none:retires an approval notification; no view topic is wired for approval requests	pending notification id and live approval TTL are rechecked by the daemon	naturally	biometric gate in the companion app	no
 ApprovalsRedeem	yes	none:answers an approval row; the notifications view is not poked by this verb	none:single-use push nonce; a replay is refused as used	naturally	no	no
 ApprovalsRequest	yes	none:files an unread attention notification row; the notifications view is not poked by this verb yet	none:a retry files a second request row (R8 P1: needs a key)	naturally	no	no
 ApprovalsResolve	yes	none:writes a pipeline_approvals row; no view carries approvals	none:the request must be pending; a second resolve is refused	naturally	no	no
@@ -29,6 +30,7 @@ BindingsSet	yes	none:no view topic carries bindings	none:last write wins; offlin
 CiCancel	yes	panel:git	none:run id on the provider	naturally	no	yes
 CiRerun	yes	panel:git	none:run id only; a retry reruns again (R8 P1: needs a key)	by-key	no	yes
 CiTrigger	yes	panel:git	none:workflow selector and inputs are validated per request; a retry triggers another run	no	no	yes
+ConnectionsAct	yes	none:no view topic carries bindings	expected identity, owner and permission scope (rechecked against the fresh inventory)	by-precondition	no	yes
 ContainersControl	yes	none:no view carries containers	none:owned container name; restart repeats	by-key	no	no
 ContainersPrune	yes	none:no view carries containers	none:estate-wide and destructive	naturally	no	yes
 Detach	yes	sessions	none:client id	naturally	no	no
@@ -39,6 +41,8 @@ DispatchesSetStatus	yes	pipeline	lease generation (expected status); Done to Don
 DoctorBundle	yes	none:writes a support bundle file, no view	none:CLI-local operator verb	by-key	no	yes
 FolderAssign	yes	sidebar;worktrees	expected folder (repo must match the worktree)	naturally	no	no
 ForkSession	yes	sessions	none:source session; a retry forks again (R8 P1: needs a key)	by-key	no	no
+ForwardsAdd	yes	shares	none:a port the service already forwards is refused with conflict, so a retry never binds a second listener	naturally	no	no
+ForwardsRemove	yes	shares	none:a retry finds nothing to remove and answers removed=false	naturally	no	no
 GitCommit	yes	panel:git	expected_index_tree (HTTP only: gRPC and CLI commit what is staged now)	by-precondition	no	no
 GitDiscard	yes	panel:git;sidebar	expected_blob per file	by-precondition	yes	no
 GitStage	yes	panel:git	none:paths only; staging twice is harmless; takes the worktree reservation	naturally	no	no
@@ -94,6 +98,8 @@ SecretRm	yes	none:no view carries secrets	none:secret name	naturally	no	no
 SecretSet	yes	none:no view carries secrets	none:secret name; the same value twice is the same state	naturally	no	no
 SecretSshRotate	yes	none:no view carries secrets	none:scope of live instances; a retry rotates again	by-key	no	yes
 SendInput	yes	none:terminal output, not a view; the feed carries it	none:a retry types the keys twice (R8 P1: needs a seq or key)	by-key	no	no
+SharesStart	yes	shares	none:a port with a record the service does not supervise is refused with conflict; a retry while the share runs is refused, never a second tunnel	naturally	no	yes
+SharesStop	yes	shares	none:a retry finds nothing to stop and answers empty lists	naturally	no	no
 Shutdown	yes	none:stops the daemon, nothing to invalidate	none:a stopped daemon refuses the retry	naturally	no	no
 SidebarReorder	yes	sidebar	none:direction form has none (a retry may move again); anchor form is stable	by-key	no	no
 SkillsSeed	yes	none:writes skill files into a worktree, no view	none:local worktree; seeding twice is the same state	naturally	no	no

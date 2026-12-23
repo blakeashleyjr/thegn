@@ -278,6 +278,13 @@ host.
   `[lsp].require_containment = true`
 - **THEN** the server is not started and the request reports why
 
+#### Scenario: Requiring containment cancels starts in flight
+
+- **WHEN** a config reload sets `[lsp].require_containment = true` while a
+  local server start that passed the best-effort gate is still in flight
+- **THEN** that start is retired and its server is torn down rather than
+  installed as a live, uncontained server
+
 ### Requirement: Local server launches isolate credentials and attest executables
 
 thegn SHALL start local language servers from an empty inherited environment,
@@ -472,6 +479,37 @@ traverse those locations.
 - **WHEN** a server returns a URI with an unsupported scheme, ambiguous
   authority, query, fragment, invalid escape, or encoded path separator
 - **THEN** the location is rejected instead of being treated as a path
+
+### Requirement: Diagnostics queue bounds apply fair eviction across roots
+
+Pending diagnostics publications SHALL be bounded by both a document count and
+retained bytes, and ready roots SHALL be served round-robin so a root flooding
+unique documents cannot starve a quiet one. When an admission exceeds either
+bound, the queue SHALL evict the oldest pending publication of the root with
+the greatest combined pressure across both bounds, counting the incoming
+publication in its root, so a root flooding either many small documents or a
+few large publications pays for its own excess instead of evicting a quiet
+root's pending publication. If the incoming root is heaviest and has no older
+pending publication, the incoming publication SHALL be rejected as a capacity
+loss. Ties SHALL prefer the incoming root and then the smallest root path, and
+every eviction SHALL be accounted as a loss and recorded as an incomplete mark
+rather than silently dropped.
+
+#### Scenario: Quiet root survives a flood of large publications
+
+- **WHEN** one root fills most of the byte bound with a few large publications
+  while another root holds many small pending documents
+- **THEN** evictions take the flooding root's oldest publications and the quiet
+  root's documents remain deliverable
+
+#### Scenario: Quiet roots survive a flood of small documents
+
+- **WHEN** multiple quiet roots each hold a few large pending publications
+  occupying most of the byte bound and another root streams many distinct
+  small publications
+- **THEN** evictions take the flooding root's oldest publications rather than a
+  quiet root's large publication, and each quiet root's pending publications
+  remain deliverable
 
 ### Requirement: Lost diagnostics remain visibly incomplete until resynchronized
 

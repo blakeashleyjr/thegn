@@ -10,6 +10,7 @@ Part of [[sandboxing]]. This page states what the sandbox protects, what it does
 not, and which launches still run on your host. It describes thegn at the first
 sandbox-hardening wave and states what is enforced today. A row marked ⚠ is a gap:
 it is not true yet.
+For paired phones, see [[device-pairing-security]].
 
 ## Read this first
 

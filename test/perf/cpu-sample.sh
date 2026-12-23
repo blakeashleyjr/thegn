@@ -71,6 +71,8 @@ esac
 source "$HERE/lib/env.sh"
 # shellcheck source=test/perf/lib/rss.sh disable=SC1091
 source "$HERE/lib/rss.sh"
+# shellcheck source=test/perf/lib/macos-resources.sh disable=SC1091
+source "$HERE/lib/macos-resources.sh"
 # shellcheck source=test/perf/lib/darwin-resources.sh disable=SC1091
 source "$HERE/lib/darwin-resources.sh"
 # shellcheck source=test/perf/lib/idle-cpu.sh disable=SC1091
@@ -274,11 +276,19 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+HOST_THREAD_GROWTH_CEILING="$THREAD_GROWTH_CEILING"
+for ceiling_name in ZOMBIE_CEILING CHILD_GROWTH_CEILING FD_GROWTH_CEILING \
+  THREAD_GROWTH_CEILING SYSCR_RATE_CEILING DB_FD_CEILING THREAD_PEAK_CEILING; do
+  ceiling_value="${!ceiling_name}"
+  if [[ ! "$ceiling_value" =~ ^[0-9]+$ ]]; then
+    echo "FAIL: $ceiling_name must be a non-negative decimal integer" >&2
+    exit 1
+  fi
+done
 if [[ ! $WORKTREES =~ ^(0|[1-9][0-9]*)$ ]]; then
   echo 'cpu-sample: --worktrees must be a non-negative decimal count' >&2
   exit 1
 fi
-
 case "$RSS_CEILING" in
 '' | *[!0-9]*)
   if [ -n "$RSS_CEILING" ]; then
@@ -288,10 +298,9 @@ case "$RSS_CEILING" in
   ;;
 esac
 
-# A Tokio worker can be created lazily for each available CPU. Use the host's
-# online CPU count as the daemon growth ceiling unless a caller explicitly
-# supplies one. This is intentionally scoped to the daemon gate below.
-THREAD_GROWTH_CEILING="$(perf_thread_growth_ceiling "$SCENARIO" \
+# A Tokio worker can be created lazily for each available CPU. Keep that
+# allowance on the daemon only; the host retains its fixed +2 default.
+DAEMON_THREAD_GROWTH_CEILING="$(perf_thread_growth_ceiling "$SCENARIO" \
   "$THREAD_GROWTH_CEILING_GIVEN" "$THREAD_GROWTH_CEILING")"
 
 SPAWN_ENABLED=0
@@ -360,6 +369,8 @@ GIT_SHA="$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 
 perf_make_tmp
 perf_trap_cleanup
+PERF_SAMPLER_JOBS=""
+PERF_OWNED_DAEMON_PID=""
 PERF_SOCK_DIR=""
 trap perf_cleanup EXIT
 HOST_TAG="$(perf_host_tag)"
@@ -619,6 +630,7 @@ if [ "$SCENARIO" = soak-daemon ] || [ "$SCENARIO" = idle-remote ] || [ "$SAMPLE_
     env $SCENARIO_ENV $LOG_ENV "$BIN_ABS" daemon --socket "$DAEMON_SOCK" </dev/null >/dev/null 2>&1 &
   fi
   DAEMON_LAUNCHER=$!
+  PERF_OWNED_DAEMON_PID="$DAEMON_LAUNCHER"
   # The socket is the readiness signal; the UI attaches to the same path.
   for _ in $(seq 1 100); do
     [ -S "$DAEMON_SOCK" ] && break
@@ -779,6 +791,37 @@ res_sample() { # $1 = pid -> "children zombies fdtotal fddb fdproc fdsock fdpipe
 # exactly the shape it exists to catch. The loop is bounded by the sample count,
 # so a killed run cannot leave it spinning, and it forks (costing the harness
 # CPU, never thegn's) rather than touching the target.
+rss_peak_sampler() { # $1 = pid, $2 = 1s samples, $3 = file to receive the peak
+  local pid="$1" samples="$2" out="$3" peak=0 v i
+  for ((i = 0; i < samples; i++)); do
+    v="$(proc_rss_kb "$pid")"
+    if [ "$v" -gt "$peak" ]; then peak="$v"; fi
+    sleep 1
+  done
+  printf '%s\n' "$peak" >"$out"
+}
+
+rss_peak_until() { # $1 = pid, $2 = shared epoch deadline, $3 = output file
+  local pid="$1" deadline="$2" out="$3" peak=0 value
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    value="$(proc_rss_kb "$pid")"
+    case "$value" in '' | *[!0-9]* | 0) return 1 ;; esac
+    [ "$value" -le "$peak" ] || peak="$value"
+    sleep 0.2
+  done
+  printf '%s\n' "$peak" >"$out"
+}
+
+mac_thread_peak_sampler() { # $1 = pid, $2 = shared epoch deadline, $3 = output file
+  local pid="$1" deadline="$2" out="$3" peak=0 value
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    value="$(perf_macos_thread_count "$pid")" || return 1
+    [ "$value" -le "$peak" ] || peak="$value"
+    sleep 0.2
+  done
+  printf '%s\n' "$peak" >"$out"
+}
+
 if [ "$SCENARIO" = idle ] || [ "$SCENARIO" = steady-workload ] || [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ]; then
   # Allow a first frame, then dismiss onboarding before counting dispatcher
   # output: onboarding-consumed keys do not reach the keymap logger.
@@ -913,8 +956,8 @@ fi
 WINDOW_S="$(awk "BEGIN{print $WINDOW_MS/1000}")"
 THREAD_JSON="[]"
 THREAD_TABLE=""
-# Absent on darwin: none of these counters has a procfs-free equivalent, and
-# reporting an invented zero would read as "no leak" rather than "not measured".
+# Linux procfs counters are absent on Darwin. The Darwin soak gate reports its
+# independently sampled descriptor, thread, and RSS values instead.
 RES_JSON="null"
 DARWIN_RES_JSON="null"
 # RSS is sampled on both platforms. The Linux path uses procfs and the Darwin
@@ -1043,9 +1086,11 @@ if [ "$SAMPLER" = proc ]; then
   MEASURE_END="$(awk -v start="$MEASURE_START" -v seconds="$WINDOW_S" 'BEGIN { printf "%.9f", start+seconds }')"
   perf_rss_sample_until "$PID" "$MEASURE_END" "$PERF_TMP/rss.host.peak" &
   RSS_HOST_JOB=$!
+  PERF_SAMPLER_JOBS="$PERF_SAMPLER_JOBS $RSS_HOST_JOB"
   if [ -n "${DPID:-}" ]; then
     perf_rss_sample_until "$DPID" "$MEASURE_END" "$PERF_TMP/rss.daemon.peak" &
     RSS_DAEMON_JOB=$!
+    PERF_SAMPLER_JOBS="$PERF_SAMPLER_JOBS $RSS_DAEMON_JOB"
   fi
   IDLE_IO_JSON='null'
   if [ -n "$CONTEXT_SWITCH_CEILING" ] || [ -n "$DB_WRITE_CEILING" ]; then
@@ -1129,7 +1174,9 @@ if [ "$SAMPLER" = proc ]; then
 \"db\":{\"start\":$FDDB0,\"end\":$FDDB1},\"procfs\":{\"start\":$FDPR0,\"end\":$FDPR1},\
 \"sock\":{\"start\":$FDSK0,\"end\":$FDSK1},\"pipe\":{\"start\":$FDPI0,\"end\":$FDPI1}},\
 \"threads\":{\"start\":$TH0,\"end\":$TH1,\"peak\":$THREAD_PEAK},\
-\"syscr_per_s\":$SYSCR_RATE}"
+\"syscr_per_s\":$SYSCR_RATE,\
+\"daemon\":{\"fds\":{\"start\":${DFD0:-null},\"end\":${DFD1:-null}},\
+\"threads\":{\"start\":${DTH0:-null},\"end\":${DTH1:-null}}}}"
 
   # Per-thread deltas. Capture a sorted "comm cores" table for display and a JSON
   # array for the result. Read t1 BEFORE thegn exits (we're still inside the window
@@ -1161,8 +1208,8 @@ if [ "$SAMPLER" = proc ]; then
   # Collect the in-window RSS peaks only now: `wait` costs up to one sample, and
   # doing it before the per-thread loop would push that loop's window past the
   # process-level one, inflating every per-thread `cores` it reports. A sampler
-  # that cannot write (the process vanished, the temp dir went away) leaves the
-  # file empty, and a missing in-window peak fails the run instead of hiding in
+  # that could not write (the process vanished, the temp dir went away) leaves
+  # the file empty; a missing in-window peak fails the run instead of hiding in
   # the boundary readings.
   if ! wait "$RSS_HOST_JOB" || [ ! -s "$PERF_TMP/rss.host.peak" ]; then
     echo 'FAIL: host RSS sampler did not produce an in-window sample' >&2
@@ -1171,6 +1218,7 @@ if [ "$SAMPLER" = proc ]; then
   else
     RSS_HOST_SAMPLED="$(cat "$PERF_TMP/rss.host.peak")"
   fi
+  perf_forget_sampler_job "$RSS_HOST_JOB"
   if [ -n "${DPID:-}" ]; then
     if ! wait "$RSS_DAEMON_JOB" || [ ! -s "$PERF_TMP/rss.daemon.peak" ]; then
       echo 'FAIL: daemon RSS sampler did not produce an in-window sample' >&2
@@ -1179,6 +1227,7 @@ if [ "$SAMPLER" = proc ]; then
     else
       RSS_DAEMON_SAMPLED="$(cat "$PERF_TMP/rss.daemon.peak")"
     fi
+    perf_forget_sampler_job "$RSS_DAEMON_JOB"
   fi
   if [ -n "${RSS_HOST_SAMPLED:-}" ]; then
     RSS_HOST_JSON="$(perf_rss_peak_kb "$RSS0" "$RSS1" "$RSS_HOST_SAMPLED")"
@@ -1396,6 +1445,7 @@ else
       RSS_DAEMON_JSON=null
     fi
   fi
+
 fi
 
 WAKE_RATE_MAX="null"
@@ -1474,6 +1524,7 @@ fi
 if [ -n "${DAEMON_LAUNCHER:-}" ]; then
   "$BIN_ABS" daemon stop >/dev/null 2>&1 || kill "$DAEMON_LAUNCHER" 2>/dev/null || true
   wait "$DAEMON_LAUNCHER" 2>/dev/null || true
+  PERF_OWNED_DAEMON_PID=""
 fi
 
 if [ "$SPAWN_ENABLED" = 1 ] && [ "$SAMPLER" = proc ]; then
@@ -1554,7 +1605,7 @@ fi
 
 INPUT_JSON="${INPUT_JSON:-null}"
 perf_check_systemd_calls
-RESULT="{\"scenario\":\"$SCENARIO\",\"build\":\"$BUILD\",\"os\":\"$OS_TAG\",\"worktrees\":$WORKTREES,\"worktrees_collected\":$WORKTREES_COLLECTED,\"window_ms\":$WINDOW_MS,\"settle_used_ms\":${SETTLE_USED_MS:-$SETTLE_MS},\"cores_total\":$CORES_TOTAL,\"rss_host_kb\":$RSS_HOST_JSON,\"rss_daemon_kb\":$RSS_DAEMON_JSON,\"threads\":$THREAD_JSON,\"resources\":$RES_JSON,\"darwin_resources\":$DARWIN_RES_JSON,\"spawn_rate\":$SPAWN_JSON,\"input\":$INPUT_JSON,\"git_sha\":\"$GIT_SHA\",\"host_tag\":\"$HOST_TAG\"}"
+RESULT="{\"scenario\":\"$SCENARIO\",\"build\":\"$BUILD\",\"os\":\"$OS_TAG\",\"worktrees\":$WORKTREES,\"worktrees_collected\":$WORKTREES_COLLECTED,\"window_ms\":$WINDOW_MS,\"rss_ceiling_kb\":${RSS_CEILING:-null},\"fd_growth_ceiling\":$FD_GROWTH_CEILING,\"thread_growth_ceiling\":$THREAD_GROWTH_CEILING,\"daemon_thread_growth_ceiling\":$DAEMON_THREAD_GROWTH_CEILING,\"thread_peak_ceiling\":$THREAD_PEAK_CEILING,\"workload_cycles\":${SOAK_CYCLES_COMPLETED:-0},\"settle_used_ms\":${SETTLE_USED_MS:-$SETTLE_MS},\"cores_total\":$CORES_TOTAL,\"rss_host_kb\":$RSS_HOST_JSON,\"rss_daemon_kb\":$RSS_DAEMON_JSON,\"threads\":$THREAD_JSON,\"resources\":$RES_JSON,\"darwin_resources\":$DARWIN_RES_JSON,\"spawn_rate\":$SPAWN_JSON,\"input\":$INPUT_JSON,\"git_sha\":\"$GIT_SHA\",\"host_tag\":\"$HOST_TAG\"}"
 RESULT="$(perf_result_with_sample_error "$RESULT" "$SAMPLE_ERROR")"
 if [ -n "$WAKE_CEILING" ]; then
   RESULT="${RESULT%\}} ,\"wakes_per_s_max\":$WAKE_RATE_MAX,\"wake_rollups\":$WAKE_ROLLUPS,\"wake_ceiling\":$WAKE_CEILING}"
@@ -1716,9 +1767,26 @@ fi
 # leak under a workload is still a leak, and `steady-workload` is where the diff
 # path — the one that leaked 4,408 children — actually runs.
 if [ "$RES_JSON" != "null" ] && [ "$BUILD" != debug ]; then
+  if [ -n "$RSS_CEILING" ]; then
+    if [[ ! "${RSS_PEAK:-}" =~ ^[0-9]+$ ]] || [ "${RSS_PEAK:-0}" -le 0 ]; then
+      echo 'FAIL: host RSS sample is missing or invalid while RSS gating is enabled' >&2
+      exit 1
+    fi
+    if [ "$SCENARIO" = soak-daemon ] && \
+      { [[ ! "${RSS_DAEMON_JSON:-}" =~ ^[0-9]+$ ]] || [ "${RSS_DAEMON_JSON:-0}" -le 0 ]; }; then
+      echo 'FAIL: daemon RSS sample is missing or invalid while RSS gating is enabled' >&2
+      exit 1
+    fi
+  fi
   RES_FAIL=0
+  RES_INVALID=0
   res_check() { # $1 = label, $2 = measured, $3 = ceiling, $4 = why it matters
-    if [ "$2" -gt "$3" ]; then
+    local result=0
+    perf_ceiling_exceeded "$2" "$3" || result=$?
+    if [ "$result" -eq 2 ]; then
+      echo "FAIL: invalid $1 measurement or ceiling: '$2' '$3'" >&2
+      RES_INVALID=1
+    elif [ "$result" -eq 0 ]; then
       echo "FAIL: $1=$2 exceeds ceiling=$3 — $4" >&2
       RES_FAIL=1
     fi
@@ -1751,7 +1819,7 @@ if [ "$RES_JSON" != "null" ] && [ "$BUILD" != debug ]; then
       "daemon children accumulating across a settled window"
     res_check daemon_fd_growth "$((${DFD1:-0} - ${DFD0:-0}))" "$FD_GROWTH_CEILING" \
       "daemon descriptors accumulating across a settled window"
-    res_check daemon_thread_growth "$((${DTH1:-0} - ${DTH0:-0}))" "$THREAD_GROWTH_CEILING" \
+    res_check daemon_thread_growth "$((${DTH1:-0} - ${DTH0:-0}))" "$DAEMON_THREAD_GROWTH_CEILING" \
       "daemon threads accumulating beyond the online-CPU worker allowance across a settled window"
   elif [ "$SCENARIO" = soak-daemon ] || [ "$SCENARIO" = idle-remote ]; then
     # A gate that silently measures nothing is worse than no gate: this scenario
@@ -1762,6 +1830,7 @@ if [ "$RES_JSON" != "null" ] && [ "$BUILD" != debug ]; then
   fi
   [ "$SPAWN_FAIL" = 0 ] || RES_FAIL=1
   [ "${DAEMON_WRONG_PID:-0}" = 0 ] || RES_FAIL=1
+  [ "$RES_INVALID" = 0 ] || exit 1
   [ "$RES_FAIL" = 0 ] || exit 2
 fi
 

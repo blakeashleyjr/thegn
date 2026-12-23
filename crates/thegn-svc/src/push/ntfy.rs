@@ -36,14 +36,20 @@ pub struct NtfyPublisher {
 }
 
 impl NtfyPublisher {
-    pub fn new(cfg: &PushConfig) -> Self {
-        NtfyPublisher {
+    /// Build a publisher, failing closed when an explicitly configured token
+    /// reference cannot be resolved. An intentionally empty token remains a
+    /// public topic.
+    pub fn new(cfg: &PushConfig) -> Result<Self, PushError> {
+        let token = cfg
+            .resolve_token()
+            .map_err(|()| PushError::Other("ntfy auth token reference did not resolve".into()))?;
+        Ok(NtfyPublisher {
             server: cfg.server.trim().trim_end_matches('/').to_string(),
             topic: cfg.topic.trim().to_string(),
-            token: cfg.resolved_token(),
+            token,
             client: crate::provider::provider_http_client(),
             retries: std::sync::atomic::AtomicU64::new(0),
-        }
+        })
     }
 
     /// The publish endpoint: `{server}/{topic}`.
@@ -198,6 +204,27 @@ mod tests {
     fn publish_url_joins_server_and_topic() {
         let p = publisher("https://ntfy.sh/", "thegn-alerts", None);
         assert_eq!(p.publish_url(), "https://ntfy.sh/thegn-alerts");
+    }
+
+    #[test]
+    fn new_refuses_an_unresolved_token_reference_but_keeps_public_topics() {
+        let unresolved = PushConfig {
+            server: "https://ntfy.sh".into(),
+            topic: "alerts".into(),
+            token: "env:THEGN_NTFY_TOKEN_UNSET_6291".into(),
+            ..Default::default()
+        };
+        let error = NtfyPublisher::new(&unresolved)
+            .err()
+            .expect("unresolved ref must fail closed");
+        assert!(!error.to_string().contains("THEGN_NTFY_TOKEN_UNSET_6291"));
+        assert!(!error.to_string().contains("env:"));
+
+        let public = PushConfig {
+            topic: "alerts".into(),
+            ..Default::default()
+        };
+        assert!(NtfyPublisher::new(&public).is_ok());
     }
 
     #[test]

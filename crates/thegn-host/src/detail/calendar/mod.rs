@@ -581,6 +581,49 @@ mod request_tests {
         assert_eq!(c.st.pane, CalPane::Grid);
     }
 
+    #[test]
+    fn enter_stays_pending_when_the_layer_is_absent() {
+        use termwiz::input::{KeyCode, Modifiers};
+        use thegn_core::calendar::{CalEvent, EventTime};
+
+        let month = (2026, 8);
+        let date = NaiveDate::from_ymd_opt(month.0, month.1, 1).unwrap();
+        let mut ov = overlay(month);
+        let super::super::DetailContent::Calendar(c) = &mut ov.content else {
+            unreachable!()
+        };
+        c.st.ui.has_sources = true;
+        c.st.ui.show_agenda = true;
+        c.st.pane = CalPane::Agenda;
+        let mut event = CalEvent::new(
+            "absent-layer",
+            "Linked event",
+            EventTime::Date { date },
+            EventTime::Date {
+                date: date.succ_opt().unwrap(),
+            },
+        );
+        event.url = "https://example.invalid/event".into();
+        c.st.events.insert(date, vec![Arc::new(event)]);
+
+        let gone = Rect::full(7, 3);
+        ov.note_screen(gone);
+        assert_eq!(ov.inner_rect(gone), None, "no layer on a tiny screen");
+        assert_eq!(
+            ov.handle_key_on_screen(&KeyCode::Enter, Modifiers::NONE, gone),
+            super::super::DetailOutcome::Pending,
+            "Enter opened a URL from a popup that cannot be drawn"
+        );
+        let tall = Rect::full(60, 40);
+        ov.note_screen(tall);
+        assert_eq!(
+            ov.handle_key_on_screen(&KeyCode::Enter, Modifiers::NONE, tall),
+            super::super::DetailOutcome::Act(super::super::DetailAction::OpenUrl(
+                "https://example.invalid/event".into()
+            ))
+        );
+    }
+
     fn payload(month: (i32, u32), request: u64) -> CalendarPayload {
         let (from, to) = thegn_core::calendar::month_bounds(month.0, month.1).unwrap();
         let covered = crate::hydrate_calendar::widen(from, to);
@@ -709,6 +752,30 @@ mod request_tests {
             heights.insert(ov.rows);
             ov.handle_wheel(1, screen(60));
             assert_eq!(ov.rows, cal_height(&ov), "wheel paging must refit the box");
+            heights.insert(ov.rows);
+        }
+        assert!(
+            heights.len() > 1,
+            "a year of months must include differing week counts: {heights:?}"
+        );
+    }
+
+    /// A click on the `⟨h⟩` keycap pages months just like `[` does, so the box
+    /// must refit the same way; it used to keep the old month's height.
+    #[test]
+    fn box_height_follows_the_week_count_when_clicking_month_keycaps() {
+        let mut ov = overlay((2026, 2));
+        if let super::super::DetailContent::Calendar(c) = &mut ov.content {
+            c.st.ui.six_weeks = false;
+        }
+        ov.cols = 44;
+        ov.note_screen(screen(60));
+        let mut heights = BTreeSet::new();
+        for _ in 0..13 {
+            let inner = ov.inner_rect(screen(60)).expect("popup interior");
+            // The `⟨h⟩` keycap is the first three cells of the header row.
+            ov.handle_click(inner.x + 1, inner.y, screen(60));
+            assert_eq!(ov.rows, cal_height(&ov), "click paging must refit the box");
             heights.insert(ov.rows);
         }
         assert!(

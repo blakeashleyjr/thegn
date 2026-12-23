@@ -17,10 +17,10 @@ impl UsageStore for Db {
         }
         // One transaction per poll: eight accounts × four windows is 32 inserts,
         // and 32 separate WAL commits on the poll path is 32 fsyncs for data
-        // that is a cache.
-        let conn = self.conn();
-        conn.execute_batch("BEGIN")?;
-        let result = (|| -> Result<()> {
+        // that is a cache. Immediate so the first read-then-write cannot lose
+        // the upgrade race, and composable inside an outer transaction.
+        self.transaction_immediate(|db| {
+            let conn = db.conn();
             // A steady run keeps its first AND last sample: the forecast's
             // burn-rate slope must see when the plateau ended, not spread the
             // next change over the whole steady period. So when the two newest
@@ -67,19 +67,7 @@ impl UsageStore for Db {
                 }
             }
             Ok(())
-        })();
-        match result {
-            Ok(()) => {
-                conn.execute_batch("COMMIT")?;
-                Ok(())
-            }
-            Err(e) => {
-                // best-effort: the rollback of a cache write; the error the
-                // caller sees is the insert failure, not this.
-                let _ = conn.execute_batch("ROLLBACK"); // best-effort: rollback after a failed statement; the original error is returned as `res`
-                Err(e)
-            }
-        }
+        })
     }
 
     fn usage_history(
@@ -299,5 +287,58 @@ mod tests {
         assert_eq!(hist[0].sampled_at, 100);
         let log = String::from_utf8(capture.lock().unwrap().clone()).unwrap();
         assert!(log.contains("usage sample is unreadable"), "{log}");
+    }
+
+    #[test]
+    fn put_usage_samples_joins_an_open_transaction() {
+        let db = Db::open_memory().unwrap();
+        db.transaction_immediate(|db| {
+            db.put_usage_samples(&[sample("a", "5h", 10.0, 100)])?;
+            db.put_usage_samples(&[sample("a", "5h", 20.0, 200)])?;
+            Ok(())
+        })
+        .unwrap();
+        let hist = db.usage_history("a", "5h", 0).unwrap();
+        assert_eq!(hist.len(), 2);
+        assert!(db.conn().is_autocommit());
+    }
+
+    #[test]
+    fn put_usage_samples_waits_for_the_write_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.sqlite");
+        let lock_owner = Db::open_at(&path).unwrap();
+        let mut waiter = Db::open_at(&path).unwrap();
+        lock_owner.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+        lock_owner
+            .conn()
+            .execute(
+                "INSERT INTO ui_state(scope,key,value) VALUES('panel','unrelated','1')",
+                [],
+            )
+            .unwrap();
+        static BUSY_SEEN: AtomicBool = AtomicBool::new(false);
+        BUSY_SEEN.store(false, Ordering::Release);
+        fn note_busy(_: i32) -> bool {
+            BUSY_SEEN.store(true, Ordering::Release);
+            true
+        }
+        waiter.conn_mut().busy_handler(Some(note_busy)).unwrap();
+        let written =
+            std::thread::spawn(move || waiter.put_usage_samples(&[sample("a", "5h", 10.0, 100)]));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !BUSY_SEEN.load(Ordering::Acquire)
+            && !written.is_finished()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        lock_owner.conn().execute_batch("COMMIT").unwrap();
+        written.join().unwrap().unwrap();
+        assert!(BUSY_SEEN.load(Ordering::Acquire));
+        assert_eq!(rows(&lock_owner), vec![(10.0, 100)]);
     }
 }

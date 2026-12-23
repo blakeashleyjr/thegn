@@ -70,6 +70,7 @@ pub(crate) fn delete_worktree_cache_rows(db: &Db, wt: &str) -> Result<()> {
         "pr_review_cache",
         "ci_runs_cache",
         "ci_log_cache",
+        "ci_run_failed_jobs",
         "ci_autofix_dedupe",
         "commit_cache",
         "worktree_titles",
@@ -135,6 +136,7 @@ impl Db {
             "SELECT worktree FROM pr_review_cache",
             "SELECT worktree FROM ci_runs_cache",
             "SELECT worktree FROM ci_log_cache",
+            "SELECT worktree FROM ci_run_failed_jobs",
             "SELECT worktree FROM ci_autofix_dedupe",
             "SELECT worktree FROM commit_cache",
             "SELECT worktree FROM worktree_titles",
@@ -262,7 +264,7 @@ pub(crate) fn is_removed_root(registered: &std::collections::HashSet<String>, ke
         && !registered
             .iter()
             .any(|root| std::path::Path::new(root).starts_with(std::path::Path::new(key)))
-        && !std::path::Path::new(key).exists()
+        && matches!(std::path::Path::new(key).try_exists(), Ok(false))
 }
 
 /// Retire everything a removed worktree path owns besides its registry row:
@@ -459,11 +461,14 @@ impl WorkspaceStore for Db {
              UNION SELECT repo_path FROM workspaces
              UNION SELECT path FROM repos",
         )?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        Ok(rows
-            .filter_map(|r| r.ok())
-            .filter(|s| !s.is_empty())
-            .collect())
+        let rows = stmt.query_map([], |r| r.get::<_, Option<String>>(0))?;
+        let mut repos = Vec::new();
+        for row in rows {
+            if let Some(path) = row?.filter(|path| !path.is_empty()) {
+                repos.push(path);
+            }
+        }
+        Ok(repos)
     }
 
     /// Whether thegn already knows this repo (registered, or in recents).
@@ -752,9 +757,11 @@ impl WorkspaceStore for Db {
     }
 
     fn del_worktree(&self, wt: &str) -> Result<()> {
-        self.conn()
-            .execute("DELETE FROM worktrees WHERE worktree=?1", params![wt])?;
-        retire_worktree_rows(self, wt, OrphanEvents::Drop)
+        self.transaction_immediate(|db| {
+            db.conn()
+                .execute("DELETE FROM worktrees WHERE worktree=?1", params![wt])?;
+            retire_worktree_rows(db, wt, OrphanEvents::Drop)
+        })
     }
 
     fn forget_worktree_record_if_unchanged(&self, row: &WorktreeRow) -> Result<bool> {
@@ -1048,7 +1055,7 @@ impl WorkspaceStore for Db {
                 created_at: r.get(4)?,
             })
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     fn create_folder(&self, repo_path: &str, name: &str) -> Result<i64> {
@@ -1375,7 +1382,7 @@ impl WorkspaceStore for Db {
             .conn()
             .prepare("SELECT name FROM layouts ORDER BY name")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Delete a named layout (no-op if absent).
@@ -1444,6 +1451,9 @@ impl WorkspaceStore for Db {
                 active_tab: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
             })
         })?;
+        // Skip an undecodable legacy row rather than failing the whole session:
+        // startup falls back to an empty session on a resurrect error and then
+        // persists it, clearing the surviving layout rows.
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
@@ -1466,6 +1476,7 @@ impl WorkspaceStore for Db {
                 scrollback_snapshot: r.get::<_, Option<String>>(8)?.unwrap_or_default(),
             })
         })?;
+        // Same: keep the rest of the layout readable when one row is malformed.
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
@@ -1504,7 +1515,16 @@ impl WorkspaceStore for Db {
                JOIN tab_groups g
                  ON g.session_name = t.session_name AND g.name = t.group_name
               WHERE g.kind = 'terminal' AND g.name = ?1
-              ORDER BY t.session_name, t.ordinal",
+                AND t.session_name = (
+                    SELECT t2.session_name
+                      FROM group_tabs t2
+                      JOIN tab_groups g2
+                        ON g2.session_name = t2.session_name AND g2.name = t2.group_name
+                     WHERE g2.kind = 'terminal' AND g2.name = ?1
+                     ORDER BY t2.session_name, t2.ordinal
+                     LIMIT 1
+                )
+              ORDER BY t.ordinal",
         )?;
         let rows = stmt.query_map(params![name], |r| {
             Ok((
@@ -1530,7 +1550,8 @@ impl WorkspaceStore for Db {
         // group — the ORDER BY makes that choice deterministic.
         let mut owner: Option<(String, crate::models::TabGroupRow)> = None;
         let mut tabs = Vec::new();
-        for (session, ordinal, active_tab, row) in rows.filter_map(|r| r.ok()) {
+        for row in rows {
+            let (session, ordinal, active_tab, row) = row?;
             match &owner {
                 Some((s, _)) if *s != session => break,
                 Some(_) => tabs.push(row),
@@ -1761,14 +1782,17 @@ impl WorkspaceStore for Db {
         let mut stmt = self
             .conn()
             .prepare("SELECT key, value FROM ui_state WHERE scope=?1")?;
-        let rows = stmt
-            .query_map(params![scope], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-            })?
-            .filter_map(|r| r.ok())
-            .filter_map(|(k, v)| v.map(|v| (k, v)))
-            .collect();
-        Ok(rows)
+        let rows = stmt.query_map(params![scope], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let (key, value) = row?;
+            if let Some(value) = value {
+                entries.push((key, value));
+            }
+        }
+        Ok(entries)
     }
 
     /// Record the running-pin set (an opaque JSON string) for a session without
@@ -1820,7 +1844,7 @@ impl WorkspaceStore for Db {
                 r.get::<_, Option<i64>>(2)?.unwrap_or(0),
             ))
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     fn terminals(&self) -> Result<Vec<crate::models::TerminalRow>> {
@@ -1845,7 +1869,7 @@ impl WorkspaceStore for Db {
                 observed_backend: r.get(10)?,
             })
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     fn put_terminal(
@@ -2039,7 +2063,7 @@ impl Db {
                  ORDER BY position, last_active DESC, repo_path",
             )?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            rows.filter_map(|r| r.ok()).collect()
+            rows.collect::<rusqlite::Result<Vec<String>>>()?
         };
         for (i, p) in paths.iter().enumerate() {
             self.conn().execute(
@@ -2059,7 +2083,7 @@ impl Db {
                 "SELECT worktree FROM worktrees ORDER BY position, created_at, worktree",
             )?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            rows.filter_map(|r| r.ok()).collect()
+            rows.collect::<rusqlite::Result<Vec<String>>>()?
         };
         for (i, p) in paths.iter().enumerate() {
             self.conn().execute(
@@ -2095,7 +2119,12 @@ impl Db {
              WHERE last_title IS NOT NULL AND last_title <> ''",
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        let mut titles = std::collections::BTreeMap::new();
+        for row in rows {
+            let (path, title) = row?;
+            titles.insert(path, title);
+        }
+        Ok(titles)
     }
 
     /// Terminal analogue of `Db::normalize_worktree_positions`. Uses the same
@@ -2108,7 +2137,7 @@ impl Db {
                 .conn()
                 .prepare("SELECT name FROM terminals ORDER BY position, last_active DESC, name")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            rows.filter_map(|r| r.ok()).collect()
+            rows.collect::<rusqlite::Result<Vec<String>>>()?
         };
         for (i, n) in names.iter().enumerate() {
             self.conn().execute(
@@ -3995,6 +4024,351 @@ mod tests {
         super::delete_worktree_cache_rows(&db, "/").unwrap();
 
         assert_eq!(hunt_entity_ids(&db), vec!["dotfile".to_string()]);
+    }
+
+    #[test]
+    fn workspace_child_list_readers_propagate_row_errors() {
+        use crate::models::{GroupTabRow, TabGroupRow};
+        use crate::store::WorkspaceStore;
+
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("tab", "/repo", "/wt/a", "feat", None, None)
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE worktrees SET repo_path=CAST(X'80' AS BLOB) WHERE worktree='/wt/a'",
+                [],
+            )
+            .unwrap();
+        assert!(db.known_repos().is_err());
+
+        let db = Db::open_memory().unwrap();
+        db.put_workspace("/repo", "app", "repo").unwrap();
+        let folder = db.create_folder("/repo", "f").unwrap();
+        db.conn()
+            .execute(
+                "UPDATE folders SET name=CAST(X'80' AS BLOB) WHERE folder_id=?1",
+                params![folder],
+            )
+            .unwrap();
+        assert!(db.folders_for_workspace("/repo").is_err());
+
+        let db = Db::open_memory().unwrap();
+        db.put_layout("dev", "{}").unwrap();
+        db.conn()
+            .execute(
+                "UPDATE layouts SET name=CAST(X'80' AS BLOB) WHERE name='dev'",
+                [],
+            )
+            .unwrap();
+        assert!(db.list_layouts().is_err());
+
+        let db = Db::open_memory().unwrap();
+        db.put_tab_group(
+            "s",
+            &TabGroupRow {
+                name: "prod".into(),
+                kind: "terminal".into(),
+                worktree: String::new(),
+                ordinal: 0,
+                active_tab: 0,
+            },
+        )
+        .unwrap();
+        db.put_group_tab(
+            "s",
+            &GroupTabRow {
+                group_name: "prod".into(),
+                ordinal: 0,
+                title: "t".into(),
+                pane_tree: "1".into(),
+                focused_pane: 0,
+                pane_cwds: String::new(),
+                pane_cmds: String::new(),
+                pane_sessions: String::new(),
+                scrollback_snapshot: String::new(),
+            },
+        )
+        .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE group_tabs SET title=CAST(X'80' AS BLOB) WHERE session_name='s'",
+                [],
+            )
+            .unwrap();
+        assert!(db.terminal_group_tabs("prod").is_err());
+    }
+
+    #[test]
+    fn layout_readers_skip_malformed_rows_and_preserve_valid_layout() {
+        use crate::models::{GroupTabRow, TabGroupRow};
+
+        let db = Db::open_memory().unwrap();
+        for (name, worktree, ordinal) in [("good", "/wt/good", 0), ("bad", "/wt/bad", 1)] {
+            db.put_tab_group(
+                "s",
+                &TabGroupRow {
+                    name: name.into(),
+                    kind: "branch".into(),
+                    worktree: worktree.into(),
+                    ordinal,
+                    active_tab: 0,
+                },
+            )
+            .unwrap();
+        }
+        for (ordinal, title) in [(0, "still here"), (1, "corrupt")] {
+            db.put_group_tab(
+                "s",
+                &GroupTabRow {
+                    group_name: "good".into(),
+                    ordinal,
+                    title: title.into(),
+                    pane_tree: "1".into(),
+                    focused_pane: 0,
+                    pane_cwds: String::new(),
+                    pane_cmds: String::new(),
+                    pane_sessions: String::new(),
+                    scrollback_snapshot: String::new(),
+                },
+            )
+            .unwrap();
+        }
+        db.conn()
+            .execute(
+                "UPDATE tab_groups SET kind=CAST(X'80' AS BLOB) \
+                 WHERE session_name='s' AND name='bad'",
+                [],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE group_tabs SET title=CAST(X'80' AS BLOB) \
+                 WHERE session_name='s' AND group_name='good' AND ordinal=1",
+                [],
+            )
+            .unwrap();
+
+        let groups = db.groups_for_session("s").unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "good");
+        let tabs = db.group_tabs_for_session("s").unwrap();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].ordinal, 0);
+        assert_eq!(tabs[0].title, "still here");
+    }
+
+    #[test]
+    fn terminal_group_tabs_ignores_malformed_later_duplicate_donor() {
+        use crate::models::{GroupTabRow, TabGroupRow};
+
+        let db = Db::open_memory().unwrap();
+        for session in ["a", "b"] {
+            db.put_tab_group(
+                session,
+                &TabGroupRow {
+                    name: "prod".into(),
+                    kind: "terminal".into(),
+                    worktree: String::new(),
+                    ordinal: 0,
+                    active_tab: 0,
+                },
+            )
+            .unwrap();
+            db.put_group_tab(
+                session,
+                &GroupTabRow {
+                    group_name: "prod".into(),
+                    ordinal: 0,
+                    title: "main".into(),
+                    pane_tree: "1".into(),
+                    focused_pane: 0,
+                    pane_cwds: String::new(),
+                    pane_cmds: String::new(),
+                    pane_sessions: String::new(),
+                    scrollback_snapshot: String::new(),
+                },
+            )
+            .unwrap();
+        }
+        db.conn()
+            .execute(
+                "UPDATE group_tabs SET title=CAST(X'80' AS BLOB) WHERE session_name='b'",
+                [],
+            )
+            .unwrap();
+
+        let (session, _, tabs) = db
+            .terminal_group_tabs("prod")
+            .unwrap()
+            .expect("the first valid donor remains restorable");
+        assert_eq!(session, "a");
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].title, "main");
+    }
+
+    #[test]
+    fn sidebar_and_cache_readers_propagate_row_errors() {
+        use crate::store::WorkspaceStore;
+
+        let db = Db::open_memory().unwrap();
+        db.set_ui_state("scope", "key", "value").unwrap();
+        db.conn()
+            .execute(
+                "UPDATE ui_state SET key=CAST(X'80' AS BLOB) WHERE scope='scope'",
+                [],
+            )
+            .unwrap();
+        assert!(db.ui_state_in_scope("scope").is_err());
+
+        let db = Db::open_memory().unwrap();
+        db.bump_palette_usage("cmd").unwrap();
+        db.conn()
+            .execute(
+                "UPDATE palette_usage SET key=CAST(X'80' AS BLOB) WHERE key='cmd'",
+                [],
+            )
+            .unwrap();
+        assert!(db.palette_usage().is_err());
+
+        let db = Db::open_memory().unwrap();
+        let id = db.put_terminal("term", "local", "", None).unwrap();
+        db.conn()
+            .execute(
+                "UPDATE terminals SET name=CAST(X'80' AS BLOB) WHERE id=?1",
+                params![id],
+            )
+            .unwrap();
+        assert!(db.terminals().is_err());
+
+        let db = Db::open_memory().unwrap();
+        db.set_worktree_window_title("/wt/a", "title").unwrap();
+        db.conn()
+            .execute(
+                "UPDATE worktree_titles SET worktree=CAST(X'80' AS BLOB) \
+                 WHERE worktree='/wt/a'",
+                [],
+            )
+            .unwrap();
+        assert!(db.all_worktree_titles().is_err());
+    }
+
+    #[test]
+    fn position_normalizers_propagate_row_errors() {
+        use crate::store::WorkspaceStore;
+
+        let db = Db::open_memory().unwrap();
+        db.put_workspace("/repo", "app", "repo").unwrap();
+        db.conn()
+            .execute(
+                "UPDATE workspaces SET repo_path=CAST(X'80' AS BLOB) WHERE repo_path='/repo'",
+                [],
+            )
+            .unwrap();
+        assert!(db.normalize_workspace_positions().is_err());
+
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("tab", "/repo", "/wt/a", "feat", None, None)
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE worktrees SET worktree=CAST(X'80' AS BLOB) WHERE worktree='/wt/a'",
+                [],
+            )
+            .unwrap();
+        assert!(db.normalize_worktree_positions().is_err());
+
+        let db = Db::open_memory().unwrap();
+        let id = db.put_terminal("term", "local", "", None).unwrap();
+        db.conn()
+            .execute(
+                "UPDATE terminals SET name=CAST(X'80' AS BLOB) WHERE id=?1",
+                params![id],
+            )
+            .unwrap();
+        assert!(db.normalize_terminal_positions().is_err());
+    }
+
+    #[test]
+    fn deleting_or_pruning_worktree_clears_its_failed_ci_jobs() {
+        use crate::store::WorkspaceStore;
+
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("tab", "/repo", "/wt/a", "feat", None, None)
+            .unwrap();
+        db.record_ci_run_failed_job("/wt/a", "run-1", "job-1", "test")
+            .unwrap();
+        db.record_ci_run_failed_job("/gone/wt", "run-1", "job-1", "test")
+            .unwrap();
+
+        assert_eq!(
+            db.prune_orphan_worktree_caches(ORPHAN_CACHE_SWEEP_MAX_KEYS)
+                .unwrap(),
+            1
+        );
+        assert!(
+            db.list_ci_run_failed_jobs("/gone/wt", "run-1")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.list_ci_run_failed_jobs("/wt/a", "run-1").unwrap(),
+            vec!["test".to_string()]
+        );
+
+        db.del_worktree("/wt/a").unwrap();
+        assert!(
+            db.list_ci_run_failed_jobs("/wt/a", "run-1")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn del_worktree_rolls_back_when_cache_cleanup_fails() {
+        use crate::store::{WorkspaceStore, WorktreeAuxStore};
+
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("tab", "/repo", "/wt/a", "feat", None, None)
+            .unwrap();
+        db.put_worktree_disk("/wt/a", 128, 0).unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TRIGGER reject_worktree_disk_delete BEFORE DELETE ON worktree_disk \
+                 BEGIN SELECT RAISE(FAIL, 'cache delete rejected'); END;",
+            )
+            .unwrap();
+
+        assert!(db.del_worktree("/wt/a").is_err());
+        assert!(db.worktree_record("/wt/a").unwrap().is_some());
+        assert!(db.get_worktree_disk("/wt/a").unwrap().is_some());
+    }
+
+    #[test]
+    fn orphan_cache_sweep_preserves_keys_with_indeterminate_existence() {
+        use crate::store::CacheStore;
+
+        let db = Db::open_memory().unwrap();
+        // A child component beyond NAME_MAX under an existing directory makes
+        // `exists()` return false while `try_exists()` reports an error: that is
+        // not proof the worktree is gone.
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir
+            .path()
+            .join("x".repeat(300))
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            std::path::Path::new(&key).try_exists().is_err(),
+            "fixture must produce an indeterminate existence result"
+        );
+        db.put_pr_cache(&key, "main", "[]").unwrap();
+        assert_eq!(
+            db.prune_orphan_worktree_caches(ORPHAN_CACHE_SWEEP_MAX_KEYS)
+                .unwrap(),
+            0
+        );
+        assert!(db.get_pr_cache(&key).unwrap().is_some());
     }
 
     #[test]

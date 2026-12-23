@@ -205,6 +205,7 @@ mod tests {
             profile_root: profile.path().to_path_buf(),
             endpoint: std::sync::RwLock::new("/tmp/test.sock".into()),
             workers: Default::default(),
+            shares: Default::default(),
         };
         (svc, profile)
     }
@@ -239,7 +240,7 @@ mod tests {
 
     async fn pending(svc: &DaemonService) -> Vec<Triple> {
         svc.with_db(|db| {
-            super::super::approvals::pending_with_ttl(db, thegn_core::util::now_ms(), 0, 50)
+            super::super::approvals::pending_with_ttl(db, thegn_core::util::now_ms(), 0, 50, None)
         })
         .await
         .unwrap()

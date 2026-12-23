@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -57,8 +57,61 @@ impl CommitMeta {
 /// (worktree, HEAD id, base id, detached): ahead/behind are withheld while
 /// detached, so the same commit memoises differently attached vs detached.
 type MetaKey = (PathBuf, String, String, bool);
-type MetaMemo = Mutex<HashMap<MetaKey, CommitMeta>>;
-static META_MEMO: LazyLock<MetaMemo> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct MemoEntry {
+    meta: CommitMeta,
+    last_used: u64,
+}
+
+struct MetaMemo {
+    entries: HashMap<MetaKey, MemoEntry>,
+    cap: usize,
+    tick: u64,
+}
+
+impl MetaMemo {
+    fn new(cap: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            cap,
+            tick: 0,
+        }
+    }
+
+    fn get(&mut self, key: &MetaKey) -> Option<CommitMeta> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = tick;
+        Some(entry.meta.clone())
+    }
+
+    fn insert(&mut self, key: MetaKey, meta: CommitMeta) {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.cap {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| (*key).clone())
+            else {
+                return;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(
+            key,
+            MemoEntry {
+                meta,
+                last_used: tick,
+            },
+        );
+    }
+}
+
+static META_MEMO: LazyLock<Mutex<MetaMemo>> =
+    LazyLock::new(|| Mutex::new(MetaMemo::new(META_MEMO_CAP)));
 impl BranchMeta {
     /// Attach the stash count. Applied after the commit memo, because the
     /// stash changes without HEAD or the base moving.
@@ -70,9 +123,10 @@ impl BranchMeta {
 
 /// Count stash entries from `<common-dir>/logs/refs/stash` without spawning
 /// git: one entry per non-empty line (a final line without a trailing newline
-/// counts; a CRLF line counts once). At most [`STASH_REFLOG_READ_CAP`] bytes
-/// are read; a larger reflog reports `cap`. A missing reflog is an empty stash
-/// (`Some(0)`); any other IO error is unknown (`None`).
+/// counts; a CRLF line counts once), stopping once `cap` entries are counted.
+/// At most [`STASH_REFLOG_READ_CAP`] bytes are read; a larger reflog reports
+/// `cap`. A missing reflog is an empty stash (`Some(0)`); any other IO error is
+/// unknown (`None`).
 fn stash_from_reflog(common_dir: &Path, cap: u32) -> Option<u32> {
     let path = common_dir.join("logs").join("refs").join("stash");
     let file = match std::fs::File::open(&path) {
@@ -80,22 +134,34 @@ fn stash_from_reflog(common_dir: &Path, cap: u32) -> Option<u32> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(0),
         Err(_) => return None,
     };
-    let mut bytes = Vec::new();
-    if file
-        .take(STASH_REFLOG_READ_CAP + 1)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
-        return None;
+    count_stash_reflog(file, cap)
+}
+
+fn count_stash_reflog(reader: impl Read, cap: u32) -> Option<u32> {
+    let mut reader = BufReader::new(reader.take(STASH_REFLOG_READ_CAP + 1));
+    let mut line = Vec::new();
+    let mut total = 0u64;
+    let mut count = 0u32;
+    loop {
+        line.clear();
+        let read = match reader.read_until(b'\n', &mut line) {
+            Ok(read) => read,
+            Err(_) => return None,
+        };
+        if read == 0 {
+            return Some(count.min(cap));
+        }
+        total = total.saturating_add(read as u64);
+        if total > STASH_REFLOG_READ_CAP {
+            return Some(cap);
+        }
+        if line.iter().any(|byte| *byte != b'\r' && *byte != b'\n') {
+            count = count.saturating_add(1);
+            if count >= cap {
+                return Some(cap);
+            }
+        }
     }
-    if bytes.len() as u64 > STASH_REFLOG_READ_CAP {
-        return Some(cap);
-    }
-    let count = bytes
-        .split(|byte| *byte == b'\n')
-        .filter(|line| line.iter().any(|byte| *byte != b'\r'))
-        .count();
-    Some(count.min(cap as usize) as u32)
 }
 static META_COMPUTES: AtomicU64 = AtomicU64::new(0);
 
@@ -108,16 +174,12 @@ fn memoized(key: MetaKey, compute: impl FnOnce() -> Result<CommitMeta>) -> Resul
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .get(&key)
-        .cloned()
     {
         return Ok(meta);
     }
     META_COMPUTES.fetch_add(1, Ordering::Relaxed);
     let meta = compute()?;
     let mut memo = META_MEMO.lock().unwrap_or_else(|error| error.into_inner());
-    if memo.len() >= META_MEMO_CAP {
-        memo.clear();
-    }
     memo.insert(key, meta.clone());
     Ok(meta)
 }
@@ -285,6 +347,10 @@ fn count_excluding(
 }
 
 pub(crate) fn cli(loc: &GitLoc, base: Option<&str>, detached: bool) -> Result<BranchMeta> {
+    // The base is read from repository state (the `origin/HEAD` symref), so
+    // an option-shaped name is treated as "no base" instead of reaching
+    // git's argv: `rev-list --output=<path>...HEAD` creates that file.
+    let base = base.filter(|base| thegn_core::git_operand::revision(base).is_ok());
     let mut rev_parse_args = vec!["rev-parse", "HEAD"];
     if let Some(base) = base {
         rev_parse_args.push(base);
@@ -401,6 +467,45 @@ mod tests {
         assert!(!parsed.1.chars().any(char::is_control));
     }
 
+    fn memo_key(name: &str) -> MetaKey {
+        (PathBuf::from("/repo"), name.to_owned(), String::new(), false)
+    }
+
+    fn memo_meta(subject: &str) -> CommitMeta {
+        CommitMeta {
+            ahead_base: None,
+            behind_base: None,
+            last_commit_unix: Some(1),
+            last_subject: Some(subject.to_owned()),
+            last_author: None,
+        }
+    }
+
+    fn memo_subject(memo: &mut MetaMemo, name: &str) -> Option<String> {
+        memo.get(&memo_key(name)).and_then(|meta| meta.last_subject)
+    }
+
+    #[test]
+    fn memo_evicts_the_least_recently_used_entry_at_capacity() {
+        let mut memo = MetaMemo::new(2);
+        memo.insert(memo_key("a"), memo_meta("a"));
+        memo.insert(memo_key("b"), memo_meta("b"));
+        // Reading `a` makes `b` the least recently used entry.
+        assert_eq!(memo_subject(&mut memo, "a").as_deref(), Some("a"));
+        memo.insert(memo_key("c"), memo_meta("c"));
+        assert_eq!(memo.entries.len(), 2);
+        assert_eq!(memo_subject(&mut memo, "a").as_deref(), Some("a"));
+        assert!(memo_subject(&mut memo, "b").is_none());
+        assert_eq!(memo_subject(&mut memo, "c").as_deref(), Some("c"));
+
+        // Updating an existing key at capacity keeps every other entry.
+        memo.insert(memo_key("a"), memo_meta("a2"));
+        assert_eq!(memo.entries.len(), 2);
+        assert_eq!(memo_subject(&mut memo, "c").as_deref(), Some("c"));
+        assert_eq!(memo_subject(&mut memo, "a").as_deref(), Some("a2"));
+        assert!(memo_subject(&mut memo, "b").is_none());
+    }
+
     fn stash_fixture(contents: Option<&[u8]>) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let refs = dir.path().join("logs").join("refs");
@@ -437,6 +542,33 @@ mod tests {
                 String::from_utf8_lossy(contents)
             );
         }
+    }
+
+    #[test]
+    fn stash_reflog_stops_counting_once_the_cap_is_reached() {
+        struct FailingAfterCap<'a> {
+            remaining: &'a [u8],
+        }
+
+        impl<'a> std::io::Read for FailingAfterCap<'a> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.remaining.is_empty() {
+                    return Err(std::io::Error::other("read past the counted lines"));
+                }
+                let count = self.remaining.len().min(buf.len());
+                buf[..count].copy_from_slice(&self.remaining[..count]);
+                self.remaining = &self.remaining[count..];
+                Ok(count)
+            }
+        }
+
+        let two_lines = format!("{STASH_LINE}\n{STASH_LINE}\n");
+        let reader = FailingAfterCap { remaining: two_lines.as_bytes() };
+        assert_eq!(count_stash_reflog(reader, 2), Some(2));
+
+        let one_line = format!("{STASH_LINE}\n");
+        let reader = FailingAfterCap { remaining: one_line.as_bytes() };
+        assert_eq!(count_stash_reflog(reader, 2), None);
     }
 
     #[test]
@@ -548,6 +680,25 @@ mod tests {
         let h = r.rev_parse_single("feature").unwrap().detach();
         let m = r.rev_parse_single("main").unwrap().detach();
         assert_eq!(count_excluding(&r, h, m, 2).unwrap(), 2);
+    }
+
+    /// HUNT2-sec-svc-16: the base comes from the `origin/HEAD` symref, and an
+    /// option-shaped one reached `git rev-list`, where `--output=` creates a
+    /// file.
+    #[test]
+    fn cli_meta_never_passes_an_option_shaped_base_to_git() {
+        let repo = super::super::testutil::TestRepo::new("branch-meta-option-base");
+        repo.commit_file("main-1", "1", "main 1");
+
+        let meta = cli(&repo.loc(), Some("--output=pwned"), false).unwrap();
+
+        assert_eq!(meta.ahead_base, None);
+        assert_eq!(meta.behind_base, None);
+        assert!(meta.last_commit_unix.is_some());
+        assert!(
+            !repo.dir.join("pwned...HEAD").exists(),
+            "the base must not be parsed as a git option"
+        );
     }
 
     /// A rebase finishes with the branch at the commit HEAD was detached on;

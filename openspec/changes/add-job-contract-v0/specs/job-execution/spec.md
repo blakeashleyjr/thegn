@@ -2,7 +2,7 @@
 
 ### Requirement: Portable job inputs and results
 
-The submission parser SHALL validate the version, reject unknown execution fields and ambiguous environments or commands, expose positive one-based shards and require one offering to satisfy all required features. It SHALL reject control characters in job names, labels, step and service names, image and flake references and cache keys and restore keys, and SHALL bound guest paths to 1024 bytes with components of at most 255 bytes. The result schema SHALL represent a terminal rejection with its reason and zero attempts.
+The submission parser SHALL validate the version, reject unknown execution fields and ambiguous environments or commands, expose positive one-based shards and require one offering to satisfy all required features. It SHALL reject control characters in job names, labels, step and service names, image and flake references and cache keys and restore keys, and SHALL bound guest paths to 1024 bytes with components of at most 255 bytes. Result ingestion SHALL reject artifact paths that are not confined relative paths subject to the same byte, component, empty-component, dot-component and control-character rules. The result schema SHALL represent a terminal rejection with its reason and zero attempts.
 
 #### Scenario: Runnable work and unsupported work
 
@@ -16,8 +16,13 @@ The submission parser SHALL validate the version, reject unknown execution field
 
 #### Scenario: Out-of-policy limits and degenerate paths
 
-- **WHEN** a job asks for a run or step timeout above 168 hours or more than 1024 shards, names a guest path that is blank, padded with whitespace, contains a control character, exceeds 1024 bytes (or a component above 255 bytes), or contains a blank, `.` or `..` component, gives a name, label, image, flake or cache key containing a control character, gives a cache restore key containing a `${` expression or a control character, or gives a cache key whose `${hash(...)}` names a directory-marked path ending in `/`
+- **WHEN** a job asks for a run or step timeout above 168 hours or more than 1024 shards, names a guest path that is blank, padded with whitespace, contains a control character, exceeds 1024 bytes (or a component above 255 bytes), or contains a blank, `.` or `..` component, gives a name, label, image, flake or cache key containing a control character, gives a cache restore key containing a `${` expression or a control character, gives a cache key whose `${hash(...)}` names a directory-marked path ending in `/`, or gives a cache key whose `${hash(...)}` file argument contains `$`, `{`, `}`, `(` or `)` (such as a nested `${` expression)
 - **THEN** submission fails before placement
+
+#### Scenario: Unsafe artifact paths in a result
+
+- **WHEN** a received job result contains an artifact path that is absolute, traverses above its root, has an empty or dot component, contains a backslash, drive prefix or control character, or exceeds the path length limits
+- **THEN** result ingestion rejects the result before artifact materialization
 
 ### Requirement: Canonical snapshot identity
 

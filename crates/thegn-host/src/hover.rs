@@ -60,8 +60,11 @@ impl HoverPopup {
             )]));
         }
 
+        // The title reaches the border via `borders::draw_card`, which does not
+        // pass through `seg()`; a references-row label is a raw repo path and
+        // may carry terminal controls, so sanitize it here.
         HoverPopup {
-            title: symbol.to_string(),
+            title: crate::chrome_text::chrome_safe_text(symbol).into_owned(),
             lines,
         }
     }
@@ -331,6 +334,41 @@ mod tests {
         assert!(t.iter().any(|l| l.contains("fn greet")));
         assert!(t.iter().any(|l| l.contains("code actions")));
         assert!(t.iter().any(|l| l.contains("Import greet")));
+    }
+
+    #[test]
+    fn build_neutralizes_terminal_controls_in_the_title() {
+        // A references row label is `<repo path>:<line>`; a hostile file name
+        // can carry an OSC 52 clipboard write or a line break.
+        let hostile = "src/\u{1b}]52;c;ZXZpbA==\u{7}x\n\u{9b}2J.rs:3";
+        let p = HoverPopup::build(hostile, None, &[], &[]);
+        assert!(
+            !p.title.chars().any(char::is_control),
+            "title keeps a terminal control: {:?}",
+            p.title
+        );
+        assert!(p.title.starts_with("src/"), "{:?}", p.title);
+        assert!(p.title.ends_with(".rs:3"), "{:?}", p.title);
+
+        let mut surface = Surface::new(100, 20);
+        p.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 100,
+                rows: 20,
+            },
+        );
+        let painted: String = surface
+            .screen_cells()
+            .iter()
+            .flat_map(|row| row.iter().map(|cell| cell.str().to_string()))
+            .collect();
+        assert!(
+            !painted.chars().any(char::is_control),
+            "a terminal control reached a painted cell"
+        );
     }
 
     #[test]

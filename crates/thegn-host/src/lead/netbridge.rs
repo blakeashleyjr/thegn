@@ -186,6 +186,10 @@ fn spawn_direct_proxy(listener: TcpListener) -> (Arc<AtomicBool>, thread::JoinHa
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(10));
                 }
+                Err(error) if accept_error_is_transient(&error) => {
+                    tracing::debug!(%error, "Lead direct proxy accept failed; retrying");
+                    thread::sleep(ACCEPT_RETRY);
+                }
                 Err(error) => {
                     tracing::debug!(%error, "Lead direct proxy accept failed");
                     break;
@@ -240,6 +244,26 @@ fn remove_socket(path: &Path) -> anyhow::Result<()> {
     }
 }
 
+/// How long an accept loop backs off after a transient failure.
+const ACCEPT_RETRY: Duration = Duration::from_millis(50);
+
+/// Whether an accept failure leaves the listener usable. Running out of file
+/// descriptors or memory passes once a connection closes, and a client that
+/// gave up before the accept is its own loss: ending the loop on these would
+/// cut the Lead off its proxy or control relay for the rest of the tab.
+fn accept_error_is_transient(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::OutOfMemory
+    ) || matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM | libc::EPROTO)
+    )
+}
+
 fn spawn_unix_accept(
     listener: UnixListener,
     proxy: bool,
@@ -249,7 +273,19 @@ fn spawn_unix_accept(
         // QoS: background; accepts and dispatches bounded local IPC clients.
         crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
         let active = Arc::new(AtomicUsize::new(0));
-        while let Ok((stream, _)) = listener.accept() {
+        loop {
+            let stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(error) if accept_error_is_transient(&error) => {
+                    tracing::debug!(%error, "Lead bridge accept failed; retrying");
+                    thread::sleep(ACCEPT_RETRY);
+                    continue;
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "Lead bridge accept failed");
+                    break;
+                }
+            };
             if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
                 active.fetch_sub(1, Ordering::AcqRel);
                 continue;
@@ -514,6 +550,67 @@ impl CloneStream for UnixStream {
     }
 }
 
+/// When either direction of one relay last moved bytes.
+struct Activity {
+    start: std::time::Instant,
+    last_ms: std::sync::atomic::AtomicU64,
+}
+
+impl Activity {
+    fn new() -> Self {
+        Self {
+            start: std::time::Instant::now(),
+            last_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn touch(&self) {
+        self.last_ms.store(self.now_ms(), Ordering::Release);
+    }
+
+    fn idle_for(&self) -> Duration {
+        Duration::from_millis(
+            self.now_ms()
+                .saturating_sub(self.last_ms.load(Ordering::Acquire)),
+        )
+    }
+}
+
+/// Copy until EOF. A read timeout ends the copy only when the whole relay has
+/// been idle for `idle`: one silent direction (a client waiting on a long
+/// streamed response) must not cut off a relay whose other direction is busy.
+fn copy_while_relay_active(
+    from: &mut impl Read,
+    to: &mut impl Write,
+    activity: &Activity,
+    idle: Duration,
+) -> std::io::Result<u64> {
+    let mut buf = [0u8; 16 * 1024];
+    let mut total = 0u64;
+    loop {
+        match from.read(&mut buf) {
+            Ok(0) => return Ok(total),
+            Ok(n) => {
+                activity.touch();
+                to.write_all(&buf[..n])?;
+                activity.touch();
+                total = total.saturating_add(n as u64);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) && activity.idle_for() < idle => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn relay_bidirectional<A, B>(mut a: A, mut b: B) -> std::io::Result<()>
 where
     A: CloneStream,
@@ -521,15 +618,17 @@ where
 {
     let mut a_read = a.try_clone_stream()?;
     let mut b_write = b.try_clone_stream()?;
+    let activity = Arc::new(Activity::new());
+    let forward_activity = activity.clone();
     let forward = thegn_core::thread_name::spawn_named("thegn-l-copy", move || {
         // QoS: background; copies bytes for an active socket relay.
         crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
-        let copied = std::io::copy(&mut a_read, &mut b_write);
+        let copied = copy_while_relay_active(&mut a_read, &mut b_write, &forward_activity, IDLE);
         // Pass the EOF on: without it the peer waits for the idle timeout.
         half_close(&b_write);
         copied
     });
-    let reverse = std::io::copy(&mut b, &mut a);
+    let reverse = copy_while_relay_active(&mut b, &mut a, &activity, IDLE);
     half_close(&a);
     forward
         .join()
@@ -636,7 +735,14 @@ fn spawn_tcp_accept(
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(10));
                 }
-                Err(_) => break,
+                Err(error) if accept_error_is_transient(&error) => {
+                    tracing::debug!(%error, "Lead sandbox relay accept failed; retrying");
+                    thread::sleep(ACCEPT_RETRY);
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "Lead sandbox relay accept failed");
+                    break;
+                }
             }
         }
     });
@@ -843,6 +949,94 @@ mod tests {
         assert_eq!(reply, b"done");
         server.join().unwrap();
         proxy.join().unwrap().unwrap();
+    }
+
+    /// A client silent for longer than the socket read timeout while the
+    /// upstream streams (a long streamed response) keeps its client-to-upstream
+    /// direction: the relay is not idle, so the upstream sees no EOF and the
+    /// client's next bytes still arrive.
+    #[test]
+    fn a_silent_client_keeps_its_direction_while_the_upstream_streams() {
+        let (mut client, relay_a) = UnixStream::pair().unwrap();
+        let (relay_b, mut upstream) = UnixStream::pair().unwrap();
+        let short = Some(Duration::from_millis(100));
+        relay_a.set_read_timeout(short).unwrap();
+        relay_b.set_read_timeout(short).unwrap();
+        let relay = thread::spawn(move || relay_bidirectional(relay_a, relay_b));
+        let server = thread::spawn(move || {
+            for _ in 0..10 {
+                upstream.write_all(b"x").unwrap();
+                thread::sleep(Duration::from_millis(50));
+            }
+            upstream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut next = [0; 4];
+            upstream.read_exact(&mut next).map(|()| next)
+        });
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut streamed = [0; 10];
+        client.read_exact(&mut streamed).unwrap();
+        client.write_all(b"next").unwrap();
+        let next = server
+            .join()
+            .unwrap()
+            .expect("the upstream still reads the client after its silence");
+        assert_eq!(&next, b"next");
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty());
+        relay.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_relay_idle_in_both_directions_still_ends() {
+        let (_client, relay_a) = UnixStream::pair().unwrap();
+        let (relay_b, _upstream) = UnixStream::pair().unwrap();
+        relay_a
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        relay_b
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let activity = Activity::new();
+        let mut from = relay_a;
+        let mut to = relay_b;
+        let error =
+            copy_while_relay_active(&mut from, &mut to, &activity, Duration::from_millis(50))
+                .expect_err("an idle relay times out");
+        assert!(matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ));
+    }
+
+    /// Running out of descriptors or memory, or a client that aborted before
+    /// the accept, must not end a bridge accept loop for the rest of the tab.
+    #[test]
+    fn transient_accept_failures_keep_the_loop_and_fatal_ones_end_it() {
+        for errno in [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOBUFS,
+            libc::ENOMEM,
+            libc::ECONNABORTED,
+            libc::EINTR,
+        ] {
+            assert!(
+                accept_error_is_transient(&std::io::Error::from_raw_os_error(errno)),
+                "errno {errno} is transient"
+            );
+        }
+        for errno in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK] {
+            assert!(
+                !accept_error_is_transient(&std::io::Error::from_raw_os_error(errno)),
+                "errno {errno} is fatal"
+            );
+        }
     }
 
     #[test]

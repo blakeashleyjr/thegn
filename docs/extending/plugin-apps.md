@@ -52,7 +52,7 @@ The validator limits the widget tree to depth 12 and 2048 total widgets,
 collections to 4096 rows, forms to 64 fields, and ids to 128 bytes. Sparse grids
 are at most 512 by 256 with 32768 cells. Control characters, overlaps,
 invalid dimensions, and overflowing wide glyphs are rejected. JSON nesting is
-limited to 32 levels and a transport frame to one MiB. Invalid updates leave
+limited to 64 levels and a transport frame to one MiB. Invalid updates leave
 the last accepted view in place.
 
 ## Events and reliability

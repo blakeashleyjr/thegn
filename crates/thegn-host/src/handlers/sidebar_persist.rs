@@ -309,18 +309,18 @@ impl SidebarState {
     /// keeps workspace-pruned pins out even if the in-memory view has not yet
     /// been reconciled with that removal.
     pub(crate) fn persist_pin_order(&self, newly_added: &[String]) {
-        let pins = self.view.pins.clone();
-        let newly_added: std::collections::HashSet<&String> = newly_added.iter().collect();
+        let pins = &self.view.pins;
+        let newly_added: std::collections::HashSet<&str> =
+            newly_added.iter().map(String::as_str).collect();
         crate::client_prefs::update(|prefs| {
             let stored: std::collections::HashSet<String> =
                 prefs.sidebar.pins.iter().cloned().collect();
-            prefs.sidebar.pins.clear();
-            for key in pins
+            let next: Vec<String> = pins
                 .iter()
-                .filter(|key| stored.contains(*key) || newly_added.contains(key))
-            {
-                prefs.sidebar.set_key(&format!("pin:{key}"), "1");
-            }
+                .filter(|key| stored.contains(key.as_str()) || newly_added.contains(key.as_str()))
+                .cloned()
+                .collect();
+            prefs.sidebar.replace_pins(next);
         });
     }
 

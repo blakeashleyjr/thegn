@@ -205,10 +205,22 @@ emit a single compact JSON document on stdout with no ANSI sequences. The CLI
 SHALL honor a documented exit-code contract: 0 success, 1 error, 2
 transient/retryable, 3 target not found.
 
-Human-readable output from `thegn automations runs` and `thegn autopilot status`
-SHALL neutralize terminal control characters in provider- or tracker-sourced
-fields before displaying them. Their `--json` output SHALL preserve the
-machine-readable field values without applying display escaping.
+Human-readable output from `thegn automations runs`, `thegn autopilot status`,
+`thegn list`, and `thegn lead status`/`thegn lead pause` SHALL neutralize
+terminal control characters and Unicode format controls in provider-,
+tracker-, repository-, daemon-, or reply-sourced fields before displaying them.
+Embedded error fields SHALL remain on one line. Their `--json` output SHALL
+preserve the machine-readable field values without applying display escaping.
+
+Human-readable `thegn plugin list`, `thegn plugin check`, `thegn plugin status`,
+`thegn pair list`, `thegn pair direct redeem`, `thegn pair direct me`, and the
+`thegn placement` read commands SHALL neutralize terminal controls and
+bidi/invisible format characters in manifest-, peer-, config-, and ledger-sourced
+text, and SHALL redact secret-shaped values in that text before printing. Their
+`--json` output SHALL escape those characters inside JSON strings without
+changing the parsed value, except that direct-pairing replies SHALL redact
+credential-shaped token strings on both human and JSON output so an echoed
+bearer is never printed; legitimate metadata keeps its parsed value.
 
 #### Scenario: Untrusted human output cannot control the terminal
 
@@ -216,6 +228,32 @@ machine-readable field values without applying display escaping.
   characters
 - **THEN** human output displays escaped, inert text without executing controls
 - **AND** JSON output retains the original field value
+
+#### Scenario: Untrusted inspection output cannot control the terminal
+
+- **WHEN** a plugin manifest, a direct-pairing reply, or a stored placement row
+  contains terminal control or bidi characters
+- **THEN** human-readable output prints inert escaped or replaced text without
+  emitting the raw control sequence
+- **AND** `--json` output escapes those characters inside JSON strings while
+  preserving the parsed value
+
+#### Scenario: Direct pairing replies never echo a bearer credential
+
+- **WHEN** a direct peer returns a pairing reply or `/v1/me` metadata containing
+  a credential-shaped token
+- **THEN** human-readable and `--json` output replace the token and never print
+  the bearer
+- **AND** legitimate metadata fields remain parseable with their original
+  values
+
+#### Scenario: Repository and daemon text cannot forge list or lead rows
+
+- **WHEN** a worktree/agent field, daemon reply field, or lead error contains
+  terminal controls, Unicode format controls, newlines or tabs
+- **THEN** human `thegn list` and `thegn lead status`/`pause` output displays
+  inert single-line text without executing controls or forging another row
+- **AND** intentional TTY styling emitted by the CLI itself may remain
 
 #### Scenario: JSON is parseable
 
@@ -226,6 +264,24 @@ machine-readable field values without applying display escaping.
 
 - **WHEN** `thegn open no-such-repo --no-launch` fails to resolve
 - **THEN** the process exits with code 3
+
+### Requirement: Human CLI output neutralizes repository and container text
+
+Human-readable output that quotes untrusted repository or container text —
+`thegn search` matches and replace previews, `thegn repo trust` pending
+requests and recorded decisions, and `thegn sandbox logs` — SHALL neutralize
+terminal control characters, DEL, C1 controls, and invisible formatting
+characters (including bidirectional overrides) before writing them to the
+terminal. Single-row fields SHALL collapse line breaks so hostile text cannot
+spoof additional rows; log output SHALL preserve ordinary line breaks and tabs.
+`--json` output SHALL retain the machine-readable field values.
+
+#### Scenario: A repository file or container log contains terminal escapes
+
+- **WHEN** a `thegn search` match, a `thegn repo trust` request summary, or a
+  `thegn sandbox logs` line contains terminal control sequences or bidi controls
+- **THEN** human output makes them inert without executing them and keeps
+  ordinary text intact
 
 ### Requirement: Top-level failures hide internal error details
 
@@ -243,16 +299,17 @@ current command role cannot retrieve.
 
 ### Requirement: Top-level help renders commands in semantic groups
 
-`thegn --help` SHALL render non-hidden commands grouped (Workspace, Forge,
-Environments, Session, Meta) with names and descriptions sourced from the live
-clap definitions. A unit test MUST fail when a non-hidden command is not
-assigned to exactly one group. Subcommand help (`thegn wt --help`) MUST be
-unaffected by the grouping template.
+`thegn --help` SHALL render non-hidden commands grouped (Projects & worktrees,
+Forge, Environments, Session, Control plane, Meta) with names and descriptions
+sourced from the live clap definitions. A unit test MUST fail when a non-hidden
+command is not assigned to exactly one group. Subcommand help
+(`thegn wt --help`) MUST be unaffected by the grouping template.
 
 #### Scenario: Grouped help
 
 - **WHEN** `thegn --help` is rendered
-- **THEN** the Workspace and Forge headings appear and hidden commands do not
+- **THEN** the Projects & worktrees, Forge, Session, and Control plane headings
+  appear and hidden commands do not
 
 #### Scenario: Ungrouped command fails CI
 
@@ -387,9 +444,15 @@ configured agent by name into a worktree (prompt, headless/interactive, and
 worktree-binding flags mirroring the control-plane launch), `wt new
 --from-issue <id>` creates and links a worktree from a tracker issue,
 `dispatch list` and `dispatch set-status` read and advance the durable roster,
-and `issue list` accepts status and limit filters. List-shaped reads MUST emit
-`--json` through the one-emitter convention under the documented exit-code
-contract, so a supervisor can drive the whole loop with no MCP transport.
+and `issue list` accepts status and limit filters. Tracker-mode `issue list`
+SHALL apply the `[issues]` overlay of the repository containing the current
+directory (falling back to the global configuration outside a repository), and
+an explicit `--worktree <path>` SHALL select that repository's overlay. An
+explicit target that does not resolve to a git repository SHALL fail with an
+error instead of listing every globally configured account. List-shaped reads
+MUST emit `--json` through the one-emitter convention under the documented
+exit-code contract, so a supervisor can drive the whole loop with no MCP
+transport.
 
 When more than one configured tracker account can serve an issue id,
 `wt new --from-issue <id> --account <name>` SHALL fetch through the named
@@ -481,6 +544,19 @@ include raw provider text in the diagnostic.
 - **THEN** at most three issues with the requested status are emitted,
   machine-readable
 
+#### Scenario: Tracker listing honours an explicit worktree
+
+- **WHEN** `thegn issue list --status todo --worktree <repo> --json` runs
+- **THEN** it selects that repository's `[issues]` account overlay instead of
+  every globally configured account
+
+#### Scenario: Tracker listing refuses an unresolved explicit worktree
+
+- **WHEN** `thegn issue list --status todo --worktree /missing/checkout --json`
+  runs and the path is not inside a git repository
+- **THEN** the command exits non-zero with an error naming the unresolved path
+  instead of widening the listing to the global accounts
+
 #### Scenario: An invalid explicit issue status is refused
 
 - **WHEN** `thegn issue list --status in-progress` runs with a configured
@@ -505,12 +581,17 @@ include raw provider text in the diagnostic.
   `thegn dispatch set-status <id> abandoned --why 'worker session is gone'`
   recovery command for an operator who has confirmed the session is gone
 
-#### Scenario: A late tracking refusal reports cleanup outcome
+#### Scenario: A tracked publication refusal reports cleanup outcome
 
-- **WHEN** an active row is admitted after the pre-open check but before the
-  newly opened session is tracked
-- **THEN** the command reports the refusal and whether cleanup killed the new
-  session; if cleanup fails, it names the session that may remain untracked
+- **WHEN** a tracked open writes a reservation before opening the session and
+  publishing the new session id fails because the row moved concurrently, no
+  longer accepts a session, or is bound to another session
+- **THEN** the command kills only the session it opened, fails only its own
+  queued or spawning reservation, and preserves any concurrent verdict or
+  competing session binding
+- **AND** the refusal names the dispatch row and the validated new session id,
+  reports whether teardown succeeded or the session may still be running, and
+  keeps raw daemon or database diagnostics out of the public message
 
 #### Scenario: A tracked wait closes its row at the observed exit
 
@@ -717,6 +798,15 @@ require a current trusted pipeline gate attestation; worker-authored PASS and
 - **THEN** the verdict is not-ok with a trusted-gate refusal, and the row is
   unchanged
 
+#### Scenario: A contradictory failed gate citation is refused despite an attestation
+
+- **WHEN** `dispatch verify` runs against an artifact-bearing row whose report
+  claims PASS, cites a successful-looking `gate:` command and also cites a
+  `gate:` line recording an explicit failure, and a current trusted attestation
+  exists
+- **THEN** the verdict is not-ok refusing the report's gate evidence, and the
+  row is unchanged
+
 ### Requirement: Merge admission gives actionable pipeline guidance
 
 When merge admission refuses a worktree because of its newest pipeline row,
@@ -739,6 +829,14 @@ row with `dispatch verify` and an allowed `dispatch set-status` transition.
 - **THEN** the refusal directs the operator to finish or reconcile the row and
   does not suggest `dispatch gate`
 
+#### Scenario: A worktree whose pipeline rows all ended unsuccessfully is refused
+
+- **WHEN** every pipeline row for a worktree is failed, abandoned or superseded
+- **THEN** merge admission refuses it rather than treating it as a worktree
+  without pipeline rows, and the refusal directs the operator to finish or
+  reconcile the row or to use `thegn merge add <worktree> --admin --why <reason>`
+- **AND** `land --trust-gate` refuses attestation reuse and runs the normal gate
+
 ### Requirement: Dispatch wait blocks on live workers
 
 `thegn dispatch wait` SHALL block until the exit of the session behind one
@@ -759,6 +857,57 @@ active), printed verbatim.
 - **WHEN** `dispatch wait --any` finds no spawning/running row with a session
 - **THEN** the verb exits non-zero with the nothing-active message rather than
   waiting forever or returning instantly against a parked row
+
+### Requirement: Dispatch wait joins a set of rows
+
+`thegn dispatch wait --rows <id>,<id>,… --all` SHALL return only when the
+session behind every listed roster row has exited, and SHALL report each listed
+row's exit status. Every listed id SHALL name a roster row: an unknown row SHALL
+be refused before any waiting starts. A listed row already past
+spawning/running SHALL count as exited with the exit code the roster recorded;
+a queued row and a spawning/running row without a session SHALL be refused by
+name. `--rows` and `--all` SHALL be given together and SHALL NOT combine with
+`--row` or `--any`.
+
+#### Scenario: A join returns when the last row exits
+
+- **WHEN** `dispatch wait --rows 12,13,14 --all --json` targets three running
+  rows and their sessions exit one after another
+- **THEN** the verb returns after the last exit with exit code 0 and JSON whose
+  `rows` lists each row with its `exit_code`
+
+#### Scenario: A join that times out names the rows still running
+
+- **WHEN** `--timeout` elapses while some listed rows are still running
+- **THEN** the verb exits 2 and its output lists the rows still running
+
+#### Scenario: A join refuses an unknown row
+
+- **WHEN** one of the listed ids names no roster row
+- **THEN** the verb exits non-zero naming that id without waiting on any row
+
+### Requirement: Dispatch commit concludes a pending merge and does not retry a plain hook rejection
+
+`thegn dispatch commit` SHALL conclude a pending merge even when staging leaves
+its result tree equal to `HEAD`, creating a merge commit with the pending
+merge's parents and clearing `MERGE_HEAD`. When the first commit attempt is
+rejected by a pre-commit hook that rewrites no files and leaves the tree
+unchanged, the verb SHALL report that first failure, run the hook once, and
+SHALL NOT re-stage or retry.
+
+#### Scenario: A clean pending merge is concluded
+
+- **WHEN** `dispatch commit` runs in a worktree with a pending merge whose
+  result tree matches `HEAD`
+- **THEN** it creates a merge commit with both parents, clears `MERGE_HEAD`, and
+  reports `committed: true` with `retried: false`
+
+#### Scenario: A hook that rejects a clean pending merge is not retried
+
+- **WHEN** a pre-commit hook rejects the commit of a clean pending merge
+  without rewriting files or staging anything
+- **THEN** the verb reports the original `git commit failed` error, runs the
+  hook once, and does not re-stage or retry
 
 ### Requirement: Session liveness is visible and closable by name
 
@@ -851,7 +1000,12 @@ A completion request:
   scanning; on expiry it emits what it has gathered and stops. Database
   sources SHALL apply the candidate cap after value-prefix filtering,
   sanitization, alias expansion and de-duplication; descriptions are metadata,
-  not selectable values.
+  not selectable values;
+- SHALL check the same deadline between local theme directory entries, file
+  reads and theme processing: an already-expired request skips the theme
+  source entirely, and a local theme scan whose deadline expires partway SHALL
+  yield the built-in presets alone rather than a partial local list, so
+  colliding themes are never offered from an incomplete catalog.
 
 #### Scenario: Completing on a machine that has never run thegn
 
@@ -1038,11 +1192,14 @@ sandboxes eagerly — panes resolve lazily exactly as interactive launches do.
 
 ### Requirement: Select an installed instance
 
-The CLI SHALL accept `thegn --instance stable|dev <command>` with the
-selector first and route to the corresponding managed installation before
-configuration, migration or daemon resolution. It SHALL clear inherited
-instance-routing variables and credential-like environment variables, set
-the account home, and preserve command arguments without shell parsing.
+The CLI SHALL accept `thegn [global options] --instance stable|dev <command>`
+(or `--instance=<value>`) and route to the corresponding managed installation
+before configuration, migration or daemon resolution. The selector MAY follow
+global options, including value-taking options such as `--config`, `--log-level`,
+`--profile`, `--set` and `--connect`, but MUST precede the command and any `--`
+separator. It SHALL clear inherited instance-routing variables and
+credential-like environment variables, set the account home, and preserve
+command arguments without shell parsing.
 `thegn instance env stable|dev [--json] [--unset]` SHALL describe the same
 environment and redact credential-like values. `thegn instance exec
 stable|dev -- <command...>` SHALL run the command with that clean environment
@@ -1055,17 +1212,44 @@ and preserve its exit status.
 - **THEN** the stable binary sees stable config and state paths, and none of
   the inherited `THEGN_*` instance overrides
 
+#### Scenario: Global options may precede the selector
+
+- **WHEN** a caller runs `thegn --connect <origin> --config <path> --instance dev
+  api call issues.list`
+- **THEN** the selector is accepted after the global options, no option value
+  is treated as the command, and the global options and command are forwarded
+  unchanged
+
 #### Scenario: Hook executes a command without a shell
 
 - **WHEN** a hook runs `thegn instance exec stable -- git push`
 - **THEN** git and its hooks receive the stable environment and the command's
   exit status is returned unchanged
 
+#### Scenario: Unix no-shell program lookup
+
+- **WHEN** `thegn instance exec` runs a bare program name on Unix
+- **THEN** it searches the child's `PATH` in order, treating an empty program as
+  not found and skipping entries that are missing or not directories
+- **AND** an explicitly empty `PATH` or empty element names the current
+  directory, while a `PATH` absent from the effective environment searches
+  `/bin:/usr/bin`
+- **AND** a program containing `/` is executed as named and reports its own
+  error, including `ENOTDIR`
+
 #### Scenario: Unknown or uninstalled instance
 
 - **WHEN** an unknown instance is selected or its binary is unavailable
 - **THEN** the CLI exits with status 3 and reports known instance names or an
   installation hint
+
+#### Scenario: Non-absolute PATH entries never select an installation
+
+- **WHEN** `PATH` contains a relative or drive-rooted (non-absolute) entry that
+  holds a `thegn` executable
+- **THEN** discovery ignores that entry, falling back to the managed stable
+  binary when no absolute PATH installation exists, and selects an absolute
+  PATH installation when one is present
 
 ### Requirement: Worktree listing uses the configured Git read backend
 

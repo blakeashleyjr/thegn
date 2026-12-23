@@ -30,9 +30,13 @@ use thegn_core::store::ControlStore;
 use super::ControlErrorCode;
 #[cfg(feature = "iroh")]
 use super::iroh::RelayPolicy;
+#[cfg(feature = "iroh")]
+pub use super::iroh_session::IrohSessionStats;
+#[cfg(feature = "iroh")]
+use super::iroh_session::{IrohSession, StreamClass};
 use super::{
-    CiLogsReply, CiRunsReply, DispatchPage, EditorOpenRequest, ForkSpec, OpenSpec, RecordStatus,
-    SessionInfo,
+    CiLogsReply, CiRunsReply, DispatchPage, EditorOpenRequest, ForkSpec, MAX_PTY_COLS,
+    MAX_PTY_ROWS, OpenSpec, RecordStatus, SessionInfo,
 };
 
 /// Heartbeats older than this mark a daemon row stale for discovery.
@@ -164,7 +168,13 @@ pub(crate) fn registry_endpoint_fits(endpoint: &str, max: usize, windows: bool) 
 /// string) that is missing or a socket owned by the current user. THE-246 default (A).
 pub(crate) fn registry_endpoint_trusted(endpoint: &str) -> bool {
     let path = std::path::Path::new(endpoint);
-    if endpoint.is_empty() || endpoint.contains('\0') || !path.has_root() {
+    if endpoint.is_empty()
+        || endpoint.contains('\0')
+        || !path.has_root()
+        || endpoint
+            .chars()
+            .any(thegn_core::terminal_text::is_terminal_sensitive)
+    {
         return false;
     }
     matches!(
@@ -213,6 +223,10 @@ pub struct ControlClient {
     /// request is made; it must never degrade to reqwest's policy-free
     /// default client.
     http_client: Option<std::result::Result<reqwest::Client, ControlTransportError>>,
+    /// Present only for [`ControlAddr::Iroh`]. Clones share the session, so
+    /// they share its endpoint and its one QUIC connection.
+    #[cfg(feature = "iroh")]
+    iroh_session: Option<std::sync::Arc<IrohSession>>,
     limits: ControlLimits,
 }
 
@@ -390,6 +404,17 @@ fn required_array<'a>(value: &'a Value, field: &str) -> Result<&'a Value> {
         "control response field `{field}` was not an array"
     );
     Ok(value)
+}
+
+fn take_required_array(value: &mut Value, field: &str) -> Result<Value> {
+    let field_value = value
+        .get_mut(field)
+        .ok_or_else(|| anyhow!("control response is missing required `{field}` field"))?;
+    anyhow::ensure!(
+        field_value.is_array(),
+        "control response field `{field}` was not an array"
+    );
+    Ok(std::mem::take(field_value))
 }
 
 fn is_json_content_type(value: &str) -> bool {
@@ -884,13 +909,12 @@ fn view_body_json(body: &str) -> Value {
     serde_json::from_str(body).unwrap_or_else(|_| Value::String(body.to_owned()))
 }
 
-fn parse_session_roster(v: Value) -> Result<Vec<SessionInfo>> {
-    let sessions: Vec<SessionInfo> = serde_json::from_value(
-        v.get("sessions")
-            .context("session roster is missing sessions")?
-            .clone(),
-    )
-    .context("invalid session roster")?;
+fn parse_session_roster(mut v: Value) -> Result<Vec<SessionInfo>> {
+    let sessions_value = v
+        .get_mut("sessions")
+        .ok_or_else(|| anyhow!("session roster is missing sessions"))?;
+    let sessions: Vec<SessionInfo> =
+        serde_json::from_value(std::mem::take(sessions_value)).context("invalid session roster")?;
     anyhow::ensure!(
         sessions.iter().all(|session| !session.id.is_empty()),
         "session roster contains an empty identifier"
@@ -903,11 +927,80 @@ impl ControlClient {
         let limits = ControlLimits::default();
         let http_client = matches!(&addr, ControlAddr::HttpOrigin { .. })
             .then(|| build_http_client(limits.connect_timeout));
+        #[cfg(feature = "iroh")]
+        let iroh_session = matches!(&addr, ControlAddr::Iroh { .. })
+            .then(|| std::sync::Arc::new(IrohSession::ephemeral()));
         Self {
             addr,
             http_client,
+            #[cfg(feature = "iroh")]
+            iroh_session,
             limits,
         }
+    }
+
+    /// Present a persistent Iroh client identity instead of a key generated
+    /// for this client, so the daemon sees the same endpoint ID after the
+    /// client process restarts. It has no effect on other address kinds.
+    ///
+    /// Call it before the first request: it replaces the session, so an
+    /// already open connection is not reused.
+    #[cfg(feature = "iroh")]
+    #[must_use]
+    pub fn with_iroh_secret(mut self, secret: &[u8; 32]) -> Self {
+        if self.iroh_session.is_some() {
+            self.iroh_session = Some(std::sync::Arc::new(IrohSession::with_secret(secret)));
+        }
+        self
+    }
+
+    /// The state of this client's Iroh session: its endpoint ID, how many
+    /// handshakes it has made, and the selected path and round-trip time of
+    /// the open connection. `None` for other address kinds.
+    #[cfg(feature = "iroh")]
+    pub async fn iroh_session_stats(&self) -> Option<IrohSessionStats> {
+        Some(self.iroh_session.as_ref()?.stats().await)
+    }
+
+    /// Finish this client's Iroh session while its async runtime is available.
+    #[cfg(feature = "iroh")]
+    pub async fn close_iroh_session(&self) {
+        if let Some(session) = &self.iroh_session {
+            session.shutdown().await;
+        }
+    }
+
+    /// Make this client's session see a suspend of `slept` since its last use.
+    #[cfg(all(test, feature = "iroh"))]
+    pub(super) fn simulate_iroh_suspend(&self, slept: Duration) {
+        if let Some(session) = &self.iroh_session {
+            session.simulate_suspend(slept);
+        }
+    }
+
+    /// The request peer for the Iroh listener, which has no Host policy: the
+    /// authenticated endpoint ID names the daemon, so a fixed name will do.
+    #[cfg(feature = "iroh")]
+    fn iroh_peer(&self) -> RequestPeer<'_> {
+        RequestPeer {
+            host: "thegn-iroh",
+            token: self.token(),
+        }
+    }
+
+    /// Open one stream of `class` on the shared Iroh connection.
+    #[cfg(feature = "iroh")]
+    async fn iroh_stream(&self, class: StreamClass) -> Result<tokio::io::DuplexStream> {
+        let (
+            ControlAddr::Iroh {
+                endpoint, relay, ..
+            },
+            Some(session),
+        ) = (&self.addr, self.iroh_session.as_ref())
+        else {
+            anyhow::bail!("not an Iroh control address");
+        };
+        iroh_control_stream(std::sync::Arc::clone(session), endpoint, relay, class).await
     }
 
     /// Override the request bounds (tests, or callers with a tighter budget).
@@ -1047,24 +1140,16 @@ impl ControlClient {
                 send_origin_request(client, origin, token, method, path, body, max).await
             }
             #[cfg(feature = "iroh")]
-            ControlAddr::Iroh {
-                endpoint, relay, ..
-            } => {
-                // Bind, QUIC connect and the first bidirectional stream all
-                // sit under the connect bound, even for an unbounded wait.
-                let (stream, snapshot_tx, _path) =
-                    bounded(connect, ControlBoundError::ConnectTimeout, async {
-                        iroh_control_stream(endpoint, relay).await
-                    })
-                    .await?;
-                drop(snapshot_tx);
-                // The Iroh listener has no Host policy; name it as the
-                // WebSocket paths do.
-                let peer = RequestPeer {
-                    host: "thegn-iroh",
-                    token: self.token(),
-                };
-                send_request(stream, method, path, peer, body, connect, max).await
+            ControlAddr::Iroh { .. } => {
+                // A dial (bind, QUIC connect) and the bidirectional stream
+                // all sit under the connect bound, even for an unbounded wait.
+                let stream = bounded(
+                    connect,
+                    ControlBoundError::ConnectTimeout,
+                    self.iroh_stream(StreamClass::Unary),
+                )
+                .await?;
+                send_request(stream, method, path, self.iroh_peer(), body, connect, max).await
             }
         }
     }
@@ -1089,7 +1174,21 @@ impl ControlClient {
         } else {
             Deadline::Long
         };
-        self.request_with(method, path, body, deadline).await
+        let sent = if is_sessions_open_route(method, path, http_origin) {
+            body.as_ref()
+                .and_then(|body| serde_json::from_value::<OpenSpec>(body.clone()).ok())
+                .map(|spec| super::open_fields::OpenSpecSecurity::security_fields(&spec))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let response = self.request_with(method, path, body, deadline).await?;
+        if sent.is_empty() {
+            return Ok(response);
+        }
+        let info: SessionInfo = serde_json::from_value(response)?;
+        let info = self.refuse_on_skew(&sent, info).await?;
+        Ok(serde_json::to_value(info)?)
     }
 
     /// `GET /health` liveness probe.
@@ -1123,10 +1222,7 @@ impl ControlClient {
     /// status; redirects are refused.
     #[cfg(feature = "iroh")]
     pub async fn me_with_path(&self) -> Result<MeWithPath> {
-        let ControlAddr::Iroh {
-            endpoint, relay, ..
-        } = &self.addr
-        else {
+        let Some(session) = self.iroh_session.as_deref() else {
             anyhow::bail!("connection path is only reported for Iroh control addresses");
         };
         let connect = self.limits.connect_timeout;
@@ -1134,27 +1230,23 @@ impl ControlClient {
             self.limits.request_timeout,
             ControlBoundError::RequestTimeout,
             async {
-                let (stream, snapshot_tx, path_rx) = bounded(
+                let stream = bounded(
                     connect,
                     ControlBoundError::ConnectTimeout,
-                    iroh_control_stream(endpoint, relay),
+                    self.iroh_stream(StreamClass::Unary),
                 )
                 .await?;
                 let (status, value) = send_request(
                     stream,
                     "GET",
                     "/v1/me",
-                    RequestPeer {
-                        host: "thegn-iroh",
-                        token: self.token(),
-                    },
+                    self.iroh_peer(),
                     None,
                     connect,
                     self.body_cap(false),
                 )
                 .await?;
-                let _ = snapshot_tx.send(());
-                let path = path_rx.await.ok().flatten();
+                let path = session.stats().await.path;
                 Ok((status, value, path))
             },
         )
@@ -1197,7 +1289,12 @@ impl ControlClient {
         let v = self
             .request("GET", &session_path(session, "/model")?, None)
             .await?;
-        Ok(serde_json::from_value(v)?)
+        let model: SessionModel = serde_json::from_value(v)?;
+        anyhow::ensure!(
+            model.session_id == session,
+            "session model identity did not match the request"
+        );
+        Ok(model)
     }
 
     /// Apply an ordered semantic layout operation batch.
@@ -1206,7 +1303,14 @@ impl ControlClient {
         let v = self
             .request("POST", &path, Some(serde_json::to_value(request)?))
             .await?;
-        Ok(serde_json::from_value(v)?)
+        let reply: LayoutApplyReply = serde_json::from_value(v)?;
+        if let LayoutApplyReply::Delta { delta } = &reply {
+            anyhow::ensure!(
+                delta.session_id == request.session_id,
+                "layout delta identity did not match the request"
+            );
+        }
+        Ok(reply)
     }
 
     /// Search daemon-retained terminal history; the daemon returns bounded hits only.
@@ -1244,10 +1348,10 @@ impl ControlClient {
     /// ([`ControlRequestError`]; redirects are refused); or the reply has no `worktrees` array or
     /// it does not decode.
     pub async fn worktrees(&self) -> Result<Vec<super::WorktreeInfo>> {
-        let v = self.request_long("GET", "/v1/worktrees", None).await?;
-        Ok(serde_json::from_value(
-            required_array(&v, "worktrees")?.clone(),
-        )?)
+        let mut v = self.request_long("GET", "/v1/worktrees", None).await?;
+        Ok(serde_json::from_value(take_required_array(
+            &mut v, "worktrees",
+        )?)?)
     }
 
     /// Open a session. Every client path that opens one goes through here, so
@@ -1321,8 +1425,8 @@ impl ControlClient {
     /// Returns an error when the request fails: transport failure, a connect or request deadline
     /// ([`ControlBoundError`]), an over-cap response, or a non-2xx status
     /// ([`ControlRequestError`]; redirects are refused); or the reply lacks or mismatches the
-    /// session identity, `seq`, `rows`, `cols` or `ansi_b64`, a dimension exceeds `u16`, or the
-    /// payload is not valid base64.
+    /// session identity, `seq`, `rows`, `cols` or `ansi_b64`, a dimension lies outside
+    /// `1..=MAX_PTY_ROWS` by `1..=MAX_PTY_COLS`, or the payload is not valid base64.
     pub async fn snapshot(&self, session: &str) -> Result<(u64, u16, u16, Vec<u8>)> {
         let v = self
             .request_long("GET", &session_path(session, "/snapshot")?, None)
@@ -1350,6 +1454,10 @@ impl ControlClient {
                 .ok_or_else(|| anyhow!("snapshot response has no valid column count"))?,
         )
         .map_err(|_| anyhow!("snapshot response column count exceeded u16"))?;
+        anyhow::ensure!(
+            (1..=MAX_PTY_ROWS).contains(&rows) && (1..=MAX_PTY_COLS).contains(&cols),
+            "snapshot response geometry {rows}x{cols} is outside 1..={MAX_PTY_ROWS} x 1..={MAX_PTY_COLS}"
+        );
         let ansi_b64 = required_field(&v, "ansi_b64")?
             .as_str()
             .ok_or_else(|| anyhow!("snapshot response has no ANSI payload"))?;
@@ -1532,8 +1640,8 @@ impl ControlClient {
     /// ([`ControlRequestError`]; redirects are refused); or the reply has no `prs` array or it
     /// does not decode.
     pub async fn pr_status(&self) -> Result<Vec<super::PrStatusRow>> {
-        let v = self.request_long("GET", "/v1/pr/status", None).await?;
-        Ok(serde_json::from_value(required_array(&v, "prs")?.clone())?)
+        let mut v = self.request_long("GET", "/v1/pr/status", None).await?;
+        Ok(serde_json::from_value(take_required_array(&mut v, "prs")?)?)
     }
 
     /// `GET /v1/ci/runs` — cache-first CI run history for a worktree.
@@ -1605,10 +1713,10 @@ impl ControlClient {
     /// ([`ControlRequestError`]; redirects are refused); or the reply has no `rules` array or it
     /// does not decode.
     pub async fn automations_list(&self) -> Result<Vec<super::AutomationRuleInfo>> {
-        let value = self.request("GET", "/v1/automations", None).await?;
-        Ok(serde_json::from_value(
-            required_array(&value, "rules")?.clone(),
-        )?)
+        let mut value = self.request("GET", "/v1/automations", None).await?;
+        Ok(serde_json::from_value(take_required_array(
+            &mut value, "rules",
+        )?)?)
     }
 
     /// `POST /v1/automations/test` — dry-run a rule against a sample event.
@@ -2203,12 +2311,9 @@ impl ControlClient {
                 start_attach(ws, frame_tx, ctrl_rx, mode.clone(), liveness, end_tx).await?;
             }
             #[cfg(feature = "iroh")]
-            ControlAddr::Iroh {
-                endpoint, relay, ..
-            } => {
+            ControlAddr::Iroh { .. } => {
                 let ws = bounded(connect, ControlBoundError::ConnectTimeout, async {
-                    let (stream, snapshot_tx, _path) = iroh_control_stream(endpoint, relay).await?;
-                    drop(snapshot_tx);
+                    let stream = self.iroh_stream(subscription_stream_class(&mode)).await?;
                     let (ws, _) = tokio_tungstenite::client_async_with_config(
                         req,
                         stream,
@@ -2387,12 +2492,9 @@ impl ControlClient {
                 start_attach(ws, frame_tx, ctrl_rx, mode, liveness, end_tx).await?;
             }
             #[cfg(feature = "iroh")]
-            ControlAddr::Iroh {
-                endpoint, relay, ..
-            } => {
+            ControlAddr::Iroh { .. } => {
                 let ws = bounded(connect, ControlBoundError::ConnectTimeout, async {
-                    let (stream, snapshot_tx, _path) = iroh_control_stream(endpoint, relay).await?;
-                    drop(snapshot_tx);
+                    let stream = self.iroh_stream(StreamClass::Attach).await?;
                     let (ws, _) = tokio_tungstenite::client_async_with_config(
                         req,
                         stream,
@@ -2500,6 +2602,23 @@ fn is_session_wait_route(method: &str, path: &str, http_origin: Option<&str>) ->
                 && session != ".."
                 && !session.contains(['/', '?', '#'])
         })
+}
+
+fn is_sessions_open_route(method: &str, path: &str, http_origin: Option<&str>) -> bool {
+    if method != "POST" {
+        return false;
+    }
+    let normalized_path = match http_origin {
+        Some(origin) => match origin_request_url(origin, path) {
+            Ok(url) => url.path().to_owned(),
+            Err(_) => return false,
+        },
+        None => path
+            .split_once('?')
+            .map_or(path, |(path, _)| path)
+            .to_owned(),
+    };
+    normalized_path == "/v1/sessions"
 }
 
 fn issue_list_path(filter: &thegn_core::issue::IssueFilter, repo: Option<&str>) -> String {
@@ -2655,6 +2774,26 @@ fn status_for_code(code: ControlErrorCode) -> u16 {
     }
 }
 
+/// Bound and sanitize peer-controlled refusal text before it reaches an error
+/// line or UI: control characters could inject terminal escapes and an
+/// unbounded reason could flood the caller.
+fn sanitize_peer_error(text: &str) -> String {
+    const MAX_CHARS: usize = 512;
+    let mut out = String::new();
+    let mut truncated = false;
+    for (kept, ch) in text.chars().filter(|ch| !ch.is_control()).enumerate() {
+        if kept == MAX_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+    }
+    if truncated {
+        out.push_str("...");
+    }
+    out
+}
+
 /// The error for the server's attach-failure envelope (a JSON text frame sent
 /// instead of the greeting). A current server sends `{"error","code"}` and the
 /// result is a typed [`ControlRequestError`] — the same type an HTTP refusal
@@ -2663,10 +2802,12 @@ fn status_for_code(code: ControlErrorCode) -> u16 {
 fn attach_refusal(text: &str) -> anyhow::Error {
     // best-effort: malformed refusal envelopes stay readable as raw text.
     let body = serde_json::from_str::<Value>(text).ok();
-    let message = body
-        .as_ref()
-        .and_then(|v| v.get("error").and_then(Value::as_str))
-        .map_or_else(|| text.to_string(), str::to_string);
+    let message = sanitize_peer_error(
+        &body
+            .as_ref()
+            .and_then(|v| v.get("error").and_then(Value::as_str))
+            .map_or_else(|| text.to_string(), str::to_string),
+    );
     let code = body
         .as_ref()
         .and_then(|v| v.get("code"))
@@ -2728,6 +2869,29 @@ where
             }
             // The server's attach-failure envelope (a JSON text frame).
             Some(Ok(Message::Text(text))) => return Err(attach_refusal(&text)),
+            // A refusal can also arrive as a Close frame (for example the
+            // daemon's connection cap); keep its code and reason.
+            Some(Ok(Message::Close(Some(frame)))) => {
+                // Reading the peer's Close only queues tungstenite's Close
+                // reply. Flush it under a bounded deadline so the daemon sees
+                // the closing handshake complete instead of a reset; a failed
+                // or timed-out flush must not replace the refusal diagnostic.
+                match tokio::time::timeout(HELLO_TIMEOUT, ws.flush()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::debug!(
+                        target: "thegn::control",
+                        "attach close reply failed: {error}"
+                    ),
+                    Err(_) => tracing::debug!(
+                        target: "thegn::control",
+                        "attach close reply timed out"
+                    ),
+                }
+                return Err(anyhow!(
+                    "attach refused: {}",
+                    close_frame_description(&frame)
+                ));
+            }
             Some(Ok(_)) => continue, // ping/pong
             Some(Err(e)) => return Err(anyhow!("attach websocket error: {e}")),
             None => return Err(anyhow!("attach stream closed before the daemon's greeting")),
@@ -2753,6 +2917,42 @@ where
     })
     .await;
     Ok(())
+}
+
+/// Map a daemon Close frame to a stream outcome. Only a close without a status,
+/// a normal (1000) close or a going-away (1001) close is clean. The daemon
+/// closes with the policy code for revocation, layout revision gaps and its
+/// connection cap; those must not read as a successful end of the stream.
+fn close_frame_end(
+    frame: Option<&tokio_tungstenite::tungstenite::protocol::CloseFrame>,
+) -> StreamEnd {
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    match frame {
+        None => StreamEnd::CleanClose,
+        Some(frame) if matches!(frame.code, CloseCode::Normal | CloseCode::Away) => {
+            StreamEnd::CleanClose
+        }
+        Some(frame) => StreamEnd::Protocol(close_frame_description(frame)),
+    }
+}
+
+/// A fixed-shape description of a peer Close frame. The reason is peer text:
+/// control characters are dropped and the length stays within the WebSocket
+/// close-reason limit.
+fn close_frame_description(frame: &tokio_tungstenite::tungstenite::protocol::CloseFrame) -> String {
+    let code = u16::from(frame.code);
+    let reason: String = frame
+        .reason
+        .as_str()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(123)
+        .collect();
+    if reason.is_empty() {
+        format!("daemon closed the stream (close code {code})")
+    } else {
+        format!("daemon closed the stream (close code {code}): {reason}")
+    }
 }
 
 /// Put the validated greeting into the stream before allowing the socket pump
@@ -2819,7 +3019,7 @@ where
                         }
                     }
                 }
-                Some(Ok(Message::Close(_))) => return StreamEnd::CleanClose,
+                Some(Ok(Message::Close(frame))) => return close_frame_end(frame.as_ref()),
                 None => return StreamEnd::TransportLost("websocket ended without a close frame".into()),
                 Some(Ok(Message::Text(_))) => return StreamEnd::Protocol("text message on control stream".into()),
                 Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {
@@ -3043,23 +3243,25 @@ async fn send_origin_request(
             anyhow::Error::new(error).context("control HTTP request")
         }
     })?;
+    let status = response.status().as_u16();
+    if (300..400).contains(&status) {
+        // Do not parse or size-check a redirect body. The caller turns this
+        // into a fixed error, and dropping the response is sufficient to
+        // release it. This matches the unix/TCP transport, which classifies
+        // a redirect before it looks at the body.
+        return Ok((status, Value::Null));
+    }
     if response
         .content_length()
         .is_some_and(|len| len > max_body as u64)
     {
         return Err(ControlBoundError::ResponseTooLarge.into());
     }
-    let status = response.status().as_u16();
     let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    if (300..400).contains(&status) {
-        // Do not parse a redirect body. The caller turns this into a fixed
-        // error, and dropping the response is sufficient to release it.
-        return Ok((status, Value::Null));
-    }
     let mut response = response;
     let mut bytes: Vec<u8> = Vec::new();
     while let Some(chunk) = response
@@ -3078,23 +3280,62 @@ async fn send_origin_request(
 
 /// Who one raw request is addressed to: the `Host` it names and the bearer
 /// token it carries.
-struct RequestPeer<'a> {
+pub(super) struct RequestPeer<'a> {
     host: &'a str,
     token: Option<&'a str>,
 }
 
-/// Send one HTTP/1.1 request over `stream` and collect the JSON body.
+/// Open one stream on the client's shared Iroh connection and bridge it to
+/// an in-memory byte stream. The address is checked against the relay policy
+/// on every call, before the session binds or dials anything.
 #[cfg(feature = "iroh")]
 async fn iroh_control_stream(
+    session: std::sync::Arc<IrohSession>,
     addr: &iroh::EndpointAddr,
     policy: &RelayPolicy,
-) -> Result<(
-    tokio::io::DuplexStream,
-    tokio::sync::oneshot::Sender<()>,
-    tokio::sync::oneshot::Receiver<Option<ControlPath>>,
-)> {
+    class: StreamClass,
+) -> Result<tokio::io::DuplexStream> {
+    let relay_mode = checked_relay_mode(addr, policy)?;
+    let (mut send, mut recv) = session.open(addr, policy, relay_mode, class).await?;
+    let (client_io, bridge_io) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let (mut client_read, mut client_write) = tokio::io::split(bridge_io);
+        let upstream = tokio::io::copy(&mut client_read, &mut send);
+        let downstream = tokio::io::copy(&mut recv, &mut client_write);
+        tokio::pin!(upstream, downstream);
+        let mut wake_check = tokio::time::interval(std::time::Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                _ = wake_check.tick() => session.check_wake().await,
+                _ = &mut upstream => break,
+                _ = &mut downstream => break,
+            }
+        }
+        // End only this stream: the connection stays open for the next one.
+        drop(send.finish());
+        drop(session);
+    });
+    Ok(client_io)
+}
+
+#[cfg(feature = "iroh")]
+fn subscription_stream_class(mode: &StreamMode) -> StreamClass {
+    match mode {
+        StreamMode::Views => StreamClass::Unary,
+        StreamMode::Events { .. } | StreamMode::Attach { .. } | StreamMode::Layout { .. } => {
+            StreamClass::Events
+        }
+    }
+}
+
+/// Refuse an address the relay policy does not allow, and return the relay
+/// map the client endpoint may use for it.
+#[cfg(feature = "iroh")]
+fn checked_relay_mode(
+    addr: &iroh::EndpointAddr,
+    policy: &RelayPolicy,
+) -> Result<iroh::endpoint::RelayMode> {
     use iroh::TransportAddr;
-    use iroh::endpoint::presets::Minimal;
 
     let mut dialable = 0usize;
     for address in &addr.addrs {
@@ -3154,55 +3395,11 @@ async fn iroh_control_stream(
             );
         }
     }
-    let relay_mode = client_relay_mode(policy, addr)?;
-
-    let endpoint = super::iroh::relay_tls(
-        iroh::Endpoint::builder(Minimal)
-            .alpns(vec![IROH_CONTROL_ALPN.to_vec()])
-            .relay_mode(relay_mode),
-        policy,
-    )
-    .clear_address_lookup()
-    .bind()
-    .await
-    .context("bind Iroh control client endpoint")?;
-    let connection = endpoint
-        .connect(addr.clone(), IROH_CONTROL_ALPN)
-        .await
-        .context("connect to Iroh control endpoint")?;
-    let (mut send, mut recv) = connection
-        .open_bi()
-        .await
-        .context("open Iroh control stream")?;
-    let (client_io, bridge_io) = tokio::io::duplex(64 * 1024);
-    let (snapshot_tx, snapshot_rx) = tokio::sync::oneshot::channel();
-    let (path_tx, path_rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        let (mut client_read, mut client_write) = tokio::io::split(bridge_io);
-        tokio::select! {
-            _ = tokio::io::copy(&mut client_read, &mut send) => {}
-            _ = tokio::io::copy(&mut recv, &mut client_write) => {}
-        }
-        if snapshot_rx.await.is_ok() {
-            // A path's address borrows the path, which borrows the list:
-            // copy them out before choosing.
-            let paths: Vec<_> = connection
-                .paths()
-                .iter()
-                .map(|path| (path.is_selected(), path.remote_addr().clone()))
-                .collect();
-            let path =
-                selected_control_path(paths.iter().map(|(selected, addr)| (*selected, addr)));
-            let _ = path_tx.send(path);
-        }
-        connection.close(0u32.into(), b"request complete");
-        endpoint.close().await;
-    });
-    Ok((client_io, snapshot_tx, path_rx))
+    client_relay_mode(policy, addr)
 }
 
 #[cfg(feature = "iroh")]
-fn selected_control_path<'a>(
+pub(super) fn selected_control_path<'a>(
     mut paths: impl Iterator<Item = (bool, &'a iroh::TransportAddr)>,
 ) -> Option<ControlPath> {
     let (_, address) = paths.find(|(selected, _)| *selected)?;
@@ -3237,7 +3434,7 @@ fn client_relay_mode(
 }
 
 /// Send one HTTP/1.1 request over `stream` and collect the JSON body.
-async fn send_request<S>(
+pub(super) async fn send_request<S>(
     stream: S,
     method: &str,
     path: &str,
@@ -3329,6 +3526,18 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn view_subscriptions_get_unary_priority_and_events_stay_lower() {
+        let views = subscription_stream_class(&StreamMode::Views);
+        let events = subscription_stream_class(&StreamMode::Events {
+            filter: FeedFilter::default(),
+        });
+        assert_eq!(views, StreamClass::Unary);
+        assert_eq!(events, StreamClass::Events);
+        assert!(views.priority() > events.priority());
+    }
+
     #[test]
     fn issue_list_path_preserves_linear_team_and_label_filters() {
         let path = issue_list_path(
@@ -3375,6 +3584,19 @@ mod tests {
         assert!(old.downcast_ref::<ControlRequestError>().is_none());
         assert_eq!(old.to_string(), "attach refused: no such session");
         assert_eq!(attach_refusal("plain").to_string(), "attach refused: plain");
+    }
+
+    #[test]
+    fn attach_refusal_strips_control_characters_and_bounds_peer_text() {
+        let typed = attach_refusal("{\"error\":\"bad\\u001b[31mred\",\"code\":\"bad_request\"}");
+        let message = typed.to_string();
+        assert!(!message.chars().any(char::is_control), "{message:?}");
+        assert!(message.contains("bad[31mred"), "{message:?}");
+
+        let plain = attach_refusal(&format!("\u{1b}[2J{}", "x".repeat(2048)));
+        let message = plain.to_string();
+        assert!(!message.chars().any(char::is_control), "{message:?}");
+        assert!(message.chars().count() < 600, "{message}");
     }
 
     #[tokio::test]
@@ -3437,6 +3659,150 @@ mod tests {
         assert!(
             server.await.unwrap(),
             "the attach pump must close its socket"
+        );
+    }
+
+    /// Serve one WebSocket that sends `close` as its first message. The
+    /// server task reports whether the client answered with a Close frame
+    /// before the socket ended.
+    async fn close_first_server(
+        close: Option<tokio_tungstenite::tungstenite::protocol::CloseFrame>,
+    ) -> (
+        Ws<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+        tokio::task::JoinHandle<bool>,
+    ) {
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.send(Message::Close(close)).await.unwrap();
+            // A close reply is the only success: EOF or a protocol error
+            // means the client dropped the socket with the reply queued.
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    match ws.next().await {
+                        Some(Ok(Message::Close(_))) => break true,
+                        Some(Ok(_)) => continue,
+                        Some(Err(_)) | None => break false,
+                    }
+                }
+            })
+            .await
+            .unwrap_or(false)
+        });
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        (ws, server)
+    }
+
+    fn policy_close(reason: &str) -> tokio_tungstenite::tungstenite::protocol::CloseFrame {
+        tokio_tungstenite::tungstenite::protocol::CloseFrame {
+            code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+            reason: reason.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn pump_reports_policy_close_as_failure_not_clean_close() {
+        // The daemon closes revoked, gapped and over-cap streams with the
+        // policy code. That must not end the stream as a success.
+        let (ws, server) =
+            close_first_server(Some(policy_close("pairing revoked or expired"))).await;
+        let (frames, _rx) = tokio_mpsc::channel(4);
+        let (_ctrl_tx, ctrl_rx) = tokio_mpsc::channel(1);
+        let end = pump_attach_inner(
+            ws,
+            &frames,
+            ctrl_rx,
+            StreamMode::Layout {
+                session: "s1".into(),
+            },
+            None,
+        )
+        .await;
+        match &end {
+            StreamEnd::Protocol(message) => {
+                assert!(message.contains("1008"), "{message}");
+                assert!(message.contains("pairing revoked or expired"), "{message}");
+            }
+            other => panic!("policy close must not be clean: {other:?}"),
+        }
+        assert!(!end.reconnects());
+        let _close_reply = server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pump_keeps_normal_and_statusless_close_clean() {
+        for close in [
+            None,
+            Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
+                reason: "".into(),
+            }),
+            Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                code:
+                    tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Away,
+                reason: "".into(),
+            }),
+        ] {
+            let (ws, server) = close_first_server(close).await;
+            let (frames, _rx) = tokio_mpsc::channel(4);
+            let (_ctrl_tx, ctrl_rx) = tokio_mpsc::channel(1);
+            let end = pump_attach_inner(
+                ws,
+                &frames,
+                ctrl_rx,
+                StreamMode::Events {
+                    filter: FeedFilter::default(),
+                },
+                None,
+            )
+            .await;
+            assert_eq!(end, StreamEnd::CleanClose);
+            let _close_reply = server.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn close_frame_description_strips_control_characters() {
+        let text = close_frame_description(&policy_close("bad\x1b[2Jreason\r\n"));
+        assert_eq!(
+            text,
+            "daemon closed the stream (close code 1008): bad[2Jreason"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_attach_reports_close_before_hello_with_its_reason() {
+        let (ws, server) =
+            close_first_server(Some(policy_close("event stream connection limit reached"))).await;
+        let (frames, _rx) = tokio_mpsc::channel(4);
+        let (_ctrl_tx, ctrl_rx) = tokio_mpsc::channel(1);
+        let (end_tx, _end_rx) = tokio::sync::oneshot::channel();
+        let error = start_attach(
+            ws,
+            frames,
+            ctrl_rx,
+            StreamMode::Events {
+                filter: FeedFilter::default(),
+            },
+            None,
+            end_tx,
+        )
+        .await
+        .expect_err("a close before Hello is a refusal");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("event stream connection limit reached"),
+            "{message}"
+        );
+        assert!(
+            server.await.unwrap(),
+            "the client must answer the refusal Close with its own Close frame"
         );
     }
 
@@ -4370,6 +4736,20 @@ mod tests {
             path if path.ends_with("/snapshot") => {
                 client.snapshot("s1").await.map(|_| Value::Bool(true))
             }
+            "/v1/sessions/s1/model" => client
+                .session_model("s1")
+                .await
+                .map(|_| Value::Bool(true)),
+            "/v1/sessions/s1/layout/apply" => client
+                .apply_layout(&ApplyLayoutRequest {
+                    session_id: "s1".into(),
+                    expected_epoch: "epoch".into(),
+                    base_revision: 1,
+                    operation_id: "op".into(),
+                    operations: Vec::new(),
+                })
+                .await
+                .map(|_| Value::Bool(true)),
             _ => client.call_raw("GET", path, None).await,
         };
         server.await.unwrap();
@@ -4460,6 +4840,8 @@ mod tests {
                 token: "must-not-be-sent".into(),
             },
             http_client: Some(Err(ControlTransportError)),
+            #[cfg(feature = "iroh")]
+            iroh_session: None,
             limits: ControlLimits::default(),
         };
 
@@ -4597,6 +4979,104 @@ mod tests {
         assert!(
             request_line.starts_with("DELETE /v1/sessions/s-skew "),
             "the refused session must be killed: {request_line}"
+        );
+    }
+
+    /// A security-relevant `OpenSpec` field sent the generic way
+    /// (`thegn api call sessions.open`, MCP, plugin `host.call`) must still
+    /// require the daemon's `honoured` echo: an older daemon ignores the field,
+    /// so `call_raw` kills the fresh session and refuses with `daemon-skew`.
+    #[tokio::test]
+    async fn call_raw_sessions_open_refuses_unhonoured_security_field() {
+        use super::super::open_fields::{DaemonSkew, OpenField};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reply = serde_json::to_string(&SessionInfo {
+            id: "s-skew".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let mut lines = Vec::new();
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let header_end = loop {
+                    let mut chunk = [0; 1024];
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "client closed before sending request");
+                    request.extend_from_slice(&chunk[..n]);
+                    assert!(request.len() <= 64 * 1024, "request headers exceeded bound");
+                    if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                };
+                let content_length = String::from_utf8_lossy(&request[..header_end])
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("Content-Length:")
+                            .or_else(|| line.strip_prefix("content-length:"))
+                    })
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let needed = header_end.saturating_add(content_length);
+                assert!(needed <= 64 * 1024, "request body exceeded bound");
+                while request.len() < needed {
+                    let mut chunk = [0; 1024];
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "client closed before sending request body");
+                    request.extend_from_slice(&chunk[..n]);
+                    assert!(request.len() <= 64 * 1024, "request body exceeded bound");
+                }
+                let body = if index == 0 { reply.as_str() } else { "{}" };
+                let header = format!(
+                    concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: application/json\r\n",
+                        "Content-Length: {}\r\n",
+                        "Connection: close\r\n\r\n"
+                    ),
+                    body.len()
+                );
+                stream.write_all(header.as_bytes()).await.unwrap();
+                stream.write_all(body.as_bytes()).await.unwrap();
+                lines.push(
+                    String::from_utf8_lossy(&request)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string(),
+                );
+            }
+            lines
+        });
+        let client = ControlClient::new(ControlAddr::HttpOrigin {
+            origin: format!("http://{addr}"),
+            token: "skew-token".into(),
+        });
+        let body = serde_json::to_value(&OpenSpec {
+            rows: 24,
+            cols: 80,
+            secret_env_file_path: Some("/state/thegn/sandbox-env/pane.env".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let error = client
+            .call_raw("POST", "/v1/sessions", Some(body))
+            .await
+            .expect_err("an unhonoured security field must refuse through call_raw");
+        let skew = error
+            .downcast_ref::<DaemonSkew>()
+            .expect("the refusal stays typed");
+        assert_eq!(skew.missing, vec![OpenField::SecretEnvFile]);
+        let lines = server.await.unwrap();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("POST /v1/sessions "), "{lines:?}");
+        assert!(
+            lines[1].starts_with("DELETE /v1/sessions/s-skew "),
+            "the refused session must be killed: {lines:?}"
         );
     }
 
@@ -4870,6 +5350,22 @@ mod tests {
                     false,
                 ),
                 (
+                    br#"{"session":"s1","seq":7,"rows":1001,"cols":2,"ansi_b64":""}"#.as_slice(),
+                    false,
+                ),
+                (
+                    br#"{"session":"s1","seq":7,"rows":2,"cols":1001,"ansi_b64":""}"#.as_slice(),
+                    false,
+                ),
+                (
+                    br#"{"session":"s1","seq":7,"rows":0,"cols":2,"ansi_b64":""}"#.as_slice(),
+                    false,
+                ),
+                (
+                    br#"{"session":"s1","seq":7,"rows":2,"cols":0,"ansi_b64":""}"#.as_slice(),
+                    false,
+                ),
+                (
                     br#"{"session":"s1","seq":7,"rows":24,"cols":80}"#.as_slice(),
                     false,
                 ),
@@ -4890,6 +5386,46 @@ mod tests {
                     expected,
                     "origin={origin}, body={body:?}, result={result:?}"
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn session_model_and_layout_delta_require_matching_session_identity() {
+        let model_match = br#"{"session_id":"s1","revision":1,"model":{}}"#;
+        let model_other = br#"{"session_id":"s2","revision":1,"model":{}}"#;
+        let delta_match = br#"{
+            "outcome":"delta",
+            "delta":{
+                "session_id":"s1",
+                "base_revision":1,
+                "revision":2,
+                "operations":[]
+            }
+        }"#;
+        let delta_other = br#"{
+            "outcome":"delta",
+            "delta":{
+                "session_id":"s2",
+                "base_revision":1,
+                "revision":2,
+                "operations":[]
+            }
+        }"#;
+        for origin in [false, true] {
+            for (path, body, expected) in [
+                ("/v1/sessions/s1/model", model_match.as_slice(), true),
+                ("/v1/sessions/s1/model", model_other.as_slice(), false),
+                ("/v1/sessions/s1/layout/apply", delta_match.as_slice(), true),
+                ("/v1/sessions/s1/layout/apply", delta_other.as_slice(), false),
+            ] {
+                let result = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    one_response_client(origin, Some("application/json"), body, path),
+                )
+                .await
+                .expect("identity probe exceeded timeout");
+                assert_eq!(result.is_ok(), expected, "origin={origin}, path={path}");
             }
         }
     }
@@ -4919,6 +5455,44 @@ mod tests {
         ] {
             assert!(parse_session_roster(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn session_roster_moves_owned_sessions_without_copying_ids() {
+        let session = SessionInfo {
+            id: "roster-session-id-retained".into(),
+            ..Default::default()
+        };
+        let response = serde_json::json!({"sessions": [session]});
+        let source_ptr = response["sessions"][0]["id"]
+            .as_str()
+            .expect("fixture id is a string")
+            .as_ptr();
+        let parsed = parse_session_roster(response).unwrap();
+        assert_eq!(parsed[0].id.as_ptr(), source_ptr);
+    }
+
+    #[test]
+    fn take_required_array_moves_the_field_and_preserves_shape_errors() {
+        let mut response = serde_json::json!({"items": [{"name": "retained-name"}]});
+        let source_ptr = response["items"][0]["name"]
+            .as_str()
+            .expect("fixture name is a string")
+            .as_ptr();
+        let moved = take_required_array(&mut response, "items").unwrap();
+        assert_eq!(moved[0]["name"].as_str().unwrap().as_ptr(), source_ptr);
+        assert!(response["items"].is_null());
+
+        let mut missing = serde_json::json!({});
+        assert!(take_required_array(&mut missing, "items")
+            .unwrap_err()
+            .to_string()
+            .contains("missing required `items` field"));
+        let mut wrong_shape = serde_json::json!({"items": {}});
+        assert!(take_required_array(&mut wrong_shape, "items")
+            .unwrap_err()
+            .to_string()
+            .contains("was not an array"));
     }
 
     #[test]
@@ -5097,6 +5671,54 @@ mod tests {
         assert_eq!(reply["authorization"], "Bearer route-token");
         assert_eq!(reply["worktree"], "/registered/remote");
         server.abort();
+    }
+
+    /// A redirect whose declared body exceeds the response cap is still
+    /// reported as a refused redirect on the HTTP-origin transport, as it is
+    /// on the unix/TCP transport, not as an oversized response.
+    #[tokio::test]
+    async fn http_origin_reports_oversized_redirect_as_redirect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut chunk = [0; 1024];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "client closed before request headers");
+                request.extend_from_slice(&chunk[..n]);
+            }
+            let body = "x".repeat(4096);
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://build-host-1/elsewhere\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            // best-effort: the redirect client may drop the body right after
+            // reading the headers, closing the socket mid-write.
+            let _ = stream.write_all(response.as_bytes()).await;
+        });
+        let client = ControlClient::new(ControlAddr::HttpOrigin {
+            origin: format!("http://{addr}"),
+            token: "route-token".into(),
+        })
+        .with_limits(ControlLimits {
+            max_response_bytes: 64,
+            ..ControlLimits::default()
+        });
+        let error = client.health().await.expect_err("redirects are refused");
+        assert!(
+            error.downcast_ref::<ControlBoundError>().is_none(),
+            "an oversized redirect must not read as a size-limit failure: {error:#}"
+        );
+        let request = error
+            .downcast_ref::<ControlRequestError>()
+            .expect("a redirect is a refused control request");
+        assert_eq!(request.status(), 302);
+        assert_eq!(request.message(), "control endpoint redirect refused");
+        server.await.unwrap();
     }
 
     /// A redirect is an endpoint-contract error for both client transports.
@@ -5396,6 +6018,18 @@ mod tests {
         assert!(!registry_endpoint_fits(&"a".repeat(104), 103, false));
         assert!(!registry_endpoint_fits(&"\u{1F600}".repeat(40), 107, false));
         assert!(registry_endpoint_fits(&"a".repeat(4096), 107, true));
+    }
+
+    #[test]
+    fn registry_endpoint_trusted_rejects_terminal_control_paths() {
+        assert!(!registry_endpoint_trusted("/run/thegn/daemon\nforged.sock"));
+        assert!(!registry_endpoint_trusted(
+            "/run/thegn/daemon\u{1b}[2J.sock"
+        ));
+        assert!(!registry_endpoint_trusted("/run/thegn/daemon\u{202e}.sock"));
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let normal = temp.path().join("missing.sock");
+        assert!(registry_endpoint_trusted(normal.to_str().unwrap()));
     }
 
     #[test]

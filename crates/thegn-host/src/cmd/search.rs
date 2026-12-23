@@ -7,11 +7,13 @@
 //! (`crate::search_apply::apply`) the overlay uses. `--structural` routes
 //! through the ast-grep seam (rewrites still land via the guarded path).
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 use thegn_core::outln;
 use thegn_core::search_replace::{
-    Edit, SearchMode, SearchSpec, SpanEdit, StructuralSpec, WalkFilter, render_after_line,
+    Edit, FileApplyResult, SearchMode, SearchSpec, SpanEdit, StructuralMatch, StructuralSpec,
+    WalkFilter, render_after_line,
 };
+use thegn_core::terminal_text::display_text;
 
 use crate::search_apply::{self, FileEdits};
 
@@ -142,7 +144,7 @@ fn run_textual(
     print_skipped_errors(skipped_errors);
     for f in &report.files {
         if let Some(err) = &f.error {
-            outln!("  ! {}: {err}", f.path);
+            outln!("  ! {}: {}", display_text(&f.path), display_text(err));
         }
     }
     Ok(())
@@ -206,7 +208,8 @@ fn run_structural_results(
             }
         } else {
             for m in &matches {
-                outln!("{}:{}: {}", m.path, m.line, m.text.replace('\n', "⏎"));
+                let text = m.text.replace('\n', "⏎");
+                outln!("{}:{}: {}", display_text(&m.path), m.line, display_text(&text));
             }
             outln!(
                 "{} match(es){}",
@@ -234,28 +237,17 @@ fn run_structural_results(
         refuse_truncated_apply(truncated, max)?;
     }
 
-    // Replace: fold ast-grep's computed replacements into SpanEdits via the file
-    // content (snapshot for drift), grouped by file.
-    let mut by_file: std::collections::BTreeMap<String, Vec<SpanEdit>> =
-        std::collections::BTreeMap::new();
-    for m in &matches {
-        let abs = root.join(&m.path);
-        let content = std::fs::read_to_string(&abs)
-            .with_context(|| format!("re-reading {} for structural rewrite", m.path))?;
-        if let Some(se) = SpanEdit::from_structural(&content, m) {
-            by_file.entry(m.path.clone()).or_default().push(se);
-        }
-    }
-
     if !args.apply {
         for m in &matches {
             if let Some(rep) = &m.replacement {
+                let text = m.text.replace('\n', "⏎");
+                let replacement = rep.replace('\n', "⏎");
                 outln!(
                     "{}:{}: {} → {}",
-                    m.path,
+                    display_text(&m.path),
                     m.line,
-                    m.text.replace('\n', "⏎"),
-                    rep.replace('\n', "⏎")
+                    display_text(&text),
+                    display_text(&replacement)
                 );
             }
         }
@@ -270,18 +262,65 @@ fn run_structural_results(
         return Ok(());
     }
 
+    let report = apply_structural_matches(root, &matches);
+    outln!("{}", report.summary_line());
+    for f in &report.files {
+        if let Some(err) = &f.error {
+            outln!("  ! {}: {}", display_text(&f.path), display_text(err));
+        }
+    }
+    Ok(())
+}
+
+/// Fold ast-grep's computed replacements into [`SpanEdit`]s via the file content
+/// (snapshot for drift), grouped by file, and apply them through the guarded
+/// path. A file that cannot be re-read is reported per-file like any other
+/// apply failure; the other files still apply.
+fn apply_structural_matches(
+    root: &std::path::Path,
+    matches: &[StructuralMatch],
+) -> thegn_core::search_replace::ApplyReport {
+    let mut matches_by_file: std::collections::BTreeMap<&str, Vec<&StructuralMatch>> =
+        std::collections::BTreeMap::new();
+    for m in matches {
+        matches_by_file.entry(m.path.as_str()).or_default().push(m);
+    }
+    let mut by_file: std::collections::BTreeMap<String, Vec<SpanEdit>> =
+        std::collections::BTreeMap::new();
+    let mut read_failures: Vec<FileApplyResult> = Vec::new();
+    for (path, file_matches) in matches_by_file {
+        let abs = root.join(path);
+        let content = match std::fs::read_to_string(&abs) {
+            Ok(content) => content,
+            Err(error) => {
+                read_failures.push(FileApplyResult {
+                    path: path.to_string(),
+                    applied: 0,
+                    skipped_drift: 0,
+                    skipped_invalid: 0,
+                    error: Some(format!("re-reading {path} for structural rewrite: {error}")),
+                });
+                continue;
+            }
+        };
+        let edits: Vec<SpanEdit> = file_matches
+            .into_iter()
+            .filter_map(|m| SpanEdit::from_structural(&content, m))
+            .collect();
+        if !edits.is_empty() {
+            by_file.insert(path.to_string(), edits);
+        }
+    }
+
     let files: Vec<(String, FileEdits)> = by_file
         .into_iter()
         .map(|(p, e)| (p, FileEdits::Span(e)))
         .collect();
-    let report = search_apply::apply(root, files);
-    outln!("{}", report.summary_line());
-    for f in &report.files {
-        if let Some(err) = &f.error {
-            outln!("  ! {}: {err}", f.path);
-        }
+    let mut report = search_apply::apply(root, files);
+    for failure in read_failures {
+        report.push(failure);
     }
-    Ok(())
+    report
 }
 
 // ── Truncation ──────────────────────────────────────────────────────────────
@@ -339,6 +378,33 @@ fn refuse_truncated_apply(truncated: bool, max: usize) -> anyhow::Result<()> {
 
 // ── Printing ────────────────────────────────────────────────────────────────
 
+/// One human-readable textual match row, with untrusted path/line made inert.
+fn query_match_line(m: &thegn_core::search_replace::Match) -> String {
+    format!(
+        "{}:{}: {}",
+        display_text(&m.path),
+        m.line,
+        display_text(m.line_text.trim_end()),
+    )
+}
+
+/// One human-readable textual replace preview, with untrusted text made inert.
+fn plan_match_preview(
+    m: &thegn_core::search_replace::Match,
+    tpl: &str,
+    mode: SearchMode,
+) -> String {
+    let before = m.line_text.trim_end();
+    let after = render_after_line(m, tpl, mode);
+    format!(
+        "{}:{}\n  - {}\n  + {}",
+        display_text(&m.path),
+        m.line,
+        display_text(before),
+        display_text(after.trim_end()),
+    )
+}
+
 fn print_query(
     matches: &[thegn_core::search_replace::Match],
     truncated: bool,
@@ -370,7 +436,7 @@ fn print_query(
         return Ok(());
     }
     for m in matches {
-        outln!("{}:{}: {}", m.path, m.line, m.line_text.trim_end());
+        outln!("{}", query_match_line(m));
     }
     outln!(
         "{} match(es){}{}",
@@ -406,13 +472,7 @@ fn print_plan_textual(
     let mut files = std::collections::BTreeSet::new();
     for m in matches {
         files.insert(m.path.clone());
-        outln!(
-            "{}:{}\n  - {}\n  + {}",
-            m.path,
-            m.line,
-            m.line_text.trim_end(),
-            render_after_line(m, tpl, mode).trim_end()
-        );
+        outln!("{}", plan_match_preview(m, tpl, mode));
     }
     outln!(
         "plan: {} replacement(s) across {} file(s){} — dry run, pass --apply to write",
@@ -460,6 +520,29 @@ mod tests {
         assert_eq!(cap_matches(vec![1, 2, 3], 2), (vec![1, 2], true));
         assert_eq!(cap_matches(vec![1, 2], 2), (vec![1, 2], false));
         assert_eq!(cap_matches(vec![1, 2, 3], 0), (vec![1, 2, 3], false));
+    }
+
+    #[test]
+    fn human_match_output_neutralizes_terminal_controls() {
+        let m = thegn_core::search_replace::Match {
+            path: "src/\u{1b}]52;c;cHduZWQ=\u{7}.rs".into(),
+            line: 1,
+            byte_start: 0,
+            byte_end: 3,
+            line_text: "foo\u{1b}[31m\u{202e}".into(),
+            content_hash: 0,
+            captures: vec![],
+        };
+        let line = query_match_line(&m);
+        assert!(!line.contains('\u{1b}'), "{line:?}");
+        assert!(!line.contains('\u{7}'), "{line:?}");
+        assert!(!line.contains('\u{202e}'), "{line:?}");
+        assert!(line.contains("foo"), "{line:?}");
+
+        let preview = plan_match_preview(&m, "bar", SearchMode::Literal);
+        assert!(!preview.contains('\u{1b}'), "{preview:?}");
+        assert!(!preview.contains('\u{7}'), "{preview:?}");
+        assert!(!preview.contains('\u{202e}'), "{preview:?}");
     }
 
     #[test]
@@ -514,6 +597,81 @@ mod tests {
             "{error:#}"
         );
         assert_eq!(std::fs::read_to_string(file).unwrap(), "foo\n");
+    }
+
+    #[test]
+    fn structural_dry_run_does_not_read_matched_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.rs");
+        std::fs::write(&file, "foo\n").unwrap();
+        let mut command = args("foo", "qux", false, 0);
+        command.structural = true;
+        let matches = vec![
+            StructuralMatch {
+                path: "a.rs".into(),
+                line: 1,
+                byte_start: 0,
+                byte_end: 3,
+                text: "foo".into(),
+                replacement: Some("qux".into()),
+            },
+            StructuralMatch {
+                path: "missing.rs".into(),
+                line: 1,
+                byte_start: 0,
+                byte_end: 3,
+                text: "foo".into(),
+                replacement: Some("qux".into()),
+            },
+        ];
+        run_structural_results(dir.path(), &command, 0, matches).unwrap();
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "foo\n");
+    }
+
+    #[test]
+    fn structural_apply_reports_a_read_failure_and_applies_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.rs");
+        std::fs::write(&file, "foo\nbar\n").unwrap();
+        let matches = vec![
+            StructuralMatch {
+                path: "a.rs".into(),
+                line: 1,
+                byte_start: 0,
+                byte_end: 3,
+                text: "foo".into(),
+                replacement: Some("qux".into()),
+            },
+            StructuralMatch {
+                path: "missing.rs".into(),
+                line: 1,
+                byte_start: 0,
+                byte_end: 3,
+                text: "foo".into(),
+                replacement: Some("qux".into()),
+            },
+        ];
+        let report = apply_structural_matches(dir.path(), &matches);
+        assert_eq!(report.files_failed(), 1);
+        assert_eq!(report.total_applied(), 1);
+        let applied = report
+            .files
+            .iter()
+            .find(|f| f.path == "a.rs")
+            .expect("a.rs result");
+        assert_eq!(applied.applied, 1);
+        assert!(applied.error.is_none());
+        let failed = report
+            .files
+            .iter()
+            .find(|f| f.path == "missing.rs")
+            .expect("missing.rs result");
+        assert_eq!(failed.applied, 0);
+        let error = failed.error.as_deref().expect("missing.rs read error");
+        let prefix = "re-reading missing.rs for structural rewrite: ";
+        assert!(error.starts_with(prefix), "{error}");
+        assert!(error.len() > prefix.len(), "{error}");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "qux\nbar\n");
     }
 
     #[test]

@@ -625,6 +625,26 @@ mod tests {
     }
 
     #[test]
+    fn live_compute_meters_keeps_healthy_meters_beside_an_undecodable_one() {
+        let db = db();
+        db.start_compute_meter(&meter("host-a", 1.0, "")).unwrap();
+        db.start_compute_meter(&meter("host-b", 1.0, "")).unwrap();
+        db.conn()
+            .execute(
+                "UPDATE compute_meters SET started_at_ms = 'not-a-timestamp' \
+                 WHERE resource = 'host-b'",
+                [],
+            )
+            .unwrap();
+        let live = db.live_compute_meters().unwrap();
+        assert_eq!(live.len(), 1, "one bad row must not hide healthy meters");
+        assert_eq!(live[0].resource, "host-a");
+        assert_eq!(db.accrue_compute_meter("host-a", 3_600_000).unwrap(), 1.0);
+        let spent = db.compute_budget("global").unwrap().unwrap().spent_cost;
+        assert!((spent - 1.0).abs() < 1e-9, "{spent}");
+    }
+
+    #[test]
     fn meter_watermark_is_idempotent_and_catches_up() {
         let db = db();
         db.start_compute_meter(&meter("host-a", 1.0, "")).unwrap();

@@ -571,7 +571,7 @@ fn run_lead_state_isolation_guest(fixture: Fixture, backend: &str, probe_dir: Pa
         (dev_scrollback, "dev-scrollback-sentinel"),
     ];
     for (sentinel, content) in &sentinels {
-        if !sentinel.extension().is_some_and(|ext| ext == "db") {
+        if sentinel.extension().is_none_or(|ext| ext != "db") {
             std::fs::create_dir_all(sentinel.parent().expect("sentinel parent"))
                 .expect("create sentinel parent");
             std::fs::write(sentinel, format!("{content}\n")).expect("seed state sentinel");

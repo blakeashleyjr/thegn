@@ -350,6 +350,27 @@ pub fn move_entry_at(
     from: usize,
     up: bool,
 ) -> Result<(Vec<TodoEntry>, usize), TodoError> {
+    let to = move_target(entries, from, up)?;
+    let mut out = entries.to_vec();
+    out.swap(from, to);
+    Ok((out, to))
+}
+
+/// [`move_entry_at`] in place: for an owner of the todo (the editor panel on
+/// the UI loop) that would otherwise clone every entry to swap two. Returns the
+/// entry's new index; on error `entries` is left untouched.
+pub fn move_entry_in_place(
+    entries: &mut [TodoEntry],
+    from: usize,
+    up: bool,
+) -> Result<usize, TodoError> {
+    let to = move_target(entries, from, up)?;
+    entries.swap(from, to);
+    Ok(to)
+}
+
+/// The index the commit entry at `from` swaps with (see [`move_entry`]).
+fn move_target(entries: &[TodoEntry], from: usize, up: bool) -> Result<usize, TodoError> {
     if !entries.get(from).is_some_and(|e| e.action.is_commit()) {
         return Err(TodoError::CannotMove("not a commit entry"));
     }
@@ -376,9 +397,7 @@ pub fn move_entry_at(
             ));
         }
     }
-    let mut out = entries.to_vec();
-    out.swap(from, to);
-    Ok((out, to))
+    Ok(to)
 }
 
 /// Place a fixup commit directly after its target with action `Fixup` — the
@@ -877,6 +896,40 @@ mod tests {
                 move_entry_at(&with_exec, at, true).unwrap_err(),
                 TodoError::CannotMove("not a commit entry")
             );
+        }
+    }
+
+    #[test]
+    fn move_entry_in_place_matches_move_entry_at_without_cloning() {
+        let todo = vec![
+            commit(TodoAction::Pick, "aaa1", "one"),
+            bare(TodoAction::Exec("make".into())),
+            commit(TodoAction::Pick, "bbb2", "two"),
+            bare(TodoAction::Label("onto".into())),
+            commit(TodoAction::Pick, "ccc3", "three"),
+        ];
+        for from in 0..=todo.len() {
+            for up in [true, false] {
+                let mut in_place = todo.clone();
+                let subjects: Vec<*const u8> =
+                    in_place.iter().map(|e| e.subject.as_ptr()).collect();
+                match (
+                    move_entry_at(&todo, from, up),
+                    move_entry_in_place(&mut in_place, from, up),
+                ) {
+                    (Ok((moved, at)), Ok(got)) => {
+                        assert_eq!(got, at, "from {from} up {up}");
+                        assert_eq!(in_place, moved, "from {from} up {up}");
+                        // The two entries swapped; their strings moved, not cloned.
+                        assert_eq!(in_place[at].subject.as_ptr(), subjects[from]);
+                    }
+                    (Err(want), Err(got)) => {
+                        assert_eq!(got, want, "from {from} up {up}");
+                        assert_eq!(in_place, todo, "error left the todo untouched");
+                    }
+                    (want, got) => panic!("from {from} up {up}: {want:?} vs {got:?}"),
+                }
+            }
         }
     }
 

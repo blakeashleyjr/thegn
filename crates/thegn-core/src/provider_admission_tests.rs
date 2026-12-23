@@ -315,6 +315,84 @@ fn endpoints_accept_well_formed_hosts_and_refuse_everything_else() {
 }
 
 #[test]
+fn plain_http_endpoints_are_refused_unless_loopback() {
+    // The endpoint receives the provider API token; a remote plain-HTTP base
+    // would send it in cleartext. Loopback mocks stay accepted.
+    const REASON: &str = "endpoint must use https (http is allowed only for loopback)";
+    for endpoint in [
+        "http://127.0.0.1:8080/v1",
+        "http://127.1.2.3/v1",
+        "http://[::1]:8080/v1",
+        "http://localhost/v1",
+        "http://LOCALHOST:1/v1",
+        "https://api.example.com/v1",
+        "https://10.0.0.1/v1",
+    ] {
+        assert!(
+            admit_vps(VpsInput {
+                api_base: endpoint,
+                ..vps_input()
+            })
+            .is_ok(),
+            "{endpoint:?}"
+        );
+    }
+    for endpoint in [
+        "http://api.example.com/v1",
+        "http://10.0.0.1/v1",
+        "http://203.0.113.5",
+        "http://[2001:db8::1]:8080/v1",
+        "http://[::ffff:127.0.0.1]/v1",
+        "http://localhost.example.com/v1",
+        "http://127.0.0.1.example.com/v1",
+    ] {
+        assert_eq!(
+            admit_vps(VpsInput {
+                api_base: endpoint,
+                ..vps_input()
+            })
+            .unwrap_err(),
+            ProviderAdmissionError::new("api_base", REASON),
+            "{endpoint:?}"
+        );
+        assert_eq!(
+            admit_fly(FlyInput {
+                graphql_url: endpoint,
+                ..fly_input()
+            })
+            .unwrap_err(),
+            ProviderAdmissionError::new("graphql_url", REASON),
+            "{endpoint:?}"
+        );
+    }
+
+    // Config validation (`thegn config check`) applies the same rule, including
+    // to the OpenAI Agents base that carries the OpenAI API key.
+    let mut cfg = crate::config::Config::default();
+    let mut env = crate::config::EnvConfig::default();
+    env.provider.provider = "hetzner".into();
+    env.provider.api_base = "http://api.example.com/v1".into();
+    cfg.env.insert("vps".into(), env);
+    let mut env = crate::config::EnvConfig::default();
+    env.provider.provider = "openai-agents".into();
+    env.provider.api_base = "http://api.example.com/v1".into();
+    cfg.env.insert("agents".into(), env);
+    let errors = validate_config(&cfg);
+    for prefix in ["env.vps.provider.api_base", "env.agents.provider.api_base"] {
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.starts_with(prefix) && error.contains("must use https")),
+            "{prefix}: {errors:?}"
+        );
+    }
+    assert!(
+        !errors.iter().any(|error| error.contains("api.example.com")),
+        "endpoint was echoed: {errors:?}"
+    );
+}
+
+#[test]
 fn fly_image_references_follow_the_oci_grammar() {
     let digest = format!("localhost:5000/a/b@sha256:{}", "a".repeat(64));
     for (image, prebaked) in [

@@ -19,7 +19,7 @@ pub(crate) fn seed(_cfg: &thegn_core::config::Config, notes_dir: &Path) -> Resul
         .join("skills")
         .join(SKILL_NAME)
         .join("SKILL.md");
-    if std::fs::read(&path).is_ok_and(|existing| existing == body.as_bytes()) {
+    if already_seeded(&path, body.as_bytes()) {
         return Ok(());
     }
     let rel = Path::new(".claude").join("skills").join(SKILL_NAME);
@@ -28,6 +28,36 @@ pub(crate) fn seed(_cfg: &thegn_core::config::Config, notes_dir: &Path) -> Resul
     dir.write_owner_only_atomic("SKILL.md", body.as_bytes())
         .with_context(|| format!("seed the Lead skill at {}", path.display()))?;
     Ok(())
+}
+
+/// Whether `path` already holds exactly `body` as a regular file.
+///
+/// The notes dir is writable by the sandboxed Lead, so `SKILL.md` may be a
+/// FIFO, a symlink or a huge file planted there. Open it without following a
+/// final symlink and without blocking on a FIFO, require a regular file of the
+/// expected length, and read at most one byte past it; anything else counts as
+/// not seeded and is atomically replaced.
+fn already_seeded(path: &Path, body: &[u8]) -> bool {
+    use std::io::Read as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let Ok(file) = options.open(path) else {
+        return false;
+    };
+    let expected = body.len() as u64;
+    if !file
+        .metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.len() == expected)
+    {
+        return false;
+    }
+    let mut existing = Vec::with_capacity(body.len());
+    file.take(expected + 1).read_to_end(&mut existing).is_ok() && existing == body
 }
 
 fn embedded_body() -> Result<&'static str> {
@@ -64,5 +94,46 @@ mod tests {
         std::fs::write(&path, b"stale").unwrap();
         seed(&cfg, dir.path()).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), first);
+    }
+
+    /// The sandboxed Lead can write its notes dir: a FIFO planted at
+    /// `SKILL.md` must not hang the host's next launch, and a symlink (even to
+    /// a file holding the exact body) is replaced by a private regular file.
+    #[cfg(unix)]
+    #[test]
+    fn seed_does_not_follow_or_block_on_a_planted_skill_file() {
+        let _state = crate::testenv::IsolatedState::with_env(&[]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = target(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+
+        let notes = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = seed(&thegn_core::config::Config::default(), &notes);
+            tx.send(result.map_err(|e| format!("{e:#}")))
+                .expect("the test is still waiting");
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("seed returns instead of blocking on a FIFO")
+            .unwrap();
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            embedded_body().unwrap().as_bytes()
+        );
+
+        let elsewhere = dir.path().join("elsewhere.md");
+        std::fs::write(&elsewhere, embedded_body().unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        seed(&thegn_core::config::Config::default(), dir.path()).unwrap();
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(
+            meta.file_type().is_file(),
+            "a symlinked SKILL.md is replaced, not trusted"
+        );
     }
 }

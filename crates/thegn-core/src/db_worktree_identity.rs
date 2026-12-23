@@ -406,7 +406,7 @@ impl Db {
         if instance_id.len() != INSTANCE_ID_BYTES {
             bail!("instance_id must contain exactly {INSTANCE_ID_BYTES} bytes");
         }
-        self.transaction(|db| {
+        self.transaction_immediate(|db| {
             let Some((path, repo_id, admin_id, generation, revision, state)) = db
                 .conn()
                 .query_row(
@@ -532,7 +532,7 @@ impl Db {
         if reason.trim().is_empty() || reason.len() > MAX_REASON_BYTES {
             bail!("quarantine requires a bounded non-empty reason");
         }
-        self.transaction(|db| {
+        self.transaction_immediate(|db| {
             let mut stamped = 0;
             for wt in contested {
                 stamped += db.conn().execute(
@@ -721,6 +721,89 @@ mod tests {
             db.verify_worktree_instance(&quarantined.instance_id, &expected)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn verify_worktree_instance_waits_for_a_writer_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.sqlite");
+        let db = Db::open_at(&path).unwrap();
+        let legacy = row(21, b"/repo/.worktrees/writer-wait");
+        db.put_worktree_instance(&legacy).unwrap();
+        let expected = ExpectedWorktreeRevision::new(&legacy.generation, 0).unwrap();
+
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let writer_path = path.clone();
+        let writer = std::thread::spawn(move || {
+            let writer_db = Db::open_at(&writer_path).unwrap();
+            writer_db
+                .transaction_immediate(|writer_db| {
+                    writer_db.put_worktree_instance(&row(22, b"/repo/.worktrees/other-writer"))?;
+                    locked_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        locked_rx.recv().unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            release_tx.send(()).unwrap();
+        });
+
+        assert!(
+            db.verify_worktree_instance(&legacy.instance_id, &expected)
+                .unwrap()
+        );
+        releaser.join().unwrap();
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn reconcile_legacy_tab_quarantine_waits_for_a_writer_lock() {
+        use crate::store::WorkspaceStore;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.sqlite");
+        let db = Db::open_at(&path).unwrap();
+        db.put_worktree("app/feat-a", "/r", "/wt/one", "feat/a", None, None)
+            .unwrap();
+        db.reconcile_legacy_tab_quarantine(&["/wt/one".to_string()], "ambiguous tab")
+            .unwrap();
+
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let writer_path = path.clone();
+        let writer = std::thread::spawn(move || {
+            let writer_db = Db::open_at(&writer_path).unwrap();
+            writer_db
+                .transaction_immediate(|writer_db| {
+                    writer_db.put_worktree_instance(&row(23, b"/repo/.worktrees/other-writer"))?;
+                    locked_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        locked_rx.recv().unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            release_tx.send(()).unwrap();
+        });
+
+        assert_eq!(
+            db.reconcile_legacy_tab_quarantine(&[], "ambiguous tab")
+                .unwrap(),
+            (0, 1)
+        );
+        releaser.join().unwrap();
+        writer.join().unwrap();
     }
 
     #[test]

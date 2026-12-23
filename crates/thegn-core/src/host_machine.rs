@@ -431,6 +431,16 @@ pub fn step(state: &HostState, ctx: &mut MachineCtx, ev: HostEvent) -> Transitio
         // ── image resolve + presence ───────────────────────────────────────
         (HostState::ImageResolving, HostEvent::ImageResolved(resolved)) => {
             ctx.resolved = Some(resolved);
+            if ctx.caps.is_none() {
+                // Without probed caps there is no arch to look up: that is a
+                // driver-ordering fault, not proof the image lacks a manifest,
+                // so it must stay retryable rather than wedge the host.
+                return fail(
+                    HostStep::ResolveImage,
+                    "image resolved before the host was probed (driver bug)",
+                    true,
+                );
+            }
             match ctx.wanted_digest() {
                 Some(digest) => Transition {
                     next: HostState::ImageResolving,
@@ -457,6 +467,16 @@ pub fn step(state: &HostState, ctx: &mut MachineCtx, ev: HostEvent) -> Transitio
             fail(HostStep::ResolveImage, error, true)
         }
         (HostState::ImageResolving, HostEvent::ImagePresent) => {
+            // Only a `CheckImage` for the resolved per-arch digest can answer
+            // "present"; a stale report before resolution must not checkpoint
+            // ImageReady without the digest ever being verified.
+            if ctx.wanted_digest().is_none() {
+                return fail(
+                    HostStep::Verify,
+                    "image present but no resolved digest (driver bug)",
+                    true,
+                );
+            }
             let mut t = enter_volumes(ctx);
             t.effects.insert(0, emit(HostStep::Verify, "image present"));
             t
@@ -818,6 +838,48 @@ mod tests {
         let t = step(&HostState::ImageResolving, &mut c, HostEvent::ImagePresent);
         assert_eq!(t.next, HostState::Ready);
         assert_eq!(checkpoints(&t), vec!["image_ready", "ready"]);
+    }
+
+    #[test]
+    fn image_present_before_resolution_never_checkpoints_image_ready() {
+        // Probed with no cached digest: the machine asked to RESOLVE, not to
+        // check. A stale `ImagePresent` must not skip digest verification.
+        let mut c = ctx(InstallConsent::Ask, Vec::new());
+        let t = step(
+            &HostState::Probing,
+            &mut c,
+            HostEvent::Probed(caps(true, true)),
+        );
+        assert_eq!(t.next, HostState::ImageResolving);
+        assert!(c.resolved.is_none());
+        let t = step(&t.next, &mut c, HostEvent::ImagePresent);
+        assert!(
+            !checkpoints(&t).contains(&"image_ready"),
+            "unverified image checkpointed: {:?}",
+            t.effects
+        );
+        let HostState::Failed(f) = t.next else {
+            panic!("expected Failed, got {:?}", t.next);
+        };
+        assert_eq!(f.step, HostStep::Verify);
+        assert!(f.retryable);
+    }
+
+    #[test]
+    fn image_resolved_without_probed_caps_is_a_retryable_driver_fault() {
+        // No caps means no arch to look up, not a missing manifest: it must
+        // not become a non-retryable failure that only a user reset clears.
+        let mut c = ctx(InstallConsent::Ask, vols());
+        let t = step(
+            &HostState::ImageResolving,
+            &mut c,
+            HostEvent::ImageResolved(resolved()),
+        );
+        let HostState::Failed(f) = t.next else {
+            panic!("expected Failed, got {:?}", t.next);
+        };
+        assert!(f.retryable, "{f:?}");
+        assert!(!f.error.contains("manifest"), "{}", f.error);
     }
 
     #[test]

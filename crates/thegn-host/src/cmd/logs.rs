@@ -56,8 +56,9 @@ pub fn run(cfg: &thegn_core::config::Config, action: Action) -> anyhow::Result<(
                 println!("{}", log_path.display());
                 return Ok(());
             }
-            if !log_path.exists()
-                && !(run.is_some() && log_path.with_file_name(DAEMON_LOG_FILE).exists())
+            let daemon_path = log_path.with_file_name(DAEMON_LOG_FILE);
+            if log_entry_missing(&log_path)
+                && (run.is_none() || log_entry_missing(&daemon_path))
             {
                 eprintln!(
                     "log file not found: {} (set THEGN_LOG to enable logging)",
@@ -84,7 +85,7 @@ pub fn run(cfg: &thegn_core::config::Config, action: Action) -> anyhow::Result<(
         }
         Action::Count { level, filter } => {
             let log_path = thegn_core::log_view::log_file_path(&cfg.log);
-            if !log_path.exists() {
+            if log_entry_missing(&log_path) {
                 println!("0");
                 return Ok(());
             }
@@ -175,14 +176,29 @@ fn read_entries(path: &std::path::Path) -> std::io::Result<Vec<LogLine>> {
     }
 }
 
+/// True only when the path's leaf entry is genuinely absent. A dangling leaf
+/// symlink (or an unreadable parent) is present-but-refused, not a missing log.
+fn log_entry_missing(path: &std::path::Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
 /// The pane daemon's own log file, a sibling of `thegn.log` (see
 /// `thegn_core::log_trace::Role::Daemon`).
 const DAEMON_LOG_FILE: &str = "thegn-daemon.log";
 
 /// Read a log file, replacing invalid UTF-8 instead of failing: a torn or
-/// partial write must not make every other line unreadable.
+/// partial write must not make every other line unreadable. Only a regular
+/// file is read: a symlink cannot redirect the log path at another file, and
+/// a device or FIFO cannot block or flood the reader.
 fn read_log_lossy(path: &std::path::Path) -> std::io::Result<String> {
-    let bytes = std::fs::read(path)?;
+    use std::io::Read as _;
+
+    let mut file = thegn_core::fsperm::open_regular_file_nofollow(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -253,7 +269,7 @@ fn parse_level(s: Option<&str>) -> anyhow::Result<Option<LogLevel>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DAEMON_LOG_FILE, count_entries, tail_entries, tail_output};
+    use super::{DAEMON_LOG_FILE, count_entries, read_entries, tail_entries, tail_output};
     use thegn_core::log_view::{LogLevel, LogLine};
 
     fn write_logs(host: &[u8], daemon: Option<&[u8]>) -> (tempfile::TempDir, std::path::PathBuf) {
@@ -293,6 +309,108 @@ mod tests {
         let out = tail_entries(&path, None, None, None, 50).unwrap().0;
         assert_eq!(out.len(), 3);
         assert!(out.iter().all(|l| l.target == "thegn::host"));
+    }
+
+    #[test]
+    fn log_reader_refuses_a_symlink_to_another_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere.log");
+        std::fs::write(
+            &target,
+            "2026-12-12T10:00:00  INFO  thegn::x  symlink target leaked\n",
+        )
+        .unwrap();
+        let link = dir.path().join("thegn.log");
+        match thegn_core::fsperm::create_symlink(&target, &link, false) {
+            Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                return;
+            }
+            Err(error) => panic!("create symlink: {error}"),
+        }
+
+        let error = read_entries(&link).expect_err("symlink must be refused");
+        assert!(!error.to_string().contains("leaked"), "{error}");
+        assert!(tail_entries(&link, None, None, None, 50).is_err());
+        assert!(count_entries(&link, None, None).is_err());
+    }
+
+    #[test]
+    fn dangling_symlink_is_unreadable_not_a_missing_log() {
+        std::thread::Builder::new()
+            .name("logs-dangling-symlink".into())
+            .stack_size(16 << 20)
+            .spawn(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let target = dir.path().join("missing-target.log");
+                let link = dir.path().join("thegn.log");
+                match thegn_core::fsperm::create_symlink(&target, &link, false) {
+                    Ok(()) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Unsupported
+                                | std::io::ErrorKind::PermissionDenied
+                        ) =>
+                    {
+                        return;
+                    }
+                    Err(error) => panic!("create symlink: {error}"),
+                }
+                let mut cfg = thegn_core::config::Config::default();
+                cfg.log.dir = dir.path().to_string_lossy().into_owned();
+
+                let tail = super::Action::Tail {
+                    lines: 50,
+                    level: None,
+                    filter: None,
+                    run: None,
+                    json: false,
+                    path: false,
+                };
+                let tail_error = super::run(&cfg, tail)
+                    .expect_err("dangling symlink leaf must be refused by tail");
+                assert!(!tail_error.to_string().is_empty());
+                let count_error = super::run(
+                    &cfg,
+                    super::Action::Count {
+                        level: None,
+                        filter: None,
+                    },
+                )
+                .expect_err("dangling symlink leaf must be refused by count");
+                assert!(!count_error.to_string().is_empty());
+
+                std::fs::remove_file(&link).unwrap();
+                super::run(
+                    &cfg,
+                    super::Action::Count {
+                        level: None,
+                        filter: None,
+                    },
+                )
+                .expect("absent log still counts zero");
+                super::run(
+                    &cfg,
+                    super::Action::Tail {
+                        lines: 50,
+                        level: None,
+                        filter: None,
+                        run: None,
+                        json: false,
+                        path: false,
+                    },
+                )
+                .expect("absent log still reports missing");
+            })
+            .expect("spawn logs fixture thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     }
 
     #[test]

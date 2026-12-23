@@ -143,6 +143,40 @@ pub fn resolve_identity(virtual_key: Option<&str>) -> Identity {
     })
 }
 
+/// Why a usage-snapshot push was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsagePushRefusal {
+    /// No host secret is installed, or the credential is missing or invalid.
+    Unauthenticated(&'static str),
+    /// A valid inference attribution key: authenticated, but not the host.
+    NotHost,
+}
+
+/// Authorizes a usage-snapshot push. Only the host-derived usage-push token
+/// is accepted; a signed attribution key, which every routed agent holds,
+/// is refused because the snapshot steers lane ordering for all callers.
+pub fn authorize_usage_push(credential: Option<&str>) -> Result<(), UsagePushRefusal> {
+    let Some(secret) = ATTRIBUTION_SECRET.get() else {
+        return Err(UsagePushRefusal::Unauthenticated(
+            "proxy attribution secret is unavailable",
+        ));
+    };
+    let Some(credential) = credential else {
+        return Err(UsagePushRefusal::Unauthenticated(
+            "missing usage push token",
+        ));
+    };
+    if attribution::verify_usage_push_token(secret, credential) {
+        Ok(())
+    } else if attribution::verify(credential, secret, crate::shared::now_ms()).is_ok() {
+        Err(UsagePushRefusal::NotHost)
+    } else {
+        Err(UsagePushRefusal::Unauthenticated(
+            "invalid usage push token",
+        ))
+    }
+}
+
 fn rejected_identity(reason: &str) -> Identity {
     Identity {
         rejected: Some(reason.to_string()),
@@ -159,6 +193,10 @@ pub enum BudgetVerdict {
     Refuse(String),
     /// Over the cap — proceed but prefer a cheaper tier where possible.
     Downgrade,
+    /// The budget state could not be read, so neither the kill-switch nor a cap
+    /// can be ruled out. The request is refused (fail closed) as a service
+    /// error rather than a budget breach; carries a client-facing reason.
+    Unavailable(String),
 }
 
 /// Reads the current (window-aware) spend for a scope at `now_ms`.
@@ -173,31 +211,42 @@ pub enum BudgetVerdict {
 ///   the next window. `add_model_proxy_spend` re-anchors on the same `>=`.
 ///
 /// `window_len_ms == 0` means "cumulative": the window never lapses.
+///
+/// `Ok(None)` is strictly "no state row". A poisoned DB lock or a failed read
+/// is `Err`: the row may exist with `killed = 1` or spend over a cap, so the
+/// caller must not treat it as an absent row.
 fn current_spend(
     db: &SharedDb,
     scope: &str,
     window_len_ms: i64,
     now_ms: i64,
-) -> Option<(i64, f64, bool)> {
+) -> Result<Option<(i64, f64, bool)>, String> {
     let row = db
         .lock()
-        .ok()?
+        .map_err(|e| format!("db lock poisoned: {e}"))?
         .model_proxy_budget_state(scope)
-        .ok()
-        .flatten()?;
+        .map_err(|e| format!("budget state read failed: {e:#}"))?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
     let lapsed = window_lapsed(window_len_ms, row.window_start_ms, now_ms);
     let (tokens, cost) = if lapsed {
         (0, 0.0)
     } else {
         (row.spent_tokens, row.spent_cost)
     };
-    Some((tokens, cost, row.killed))
+    Ok(Some((tokens, cost, row.killed)))
 }
 
 /// Checks the kill-switch and configured caps along the identity's rollup chain
 /// (scope → workspace → zone → global). A member request is refused by any
 /// enclosing cap even when under its own. The kill-switch always refuses; caps
 /// refuse or downgrade per `settings.on_breach`.
+///
+/// Fails closed: when a scope's state cannot be read the verdict is
+/// [`BudgetVerdict::Unavailable`] whatever `on_breach` says, because the
+/// kill-switch is honored under every policy (and with enforcement off) and an
+/// unreadable row cannot be shown to be un-killed.
 pub fn check_budget(
     db: &SharedDb,
     settings: &BudgetSettings,
@@ -209,10 +258,25 @@ pub fn check_budget(
     }
     let mut downgrade = false;
     for scope in identity.budget_scopes() {
-        let Some((spent_tokens, spent_cost, killed)) =
-            current_spend(db, scope, settings.window_len_ms, now_ms)
-        else {
-            continue;
+        let (spent_tokens, spent_cost, killed) = match current_spend(
+            db,
+            scope,
+            settings.window_len_ms,
+            now_ms,
+        ) {
+            Ok(Some(state)) => state,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(
+                    target: "thegn::proxy",
+                    scope = %scope,
+                    error = %error,
+                    "budget state unreadable: request refused (kill-switch and caps cannot be checked)"
+                );
+                return BudgetVerdict::Unavailable(format!(
+                    "budget state unavailable for scope '{scope}'"
+                ));
+            }
         };
         // The manual kill-switch is honored even when enforcement is off.
         if killed {
@@ -605,5 +669,94 @@ mod tests {
         ));
         // Past the window: old spend no longer counts.
         assert_eq!(check_budget(&db, &s, &id, 1000), BudgetVerdict::Allow);
+    }
+
+    /// Poisons the shared DB mutex the way a panicking holder would.
+    fn poison(db: &SharedDb) {
+        let held = db.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = held.lock().unwrap();
+            panic!("poison the budget db lock");
+        });
+        assert!(holder.join().is_err());
+        assert!(db.is_poisoned());
+    }
+
+    // THE-3887: a poisoned lock used to read as "no state row", admitting a
+    // request past an active kill-switch.
+    #[test]
+    fn poisoned_db_lock_fails_closed_instead_of_bypassing_kill_switch() {
+        let db = db();
+        db.lock()
+            .unwrap()
+            .set_model_proxy_kill_switch("global", true)
+            .unwrap();
+        poison(&db);
+        // Enforcement off: only the kill-switch is in play, and it must hold.
+        assert!(matches!(
+            check_budget(&db, &BudgetSettings::default(), &Identity::global(), 0),
+            BudgetVerdict::Unavailable(_)
+        ));
+    }
+
+    // THE-3887: the same for a `refuse` cap, and for the softer policies — the
+    // kill-switch is honored under all of them, so none may fail open.
+    #[test]
+    fn poisoned_db_lock_fails_closed_under_every_breach_policy() {
+        let db = db();
+        let id = Identity {
+            scope: "agent:x".into(),
+            ..Default::default()
+        };
+        record_spend(&db, &BudgetSettings::default(), &id, 0, 2.0, 0);
+        poison(&db);
+        for policy in [
+            BudgetBreach::Refuse,
+            BudgetBreach::Downgrade,
+            BudgetBreach::Warn,
+        ] {
+            let s = settings(policy, &[("agent:x", None, Some(1.0))]);
+            assert!(
+                matches!(check_budget(&db, &s, &id, 0), BudgetVerdict::Unavailable(_)),
+                "{policy:?} must fail closed on an unreadable budget state"
+            );
+        }
+    }
+
+    // THE-3887: a SQLite read error (here: the table is gone) used to read as
+    // "no state row" too.
+    #[test]
+    fn budget_state_read_error_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("proxy.db");
+        let db: SharedDb = Arc::new(Mutex::new(Db::open_at(&path).unwrap()));
+        db.lock()
+            .unwrap()
+            .set_model_proxy_kill_switch("global", true)
+            .unwrap();
+        assert!(matches!(
+            check_budget(&db, &BudgetSettings::default(), &Identity::global(), 0),
+            BudgetVerdict::Refuse(_)
+        ));
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE model_proxy_budget_state")
+            .unwrap();
+        let verdict = check_budget(&db, &BudgetSettings::default(), &Identity::global(), 0);
+        assert_eq!(
+            verdict,
+            BudgetVerdict::Unavailable("budget state unavailable for scope 'global'".into())
+        );
+    }
+
+    // A scope with no row is still "nothing to enforce", not a read failure.
+    #[test]
+    fn missing_state_row_still_allows() {
+        let db = db();
+        let s = settings(BudgetBreach::Refuse, &[("global", None, Some(1.0))]);
+        assert_eq!(
+            check_budget(&db, &s, &Identity::global(), 0),
+            BudgetVerdict::Allow
+        );
     }
 }

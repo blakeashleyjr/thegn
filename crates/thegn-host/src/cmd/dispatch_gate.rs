@@ -36,6 +36,17 @@ pub(super) fn trusted_gate_for(
     row: &thegn_core::issue::AgentDispatch,
     latest: Option<&StoredGateAttestation>,
 ) -> TrustedGate {
+    trusted_gate_with(row, latest, &observe_attestation_context)
+}
+
+fn trusted_gate_with(
+    row: &thegn_core::issue::AgentDispatch,
+    latest: Option<&StoredGateAttestation>,
+    observe: &dyn Fn(
+        &thegn_core::issue::AgentDispatch,
+        &GateAttestation,
+    ) -> std::result::Result<AttestationContext, String>,
+) -> TrustedGate {
     let Some(latest) = latest else {
         return evaluate_latest(None, Err("no attestation"));
     };
@@ -45,7 +56,16 @@ pub(super) fn trusted_gate_for(
             refusal: AttestationRefusal::UntrustedRunner,
         };
     };
-    let context = observe_attestation_context(row, &attestation);
+    // A gate that did not pass is refused on its outcome alone, so the Git
+    // subprocesses that observe the worktree would be thrown away. The
+    // periodic reaper asks this for every running row.
+    if latest.outcome != GateOutcome::Passed {
+        return evaluate_latest(
+            Some((latest.id, &attestation, latest.outcome, &latest.reason)),
+            Err("worktree not observed for a gate that did not pass"),
+        );
+    }
+    let context = observe(row, &attestation);
     evaluate_latest(
         Some((latest.id, &attestation, latest.outcome, &latest.reason)),
         context.as_ref().map_err(String::as_str),
@@ -84,6 +104,15 @@ pub(crate) fn pipeline_merge_admission(
             row,
             "unrecognized".to_string(),
             "has an unrecognized status".to_string(),
+            false,
+        ),
+        GatingRow::NoFinishedRow(row) => (
+            row,
+            "no_finished_row".to_string(),
+            format!(
+                "is {} and no pipeline row for this worktree finished",
+                row.status.as_str()
+            ),
             false,
         ),
         GatingRow::Finished(row) => {
@@ -178,6 +207,13 @@ pub(crate) fn trusted_land_gate_id(
                 row.id
             ));
         }
+        GatingRow::NoFinishedRow(row) => {
+            return Err(format!(
+                "pipeline gate row {} binding is {} and no pipeline row for worktree {worktree} finished",
+                row.id,
+                row.status.as_str()
+            ));
+        }
         GatingRow::Finished(row) => row,
     };
     let latest = db
@@ -259,12 +295,23 @@ fn observe_attestation_context(
         .map_err(|error| format!("cannot canonicalize repository common directory: {error}"))?
         .display()
         .to_string();
-    let dirty = git_text(&worktree, &["status", "--porcelain"])
-        .map_err(|error| format!("worktree status could not be observed: {error}"))?;
-    let has_gitlinks = has_gitlinks(&worktree)
-        .map_err(|error| format!("worktree gitlinks could not be observed: {error}"))?;
     let log_present = std::fs::metadata(&attestation.log_path)
         .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0);
+    // The status walk and the full index listing are the costly reads here.
+    // Evidence with no log, or bound to another commit or tree, is refused
+    // for that before cleanliness is consulted, so skip both and report the
+    // unscanned tree as dirty (fail closed).
+    let bound_to_head =
+        log_present && attestation.commit_oid == head_oid && attestation.tree_oid == head_tree_oid;
+    let tree_dirty = if bound_to_head {
+        let dirty = git_text(&worktree, &["status", "--porcelain"])
+            .map_err(|error| format!("worktree status could not be observed: {error}"))?;
+        let has_gitlinks = has_gitlinks(&worktree)
+            .map_err(|error| format!("worktree gitlinks could not be observed: {error}"))?;
+        !dirty.is_empty() || has_gitlinks
+    } else {
+        true
+    };
     Ok(AttestationContext {
         dispatch_row: row.id,
         repo,
@@ -272,7 +319,7 @@ fn observe_attestation_context(
         branch_ref,
         head_oid,
         head_tree_oid,
-        tree_dirty: !dirty.is_empty() || has_gitlinks,
+        tree_dirty,
         log_present,
     })
 }
@@ -299,10 +346,29 @@ fn git_text(
 }
 
 fn has_gitlinks(worktree: &Path) -> std::result::Result<bool, thegn_core::git_run::GitTextError> {
-    let entries = git_text(worktree, &["ls-files", "--stage", "-z", "--"])?;
+    // Raw NUL-separated stage records: `-z` keeps path bytes untouched so a
+    // tracked file name that is not UTF-8 cannot fail the gate, and no path
+    // can forge an entry boundary. Scanning bytes also avoids octal quoting
+    // expanding high-byte names past the read cap.
+    let entries = util::git_out_raw(
+        worktree,
+        &[
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "submodule.recurse=false",
+            "ls-files",
+            "--stage",
+            "-z",
+            "--",
+        ],
+    )
+    .map_err(thegn_core::git_run::GitTextError::Failed)?;
     Ok(entries
-        .split('\0')
-        .any(|entry| entry.starts_with("160000 ")))
+        .split(|byte| *byte == 0)
+        .any(|entry| entry.starts_with(b"160000 ")))
 }
 
 fn observed_text(
@@ -658,7 +724,8 @@ fn valid_oid(value: &str) -> bool {
 mod tests {
     use super::{
         branch_ref_refusal, classify_branch_ref, gate_row, observed_branch_ref,
-        pipeline_merge_admission, trusted_gate_for, trusted_land_gate, trusted_land_gate_id,
+        pipeline_merge_admission, trusted_gate_for, trusted_gate_with, trusted_land_gate,
+        trusted_land_gate_id,
     };
     use crate::integrate::{GateErrorClass, GatePhase, GateVerdict};
     use std::path::{Path, PathBuf};
@@ -691,6 +758,30 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fixture feeds git command input to build a large index"
+    )]
+    fn git_with_stdin(dir: &Path, args: &[&str], input: &[u8]) {
+        use std::io::Write as _;
+        let mut child = util::git_cmd(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     fn repo() -> (tempfile::TempDir, PathBuf) {
@@ -894,6 +985,84 @@ mod tests {
         assert_eq!(runner_error.outcome, GateOutcome::Error);
         assert!(runner_error.reason.contains("runner error: runner crashed"));
         assert_eq!(db.gate_attestations_for(id, 10).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn gate_accepts_a_tracked_file_name_that_is_not_utf8() {
+        let Some(name) = crate::platform::test_non_utf8_file_name() else {
+            return;
+        };
+        let (_repo_dir, repo_path) = repo();
+        if let Err(error) = std::fs::write(repo_path.join(&name), "latin-1 name\n") {
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+            ) {
+                return; // this filesystem rejects invalid UTF-8 names
+            }
+            panic!("writing non-UTF-8 fixture failed: {error}");
+        }
+        git(&repo_path, &["add", "-A"]);
+        git(
+            &repo_path,
+            &["-c", "commit.gpgsign=false", "commit", "-m", "latin-1 name"],
+        );
+        assert!(!super::has_gitlinks(&repo_path).unwrap());
+        let (db, id, cfg, _log_dir, logs) = setup(&repo_path);
+        let stored = gate_row(
+            &db,
+            &cfg,
+            id,
+            &logs,
+            &|_, _, _| Ok(GateVerdict::Passed),
+            &|| 100,
+        )
+        .unwrap();
+        assert_eq!(stored.outcome, GateOutcome::Passed);
+    }
+
+    #[test]
+    fn gitlink_scan_handles_an_index_larger_than_the_quoted_read_cap() {
+        let (_repo_dir, repo_path) = repo();
+        let head = git(&repo_path, &["rev-parse", "HEAD"]);
+        // Four 200-byte components of two-byte UTF-8 characters: raw stage
+        // records stay under the 64 MiB read cap, while quoted output expands
+        // every high byte to four ASCII characters and overflows it.
+        let component = "\u{e9}".repeat(100);
+        let mut prefix = String::new();
+        for _ in 0..4 {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(&component);
+        }
+        let mut index_info = String::new();
+        for i in 0..24_000 {
+            index_info.push_str(&format!("100644 {head} 0\t{prefix}/{i}\n"));
+        }
+        git_with_stdin(
+            &repo_path,
+            &["update-index", "--add", "--index-info"],
+            index_info.as_bytes(),
+        );
+
+        assert!(!super::has_gitlinks(&repo_path).unwrap());
+    }
+
+    #[test]
+    fn gitlink_scan_still_finds_a_gitlink_entry() {
+        let (_repo_dir, repo_path) = repo();
+        let head = git(&repo_path, &["rev-parse", "HEAD"]);
+        git(
+            &repo_path,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head},modules/example"),
+            ],
+        );
+        assert!(super::has_gitlinks(&repo_path).unwrap());
     }
 
     #[test]
@@ -1123,6 +1292,109 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn trusted_gate_skips_worktree_observation_when_the_gate_did_not_pass() {
+        let (_repo_dir, repo_path) = repo();
+        let (db, id, cfg, _log_dir, logs) = setup(&repo_path);
+        gate_row(
+            &db,
+            &cfg,
+            id,
+            &logs,
+            &|_, _, _| {
+                Ok(GateVerdict::Failed {
+                    log: "failure output".to_string(),
+                })
+            },
+            &|| 100,
+        )
+        .unwrap();
+        let row = db.get_dispatch(id).unwrap().unwrap();
+        let latest = db.latest_gate_attestation(id).unwrap().unwrap();
+        let verdict = trusted_gate_with(&row, Some(&latest), &|_, _| {
+            panic!("a gate that did not pass must not spawn Git to observe the worktree")
+        });
+        assert!(
+            matches!(
+                verdict,
+                TrustedGate::NotPassed {
+                    outcome: GateOutcome::Failed,
+                    ..
+                }
+            ),
+            "{verdict:?}"
+        );
+        assert_eq!(verdict, trusted_gate_for(&row, Some(&latest)));
+    }
+
+    #[test]
+    fn trusted_gate_for_skips_the_cleanliness_scan_for_a_stale_commit() {
+        let (_repo_dir, repo_path) = repo();
+        let (db, id, cfg, _log_dir, logs) = setup(&repo_path);
+        gate_row(
+            &db,
+            &cfg,
+            id,
+            &logs,
+            &|_, _, _| Ok(GateVerdict::Passed),
+            &|| 100,
+        )
+        .unwrap();
+        std::fs::write(repo_path.join("new.txt"), "new commit\n").unwrap();
+        git(&repo_path, &["add", "new.txt"]);
+        git(
+            &repo_path,
+            &["-c", "commit.gpgsign=false", "commit", "-m", "new tip"],
+        );
+        // A corrupt index fails `git status` and `git ls-files` but not the
+        // ref reads. Evidence for another commit is stale whatever the tree
+        // holds, so those two scans must not run (they used to, and their
+        // failure hid the stale verdict).
+        std::fs::write(repo_path.join(".git/index"), b"not an index").unwrap();
+        let row = db.get_dispatch(id).unwrap().unwrap();
+        let latest = db.latest_gate_attestation(id).unwrap().unwrap();
+        let verdict = trusted_gate_for(&row, Some(&latest));
+        assert!(
+            matches!(
+                verdict,
+                TrustedGate::Refused {
+                    refusal: AttestationRefusal::StaleCommit { .. },
+                    ..
+                }
+            ),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn trusted_gate_for_still_scans_cleanliness_when_bound_to_head() {
+        let (_repo_dir, repo_path) = repo();
+        let (db, id, cfg, _log_dir, logs) = setup(&repo_path);
+        gate_row(
+            &db,
+            &cfg,
+            id,
+            &logs,
+            &|_, _, _| Ok(GateVerdict::Passed),
+            &|| 100,
+        )
+        .unwrap();
+        std::fs::write(repo_path.join("file.txt"), "dirty\n").unwrap();
+        let row = db.get_dispatch(id).unwrap().unwrap();
+        let latest = db.latest_gate_attestation(id).unwrap().unwrap();
+        let verdict = trusted_gate_for(&row, Some(&latest));
+        assert!(
+            matches!(
+                verdict,
+                TrustedGate::Refused {
+                    refusal: AttestationRefusal::DirtyWorktree,
+                    ..
+                }
+            ),
+            "{verdict:?}"
+        );
     }
 
     #[test]
@@ -1543,6 +1815,86 @@ mod tests {
             note.text.contains(&format!("actor {actor}, thegn pid "))
                 && note.text.contains("reason hotfix")
                 && note.text.contains("prior gate verdict missing")
+                && note.text.contains(&candidate)
+        }));
+    }
+
+    #[test]
+    fn merge_admission_refuses_a_worktree_whose_pipeline_rows_all_failed() {
+        // Regression: failed history was skipped and an all-failed roster fell
+        // through to the no-pipeline answer, admitting the worktree ungated.
+        let (_repo_dir, repo_path) = repo();
+        let (db, id, _cfg, _log_dir, _logs) = pipeline_setup(&repo_path);
+        db.update_dispatch_status(id, AgentDispatchStatus::Failed)
+            .unwrap();
+        let candidate = git(&repo_path, &["rev-parse", "HEAD"]);
+        let worktree = repo_path.display().to_string();
+        let result = pipeline_merge_admission(&db, &worktree, &candidate, None);
+        assert!(matches!(
+            &result,
+            Err(error) if error.downcast_ref::<thegn_core::pipeline_merge_admission::PipelineMergeRefused>()
+                .is_some_and(|refusal| refusal.row == id
+                    && refusal.reason.contains("no pipeline row for this worktree finished")
+                    && !refusal.gate_hint)
+        ));
+        let land = trusted_land_gate(&db, &worktree, &candidate, &candidate, &repo_path);
+        assert!(
+            land.as_ref()
+                .is_err_and(|error| error.contains("no pipeline row for worktree")),
+            "{land:?}"
+        );
+    }
+
+    #[test]
+    fn merge_admission_refuses_a_worktree_with_only_a_failed_legacy_held_row() {
+        // Regression: a migrated v109 row with no artifact was excluded from
+        // the pipeline roster, so an all-failed legacy-held worktree admitted
+        // ungated with neither an attestation nor an admin audit note.
+        let (_repo_dir, repo_path) = repo();
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("state.db");
+        drop(Db::open_at(&db_path).unwrap());
+        let worktree = repo_path.display().to_string();
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE agent_dispatches DROP COLUMN dispatch_kind;
+                 PRAGMA user_version=109;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO agent_dispatches
+                   (issue_id,worktree_path,agent_name,dispatched_at_ms,status,stage,artifact_path)
+                 VALUES ('linear:THE-1103-legacy',?1,'fixture',1,'failed','review',NULL)",
+                rusqlite::params![worktree],
+            )
+            .unwrap();
+        }
+        let db = Db::open_at(&db_path).unwrap();
+        let rows = db
+            .pipeline_rows_for_worktree_paths(&[&worktree])
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let id = rows[0].id;
+        assert_eq!(rows[0].status, AgentDispatchStatus::Failed);
+        assert_eq!(
+            db.dispatch_kind(id).unwrap().as_deref(),
+            Some("legacy_held")
+        );
+        let candidate = git(&repo_path, &["rev-parse", "HEAD"]);
+        let result = pipeline_merge_admission(&db, &worktree, &candidate, None);
+        assert!(matches!(
+            &result,
+            Err(error) if error.downcast_ref::<thegn_core::pipeline_merge_admission::PipelineMergeRefused>()
+                .is_some_and(|refusal| refusal.row == id
+                    && refusal.reason.contains("no pipeline row for this worktree finished")
+                    && !refusal.gate_hint)
+        ));
+        pipeline_merge_admission(&db, &worktree, &candidate, Some("legacy override")).unwrap();
+        let notes = db.dispatch_notes(id, None, 0).unwrap();
+        assert!(notes.iter().any(|note| {
+            note.text.contains("reason legacy override")
+                && note.text.contains("prior gate verdict no_finished_row")
                 && note.text.contains(&candidate)
         }));
     }

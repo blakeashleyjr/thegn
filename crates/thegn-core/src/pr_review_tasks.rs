@@ -5,7 +5,8 @@
 //! this module performs no database, forge, process, terminal, or async work.
 
 use crate::agent_task::{
-    TaskKind, TaskVars, TemplateError, default_prompt, render_task_prompt, validate_template,
+    TaskKind, TaskVars, TemplateError, bound_text, default_prompt, input_max_bytes, render_prompt,
+    validate_template,
 };
 use crate::forge::model::{PrComment, PrReview, ReviewThread};
 use crate::issue::{AgentDispatchStatus, ReviewTaskRecord};
@@ -18,6 +19,15 @@ pub const MAX_REVIEW_TASK_PROMPT_CHARS: usize = 48 * 1024;
 pub const MAX_REVIEW_EVENT_FIELD_CHARS: usize = 8 * 1024;
 const MAX_IDENTITY_FIELD_CHARS: usize = 2 * 1024;
 const MAX_REVISION_COMMENTS: usize = 64;
+const REVIEW_PROMPT_OMISSION_MARKER: &str = "\n... task data omitted ...\n";
+const REVIEW_FRAME_MARKERS: [(&str, bool, &str); 6] = [
+    ("<remote-body>", true, "remote-body"),
+    ("</remote-body>", false, "remote-body"),
+    ("<review-comment data>", true, "review-comment data"),
+    ("</review-comment data>", false, "review-comment data"),
+    ("<submitted-review data>", true, "submitted-review data"),
+    ("</submitted-review data>", false, "submitted-review data"),
+];
 const THREAD_SOURCE_KIND: &str = "review_thread";
 const RESOLVED_REVISION_PREFIX: &str = "resolved-at:";
 /// Every [`thread_source_key`] starts with this; the decision key does not.
@@ -405,18 +415,23 @@ fn build_upsert(
     derived: TaskDerivation<'_>,
 ) -> Result<ReviewTaskUpsert, TemplateError> {
     let clean = |value: &str| clean_bounded(value, MAX_REVIEW_EVENT_FIELD_CHARS);
+    let bounded = |value: &str, var: &str| {
+        bound_text(&clean(value), input_max_bytes(TaskKind::PrReview, var))
+    };
     let vars = TaskVars::new()
-        .set("branch", clean(&snapshot.branch))
-        .set("base", clean(context.base))
-        .set("worktree", clean(context.worktree_path))
+        .set("branch", bounded(&snapshot.branch, "branch"))
+        .set("base", bounded(context.base, "base"))
+        .set("worktree", bounded(context.worktree_path, "worktree"))
         .set("pr_number", snapshot.pr_number.to_string())
-        .set("pr_url", clean(context.pr_url))
-        .set("pr_title", clean(context.pr_title))
+        .set("pr_url", bounded(context.pr_url, "pr_url"))
+        .set("pr_title", bounded(context.pr_title, "pr_title"))
         .set("threads", derived.feedback);
-    let prompt = clean_bounded(
-        &render_task_prompt(template, &vars)?,
-        MAX_REVIEW_TASK_PROMPT_CHARS,
-    );
+    // Metadata is bounded before interpolation so the formatter's balanced
+    // feedback fits whole. Custom templates can still repeat placeholders or
+    // carry huge literals, so bound the aggregate at line boundaries and keep
+    // every data frame balanced.
+    let rendered = render_prompt(template, &vars)?;
+    let prompt = bound_review_prompt(&rendered, MAX_REVIEW_TASK_PROMPT_CHARS);
     let status = derived
         .prior
         .map_or(AgentDispatchStatus::Queued, |task| match task.status {
@@ -716,6 +731,116 @@ fn clean_bounded(value: &str, max_chars: usize) -> String {
         .filter(|ch| !matches!(*ch as u32, 0x00..=0x08 | 0x0b..=0x1f | 0x7f..=0x9f))
         .take(max_chars)
         .collect()
+}
+
+fn update_review_frames(mut rest: &str, stack: &mut Vec<&'static str>) {
+    loop {
+        let mut found: Option<(usize, &'static str, bool, &'static str)> = None;
+        for (marker, opening, frame) in REVIEW_FRAME_MARKERS {
+            if let Some(index) = rest.find(marker)
+                && found.is_none_or(|(best, _, _, _)| index < best)
+            {
+                found = Some((index, marker, opening, frame));
+            }
+        }
+        let Some((index, marker, opening, frame)) = found else {
+            break;
+        };
+        if opening {
+            stack.push(frame);
+        } else if stack.last() == Some(&frame) {
+            stack.pop();
+        }
+        rest = &rest[index + marker.len()..];
+    }
+}
+
+fn floor_utf8_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// Bound a rendered review prompt without slicing through a data frame. Whole
+/// lines are retained from the head and tail, open frames in the head are
+/// closed before the omission marker, and the tail starts outside any frame.
+fn bound_review_prompt(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let marker = if REVIEW_PROMPT_OMISSION_MARKER.len() <= max_bytes {
+        REVIEW_PROMPT_OMISSION_MARKER
+    } else {
+        ""
+    };
+    let content_budget = max_bytes - marker.len();
+    let head_budget = content_budget / 2;
+    let tail_budget = content_budget - head_budget;
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut depth_before = Vec::with_capacity(lines.len() + 1);
+    let mut frame_stack: Vec<&'static str> = Vec::new();
+    depth_before.push(0);
+    for line in &lines {
+        update_review_frames(line, &mut frame_stack);
+        depth_before.push(frame_stack.len());
+    }
+
+    let mut head = String::new();
+    let mut head_stack: Vec<&'static str> = Vec::new();
+    let mut head_lines = 0;
+    for (index, line) in lines.iter().enumerate() {
+        let mut trial_stack = head_stack.clone();
+        update_review_frames(line, &mut trial_stack);
+        let closures: usize = trial_stack.iter().map(|frame| frame.len() + 3).sum();
+        if head.len() + line.len() + closures <= head_budget {
+            head.push_str(line);
+            head_stack = trial_stack;
+            head_lines = index + 1;
+            continue;
+        }
+        // An oversized literal line with no frame tag can still contribute its
+        // prefix; a tag-bearing line is dropped whole to avoid a partial tag.
+        let has_frame_marker = REVIEW_FRAME_MARKERS
+            .iter()
+            .any(|(marker, _, _)| line.contains(marker));
+        if !has_frame_marker {
+            let closures: usize = head_stack.iter().map(|frame| frame.len() + 3).sum();
+            let allowed = head_budget.saturating_sub(head.len() + closures);
+            if allowed > 0 {
+                let end = floor_utf8_boundary(line, allowed);
+                if end > 0 {
+                    head.push_str(&line[..end]);
+                    head_lines = index + 1;
+                }
+            }
+        }
+        break;
+    }
+    for frame in head_stack.iter().rev() {
+        head.push_str("</");
+        head.push_str(frame);
+        head.push('>');
+    }
+
+    let mut suffix_len = vec![0usize; lines.len() + 1];
+    for index in (0..lines.len()).rev() {
+        suffix_len[index] = suffix_len[index + 1].saturating_add(lines[index].len());
+    }
+    let tail_start = (head_lines..lines.len())
+        .find(|&index| depth_before[index] == 0 && suffix_len[index] <= tail_budget)
+        .unwrap_or(lines.len());
+    let mut out = String::with_capacity(max_bytes);
+    out.push_str(&head);
+    out.push_str(marker);
+    for line in &lines[tail_start..] {
+        out.push_str(line);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1226,6 +1351,118 @@ mod tests {
             &task.event.prompt,
         ] {
             assert!(!field.chars().any(|ch| ch == '\u{1b}'));
+        }
+    }
+
+    #[test]
+    fn oversized_remote_text_cannot_cut_off_the_prompt_rules() {
+        // Remote PR metadata and reviewer text that together exceed the prompt
+        // cap must not truncate away the trailing rules block (do not resolve,
+        // merge, close or approve): the bound keeps the head and the tail.
+        let title = "t".repeat(MAX_REVIEW_EVENT_FIELD_CHARS);
+        let base = "b".repeat(MAX_REVIEW_EVENT_FIELD_CHARS);
+        let mut ctx = context();
+        ctx.pr_title = &title;
+        ctx.base = &base;
+        let mut hostile = snapshot(thread(false, &"x".repeat(MAX_REVIEW_EVENT_FIELD_CHARS)));
+        hostile.branch = "f".repeat(MAX_REVIEW_EVENT_FIELD_CHARS);
+        for index in 2..=4 {
+            hostile.conversation.threads[0].comments.push(PrComment {
+                id: format!("C{index}"),
+                author: "reviewer".into(),
+                body: "y".repeat(MAX_REVIEW_EVENT_FIELD_CHARS),
+                created_at: "2026-08-30T12:00:00Z".into(),
+            });
+        }
+        let plan = reconcile_review_tasks(&hostile, ctx, &[]).unwrap();
+        let prompt = &plan.upserts[0].prompt;
+        assert!(
+            prompt.len() <= MAX_REVIEW_TASK_PROMPT_CHARS,
+            "{} bytes",
+            prompt.len()
+        );
+        assert!(prompt.starts_with("You are addressing review feedback"));
+        assert!(prompt.contains("Location: src/lib.rs:42"));
+        assert_eq!(
+            prompt.matches("<remote-body>").count(),
+            prompt.matches("</remote-body>").count()
+        );
+        assert_eq!(
+            prompt.matches("<review-comment data>").count(),
+            prompt.matches("</review-comment data>").count()
+        );
+        assert!(
+            prompt.contains("Do NOT merge, close, or approve the pull request."),
+            "the rules block survives the bound"
+        );
+        assert!(prompt.ends_with("ensure `git status` is clean (everything committed).\n"));
+        assert_eq!(plan.upserts[0].event.prompt, *prompt);
+    }
+
+    #[test]
+    fn multibyte_remote_text_keeps_prompt_framed_and_bounded() {
+        let title = "界".repeat(MAX_REVIEW_EVENT_FIELD_CHARS);
+        let mut ctx = context();
+        ctx.pr_title = &title;
+        let body = "x\n".repeat(4096);
+        let mut hostile = snapshot(thread(false, &body));
+        for index in 2..=4 {
+            hostile.conversation.threads[0].comments.push(PrComment {
+                id: format!("C{index}"),
+                author: "reviewer".into(),
+                body: body.clone(),
+                created_at: "2026-08-30T12:00:00Z".into(),
+            });
+        }
+        let plan = reconcile_review_tasks(&hostile, ctx, &[]).unwrap();
+        let prompt = &plan.upserts[0].prompt;
+        assert!(
+            prompt.len() <= MAX_REVIEW_TASK_PROMPT_CHARS,
+            "{} bytes",
+            prompt.len()
+        );
+        assert!(prompt.starts_with("You are addressing review feedback"));
+        assert!(prompt.contains("Location: src/lib.rs:42"));
+        assert!(prompt.contains("Do NOT merge, close, or approve the pull request."));
+        assert!(prompt.ends_with("ensure `git status` is clean (everything committed).\n"));
+        assert_eq!(
+            prompt.matches("<remote-body>").count(),
+            prompt.matches("</remote-body>").count()
+        );
+        assert_eq!(
+            prompt.matches("<review-comment data>").count(),
+            prompt.matches("</review-comment data>").count()
+        );
+    }
+
+    #[test]
+    fn oversized_custom_template_expansion_keeps_data_frames_balanced() {
+        let template = format!(
+            "{}\n{{threads}}\n{{threads}}\n{}\n",
+            "p".repeat(MAX_REVIEW_TASK_PROMPT_CHARS),
+            "Do NOT merge, close, or approve the pull request.",
+        );
+        let mut ctx = context();
+        ctx.prompt_template = &template;
+        let hostile = snapshot(thread(false, &"x\n".repeat(4096)));
+        let plan = reconcile_review_tasks(&hostile, ctx, &[]).unwrap();
+        let prompt = &plan.upserts[0].prompt;
+        assert!(
+            prompt.len() <= MAX_REVIEW_TASK_PROMPT_CHARS,
+            "{} bytes",
+            prompt.len()
+        );
+        assert!(prompt.contains("... task data omitted ..."));
+        for (open, close) in [
+            ("<remote-body>", "</remote-body>"),
+            ("<review-comment data>", "</review-comment data>"),
+            ("<submitted-review data>", "</submitted-review data>"),
+        ] {
+            assert_eq!(
+                prompt.matches(open).count(),
+                prompt.matches(close).count(),
+                "{open} is unmatched"
+            );
         }
     }
 

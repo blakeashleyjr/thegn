@@ -92,6 +92,9 @@ struct Worker {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     attached: bool,
+    /// Pipe identity included in cancellation diagnostics so distinct workers
+    /// never collapse into one cached error string.
+    label: &'static str,
     /// The last cancellation diagnostic survives a held-process retry, so
     /// every replacement receipt can report it once (THE-3330).
     cancel_error: Option<String>,
@@ -111,7 +114,7 @@ fn thread_finished(thread: &JoinHandle<()>) -> io::Result<bool> {
 }
 
 impl Worker {
-    fn new(name: &'static str) -> io::Result<Self> {
+    fn new(name: &'static str, label: &'static str) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
@@ -171,6 +174,7 @@ impl Worker {
             stop,
             thread: Some(thread),
             attached: false,
+            label,
             cancel_error: None,
             #[cfg(test)]
             cancel_error_override: None,
@@ -227,6 +231,17 @@ impl Worker {
         // It never means settled; the closing loop retries on this same handle.
         Ok(false)
     }
+
+    fn record_cancel_error(&mut self, errors: &mut Vec<String>, error: io::Error) {
+        let label = self.label;
+        let diagnostic = self
+            .cancel_error
+            .get_or_insert_with(|| format!("pipe cancellation: {label}: {error}"))
+            .clone();
+        if !errors.contains(&diagnostic) {
+            errors.push(diagnostic);
+        }
+    }
 }
 
 pub(crate) struct Prepared {
@@ -237,9 +252,9 @@ pub(crate) struct Prepared {
 impl Prepared {
     pub fn new() -> io::Result<Self> {
         // All fallible thread admission occurs BEFORE any child is created.
-        let input = Worker::new("thegn-plg-in")?;
-        let output = Worker::new("thegn-plg-out")?;
-        let error = Worker::new("thegn-plg-err")?;
+        let input = Worker::new("thegn-plg-in", "stdin")?;
+        let output = Worker::new("thegn-plg-out", "stdout")?;
+        let error = Worker::new("thegn-plg-err", "stderr")?;
         Ok(Self {
             input,
             output,
@@ -326,28 +341,33 @@ pub(crate) struct Process {
 
 impl Process {
     pub async fn close_stdin(&mut self, deadline: Instant) -> bool {
-        if let Some(input) = &mut self.stdin {
-            input.worker.request_close();
-            loop {
+        if self.stdin.is_none() {
+            return true;
+        }
+        loop {
+            let mut settled = false;
+            if let Some(input) = &mut self.stdin {
+                input.worker.request_close();
                 match input.worker.cancel_and_join_finished() {
-                    Ok(true) => {
-                        self.stdin = None;
-                        return true;
-                    }
+                    Ok(true) => settled = true,
                     Ok(false) => {}
                     Err(error) => {
-                        self.errors.push(format!("stdin cancellation: {error}"));
-                        return false;
+                        // Record once per worker; the loop keeps retrying
+                        // silently until the shared deadline.
+                        input.worker.record_cancel_error(&mut self.errors, error);
                     }
                 }
-                if Instant::now() >= deadline {
-                    return false;
-                }
-                tokio::time::sleep_until((Instant::now() + Duration::from_millis(5)).min(deadline))
-                    .await;
             }
+            if settled {
+                self.stdin = None;
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep_until((Instant::now() + Duration::from_millis(5)).min(deadline))
+                .await;
         }
-        true
     }
 
     pub async fn settle_pipes(&mut self, deadline: Instant) -> bool {
@@ -374,13 +394,7 @@ impl Process {
                     Err(error) => {
                         // Record once per worker; the loop keeps retrying
                         // silently until the shared deadline.
-                        let diagnostic = worker
-                            .cancel_error
-                            .get_or_insert_with(|| format!("pipe cancellation: {error}"))
-                            .clone();
-                        if !self.errors.contains(&diagnostic) {
-                            self.errors.push(diagnostic);
-                        }
+                        worker.record_cancel_error(&mut self.errors, error);
                         all_done = false;
                     }
                 }
@@ -503,7 +517,7 @@ mod tests {
 
     #[test]
     fn resident_windows_failed_attach_send_leaves_worker_idle() {
-        let mut worker = Worker::new("thegn-plg-test").unwrap();
+        let mut worker = Worker::new("thegn-plg-test", "test").unwrap();
         worker.stop.store(true, Ordering::Release);
         let (reply, _receiver) = oneshot::channel();
         worker.send(Operation::Read(reply)).unwrap();
@@ -594,6 +608,192 @@ mod tests {
                     .await
             );
         });
+    }
+
+    #[test]
+    fn resident_windows_close_stdin_records_a_cancellation_error_once() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered_runtime = runtime.enter();
+        let mut command = Command::new("cmd");
+        command
+            .args(["/C", "set /p fixture="])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut process = Prepared::new().unwrap().spawn(command).unwrap();
+        drop(entered_runtime);
+        // Park the stdin worker so it cannot exit before the close latch is
+        // set, then make every cancellation attempt fail with
+        // ERROR_ACCESS_DENIED.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let (reply, _result) = oneshot::channel();
+        let cancellation_calls = Arc::new(AtomicUsize::new(0));
+        {
+            let worker = &mut process.stdin.as_mut().unwrap().worker;
+            worker
+                .send(Operation::ReadPaused {
+                    entered: entered_tx,
+                    resume: resume_rx,
+                    reply,
+                })
+                .unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            worker.cancel_error_override = Some((5, cancellation_calls.clone()));
+        }
+        let settled = runtime.block_on(async {
+            tokio::time::pause();
+            let settled = process
+                .close_stdin(Instant::now() + Duration::from_millis(50))
+                .await;
+            tokio::time::resume();
+            settled
+        });
+        assert!(!settled);
+        assert!(
+            cancellation_calls.load(Ordering::Relaxed) > 1,
+            "close_stdin returned before retrying cancellation"
+        );
+        let repeats = process
+            .errors
+            .iter()
+            .filter(|error| error.starts_with("pipe cancellation:"))
+            .count();
+        assert_eq!(repeats, 1, "errors: {:?}", process.errors);
+        resume_tx.send(()).unwrap();
+        process.stdin.as_mut().unwrap().worker.cancel_error_override = None;
+        process.leader.terminate().unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), process.leader.wait_ready())
+                .await
+                .unwrap()
+                .unwrap();
+            process.leader.reap().unwrap();
+            assert!(
+                process
+                    .settle_pipes(Instant::now() + Duration::from_secs(2))
+                    .await
+            );
+        });
+        let repeats = process
+            .errors
+            .iter()
+            .filter(|error| error.starts_with("pipe cancellation:"))
+            .count();
+        assert_eq!(repeats, 1, "errors: {:?}", process.errors);
+    }
+
+    #[test]
+    fn resident_windows_cancellation_diagnostics_identify_the_failing_pipe() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered_runtime = runtime.enter();
+        let mut command = Command::new("cmd");
+        command
+            .args(["/C", "set /p fixture="])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut process = Prepared::new().unwrap().spawn(command).unwrap();
+        drop(entered_runtime);
+        // Park both workers, then fail cancellation for each with the same
+        // OS error so only the pipe identity keeps their diagnostics distinct.
+        let (stdin_entered_tx, stdin_entered_rx) = mpsc::channel();
+        let (stdin_resume_tx, stdin_resume_rx) = mpsc::channel();
+        let (stdin_reply, _stdin_result) = oneshot::channel();
+        let stdin_cancellation_calls = Arc::new(AtomicUsize::new(0));
+        {
+            let worker = &mut process.stdin.as_mut().unwrap().worker;
+            worker
+                .send(Operation::ReadPaused {
+                    entered: stdin_entered_tx,
+                    resume: stdin_resume_rx,
+                    reply: stdin_reply,
+                })
+                .unwrap();
+            stdin_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            worker.cancel_error_override = Some((5, stdin_cancellation_calls.clone()));
+        }
+        let (stdout_entered_tx, stdout_entered_rx) = mpsc::channel();
+        let (stdout_resume_tx, stdout_resume_rx) = mpsc::channel();
+        let (stdout_reply, _stdout_result) = oneshot::channel();
+        let stdout_cancellation_calls = Arc::new(AtomicUsize::new(0));
+        {
+            let worker = &mut process.stdout.as_mut().unwrap().worker;
+            worker
+                .send(Operation::ReadPaused {
+                    entered: stdout_entered_tx,
+                    resume: stdout_resume_rx,
+                    reply: stdout_reply,
+                })
+                .unwrap();
+            stdout_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            worker.cancel_error_override = Some((5, stdout_cancellation_calls.clone()));
+        }
+        let (stdin_settled, pipes_settled) = runtime.block_on(async {
+            tokio::time::pause();
+            let stdin_settled = process
+                .close_stdin(Instant::now() + Duration::from_millis(50))
+                .await;
+            let pipes_settled = process
+                .settle_pipes(Instant::now() + Duration::from_millis(50))
+                .await;
+            tokio::time::resume();
+            (stdin_settled, pipes_settled)
+        });
+        assert!(!stdin_settled);
+        assert!(!pipes_settled);
+        assert!(stdin_cancellation_calls.load(Ordering::Relaxed) > 1);
+        assert!(stdout_cancellation_calls.load(Ordering::Relaxed) > 1);
+        for label in ["stdin", "stdout"] {
+            let prefix = format!("pipe cancellation: {label}:");
+            let count = process
+                .errors
+                .iter()
+                .filter(|error| error.starts_with(&prefix))
+                .count();
+            assert_eq!(count, 1, "{label} errors: {:?}", process.errors);
+        }
+
+        stdin_resume_tx.send(()).unwrap();
+        stdout_resume_tx.send(()).unwrap();
+        process.stdin.as_mut().unwrap().worker.cancel_error_override = None;
+        process.stdout.as_mut().unwrap().worker.cancel_error_override = None;
+        process.leader.terminate().unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), process.leader.wait_ready())
+                .await
+                .unwrap()
+                .unwrap();
+            process.leader.reap().unwrap();
+            assert!(
+                process
+                    .settle_pipes(Instant::now() + Duration::from_secs(2))
+                    .await
+            );
+        });
+        for label in ["stdin", "stdout"] {
+            let prefix = format!("pipe cancellation: {label}:");
+            let count = process
+                .errors
+                .iter()
+                .filter(|error| error.starts_with(&prefix))
+                .count();
+            assert_eq!(
+                count, 1,
+                "{label} errors after settlement: {:?}",
+                process.errors
+            );
+        }
     }
 
     #[test]

@@ -238,10 +238,7 @@ impl std::error::Error for MigrationBoundsError {}
 
 /// Refuse migration bundles whose opaque tab payloads exceed safe parse bounds.
 pub fn check_bundle_bounds(bundle: &MigrationBundle) -> Result<(), MigrationBoundsError> {
-    let bytes = match serde_json::to_vec(bundle) {
-        Ok(encoded) => encoded.len(),
-        Err(_) => usize::MAX,
-    };
+    let bytes = serialized_len(bundle);
     if bytes > MAX_MIGRATION_BUNDLE_BYTES {
         return Err(MigrationBoundsError::TooLarge {
             bytes,
@@ -283,6 +280,27 @@ pub fn check_bundle_bounds(bundle: &MigrationBundle) -> Result<(), MigrationBoun
         }
     }
     Ok(())
+}
+
+/// The length `serde_json::to_vec` would produce, counted without building
+/// the buffer: the size check runs before the bound is known to hold, so an
+/// oversized bundle must not be copied into a second allocation to measure it.
+fn serialized_len(bundle: &MigrationBundle) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    match serde_json::to_writer(&mut counter, bundle) {
+        Ok(()) => counter.0,
+        Err(_) => usize::MAX,
+    }
 }
 
 const DUP_MARKER_PREFIX: &str = "duplicate-json-key-hex:";
@@ -661,9 +679,7 @@ pub fn plan_migration(
             .groups
             .iter()
             .find(|g| g.session_name == source_group.session_name && g.name == source_group.name)
-            .is_some_and(|target_group| {
-                sanitized_group(target_group) != sanitized_group(source_group)
-            })
+            .is_some_and(|target_group| !same_group_ignoring_sessions(target_group, source_group))
         {
             return Err(MigrationConflict::Group(source_group.name.clone()));
         }
@@ -779,12 +795,41 @@ pub fn target_subset(bundle: &MigrationBundle, target: &MigrationTarget) -> Migr
     )
 }
 
-fn sanitized_group(group: &MigrationGroup) -> MigrationGroup {
-    let mut out = group.clone();
-    for tab in &mut out.tabs {
-        tab.pane_sessions.clear();
-    }
-    out
+/// Whether two groups are equal once every tab's profile-local
+/// `pane_sessions` is ignored. Compares in place: cloning both groups to clear
+/// that field would copy every tab's scrollback for each collision check.
+fn same_group_ignoring_sessions(a: &MigrationGroup, b: &MigrationGroup) -> bool {
+    a.session_name == b.session_name
+        && a.name == b.name
+        && a.kind == b.kind
+        && a.worktree == b.worktree
+        && a.ordinal == b.ordinal
+        && a.active_tab == b.active_tab
+        && a.tabs.len() == b.tabs.len()
+        && a.tabs.iter().zip(&b.tabs).all(|(a, b)| {
+            // Destructure so a new tab field cannot be silently left out.
+            let MigrationTab {
+                session_name,
+                group_name,
+                ordinal,
+                title,
+                pane_tree,
+                focused_pane,
+                pane_cwds,
+                pane_cmds,
+                pane_sessions: _,
+                scrollback_snapshot,
+            } = a;
+            *session_name == b.session_name
+                && *group_name == b.group_name
+                && *ordinal == b.ordinal
+                && *title == b.title
+                && *pane_tree == b.pane_tree
+                && *focused_pane == b.focused_pane
+                && *pane_cwds == b.pane_cwds
+                && *pane_cmds == b.pane_cmds
+                && *scrollback_snapshot == b.scrollback_snapshot
+        })
 }
 
 /// Allocate deterministic target ids in source-id order and rewrite only
@@ -836,21 +881,49 @@ fn migrated_note(status: &str, note: Option<&str>) -> String {
 /// target, preserving row order and source ids for parent/note remapping. Pane
 /// cwd hints outside the moved worktree are dropped in either history mode.
 pub fn imported_bundle(bundle: &MigrationBundle, history: HistoryPolicy) -> MigrationBundle {
-    let mut imported = bundle.clone();
-    imported.dispatches = bundle.dispatches.iter().map(imported_dispatch).collect();
-    for group in &mut imported.groups {
-        for tab in &mut group.tabs {
-            tab.pane_cwds = scoped_pane_cwds(&tab.pane_cwds, &bundle.worktree_path);
+    // Build the imported form field by field: under `Drop`, cloning the whole
+    // bundle first would copy every tab's scrollback and commands only to
+    // clear them again.
+    let drop_history = history == HistoryPolicy::Drop;
+    let kept = |value: &String| {
+        if drop_history {
+            String::new()
+        } else {
+            value.clone()
         }
-    }
-    if history == HistoryPolicy::Drop {
-        for group in &mut imported.groups {
-            for tab in &mut group.tabs {
-                tab.scrollback_snapshot.clear();
-                tab.pane_cmds.clear();
-            }
-        }
-        for (source, target) in bundle.dispatches.iter().zip(&mut imported.dispatches) {
+    };
+    let groups = bundle
+        .groups
+        .iter()
+        .map(|group| MigrationGroup {
+            session_name: group.session_name.clone(),
+            name: group.name.clone(),
+            kind: group.kind.clone(),
+            worktree: group.worktree.clone(),
+            ordinal: group.ordinal,
+            active_tab: group.active_tab,
+            tabs: group
+                .tabs
+                .iter()
+                .map(|tab| MigrationTab {
+                    session_name: tab.session_name.clone(),
+                    group_name: tab.group_name.clone(),
+                    ordinal: tab.ordinal,
+                    title: tab.title.clone(),
+                    pane_tree: tab.pane_tree.clone(),
+                    focused_pane: tab.focused_pane,
+                    pane_cwds: scoped_pane_cwds(&tab.pane_cwds, &bundle.worktree_path),
+                    pane_cmds: kept(&tab.pane_cmds),
+                    pane_sessions: tab.pane_sessions.clone(),
+                    scrollback_snapshot: kept(&tab.scrollback_snapshot),
+                })
+                .collect(),
+        })
+        .collect();
+    let mut dispatches: Vec<MigrationDispatch> =
+        bundle.dispatches.iter().map(imported_dispatch).collect();
+    if drop_history {
+        for (source, target) in bundle.dispatches.iter().zip(&mut dispatches) {
             target.report = None;
             target.note = if crate::issue::AgentDispatchStatus::parse(&source.status).is_active() {
                 Some(migrated_note(&source.status, None))
@@ -862,9 +935,25 @@ pub fn imported_bundle(bundle: &MigrationBundle, history: HistoryPolicy) -> Migr
                 None
             };
         }
-        imported.notes.clear();
     }
-    imported
+    MigrationBundle {
+        source_profile: bundle.source_profile.clone(),
+        target_profile: bundle.target_profile.clone(),
+        session_name: bundle.session_name.clone(),
+        worktree_path: bundle.worktree_path.clone(),
+        worktree: bundle.worktree.clone(),
+        groups,
+        ui_state: bundle.ui_state.clone(),
+        ui_state_in_prefs: bundle.ui_state_in_prefs,
+        dispatches,
+        notes: if drop_history {
+            Vec::new()
+        } else {
+            bundle.notes.clone()
+        },
+        pin_state: bundle.pin_state.clone(),
+        pin_updated_at: bundle.pin_updated_at,
+    }
 }
 
 fn scoped_pane_cwds(pane_cwds: &str, worktree_path: &str) -> String {
@@ -920,103 +1009,128 @@ impl MigrationBundle {
     }
 }
 
+/// Borrowed view of the fingerprinted rows. Field names and order are the
+/// serialized material, so they must stay byte-identical to earlier releases;
+/// borrowing keeps a fingerprint from copying every tab's scrollback.
 #[derive(Serialize)]
-struct FingerprintMaterial {
-    session_name: String,
-    worktree_path: String,
-    groups: Vec<MigrationGroupFingerprint>,
-    ui_state: Vec<MigrationUiState>,
-    dispatches: Vec<MigrationDispatchFingerprint>,
-    notes: Vec<MigrationNoteFingerprint>,
-    pin_state: Option<String>,
+struct FingerprintMaterial<'a> {
+    session_name: &'a str,
+    worktree_path: &'a str,
+    groups: Vec<MigrationGroupFingerprint<'a>>,
+    ui_state: &'a [MigrationUiState],
+    dispatches: Vec<MigrationDispatchFingerprint<'a>>,
+    notes: Vec<MigrationNoteFingerprint<'a>>,
+    pin_state: Option<&'a str>,
 }
 
 #[derive(Serialize)]
-struct MigrationGroupFingerprint {
-    session_name: String,
-    name: String,
-    kind: String,
-    worktree: String,
+struct MigrationGroupFingerprint<'a> {
+    session_name: &'a str,
+    name: &'a str,
+    kind: &'a str,
+    worktree: &'a str,
     ordinal: i64,
     active_tab: i64,
-    tabs: Vec<MigrationTab>,
+    tabs: Vec<MigrationTabFingerprint<'a>>,
+}
+
+/// Serializes exactly like [`MigrationTab`] with `pane_sessions` cleared.
+#[derive(Serialize)]
+struct MigrationTabFingerprint<'a> {
+    session_name: &'a str,
+    group_name: &'a str,
+    ordinal: i64,
+    title: &'a str,
+    pane_tree: &'a str,
+    focused_pane: i64,
+    pane_cwds: &'a str,
+    pane_cmds: &'a str,
+    pane_sessions: &'a str,
+    scrollback_snapshot: &'a str,
 }
 
 #[derive(Serialize)]
-struct MigrationDispatchFingerprint {
-    issue_id: String,
-    worktree_path: String,
-    agent_name: String,
+struct MigrationDispatchFingerprint<'a> {
+    issue_id: &'a str,
+    worktree_path: &'a str,
+    agent_name: &'a str,
     dispatched_at_ms: i64,
-    status: String,
-    stage: Option<String>,
+    status: &'a str,
+    stage: Option<&'a str>,
     parent_index: Option<usize>,
-    artifact_path: Option<String>,
-    note: Option<String>,
-    chunk_path: Option<String>,
-    report: Option<String>,
+    artifact_path: Option<&'a str>,
+    note: Option<&'a str>,
+    chunk_path: Option<&'a str>,
+    report: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    chunk_scope: Option<String>,
+    chunk_scope: Option<&'a str>,
 }
 
 #[derive(Serialize)]
-struct MigrationNoteFingerprint {
+struct MigrationNoteFingerprint<'a> {
     dispatch_index: Option<usize>,
     created_at_ms: i64,
-    text: String,
+    text: &'a str,
 }
 
-impl FingerprintMaterial {
-    fn from_bundle(bundle: &MigrationBundle) -> Self {
-        let mut dispatches = bundle.dispatches.clone();
+impl<'a> FingerprintMaterial<'a> {
+    fn from_bundle(bundle: &'a MigrationBundle) -> Self {
+        let mut dispatches: Vec<&MigrationDispatch> = bundle.dispatches.iter().collect();
         dispatches.sort_by_key(|d| d.source_id);
         let indexes: BTreeMap<i64, usize> = dispatches
             .iter()
             .enumerate()
             .map(|(index, row)| (row.source_id, index))
             .collect();
-        let mut notes = bundle.notes.clone();
+        let mut notes: Vec<&MigrationNote> = bundle.notes.iter().collect();
         notes.sort_by_key(|n| (n.dispatch_id, n.created_at_ms, n.source_id));
         Self {
-            session_name: bundle.session_name.clone(),
-            worktree_path: bundle.worktree_path.clone(),
+            session_name: &bundle.session_name,
+            worktree_path: &bundle.worktree_path,
             groups: bundle
                 .groups
                 .iter()
                 .map(|g| MigrationGroupFingerprint {
-                    session_name: g.session_name.clone(),
-                    name: g.name.clone(),
-                    kind: g.kind.clone(),
-                    worktree: g.worktree.clone(),
+                    session_name: &g.session_name,
+                    name: &g.name,
+                    kind: &g.kind,
+                    worktree: &g.worktree,
                     ordinal: g.ordinal,
                     active_tab: g.active_tab,
                     tabs: g
                         .tabs
                         .iter()
-                        .cloned()
-                        .map(|mut tab| {
-                            tab.pane_sessions.clear();
-                            tab
+                        .map(|tab| MigrationTabFingerprint {
+                            session_name: &tab.session_name,
+                            group_name: &tab.group_name,
+                            ordinal: tab.ordinal,
+                            title: &tab.title,
+                            pane_tree: &tab.pane_tree,
+                            focused_pane: tab.focused_pane,
+                            pane_cwds: &tab.pane_cwds,
+                            pane_cmds: &tab.pane_cmds,
+                            pane_sessions: "",
+                            scrollback_snapshot: &tab.scrollback_snapshot,
                         })
                         .collect(),
                 })
                 .collect(),
-            ui_state: bundle.ui_state.clone(),
+            ui_state: &bundle.ui_state,
             dispatches: dispatches
                 .iter()
                 .map(|d| MigrationDispatchFingerprint {
-                    issue_id: d.issue_id.clone(),
-                    worktree_path: d.worktree_path.clone(),
-                    agent_name: d.agent_name.clone(),
+                    issue_id: &d.issue_id,
+                    worktree_path: &d.worktree_path,
+                    agent_name: &d.agent_name,
                     dispatched_at_ms: d.dispatched_at_ms,
-                    status: d.status.clone(),
-                    stage: d.stage.clone(),
+                    status: &d.status,
+                    stage: d.stage.as_deref(),
                     parent_index: d.parent_id.and_then(|id| indexes.get(&id).copied()),
-                    artifact_path: d.artifact_path.clone(),
-                    note: d.note.clone(),
-                    chunk_path: d.chunk_path.clone(),
-                    report: d.report.clone(),
-                    chunk_scope: d.chunk_scope.clone(),
+                    artifact_path: d.artifact_path.as_deref(),
+                    note: d.note.as_deref(),
+                    chunk_path: d.chunk_path.as_deref(),
+                    report: d.report.as_deref(),
+                    chunk_scope: d.chunk_scope.as_deref(),
                 })
                 .collect(),
             notes: notes
@@ -1024,10 +1138,10 @@ impl FingerprintMaterial {
                 .map(|n| MigrationNoteFingerprint {
                     dispatch_index: indexes.get(&n.dispatch_id).copied(),
                     created_at_ms: n.created_at_ms,
-                    text: n.text.clone(),
+                    text: &n.text,
                 })
                 .collect(),
-            pin_state: bundle.pin_state.clone(),
+            pin_state: bundle.pin_state.as_deref(),
         }
     }
 }
@@ -1322,6 +1436,151 @@ mod tests {
         b.groups[0].tabs[0].pane_sessions = "another-daemon-id".into();
         assert_eq!(a.fingerprint(), b.fingerprint());
         assert!(!a.groups[0].tabs[0].pane_sessions.is_empty());
+    }
+
+    fn fingerprint_fixture() -> MigrationBundle {
+        let mut bundle = bundle();
+        bundle.groups[0].tabs[0].pane_cmds = r#"{"1":{"argv":["vim"]}}"#.into();
+        bundle.groups[0].tabs[0].pane_cwds = r#"{"1":"/wt/api/src"}"#.into();
+        let dispatch =
+            |source_id: i64, parent_id: Option<i64>, chunk_scope: Option<&str>| MigrationDispatch {
+                source_id,
+                issue_id: format!("THE-{source_id}"),
+                worktree_path: "/wt/api".into(),
+                agent_name: "agent".into(),
+                dispatched_at_ms: source_id * 10,
+                status: "done".into(),
+                stage: Some("build".into()),
+                parent_id,
+                session_id: Some("daemon".into()),
+                artifact_path: Some("/a".into()),
+                note: Some("note".into()),
+                chunk_path: None,
+                report: Some("report".into()),
+                chunk_scope: chunk_scope.map(str::to_owned),
+            };
+        bundle.dispatches = vec![
+            dispatch(9, Some(4), Some(r#"{"v":1}"#)),
+            dispatch(4, None, None),
+        ];
+        bundle.notes = vec![
+            MigrationNote {
+                source_id: 2,
+                dispatch_id: 9,
+                created_at_ms: 5,
+                text: "second".into(),
+            },
+            MigrationNote {
+                source_id: 1,
+                dispatch_id: 4,
+                created_at_ms: 7,
+                text: "first".into(),
+            },
+        ];
+        bundle
+    }
+
+    #[test]
+    fn fingerprint_bytes_are_pinned() {
+        // The fingerprint is compared across profiles and against earlier
+        // imports, so its serialized material must stay byte-identical.
+        assert_eq!(
+            fingerprint_fixture().fingerprint(),
+            "2cb89895549bde7ddb7e0db49d15211f9d12f7c072813da55a7701dc4f650a11"
+        );
+    }
+
+    #[test]
+    fn serialized_len_matches_the_encoded_bundle() {
+        let mut bundle = fingerprint_fixture();
+        assert_eq!(
+            serialized_len(&bundle),
+            serde_json::to_vec(&bundle).unwrap().len()
+        );
+        bundle.groups[0].tabs[0].scrollback_snapshot = "\"é\\\n".repeat(1000);
+        assert_eq!(
+            serialized_len(&bundle),
+            serde_json::to_vec(&bundle).unwrap().len()
+        );
+    }
+
+    #[test]
+    fn group_comparison_ignores_only_pane_sessions() {
+        let base = fingerprint_fixture().groups.remove(0);
+        let mut other = base.clone();
+        other.tabs[0].pane_sessions = "another-daemon-id".into();
+        assert!(same_group_ignoring_sessions(&base, &other));
+
+        type Mutation = fn(&mut MigrationGroup);
+        let mutations: [Mutation; 16] = [
+            |g| g.session_name.push('x'),
+            |g| g.name.push('x'),
+            |g| g.kind.push('x'),
+            |g| g.worktree.push('x'),
+            |g| g.ordinal += 1,
+            |g| g.active_tab += 1,
+            |g| g.tabs.push(g.tabs[0].clone()),
+            |g| g.tabs[0].session_name.push('x'),
+            |g| g.tabs[0].group_name.push('x'),
+            |g| g.tabs[0].ordinal += 1,
+            |g| g.tabs[0].title.push('x'),
+            |g| g.tabs[0].pane_tree.push('x'),
+            |g| g.tabs[0].focused_pane += 1,
+            |g| g.tabs[0].pane_cwds.push('x'),
+            |g| g.tabs[0].pane_cmds.push('x'),
+            |g| g.tabs[0].scrollback_snapshot.push('x'),
+        ];
+        for (index, mutate) in mutations.iter().enumerate() {
+            let mut changed = base.clone();
+            mutate(&mut changed);
+            assert!(
+                !same_group_ignoring_sessions(&base, &changed),
+                "mutation {index} must count as a difference"
+            );
+            assert!(!same_group_ignoring_sessions(&changed, &base));
+        }
+    }
+
+    #[test]
+    fn imported_bundle_matches_the_clone_then_clear_form() {
+        let mut source = fingerprint_fixture();
+        source.groups[0].tabs[0].scrollback_snapshot = "SCROLLBACK".into();
+        source.groups[0].tabs[0].pane_cwds = r#"{"1":"/wt/api/src","2":"/elsewhere"}"#.into();
+        source.dispatches[1].status = "running".into();
+        source.ui_state_in_prefs = true;
+        source.worktree = Some(MigrationWorktree {
+            worktree: "/wt/api".into(),
+            session_name: "sess".into(),
+            tab_name: "api".into(),
+            repo_root: "/repo".into(),
+            branch: "api".into(),
+            agent: "agent".into(),
+            created_at: 1,
+            location: "local".into(),
+            position: 0,
+            sandbox_backend: None,
+            observed_backend: None,
+            folder_id: None,
+            env_name: None,
+            sandbox_profile: Some("strict".into()),
+        });
+
+        let include = imported_bundle(&source, HistoryPolicy::Include);
+        let mut expected = source.clone();
+        expected.dispatches = source.dispatches.iter().map(imported_dispatch).collect();
+        expected.groups[0].tabs[0].pane_cwds = r#"{"1":"/wt/api/src"}"#.into();
+        assert_eq!(include, expected);
+
+        let dropped = imported_bundle(&source, HistoryPolicy::Drop);
+        expected.groups[0].tabs[0].scrollback_snapshot.clear();
+        expected.groups[0].tabs[0].pane_cmds.clear();
+        expected.notes.clear();
+        for dispatch in &mut expected.dispatches {
+            dispatch.report = None;
+        }
+        expected.dispatches[0].note = None;
+        expected.dispatches[1].note = Some("[migrated while running: not resumed]".into());
+        assert_eq!(dropped, expected);
     }
 
     #[test]

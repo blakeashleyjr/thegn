@@ -33,12 +33,13 @@
 //!
 //! # Cadence
 //!
-//! A slow timer, deliberately unlike `super::HEARTBEAT_SECS`: each pass reads
-//! every active artifact-bearing row's worktree and may run four `git`
-//! commands per row (index, root, artifact diff, and status), so it
-//! runs on its own long interval and does that work inside `spawn_blocking` —
-//! never on the runtime, and never on the compositor's loop (this is the
-//! daemon process; the 0%-idle contract still applies to the host).
+//! A slow timer, deliberately unlike `super::HEARTBEAT_SECS`: each pass
+//! verifies every active artifact-bearing row whose worker has exited and may
+//! run four `git` commands per such row (index, root, artifact diff, and
+//! status), so it runs on its own long interval and does that work inside
+//! `spawn_blocking` — never on the runtime, and never on the compositor's loop
+//! (this is the daemon process; the 0%-idle contract still applies to the
+//! host).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -87,7 +88,10 @@ async fn reap_loop(svc: Arc<DaemonService>) {
             let fresh_live = move || -> Option<Vec<String>> {
                 Some(fresh.sessions.blocking_lock().keys().cloned().collect())
             };
-            let in_flight = in_flight_relaunches(&spawning_relaunches);
+            // Snapshot the relaunch guard only when the stale-spawning step
+            // runs, after the slow running-row pass: a relaunch registered
+            // during that pass must still be seen as in flight.
+            let in_flight = move || in_flight_relaunches(&spawning_relaunches);
             reap_pass_with_in_flight(&db, &live_ids, &in_flight, &fresh_live)
         })
         .await;
@@ -113,15 +117,33 @@ fn in_flight_relaunches(
 fn reap_pass_with_in_flight(
     db: &super::service::SharedDb,
     live_ids: &[String],
-    in_flight: &std::collections::HashSet<i64>,
+    in_flight: &dyn Fn() -> std::collections::HashSet<i64>,
     fresh_live: &dyn Fn() -> Option<Vec<String>>,
+) {
+    reap_pass_with_stale_ms(
+        db,
+        live_ids,
+        in_flight,
+        fresh_live,
+        thegn_core::pipeline_reap::SPAWNING_STALE_MS,
+    );
+}
+
+/// One pass. `in_flight` is read after the running-row pass, which can take
+/// minutes of git I/O, so a relaunch registered meanwhile is still guarded.
+fn reap_pass_with_stale_ms(
+    db: &super::service::SharedDb,
+    live_ids: &[String],
+    in_flight: &dyn Fn() -> std::collections::HashSet<i64>,
+    fresh_live: &dyn Fn() -> Option<Vec<String>>,
+    stale_ms: i64,
 ) {
     reap_running(db, live_ids, REAP_ROW_LIMIT, fresh_live);
     reap_stale_spawning(
         db,
         thegn_core::util::now_ms(),
-        thegn_core::pipeline_reap::SPAWNING_STALE_MS,
-        in_flight,
+        stale_ms,
+        &in_flight(),
         fresh_live,
     );
 }
@@ -335,6 +357,7 @@ const _: () = assert!(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
     use std::sync::Mutex;
     use thegn_core::db::Db;
     use thegn_core::issue::NewDispatch;
@@ -432,9 +455,7 @@ mod tests {
         let id = row(&db, &wt, ".thegn/pipeline/THE-1/code/1.md");
         let shared = Arc::new(Mutex::new(db));
 
-        reap_pass_with_in_flight(&shared, &[], &std::collections::HashSet::new(), &|| {
-            Some(Vec::new())
-        });
+        reap_pass_with_in_flight(&shared, &[], &HashSet::<i64>::new, &|| Some(Vec::new()));
         {
             let db = shared.lock().unwrap();
             assert_eq!(
@@ -443,9 +464,7 @@ mod tests {
             );
             assert_eq!(db.dispatch_notes(id, None, 0).unwrap().len(), 1);
         }
-        reap_pass_with_in_flight(&shared, &[], &std::collections::HashSet::new(), &|| {
-            Some(Vec::new())
-        });
+        reap_pass_with_in_flight(&shared, &[], &HashSet::<i64>::new, &|| Some(Vec::new()));
         assert_eq!(
             shared
                 .lock()
@@ -569,9 +588,7 @@ mod tests {
             .unwrap();
         let shared = Arc::new(Mutex::new(db));
 
-        reap_pass_with_in_flight(&shared, &[], &std::collections::HashSet::new(), &|| {
-            Some(Vec::new())
-        });
+        reap_pass_with_in_flight(&shared, &[], &HashSet::<i64>::new, &|| Some(Vec::new()));
         assert_eq!(
             shared
                 .lock()
@@ -602,9 +619,7 @@ mod tests {
         db.set_dispatch_report(id, "PASS\ngate: just test — exit 0")
             .unwrap();
         let shared = Arc::new(Mutex::new(db));
-        reap_pass_with_in_flight(&shared, &[], &std::collections::HashSet::new(), &|| {
-            Some(Vec::new())
-        });
+        reap_pass_with_in_flight(&shared, &[], &HashSet::<i64>::new, &|| Some(Vec::new()));
         assert_eq!(
             shared
                 .lock()
@@ -641,9 +656,7 @@ mod tests {
 
         // After restart, the session map can be empty while this row has no
         // durable exit stamp. The daemon and CLI both leave that ambiguous row.
-        reap_pass_with_in_flight(&shared, &[], &std::collections::HashSet::new(), &|| {
-            Some(Vec::new())
-        });
+        reap_pass_with_in_flight(&shared, &[], &HashSet::<i64>::new, &|| Some(Vec::new()));
         let db = shared.lock().unwrap();
         let row = db.get_dispatch(id).unwrap().unwrap();
         assert_eq!(row.status, AgentDispatchStatus::Running);
@@ -675,7 +688,7 @@ mod tests {
         reap_pass_with_in_flight(
             &shared,
             &["live-session".to_string()],
-            &std::collections::HashSet::new(),
+            &HashSet::<i64>::new,
             &|| Some(vec!["live-session".to_string()]),
         );
         assert_eq!(
@@ -699,7 +712,7 @@ mod tests {
         let id = row(&db, &wt, ".thegn/pipeline/THE-1/code/1.md");
         let shared = Arc::new(Mutex::new(db));
         // Stale snapshot lacks the session; the apply-time re-read has it.
-        reap_pass_with_in_flight(&shared, &[], &std::collections::HashSet::new(), &|| {
+        reap_pass_with_in_flight(&shared, &[], &HashSet::<i64>::new, &|| {
             Some(vec!["dead-session".to_string()])
         });
         assert_eq!(status_of(&shared, id), AgentDispatchStatus::Running);
@@ -713,7 +726,7 @@ mod tests {
         std::fs::create_dir(&wt).unwrap();
         let id = row(&db, &wt, ".thegn/pipeline/THE-1/code/1.md");
         let shared = Arc::new(Mutex::new(db));
-        reap_pass_with_in_flight(&shared, &[], &std::collections::HashSet::new(), &|| None);
+        reap_pass_with_in_flight(&shared, &[], &HashSet::<i64>::new, &|| None);
         assert_eq!(status_of(&shared, id), AgentDispatchStatus::Running);
     }
 
@@ -735,7 +748,7 @@ mod tests {
                 .unwrap();
             Some(Vec::new())
         };
-        reap_pass_with_in_flight(&shared, &[], &std::collections::HashSet::new(), &relaunch);
+        reap_pass_with_in_flight(&shared, &[], &HashSet::<i64>::new, &relaunch);
         assert_eq!(status_of(&shared, id), AgentDispatchStatus::Running);
     }
 
@@ -750,9 +763,7 @@ mod tests {
         db.update_dispatch_status(id, AgentDispatchStatus::Spawning)
             .unwrap();
         let shared = Arc::new(Mutex::new(db));
-        reap_pass_with_in_flight(&shared, &[], &std::collections::HashSet::new(), &|| {
-            Some(Vec::new())
-        });
+        reap_pass_with_in_flight(&shared, &[], &HashSet::<i64>::new, &|| Some(Vec::new()));
         assert_eq!(status_of(&shared, id), AgentDispatchStatus::Spawning);
     }
 
@@ -874,6 +885,37 @@ mod tests {
             &std::collections::HashSet::new(),
             &publish,
         );
+        assert_eq!(status_of(&shared, id), AgentDispatchStatus::Spawning);
+    }
+
+    /// A relaunch can register its in-process guard while the running-row
+    /// pass is still doing git I/O. The stale-spawning step must read the
+    /// guard set after that pass, not reuse a snapshot from the pass start.
+    #[test]
+    fn relaunch_registered_during_the_running_pass_is_not_parked() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::open_at(&dir.path().join("thegn.db")).unwrap();
+        let wt = dir.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let id = row(&db, &wt, "a.md");
+        db.update_dispatch_status(id, AgentDispatchStatus::Spawning)
+            .unwrap();
+        let shared = Arc::new(Mutex::new(db));
+        let relaunches = Mutex::new(std::collections::HashMap::<i64, usize>::new());
+        // Model a pass long enough that the row's spawning stamp is stale.
+        std::thread::sleep(Duration::from_millis(5));
+        // The running-row pass reads liveness; the relaunch registers then.
+        let fresh_live = || {
+            relaunches
+                .lock()
+                .unwrap()
+                .entry(id)
+                .and_modify(|n| *n += 1)
+                .or_insert(1);
+            Some(Vec::new())
+        };
+        let in_flight = || in_flight_relaunches(&relaunches);
+        reap_pass_with_stale_ms(&shared, &[], &in_flight, &fresh_live, 1);
         assert_eq!(status_of(&shared, id), AgentDispatchStatus::Spawning);
     }
 

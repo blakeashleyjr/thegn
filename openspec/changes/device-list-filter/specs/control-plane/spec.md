@@ -38,3 +38,35 @@ Replies to non-device callers SHALL remain unchanged.
 - **WHEN** an ordinary caller requests an overview
 - **THEN** the adapter forwards the request unchanged and returns the ordinary
   overview reply unchanged
+
+### Requirement: Device overview needs no notifications topic but the inbox does
+
+A device caller that authenticates with its bound Iroh peer, holds the
+required scope and has a device policy allowing `overview.get` SHALL receive
+the filtered device overview without a `notifications` topic grant. The
+device's `notifications.list` SHALL still require the `notifications` topic
+grant and SHALL be refused with `forbidden_topic` without it. The ordinary
+pairing requirement and the admitted-dispatch restriction SHALL remain
+unchanged: an ordinary pairing without `--allow-topic notifications`, and an
+in-process dispatch admitted for a remote sender, SHALL still be refused
+`overview.get` and `notifications.list` with `forbidden_topic`. The local
+owner and the Lead-confined caller remain exempt.
+
+#### Scenario: A paired device reads its filtered overview without the notifications topic
+
+- **WHEN** a peer-bound device with read scope and the `overview.get`
+  capability calls `overview.get` without a `notifications` topic grant
+- **THEN** the request succeeds with the filtered device overview
+
+#### Scenario: A device still needs the notifications topic for its inbox
+
+- **WHEN** a peer-bound device without a `notifications` topic grant calls
+  `notifications.list`
+- **THEN** the request is refused with `forbidden_topic`
+
+#### Scenario: Ordinary pairings and admitted dispatches still need the notifications topic
+
+- **WHEN** an ordinary pairing without `--allow-topic notifications`, or an
+  in-process dispatch admitted for a remote sender, calls `overview.get` or
+  `notifications.list`
+- **THEN** the request is refused with `forbidden_topic`

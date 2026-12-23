@@ -854,6 +854,7 @@ fn check_tailnet_node_identity(
 fn normalize_tailnet_fqdn(host: &str) -> String {
     host.rsplit_once('@')
         .map_or(host, |(_, hostname)| hostname)
+        .trim()
         .trim_end_matches('.')
         .to_ascii_lowercase()
 }
@@ -995,6 +996,25 @@ mod tests {
 
         assert!(check_tailnet_node_identity(&cfg, "box.example", "node:replacement", &[]).is_err());
         assert!(check_tailnet_node_identity(&cfg, "box.example", "node:original", &[]).is_ok());
+    }
+
+    #[test]
+    fn tailnet_promotion_normalizes_surrounding_whitespace_in_ssh_host() {
+        let (_, mut existing) =
+            thegn_core::host_config::parse_host_target("me@box.tailnet.ts.net", None).unwrap();
+        existing.tailnet_node_id = Some("node:original".into());
+        existing.ssh.host = "me@box.tailnet.ts.net. ".into();
+        let definitions = vec![("box".into(), existing)];
+
+        let error = check_tailnet_node_identity(
+            &Config::default(),
+            "box.tailnet.ts.net",
+            "node:replacement",
+            &definitions,
+        )
+        .unwrap_err();
+        let message = crate::user_error_message(&error);
+        assert!(message.contains("already pinned"), "{message}");
     }
 
     #[test]

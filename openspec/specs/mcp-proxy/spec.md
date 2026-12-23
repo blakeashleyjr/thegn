@@ -60,6 +60,46 @@ is inspectable.
 - **THEN** `delete_page` is absent from the aggregated list and a direct call
   to `<upstream>__delete_page` is refused by the proxy
 
+Upstream tool names are untrusted input. Both the upstream's raw tool name and
+the joined `<upstream>__<tool>` name the proxy re-advertises MUST be inside the
+MCP tool-name charset (`[A-Za-z0-9_.-]`, 1–128 bytes); a name failing either
+check MUST be neither advertised nor callable, and is counted rather than
+echoed. A direct-launch `[mcp_servers.<name>]` label that is a valid settings
+key but not a valid tool-name prefix (for example `ops/docs`) therefore exposes
+no proxy tools. A tool name MUST NOT claim a namespaced name inside a sibling
+upstream's configured namespace: upstream `a` advertising `b__c` never shadows
+upstream `a__b`'s tool `c`, whatever the processing order, and the namespace
+stays reserved even when the sibling is configured but unavailable (failed
+handshake or withheld context).
+
+#### Scenario: A tool name cannot shadow a sibling upstream
+
+- **WHEN** upstream `a` advertises a tool `b__c` and upstream `a__b`
+  advertises `c`, both exposed
+- **THEN** `a__b__c` routes to upstream `a__b`'s `c`, and `a`'s `b__c` is
+  reported as a collision
+
+#### Scenario: An unavailable sibling still owns its namespace
+
+- **WHEN** upstreams `a` and `a__b` are configured and exposed but `a__b`
+  fails to spawn or is withheld, and `a` advertises `b__c`
+- **THEN** `a__b__c` is absent from `tools/list` and unroutable, and `a`'s
+  rejected tool is counted as a collision
+
+#### Scenario: Control characters in a tool name are refused
+
+- **WHEN** an exposed upstream advertises a tool whose name contains a
+  control character or exceeds 128 bytes
+- **THEN** that tool is absent from `tools/list` and unroutable
+
+#### Scenario: Advertised proxy names stay within the tool-name limits
+
+- **WHEN** upstream `x` advertises a raw tool name that is valid but becomes
+  longer than 128 bytes once `x__` is prepended, or a configured label such as
+  `ops/docs` is proxied
+- **THEN** the overlong or slash-containing tool name is absent from
+  `tools/list` and unroutable
+
 ### Requirement: Upstreams are supervised, shared, and resource-bounded
 
 When the pane daemon is enabled, upstream server processes SHALL be owned by
@@ -144,11 +184,21 @@ reconcile that changes the advertised tool set, the proxy MUST emit
 - **THEN** the same profile remains authorized and `mcp_proxy.profile_env`
   returns its updated membership and resolved env
 
+#### Scenario: An undeclared Lead profile names no other profile
+
+- **WHEN** the Lead requests its `[lead] mcp_profile` via
+  `mcp_proxy.profile_env` and the profile is not declared in
+  `[mcp_proxy.profiles]`
+- **THEN** the request is refused without enumerating other declared profiles,
+  while an admin caller keeps the full diagnostic
+
 #### Scenario: Failed config admission refuses profile env
 
 - **WHEN** the config reload for `mcp_proxy.profile_env` fails
 - **THEN** the request is refused and does not answer from the daemon's boot
-  snapshot or a retained display-only generation
+  snapshot or a retained display-only generation, and operator admission
+  diagnostics (including source paths) are disclosed only to admin callers
+  and never to a confined Lead
 
 ### Requirement: The proxy holds upstream credentials; agents never see them
 
@@ -304,14 +354,17 @@ When the repository has no commits and symbolic HEAD names an unborn branch,
 ### Requirement: Proxy state is inspectable via status and doctor
 
 `mcp_proxy.status` SHALL report, per upstream instance: running state,
-partition key, breaker state, health-check recency, exposed tool count, and
+partition key, breaker state, health-check recency, exposed tool count, hidden
+tool count, rejected (invalid-name) tool count, collision tool count, and
 withheld-connection reasons. `thegn doctor` SHALL probe each exposed upstream
-(spawnability/handshake, tool count against the filter) and the keyring
-backend, reporting per the provider-seam Probe contract.
+(spawnability/handshake, exposed/hidden/rejected/collision tool counts against
+the filter) and the keyring backend, reporting per the provider-seam Probe
+contract. Diagnostics MUST carry rejected and colliding tool counts without
+echoing raw invalid tool names.
 
 #### Scenario: Doctor shows the policy and the health
 
 - **WHEN** `thegn doctor` runs with exposed upstreams configured
-- **THEN** each upstream is listed with its handshake result, exposed/hidden
-  tool counts, and scope, and the keyring backend reports available or
-  reserved
+- **THEN** each upstream is listed with its handshake result,
+  exposed/hidden/rejected/collision tool counts, and scope, and the keyring
+  backend reports available or reserved

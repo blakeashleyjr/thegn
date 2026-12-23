@@ -429,7 +429,10 @@ pub async fn client_for(mut opts: ResolveOpts) -> Result<MediaClient, Unavailabl
             mpris_client(&opts).await
         }
         BackendKind::Mpv => mpv_client(&opts),
-        BackendKind::Mpd => mpd_client(&mut opts).await,
+        BackendKind::Mpd => {
+            let password = opts.mpd_password.take();
+            mpd_client(&opts.mpd_socket, password).await
+        }
         BackendKind::Smtc => {
             if !cfg!(windows) {
                 return Err(Unavailable::NotOnThisPlatform(kind));
@@ -481,20 +484,21 @@ async fn auto_client(opts: &mut ResolveOpts) -> Option<MediaClient> {
 /// source alone; several ⇒ an [`aggregate::Aggregate`].
 #[cfg(target_os = "linux")]
 async fn linux_auto_client(opts: &mut ResolveOpts) -> Option<MediaClient> {
-    let mut sources: Vec<MediaClient> = Vec::new();
-    if let Ok(Some(c)) = tokio::time::timeout(DISCOVERY_PROBE_BUDGET, mpris_client(opts)).await {
-        sources.push(c);
-    }
     // The implicit default endpoint is never dialled by `auto`: that probe was
     // a TCP connect to 127.0.0.1 on a first run, with no user intent behind it.
     // MPD joins `auto` only when the endpoint was configured (`[media.mpd]`
     // socket or `MPD_HOST`); `backend = "mpd"` always dials. A configured but
-    // stalled endpoint still only costs its own probe window.
-    if auto_probes_mpd(&opts.mpd_socket)
-        && let Ok(Some(c)) = tokio::time::timeout(DISCOVERY_PROBE_BUDGET, mpd_client(opts)).await
-    {
-        sources.push(c);
-    }
+    // stalled endpoint still only costs its own probe window, and that window
+    // overlaps the MPRIS probe instead of following it.
+    let mpd_probe = if auto_probes_mpd(&opts.mpd_socket) {
+        // Taken out first so both probes can share `opts` immutably.
+        let password = opts.mpd_password.take();
+        Some(mpd_client(&opts.mpd_socket, password))
+    } else {
+        None
+    };
+    let mut sources: Vec<MediaClient> =
+        join_discovery_probes(DISCOVERY_PROBE_BUDGET, mpris_client(opts), mpd_probe).await;
     // Only add mpv when its socket is actually present, else it just fails every
     // poll. mpv-via-`mpv-mpris` still shows up through the MPRIS source above.
     if !opts.mpv_socket.is_empty() && std::path::Path::new(&opts.mpv_socket).exists() {
@@ -508,6 +512,26 @@ async fn linux_auto_client(opts: &mut ResolveOpts) -> Option<MediaClient> {
             opts.players_priority.clone(),
         ))),
     }
+}
+
+/// Run the two independent discovery probes concurrently, each under its own
+/// `budget`, and return the sources that answered in the fixed `first`-then-
+/// `second` order (whichever finished first). `second` is `None` when that
+/// source is not probed at all.
+#[cfg(any(target_os = "linux", test))]
+async fn join_discovery_probes<T>(
+    budget: Duration,
+    first: impl Future<Output = Option<T>>,
+    second: Option<impl Future<Output = Option<T>>>,
+) -> Vec<T> {
+    let second = async {
+        match second {
+            Some(probe) => tokio::time::timeout(budget, probe).await.ok().flatten(),
+            None => None,
+        }
+    };
+    let (first, second) = tokio::join!(tokio::time::timeout(budget, first), second);
+    first.ok().flatten().into_iter().chain(second).collect()
 }
 
 /// Whether `auto` may dial MPD: only for an endpoint the user chose.
@@ -594,11 +618,11 @@ fn mpv_client(opts: &ResolveOpts) -> Option<MediaClient> {
 
 /// Build the native MPD backend, probing that the daemon actually answers so a
 /// dead endpoint doesn't sit in the aggregator. `None` when unreachable.
-async fn mpd_client(opts: &mut ResolveOpts) -> Option<MediaClient> {
-    if opts.mpd_socket.is_empty() {
+async fn mpd_client(socket: &str, password: Option<MpdPassword>) -> Option<MediaClient> {
+    if socket.is_empty() {
         return None;
     }
-    let endpoint = match mpd::MpdEndpoint::resolve(&opts.mpd_socket, opts.mpd_password.take()) {
+    let endpoint = match mpd::MpdEndpoint::resolve(socket, password) {
         Ok(ep) => ep,
         Err(e) => {
             // Configuration error: surface it, never dial a guessed endpoint.
@@ -657,6 +681,7 @@ mod spawn_ratchet_tests;
 #[cfg(test)]
 mod resolve_tests {
     use super::{BackendKind, ResolveOpts, Unavailable, client_for};
+    use std::time::Duration;
 
     fn opts(backend: BackendKind) -> ResolveOpts {
         ResolveOpts {
@@ -703,6 +728,41 @@ mod resolve_tests {
         assert!(!super::auto_probes_mpd(" "));
         assert!(super::auto_probes_mpd("music.lan:6600"));
         assert!(super::auto_probes_mpd("/run/mpd/socket"));
+    }
+
+    /// THE-3840: the probes overlap. The first can only finish once the second
+    /// has run, so a serial runner times the first out and loses it.
+    #[tokio::test]
+    async fn discovery_probes_run_concurrently_in_fixed_order() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let first = async move { rx.await.ok().map(|()| "mpris") };
+        let second = async move { tx.send(()).ok().map(|()| "mpd") };
+        let sources =
+            super::join_discovery_probes(Duration::from_secs(5), first, Some(second)).await;
+        assert_eq!(sources, ["mpris", "mpd"]);
+    }
+
+    /// A stalled second probe costs only its own window and never drops the
+    /// first source; an unprobed second source is simply absent.
+    #[tokio::test]
+    async fn discovery_probe_stall_or_absence_keeps_the_other_source() {
+        let stalled = std::future::pending::<Option<&str>>();
+        let sources = super::join_discovery_probes(
+            Duration::from_millis(20),
+            async { Some("mpris") },
+            Some(stalled),
+        )
+        .await;
+        assert_eq!(sources, ["mpris"]);
+
+        let unprobed: Option<std::future::Ready<Option<&str>>> = None;
+        let sources = super::join_discovery_probes(
+            Duration::from_millis(20),
+            std::future::pending::<Option<&str>>(),
+            unprobed,
+        )
+        .await;
+        assert!(sources.is_empty());
     }
 
     #[test]

@@ -99,7 +99,10 @@ fn notify_prq(
             worktree_path: worktree.to_string(),
         };
         ctx.event_bus.publish_with_notification(
-            &thegn_core::event_bus::Event::NotificationReceived { notification: n },
+            &thegn_core::event_bus::Event::NotificationReceived {
+                notification: n,
+                priority: dec.effective_priority,
+            },
         );
     }
     let (k, src, wt, msg) = (
@@ -207,12 +210,55 @@ pub(crate) fn spawn_drive(tx: &PrqTx, waker: &TerminalWaker, cfg: Config, any_pa
     let tx = tx.clone();
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
-        drive_blocking(&cfg, &any_path, DriveMode::Ui, |m: PrqMsg| {
+        let send = |m: PrqMsg| {
             if tx.send(m).is_ok() {
                 let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
             }
+        };
+        with_pass_terminal(&send, |send| {
+            drive_blocking(&cfg, &any_path, DriveMode::Ui, send);
         });
     });
+}
+
+/// Ensures an off-loop refresh pass always ends with a pass-ending message,
+/// even when its worker unwinds first: the loop's one-pass-at-a-time latch
+/// (`prq_inflight`) is cleared only by [`PrqMsg::Done`] or [`PrqMsg::Failed`],
+/// so a panicking pass would otherwise wedge the ticker, `D` and the palette
+/// refresh for the rest of the session. Mirrors the merge queue's guard.
+struct PassTerminalGuard<'a> {
+    send: &'a dyn Fn(PrqMsg),
+    ended: std::cell::Cell<bool>,
+}
+
+impl<'a> PassTerminalGuard<'a> {
+    fn new(send: &'a dyn Fn(PrqMsg)) -> Self {
+        Self {
+            send,
+            ended: std::cell::Cell::new(false),
+        }
+    }
+
+    fn send(&self, message: PrqMsg) {
+        if message.ends_refresh() {
+            self.ended.set(true);
+        }
+        (self.send)(message);
+    }
+}
+
+impl Drop for PassTerminalGuard<'_> {
+    fn drop(&mut self) {
+        if !self.ended.get() {
+            (self.send)(PrqMsg::Failed("PR queue refresh ended unexpectedly".into()));
+        }
+    }
+}
+
+/// Run one refresh pass behind a `PassTerminalGuard`.
+fn with_pass_terminal(send: &dyn Fn(PrqMsg), pass: impl FnOnce(&dyn Fn(PrqMsg))) {
+    let terminal = PassTerminalGuard::new(send);
+    pass(&|message| terminal.send(message));
 }
 
 /// Who runs a PR queue pass (THE-2211).
@@ -543,11 +589,11 @@ pub(crate) fn queue_pr(
 }
 
 /// Queue the current worktree's pull request, off the loop (it asks the forge).
-pub(crate) fn spawn_add(tx: &PrqTx, waker: &TerminalWaker, worktree: PathBuf) {
+pub(crate) fn spawn_add(tx: &PrqTx, waker: &TerminalWaker, cfg: Config, worktree: PathBuf) {
     let tx = tx.clone();
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
-        add_blocking(&worktree, |m: PrqMsg| {
+        add_blocking(&cfg, &worktree, |m: PrqMsg| {
             if tx.send(m).is_ok() {
                 let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
             }
@@ -555,12 +601,34 @@ pub(crate) fn spawn_add(tx: &PrqTx, waker: &TerminalWaker, worktree: PathBuf) {
     });
 }
 
+/// The repository policy gate for a TUI add, the same rule `thegn pr queue
+/// add` and the daemon's `pr_queue.add` apply: a refused trusted overlay is
+/// reported as itself, and a queue the repository's resolved `[pr_queue]`
+/// turned off queues nothing. **Blocking** (git derives the workspace slug).
+fn add_gate(cfg: &Config, root: &std::path::Path) -> Result<(), String> {
+    if let Some(refusal) = cfg.workspace_overlay_refusal(root) {
+        return Err(format!("{}: {refusal}", root.display()));
+    }
+    if !cfg.repo_pr_queue(root).enabled {
+        return Err(
+            "PR queue is off for this repository — set [pr_queue] enabled = true (or \
+             [workspace.<slug>.pr_queue] enabled = true for just this repo)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// The blocking body of [`spawn_add`], separated so its reports are testable.
-fn add_blocking(worktree: &std::path::Path, send: impl Fn(PrqMsg)) {
+fn add_blocking(cfg: &Config, worktree: &std::path::Path, send: impl Fn(PrqMsg)) {
     let Some(root) = crate::integrate::main_checkout(worktree) else {
         send(PrqMsg::Refused("not inside a git repository".into()));
         return;
     };
+    if let Err(refusal) = add_gate(cfg, &root) {
+        send(PrqMsg::Refused(refusal));
+        return;
+    }
     let wt = worktree.to_string_lossy().into_owned();
     let loc = thegn_core::remote::GitLoc::from_db(&wt, None);
     let forges = crate::forge_handle::get();
@@ -1005,7 +1073,10 @@ pub(crate) fn drain_msgs(
                     &message,
                     &event.worktree_path,
                 );
-                let bus_event = thegn_core::event_bus::Event::NotificationReceived { notification };
+                let bus_event = thegn_core::event_bus::Event::NotificationReceived {
+                    notification,
+                    priority: decision.effective_priority,
+                };
                 if decision.desktop {
                     ctx.event_bus.publish_with_notification(&bus_event);
                 } else {
@@ -1191,7 +1262,7 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: PrqKeyCtx) -> bool {
     };
 
     match action {
-        PrqAction::Add => spawn_add(ctx.tx, ctx.waker, ctx.active_wt.clone()),
+        PrqAction::Add => spawn_add(ctx.tx, ctx.waker, ctx.cfg.clone(), ctx.active_wt.clone()),
         PrqAction::Refresh => {
             if *ctx.inflight {
                 ctx.toasts.info_ttl(
@@ -1664,6 +1735,47 @@ mod tests {
         assert!(
             matches!(&sent[0], PrqMsg::Failed(message) if message.contains("pr_queue")),
             "an unreadable local queue must be a failed pass, not an empty one"
+        );
+    }
+
+    #[test]
+    fn add_refuses_a_repo_disabled_queue_before_any_forge_work() {
+        // `[pr_queue] enabled` is on globally (so the `a` key is armed), but
+        // the repository's own block turned the queue off: the CLI and the
+        // daemon refuse this add, and so must the TUI.
+        let (state, repo) = refused_acme();
+        let mut cfg = Config::default();
+        cfg.pr_queue.enabled = true;
+        let mut ws = thegn_core::config::WorkspaceConfig {
+            repo_path: Some(repo.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        ws.pr_queue.enabled = Some(false);
+        cfg.workspace.insert("acme".into(), ws);
+        let sent = collect(|send| add_blocking(&cfg, &repo, send));
+        assert_eq!(sent.len(), 1);
+        assert!(
+            matches!(&sent[0], PrqMsg::Refused(m) if m.contains("PR queue is off for this repository")),
+            "a repo-disabled queue must refuse the add"
+        );
+        assert!(
+            !state.state_home().join("thegn/thegn.db").exists(),
+            "a refused add must not reach the queue table"
+        );
+    }
+
+    #[test]
+    fn add_refuses_an_ambiguous_overlay_before_any_forge_work() {
+        let (_state, repo) = refused_acme();
+        let mut cfg = Config::default();
+        cfg.pr_queue.enabled = true;
+        cfg.workspace.insert("acme".into(), Default::default());
+        cfg.workspace.insert("ACME".into(), Default::default());
+        let sent = collect(|send| add_blocking(&cfg, &repo, send));
+        assert_eq!(sent.len(), 1);
+        assert!(
+            matches!(&sent[0], PrqMsg::Refused(m) if m.contains("refused") && m.contains("`ACME`")),
+            "the overlay refusal must be reported, not an add"
         );
     }
 
@@ -2210,6 +2322,59 @@ mod tests {
     }
 
     #[test]
+    fn pass_terminal_reports_an_unexpected_worker_unwind() {
+        let sent = std::cell::RefCell::new(Vec::new());
+        let send = |m: PrqMsg| sent.borrow_mut().push(m);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_pass_terminal(&send, |send| {
+                send(step(0));
+                panic!("worker panic");
+            });
+        }));
+        assert!(result.is_err());
+        let sent = sent.into_inner();
+        assert!(matches!(sent.first(), Some(PrqMsg::Step { .. })));
+        assert!(
+            matches!(sent.as_slice(), [_, PrqMsg::Failed(m)] if m == "PR queue refresh ended unexpectedly"),
+            "an unwinding pass must still end the refresh"
+        );
+    }
+
+    #[test]
+    fn pass_terminal_adds_nothing_after_a_pass_ending_message() {
+        let sent = collect(|send| {
+            with_pass_terminal(send, |send| send(PrqMsg::Done(Box::default())));
+        });
+        assert!(matches!(sent.as_slice(), [PrqMsg::Done(_)]));
+        let sent = collect(|send| {
+            with_pass_terminal(send, |send| send(PrqMsg::Failed("db: gone".into())));
+        });
+        assert!(matches!(sent.as_slice(), [PrqMsg::Failed(m)] if m == "db: gone"));
+    }
+
+    #[test]
+    fn a_panicking_pass_clears_the_inflight_latch_through_the_drain() {
+        with_prq_ctx(|ctx| {
+            *ctx.inflight = true;
+            let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+            let send = |m: PrqMsg| {
+                assert!(tx.send(m).is_ok());
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_pass_terminal(&send, |_| panic!("worker panic"));
+            }));
+            assert!(result.is_err());
+            let mut budget = crate::ingress_budget::IterationBudget::new(
+                Instant::now(),
+                crate::ingress_budget::LOOP_DEADLINE,
+                false,
+            );
+            assert!(!drain_msgs(&mut rx, ctx, &mut budget, &mut 0usize));
+            assert!(!*ctx.inflight, "the next refresh must be able to start");
+        });
+    }
+
+    #[test]
     fn a_failed_mutation_never_ends_the_running_refresh_pass() {
         // A `D` pass is in flight (the loop's latch is set); an `x`/`c`/`a`
         // that fails meanwhile must not clear it, or the next `D` or ticker
@@ -2227,7 +2392,9 @@ mod tests {
                 send,
             )
         }));
-        sent.extend(collect(|send| add_blocking(&not_a_repo, send)));
+        sent.extend(collect(|send| {
+            add_blocking(&Config::default(), &not_a_repo, send)
+        }));
         assert_eq!(sent.len(), 3);
         for msg in &sent {
             assert!(

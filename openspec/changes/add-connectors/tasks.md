@@ -42,7 +42,7 @@ before this change can claim complete item coverage.
 
 - [x] 3.1 Modify `terminal-hosts` requirement “Connection kind drives the
       spawned process” to include connector process spawning.
-- [ ] 3.2 Record WS09-P0-04 results in `design.md` and check the connector
+- [x] 3.2 Record WS09-P0-04 results in `design.md` and check the connector
       requirements against the selected mux behavior.
 - [ ] 3.3 Run strict OpenSpec validation after the complete item mapping is
       restored from the external plan.

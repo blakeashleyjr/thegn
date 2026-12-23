@@ -45,7 +45,10 @@ other than `WIN_PROTO_VERSION`, an empty or non-absolute `argv[0]`, relative
 `cwd` or filesystem-policy paths, NUL in any string, control characters in
 paths, profile, status or network policy strings, and empty or `=`-bearing or
 control-bearing environment names. Errors carry fixed strings or a chunk index
-only, never request content (B30).
+only, never request content (B30). For the same reason `Debug` on
+`WinSandboxRequest` prints environment names with their values redacted, and
+`Debug` on `WinNetPolicy::ProxyOnly` redacts `proxy_url`, which may carry a
+lease token.
 
 ## `win_cmdline` — argv quoting
 

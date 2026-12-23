@@ -9,13 +9,14 @@
 //! returns the moment a subsystem changes — a real event stream that keeps the
 //! ~0%-idle contract, parallel to MPRIS D-Bus signals.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::model::{LoopMode, MediaState};
-use crate::mpd_parse::{self, Pair};
+use crate::mpd_parse::{self, Pairs};
 use crate::{MediaBackend, MediaCaps, MediaError, MediaWatch};
 
 /// Maximum bytes in the `OK MPD <version>` greeting line.
@@ -195,8 +196,13 @@ impl MpdEndpoint {
     }
 }
 
+/// Parse a port: non-empty ASCII digits only. `u16::from_str` alone would
+/// also accept a leading `+`, and a caller-side trim would accept padding.
 fn parse_port(p: &str) -> Result<u16, MpdEndpointError> {
-    match p.trim().parse::<u16>() {
+    if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(MpdEndpointError::InvalidPort(p.to_string()));
+    }
+    match p.parse::<u16>() {
         Ok(n) if n != 0 => Ok(n),
         _ => Err(MpdEndpointError::InvalidPort(p.to_string())),
     }
@@ -248,6 +254,9 @@ struct MpdConn {
     // Bytes consumed from the transport but not yet terminated by `\n`.
     // Kept on the connection so dropping an `idle` future is safe.
     line_buffer: Vec<u8>,
+    // The buffered line was handed out (borrowed) by the previous read and is
+    // discarded at the start of the next one, so no reply line is copied out.
+    line_complete: bool,
     line_wire_bytes: usize,
     line_too_long: bool,
     idle_pending: bool,
@@ -281,6 +290,7 @@ impl MpdConn {
         let mut conn = MpdConn {
             io: BufReader::new(stream),
             line_buffer: Vec::new(),
+            line_complete: false,
             line_wire_bytes: 0,
             line_too_long: false,
             idle_pending: false,
@@ -317,7 +327,7 @@ impl MpdConn {
     /// Run one finite command under [`COMMAND_TIMEOUT`] and collect its
     /// `key: value` reply up to the terminating `OK` (an `ACK …` line becomes a
     /// [`MediaError::Backend`]).
-    async fn command(&mut self, cmd: &str) -> Result<Vec<Pair>, MediaError> {
+    async fn command(&mut self, cmd: &str) -> Result<Pairs, MediaError> {
         self.command_budget(cmd, Some(COMMAND_TIMEOUT)).await
     }
 
@@ -328,7 +338,7 @@ impl MpdConn {
         &mut self,
         cmd: &str,
         budget: Option<Duration>,
-    ) -> Result<Vec<Pair>, MediaError> {
+    ) -> Result<Pairs, MediaError> {
         // One command is exactly one frame: no embedded line breaks or NUL.
         if cmd.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
             return Err(MediaError::Backend(
@@ -343,13 +353,13 @@ impl MpdConn {
         }
     }
 
-    async fn command_inner(&mut self, cmd: &str) -> Result<Vec<Pair>, MediaError> {
+    async fn command_inner(&mut self, cmd: &str) -> Result<Pairs, MediaError> {
         let line = zeroize::Zeroizing::new(format!("{cmd}\n"));
         tokio::time::timeout(WRITE_TIMEOUT, self.io.get_mut().write_all(line.as_bytes()))
             .await
             .map_err(|_| MediaError::Backend("mpd write timed out".into()))?
             .map_err(|e| MediaError::Backend(format!("mpd write: {e}")))?;
-        let mut pairs = Vec::new();
+        let mut pairs = Pairs::default();
         let mut total = 0usize;
         loop {
             let Some((buf, line_bytes)) = self
@@ -380,13 +390,13 @@ impl MpdConn {
                     sanitize_diag(err)
                 )));
             }
-            if let Some(p) = mpd_parse::parse_line(t) {
+            if let Some((key, value)) = mpd_parse::parse_line(t) {
                 if pairs.len() >= MAX_RESPONSE_PAIRS {
                     return Err(MediaError::Backend(format!(
                         "mpd response exceeds {MAX_RESPONSE_PAIRS} rows"
                     )));
                 }
-                pairs.push(p);
+                pairs.push(key, value);
             }
         }
     }
@@ -394,10 +404,16 @@ impl MpdConn {
     /// Read one response line, retaining partial bytes across cancellation.
     /// An overlong line is drained through its newline and returned as `None`;
     /// its actual wire size is still charged against the response byte cap.
+    /// The line is borrowed from the connection's buffer (owned only when a
+    /// display tag needed lossy decoding) and stays valid until the next read.
     async fn next_response_line(
         &mut self,
         remaining_response_bytes: usize,
-    ) -> Result<Option<(Option<String>, usize)>, String> {
+    ) -> Result<Option<(Option<Cow<'_, str>>, usize)>, String> {
+        if self.line_complete {
+            self.line_buffer.clear();
+            self.line_complete = false;
+        }
         loop {
             let buf = self.io.fill_buf().await.map_err(|e| e.to_string())?;
             if buf.is_empty() {
@@ -424,15 +440,16 @@ impl MpdConn {
             let consumed = nl.map_or(take, |i| i + 1);
             self.io.consume(consumed);
             if nl.is_some() {
-                let parsed = if self.line_too_long {
+                let too_long = self.line_too_long;
+                let line_bytes = self.line_wire_bytes + 1;
+                self.line_wire_bytes = 0;
+                self.line_too_long = false;
+                self.line_complete = true;
+                let parsed = if too_long {
                     None
                 } else {
                     Some(decode_response_line(&self.line_buffer)?)
                 };
-                let line_bytes = self.line_wire_bytes + 1;
-                self.line_buffer.clear();
-                self.line_wire_bytes = 0;
-                self.line_too_long = false;
                 return Ok(Some((parsed, line_bytes)));
             }
         }
@@ -458,30 +475,34 @@ impl MpdConn {
             else {
                 return Err(MediaError::Backend("mpd closed the connection".into()));
             };
+            // Settle the outcome before touching `self` again: `line` borrows
+            // the connection's line buffer.
+            let outcome = match line.as_deref().map(|l| l.trim_end_matches('\r')) {
+                Some("OK") => Some(Ok(())),
+                Some(t) => t.strip_prefix("ACK").map(|err| {
+                    Err(MediaError::Backend(format!(
+                        "mpd ACK{}",
+                        sanitize_diag(err)
+                    )))
+                }),
+                None => None,
+            };
             self.idle_response_bytes += bytes;
-            let Some(line) = line else { continue };
-            let t = line.trim_end_matches('\r');
-            if t == "OK" {
+            if let Some(outcome) = outcome {
                 self.idle_pending = false;
                 self.idle_response_bytes = 0;
-                return Ok(());
-            }
-            if let Some(err) = t.strip_prefix("ACK") {
-                self.idle_pending = false;
-                self.idle_response_bytes = 0;
-                return Err(MediaError::Backend(format!(
-                    "mpd ACK{}",
-                    sanitize_diag(err)
-                )));
+                return outcome;
             }
         }
     }
 }
 
 /// Decode MPD display tags lossily while keeping protocol and identity fields strict.
-fn decode_response_line(bytes: &[u8]) -> Result<String, String> {
+/// Valid UTF-8 (the normal case) is borrowed; only a lossily decoded display
+/// tag is owned.
+fn decode_response_line(bytes: &[u8]) -> Result<Cow<'_, str>, String> {
     match std::str::from_utf8(bytes) {
-        Ok(line) => Ok(line.to_string()),
+        Ok(line) => Ok(Cow::Borrowed(line)),
         Err(_) => {
             let key_end = bytes.iter().position(|byte| *byte == b':');
             let is_display_tag = key_end.is_some_and(|end| {
@@ -489,7 +510,7 @@ fn decode_response_line(bytes: &[u8]) -> Result<String, String> {
                 key == b"Title" || key == b"Artist" || key == b"Album" || key == b"AlbumArtist"
             });
             if is_display_tag {
-                Ok(String::from_utf8_lossy(bytes).into_owned())
+                Ok(Cow::Owned(String::from_utf8_lossy(bytes).into_owned()))
             } else {
                 Err("line is not valid UTF-8".to_string())
             }
@@ -566,8 +587,8 @@ impl Mpd {
         let caps = caps_from_commands(&commands);
         let commands = commands
             .iter()
-            .filter(|(key, _)| key == "command")
-            .map(|(_, value)| value.clone())
+            .filter(|(key, _)| *key == "command")
+            .map(|(_, value)| value.to_string())
             .collect();
         Ok(Mpd { ep, caps, commands })
     }
@@ -714,7 +735,7 @@ impl Mpd {
     }
 }
 
-fn parse_loop_status(status: &[Pair]) -> Result<(u8, String), MediaError> {
+fn parse_loop_status(status: &Pairs) -> Result<(u8, String), MediaError> {
     let repeat = match mpd_parse::field(status, "repeat") {
         Some("0") => 0,
         Some("1") => 1,
@@ -739,7 +760,7 @@ fn parse_loop_status(status: &[Pair]) -> Result<(u8, String), MediaError> {
     Ok((repeat, single.to_string()))
 }
 
-fn caps_from_commands(commands: &[Pair]) -> MediaCaps {
+fn caps_from_commands(commands: &Pairs) -> MediaCaps {
     let has = |name: &str| {
         commands
             .iter()
@@ -763,7 +784,7 @@ fn caps_from_commands(commands: &[Pair]) -> MediaCaps {
 
 /// Observed volume from a `status` reply: `Ok(None)` when MPD reports none
 /// (no mixer: field absent or the `-1` sentinel); `Err` when malformed.
-fn parse_volume(status: &[Pair]) -> Result<Option<u8>, MediaError> {
+fn parse_volume(status: &Pairs) -> Result<Option<u8>, MediaError> {
     let Some(v) = mpd_parse::field(status, "volume") else {
         return Ok(None);
     };
@@ -1290,6 +1311,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn borrowed_reply_lines_do_not_leak_into_the_next_row() {
+        // THE-3844: a line is now borrowed from the connection buffer and only
+        // discarded by the next read, so a shorter row after a longer one (and
+        // a row after a lossily decoded or oversized one) must start clean.
+        let mut reply = b"Title: a much longer title than the rest\nfile: a.flac\n".to_vec();
+        reply.extend_from_slice(b"Artist: caf\xff\nAlbum: x\nTime: 3\r\n");
+        reply
+            .extend_from_slice(format!("comment: {}\n", "x".repeat(MAX_LINE_BYTES + 1)).as_bytes());
+        reply.extend_from_slice(b"Id: 7\nOK\n");
+        let ep = fake_server(b"OK MPD 0.23.0\n".to_vec(), reply).await;
+        let mut c = MpdConn::dial(&ep).await.unwrap();
+        let rows = c.command("currentsong").await.unwrap();
+        assert_eq!(
+            rows.iter().collect::<Vec<_>>(),
+            [
+                ("Title", "a much longer title than the rest"),
+                ("file", "a.flac"),
+                ("Artist", "caf\u{fffd}"),
+                ("Album", "x"),
+                ("Time", "3"),
+                ("Id", "7"),
+            ]
+        );
+    }
+
+    #[test]
+    fn valid_utf8_reply_lines_are_borrowed_not_copied() {
+        // THE-3844: only a lossily decoded display tag may own its text.
+        let line = b"songid: 12";
+        assert!(matches!(
+            decode_response_line(line),
+            Ok(Cow::Borrowed("songid: 12"))
+        ));
+        assert!(matches!(
+            decode_response_line(b"Title: caf\xff"),
+            Ok(Cow::Owned(_))
+        ));
+        assert!(decode_response_line(b"songid: 1\xff").is_err());
+    }
+
+    #[tokio::test]
     async fn non_utf8_identity_line_is_rejected() {
         let reply = b"songid: 1\xff\nOK\n".to_vec();
         let ep = fake_server(b"OK MPD 0.23.0\n".to_vec(), reply).await;
@@ -1422,6 +1484,22 @@ mod tests {
             tcp("host:"),
             Err(MpdEndpointError::InvalidPort(_))
         ));
+        // THE-3780: `u16` parsing accepts a leading `+`, and the old trim
+        // accepted padding; both are non-numeric port text.
+        for bad in [
+            "host:+80",
+            "host: 80",
+            "host:80 x",
+            "host:-80",
+            "[::1]:+80",
+            "[::1]: 80",
+        ] {
+            assert!(
+                matches!(tcp(bad), Err(MpdEndpointError::InvalidPort(_))),
+                "{bad:?} must be an invalid port"
+            );
+        }
+        assert_eq!(tcp("host:080"), Ok(("host".into(), 80)));
         assert_eq!(tcp(":6600"), Err(MpdEndpointError::EmptyHost));
         assert!(matches!(
             tcp("::1"),
@@ -1446,11 +1524,15 @@ mod tests {
 
     #[test]
     fn volume_parse_never_fabricates() {
-        let p = |v: &str| mpd_parse::parse_line(&format!("volume: {v}")).unwrap();
-        assert_eq!(parse_volume(&[]).unwrap(), None);
-        assert_eq!(parse_volume(&[p("-1")]).unwrap(), None);
-        assert_eq!(parse_volume(&[p("40")]).unwrap(), Some(40));
-        assert!(parse_volume(&[p("loud")]).is_err());
+        let p = |v: &str| {
+            let mut status = Pairs::default();
+            status.push("volume", v);
+            status
+        };
+        assert_eq!(parse_volume(&Pairs::default()).unwrap(), None);
+        assert_eq!(parse_volume(&p("-1")).unwrap(), None);
+        assert_eq!(parse_volume(&p("40")).unwrap(), Some(40));
+        assert!(parse_volume(&p("loud")).is_err());
         assert_eq!(relative_volume(40, 0.05), 45);
         assert_eq!(relative_volume(98, 0.05), 100);
     }
@@ -1458,10 +1540,11 @@ mod tests {
     #[test]
     fn command_capabilities_require_each_advertised_command() {
         let pairs = |names: &[&str]| {
-            names
-                .iter()
-                .map(|name| ("command".to_string(), (*name).to_string()))
-                .collect::<Vec<_>>()
+            let mut out = Pairs::default();
+            for name in names {
+                out.push("command", name);
+            }
+            out
         };
         let caps = caps_from_commands(&pairs(&[
             "status", "setvol", "random", "repeat", "single", "seekcur", "idle",

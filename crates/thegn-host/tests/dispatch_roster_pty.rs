@@ -309,6 +309,61 @@ fn hostile_roster_json_round_trips_the_stored_text() {
     );
 }
 
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "process integration test runs the isolated CLI under test"
+)]
+// The row carries a durable exit stamp and no artifact, so the reap plan is
+// actionable without a daemon; apply then writes the failed transition. JSON
+// output is one document per invocation, so extra human transition lines would
+// make the document unparseable.
+fn dispatch_reap_apply_json_emits_one_document() {
+    let state = IsolatedState::new();
+    let runtime = runtime_dir();
+    let id = seed(state.root());
+    let db_path = state.root().join("state/thegn/thegn.db");
+    let connection = rusqlite::Connection::open(&db_path).expect("open initialized database");
+    connection
+        .execute(
+            "UPDATE agent_dispatches SET exit_code=1, exited_at_ms=1 WHERE id=?1",
+            rusqlite::params![id],
+        )
+        .expect("stamp the seeded worker exit");
+    drop(connection);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_thegn"))
+        .args(["dispatch", "reap", "--apply", "--json"])
+        .current_dir(state.root())
+        .envs(state_env_all(state.root()))
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env_remove("THEGN_LOG")
+        .env_remove("THEGN_DATABASE_MIGRATION_EXECUTABLE")
+        .env_remove("THEGN_DATABASE_MIGRATION_AUTHORITY")
+        .env_remove("THEGN_DISPATCH_CAPABILITY")
+        .env_remove("THEGN_WORKTREE")
+        .output()
+        .expect("run isolated reap --apply --json");
+    assert!(
+        output.status.success(),
+        "dispatch reap --apply --json failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .expect("dispatch reap --apply --json emits exactly one JSON document");
+    assert_eq!(document["applied"], true);
+
+    let connection = rusqlite::Connection::open(&db_path).expect("reopen initialized database");
+    let status: String = connection
+        .query_row(
+            "SELECT status FROM agent_dispatches WHERE id=?1",
+            rusqlite::params![id],
+            |row| row.get(0),
+        )
+        .expect("read reaped row status");
+    assert_eq!(status, "failed");
+}
+
 // Positive control: human dispatch rendering was sanitized before this lane;
 // these commands must keep that behavior while proving the hostile row prints.
 #[test]

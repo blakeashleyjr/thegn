@@ -127,13 +127,14 @@ pub struct ManagedTool {
     layout: Layout,
 }
 
-/// Whether a name is safe and supported as a managed tool identifier. This is
-/// shared by config admission and host-side installation before path access.
+/// Whether a name is safe and supported as a managed tool identifier: 1–64
+/// ASCII letters, digits, `.`, `_`, or `-`, starting with a letter or digit.
+/// Shared by config admission and host-side installation before path access.
 pub fn valid_tool_name(value: &str) -> bool {
     (1..=64).contains(&value.len())
         && value != "."
         && value != ".."
-        && !matches!(value.as_bytes()[0], b'-' | b'.')
+        && value.as_bytes()[0].is_ascii_alphanumeric()
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))

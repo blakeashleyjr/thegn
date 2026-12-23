@@ -6,8 +6,8 @@ use thegn_svc::control::{
     BindingSetReq, ControlApi, ControlError, ControlResult, EditorOpenRequest, FolderAssignReq,
     ForkSpec, GitDiffQuery, GitDiscardReq, GitStageLinesReq, GitSyncReq, InfoQuery,
     NotifyMarkAllReadReq, OpenSpec, PoolTargetReq, PrQueueAddReq, PrQueueRefreshReq,
-    SandboxProfileSetReq, SidebarReorderReq, WorkspaceAddReq, WorkspaceRemoveReq,
-    WorktreeCreateReq, WorktreeRemoveReq,
+    SandboxProfileSetReq, ShareStartReq, ShareStopReq, SidebarReorderReq, WorkspaceAddReq,
+    WorkspaceRemoveReq, WorktreeCreateReq, WorktreeRemoveReq,
 };
 
 /// Every audited Catalog action has one explicit dispatch row. This is kept
@@ -35,7 +35,9 @@ const CATALOG_DISPATCH: &[(&str, &str)] = &[
     ("quit-kill", "sessions.kill"),
     ("rollback", "git.discard"),
     ("sandbox-profile", "worktrees.sandbox_profile_set"),
+    ("share-worktree-port", "shares.start"),
     ("show-diff", "git.diff"),
+    ("stop-worktree-share", "shares.stop"),
     ("switch-account", "bindings.set"),
     ("switch-bundle", "bindings.set"),
     ("switch-identity", "bindings.set"),
@@ -75,6 +77,8 @@ fn has_catalog_dispatch(target: &str) -> bool {
             | "sessions.kill"
             | "sidebar.reorder"
             | "pool.target_adjust"
+            | "shares.start"
+            | "shares.stop"
             | "notify.mark_all_read"
             | "bindings.set"
             | "info.get"
@@ -439,6 +443,24 @@ pub(crate) async fn invoke(
                 })?;
                 value(api.pool_target_adjust(typed).await?)?
             }
+            // `port` (and optionally `reach`) come from the caller's prompt;
+            // the worktree defaults to the one the action was invoked on.
+            "shares.start" => value(
+                api.shares_start(action_args_with::<ShareStartReq>(
+                    &req,
+                    "worktree",
+                    req.worktree.as_deref(),
+                )?)
+                .await?,
+            )?,
+            "shares.stop" => value(
+                api.shares_stop(action_args_with::<ShareStopReq>(
+                    &req,
+                    "worktree",
+                    req.worktree.as_deref(),
+                )?)
+                .await?,
+            )?,
             "notify.mark_all_read" => {
                 api.notify_mark_all_read(action_args_with::<NotifyMarkAllReadReq>(
                     &req,

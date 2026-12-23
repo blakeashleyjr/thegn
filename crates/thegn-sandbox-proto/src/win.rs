@@ -29,7 +29,12 @@ pub const REQ_MAX_BYTES: usize = 1 << 20;
 ///
 /// `deny_unknown_fields` makes version skew fail closed: a field the helper
 /// does not know is an error rather than something silently dropped.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+///
+/// `Debug` is written by hand: it prints environment variable names with their
+/// values redacted and redacts `WinNetPolicy::ProxyOnly.proxy_url`, so neither
+/// protected field leaks through a logged request (B30). Other fields such as
+/// `argv` still print.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WinSandboxRequest {
     /// Must equal [`WIN_PROTO_VERSION`]; the helper refuses anything else.
@@ -50,6 +55,59 @@ pub struct WinSandboxRequest {
     /// PSEC container/profile name; `Some` only for the egress service launch.
     pub profile_name: Option<String>,
     pub status_path: Option<String>,
+}
+
+/// Placeholder printed by `Debug` in place of request content (B30).
+struct Redacted;
+
+impl fmt::Debug for Redacted {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("<redacted>")
+    }
+}
+
+/// `Debug` view of the workload environment: names only, values redacted.
+struct RedactedEnv<'a>(&'a [(String, String)]);
+
+impl fmt::Debug for RedactedEnv<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_map()
+            .entries(self.0.iter().map(|(name, _)| (name, Redacted)))
+            .finish()
+    }
+}
+
+impl fmt::Debug for WinSandboxRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Destructure so a new field is a compile error here rather than
+        // something that silently never reaches the redaction decision.
+        let Self {
+            version,
+            mode,
+            argv,
+            cwd,
+            env,
+            job,
+            mxc,
+            stdio,
+            profile_name,
+            status_path,
+        } = self;
+        formatter
+            .debug_struct("WinSandboxRequest")
+            .field("version", version)
+            .field("mode", mode)
+            .field("argv", argv)
+            .field("cwd", cwd)
+            .field("env", &RedactedEnv(env))
+            .field("job", job)
+            .field("mxc", mxc)
+            .field("stdio", stdio)
+            .field("profile_name", profile_name)
+            .field("status_path", status_path)
+            .finish()
+    }
 }
 
 impl WinSandboxRequest {
@@ -74,10 +132,7 @@ impl WinSandboxRequest {
             return Err(ProtoError::InvalidRequest);
         }
         if !self.env.iter().all(|(name, value)| {
-            !name.is_empty()
-                && !name.contains('=')
-                && !has_control(name)
-                && !value.contains('\0')
+            !name.is_empty() && !name.contains('=') && !has_control(name) && !value.contains('\0')
         }) {
             return Err(ProtoError::InvalidRequest);
         }
@@ -106,10 +161,7 @@ impl WinSandboxRequest {
             match &mxc.net {
                 WinNetPolicy::None | WinNetPolicy::Open => {}
                 WinNetPolicy::Outbound { deny, .. } => {
-                    if deny
-                        .iter()
-                        .any(|cidr| cidr.is_empty() || has_control(cidr))
-                    {
+                    if deny.iter().any(|cidr| cidr.is_empty() || has_control(cidr)) {
                         return Err(ProtoError::InvalidRequest);
                     }
                 }
@@ -146,7 +198,10 @@ fn is_absolute_windows_path(path: &str) -> bool {
     {
         return true;
     }
-    match path.strip_prefix("\\\\").or_else(|| path.strip_prefix("//")) {
+    match path
+        .strip_prefix("\\\\")
+        .or_else(|| path.strip_prefix("//"))
+    {
         Some(rest) => !rest.is_empty() && !rest.starts_with(['\\', '/']),
         None => false,
     }
@@ -263,7 +318,10 @@ pub struct WinFsPolicy {
 
 /// PSEC network policy, tagged by `kind` so an unknown policy fails closed.
 /// Deserialization checks fields per variant, including unit variants.
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+///
+/// `Debug` is written by hand: `proxy_url` may carry a lease token, so it is
+/// never printed (B30).
+#[derive(Clone, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum WinNetPolicy {
     /// Egress deny, ingress deny, host loopback deny.
@@ -282,6 +340,28 @@ pub enum WinNetPolicy {
         proxy_url: String,
         peer: Option<String>,
     },
+}
+
+impl fmt::Debug for WinNetPolicy {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => formatter.write_str("None"),
+            Self::Open => formatter.write_str("Open"),
+            Self::Outbound {
+                deny,
+                host_loopback,
+            } => formatter
+                .debug_struct("Outbound")
+                .field("deny", deny)
+                .field("host_loopback", host_loopback)
+                .finish(),
+            Self::ProxyOnly { proxy_url: _, peer } => formatter
+                .debug_struct("ProxyOnly")
+                .field("proxy_url", &Redacted)
+                .field("peer", peer)
+                .finish(),
+        }
+    }
 }
 
 struct NetworkPolicyFields;
@@ -531,39 +611,20 @@ pub fn encode_request_env(req: &WinSandboxRequest) -> Result<Vec<(String, String
 pub fn decode_request_env(
     env: &mut Vec<(String, String)>,
 ) -> Result<WinSandboxRequest, ProtoError> {
-    let mut chunks = Vec::new();
-    env.retain_mut(|(name, value)| match chunk_index(name) {
-        Some(suffix) => {
-            chunks.push((suffix.to_owned(), std::mem::take(value)));
-            false
-        }
-        None => true,
-    });
+    let Scrubbed {
+        chunks: mut numbered,
+        seen,
+        error,
+    } = scrub_request_chunks(env);
 
-    if chunks.is_empty() {
+    if seen == 0 {
         return Err(ProtoError::MissingRequest);
     }
-    // The encoder ends a chunk on a char boundary, so a chunk can be up to three
-    // bytes short of REQ_CHUNK_BYTES; bound the count by that shortest chunk so
-    // the decoder never refuses its own encoder's output. The total-size check
-    // below still applies.
-    if chunks.len() > REQ_MAX_BYTES.div_ceil(REQ_CHUNK_BYTES - 3) {
+    if seen > REQ_MAX_CHUNKS {
         return Err(ProtoError::RequestTooLarge);
     }
-
-    let mut numbered = Vec::with_capacity(chunks.len());
-    for (suffix, value) in chunks {
-        // `usize::from_str` accepts a leading `+`; a chunk key is digits only.
-        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(ProtoError::InvalidChunkKey);
-        }
-        let index = suffix
-            .parse::<usize>()
-            .map_err(|_| ProtoError::InvalidChunkKey)?;
-        if value.len() > REQ_CHUNK_BYTES {
-            return Err(ProtoError::ChunkTooLarge(index));
-        }
-        numbered.push((index, value));
+    if let Some(error) = error {
+        return Err(error);
     }
     numbered.sort_unstable_by_key(|(index, _)| *index);
     if let Some(pair) = numbered.windows(2).find(|pair| pair[0].0 == pair[1].0) {
@@ -597,6 +658,67 @@ pub fn decode_request_env(
         serde_json::from_str(&json).map_err(|_| ProtoError::InvalidJson)?;
     request.validate()?;
     Ok(request)
+}
+
+/// The most chunks a transport may carry. The encoder ends a chunk on a char
+/// boundary, so a chunk can be up to three bytes short of [`REQ_CHUNK_BYTES`];
+/// bounding the count by that shortest chunk means the decoder never refuses
+/// its own encoder's output. The total-size check still applies.
+const REQ_MAX_CHUNKS: usize = REQ_MAX_BYTES.div_ceil(REQ_CHUNK_BYTES - 3);
+
+/// What the scrub pass kept of the request-prefixed entries.
+struct Scrubbed {
+    /// The accepted chunks in environment order: at most [`REQ_MAX_CHUNKS`]
+    /// values of at most [`REQ_CHUNK_BYTES`] each.
+    chunks: Vec<(usize, String)>,
+    /// How many request-prefixed entries the environment held.
+    seen: usize,
+    /// The first malformed entry among the first [`REQ_MAX_CHUNKS`], if any.
+    error: Option<ProtoError>,
+}
+
+/// Remove every request-prefixed entry from `env`, keeping only what a valid
+/// transport could contain.
+///
+/// The count and per-value bounds are enforced here, as each entry is removed,
+/// so a hostile environment full of large prefixed variables is dropped entry
+/// by entry: nothing past the bounds, and nothing after the first malformed
+/// entry, is retained or copied.
+fn scrub_request_chunks(env: &mut Vec<(String, String)>) -> Scrubbed {
+    let mut scrubbed = Scrubbed {
+        chunks: Vec::new(),
+        seen: 0,
+        error: None,
+    };
+    env.retain_mut(|(name, value)| {
+        let Some(suffix) = chunk_index(name) else {
+            return true;
+        };
+        scrubbed.seen += 1;
+        if scrubbed.error.is_none() && scrubbed.seen <= REQ_MAX_CHUNKS {
+            match parse_chunk_key(suffix) {
+                None => scrubbed.error = Some(ProtoError::InvalidChunkKey),
+                Some(index) if value.len() > REQ_CHUNK_BYTES => {
+                    scrubbed.error = Some(ProtoError::ChunkTooLarge(index));
+                }
+                Some(index) => scrubbed.chunks.push((index, std::mem::take(value))),
+            }
+        }
+        false
+    });
+    if scrubbed.error.is_some() || scrubbed.seen > REQ_MAX_CHUNKS {
+        scrubbed.chunks = Vec::new();
+    }
+    scrubbed
+}
+
+/// A chunk key's decimal index, or `None` when the suffix is not digits only.
+fn parse_chunk_key(suffix: &str) -> Option<usize> {
+    // `usize::from_str` accepts a leading `+`; a chunk key is digits only.
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse().ok()
 }
 
 /// The chunk-index suffix of a request-named environment entry, if `name` names
@@ -637,6 +759,64 @@ mod tests {
             profile_name: None,
             status_path: Some(r"C:\work\status.json".to_owned()),
         }
+    }
+
+    /// B30: `{:?}` and `{:#?}` of a request must not print environment values
+    /// or the proxy URL (which may carry a lease token), at any nesting level.
+    #[test]
+    fn debug_redacts_env_values_and_proxy_url() {
+        let mut request = fixture();
+        request.env = vec![
+            ("API_TOKEN".to_owned(), "env-secret-value".to_owned()),
+            ("EMPTY".to_owned(), String::new()),
+        ];
+        let net = WinNetPolicy::ProxyOnly {
+            proxy_url: "http://lease-token-secret@127.0.0.1:1234".to_owned(),
+            peer: Some("profile-a".to_owned()),
+        };
+        request.mxc.as_mut().unwrap().net = net.clone();
+
+        let mxc = request.mxc.clone().unwrap();
+        let outputs = [
+            format!("{request:?}"),
+            format!("{request:#?}"),
+            format!("{mxc:?}"),
+            format!("{net:?}"),
+            format!("{net:#?}"),
+        ];
+        for output in &outputs {
+            assert!(!output.contains("env-secret-value"), "{output}");
+            assert!(!output.contains("lease-token-secret"), "{output}");
+            assert!(!output.contains("127.0.0.1"), "{output}");
+            assert!(output.contains("proxy_url: <redacted>"), "{output}");
+            // Non-secret structure stays visible for diagnostics.
+            assert!(output.contains("profile-a"), "{output}");
+        }
+        let compact = &outputs[0];
+        assert!(
+            compact.contains(r#"env: {"API_TOKEN": <redacted>, "EMPTY": <redacted>}"#),
+            "{compact}"
+        );
+        assert!(compact.contains(r#"C:\\work\\app.exe"#), "{compact}");
+        assert!(compact.contains("status_path"), "{compact}");
+    }
+
+    /// The hand-written `Debug` keeps the derive's shape for policies that
+    /// carry no secret.
+    #[test]
+    fn debug_of_secretless_net_policies_matches_derive_shape() {
+        assert_eq!(format!("{:?}", WinNetPolicy::None), "None");
+        assert_eq!(format!("{:?}", WinNetPolicy::Open), "Open");
+        assert_eq!(
+            format!(
+                "{:?}",
+                WinNetPolicy::Outbound {
+                    deny: vec!["10.0.0.0/8".to_owned()],
+                    host_loopback: false,
+                }
+            ),
+            r#"Outbound { deny: ["10.0.0.0/8"], host_loopback: false }"#
+        );
     }
 
     /// Chunk a raw JSON document the way [`encode_request_env`] chunks a request,
@@ -726,6 +906,77 @@ mod tests {
         // Windows environment names are case-insensitive; so is the scrub.
         env[1].0.make_ascii_lowercase();
         assert_eq!(decode_request_env(&mut env).unwrap(), request);
+        assert_eq!(env, [("KEEP".to_owned(), "value".to_owned())]);
+    }
+
+    #[test]
+    fn scrub_bounds_what_a_hostile_environment_can_make_it_hold() {
+        // Far more prefixed entries than a transport may carry, every value
+        // over the per-chunk bound, and a long non-numeric key.
+        let huge = "x".repeat(REQ_CHUNK_BYTES * 4);
+        let mut env = vec![("KEEP".to_owned(), "value".to_owned())];
+        env.extend((0..REQ_MAX_CHUNKS * 3).map(|i| (format!("{REQ_ENV_PREFIX}{i}"), huge.clone())));
+        env.push((
+            format!("{REQ_ENV_PREFIX}{}", "k".repeat(4096)),
+            huge.clone(),
+        ));
+        let scrubbed = scrub_request_chunks(&mut env);
+        assert_eq!(scrubbed.seen, REQ_MAX_CHUNKS * 3 + 1);
+        assert!(scrubbed.chunks.is_empty(), "no overflow value is retained");
+        assert_eq!(env, [("KEEP".to_owned(), "value".to_owned())]);
+
+        // Well-formed chunks past the count bound are discarded too.
+        let mut env: Vec<_> = (0..REQ_MAX_CHUNKS + 50)
+            .map(|i| (format!("{REQ_ENV_PREFIX}{i}"), "x".repeat(REQ_CHUNK_BYTES)))
+            .collect();
+        let scrubbed = scrub_request_chunks(&mut env);
+        assert_eq!(scrubbed.seen, REQ_MAX_CHUNKS + 50);
+        assert!(scrubbed.chunks.is_empty());
+        assert!(env.is_empty());
+
+        // Within the count bound, values are held only up to the first
+        // malformed entry, and never beyond the transport's own limits.
+        let mut env: Vec<_> = (0..REQ_MAX_CHUNKS)
+            .map(|i| (format!("{REQ_ENV_PREFIX}{i}"), "x".repeat(REQ_CHUNK_BYTES)))
+            .collect();
+        let scrubbed = scrub_request_chunks(&mut env);
+        assert_eq!(scrubbed.error, None);
+        assert_eq!(scrubbed.chunks.len(), REQ_MAX_CHUNKS);
+        assert!(
+            scrubbed
+                .chunks
+                .iter()
+                .all(|(_, value)| value.len() <= REQ_CHUNK_BYTES)
+        );
+    }
+
+    #[test]
+    fn request_env_limit_errors_keep_their_precedence_and_still_scrub() {
+        // Too many entries wins over a malformed one among them.
+        let mut env: Vec<_> = (0..=REQ_MAX_CHUNKS)
+            .map(|i| (format!("{REQ_ENV_PREFIX}{i}"), "x".to_owned()))
+            .collect();
+        env[1].0 = format!("{REQ_ENV_PREFIX}bogus");
+        env.push(("KEEP".to_owned(), "value".to_owned()));
+        assert_eq!(
+            decode_request_env(&mut env),
+            Err(ProtoError::RequestTooLarge)
+        );
+        assert_eq!(env, [("KEEP".to_owned(), "value".to_owned())]);
+
+        // Otherwise the first malformed entry in environment order is reported.
+        let mut env = vec![
+            (
+                format!("{REQ_ENV_PREFIX}7"),
+                "x".repeat(REQ_CHUNK_BYTES + 1),
+            ),
+            (format!("{REQ_ENV_PREFIX}bogus"), "x".to_owned()),
+            ("KEEP".to_owned(), "value".to_owned()),
+        ];
+        assert_eq!(
+            decode_request_env(&mut env),
+            Err(ProtoError::ChunkTooLarge(7))
+        );
         assert_eq!(env, [("KEEP".to_owned(), "value".to_owned())]);
     }
 
@@ -941,7 +1192,13 @@ mod tests {
         request.argv = vec!["app.exe".to_owned()];
         bad.push(request);
         let mut request = fixture();
-        request.mxc.as_mut().unwrap().fs.read_only.push("..\\outside".to_owned());
+        request
+            .mxc
+            .as_mut()
+            .unwrap()
+            .fs
+            .read_only
+            .push("..\\outside".to_owned());
         bad.push(request);
         let mut request = fixture();
         request

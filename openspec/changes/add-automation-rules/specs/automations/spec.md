@@ -259,3 +259,17 @@ status SHALL describe the same shipped contract and remaining work.
 
 - **WHEN** a rule depends on a daemon producer that is unavailable
 - **THEN** doctor output identifies the rule as inert and explains why
+
+### Requirement: Arming approval descriptions cannot be impersonated by predicate values
+
+The trusted owner-facing description of a Lead rule arming approval SHALL quote
+and escape each structural `if` selector value so a literal value cannot
+impersonate another selector or summary boundary, SHALL visibly mark truncated
+values, and SHALL continue to replace free-text predicates with a fixed
+placeholder instead of echoing their content.
+
+#### Scenario: Literal text resembles another selector
+
+- **WHEN** a stored rule selects the literal label `auto and project=core`
+- **THEN** the approval description renders it as one quoted label value and
+  not as a separate `project` selector

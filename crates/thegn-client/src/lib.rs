@@ -33,6 +33,10 @@ mod client;
 mod dto;
 mod error;
 mod http;
+// Invitation parsing needs iroh's endpoint-id and relay types, so it is
+// compiled out with the transport on wasm32 and without the `iroh` feature.
+#[cfg(all(feature = "iroh", not(target_arch = "wasm32")))]
+pub mod invitation;
 pub mod platform;
 mod stream;
 mod transport;

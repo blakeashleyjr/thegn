@@ -443,7 +443,10 @@ fn custom_program_launch(
 
 /// Quote a path for the legacy shell editor ladder without losing Unix path
 /// bytes. `printf` octal escapes are POSIX and the format contains no input
-/// supplied by the user.
+/// supplied by the user. The command substitution is double-quoted so the
+/// shell neither word-splits nor glob-expands the decoded bytes, and trailing
+/// newlines are appended inside quotes because command substitution strips
+/// trailing newlines from its output.
 fn shell_path(path: &Path, suffix: &str) -> String {
     #[cfg(unix)]
     {
@@ -453,11 +456,21 @@ fn shell_path(path: &Path, suffix: &str) -> String {
         if let Ok(text) = std::str::from_utf8(&bytes) {
             return util::sh_quote(text);
         }
-        let format = bytes
+        let trailing_newlines = bytes
+            .iter()
+            .rev()
+            .take_while(|byte| **byte == b'\n')
+            .count();
+        let head = &bytes[..bytes.len() - trailing_newlines];
+        let format = head
             .iter()
             .map(|byte| format!("\\{byte:03o}"))
             .collect::<String>();
-        format!("$(p=$(printf '{format}X'); printf '%s' \"${{p%X}}\")")
+        let newlines = "\n".repeat(trailing_newlines);
+        if head.is_empty() {
+            return format!("\"{newlines}\"");
+        }
+        format!("\"$(p=$(printf '{format}X'); printf '%s' \"${{p%X}}\")\"\"{newlines}\"")
     }
     #[cfg(not(unix))]
     {
@@ -784,6 +797,59 @@ mod tests {
             target.path().as_os_str().as_bytes(),
             b"/work/tree/caf\xe9.txt"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_path_with_spaces_globs_and_trailing_newlines_stays_one_shell_word() {
+        use std::os::unix::ffi::OsStrExt;
+        let cases: &[(&[u8], &str)] = &[
+            (b"/work/caf\xe9 two  *.txt", ":7"),
+            (b"/work/caf\xe9 two  *.txt", ""),
+            (b"/work/caf\xe9\n", ""),
+            (b"/work/caf\xe9\n\n", ""),
+            (b"/work/caf\xe9 two\n", ":7"),
+        ];
+        for &(raw, suffix) in cases {
+            let path = Path::new(std::ffi::OsStr::from_bytes(raw));
+            let word = shell_path(path, suffix);
+            // NUL-terminate every argument the shell sees: one argument, byte-exact.
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("printf '%s\\0' {word}"))
+                .current_dir(std::env::temp_dir())
+                .output()
+                .expect("run sh");
+            assert!(out.status.success(), "{word}");
+            let mut expected = raw.to_vec();
+            expected.extend_from_slice(suffix.as_bytes());
+            expected.push(0);
+            assert_eq!(out.stdout, expected, "{word}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_wildcard_path_is_not_glob_expanded() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let dir = tempfile::tempdir().expect("temporary glob fixture");
+        let matching = dir
+            .path()
+            .join(std::ffi::OsString::from_vec(b"caf\xe9 match.txt".to_vec()));
+        std::fs::write(&matching, b"x").expect("create matching file");
+        let raw: &[u8] = b"caf\xe9 *.txt";
+        let path = Path::new(std::ffi::OsStr::from_bytes(raw));
+        let word = shell_path(path, "");
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("printf '%s\\0' {word}"))
+            .current_dir(dir.path())
+            .output()
+            .expect("run sh");
+        assert!(out.status.success(), "{word}");
+        let mut expected = raw.to_vec();
+        expected.push(0);
+        assert_eq!(out.stdout, expected, "{word}");
     }
 
     #[test]

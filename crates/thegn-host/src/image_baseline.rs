@@ -115,11 +115,14 @@ fn supports_no_lazy_fetch(worktree: &Path, cancel: &AtomicBool) -> Result<bool, 
 
 fn validate_relative_path(path: &str) -> Result<(), String> {
     let parsed = Path::new(path);
+    // `Path::components` silently folds `a/./b` and `a//b` into `a/b`, so
+    // check the literal segments too: Git records only the folded spelling,
+    // and an unfolded one would be misreported as an added image. An empty
+    // segment also catches a trailing separator.
     if path.is_empty()
         || path
-            .chars()
-            .next_back()
-            .is_some_and(std::path::is_separator)
+            .split(std::path::is_separator)
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
         || parsed.is_absolute()
         || parsed
             .components()
@@ -467,6 +470,32 @@ mod tests {
             )
             .unwrap(),
             None
+        );
+    }
+
+    /// `Path::components` folds `.` and empty segments, so these spellings
+    /// passed validation and then missed Git's recorded path, reporting a
+    /// committed image as newly added instead of refusing the request.
+    #[test]
+    fn unnormalized_relative_paths_are_refused_not_reported_as_added() {
+        for path in ["a/./img.png", "a//img.png", "a/.", "a/b/./img.png"] {
+            assert!(validate_relative_path(path).is_err(), "{path}");
+        }
+        assert!(validate_relative_path("a/img.png").is_ok());
+        assert!(validate_relative_path("a.b/.img.png").is_ok());
+
+        let repo = Repo::new();
+        repo.put("a/img.png", b"committed image");
+        repo.commit();
+        assert!(
+            read_head_image(repo.root(), "a/./img.png", &AtomicBool::new(false))
+                .unwrap_err()
+                .contains("normalized relative path")
+        );
+        assert!(
+            read_head_image(repo.root(), "a/img.png", &AtomicBool::new(false))
+                .unwrap()
+                .is_some()
         );
     }
 

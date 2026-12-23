@@ -350,7 +350,15 @@ impl AlertState {
         let mut out = Vec::new();
         let sustain_ms = u64::from(cfg.sustain_secs) * 1000;
         let repeat_ms = u64::from(cfg.repeat_secs) * 1000;
-        let margin = cfg.clear_margin.clamp(0.0, 0.9);
+        // A direct caller can supply a non-finite margin. `f32::clamp`
+        // preserves NaN, which would make every clear comparison below false
+        // and latch a standing alert forever (infinities clamp to 0.9/0.0);
+        // fall back to the default margin for non-finite input.
+        let margin = if cfg.clear_margin.is_finite() {
+            cfg.clear_margin.clamp(0.0, 0.9)
+        } else {
+            ResolvedAlerts::default().clear_margin
+        };
 
         for m in AlertMetric::ALL {
             let rule = cfg.rule(m);
@@ -734,6 +742,18 @@ mod tests {
             assert!(s.observe(&cpu(f32::NAN), &c, t * SEC).is_empty());
             assert!(s.observe(&cpu(f32::INFINITY), &c, t * SEC).is_empty());
         }
+        assert_eq!(s.level(AlertMetric::Cpu), AlertLevel::Ok);
+    }
+
+    #[test]
+    fn non_finite_clear_margin_still_clears_a_standing_alert() {
+        let (mut s, mut c) = (AlertState::new(), cfg());
+        c.clear_margin = f32::NAN;
+        s.observe(&cpu(85.0), &c, 0);
+        assert_eq!(s.observe(&cpu(85.0), &c, 10 * SEC).len(), 1);
+        assert_eq!(s.level(AlertMetric::Cpu), AlertLevel::Warn);
+        s.observe(&cpu(50.0), &c, 20 * SEC);
+        s.observe(&cpu(50.0), &c, 30 * SEC);
         assert_eq!(s.level(AlertMetric::Cpu), AlertLevel::Ok);
     }
 

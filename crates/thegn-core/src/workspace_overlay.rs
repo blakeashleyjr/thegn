@@ -239,6 +239,21 @@ pub fn lexical_same_path(bound: &Path, root: &Path) -> bool {
     bound == root
 }
 
+/// The binding path the root selector compares for `overlay`: the spelling
+/// normalized against this generation's captured HOME, or, before pure
+/// normalization ran, a `~`-free spelling normalized without I/O. A `~`
+/// binding is never expanded against the ambient process HOME, which may
+/// differ from the captured one.
+fn binding_path(overlay: &WorkspaceConfig) -> Option<std::path::PathBuf> {
+    overlay.repo_path_normalized.clone().or_else(|| {
+        overlay
+            .repo_path
+            .as_deref()
+            .filter(|raw| !raw.trim().starts_with('~'))
+            .and_then(normalize_repo_path)
+    })
+}
+
 /// Select by legacy key. Key-only consumers cannot prove a checkout, so bound
 /// blocks are intentionally invisible to them.
 pub fn resolve<'a>(table: &'a OverlayTable, key: Option<&str>) -> WorkspaceOverlay<'a> {
@@ -287,13 +302,7 @@ pub fn resolve_for_root<'a>(
     }
     let mut bound = Vec::new();
     for (key, overlay) in table {
-        let path = overlay.repo_path_normalized.clone().or_else(|| {
-            overlay
-                .repo_path
-                .as_deref()
-                .filter(|raw| !raw.trim().starts_with('~'))
-                .and_then(normalize_repo_path)
-        });
+        let path = binding_path(overlay);
         if let Some(path) = path.as_deref()
             && (lexical_same_path(path, root)
                 || overlay.repo_identity.as_deref().is_some_and(|identity| {
@@ -395,17 +404,13 @@ pub fn refusal_carries_credentials(table: &OverlayTable, refusal: &OverlayRefusa
         OverlayRefusal::LossyRepositoryPath { key, repo_path } => {
             candidates_carry_credentials(table, key)
                 || table.values().any(|overlay| {
-                    overlay
-                        .repo_path
-                        .as_deref()
-                        .and_then(normalize_repo_path)
-                        .is_some_and(|bound| {
-                            lexical_same_path(&bound, Path::new(repo_path))
-                                || overlay.repo_identity.as_deref().is_some_and(|identity| {
-                                    lexical_same_path(identity, Path::new(repo_path))
-                                })
-                        })
-                        && (!overlay.accounts.is_empty() || overlay.env_bundle.is_some())
+                    binding_path(overlay).is_some_and(|bound| {
+                        lexical_same_path(&bound, Path::new(repo_path))
+                            || overlay.repo_identity.as_deref().is_some_and(|identity| {
+                                lexical_same_path(identity, Path::new(repo_path))
+                                    || identity.to_string_lossy().as_ref() == repo_path.as_str()
+                            })
+                    }) && (!overlay.accounts.is_empty() || overlay.env_bundle.is_some())
                 })
         }
         OverlayRefusal::RepoPathCollision { keys, .. } => keys.iter().any(|key| {
@@ -490,11 +495,19 @@ pub fn candidates_carry_credentials(table: &OverlayTable, key: &str) -> bool {
 /// normalized slug, and no two keys may normalize to the same slug. One
 /// message per offending normalized key (or per empty key), in key order.
 pub fn validate(table: &OverlayTable) -> Vec<String> {
+    validate_with_paths(table, &crate::config::PathExpansionContext::captured())
+}
+
+/// Validate the overlay table using the same captured HOME as normalization.
+pub(crate) fn validate_with_paths(
+    table: &OverlayTable,
+    paths: &crate::config::PathExpansionContext,
+) -> Vec<String> {
     let mut errors = Vec::new();
     let mut groups: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for key in table.keys() {
         if let Some(raw) = table[key].repo_path.as_deref()
-            && normalize_repo_path(raw).is_none()
+            && normalize_path(Path::new(&paths.expand_tilde(raw.trim()))).is_none()
         {
             errors.push(format!(
                 "project.{key}.repo_path: must be an absolute path without `..` components"
@@ -518,15 +531,23 @@ pub fn validate(table: &OverlayTable) -> Vec<String> {
             errors.push(format!("project.{canonical}: {refusal}"));
         }
     }
-    let mut paths: BTreeMap<std::path::PathBuf, Vec<&str>> = BTreeMap::new();
+    let mut path_groups: BTreeMap<std::path::PathBuf, Vec<&str>> = BTreeMap::new();
     for (key, overlay) in table {
-        if let Some(raw) = overlay.repo_path.as_deref()
-            && let Some(path) = normalize_repo_path(raw)
-        {
-            paths.entry(path).or_default().push(key);
+        // Group by the spelling the selector compares (captured HOME), so a
+        // `~` binding and its expanded spelling are reported as one path.
+        let path = overlay
+            .repo_path_normalized
+            .clone()
+            .or_else(|| {
+                overlay.repo_path.as_deref().and_then(|raw| {
+                    normalize_path(Path::new(&paths.expand_tilde(raw.trim())))
+                })
+            });
+        if let Some(path) = path {
+            path_groups.entry(path).or_default().push(key);
         }
     }
-    for (path, mut keys) in paths {
+    for (path, mut keys) in path_groups {
         if keys.len() > 1 {
             keys.sort_unstable();
             errors.push(format!(
@@ -803,6 +824,92 @@ mod tests {
         // A credential block bound elsewhere does not make the refusal block.
         cfg.workspace.get_mut("work").unwrap().repo_path = Some(unrelated.display().to_string());
         assert!(!refusal_carries_credentials(&cfg.workspace, &refusal));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_utf8_checkout_identity_carries_symlink_bound_credentials() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        use crate::store::WorkspaceStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repos = dir.path().join("repos");
+        std::fs::create_dir_all(&repos).unwrap();
+        let checkout = repos.join(std::ffi::OsStr::from_bytes(b"foo\xff"));
+        std::fs::create_dir(&checkout).unwrap();
+        let alias = repos.join("work");
+        symlink(&checkout, &alias).unwrap();
+
+        let db = crate::db::Db::open_memory().unwrap();
+        let registered = checkout.to_string_lossy().into_owned();
+        db.slug_for_repo(&registered, "foo").unwrap();
+        let mut cfg = crate::config::Config::default();
+        let work = cfg.workspace.entry("work".into()).or_default();
+        work.repo_path = Some(alias.to_string_lossy().into_owned());
+        work.accounts.insert("codex".into(), "work".into());
+        normalize_repo_paths(
+            &mut cfg.workspace,
+            &crate::config::PathExpansionContext::from_home(dir.path().to_path_buf()),
+        );
+        capture_repo_identities(&mut cfg.workspace);
+
+        let refusal = cfg
+            .workspace_overlay_for_tab_slug(&db, "foo")
+            .refusal()
+            .cloned()
+            .expect("lossy registry path must be refused");
+        assert!(matches!(refusal, OverlayRefusal::LossyRepositoryPath { .. }));
+        assert!(refusal_carries_credentials(&cfg.workspace, &refusal));
+    }
+
+    // A `~` binding is compared by its captured-HOME spelling everywhere: the
+    // lossy-path credential check must not re-expand it against the ambient
+    // process HOME and so miss the credential block the selector would bind.
+    #[test]
+    fn lossy_refusal_counts_a_tilde_bound_block_by_its_captured_home_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let captured_home = dir.path().join("captured-home");
+        let mut t = table(&["work"]);
+        let work = t.get_mut("work").unwrap();
+        work.repo_path = Some("~/repos/foo\u{fffd}".into());
+        work.accounts.insert("codex".into(), "work".into());
+        normalize_repo_paths(
+            &mut t,
+            &crate::config::PathExpansionContext::from_home(captured_home.clone()),
+        );
+        let refusal = OverlayRefusal::LossyRepositoryPath {
+            key: "foo".into(),
+            repo_path: captured_home
+                .join("repos")
+                .join("foo\u{fffd}")
+                .to_string_lossy()
+                .into_owned(),
+        };
+        assert!(refusal_carries_credentials(&t, &refusal));
+    }
+
+    #[test]
+    fn validate_groups_a_tilde_binding_by_its_captured_home_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let captured_home = dir.path().join("captured-home");
+        let mut t = table(&["bar", "foo"]);
+        t.get_mut("foo").unwrap().repo_path = Some("~/x".into());
+        t.get_mut("bar").unwrap().repo_path =
+            Some(captured_home.join("x").to_string_lossy().into_owned());
+        normalize_repo_paths(
+            &mut t,
+            &crate::config::PathExpansionContext::from_home(captured_home.clone()),
+        );
+        // The runtime selector refuses both blocks for this checkout ...
+        assert!(matches!(
+            resolve_for_root(&t, &captured_home.join("x"), lexical_same_path),
+            WorkspaceOverlay::Refused(OverlayRefusal::RepoPathCollision { .. })
+        ));
+        // ... so admission must report the collision too.
+        let errors = validate(&t);
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert!(errors[0].contains("`bar`") && errors[0].contains("`foo`"));
     }
 
     #[test]

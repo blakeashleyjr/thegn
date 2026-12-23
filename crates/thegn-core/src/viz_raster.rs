@@ -252,17 +252,26 @@ fn spans_for(
                 (0, n - 1)
             }
             SpanMode::Line => {
-                if !has_value {
+                // NaN is a skipped bucket: a gap, never a dot at zero, and
+                // the sample after it is not joined back across the gap.
+                if !has_value || vals[source + i - dest].is_nan() {
                     return (0, -1);
                 }
                 let y = ((v * total as f32).floor() as i32).min(total as i32 - 1);
                 let prev_i = if i <= dest { i } else { i - 1 };
-                let prev = clamp01(vals[source + prev_i - dest]);
-                let py = ((prev * total as f32).floor() as i32).min(total as i32 - 1);
+                let prev = vals[source + prev_i - dest];
+                if prev.is_nan() {
+                    return (y, y);
+                }
+                let py = ((clamp01(prev) * total as f32).floor() as i32).min(total as i32 - 1);
                 (y.min(py), y.max(py))
             }
             SpanMode::Band => {
-                let has_hi = i >= dest_other && i - dest_other < other.len().min(capacity);
+                // NaN on either edge counts as that edge being unsampled.
+                let has_value = has_value && !vals[source + i - dest].is_nan();
+                let has_hi = i >= dest_other
+                    && i - dest_other < other.len().min(capacity)
+                    && !other[source_other + i - dest_other].is_nan();
                 if !has_value && !has_hi {
                     return (0, -1);
                 }
@@ -398,7 +407,7 @@ pub fn line(vals: &[f32], table: &RasterTable, buf: &mut CellBuf) {
     } else {
         buf.reset(buf.w, buf.h);
         for c in 0..buf.w {
-            let Some(value) = aligned_sample(vals, c, buf.w) else {
+            let Some(value) = aligned_sample(vals, c, buf.w).filter(|v| !v.is_nan()) else {
                 continue;
             };
             let v = clamp01(value);
@@ -436,13 +445,14 @@ pub fn band(lo: &[f32], hi: &[f32], table: &RasterTable, buf: &mut CellBuf) {
     } else {
         buf.reset(buf.w, buf.h);
         for c in 0..buf.w {
-            let sampled = aligned_sample(lo, c, buf.w).is_some()
-                || aligned_sample(hi, c, buf.w).is_some();
-            if !sampled {
+            // NaN is a skipped bucket, so it counts as unsampled.
+            let low = aligned_sample(lo, c, buf.w).filter(|v| !v.is_nan());
+            let high = aligned_sample(hi, c, buf.w).filter(|v| !v.is_nan());
+            if low.is_none() && high.is_none() {
                 continue;
             }
-            let low = clamp01(aligned_sample(lo, c, buf.w).unwrap_or(0.0));
-            let high = clamp01(aligned_sample(hi, c, buf.w).unwrap_or(0.0));
+            let low = clamp01(low.unwrap_or(0.0));
+            let high = clamp01(high.unwrap_or(0.0));
             let lower =
                 ((low.min(high) * buf.h as f32).floor() as usize).min(buf.h.saturating_sub(1));
             let mut upper = (high.max(low) * buf.h as f32).ceil() as usize;
@@ -1574,6 +1584,45 @@ mod tests {
         expected.reset(1, 2);
         area(&[1.0, 1.0], &RasterTable::FULL, &mut expected);
         assert_eq!(chars(&b), chars(&expected));
+    }
+
+    #[test]
+    fn nan_is_a_gap_in_line_and_band_not_a_zero() {
+        // A skipped history bucket is NaN and must render as a gap. Line and
+        // band used to clamp it to zero, drawing a floor dot and a drop to it.
+        for table in [&RasterTable::FULL, &RasterTable::ASCII] {
+            let per_cell = if table.braille { 2 } else { 1 };
+            let blank_col = |b: &CellBuf, col: usize| {
+                (0..b.height()).all(|r| {
+                    let ch = b.row(r)[col].ch;
+                    ch == table.cell_blank || ch == '\u{2800}'
+                })
+            };
+            let mut b = CellBuf::new();
+            let mut vals = vec![1.0; per_cell];
+            vals.extend(std::iter::repeat_n(f32::NAN, per_cell));
+            b.reset(2, 2);
+            line(&vals, table, &mut b);
+            assert!(!blank_col(&b, 0), "{table:?}");
+            assert!(blank_col(&b, 1), "line NaN drew {:?}", chars(&b));
+            // The sample after a gap is not joined back to the floor.
+            let mut after = vec![f32::NAN; per_cell];
+            after.extend(std::iter::repeat_n(1.0, per_cell));
+            line(&after, table, &mut b);
+            assert!(blank_col(&b, 0), "line NaN drew {:?}", chars(&b));
+            let bottom = b.row(1)[1].ch;
+            assert!(
+                bottom == table.cell_blank || bottom == '\u{2800}',
+                "line joined a gap to the floor: {:?}",
+                chars(&b)
+            );
+
+            let lo = [vec![0.5; per_cell], vec![f32::NAN; per_cell]].concat();
+            let hi = [vec![1.0; per_cell], vec![f32::NAN; per_cell]].concat();
+            band(&lo, &hi, table, &mut b);
+            assert!(!blank_col(&b, 0), "{table:?}");
+            assert!(blank_col(&b, 1), "band NaN drew {:?}", chars(&b));
+        }
     }
 
     #[test]

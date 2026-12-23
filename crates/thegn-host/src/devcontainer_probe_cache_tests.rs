@@ -26,7 +26,7 @@ impl Fixture {
         }
     }
     fn install(&self) {
-        std::fs::write(self.executable(), b"fixture executable identity").unwrap();
+        write_fixture_executable(&self.executable());
     }
     fn inputs(&self, revision: usize) -> Inputs {
         #[allow(unused_mut)] // PATHEXT is pushed on Windows only.
@@ -53,6 +53,15 @@ impl Fixture {
             || now,
             PROBE_TIMEOUT,
         )
+    }
+}
+/// Write a PATH fixture the discovery file test accepts (executable on Unix).
+fn write_fixture_executable(path: &std::path::Path) {
+    std::fs::write(path, b"fixture executable identity").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 }
 fn ready() -> ProbeReport {
@@ -107,7 +116,7 @@ fn environment_cwd_path_and_equal_metadata_replacement_invalidate() {
     let before = fixture.inputs(1);
     let metadata = std::fs::metadata(fixture.executable()).unwrap();
     let replacement = fixture.dir.path().join("replacement");
-    std::fs::write(&replacement, b"fixture executable identity").unwrap();
+    write_fixture_executable(&replacement);
     std::fs::File::options()
         .write(true)
         .open(&replacement)
@@ -321,7 +330,7 @@ fn relative_path_candidate_is_anchored_to_probe_cwd() {
     let bin = fixture.dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     let executable = bin.join(CLI_NAME);
-    std::fs::write(&executable, b"fixture executable identity").unwrap();
+    write_fixture_executable(&executable);
     let pane_cwd = tempfile::tempdir().unwrap();
     let inputs = Inputs::from_snapshot(
         vec![("PATH".into(), "./bin".into())],
@@ -330,6 +339,29 @@ fn relative_path_candidate_is_anchored_to_probe_cwd() {
     .unwrap();
     assert_eq!(inputs.key.executable.as_ref().unwrap().path, executable);
     assert_ne!(inputs.key.cwd, pane_cwd.path());
+}
+
+#[test]
+#[cfg(unix)]
+fn non_executable_earlier_path_entry_is_skipped_like_launch_discovery() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let first = fixture.dir.path().join("first");
+    let second = fixture.dir.path().join("second");
+    std::fs::create_dir(&first).unwrap();
+    std::fs::create_dir(&second).unwrap();
+    let shadow = first.join(CLI_NAME);
+    std::fs::write(&shadow, b"not executable").unwrap();
+    std::fs::set_permissions(&shadow, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let executable = second.join(CLI_NAME);
+    write_fixture_executable(&executable);
+    let paths = std::env::join_paths([&first, &second]).unwrap();
+    let inputs =
+        Inputs::from_snapshot(vec![("PATH".into(), paths)], fixture.dir.path().into()).unwrap();
+    // `CliProvider::discover` (`which_pathbuf`) launches the second entry; the
+    // cache key must probe that same executable, not the unusable shadow.
+    assert_eq!(inputs.key.executable.as_ref().unwrap().path, executable);
 }
 
 #[test]

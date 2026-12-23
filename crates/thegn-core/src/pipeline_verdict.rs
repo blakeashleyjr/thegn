@@ -99,7 +99,7 @@ impl fmt::Display for VerdictError {
             }
             Self::InvalidField(field) => write!(
                 f,
-                "verdict field {field} is empty, too long, or contains terminal controls"
+                "verdict field {field} is empty, too long, outside the repository, or contains terminal controls"
             ),
             Self::InvalidSeverityFloor => {
                 f.write_str("invalid block_severity; expected low, medium, high, or critical")
@@ -148,6 +148,9 @@ pub fn validate(
         finding.title = sanitize_text("finding.title", &finding.title)?;
         if let Some(path) = &mut finding.path {
             *path = sanitize_text("finding.path", path)?;
+            if !is_repository_relative(path) {
+                return Err(VerdictError::InvalidField("finding.path"));
+            }
         }
         if let Some(detail) = &mut finding.detail {
             *detail = sanitize_text("finding.detail", detail)?;
@@ -243,6 +246,22 @@ fn sanitize_text(field: &'static str, value: &str) -> Result<String, VerdictErro
         return Err(VerdictError::InvalidField(field));
     }
     Ok(sanitized)
+}
+
+/// Whether a worker-supplied finding path is lexically repository-relative:
+/// not absolute (POSIX, UNC or drive-qualified) and with no `..` component.
+/// The contract documents the field as repository-relative, and a consumer
+/// that joins it onto the worktree must not be steered outside it by a lexical
+/// traversal. This is not filesystem containment: a symlink inside the worktree
+/// can still resolve outside the checkout, so consumers that read files must
+/// enforce their own canonical path check.
+fn is_repository_relative(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let drive_qualified = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    !(path.starts_with('/') || path.starts_with('\\') || drive_qualified)
+        && path
+            .split(['/', '\\'])
+            .all(|component| component.trim() != "..")
 }
 
 fn sanitize_identifier(field: &'static str, value: &str) -> Result<String, VerdictError> {
@@ -432,6 +451,44 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(!error.contains(credential));
+    }
+
+    #[test]
+    fn rejects_finding_paths_outside_the_repository() {
+        for path in [
+            "/etc/passwd",
+            "../../home/user/.ssh/id_ed25519",
+            "src/../../outside.rs",
+            "src\\..\\..\\outside.rs",
+            "\\\\server\\share\\file",
+            "C:\\Windows\\win.ini",
+            "..",
+        ] {
+            let finding = serde_json::json!([{
+                "severity": "low",
+                "category": "test",
+                "title": "escape",
+                "path": path,
+            }])
+            .to_string();
+            assert_eq!(
+                validate(&artifact("approve", &finding), &declared(), TIP),
+                Err(VerdictError::InvalidField("finding.path")),
+                "{path:?} must be refused"
+            );
+        }
+        for path in ["src/retry.rs", "docs/a..b.md", ".github/workflows/ci.yml"] {
+            let finding = serde_json::json!([{
+                "severity": "low",
+                "category": "test",
+                "title": "inside",
+                "path": path,
+            }])
+            .to_string();
+            let parsed = validate(&artifact("approve", &finding), &declared(), TIP)
+                .unwrap_or_else(|e| panic!("{path:?} is repository-relative: {e}"));
+            assert_eq!(parsed.findings[0].path.as_deref(), Some(path));
+        }
     }
 
     #[test]

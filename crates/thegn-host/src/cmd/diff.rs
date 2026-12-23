@@ -158,7 +158,7 @@ pub(crate) fn resolve_comparison_ref(loc: &GitLoc, refname: &str) -> Result<Stri
 
 /// Fetch the tracked worktree comparison used by the internal diff viewer.
 pub(crate) fn fetch_worktree_comparison(loc: &GitLoc, target: &str) -> Result<String, String> {
-    loc.git_text(&[
+    loc.git_text_untrimmed(&[
         "-c",
         "diff.autoRefreshIndex=false",
         "diff",
@@ -221,41 +221,43 @@ pub(crate) fn default_branch_checked(loc: &GitLoc) -> Result<String, String> {
 /// is the user's own and stays the base.
 fn remote_default_base(loc: &GitLoc, branch: &str, remote_ref: &str) -> Result<String, String> {
     let local = format!("refs/heads/{branch}");
-    let remote = remote_ref;
-    match loc.git_text(&["show-ref", "--verify", "--quiet", &local]) {
-        Ok(_) => {}
-        Err(error) if git_exit_is_one(&error) => return Ok(remote_ref.to_string()),
-        Err(error) => {
-            return Err(format!(
-                "could not check default branch '{branch}': {error}"
-            ));
-        }
-    }
+    // One listing answers "does each ref exist" and "are they level", so the
+    // common level case costs a single git process (an ssh round trip for a
+    // remote worktree) instead of one probe per question.
+    let listed = loc
+        .git_text(&[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            &local,
+            remote_ref,
+        ])
+        .map_err(|error| format!("could not check default branch '{branch}': {error}"))?;
+    // The patterns also match refs nested beneath them; keep exact names only.
+    let oid_of = |name: &str| {
+        listed.lines().find_map(|line| {
+            let (refname, oid) = line.split_once(' ')?;
+            (refname == name).then_some(oid)
+        })
+    };
+    let Some(local_oid) = oid_of(&local) else {
+        return Ok(remote_ref.to_string());
+    };
     // A dangling origin/HEAD (its remote-tracking ref pruned) is no reason to
     // fail the diff: the local branch is still a valid base.
-    match loc.git_text(&["show-ref", "--verify", "--quiet", remote]) {
-        Ok(_) => {}
-        Err(error) if git_exit_is_one(&error) => return Ok(local),
-        Err(error) => return Err(format!("could not check '{remote_ref}': {error}")),
+    let Some(remote_oid) = oid_of(remote_ref) else {
+        return Ok(local);
+    };
+    if local_oid == remote_oid {
+        return Ok(local);
     }
-    match loc.git_text(&["merge-base", "--is-ancestor", &local, remote]) {
-        Ok(_) => {}
+    match loc.git_text(&["merge-base", "--is-ancestor", &local, remote_ref]) {
+        // Strictly behind its remote-tracking ref: a stale branch point.
+        Ok(_) => Ok(remote_ref.to_string()),
         // Diverged or ahead: keep the local branch.
-        Err(error) if git_exit_is_one(&error) => return Ok(local),
-        Err(error) => {
-            return Err(format!(
-                "could not compare '{branch}' with '{remote_ref}': {error}"
-            ));
-        }
-    }
-    let oids = loc
-        .git_text(&["rev-parse", &local, remote])
-        .map_err(|error| format!("could not resolve default branch '{branch}': {error}"))?;
-    let mut lines = oids.lines();
-    if lines.next() == lines.next() {
-        Ok(local)
-    } else {
-        Ok(remote_ref.to_string())
+        Err(error) if git_exit_is_one(&error) => Ok(local),
+        Err(error) => Err(format!(
+            "could not compare '{branch}' with '{remote_ref}': {error}"
+        )),
     }
 }
 
@@ -523,6 +525,43 @@ mod tests {
     }
 
     #[test]
+    fn fetch_worktree_comparison_preserves_trailing_diff_whitespace() {
+        let repo = tempfile::tempdir().expect("local repo");
+        committed_repo(repo.path());
+        std::fs::write(repo.path().join("blank-context"), "old\n\n")
+            .expect("write blank-context fixture");
+        std::fs::write(repo.path().join("trailing-space"), "old\n")
+            .expect("write trailing-space fixture");
+        git(repo.path(), &["add", "blank-context", "trailing-space"]);
+        git(repo.path(), &["commit", "-q", "-m", "whitespace fixtures"]);
+        let loc = GitLoc::Local(repo.path().to_path_buf());
+        let target = resolve_comparison_ref(&loc, "refs/heads/main").expect("main resolves");
+
+        // A hunk ending in a blank context line (a single space before the
+        // newline) must not have that line trimmed away.
+        std::fs::write(repo.path().join("blank-context"), "new\n\n")
+            .expect("rewrite blank-context fixture");
+        let raw =
+            fetch_worktree_comparison(&loc, &target).expect("working-tree comparison succeeds");
+        assert!(
+            raw.ends_with("+new\n \n"),
+            "blank context line at the end of a hunk is preserved: {raw:?}"
+        );
+
+        // A final added line with trailing whitespace must keep that whitespace.
+        std::fs::write(repo.path().join("blank-context"), "old\n\n")
+            .expect("restore blank-context fixture");
+        std::fs::write(repo.path().join("trailing-space"), "new \n")
+            .expect("rewrite trailing-space fixture");
+        let raw =
+            fetch_worktree_comparison(&loc, &target).expect("working-tree comparison succeeds");
+        assert!(
+            raw.ends_with("+new \n"),
+            "trailing whitespace on a final added line is preserved: {raw:?}"
+        );
+    }
+
+    #[test]
     fn default_branch_checked_uses_main_or_master_without_a_remote() {
         for branch in ["main", "master"] {
             let repo = tempfile::tempdir().expect("local repo");
@@ -690,6 +729,60 @@ mod tests {
         git(&clone, &["add", "local"]);
         git(&clone, &["commit", "-q", "-m", "local"]);
         assert_eq!(default_branch_checked(&loc).unwrap(), "refs/heads/main");
+    }
+
+    /// A provider location whose wrapper appends one line to `log` per git
+    /// process it runs, so a test can count spawns.
+    fn counting_provider(wrapper_dir: &Path, path: &Path, log: &Path) -> GitLoc {
+        let wrapper = wrapper_dir.join("git-count.sh");
+        std::fs::write(
+            &wrapper,
+            format!("echo spawn >> '{}'\nexec \"$@\"\n", log.display()),
+        )
+        .expect("write counting wrapper");
+        GitLoc::Provider {
+            control_prefix: vec!["sh".into(), wrapper.to_string_lossy().into_owned()],
+            path: path.to_string_lossy().into_owned(),
+        }
+    }
+
+    fn spawns(log: &Path) -> usize {
+        let count = std::fs::read_to_string(log).map_or(0, |text| text.lines().count());
+        let _ = std::fs::remove_file(log);
+        count
+    }
+
+    #[test]
+    fn default_branch_checked_bounds_git_spawns_per_resolution() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let scratch = tempfile::tempdir().expect("scratch");
+        let (upstream, clone) = cloned_repo(scratch.path());
+        let wrapper_dir = tempfile::tempdir().expect("wrapper dir");
+        let log = wrapper_dir.path().join("spawns.log");
+        let loc = counting_provider(wrapper_dir.path(), &clone, &log);
+
+        // Level with origin (the common case): origin/HEAD plus one listing.
+        // This was five processes, each an ssh round trip for a remote worktree.
+        assert_eq!(default_branch_checked(&loc).unwrap(), "refs/heads/main");
+        assert_eq!(spawns(&log), 2, "level default branch");
+
+        // Stale local branch: the ancestry check is the only extra process.
+        std::fs::write(upstream.join("fixture"), "second\n").expect("advance upstream");
+        git(&upstream, &["add", "fixture"]);
+        git(&upstream, &["commit", "-q", "-m", "second"]);
+        git(&clone, &["fetch", "-q", "origin"]);
+        assert_eq!(
+            default_branch_checked(&loc).unwrap(),
+            "refs/remotes/origin/main"
+        );
+        assert_eq!(spawns(&log), 3, "stale default branch");
+
+        // A dangling origin/HEAD keeps the local branch without an ancestry probe.
+        git(&clone, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        assert_eq!(default_branch_checked(&loc).unwrap(), "refs/heads/main");
+        assert_eq!(spawns(&log), 2, "dangling origin/HEAD");
     }
 
     #[test]

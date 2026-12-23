@@ -395,7 +395,8 @@ pub fn render_text(report: &InfoReport) -> String {
             .map(|line| clean(&line.value, 48).chars().count())
             .max()
             .unwrap_or(0);
-        rendered.push(section.title);
+        // The settings title carries a scope that can be a raw registry path.
+        rendered.push(clean(&section.title, usize::MAX));
         for line in section.lines {
             let label = clean(&line.label, 18);
             let value = clean(&line.value, 48);
@@ -1181,5 +1182,35 @@ mod tests {
             notes: Vec::new(),
         };
         assert!(!render_text(&report).contains('\u{1b}'));
+    }
+
+    #[test]
+    fn rendered_text_strips_controls_from_the_settings_scope_title() {
+        let report = InfoReport {
+            schema: INFO_SCHEMA,
+            generated_at: 0,
+            target: InfoTarget {
+                repo_root: "/r".into(),
+                worktree: Some("/r/\u{1b}]0;pwned\u{7}wt".into()),
+            },
+            workspace: Vec::new(),
+            workspace_stats: Vec::new(),
+            worktree: Vec::new(),
+            sessions: None,
+            settings_scope: "worktree /r/\u{1b}]0;pwned\u{7}wt".into(),
+            settings: vec![Field::value(
+                keys::SANDBOX_BACKEND,
+                "Backend",
+                "podman",
+                Source::Global,
+            )],
+            backends: Vec::new(),
+            overrides: Vec::new(),
+            notes: Vec::new(),
+        };
+        let text = render_text(&report);
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(!text.contains('\u{7}'), "{text:?}");
+        assert!(text.starts_with("EFFECTIVE SETTINGS (worktree /r/]0;pwnedwt)"));
     }
 }

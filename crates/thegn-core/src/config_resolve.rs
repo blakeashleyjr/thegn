@@ -353,23 +353,56 @@ fn parse_bytes(s: &str) -> Option<u64> {
     parse_plain_decimal(num).map(|v| (v * mult as f64) as u64)
 }
 
-/// Parse a cpu quota like `2`, `1.5`, `500m` (millicores) into millicores.
-fn parse_cpu_millis(s: &str) -> Option<u64> {
+/// Parse a cpu quota like `2`, `1.5`, `500m` (millicores) into hundredths of a
+/// percent — 1 unit = 0.0001 cores = 0.01%, the finest granularity
+/// `sandbox_cpucap` can turn into a `CPUQuota`. Truncating to millicores read a
+/// trusted sub-millicore ceiling like `0.0005` as `0` ("disabled"), which let a
+/// repo request a larger quota and bypass the ceiling.
+fn parse_cpu_hundredths(s: &str) -> Option<u64> {
     let s = s.trim();
     if let Some(m) = s.strip_suffix('m') {
-        return m.trim().parse::<u64>().ok(); // best-effort: optional input: not-millicore syntax is refused as unparseable
+        // best-effort: optional input: not-millicore syntax is refused as unparseable
+        return m.trim().parse::<u64>().ok().map(|v| v.saturating_mul(10));
     }
-    parse_plain_decimal(s).map(|v| (v * 1000.0) as u64)
+    parse_plain_decimal(s).map(|v| (v * 10_000.0).round() as u64)
 }
 
-fn normalize_cpu_millis(millis: u64) -> String {
-    let whole = millis / 1000;
-    let fraction = millis % 1000;
+/// The smallest aggregate cap `cpu_total = "auto"` (also the unset default)
+/// can resolve to: `sandbox_cpucap::resolve_cpu_total` leaves two cores free
+/// but never goes below one core.
+const AUTO_CPU_TOTAL_MIN_HUNDREDTHS: u64 = 10_000;
+
+fn normalize_cpu_hundredths(hundredths: u64) -> String {
+    let whole = hundredths / 10_000;
+    let fraction = hundredths % 10_000;
     if fraction == 0 {
         return whole.to_string();
     }
-    let fraction = format!("{fraction:03}");
+    let fraction = format!("{fraction:04}");
     format!("{whole}.{}", fraction.trim_end_matches('0'))
+}
+
+/// A positive cpu quota below the clamp's millicore precision (for example
+/// `0.0005`, which downstream still emits as `0.05%`) truncated to zero in the
+/// old millicore parser. It is not a disable sentinel, so a trusted ceiling in
+/// this range must not be treated as "no cap".
+fn cpu_below_millicore_precision(value: &str) -> bool {
+    let value = value.trim();
+    if value.ends_with('m') {
+        // This parser only accepts integers with an `m` suffix, so a
+        // parsed zero there is a real zero.
+        return false;
+    }
+    parse_plain_decimal(value)
+        .is_some_and(|cores| cores > 0.0 && (cores * 1000.0) < 1.0)
+}
+
+/// Whether the normalized spelling of `hundredths` resolves to a real systemd
+/// quota downstream. `resolve_cpu_total` caps the representable range at
+/// systemd's signed 32-bit permyriad, so granting a larger number would write
+/// a value the cap builder silently drops.
+fn cpu_hundredths_is_representable(hundredths: u64) -> bool {
+    crate::sandbox_cpucap::resolve_cpu_total(&normalize_cpu_hundredths(hundredths), 1).is_some()
 }
 
 fn is_disabled_limit(value: &str, parse: fn(&str) -> Option<u64>) -> bool {
@@ -411,13 +444,23 @@ fn unparseable_bytes_reason(requested: &str, fallback: &'static str) -> &'static
 /// (so the effective list is provably never wider than the trusted list). An
 /// empty trusted list means "universe" — everything is covered, so repo entries
 /// pass through (a pure narrowing from allow-all to allow-only-these).
+///
+/// Coverage is decided pattern against pattern: a repo entry is itself a
+/// pattern (a bare `x.com` reaches every subdomain), so testing it as a single
+/// *name* against the trusted pattern let `x.com` through an exact `=x.com`
+/// ceiling and widened it to the whole subtree.
 fn allow_entry_covered(entry: &str, trusted: &[String]) -> bool {
+    use crate::egress::pattern::HostPattern;
     if trusted.is_empty() {
         return true;
     }
-    trusted
-        .iter()
-        .any(|t| t == entry || crate::egress::pattern::name_matches(entry, t))
+    let member = HostPattern::parse(entry).ok();
+    trusted.iter().any(|t| {
+        t == entry
+            || member.as_ref().is_some_and(|member| {
+                HostPattern::parse(t).is_ok_and(|ceiling| ceiling.covers(member))
+            })
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1095,8 +1138,8 @@ fn clamp_limits(
     }
     if let Some(ref cpu) = req.cpu {
         match (
-            parse_cpu_millis(cpu),
-            base.cpu.as_deref().and_then(parse_cpu_millis),
+            parse_cpu_hundredths(cpu),
+            base.cpu.as_deref().and_then(parse_cpu_hundredths),
         ) {
             (Some(0), _) => events.push(ClampEvent::deny(
                 layer,
@@ -1105,8 +1148,8 @@ fn clamp_limits(
                 json!(cpu),
                 "a zero cpu limit disables the cap downstream; a repo may not lift the trusted ceiling",
             )),
-            (Some(r), _) if granted_under_limit(base.cpu.as_deref(), r, parse_cpu_millis) => {
-                out.cpu = Some(normalize_cpu_millis(r));
+            (Some(r), _) if granted_under_limit(base.cpu.as_deref(), r, parse_cpu_hundredths) => {
+                out.cpu = Some(normalize_cpu_hundredths(r));
             }
             (Some(_), Some(_)) => events.push(ClampEvent::deny(
                 layer,
@@ -1133,13 +1176,26 @@ fn clamp_limits(
     }
     // Aggregate CPU cap: tightening (a smaller core count) is granted; weakening
     // it — "off"/"" (disable) or a larger number — is denied and surfaced, never
-    // silently kept-at-base. `parse_cpu_millis` returns None for "off"/"" (the
-    // disable sentinels) and for genuinely unparseable input; both weaken/void
-    // the aggregate cap, so both are denials.
+    // silently kept-at-base. `parse_cpu_hundredths` returns None for "off"/""
+    // (the disable sentinels) and for genuinely unparseable input; both
+    // weaken/void the aggregate cap, so both are denials.
+    //
+    // An unset or `"auto"` trusted value is NOT "no cap": downstream
+    // (`sandbox_cpucap::resolve_cpu_total`) resolves it to `max(1, ncpu-2)`
+    // cores, which this pure clamp cannot see. Only a request at or below that
+    // cap's one-core minimum is provably a tightening. A granted value is
+    // normalized to plain cores, the one spelling the cap builder parses
+    // (`500m` reads as junk there and would void the aggregate cap).
     if let Some(total) = cpu_total {
+        let trusted_total = base.cpu_total.as_deref().map(str::trim);
+        let trusted_is_auto = trusted_total.is_none_or(|t| t.eq_ignore_ascii_case("auto"));
+        let trusted_is_submillicore = trusted_total.is_some_and(cpu_below_millicore_precision);
+        let trusted_is_off = trusted_total.is_some_and(|t| {
+            is_disabled_limit(t, parse_cpu_hundredths) && !cpu_below_millicore_precision(t)
+        });
         match (
-            parse_cpu_millis(total),
-            base.cpu_total.as_deref().and_then(parse_cpu_millis),
+            parse_cpu_hundredths(total),
+            trusted_total.and_then(parse_cpu_hundredths),
         ) {
             (Some(0), _) => events.push(ClampEvent::deny(
                 layer,
@@ -1148,8 +1204,39 @@ fn clamp_limits(
                 json!(total),
                 "a zero aggregate cpu limit disables the cap downstream; a repo may not lift the trusted ceiling",
             )),
-            (Some(r), Some(b)) if r <= b => out.cpu_total = Some(total.clone()),
-            (Some(_), None) => out.cpu_total = Some(total.clone()),
+            (Some(r), _) if !cpu_hundredths_is_representable(r) => events.push(ClampEvent::deny(
+                layer,
+                "sandbox.limits.cpu_total",
+                RepoFieldRule::CeilingIntersect,
+                json!(total),
+                "requested aggregate cpu limit is outside the range the sandbox cap builder can represent",
+            )),
+            (Some(_), _) if trusted_is_submillicore => events.push(ClampEvent::deny(
+                layer,
+                "sandbox.limits.cpu_total",
+                RepoFieldRule::CeilingIntersect,
+                json!(total),
+                "requested aggregate cpu limit cannot be compared with the trusted sub-millicore ceiling; the trusted cap is retained",
+            )),
+            (Some(r), _) if trusted_is_off => out.cpu_total = Some(normalize_cpu_hundredths(r)),
+            (Some(r), Some(b)) if r <= b => out.cpu_total = Some(normalize_cpu_hundredths(r)),
+            (Some(r), None) if trusted_is_auto && r <= AUTO_CPU_TOTAL_MIN_HUNDREDTHS => {
+                out.cpu_total = Some(normalize_cpu_hundredths(r));
+            }
+            (Some(_), None) if trusted_is_auto => events.push(ClampEvent::deny(
+                layer,
+                "sandbox.limits.cpu_total",
+                RepoFieldRule::CeilingIntersect,
+                json!(total),
+                "requested aggregate cpu limit cannot be compared with the trusted host-derived (auto) ceiling; a repo may request at most 1 core here",
+            )),
+            (Some(_), None) => events.push(ClampEvent::deny(
+                layer,
+                "sandbox.limits.cpu_total",
+                RepoFieldRule::CeilingIntersect,
+                json!(total),
+                "requested aggregate cpu limit cannot be compared with the trusted ceiling",
+            )),
             (Some(_), Some(_)) => events.push(ClampEvent::deny(
                 layer,
                 "sandbox.limits.cpu_total",
@@ -1186,9 +1273,12 @@ fn clamp_limits(
                 json!(total),
                 "a zero aggregate memory limit disables the cap downstream; a repo may not lift the trusted ceiling",
             )),
-            (Some(r), Some(b)) if r <= b => out.memory_total = Some(total.clone()),
-            (Some(_), None) if !trusted_total_is_percentage => {
-                out.memory_total = Some(total.clone());
+            // Granted sizes are written back as a byte count, like `memory`:
+            // `parse_bytes` reads spellings (`1.5`, `512b`) the systemd cap
+            // builder drops as junk, which would void the trusted cap.
+            (Some(r), Some(b)) if r <= b => out.memory_total = Some(r.to_string()),
+            (Some(r), None) if !trusted_total_is_percentage => {
+                out.memory_total = Some(r.to_string());
             }
             (Some(_), None) => events.push(ClampEvent::deny(
                 layer,
@@ -1222,7 +1312,8 @@ fn clamp_limits(
     let mut tighten = |key: &'static str, requested: &Option<String>, trusted: &Option<String>| {
         let req = requested.as_ref()?;
         match (parse_bytes(req), trusted.as_deref().and_then(parse_bytes)) {
-            (Some(r), Some(b)) if r <= b => Some(req.clone()),
+            // Normalized to bytes for the same reason as `memory_total`.
+            (Some(r), Some(b)) if r <= b => Some(r.to_string()),
             (parsed, _) => {
                 let reason = "a repo may only tighten this limit below the trusted value";
                 events.push(ClampEvent::deny(
@@ -1397,6 +1488,18 @@ pub fn resolve_repo_sandbox(
     repo_root: &Path,
     approvals: &Approvals,
 ) -> ResolvedRepoSandbox {
+    let overlay = crate::config::load_repo_overlay(repo_root).map(|overlay| overlay.sandbox);
+    resolve_repo_sandbox_with_overlay(cfg, repo_root, approvals, overlay)
+}
+
+/// [`resolve_repo_sandbox`] over an already-loaded repo `[sandbox]` overlay, so
+/// a caller that also needs the overlay's other keys reads the file once.
+fn resolve_repo_sandbox_with_overlay(
+    cfg: &Config,
+    repo_root: &Path,
+    approvals: &Approvals,
+    repo_overlay: Option<SandboxOverlay>,
+) -> ResolvedRepoSandbox {
     let mut sb = cfg.sandbox.clone();
     // Profile sandbox overlay (per-profile network/isolation policy) — trusted.
     if let Some(profile) = cfg.active_profile() {
@@ -1409,8 +1512,8 @@ pub fn resolve_repo_sandbox(
     // Clamp the least-trusted repo overlay against the trusted base.
     let mut events = Vec::new();
     let mut pending = Vec::new();
-    if let Some(overlay) = crate::config::load_repo_overlay(repo_root) {
-        let c = classify_repo_overlay(overlay.sandbox, &sb, approvals);
+    if let Some(overlay) = repo_overlay {
+        let c = classify_repo_overlay(overlay, &sb, approvals);
         c.sanctioned.apply(&mut sb);
         events = c.events;
         pending = c.pending;
@@ -1552,15 +1655,13 @@ fn primary_branch_memo() -> &'static Mutex<PrimaryBranchMemo> {
 struct BoundedLogSet<K> {
     cap: usize,
     set: HashSet<K>,
-    order: VecDeque<K>,
 }
 
-impl<K: Clone + Eq + std::hash::Hash> BoundedLogSet<K> {
+impl<K: Eq + std::hash::Hash> BoundedLogSet<K> {
     fn new(cap: usize) -> Self {
         Self {
             cap: cap.max(1),
             set: HashSet::new(),
-            order: VecDeque::new(),
         }
     }
 
@@ -1570,10 +1671,8 @@ impl<K: Clone + Eq + std::hash::Hash> BoundedLogSet<K> {
         }
         if self.set.len() >= self.cap {
             self.set.clear();
-            self.order.clear();
         }
-        self.set.insert(key.clone());
-        self.order.push_back(key);
+        self.set.insert(key);
         true
     }
 }
@@ -1862,7 +1961,8 @@ const HINT_FIELDS: &[(&str, HintRule)] = &[
 /// `zero_disables`: downstream (`sandbox_cpucap`) treats a parsed `0` as "no
 /// cap" for cpu/memory/cpu_total/memory_total, so a hinted `0` under a nonzero
 /// trusted cap is a raise, not a tightening. For memory_high/swap `0` is the
-/// strictest value and stays a tightening.
+/// strictest value: it stays a tightening, and a larger hint under a zero
+/// trusted value is a raise.
 fn limit_is_not_raised(
     base: Option<&String>,
     hinted: Option<&String>,
@@ -1880,20 +1980,33 @@ fn limit_is_not_raised(
         (None, Some(hinted)) => parse(hinted).is_some_and(|value| !zero_disables || value != 0),
         (Some(_), None) => false,
         (Some(base), Some(hinted)) => {
-            let hinted_value = parse(hinted);
-            if zero_disables && hinted_value == Some(0) {
-                return false;
-            }
+            // Equality comes first: a hint restating the trusted value (even a
+            // zero one) does not weaken it.
             if base == hinted {
                 return true;
             }
-            let Some(hinted_value) = hinted_value else {
+            let Some(hinted_value) = parse(hinted) else {
                 return false;
             };
-            if is_disabled_limit(base, parse) {
+            let Some(base_value) = parse(base) else {
+                // Empty/`off`/`none` disables the cap downstream; an unparseable
+                // base cannot be compared and stays a raise.
+                return is_disabled_limit(base, parse);
+            };
+            if hinted_value == base_value {
                 return true;
             }
-            parse(base).is_some_and(|base_value| hinted_value <= base_value)
+            if base_value == 0 {
+                // For the zero_disables fields a parsed zero is "no cap", so any
+                // cap the hint adds is a tightening. For memory_high/swap/swap_total
+                // zero is the strictest ceiling (the runtime enforces it), so a
+                // larger hint is a raise.
+                return zero_disables;
+            }
+            if zero_disables && hinted_value == 0 {
+                return false;
+            }
+            hinted_value <= base_value
         }
     }
 }
@@ -1997,10 +2110,15 @@ fn repo_hint_weakens(
                 }
                 _ => false,
             },
-            HintRule::AllowList => hinted
-                .network_allow
-                .iter()
-                .any(|entry| !allow_entry_covered(entry, &base.network_allow)),
+            // An empty allow list is the universe, so emptying a trusted
+            // non-empty list is the widest possible change, not a narrowing.
+            HintRule::AllowList => {
+                (hinted.network_allow.is_empty() && !base.network_allow.is_empty())
+                    || hinted
+                        .network_allow
+                        .iter()
+                        .any(|entry| !allow_entry_covered(entry, &base.network_allow))
+            }
             HintRule::BlockList => base
                 .network_block
                 .iter()
@@ -2025,7 +2143,7 @@ fn repo_hint_weakens(
                 !limit_is_not_raised(
                     base.limits.cpu.as_ref(),
                     hinted.limits.cpu.as_ref(),
-                    parse_cpu_millis,
+                    parse_cpu_hundredths,
                     true,
                 ) || !limit_is_not_raised(
                     base.limits.memory.as_ref(),
@@ -2035,7 +2153,7 @@ fn repo_hint_weakens(
                 ) || !limit_is_not_raised(
                     base.limits.cpu_total.as_ref(),
                     hinted.limits.cpu_total.as_ref(),
-                    parse_cpu_millis,
+                    parse_cpu_hundredths,
                     true,
                 ) || (base.limits.cpu_total.is_none() && hinted.limits.cpu_total.is_some())
                     || !limit_is_not_raised(
@@ -2105,7 +2223,16 @@ pub fn resolve_environment(
     selected: &crate::sandbox_pin::EnvSelection,
     approvals: &Approvals,
 ) -> (Environment, ResolvedRepoSandbox) {
-    resolve_environment_with_primary_probe(cfg, repo_root, loc, worktree, selected, approvals, true)
+    resolve_environment_with_primary_probe(
+        cfg,
+        repo_root,
+        loc,
+        worktree,
+        selected,
+        approvals,
+        true,
+        &crate::config::load_repo_overlay,
+    )
 }
 
 /// Resolve an environment without probing Git for the primary branch. This is
@@ -2120,10 +2247,18 @@ pub fn resolve_environment_loop_safe(
     approvals: &Approvals,
 ) -> (Environment, ResolvedRepoSandbox) {
     resolve_environment_with_primary_probe(
-        cfg, repo_root, loc, worktree, selected, approvals, false,
+        cfg,
+        repo_root,
+        loc,
+        worktree,
+        selected,
+        approvals,
+        false,
+        &crate::config::load_repo_overlay,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_environment_with_primary_probe(
     cfg: &Config,
     repo_root: &Path,
@@ -2132,9 +2267,21 @@ fn resolve_environment_with_primary_probe(
     selected: &crate::sandbox_pin::EnvSelection,
     approvals: &Approvals,
     allow_primary_probe: bool,
+    load_overlay: &dyn Fn(&Path) -> Option<crate::config::RepoConfigFile>,
 ) -> (Environment, ResolvedRepoSandbox) {
-    let mut resolved = resolve_repo_sandbox(cfg, repo_root, approvals);
-    let base = resolved.sandbox.clone();
+    // One overlay read serves both the clamped `[sandbox]` table and the `env =`
+    // hint: reading it per consumer doubled the discovery, read and parse when
+    // there was no nonblank explicit env selection, and let the two halves come
+    // from different file states.
+    let (repo_env, repo_overlay) = match load_overlay(repo_root) {
+        Some(overlay) => (overlay.env, Some(overlay.sandbox)),
+        None => (String::new(), None),
+    };
+    let ResolvedRepoSandbox {
+        sandbox: base,
+        mut events,
+        pending,
+    } = resolve_repo_sandbox_with_overlay(cfg, repo_root, approvals, repo_overlay);
     let pick = |s: &str| {
         let t = s.trim();
         (!t.is_empty()).then(|| t.to_string())
@@ -2157,7 +2304,7 @@ fn resolve_environment_with_primary_probe(
     let default_env = pick_default_env(&base.main_env, &base.default_env, on_primary);
     let (name, source) = if let Some(name) = selected.name.as_deref().and_then(pick) {
         (name, EnvPick::Selected)
-    } else if let Some(name) = pick(&cfg.repo_env_name(repo_root)) {
+    } else if let Some(name) = pick(&repo_env) {
         (name, EnvPick::RepoHint)
     } else if let Some(name) = pick(&default_env) {
         (name, EnvPick::Default)
@@ -2233,7 +2380,7 @@ fn resolve_environment_with_primary_probe(
         let reason = format!(
             "repo env `{name}` would weaken {key}; ignored — select it for this worktree explicitly, or grant it in your own config"
         );
-        resolved.events.push(ClampEvent::deny(
+        events.push(ClampEvent::deny(
             TrustLevel::Repo,
             "env",
             RepoFieldRule::Forbidden,
@@ -2249,7 +2396,14 @@ fn resolve_environment_with_primary_probe(
     if let Some(profile) = selected.profile {
         env.sandbox.profile = profile;
     }
-    (env, resolved)
+    (
+        env,
+        ResolvedRepoSandbox {
+            sandbox: base,
+            events,
+            pending,
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2390,9 +2544,11 @@ pub fn explain_layers(
     // L4: + `--set`, then post-process (the effective config).
     let mut flag_cfg = env_cfg.clone();
     for ov in cli_overrides {
-        if let Some((k, v)) = ov.split_once('=') {
-            let _ = Config::apply_override_str(&mut flag_cfg, k, v);
-        }
+        let Some((k, v)) = ov.split_once('=') else {
+            return Err("--set override is not key=value; nothing can be explained".into());
+        };
+        Config::apply_override_str(&mut flag_cfg, k, v)
+            .map_err(|_| "--set override cannot be applied; nothing can be explained".to_string())?;
     }
     flag_cfg.post_process();
 
@@ -2432,7 +2588,9 @@ pub fn explain_layers(
 /// normalization as admission. An existing source that cannot be read,
 /// normalized, or parsed — or a selected profile overlay that cannot be
 /// applied — is an `Err`: explain never reports a Builtin/default origin that
-/// a hidden failure manufactured. Only a missing file is an empty layer.
+/// a hidden failure manufactured. Only a missing file is an empty layer. A
+/// `--set` override that is malformed or cannot be applied is an `Err` too, for
+/// the same reason: silently dropping it would report the wrong origin.
 pub fn explain(
     env: &dyn EnvSource,
     cli_overrides: &[String],
@@ -2831,6 +2989,61 @@ mod tests {
         assert!(paths.insert(PathBuf::from("c")));
         assert!(!paths.insert(PathBuf::from("c")));
         assert!(paths.insert(PathBuf::from("a")));
+    }
+
+    /// The log sets hold each key once: a dedupe set that also queued every key
+    /// kept two copies of each path (and failure text) for nothing.
+    #[test]
+    fn primary_branch_log_set_takes_keys_without_cloning_them() {
+        #[derive(PartialEq, Eq, Hash)]
+        struct NotClone(u8);
+        let mut keys = BoundedLogSet::new(2);
+        assert!(keys.insert(NotClone(1)));
+        assert!(!keys.insert(NotClone(1)));
+        assert!(keys.insert(NotClone(2)));
+        assert!(keys.insert(NotClone(3)));
+        assert_eq!(keys.set.len(), 1);
+    }
+
+    /// One resolve reads the repo overlay once, and both the clamped sandbox
+    /// and the `env =` hint come from that single read. The directory holds no
+    /// overlay file, so a second read from disk would lose the hint.
+    #[test]
+    fn resolve_environment_loads_the_repo_overlay_once() {
+        let cfg: Config = toml::from_str("[sandbox]\nprofile = 'hardened'\n").unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let loc = GitLoc::Local(repo.path().to_path_buf());
+        let loads = std::cell::Cell::new(0usize);
+        let load = |root: &Path| {
+            assert_eq!(root, repo.path());
+            loads.set(loads.get() + 1);
+            Some(crate::config::RepoConfigFile {
+                env: "hinted".to_string(),
+                sandbox: SandboxOverlay {
+                    profile: Some(SandboxProfile::Sealed),
+                    ..SandboxOverlay::default()
+                },
+                ..Default::default()
+            })
+        };
+        for allow_primary_probe in [true, false] {
+            loads.set(0);
+            let (env, resolved) = resolve_environment_with_primary_probe(
+                &cfg,
+                repo.path(),
+                &loc,
+                repo.path(),
+                &crate::sandbox_pin::EnvSelection::none(),
+                &Approvals::deny_all(),
+                allow_primary_probe,
+                &load,
+            );
+            assert_eq!(loads.get(), 1, "one overlay read per resolve");
+            assert_eq!(env.name, "hinted", "the env hint comes from that read");
+            assert!(env.unresolved_selection);
+            assert_eq!(resolved.sandbox.profile, SandboxProfile::Sealed);
+            assert_eq!(env.sandbox.profile, SandboxProfile::Sealed);
+        }
     }
 
     #[test]
@@ -3740,9 +3953,10 @@ mod tests {
         });
         let r = classify_repo_overlay(o, &b, &Approvals::deny_all());
         let lim = r.sanctioned.limits.unwrap();
+        // Granted sizes are normalized to bytes (HUNT2-sec-core-22).
         assert_eq!(
             lim.memory_swap,
-            Some("1g".to_string()),
+            Some("1073741824".to_string()),
             "tightening granted"
         );
         assert_eq!(lim.memory_high, Some("20g".to_string()), "off keeps base");
@@ -3873,6 +4087,32 @@ mod tests {
         .unwrap();
         assert_eq!(e.origin, TrustLevel::Runtime);
         assert_eq!(e.value, serde_json::json!("fzf"));
+    }
+
+    #[test]
+    fn explain_refuses_an_unapplicable_flag_override() {
+        // A silently dropped `--set` would report a lower layer's origin as the
+        // effective one, exactly what explain must never do.
+        let env = crate::config::MapEnv(Default::default());
+        let Err(error) = explain(
+            &env,
+            &["does.not.exist=true".to_string()],
+            Some("/no/such/file".into()),
+            "picker",
+        ) else {
+            panic!("an unapplicable --set must not be explained");
+        };
+        assert!(error.contains("--set override"), "{error}");
+
+        let Err(error) = explain(
+            &env,
+            &["picker".to_string()],
+            Some("/no/such/file".into()),
+            "picker",
+        ) else {
+            panic!("a malformed --set must not be explained");
+        };
+        assert!(error.contains("key=value"), "{error}");
     }
 
     #[test]
@@ -4303,12 +4543,14 @@ mod tests {
         assert_eq!(parse_bytes("unlimited"), None);
         assert_eq!(parse_bytes("mb"), None);
 
-        assert_eq!(parse_cpu_millis("500m"), Some(500));
-        assert_eq!(parse_cpu_millis(" 250m"), Some(250));
-        assert_eq!(parse_cpu_millis("2"), Some(2000));
-        assert_eq!(parse_cpu_millis("1.5"), Some(1500));
-        assert_eq!(parse_cpu_millis("off"), None);
-        assert_eq!(parse_cpu_millis("xm"), None);
+        assert_eq!(parse_cpu_hundredths("500m"), Some(5_000));
+        assert_eq!(parse_cpu_hundredths(" 250m"), Some(2_500));
+        assert_eq!(parse_cpu_hundredths("2"), Some(20_000));
+        assert_eq!(parse_cpu_hundredths("1.5"), Some(15_000));
+        assert_eq!(parse_cpu_hundredths("0.0005"), Some(5));
+        assert_eq!(parse_cpu_hundredths("0.0001"), Some(1));
+        assert_eq!(parse_cpu_hundredths("off"), None);
+        assert_eq!(parse_cpu_hundredths("xm"), None);
     }
 
     #[test]
@@ -4319,7 +4561,7 @@ mod tests {
             assert_eq!(parse_bytes(bad), None, "{bad}");
         }
         for bad in ["-1", "nan", "inf", "1e-9", "-0.5"] {
-            assert_eq!(parse_cpu_millis(bad), None, "{bad}");
+            assert_eq!(parse_cpu_hundredths(bad), None, "{bad}");
         }
         assert_eq!(parse_bytes(" 512 m"), Some(512 * 1024 * 1024));
         assert_eq!(parse_bytes("0.5k"), Some(512));
@@ -4393,6 +4635,48 @@ mod tests {
         assert!(events.is_empty());
         assert_eq!(tightened.cpu.as_deref(), Some("1"));
         assert_eq!(tightened.memory.as_deref(), Some("1073741824"));
+    }
+
+    #[test]
+    fn sub_millicore_trusted_cpu_ceiling_survives_a_larger_repo_request() {
+        // A trusted `cpu = "0.0005"` is an enforceable 0.05% `CPUQuota`, so it
+        // must not read as "disabled": the old millicore parse truncated it to
+        // `0`, which granted a repo any larger quota.
+        let trusted = SandboxLimits {
+            cpu: Some("0.0005".into()),
+            ..SandboxLimits::default()
+        };
+        let request = SandboxLimits {
+            cpu: Some("1".into()),
+            ..SandboxLimits::default()
+        };
+        let mut events = Vec::new();
+        let kept = clamp_limits(&request, &trusted, &mut events, TrustLevel::Repo);
+        assert_eq!(kept.cpu.as_deref(), Some("0.0005"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].key, "sandbox.limits.cpu");
+        assert!(events[0].granted.is_null());
+        let args =
+            crate::sandbox_cpucap::systemd_cap_args(&crate::sandbox::SandboxLimits::from(&kept));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-p" && pair[1] == "CPUQuota=0.05%"),
+            "{args:?}"
+        );
+
+        // A request at or below the sub-millicore ceiling is still a tightening.
+        let mut events = Vec::new();
+        let granted = clamp_limits(
+            &SandboxLimits {
+                cpu: Some("0.0002".into()),
+                ..SandboxLimits::default()
+            },
+            &trusted,
+            &mut events,
+            TrustLevel::Repo,
+        );
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(granted.cpu.as_deref(), Some("0.0002"));
     }
 
     #[test]
@@ -4587,7 +4871,8 @@ mod tests {
         assert!(events.is_empty(), "{events:?}");
         // Granted memory is normalized to bytes (HUNT-core-22).
         assert_eq!(granted.memory.as_deref(), Some("2147483648"));
-        assert_eq!(granted.memory_total.as_deref(), Some("8GB"));
+        // Granted aggregate sizes are bytes too (HUNT2-sec-core-22).
+        assert_eq!(granted.memory_total.as_deref(), Some("8589934592"));
 
         let exponent = SandboxLimits {
             memory: Some("1e0gb".into()),
@@ -4649,11 +4934,13 @@ mod tests {
 
     #[test]
     fn limit_clamping_covers_unbounded_invalid_and_total_memory_cases() {
+        // An unset `cpu_total` is the host-derived auto cap, not "unbounded"
+        // (HUNT2-sec-core-22), so the provable tightening here is one core.
         let unbounded = SandboxLimits::default();
         let request = SandboxLimits {
             cpu: Some("750m".into()),
             memory: Some("512m".into()),
-            cpu_total: Some("2".into()),
+            cpu_total: Some("1".into()),
             memory_total: Some("4g".into()),
             memory_high: None,
             memory_swap: None,
@@ -4667,8 +4954,8 @@ mod tests {
         // Granted limits are normalized (HUNT-core-22).
         assert_eq!(granted.cpu.as_deref(), Some("0.75"));
         assert_eq!(granted.memory.as_deref(), Some("536870912"));
-        assert_eq!(granted.cpu_total.as_deref(), Some("2"));
-        assert_eq!(granted.memory_total.as_deref(), Some("4g"));
+        assert_eq!(granted.cpu_total.as_deref(), Some("1"));
+        assert_eq!(granted.memory_total.as_deref(), Some("4294967296"));
 
         let trusted = SandboxLimits {
             cpu: Some("1".into()),
@@ -4730,7 +5017,7 @@ mod tests {
         let mut events = Vec::new();
         let tightened = clamp_limits(&narrower, &trusted, &mut events, TrustLevel::Repo);
         assert!(events.is_empty());
-        assert_eq!(tightened.memory_total.as_deref(), Some("2g"));
+        assert_eq!(tightened.memory_total.as_deref(), Some("2147483648"));
     }
 
     #[test]
@@ -5107,7 +5394,7 @@ mod tests {
         assert!(limit_is_not_raised(
             Some(&"2e0".to_string()),
             Some(&"2e0".to_string()),
-            parse_cpu_millis,
+            parse_cpu_hundredths,
             true,
         ));
     }
@@ -5221,6 +5508,51 @@ mod tests {
     }
 
     #[test]
+    fn repo_hint_raising_a_trusted_zero_swap_cap_is_ignored() {
+        // `limits.memory_swap = "0"` forbids swap and the runtime enforces
+        // `MemorySwapMax=0`, so a hinted `1g` raises the cap even though a
+        // parsed zero reads as "disabled" for cpu/memory.
+        let (repo, cfg) = repo_env_fixture(
+            r#"
+                [sandbox]
+                default_env = "safe"
+                limits.memory_swap = "0"
+                [env.safe]
+                [env.weaker.sandbox]
+                limits.memory_swap = "1g"
+            "#,
+            "weaker",
+        );
+        let (env, resolved) = resolve_fixture(repo.path(), &cfg, None);
+        assert_eq!(env.name, "safe");
+        assert_eq!(env.sandbox.limits.memory_swap.as_deref(), Some("0"));
+        assert!(resolved.events.iter().any(|event| {
+            event.key == "env" && event.granted.is_null() && event.requested == json!("weaker")
+        }));
+    }
+
+    #[test]
+    fn repo_hint_repeating_a_zero_cpu_cap_is_honoured() {
+        // An unchanged zero cap compares equal; it must not be read as the hint
+        // disabling a cap (that only applies to a zero under a nonzero base).
+        let (repo, cfg) = repo_env_fixture(
+            r#"
+                [sandbox]
+                default_env = "safe"
+                limits.cpu = "0"
+                [env.safe]
+                [env.same.sandbox]
+                limits.cpu = "0"
+            "#,
+            "same",
+        );
+        let (env, resolved) = resolve_fixture(repo.path(), &cfg, None);
+        assert_eq!(env.name, "same");
+        assert_eq!(env.sandbox.limits.cpu.as_deref(), Some("0"));
+        assert!(!resolved.events.iter().any(|event| event.key == "env"));
+    }
+
+    #[test]
     fn repo_hint_fields_cover_every_sandbox_key() {
         let value = serde_json::to_value(SandboxConfig::default()).unwrap();
         let keys = value.as_object().unwrap();
@@ -5313,6 +5645,264 @@ mod tests {
                 .as_ref()
                 .is_some_and(|blocks| { blocks.iter().any(|block| block == "*") })
         );
+    }
+
+    /// HUNT2-sec-core-22: an unset or `"auto"` trusted `cpu_total` is the
+    /// host-derived aggregate cap (`max(1, ncpu-2)` cores), not "no cap". A
+    /// repo asking for more cores than that minimum used to be granted, which
+    /// lifted the default cap (and a huge figure voided it outright).
+    #[test]
+    fn repo_cannot_lift_the_default_auto_aggregate_cpu_cap() {
+        for trusted_total in [None, Some("auto"), Some(" AUTO ")] {
+            let trusted = SandboxLimits {
+                cpu_total: trusted_total.map(str::to_string),
+                ..SandboxLimits::default()
+            };
+            for raise in ["64", "1.5", "99999999"] {
+                let request = SandboxLimits {
+                    cpu_total: Some(raise.into()),
+                    ..SandboxLimits::default()
+                };
+                let mut events = Vec::new();
+                let kept = clamp_limits(&request, &trusted, &mut events, TrustLevel::Repo);
+                assert_eq!(
+                    kept.cpu_total, trusted.cpu_total,
+                    "{trusted_total:?} {raise}"
+                );
+                assert_eq!(events.len(), 1, "{trusted_total:?} {raise}: {events:?}");
+                assert_eq!(events[0].key, "sandbox.limits.cpu_total");
+                assert!(events[0].granted.is_null());
+                let expected = if raise == "99999999" {
+                    "can represent"
+                } else {
+                    "cannot be compared"
+                };
+                assert!(events[0].reason.contains(expected), "{raise}: {events:?}");
+            }
+            // At or below the auto cap's one-core minimum is a tightening.
+            let request = SandboxLimits {
+                cpu_total: Some("1".into()),
+                ..SandboxLimits::default()
+            };
+            let mut events = Vec::new();
+            let tightened = clamp_limits(&request, &trusted, &mut events, TrustLevel::Repo);
+            assert!(events.is_empty(), "{events:?}");
+            assert_eq!(tightened.cpu_total.as_deref(), Some("1"));
+        }
+
+        // An explicitly disabled trusted cap has nothing to lift: any finite
+        // request tightens it.
+        let trusted = SandboxLimits {
+            cpu_total: Some("off".into()),
+            ..SandboxLimits::default()
+        };
+        let request = SandboxLimits {
+            cpu_total: Some("8".into()),
+            ..SandboxLimits::default()
+        };
+        let mut events = Vec::new();
+        let tightened = clamp_limits(&request, &trusted, &mut events, TrustLevel::Repo);
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(tightened.cpu_total.as_deref(), Some("8"));
+    }
+
+    /// HUNT2-sec-core-22 review: `parse_cpu_millis` truncates a positive
+    /// sub-millicore trusted ceiling (`0.0005` cores -> `0.05%` downstream) to
+    /// zero, which must not be mistaken for a disabled cap. A granted
+    /// aggregate CPU value must also stay inside the range downstream
+    /// `resolve_cpu_total` can represent, not silently resolve to no quota.
+    #[test]
+    fn repo_cpu_total_retains_submillicore_ceiling_and_rejects_unrepresentable_grants() {
+        let trusted = SandboxLimits {
+            cpu_total: Some("0.0005".into()),
+            ..SandboxLimits::default()
+        };
+        let request = SandboxLimits {
+            cpu_total: Some("8".into()),
+            ..SandboxLimits::default()
+        };
+        let mut events = Vec::new();
+        let kept = clamp_limits(&request, &trusted, &mut events, TrustLevel::Repo);
+        assert_eq!(kept.cpu_total.as_deref(), Some("0.0005"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].key, "sandbox.limits.cpu_total");
+        assert!(events[0].granted.is_null());
+        assert!(events[0].reason.contains("cannot be compared"));
+        assert_eq!(
+            crate::sandbox_cpucap::resolve_cpu_total("0.0005", 8).as_deref(),
+            Some("0.05%")
+        );
+
+        // A repo may tighten an explicitly disabled cap, but only to a value
+        // the cap builder can represent; `99999999` cores exceeds systemd's
+        // quota range and would resolve to no cap at all.
+        let disabled = SandboxLimits {
+            cpu_total: Some("off".into()),
+            ..SandboxLimits::default()
+        };
+        let request = SandboxLimits {
+            cpu_total: Some("99999999".into()),
+            ..SandboxLimits::default()
+        };
+        let mut events = Vec::new();
+        let kept = clamp_limits(&request, &disabled, &mut events, TrustLevel::Repo);
+        assert_eq!(kept.cpu_total.as_deref(), Some("off"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].key, "sandbox.limits.cpu_total");
+        assert!(events[0].granted.is_null());
+        assert!(events[0].reason.contains("can represent"), "{events:?}");
+        assert!(crate::sandbox_cpucap::resolve_cpu_total("99999999", 8).is_none());
+
+        // A large but representable value is still granted and resolves.
+        let request = SandboxLimits {
+            cpu_total: Some("200000".into()),
+            ..SandboxLimits::default()
+        };
+        let mut events = Vec::new();
+        let granted = clamp_limits(&request, &disabled, &mut events, TrustLevel::Repo);
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(granted.cpu_total.as_deref(), Some("200000"));
+        assert!(
+            crate::sandbox_cpucap::resolve_cpu_total(granted.cpu_total.as_deref().unwrap(), 8)
+                .is_some()
+        );
+
+        // An unparseable explicit non-auto ceiling gets a generic comparison
+        // denial, not the host-derived (auto) explanation.
+        let trusted = SandboxLimits {
+            cpu_total: Some("2e0".into()),
+            ..SandboxLimits::default()
+        };
+        let mut events = Vec::new();
+        let kept = clamp_limits(&request, &trusted, &mut events, TrustLevel::Repo);
+        assert_eq!(kept.cpu_total.as_deref(), Some("2e0"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(events[0].granted.is_null());
+        assert!(events[0].reason.contains("cannot be compared"));
+        assert!(!events[0].reason.contains("auto"), "{events:?}");
+    }
+
+    /// HUNT2-sec-core-22: the clamp parsers accept spellings the systemd cap
+    /// builder drops as junk (`500m` cores, `1.5` / `512b` bytes). Granting the
+    /// raw string replaced a trusted cap with a value that resolved to no cap
+    /// at all, so granted values are normalized to what downstream parses.
+    #[test]
+    fn granted_repo_aggregate_limits_stay_enforceable_downstream() {
+        use crate::sandbox_cpucap::{
+            resolve_cpu_total, resolve_memory_high, resolve_memory_swap, resolve_memory_swap_total,
+            resolve_memory_total,
+        };
+        let trusted = SandboxLimits {
+            cpu_total: Some("4".into()),
+            memory_total: Some("8g".into()),
+            memory_high: Some("3g".into()),
+            memory_swap: Some("2g".into()),
+            memory_swap_total: Some("4g".into()),
+            ..SandboxLimits::default()
+        };
+        let request = SandboxLimits {
+            cpu_total: Some("500m".into()),
+            memory_total: Some("1024b".into()),
+            memory_high: Some("2048b".into()),
+            memory_swap: Some("1.5".into()),
+            memory_swap_total: Some("4096b".into()),
+            ..SandboxLimits::default()
+        };
+        let mut events = Vec::new();
+        let granted = clamp_limits(&request, &trusted, &mut events, TrustLevel::Repo);
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(granted.cpu_total.as_deref(), Some("0.5"));
+        assert_eq!(granted.memory_total.as_deref(), Some("1024"));
+        assert_eq!(granted.memory_high.as_deref(), Some("2048"));
+        assert_eq!(granted.memory_swap.as_deref(), Some("1"));
+        assert_eq!(granted.memory_swap_total.as_deref(), Some("4096"));
+
+        // Every granted value still resolves to a real cap.
+        assert_eq!(
+            resolve_cpu_total(granted.cpu_total.as_deref().unwrap(), 8).as_deref(),
+            Some("50%")
+        );
+        assert_eq!(
+            resolve_memory_total(granted.memory_total.as_deref().unwrap()).as_deref(),
+            Some("1024")
+        );
+        let spec_limits = crate::sandbox::SandboxLimits::from(&granted);
+        assert_eq!(resolve_memory_high(&spec_limits).as_deref(), Some("2048"));
+        assert_eq!(resolve_memory_swap(&spec_limits).as_deref(), Some("1"));
+        assert_eq!(
+            resolve_memory_swap_total(granted.memory_swap_total.as_deref().unwrap()).as_deref(),
+            Some("4096")
+        );
+    }
+
+    /// HUNT2-sec-core-22: a repo entry is a pattern, not a name. A bare
+    /// `x.com` (apex + every subdomain) used to pass an exact `=x.com` ceiling
+    /// because the *name* `x.com` matches it, widening the trusted list.
+    #[test]
+    fn hostile_repo_cannot_widen_an_exact_host_ceiling_to_its_subtree() {
+        let mut trusted = base();
+        trusted.network_allow = vec!["=pages.example".into(), "*.cdn.example".into()];
+        let mut request = overlay();
+        request.network_allow = Some(vec![
+            "pages.example".into(),
+            "*.pages.example".into(),
+            "cdn.example".into(),
+            "=pages.example".into(),
+            "img.cdn.example".into(),
+            "=a.cdn.example".into(),
+        ]);
+        let resolved = classify_repo_overlay(request, &trusted, &Approvals::deny_all());
+        assert_eq!(
+            resolved.sanctioned.network_allow,
+            Some(vec![
+                "=pages.example".into(),
+                "img.cdn.example".into(),
+                "=a.cdn.example".into(),
+            ])
+        );
+        for denied in ["pages.example", "*.pages.example", "cdn.example"] {
+            assert!(
+                resolved.events.iter().any(|event| {
+                    event.key == "sandbox.network_allow"
+                        && event.requested == json!(denied)
+                        && event.granted.is_null()
+                }),
+                "{denied} must be denied"
+            );
+        }
+    }
+
+    /// HUNT2-sec-core-22: an empty allow list means "allow everything", so a
+    /// repo `env =` hint naming an env that empties a trusted allow list is the
+    /// widest possible change and must be ignored like any other weakening.
+    #[test]
+    fn repo_env_hint_emptying_the_trusted_allow_list_is_ignored() {
+        let (repo, cfg) = repo_env_fixture(
+            r#"
+                [sandbox]
+                network = "allowlist"
+                network_allow = ["crates.io"]
+                isolation_floor = "off"
+                on_floor_miss = "degrade"
+                backend_chain = ["podman"]
+                [env.open.sandbox]
+                network_allow = []
+            "#,
+            "open",
+        );
+        let (env, resolved) = resolve_fixture(repo.path(), &cfg, None);
+        assert_eq!(env.name, "default");
+        assert_eq!(env.sandbox.network_allow, vec!["crates.io".to_string()]);
+        assert!(
+            resolved.events.iter().any(|event| {
+                event.key == "env" && event.reason.contains("sandbox.network_allow")
+            })
+        );
+
+        // The user picking that env for the worktree is still honoured.
+        let (env, _) = resolve_fixture(repo.path(), &cfg, Some("open"));
+        assert_eq!(env.name, "open");
+        assert!(env.sandbox.network_allow.is_empty());
     }
 
     #[test]

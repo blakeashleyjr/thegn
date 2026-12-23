@@ -420,8 +420,12 @@ pub fn harness(id: &str) -> Option<&'static dyn Harness> {
 /// bounded, and only the characters real harness ids use (uuids, iso stamps).
 /// Resume ids cross MCP/HTTP/CLI as untrusted input, so an id that fails this is
 /// refused rather than interpolated (the resume command shell-quotes on top).
+/// A leading `-` is refused too: shell quoting does not stop the vendor CLI
+/// parsing `codex resume --dangerously-bypass-approvals-and-sandbox` as a
+/// flag, and no real harness id starts with one.
 pub fn session_id_ok(id: &str) -> bool {
     !id.is_empty()
+        && !id.starts_with('-')
         && id.len() <= 256
         && id
             .bytes()
@@ -430,8 +434,9 @@ pub fn session_id_ok(id: &str) -> bool {
 
 /// Whether an id is safe to pass as a native fork operand.
 ///
-/// In addition to [`session_id_ok`], reject leading `-` because vendor option
-/// parsing may treat it as another flag after the fork/resume option.
+/// Explicitly rejects a leading `-` (vendor option parsing may treat it as
+/// another flag after the fork/resume option); [`session_id_ok`] now refuses
+/// it as well, so this stays as the fork call sites' named check.
 pub fn fork_session_id_ok(id: &str) -> bool {
     session_id_ok(id) && !id.starts_with('-')
 }
@@ -522,6 +527,10 @@ struct ShellWord {
     value: String,
 }
 
+fn is_shell_operator(ch: char) -> bool {
+    matches!(ch, '|' | '&' | ';' | '<' | '>' | '(' | ')')
+}
+
 /// Parse shell word boundaries and their literal value while retaining source
 /// spans, so option edits do not reformat prompts or unrelated shell syntax.
 fn shell_words_with_spans(command: &str) -> Vec<ShellWord> {
@@ -531,7 +540,7 @@ fn shell_words_with_spans(command: &str) -> Vec<ShellWord> {
     let mut quote = None;
     let mut escaped = false;
     for (index, ch) in command.char_indices() {
-        if start.is_none() && !ch.is_whitespace() {
+        if start.is_none() && !ch.is_whitespace() && !is_shell_operator(ch) {
             start = Some(index);
         }
         if escaped {
@@ -552,12 +561,19 @@ fn shell_words_with_spans(command: &str) -> Vec<ShellWord> {
         match ch {
             '\'' | '"' => quote = Some(ch),
             '\\' => escaped = true,
-            c if c.is_whitespace() => {
+            c if c.is_whitespace() || is_shell_operator(c) => {
                 if let Some(begin) = start.take() {
                     words.push(ShellWord {
                         start: begin,
                         end: index,
                         value: std::mem::take(&mut value),
+                    });
+                }
+                if is_shell_operator(c) {
+                    words.push(ShellWord {
+                        start: index,
+                        end: index + c.len_utf8(),
+                        value: c.to_string(),
                     });
                 }
             }
@@ -572,6 +588,12 @@ fn shell_words_with_spans(command: &str) -> Vec<ShellWord> {
         });
     }
     words
+}
+
+fn is_sandbox_mode_config(value: &str) -> bool {
+    value
+        .split_once('=')
+        .is_some_and(|(key, _)| key.trim() == "sandbox_mode")
 }
 
 fn codex_provider_sandbox_command(command: &str) -> Option<String> {
@@ -596,26 +618,31 @@ fn codex_provider_sandbox_command(command: &str) -> Option<String> {
                 removals.push((words[index].start, words[index].end));
                 index += 1;
             }
-        } else if word.starts_with("--sandbox=") || word.starts_with("-s=") {
+        } else if word.starts_with("--sandbox=") || (word.starts_with("-s") && word.len() > 2) {
             removals.push((words[index].start, words[index].end));
             index += 1;
         } else if matches!(word, "--approve-for-me" | "--not-so-yolo") {
             auto_review = true;
             removals.push((words[index].start, words[index].end));
             index += 1;
-        } else if word == "-c" {
+        } else if word == "-c" || word == "--config" {
             if let Some(value) = words.get(index + 1) {
-                if value.value.trim_start().starts_with("sandbox_mode")
-                    && value.value.contains('=')
-                {
+                if is_sandbox_mode_config(&value.value) {
                     removals.push((words[index].start, value.end));
                 }
                 index += 2;
             } else {
                 index += 1;
             }
-        } else if word.starts_with("-csandbox_mode=") || word.starts_with("-c=") {
-            removals.push((words[index].start, words[index].end));
+        } else if let Some(attached) = word
+            .strip_prefix("-c")
+            .map(|rest| rest.strip_prefix('=').unwrap_or(rest))
+            .filter(|rest| !rest.is_empty())
+            .or_else(|| word.strip_prefix("--config="))
+        {
+            if is_sandbox_mode_config(attached) {
+                removals.push((words[index].start, words[index].end));
+            }
             index += 1;
         } else if matches!(word, "-m" | "--model" | "-p" | "--profile" | "-C" | "--cd") {
             index += 2;
@@ -937,16 +964,20 @@ impl Harness for Antigravity {
 
 // --- pure session-summary parsers -------------------------------------------
 
-/// Collapse to a single truncated display line: first non-empty line, internal
-/// whitespace collapsed, capped at `max` chars with an ellipsis. Never carries
-/// newlines, so a summary can never smuggle a second line into a listing.
+/// Collapse to a single truncated display line: strip terminal control
+/// characters, collapse internal whitespace, redact credential-shaped text via
+/// the shared [`crate::log_redact`] policy, and cap at `max` chars with an
+/// ellipsis. Never carries newlines, so a summary can never smuggle a second
+/// line into a listing.
 fn one_line(s: &str, max: usize) -> String {
-    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let visible: String = s.chars().filter(|ch| !ch.is_control()).collect();
+    let collapsed = visible.split_whitespace().collect::<Vec<_>>().join(" ");
     let collapsed = collapsed.trim();
-    if collapsed.chars().count() <= max {
-        return collapsed.to_string();
+    let redacted = crate::log_redact::redact_text_line(collapsed);
+    if redacted.chars().count() <= max {
+        return redacted;
     }
-    let cut: String = collapsed.chars().take(max.saturating_sub(1)).collect();
+    let cut: String = redacted.chars().take(max.saturating_sub(1)).collect();
     format!("{}…", cut.trim_end())
 }
 
@@ -1107,6 +1138,71 @@ mod tests {
         assert!(rewritten.contains("approval_policy=\"on-request\""));
         assert!(rewritten.contains("sandbox_mode=\"danger-full-access\""));
         assert!(!rewritten.contains("sandbox_mode=\"workspace-write\""));
+    }
+
+    #[test]
+    fn codex_provider_sandbox_rewrites_config_forms_and_keeps_other_config() {
+        let codex = harness("codex").expect("registered Codex harness");
+        for (command, gone) in [
+            (
+                r#"codex exec --config 'sandbox_mode="read-only"' pwd"#,
+                "read-only",
+            ),
+            (
+                r#"codex exec --config='sandbox_mode="read-only"' pwd"#,
+                "read-only",
+            ),
+            (
+                r#"codex exec -c'sandbox_mode="read-only"' pwd"#,
+                "read-only",
+            ),
+            (
+                r#"codex exec -c='sandbox_mode="read-only"' pwd"#,
+                "read-only",
+            ),
+            ("codex exec -sdanger-full-access pwd", "-sdanger-full-access"),
+        ] {
+            let rewritten = codex
+                .provider_sandbox_command(command)
+                .expect("Codex has provider sandbox policy");
+            assert!(
+                rewritten.contains("-c 'sandbox_mode=\"danger-full-access\"'"),
+                "{command}: {rewritten}"
+            );
+            assert!(!rewritten.contains(gone), "{command}: {rewritten}");
+        }
+
+        let kept = codex
+            .provider_sandbox_command(
+                r#"codex exec -c=model_reasoning_effort=high --config 'approval_policy="never"' pwd"#,
+            )
+            .expect("Codex has provider sandbox policy");
+        assert!(kept.contains("-c=model_reasoning_effort=high"), "{kept}");
+        assert!(
+            kept.contains(r#"--config 'approval_policy="never"'"#),
+            "{kept}"
+        );
+        assert!(
+            kept.contains("-c 'sandbox_mode=\"danger-full-access\"'"),
+            "{kept}"
+        );
+    }
+
+    #[test]
+    fn codex_provider_sandbox_preserves_attached_redirections_and_prompt() {
+        let codex = harness("codex").expect("registered Codex harness");
+        for command in [
+            "codex exec -sread-only>run.log pwd",
+            r#"codex exec --config 'sandbox_mode="read-only"'>run.log pwd"#,
+        ] {
+            let rewritten = codex
+                .provider_sandbox_command(command)
+                .expect("Codex has provider sandbox policy");
+            assert_eq!(
+                rewritten,
+                r#"codex exec -c 'sandbox_mode="danger-full-access"' >run.log pwd"#
+            );
+        }
     }
 
     // --- caps bitset -------------------------------------------------------
@@ -1415,6 +1511,26 @@ mod tests {
         assert!(!session_id_ok(&"x".repeat(257)));
     }
 
+    #[test]
+    fn option_shaped_session_ids_are_refused_for_every_resume_form() {
+        // Regression: `session_id_ok` admitted a leading `-`, so an untrusted
+        // resume id (MCP/HTTP/CLI) such as this one became
+        // `codex resume --dangerously-bypass-approvals-and-sandbox` — shell
+        // quoting keeps it one word, but the vendor CLI still parses a flag.
+        for id in [
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--dangerously-skip-permissions",
+            "-c",
+            "-",
+        ] {
+            assert!(!session_id_ok(id), "{id}");
+            assert!(!fork_session_id_ok(id), "{id}");
+        }
+        // Real ids keep passing: UUIDs and ISO-stamp ids with interior dashes.
+        assert!(session_id_ok("0c1f2e3d-4a5b-4c6d-8e7f-0123456789ab"));
+        assert!(session_id_ok("2026-08-25T10_00_00-abc"));
+    }
+
     // --- home / login facts ------------------------------------------------
 
     #[test]
@@ -1635,6 +1751,69 @@ mod tests {
         assert_eq!(one_line("a\nb\nc", 40), "a b c");
         assert_eq!(one_line(&"ab".repeat(100), 5), "abab…");
         assert_eq!(one_line("", 5), "");
+    }
+
+    #[test]
+    fn session_summaries_redact_credentials_before_truncation() {
+        // Regression: one_line returned `Authorization: Bearer ...` verbatim,
+        // reaching the HTTP agent.sessions record that promises to be
+        // credential-free.
+        let claude =
+            br#"{"type":"user","cwd":"/w","message":{"content":"Authorization: Bearer secret-sentinel"}}"#;
+        let s = parse_claude_session_summary(claude).unwrap();
+        assert_eq!(s.summary, "Authorization: Bearer ***redacted***");
+        assert!(!s.summary.contains("secret-sentinel"));
+
+        let codex =
+            br#"{"type":"event_msg","payload":{"type":"user_message","message":"Authorization: Bearer secret-sentinel"}}"#;
+        let s = parse_codex_session_summary(codex).unwrap();
+        assert_eq!(s.summary, "Authorization: Bearer ***redacted***");
+        assert!(!s.summary.contains("secret-sentinel"));
+
+        // Redaction happens before the length cap: a long secret token must not
+        // leak its prefix through truncation.
+        assert_eq!(
+            one_line(
+                &format!("Authorization: Bearer {}", "s".repeat(200)),
+                SUMMARY_MAX
+            ),
+            "Authorization: Bearer ***redacted***"
+        );
+
+        // Ordinary user-turn summaries are preserved verbatim.
+        let claude_ok =
+            br#"{"type":"user","cwd":"/w","message":{"content":"Fix the flaky test in usage.rs please"}}"#;
+        assert_eq!(
+            parse_claude_session_summary(claude_ok).unwrap().summary,
+            "Fix the flaky test in usage.rs please"
+        );
+        let codex_ok =
+            br#"{"type":"event_msg","payload":{"type":"user_message","message":"Add a flag"}}"#;
+        assert_eq!(
+            parse_codex_session_summary(codex_ok).unwrap().summary,
+            "Add a flag"
+        );
+    }
+
+    #[test]
+    fn session_summaries_strip_terminal_control_characters() {
+        // Regression: a decoded ESC/BEL in a user turn survived one_line and
+        // was written straight to the operator's terminal by `agent sessions`.
+        let claude =
+            br#"{"type":"user","cwd":"/w","message":{"content":"save \u001b[2J the \u0007 screen"}}"#;
+        let s = parse_claude_session_summary(claude).unwrap();
+        assert!(!s.summary.chars().any(char::is_control), "{:?}", s.summary);
+        assert!(!s.summary.contains('\u{1b}'));
+        assert!(s.summary.contains("save"));
+        assert!(s.summary.contains("screen"));
+
+        let codex =
+            br#"{"type":"event_msg","payload":{"type":"user_message","message":"save \u001b[2J the \u0007 screen"}}"#;
+        let s = parse_codex_session_summary(codex).unwrap();
+        assert!(!s.summary.chars().any(char::is_control), "{:?}", s.summary);
+        assert!(s.summary.contains("save"));
+        assert!(s.summary.contains("screen"));
+        assert_eq!(one_line("a\u{1b}[2Jb\u{7}c", 40), "a[2Jbc");
     }
 
     // --- per-impl usage parity (delegation is behaviour-identical) ---------

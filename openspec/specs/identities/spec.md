@@ -67,7 +67,10 @@ at the focused workspace or at global scope when no repository is focused. The
 binding SHALL take effect for subsequently spawned panes without restarting the
 process and MUST NOT introduce any polling. The underlying resolution order MAY
 also consume a worktree-scoped binding written by an internal caller, but this
-change does not require a worktree-scope selector in the switcher.
+change does not require a worktree-scope selector in the switcher. A
+workspace-scoped bind or clear SHALL require a non-empty workspace slug, and a
+lookup with a missing or empty slug SHALL ignore the workspace scope, so an
+unscoped `identity:ws:` row can neither be created nor applied.
 
 #### Scenario: Switching identity rebinds new panes
 
@@ -75,3 +78,10 @@ change does not require a worktree-scope selector in the switcher.
   focused
 - **THEN** panes spawned afterward in that workspace resolve the new identity's
   per-tool bindings, existing panes are unaffected, and no idle wakeups are added
+
+#### Scenario: Workspace binding requires a slug
+
+- **WHEN** a caller binds or clears an identity at workspace scope without a
+  non-empty slug, or looks one up with an empty slug
+- **THEN** the bind and clear return an error without writing the unscoped
+  workspace key, and the lookup ignores any pre-existing unscoped key

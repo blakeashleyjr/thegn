@@ -209,6 +209,26 @@ an error.
 - **WHEN** the staged-state probe exits with a status other than 0 or 1
 - **THEN** amend and reword return an error instead of treating the index as clean
 
+### Requirement: Repository-derived bases and single-file paths stay literal
+
+Git reads SHALL validate repository-derived revision bases, including the
+default branch resolved from `origin/HEAD`, as revision operands before
+invoking Git; an option-shaped or otherwise invalid base SHALL be treated as
+unresolvable rather than passed to Git. Single-file stage, unstage, and diff
+operations SHALL pass the path literally with `GIT_LITERAL_PATHSPECS=1` so a
+repository filename is never interpreted as a pathspec program, including on
+remote and provider locations.
+
+#### Scenario: Default-branch target begins with an option marker
+
+- **WHEN** `refs/remotes/origin/HEAD` resolves to a branch name beginning with `-`
+- **THEN** the default-branch base is treated as unresolvable and no Git command receives that option-shaped value
+
+#### Scenario: A file name contains pathspec syntax
+
+- **WHEN** a repository file name contains `*` and the user stages, unstages, or diffs that single path
+- **THEN** Git matches only that literal file, including when the path crosses a remote or provider transport
+
 ### Requirement: Unstaged stash reports whether its push saved changes
 
 The unstaged-only stash operation SHALL determine whether its own `git stash
@@ -259,6 +279,57 @@ remote-tracking and tag rows.
 - **WHEN** a branch is pushed with `remote.<name>.push` configured
 - **THEN** Git's configured destination mapping is preserved and the reported
   upstream names that mapped destination
+
+### Requirement: Branch operations resolve operands exactly
+
+Branch checkout, named branch push, and remote branch deletion SHALL validate
+the exact ref they act on before mutation. Checkout SHALL separate the branch
+revision from pathspecs so a stale name cannot restore a same-named tracked
+path. A named branch push SHALL require an exact local source ref and SHALL
+check every configured push URL, including multiple push URLs, for an advertised
+remote ref whose name is a suffix alias of the intended destination; on an
+observed ambiguity it SHALL refuse before any push destination is updated. The
+preflight does not cover an alias hidden from `ls-remote` by remote
+configuration such as `uploadpack.hideRefs`, or one introduced after the check.
+
+#### Scenario: Checkout names a stale branch that is also a tracked path
+
+- **WHEN** checkout names a branch that no longer exists and a tracked path has
+  the same name
+- **THEN** the checkout fails without restoring or modifying the path
+
+#### Scenario: Named branch push destination has a suffix alias
+
+- **WHEN** any configured push URL advertises a ref such as
+  `refs/tags/refs/heads/<branch>` that can match the intended branch
+  destination
+- **THEN** the push is refused before any push destination is updated and the
+  aliased ref retains its original tip
+
+#### Scenario: Named branch push source is missing but a prefixed tag survives
+
+- **WHEN** a named branch push's local `refs/heads/<branch>` is missing while a
+  tag such as `refs/tags/refs/heads/<branch>` remains
+- **THEN** the push is refused without creating or updating the remote branch
+
+#### Scenario: Remote name matches a Git subcommand
+
+- **WHEN** the remote operand of a branch push is named `diff` or `status`
+- **THEN** the preflight treats it as a remote name rather than a Git
+  subcommand and the push proceeds normally
+
+### Requirement: CLI branch metadata ignores an option-shaped base
+
+CLI branch metadata SHALL validate the optional base as a revision operand
+before passing it to Git. A base rejected by that validation SHALL be treated
+as absent: the metadata still returns the last commit, while ahead/behind
+counts are omitted and no option-shaped value reaches Git.
+
+#### Scenario: Option-shaped base is rejected
+
+- **WHEN** the base is an option-shaped value such as `--output=pwned`
+- **THEN** no file is created, ahead/behind counts are absent, and commit
+  metadata is still returned
 
 ### Requirement: Git panel offers a keep-index stash
 
@@ -488,6 +559,50 @@ is still active, with recovery instructions.
 - **WHEN** reword cannot start because an apply-backend rebase is active
 - **THEN** the staged changes remain in the stash with manual recovery guidance
 
+### Requirement: A todo-driven rewrite refuses while a sequencer is active
+
+A todo-driven history rewrite (interactive rebase plan, retag, move, edit stop,
+old-commit reword or author update) SHALL refuse before starting the new rebase
+when interactive rebase, apply-backend rebase, or `git am` state is present. It
+SHALL NOT classify the existing sequencer's pause or conflict as its own
+outcome, and SHALL NOT amend, continue, or abort that sequencer. An older-commit
+reword may park staged changes in its `thegn reword` stash before that refusal,
+leaving the index clean and the stash parked with the recovery guidance
+required above.
+
+#### Scenario: Reword of an older commit during a paused rebase
+
+- **WHEN** an older commit is reworded while another rebase is paused at an
+  edit stop
+- **THEN** the reword fails, the commit that rebase stopped at keeps its
+  message, and that rebase stays paused with its todo unchanged
+
+#### Scenario: Reword with staged changes during a paused rebase
+
+- **WHEN** an older commit with staged changes is reworded while another rebase
+  is paused at an edit stop
+- **THEN** the reword fails, the other rebase keeps its HEAD and todo, the
+  staged changes remain parked in the `thegn reword` stash, and the index is
+  left clean with recovery guidance
+
+### Requirement: Author timestamps reach Git as raw epoch values
+
+An author-date update SHALL pass its normalized timestamp to Git in the
+unambiguous raw `@<seconds> <zone>` form, preserving the normalized whole-second
+timestamp and UTC offset. Fractional seconds in RFC3339 input SHALL remain
+accepted and are truncated to the whole second; the input's offset is
+preserved.
+
+#### Scenario: Timestamp with fewer than nine digits
+
+- **WHEN** the author date is set to `1971-01-01T00:00:00Z`
+- **THEN** the commit's author time is `31536000 +0000`, not the current time
+
+#### Scenario: Fractional seconds are normalized to the whole second
+
+- **WHEN** the author date is set to `1971-01-01T00:00:00.5Z`
+- **THEN** the commit's author time is `31536000 +0000`
+
 ### Requirement: Git probes distinguish marker absence from probe failure
 
 Unstaged-only stash SHALL inspect the exact per-worktree operation marker paths,
@@ -621,10 +736,21 @@ fetching and signature display.
 
 ### Requirement: Gitlinks are atomic patch entries
 
-Mode `160000` and `Subproject commit` records SHALL classify a change as a
-submodule. A partial gitlink line selection MUST be rejected; a whole-entry
+Mode `160000` header metadata and `Subproject commit` records SHALL classify a
+change as a submodule. Explicit non-gitlink mode metadata (`index` mode, `new
+file mode`, `deleted file mode`, `old mode`, `new mode`) SHALL take precedence
+over the `Subproject commit` body heuristic, so a regular file whose text
+contains pointer-like lines is not classified as a submodule; the
+all-pointer-line heuristic SHALL apply only when a diff carries no explicit
+mode metadata. A partial gitlink line selection MUST be rejected; a whole-entry
 selection SHALL use atomic stage/restore semantics rather than a partial text
 patch.
+
+#### Scenario: A regular file mentioning a pointer line stays stageable
+
+- **WHEN** a patch declares mode `100644` and its hunk replaces a line starting
+  with `Subproject commit`
+- **THEN** it is classified as a regular file and line-stageable
 
 #### Scenario: Half a pointer cannot be staged
 

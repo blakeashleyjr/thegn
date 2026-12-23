@@ -445,3 +445,51 @@ fn invalid_scope_path_drops_previously_sampled_baseline() {
     assert_eq!(restored[0].cpu_pct, None);
     assert!(!restored[0].gap);
 }
+
+#[test]
+fn real_fs_sampler_holds_scope_files_and_ends_each_tick() {
+    use crate::collect::linux::cgroup::RealFs;
+
+    let temp = crate::collect::linux::private_tempdir();
+    let files = [
+        "cpu.stat",
+        "memory.current",
+        "memory.peak",
+        "memory.stat",
+        "memory.events",
+        "memory.swap.current",
+        "pids.current",
+        "cpu.pressure",
+        "memory.pressure",
+        "io.pressure",
+        "io.stat",
+    ];
+    for name in ["kept.scope", "dropped.scope"] {
+        let group = temp.path().join(name);
+        std::fs::create_dir(&group).unwrap();
+        for file in files {
+            std::fs::write(group.join(file), b"1\n").unwrap();
+        }
+        std::fs::write(
+            group.join("cpu.stat"),
+            b"usage_usec 1000\nuser_usec 0\nsystem_usec 0\n",
+        )
+        .unwrap();
+    }
+    let mut sampler =
+        ContainerStatsSampler::new(RealFs::with_cap(64), filter(), temp.path().to_path_buf());
+    let both = [
+        scope("kept", "kept.scope"),
+        scope("dropped", "dropped.scope"),
+    ];
+    let start = Instant::now();
+    for tick in 0..10 {
+        let rows = sampler.sample(&both, start + Duration::from_secs(tick));
+        assert_eq!(rows.len(), 2);
+    }
+    assert_eq!(sampler.fs.counters(), (2 * files.len(), 2 * files.len()));
+
+    let rows = sampler.sample(&both[..1], start + Duration::from_secs(10));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(sampler.fs.counters(), (2 * files.len(), files.len()));
+}

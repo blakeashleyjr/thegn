@@ -51,9 +51,11 @@ SHALL deny network access except to the host proxy and scoped control listener
 ports. Outbound HTTP and
 HTTPS MUST use the host proxy, which resolves names on the host and refuses
 port zero and any resolved loopback, unspecified, link-local, RFC1918,
-carrier-grade NAT, or IPv6 unique-local address. It MUST also refuse all of
-`0.0.0.0/8` and apply its IPv4 rules to IPv4-mapped, IPv4-compatible, and NAT64
-`64:ff9b::/96` embedded IPv4 addresses. It MUST dial only an address from the
+carrier-grade NAT, or IPv6 unique-local or site-local (`fec0::/10`) address.
+It MUST also refuse all of `0.0.0.0/8`, the local-use NAT64 prefix
+`64:ff9b:1::/48` and Teredo `2001::/32`, and apply its IPv4 rules to
+IPv4-mapped, IPv4-compatible, NAT64 `64:ff9b::/96` and 6to4 `2002::/16`
+embedded IPv4 addresses. It MUST dial only an address from the
 checked DNS answer set. Linux SHALL mount the Lead runtime directory
 read-only at `/run/thegn-lead` and route its control relay only to
 `127.0.0.1:<listener_port>`. macOS Seatbelt SHALL allow only the concrete
