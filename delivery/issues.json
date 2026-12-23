@@ -2793,6 +2793,13 @@
       ]
     },
     {
+      "issue": "THE-3730",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "the-3730-mac-host-recipe"
+      ]
+    },
+    {
       "issue": "THE-4023",
       "project": "Workspace Product & Observability",
       "changes": [

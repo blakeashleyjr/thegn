@@ -4634,6 +4634,18 @@
       "summary": "Add the isolated serve health probe, host-neutral server operating contract and runbook, and the validated Fly server recipe."
     },
     {
+      "change": "the-3730-mac-host-recipe",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3730",
+          "project": "Distribution & Release Readiness"
+        }
+      ],
+      "summary": "Run thegn serve on a Mac as a kept-alive launchd agent with a loopback or tailnet health bind and a login-Keychain seal key source."
+    },
+    {
       "change": "the-527-s1-s1-version-warm-spares",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

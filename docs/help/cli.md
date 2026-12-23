@@ -387,10 +387,14 @@ accessible to other users or with extra hard links. Its message names the file
 and tells you to run `chmod 600` on it, or remove the extra link and store the
 secret again.
 
-Set `[secrets].key_source` to `env:THEGN_SEAL_KEY` or `file:PATH` to encrypt
-managed file entries with authenticated encryption. The environment variable
-is removed from the host process during startup; the key file must be
-owner-only. `thegn secret seal` encrypts existing managed file entries. Keep
+Set `[secrets].key_source` to `env:THEGN_SEAL_KEY`, `file:PATH` or
+`keychain:ACCOUNT` to encrypt managed file entries with authenticated
+encryption. The environment variable is removed from the host process during
+startup; the key file must be owner-only. On macOS, `keychain:ACCOUNT` reads the
+`thegn-seal` item for that account from the login Keychain through
+`/usr/bin/security`. If it cannot be read, the key source is unavailable and
+the message says whether the item is missing or the Keychain is locked or
+refused access. `thegn secret seal` encrypts existing managed file entries. Keep
 the key source available to resolve sealed entries after restart.
 
 Remote calendar account tokens appear in `thegn secret list` and `audit` as
