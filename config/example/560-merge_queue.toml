@@ -1,0 +1,211 @@
+# Native Windows rejects headless agent handoffs before any queue attempt;
+# `thegn config validate` warns when these settings are configured there.
+[merge_queue]
+enabled = true
+remote_mode = "route_to_host" # how a REMOTE-host (sprite) worktree lands onto the target;
+                              # inert for an on-host worktree. "route_to_host": send the
+                              # enqueue to the target host's daemon over the control plane so
+                              # the host's queue owns the row (needs a live tls-terminated/tunnel
+                              # [serve] endpoint + merge_add-only token injected at provision).
+                              # "push": the sprite
+                              # drains its OWN clone (fold+gate+advance), then `git push`es the
+                              # target to origin — no host reach; origin is the convergence point.
+target_branch = "auto"        # branch to advance; "auto" = repo HEAD/default
+gate_command = "just release-gate" # Builds and gates a release candidate on each folded tip.
+                              # "" disables the gate. Includes release-feature clippy,
+                              # shell checks, smoke and first-run smoke.
+                              # NOTE: this runs in a BARE checkout of the folded tip — no
+                              # node_modules, no virtualenv, no .direnv. A command whose entry
+                              # point is a project-local binary (turbo, pytest in a venv, a Go
+                              # tool dir) will NOT resolve; provision it with gate_setup_command
+                              # below. Rust works out of the box only because cargo is global.
+gate_setup_command = ""       # run in the gate worktree BEFORE gate_command, to install what the
+                              # gate needs: "pnpm install --frozen-lockfile", "uv sync",
+                              # "bundle install", … "" skips it. NOT part of the pass/fail
+                              # verdict — a non-zero exit is reported as a gate ENVIRONMENT
+                              # failure ("gate_error"), never as "this branch breaks the build",
+                              # so a broken setup can neither blame a branch nor wake the agent.
+                              # Runs on every gate invocation (including an in-place refresh of a
+                              # reused worktree), so keep it idempotent and cheap when warm.
+gate_setup_timeout_secs = 1800 # maximum setup duration; defaults to 30 minutes. 0 disables
+                              # the deadline. A timeout is an infrastructure hold, never a
+                              # red result attributed to a branch.
+gate_timeout_secs = 3600      # maximum gate duration; defaults to one hour. 0 disables the
+                              # deadline. A timeout is an infrastructure hold, never a red build.
+gate_on = true                # run gate_command before advancing main
+gate_sandbox = "sealed"       # sealed = sandboxed (default); off = explicit host opt-out
+                              # gate_setup_command, gate_command and regenerate_command run in
+                              # the repo's sealed sandbox: network none, no credentials, no
+                              # control sockets. A land that needs a download goes red; a
+                              # sandbox that cannot start is an infrastructure hold. Set it in
+                              # your own config: [workspace.<slug>.merge_queue] may only raise
+                              # it to "sealed", and repo .thegn.* files cannot set it.
+gate_reuse_worktree = true    # reuse a stable per-repo gate worktree + target dir between folds
+                              # (warm incremental rebuild instead of a cold from-scratch compile).
+                              # false = throwaway /tmp worktree each fold (cold; use for concurrent gates)
+gate_target_dir = ""          # CARGO_TARGET_DIR; "" = $XDG_STATE_HOME/thegn/gate/<repo>/target
+                              # a set dir is used as <dir>/repo-<id> by the reused gate only;
+                              # isolated gates always build privately
+bisect_on_red = true          # on a red gate, defer just the offending branch
+diagnosis_max_gates = 8       # maximum gate attempts to localize a red batch; 0 disables diagnosis
+diagnosis_timeout_secs = 3600 # aggregate diagnosis wall-time cap; 0 disables diagnosis
+#
+# Fold ONLY branches someone explicitly enqueued (`thegn merge add`), instead of
+# every "eligible" worktree branch. Eligible is a much wider net than it reads:
+# a worktree qualifies by being clean and not on the target, so a finished branch
+# and one you are still building look identical to the fold. Landing the latter
+# is hard to walk back — `on_landed` below defaults to deleting the worktree, and
+# gitignored local state (target/, .direnv, env files) goes with it.
+#
+# false restores the historical fold-everything behavior; `thegn integrate --all`
+# does it for a single run without editing config.
+require_enqueue = true        # fold only explicitly queued branches
+snapshot_dirty = false        # auto-commit uncommitted worktree work before folding
+regenerate_paths = ["**/Cargo.lock", "**/pnpm-lock.yaml", "**/package-lock.json", "**/yarn.lock",
+                    "**/bun.lockb", "**/poetry.lock", "**/uv.lock", "**/Pipfile.lock", "**/go.sum",
+                    "**/Gemfile.lock", "**/composer.lock"]
+                              # conflicts confined to these are "regenerable", not handed off.
+                              # Matched by exact repo-relative path; **/name matches that file in any
+                              # directory. A bare name matches only the repo root.
+regenerate_command = ""        # e.g. "cargo update --workspace"; rebuilds regenerate_paths to auto-land them ("" defers instead)
+conflict_handoff = "agent"    # agent | notify | manual — fate of a deferred branch
+#
+# Agent autopilot: with conflict_handoff = "agent" and agent_command set, the
+# queue driver (`thegn merge queue drain`) grinds queued branches one by one —
+# dispatching a headless CLI agent INSIDE the branch's own worktree to rebase onto
+# the target, resolve conflicts, and fix a red gate, then re-attempting the fold
+# and auto-landing on green. The agent never touches main; thegn does the
+# object-DB fold + CAS itself. {prompt}/{prompt_file}/{branch}/{target} are substituted.
+# {prompt} puts the prompt in argv, where other local processes can read it;
+# {prompt_file} passes the path of an owner-only file (deleted when the run ends) instead.
+#
+# WRITE PLACEHOLDERS BARE. Every substituted value is shell-quoted for you, so
+# `-p {prompt}` is correct and `-p "{prompt}"` is not — quoting it yourself hands
+# the agent a prompt with literal quote characters wrapped around it.
+# `thegn config validate` reports the mistake.
+agent_command = ""            # e.g. 'claude -p {prompt} --permission-mode acceptEdits'; "" ⇒ agent handoff degrades to notify
+#
+# ...or just name one of your [[agents]]/[[tools]] entries and let thegn supply
+# the headless flags for its provider (claude ⇒ `-p … --permission-mode
+# acceptEdits`, codex ⇒ `exec`, aider ⇒ `--yes --message`). An agent thegn
+# doesn't recognize still runs, with the prompt appended as an argument.
+# agent_command wins when both are set; with neither, the handoff notifies.
+agent = ""                    # e.g. "claude" — an [[agents]] name
+auto_land = true              # queue driver: CAS-advance on green; false ⇒ stop at "ready" for a manual land
+#
+# How a branch's changes are committed onto the target (all three keep the same
+# land guarantees — object-DB fold + gate + CAS, defer the whole branch on any
+# conflict, no-op for an already-merged branch):
+land_strategy = "merge"       # merge  one 2-parent merge commit per branch (today's default)
+                              # squash one single-parent commit carrying the merged tree
+                              # rebase|linear  the branch's own commits replayed one at a
+                              #        time (linear history). Replayed commits keep their
+                              #        original AUTHOR; the committer is the ambient git
+                              #        identity, exactly like `git rebase`. The branch ref
+                              #        is left untouched (the worktree is removed on land).
+land_message = ""             # template for the merge/squash land-commit message (rebase
+                              # keeps each commit's own message). "" = the built-in
+                              # `Merge branch '<b>' (fold-actor)`. Vars: {branch}, {target},
+                              # {subjects} (one `- subject` line per landed commit). Rendered
+                              # by the same brace-var engine the agent prompts use; a typo is
+                              # a `thegn config validate` error.
+sign_commits = false          # sign the fold/land commits thegn creates (commit-tree -S,
+                              # honoring the active identity's gpg.format / user.signingkey).
+                              # Always NON-INTERACTIVE: a would-prompt / agent-locked /
+                              # missing-key failure stops the drain as an infrastructure
+                              # error and NEVER blames the branch or wakes the fixing agent.
+                              # A wedged background commit is killed after the internal
+                              # 120-second deadline (its whole process group on Unix);
+                              # fetch/push deadlines are unchanged.
+                              # `thegn doctor` probes signing readiness when this is on.
+                              # (Which key / whose GNUPGHOME signs is the active identity's
+                              # business — see [identities]; this key only decides WHETHER.)
+rerere = false                # enable queue-private rerere, trained from conflict-resolving
+                              # merge commits and imported read-only from the repository's
+                              # rr-cache. A rerere-resolved merge still runs the gate before landing.
+agent_max_attempts = 2        # agent-dispatch → re-fold cycles before marking a branch "needs_human".
+                              # The budget belongs to the BRANCH and is persisted, so a later drain
+                              # doesn't spend it again; `thegn merge retry` re-arms a row.
+agent_timeout_secs = 900      # watchdog per agent invocation; 0 = 6-hour ceiling (not unbounded), >30 days clamps
+#
+# Run the fixing agent INSIDE the resolved sandbox. The queue floor can raise
+# but never weaken the `[sandbox]` floor in force (default: shared-kernel,
+# refusing on a miss). With `agent_sandbox = false`, fail-closed floors hold,
+# explicit degrade floors label host runs, and an off floor permits them. Set
+# `[sandbox].isolation_floor` to `"off"` or disable the sandbox to permit
+# uncontained queue agents. A fail-closed floor miss or an unbuildable sandbox
+# is an INFRASTRUCTURE failure that HOLDS the queue entry and NEVER marks the
+# branch failed (the merge-guard "don't blame a good branch" doctrine).
+agent_sandbox = false
+agent_isolation_floor = ""     # "" | shared-kernel | userspace-kernel | guest-kernel
+agent_on_floor_miss = "degrade"  # degrade | fail  (recommended: fail on Linux)
+#
+# Sidebar organization (ON by default). As a branch moves through the queue,
+# file its worktree into sidebar folders so in-flight / merged / blocked work is
+# grouped at a glance, and — once a branch lands cleanly — remove its now-dead
+# worktree so the workspace stays "live work only". By default: enqueued work is
+# filed into queued_folder, a clean land files the worktree into merged_folder and
+# sweeps it away a week later (on_landed = "expire"), and failures move to
+# failed_folder. Set organize_folders = false to disable the whole lifecycle,
+# on_landed = "move" to keep merged worktrees for good, or "remove" to delete them
+# the moment they land. Only landings through
+# thegn's own merge queue trigger this (not GitHub / manual git merges). A worktree
+# open as a live tab is torn down cleanly (like closing it) when on_landed removes
+# it; the home worktree is never filed or removed. Out-of-process `merge add`
+# changes may take up to ~2 s to appear in a running instance (git-watch / ticker).
+organize_folders = true       # master switch for the folder automation below
+queued_folder = "Merging"     # file a worktree here when its branch is enqueued ("" ⇒ don't)
+on_landed = "expire"          # off | move | expire | detach | remove
+                              #   move   = file the worktree into merged_folder, keep it
+                              #   expire = move, then sweep it away after merged_ttl_secs
+                              #   detach = remove the worktree now, keep the branch
+                              #   remove = remove the worktree AND delete the branch, now
+# `thegn land` (the one-shot fold-actor land) always FILES the worktree into
+# merged_folder and never removes it, under every on_landed value — its contract
+# is leave-in-place because it is routinely scripted from inside the worktree
+# being landed. The detach/remove cleanups above apply only to the queue path
+# (`merge drain`/`merge land`). Under on_landed = "off" a `thegn land` instead
+# clears any stale queued/failed membership so the worktree isn't stranded. And
+# because `thegn land` records no queue row, a worktree it files is never
+# expiry-swept — it stays in merged_folder until you remove it.
+# `expire` is the default because the two halves of a land are not equally
+# recoverable. A deleted branch ref is the merge commit's second parent, one
+# command away — but the worktree DIRECTORY holds gitignored state (target/,
+# .direnv, env files) that exists nowhere else. The grace period is how long you
+# get to notice a land you did not want.
+#
+# The sweep runs at startup and after each land, and on demand via
+# `thegn merge sweep` (or the `sweep-merged` action). A merged worktree you have
+# gone back to and EDITED is never swept, forced or not.
+merged_ttl_secs = 604800      # grace period before a merged worktree is swept
+                              # (7 days); 0 = keep them indefinitely, like "move"
+merged_folder = "Merged"      # folder for a landed worktree under "move"/"expire" ("" ⇒ don't file)
+failed_folder = "Needs attention"  # folder for a branch that fails to land ("" ⇒ leave it be)
+
+# What the fixing agent is TOLD, per blocker kind. Leave a key empty (the
+# default) to use thegn's built-in instructions for that kind — the ones that
+# explain the blocker, then require the agent to commit on the branch, never
+# push, and never touch the target (thegn lands it, which is what preserves the
+# object-DB coherence guarantee). Override a key to add your repo's conventions.
+#
+# These are PROSE templates, not shell — they are not quoted, and the rendered
+# rendered text reaches the agent once: as {prompt} in the command, as the file
+# named by {prompt_file}, otherwise as $THEGN_TASK_PROMPT (merge kinds then also
+# get $THEGN_MERGE_PROMPT).
+# Placeholders are per kind and an unknown one is a `config validate` error,
+# not a silent blank:
+#   conflict     — {branch} {target} {worktree} {paths}   (one "  - path" line each)
+#   gate_failure — {branch} {target} {worktree} {log}     (the gate output tail)
+[merge_queue.prompts]
+conflict = ""                 # "" ⇒ thegn's built-in conflict instructions
+gate_failure = ""             # "" ⇒ thegn's built-in red-gate instructions
+# A repo can carry its own, alongside its own gate:
+#   [project.widgets.merge_queue.prompts]
+#   gate_failure = """
+#   The gate is red on `{branch}`. Tail:
+#
+#   {log}
+#
+#   Fix it, then run `pnpm lint --fix` before committing. Do NOT push.
+#   """
+

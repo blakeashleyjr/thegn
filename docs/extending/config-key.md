@@ -5,9 +5,11 @@
    Enumerated values use `config_enum!` — never a bare `String` with a
    documented vocabulary — and a value that is accepted but not implemented
    is marked `reserved`.
-2. **Document it** in `config/config.toml.example` under its `[section]` as
-   `# key = default  # what it does`. The config-reference help page is
-   generated from this file at runtime.
+2. **Document it** in the fragment under `config/example/`
+   (`NNN-<section>.toml`) that holds its `[section]`, as
+   `# key = default  # what it does`, then run `just config-example` to
+   regenerate `config/config.toml.example` and commit both. The
+   config-reference help page is generated from that file at runtime.
 3. **Env knob (optional but preferred for anything a CI job would flip):**
    one line in `Config::env_overlay` (`crates/thegn-core/src/config.rs`),
    named `THEGN_<SECTION>_<KEY>`, and a pair in the
@@ -20,7 +22,8 @@
    values need a documented omission rationale.
 5. **Tests** for any logic (thegn-core is 95%-line gated).
 
-**Gates:** `config_example` (undocumented key), `env_overlay_coverage`
+**Gates:** `gen_config_example.py --check` (example out of step with its
+fragments), `config_example` (undocumented key), `env_overlay_coverage`
 (no knob and not pinned; knob not exercised), `hm_module_drift` (nix renders
 a key the schema lacks, or offers an enum value the binary rejects),
 `marked_definition_count_is_pinned` (a new `config_enum!` bumps the pin

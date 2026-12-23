@@ -187,6 +187,7 @@ Anything that compiles runs on the Mac (see the guard note below).
 | `test-nextest-setup`       |                   | nextest isolate-state setup script tolerates /tmp churn.                                                                    | light        | OK      |
 | `test-packaging`           |                   | `packaging/release.py` admission and archive-limit tests; iroh-relay template, version pin and `check.sh` selftest.         | light        | OK      |
 | `test-third-party-notices` |                   | Notices generator test.                                                                                                     | light        | OK      |
+| `test-config-example`      |                   | Config example generator test, including freshness of the committed file.                                                   | light        | OK      |
 | `test-changelog-lint`      |                   | Self-test of the changelog heading lint.                                                                                    | light        | OK      |
 | `test-net-trace`           |                   | Net-trace summariser test with canned strace text.                                                                          | light        | OK      |
 | `test-sprites-exec-repro`  |                   | Sprites exec reproduction test.                                                                                             | light        | OK      |
@@ -261,6 +262,7 @@ The actual release is driven by RELEASING.md and `.github/workflows/release.yml`
 | `third-party-notices`           |                   | Regenerate THIRD_PARTY_NOTICES.md.                              | light              | OK      |
 | `third-party-notices-from-lock` |                   | Regenerate the notices from Cargo.lock without cargo.           | light              | OK      |
 | `third-party-notices-check`     |                   | Fail when the notices are stale.                                | light              | OK      |
+| `config-example`                |                   | Regenerate config.toml.example from its fragments.              | light              | OK      |
 | `macos-app`                     | `[bin dest]`      | Generate the macOS `thegn.app` launcher.                        | light              | OK      |
 | `icons`                         |                   | Re-render the owl icons from `owl.rs`.                          | light              | OK      |
 | `image-build`                   |                   | Build the base sandbox image and load it into podman.           | Mac                | OK      |

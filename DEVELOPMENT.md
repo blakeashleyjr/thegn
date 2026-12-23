@@ -171,8 +171,8 @@ produce them.
 
 `docs/ARCHITECTURE.md` §1 has the crate map. Entry points: `crates/thegn-host/src/main.rs`
 (clap tree; subcommands in `src/cmd/`), `src/run.rs` (the event loop), `src/handlers/`
-(channel-drain handlers), `crates/thegn-core/src/config.rs` + `config/config.toml.example`
-(every key, documented), `openspec/specs/` (contracts), `docs/superpowers/{plans,specs}/`
+(channel-drain handlers), `crates/thegn-core/src/config.rs` + `config/example/*.toml`
+(every key, documented; `just config-example` regenerates `config/config.toml.example`), `openspec/specs/` (contracts), `docs/superpowers/{plans,specs}/`
 (dated design records).
 
 ## Development
