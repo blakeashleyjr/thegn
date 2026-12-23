@@ -1744,6 +1744,16 @@ mod user_error_tests {
     use super::{GENERIC_USER_ERROR, is_terminal_hangup, user_error_message};
 
     #[test]
+    fn wt_rm_tty_refusal_reaches_the_user() {
+        let error = crate::cmd::wt::require_rm_confirmation_tty(false, "remove worktree /w?")
+            .expect_err("wt rm without --yes must refuse without a TTY");
+
+        let message = user_error_message(&error);
+        assert!(message.contains("pass --yes to confirm"));
+        assert_ne!(message, GENERIC_USER_ERROR);
+    }
+
+    #[test]
     fn command_error_hides_internal_error_details() {
         let error = anyhow::anyhow!(
             "SQL failure for /home/foreign-user/state.db: rusqlite::Error {{ token: SENTINEL_TOKEN }}"

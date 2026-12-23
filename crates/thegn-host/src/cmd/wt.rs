@@ -455,7 +455,9 @@ pub(crate) fn new_core(
         None => worktree::resolve_base_checked(&root, cfg).map_err(anyhow::Error::msg)?,
     };
     if !base_has_commits(&root, &base)? {
-        anyhow::bail!("'{base}' has no commits yet — make an initial commit first");
+        return Err(crate::public_refusal(format!(
+            "'{base}' has no commits yet — make an initial commit first"
+        )));
     }
 
     let db = Db::open()?;
@@ -2089,16 +2091,20 @@ pub(super) fn rm_with(
         .unwrap_or_else(|| path.clone());
     let root = std::path::PathBuf::from(&root_s);
     if root_s == path {
-        anyhow::bail!("refusing to remove the main worktree: {path}");
+        return Err(crate::public_refusal(format!(
+            "refusing to remove the main worktree: {path}"
+        )));
     }
     if !yes {
         let prompted_binding = if discard_sandbox {
             let binding = match crate::provider_git::bound_offline(cfg, &path) {
                 Ok(crate::provider_git::OfflineBinding::Bound { sandbox }) => Some(sandbox),
                 Ok(crate::provider_git::OfflineBinding::Unbound) => None,
-                Ok(crate::provider_git::OfflineBinding::BoundUnknown) => anyhow::bail!(
-                    "cannot name the provider sandbox for {path}; pass --yes to confirm its discard"
-                ),
+                Ok(crate::provider_git::OfflineBinding::BoundUnknown) => {
+                    return Err(crate::public_refusal(format!(
+                        "cannot name the provider sandbox for {path}; pass --yes to confirm its discard"
+                    )));
+                }
                 Err(error) => anyhow::bail!(
                     "cannot resolve the provider sandbox for {path} ({error:#}); pass --yes to confirm its discard"
                 ),
@@ -2143,17 +2149,19 @@ pub(super) fn rm_with(
             let current = match crate::provider_git::bound_offline(cfg, &path) {
                 Ok(crate::provider_git::OfflineBinding::Bound { sandbox }) => Some(sandbox),
                 Ok(crate::provider_git::OfflineBinding::Unbound) => None,
-                Ok(crate::provider_git::OfflineBinding::BoundUnknown) => anyhow::bail!(
-                    "provider sandbox binding changed after confirmation; refusing removal"
-                ),
+                Ok(crate::provider_git::OfflineBinding::BoundUnknown) => {
+                    return Err(crate::public_refusal(
+                        "provider sandbox binding changed after confirmation; refusing removal",
+                    ));
+                }
                 Err(error) => anyhow::bail!(
                     "cannot verify the provider sandbox binding after confirmation ({error:#}); refusing removal"
                 ),
             };
             if current != expected {
-                anyhow::bail!(
+                return Err(crate::public_refusal(
                     "provider sandbox binding changed after confirmation; refusing removal"
-                );
+                ));
             }
         }
     }
@@ -2206,9 +2214,11 @@ fn rm_unknown_branch_warning(path: &str) -> String {
     format!("branch unknown for {path}; the branch will be kept")
 }
 
-fn require_rm_confirmation_tty(has_tty: bool, prompt: &str) -> Result<()> {
+pub(crate) fn require_rm_confirmation_tty(has_tty: bool, prompt: &str) -> Result<()> {
     if !has_tty {
-        anyhow::bail!("{prompt} refusing without a TTY — pass --yes to confirm");
+        return Err(crate::public_refusal(format!(
+            "{prompt} refusing without a TTY — pass --yes to confirm"
+        )));
     }
     Ok(())
 }
@@ -2568,6 +2578,7 @@ mod rm_tests {
             .expect_err("wt rm without --force must refuse without a TTY");
         assert!(error.to_string().contains("refusing without a TTY"));
         assert!(error.to_string().contains("pass --yes to confirm"));
+        assert!(error.downcast_ref::<crate::PublicRefusal>().is_some());
     }
 
     #[test]
