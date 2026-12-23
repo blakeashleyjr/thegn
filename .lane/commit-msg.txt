@@ -1,9 +1,0 @@
-fix(core): repair delivery registry regression fixture
-
-Supply the mandatory summary and a matching issue inventory in the
-registering_an_owner_drops_the_untracked_rationale fixture so the test
-reaches registration and fails specifically on the retained rationale before
-the fix. Correct the lane report verdict and narrow the empty debugger
-adapter finding to the ambiguous rustdoc wording.
-
-Refs: HUNT2-bug-core-42
