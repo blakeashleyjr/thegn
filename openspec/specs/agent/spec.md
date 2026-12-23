@@ -1592,11 +1592,13 @@ preserve a more specific refusal object when one has already been selected.
 
 For a worktree on a provider sandbox, `agent run` SHALL probe the CLI of the
 selected backend's harness, or the role's own command when no backend is
-selected. A missing CLI SHALL print a warning and SHALL NOT block the first
-launch. Before a quota retry, and after its credential check, `agent run` SHALL
-repeat the SSH and provider CLI preflights for the next backend. A missing CLI
-SHALL skip the retry with a warning and preserve the first session's result; an
-inconclusive probe SHALL NOT skip it.
+selected. A CLI missing from the provider sandbox SHALL print a warning and
+SHALL NOT block a launch. Before a quota retry, and after its credential check,
+`agent run` SHALL repeat the SSH and provider CLI preflights for the next
+backend. A CLI missing from the SSH host SHALL skip the retry with a warning and
+preserve the first session's result. A provider probe miss SHALL only warn,
+because the probe runs without the launch environment or the sandbox init
+script. An inconclusive probe SHALL NOT skip the retry.
 
 #### Scenario: Backend switches the harness
 
@@ -1604,11 +1606,17 @@ inconclusive probe SHALL NOT skip it.
   selected `claude` backend
 - **THEN** the preflight probes `claude`, not `pi`
 
-#### Scenario: Quota retry backend has no CLI
+#### Scenario: Quota retry backend has no CLI on the SSH host
 
-- **WHEN** a quota exit selects a next backend whose CLI is missing from the
-  execution environment
+- **WHEN** a quota exit selects a next backend whose CLI is missing from the SSH
+  host
 - **THEN** no retry session opens and the first session's result is reported
+
+#### Scenario: Provider probe misses the retry backend's CLI
+
+- **WHEN** a quota exit selects a next backend whose CLI the provider sandbox
+  probe does not find
+- **THEN** `agent run` prints a warning and opens the retry session
 
 ### Requirement: Pipeline issue handoffs are writable in local bwrap
 
