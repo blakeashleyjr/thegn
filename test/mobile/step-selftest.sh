@@ -206,17 +206,21 @@ set -e
 [ "$rc" -eq 2 ] || fail "apk-debug extra argument returned $rc"
 
 mkdir -p "$tmp/nogradle"
-for tool in rustc cargo cargo-ndk java dirname; do
-  ln -s "$(command -v "$tool")" "$tmp/nogradle/$tool"
+for tool in rustc cargo cargo-ndk java; do
+  ln -s "$tmp/bin/$tool" "$tmp/nogradle/$tool"
 done
+ln -s "$(command -v bash)" "$tmp/nogradle/bash"
+ln -s "$(command -v dirname)" "$tmp/nogradle/dirname"
 set +e
 (cd "$fakehome" && FAKE_HOME=$fakehome THEGN_MOBILE_ORDER_LOG="$MOBILE_ORDER_LOG" \
   PATH="$tmp/nogradle" ANDROID_HOME="$tmp/sdk" \
   ANDROID_NDK_ROOT="$tmp/sdk/ndk/28.2.13676358" \
-  /bin/bash "$repo/mobile/tools/step.sh" apk-debug) >"$tmp/no-gradle" 2>&1
+  "$(command -v bash)" "$repo/mobile/tools/step.sh" apk-debug) >"$tmp/no-gradle" 2>&1
 rc=$?
 set -e
 [ "$rc" -eq 1 ] || fail "apk-debug without gradle returned $rc"
+grep -q 'bootstrap.sh: check ok' "$tmp/no-gradle" || \
+  fail "apk-debug without gradle did not pass bootstrap check"
 grep -q 'apk-debug needs gradle on PATH' "$tmp/no-gradle" || \
   fail "apk-debug without gradle reported the wrong error"
 
