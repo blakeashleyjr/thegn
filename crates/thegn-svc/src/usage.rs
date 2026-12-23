@@ -853,7 +853,6 @@ fn codex_probe_session(
     output: &mut impl std::io::BufRead,
 ) -> Result<Option<serde_json::Value>, CodexProbeError> {
     use CodexProbeError::{QueryFailed, Unavailable, UnsupportedAccount};
-    use std::io::Write;
     let request = |id: u64, method: &str, params: serde_json::Value| {
         serde_json::json!({"id": id, "method": method, "params": params}).to_string()
     };
@@ -1915,7 +1914,7 @@ mod tests {
             Err(CodexProbeError::QueryFailed)
         );
         assert_eq!(
-            probe_with_replies(&[handshake.clone()]),
+            probe_with_replies(std::slice::from_ref(&handshake)),
             Err(CodexProbeError::QueryFailed)
         );
         assert_eq!(

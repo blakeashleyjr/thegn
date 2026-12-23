@@ -152,7 +152,6 @@ pub(crate) fn kill_daemon_sessions_blocking(
     };
     let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
     let dcfg = dcfg.clone();
-    let selected_control_addr = selected_control_addr;
     // Multi-thread runtime: the task runs on a worker while this thread waits.
     rt.spawn(async move {
         let mut killed = 0usize;

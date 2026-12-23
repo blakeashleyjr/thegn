@@ -108,6 +108,7 @@ impl UsageWindow {
     }
 
     /// Set the provider-declared scope while retaining the display label.
+    #[must_use]
     pub fn with_scope(mut self, scope: UsageWindowScope) -> Self {
         self.scope = scope;
         self

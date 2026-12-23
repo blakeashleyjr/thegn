@@ -154,7 +154,7 @@ fn ratchet_count(contents: &str) -> usize {
         .map(str::trim_end)
         .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
         .collect::<std::collections::HashSet<_>>()
-        .count()
+        .len()
 }
 
 fn dogfooding_ratchet_counts() -> serde_json::Value {
@@ -675,7 +675,7 @@ mod tests {
         let counts = json["dogfooding_ratchets"]
             .as_object()
             .expect("dogfooding ratchet counts");
-        let ratchets = [
+        for (name, contents) in [
             (
                 "api-bypass",
                 include_str!("../../../../test/api-bypass-ratchet.txt"),
@@ -701,7 +701,6 @@ mod tests {
                 include_str!("../../../../test/gui-route-literal-ratchet.txt"),
             ),
         ] {
-            let (name, contents) = ratchets;
             let expected = contents
                 .lines()
                 .map(str::trim_end)
