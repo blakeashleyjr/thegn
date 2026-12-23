@@ -293,11 +293,37 @@ fn sink_persists_partial_record_on_finish() {
 fn resume_keeps_draining_stdout_after_destination_write_fails() {
     let fixture = tempfile::tempdir().expect("fake codex fixture");
     let binary = fixture.path().join("codex");
-    write_fake_cli(&binary, &fixture.path().join("calls"), &fixture.path().join("input"), &fixture.path().join("cwd"), "", "", 0, Some("yes '{\"type\":\"turn.started\"}' | head -n 20000"));
+    let done = fixture.path().join("done");
+    let after_output = format!(
+        "yes '{{\"type\":\"turn.started\"}}' | head -n 20000; : > {}",
+        shell_literal(&done.display().to_string())
+    );
+    write_fake_cli(
+        &binary,
+        &fixture.path().join("calls"),
+        &fixture.path().join("input"),
+        &fixture.path().join("cwd"),
+        "",
+        "",
+        0,
+        Some(&after_output),
+    );
     let started = Instant::now();
-    let result = resume_into(&binary, None, fixture.path(), THREAD_UUID, MESSAGE, fs::File::options().write(true).open("/dev/full").expect("/dev/full"), Duration::from_secs(20));
+    let result = resume_into(
+        &binary,
+        None,
+        fixture.path(),
+        THREAD_UUID,
+        MESSAGE,
+        fs::File::options()
+            .write(true)
+            .open("/dev/full")
+            .expect("/dev/full"),
+        Duration::from_secs(20),
+    );
     assert!(result.is_err_and(|error| error.starts_with("codex_cloud_output_write_failed")));
     assert!(started.elapsed() < Duration::from_secs(15));
+    assert!(done.is_file(), "fake CLI finished writing all stdout");
 }
 
 #[test]
@@ -309,12 +335,40 @@ fn resume_kills_hung_codex_after_deadline() {
     let executable = binary.clone();
     let pidfile = fixture.path().join("pid");
     let script = format!("sleep 600 & printf '%s' $! > {}; wait", shell_literal(&pidfile.display().to_string()));
-    write_fake_cli(&binary, &fixture.path().join("calls"), &fixture.path().join("input"), &fixture.path().join("cwd"), "burst\n", "", 0, Some(&script));
+    write_fake_cli(
+        &binary,
+        &fixture.path().join("calls"),
+        &fixture.path().join("input"),
+        &fixture.path().join("cwd"),
+        "burst\n",
+        "",
+        0,
+        Some(&script),
+    );
     let started = Instant::now();
-    let outcome = resume_blocking(&executable, Some(&path), fixture.path(), THREAD_UUID, MESSAGE, &output, Duration::from_millis(500)).expect("bounded resume");
+    let outcome = resume_blocking(
+        &executable,
+        Some(&path),
+        fixture.path(),
+        THREAD_UUID,
+        MESSAGE,
+        &output,
+        Duration::from_millis(500),
+    )
+    .expect("bounded resume");
     assert_eq!(outcome, ResumeOutcome::TimedOut);
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(fs::read(output).expect("partial output"), b"burst\n");
+    let pid = fs::read_to_string(pidfile)
+        .expect("grandchild PID")
+        .parse::<u32>()
+        .expect("numeric grandchild PID");
+    let alive = std::process::Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .status()
+        .expect("check grandchild process");
+    assert!(!alive.success(), "timed out process group was terminated");
 }
 
 #[allow(clippy::too_many_arguments)]
