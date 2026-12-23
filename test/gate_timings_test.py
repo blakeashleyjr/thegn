@@ -42,10 +42,13 @@ class GateTimingsTest(unittest.TestCase):
     def test_lint_clippy_has_no_timings_by_default(self):
         out = just_dry_run("lint", None)
         self.assertNotIn("--timings", line_with(out, CLIPPY))
-        self.assertNotIn("gate timings:", out)
+        self.assertIn('[ "" = 1 ]', out)
+        self.assertNotIn('[ "1" = 1 ]', out)
 
     def test_lint_clippy_gets_timings_when_set(self):
-        line = line_with(just_dry_run("lint", "1"), CLIPPY)
+        out = just_dry_run("lint", "1")
+        self.assertIn('[ "1" = 1 ]', out)
+        line = line_with(out, CLIPPY)
         self.assertIn("--timings", line)
         self.assertLess(line.index("--timings"), line.index(" -- -D warnings"))
 
@@ -59,7 +62,13 @@ class GateTimingsTest(unittest.TestCase):
         line = line_with(out, NEXTEST)
         self.assertIn("--profile gate", line)
         self.assertIn("--timings", line)
+        self.assertIn('if [ "1" = 1 ]', out)
         self.assertIn("nextest/gate/junit.xml", out)
+
+    def test_test_junit_guard_off_by_default(self):
+        out = just_dry_run("test", None)
+        self.assertIn('if [ "" = 1 ]', out)
+        self.assertNotIn('if [ "1" = 1 ]', out)
 
     def test_other_values_do_not_enable(self):
         self.assertNotIn("--timings", line_with(just_dry_run("lint", "0"), CLIPPY))
