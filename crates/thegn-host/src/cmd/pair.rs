@@ -43,6 +43,27 @@ pub enum PairAction {
         #[arg(long)]
         port: Option<u16>,
     },
+    /// Mint a phone pairing scoped to selected worktrees.
+    Phone {
+        /// Worktree paths this phone may access (repeatable).
+        #[arg(long = "worktree", required = true)]
+        worktree: Vec<String>,
+        /// Also allow listing and answering approvals in these worktrees.
+        #[arg(long)]
+        approvals: bool,
+        /// Human label shown in `pair list` and approval prompts.
+        #[arg(long, default_value = "")]
+        label: String,
+        /// Code lifetime in minutes.
+        #[arg(long, default_value_t = 15)]
+        ttl_mins: i64,
+        /// Host to embed in the printed pairing URL.
+        #[arg(long)]
+        host: Option<String>,
+        /// Port to embed in the printed pairing URL.
+        #[arg(long)]
+        port: Option<u16>,
+    },
     /// List pairings (codes and tokens) with their state.
     List {
         #[arg(long)]
@@ -127,6 +148,22 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| thegn_core::time_policy::saturating_i64(d.as_millis()))
         .unwrap_or(0)
+}
+
+fn pairing_url(host: &str, port: u16, code: String, secure: bool) -> PairingUrl {
+    PairingUrl {
+        host: host.to_owned(),
+        port,
+        code,
+        secure,
+        fp: None,
+    }
+}
+
+fn print_pairing_link(url: &PairingUrl) {
+    outln!("url        : {}", url.encode());
+    outln!("web        : {}", url.web_form());
+    outln!("(single-use; only its hash is stored — this is the last time it is shown)");
 }
 
 /// Redact secret-shaped values and credential tokens, then neutralize terminal
@@ -260,13 +297,12 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             );
             minted.row.allow_topics = allow_topics;
             db.put_pairing(&minted.row)?;
-            let url = PairingUrl {
-                host: transport.advertise_host.clone(),
-                port: transport.advertise_port(transport.bind.port()),
-                code: minted.token,
-                secure: transport.http_scheme() == "https",
-                fp: None,
-            };
+            let url = pairing_url(
+                &transport.advertise_host,
+                transport.advertise_port(transport.bind.port()),
+                minted.token,
+                transport.http_scheme() == "https",
+            );
             outln!("pairing id : {}", minted.row.pairing_id);
             outln!("scopes     : {}", minted.row.scope);
             outln!(
@@ -281,9 +317,59 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
                 outln!("note       : {}", thegn_svc::control::READ_SCOPE_NOTICE);
             }
             outln!("expires    : in {} min", ttl_mins.max(1));
-            outln!("url        : {}", url.encode());
-            outln!("web        : {}", url.web_form());
-            outln!("(single-use; only its hash is stored — this is the last time it is shown)");
+            print_pairing_link(&url);
+        }
+        PairAction::Phone {
+            worktree,
+            approvals,
+            label,
+            ttl_mins,
+            host,
+            port,
+        } => {
+            let mut effective_serve = cfg.serve.clone();
+            if let Some(host) = host {
+                effective_serve.advertise_host = host;
+            }
+            if let Some(port) = port {
+                effective_serve.advertise_port = port;
+            }
+            let transport = effective_serve
+                .resolve_transport(None, false)
+                .map_err(anyhow::Error::msg)?;
+            let scopes = ScopeSet::parse("read,write");
+            let now = now_ms();
+            let delay_ms = u64::try_from(ttl_mins.max(1))
+                .ok()
+                .and_then(|minutes| minutes.checked_mul(60_000));
+            let expires = delay_ms
+                .and_then(|delay| thegn_core::time_policy::deadline_millis(now, delay))
+                .context("pairing lifetime exceeds the supported duration or epoch range")?;
+            let mut minted = auth::mint(
+                TokenKind::PairingCode,
+                scopes,
+                &label,
+                None,
+                Some(expires),
+                now,
+            );
+            minted.row.device_kind = Some("phone".into());
+            let policy = thegn_core::device_policy::DevicePolicy::phone_default(worktree);
+            let policy = if approvals { policy.with_approvals() } else { policy };
+            minted.row.device_policy = Some(policy.to_json()?);
+            db.put_pairing(&minted.row)?;
+            let url = pairing_url(
+                &transport.advertise_host,
+                transport.advertise_port(transport.bind.port()),
+                minted.token,
+                transport.http_scheme() == "https",
+            );
+            outln!("pairing id : {}", minted.row.pairing_id);
+            outln!("scopes     : {}", minted.row.scope);
+            outln!("worktrees  : {}", policy.worktrees.join(", "));
+            outln!("approvals  : {}", approvals);
+            outln!("expires    : in {} min", ttl_mins.max(1));
+            print_pairing_link(&url);
         }
         PairAction::List { json } => {
             let rows = db.pairings()?;
@@ -1254,6 +1340,16 @@ mod direct_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_approvals_flag_adds_answer_caps() {
+        let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+            .with_approvals();
+        assert_eq!(policy.capabilities.len(), 8);
+        assert!(policy.capabilities.contains("approvals.list"));
+        assert!(policy.capabilities.contains("approvals.answer"));
+        assert!(!policy.capabilities.contains("approvals.redeem"));
+    }
 
     fn row() -> PairingRow {
         PairingRow {

@@ -25,7 +25,7 @@ use thegn_svc::push::PushMessage;
 const KIND: &str = "agent_attention";
 /// `approvals.list` default and ceiling for both lists.
 const DEFAULT_LIMIT: usize = 50;
-const MAX_LIMIT: usize = 500;
+const MAX_LIMIT: usize = approval_request::MAX_LIST_LIMIT;
 
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -310,6 +310,63 @@ pub(crate) async fn resolve(svc: &DaemonService, req: serde_json::Value) -> Json
     // the request path.
     crate::daemon::approval_effects::spawn_on_resolved(request);
     encode(&json!({ "resolved": true }))
+}
+
+/// Answer one pending approval by its notification id. The service adapter
+/// supplies the verified device identity as `approver`.
+pub(crate) async fn answer(
+    svc: &DaemonService,
+    req: serde_json::Value,
+    approver: String,
+) -> JsonResult {
+    let answer: approval_request::ApprovalAnswer = decode(req)?;
+    let stored = answer.clone();
+    let resolved = svc
+        .with_db(move |db| answer_in(db, &stored, &approver, thegn_core::util::now_ms()))
+        .await?;
+    let Some(request) = resolved else {
+        return Err(ControlError::NotFound(
+            "already answered or unknown approval".into(),
+        ));
+    };
+    tracing::info!(
+        target: "thegn::approval",
+        notification_id = answer.notification_id,
+        "approval answered from device"
+    );
+    crate::daemon::approval_effects::spawn_on_resolved(request.clone());
+    encode(&json!({
+        "resolved": true,
+        "issue_id": request.issue_id,
+        "stage": request.stage
+    }))
+}
+
+fn answer_in(
+    db: &Db,
+    answer: &approval_request::ApprovalAnswer,
+    approver: &str,
+    now_ms: i64,
+) -> anyhow::Result<Option<ApprovalResolve>> {
+    let Some(row) = unread_requests(db)?
+        .into_iter()
+        .find(|row| row.id == answer.notification_id && is_request_row(row))
+    else {
+        return Ok(None);
+    };
+    let Some((issue_id, stage, commit_sha)) = approval_request::parse_source_ref(&row.source_ref)
+    else {
+        return Ok(None);
+    };
+    let request = ApprovalResolve {
+        issue_id,
+        stage,
+        commit_sha,
+        decision: answer.decision,
+        approver: approver.to_owned(),
+    };
+    resolve_in(db, &request, now_ms)?;
+    Ok(Some(request))
 }
 
 /// The one form every approval key (source ref, grant, phone nonce) is built
@@ -612,6 +669,95 @@ mod tests {
         assert_eq!(pending[0].notification_id, id);
         assert_eq!(pending[0].issue_id, "linear:THE-1");
         assert_eq!(pending[0].worktree, "/wt");
+    }
+
+    #[test]
+    fn answer_resolves_the_named_row_with_device_approver() {
+        let db = Db::open_memory().unwrap();
+        let (_, id) = ask(&db, SHA);
+        let request = answer_in(
+            &db,
+            &approval_request::ApprovalAnswer {
+                notification_id: id,
+                decision: Decision::Approve,
+            },
+            "device:p1",
+            2_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(request.approver, "device:p1");
+        assert_eq!(request.issue_id, "linear:THE-1");
+        assert_eq!(request.stage, "code");
+        assert!(pending_now(&db).is_empty());
+        assert_eq!(
+            db.latest_approval("linear:THE-1", "code")
+                .unwrap()
+                .unwrap()
+                .approver,
+            "device:p1"
+        );
+    }
+
+    #[test]
+    fn answer_unknown_or_answered_id_is_none() {
+        let db = Db::open_memory().unwrap();
+        assert!(answer_in(
+            &db,
+            &approval_request::ApprovalAnswer {
+                notification_id: 1000,
+                decision: Decision::Approve,
+            },
+            "device:p1",
+            2_000,
+        )
+        .unwrap()
+        .is_none());
+        let (_, id) = ask(&db, SHA);
+        let answer = approval_request::ApprovalAnswer {
+            notification_id: id,
+            decision: Decision::Reject,
+        };
+        assert!(answer_in(&db, &answer, "device:p1", 2_000).unwrap().is_some());
+        assert!(answer_in(&db, &answer, "device:p1", 2_001).unwrap().is_none());
+    }
+
+    #[test]
+    fn answer_reject_revokes_and_voids_nonces() {
+        let db = Db::open_memory().unwrap();
+        let (_, id) = ask(&db, SHA);
+        db.grant_approval(&Approval {
+            issue_id: "linear:THE-1".into(),
+            stage: "code".into(),
+            commit_sha: SHA.into(),
+            approver: "previous-device".into(),
+            note: None,
+            granted_at_ms: 1_000,
+            expires_at_ms: None,
+            revoked_at_ms: None,
+        })
+        .unwrap();
+        db.put_push_nonce("nonce-hash", "linear:THE-1", "code", SHA, 1_000, 10_000)
+            .unwrap();
+        let result = answer_in(
+            &db,
+            &approval_request::ApprovalAnswer {
+                notification_id: id,
+                decision: Decision::Reject,
+            },
+            "device:p1",
+            2_000,
+        )
+        .unwrap();
+        assert!(result.is_some());
+        assert_eq!(db.consume_push_nonce("nonce-hash", 2_001).unwrap(), None);
+        assert_eq!(
+            db.latest_approval("linear:THE-1", "code")
+                .unwrap()
+                .unwrap()
+                .revoked_at_ms,
+            Some(2_000)
+        );
     }
 
     #[test]

@@ -563,6 +563,11 @@
       "path": "/v1/approvals/redeem"
     },
     {
+      "cap": "approvals.answer",
+      "method": "POST",
+      "path": "/v1/approvals/answer"
+    },
+    {
       "cap": "automations.halt",
       "method": "POST",
       "path": "/v1/automations/halt"

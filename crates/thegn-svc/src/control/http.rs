@@ -1415,6 +1415,11 @@ pub fn audit_lead_refusal(pairing_id: &str, label: &str, verb: Verb, target: &st
     emit_audit(pairing_id, label, verb, target, AuditOutcome::LeadConfined);
 }
 
+/// Audit a device-policy refusal decided by a handler after authentication.
+pub fn audit_device_refusal(pairing_id: &str, label: &str, verb: Verb, target: &str) {
+    emit_audit(pairing_id, label, verb, target, AuditOutcome::DevicePolicy);
+}
+
 /// Audit a Lead-confined call the daemon allowed after its own check (a
 /// `sessions.input` into a worker the Lead opened), on the same path.
 pub fn audit_lead_allowed(pairing_id: &str, label: &str, verb: Verb, target: &str) {

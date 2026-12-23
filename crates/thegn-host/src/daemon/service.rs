@@ -6077,6 +6077,14 @@ impl ControlApi for DaemonService {
         Box::pin(super::lead_caps::approvals::resolve(self, req))
     }
 
+    fn approvals_answer(
+        &self,
+        req: serde_json::Value,
+        approver: String,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        Box::pin(super::lead_caps::approvals::answer(self, req, approver))
+    }
+
     fn merge_drain(
         &self,
         req: serde_json::Value,

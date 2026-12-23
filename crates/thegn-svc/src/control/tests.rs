@@ -85,6 +85,7 @@ pub(super) struct FakeApi {
     overview: Mutex<Option<serde_json::Value>>,
     /// Every overview request body, in call order.
     overview_bodies: Mutex<Vec<serde_json::Value>>,
+    approvals_pending: Mutex<serde_json::Value>,
     semantic_model: Mutex<Option<super::SessionModel>>,
     /// Every `split` spec, in call order.
     split_specs: Mutex<Vec<OpenSpec>>,
@@ -225,6 +226,26 @@ impl FakeApi {
 }
 
 impl ControlApi for FakeApi {
+    fn approvals_list(
+        &self,
+        _req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        self.record("approvals_list");
+        let pending = self.approvals_pending.lock().unwrap().clone();
+        Box::pin(async move {
+            Ok(serde_json::json!({ "approvals": [{"issue_id":"history"}], "pending": pending }))
+        })
+    }
+
+    fn approvals_answer(
+        &self,
+        req: serde_json::Value,
+        approver: String,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        self.record(&format!("approvals_answer:{approver}:{}", req["notification_id"]));
+        Box::pin(async { Ok(serde_json::json!({ "resolved": true })) })
+    }
+
     fn session_facts<'a>(
         &'a self,
         session: &'a str,
@@ -11256,6 +11277,7 @@ async fn b155_spine_verbs_scope_and_lead_rows() {
     use thegn_core::control::{Scope, required_scope};
     for (capability, path, scope) in [
         ("approvals.redeem", "/v1/approvals/redeem", Scope::Write),
+        ("approvals.answer", "/v1/approvals/answer", Scope::Write),
         ("automations.halt", "/v1/automations/halt", Scope::Admin),
         (
             "mcp_proxy.profile_env",
@@ -11312,6 +11334,9 @@ async fn b155_spine_verbs_scope_and_lead_rows() {
     let (status, body) = post_json(&r, redeem, &lead, answer).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(refusal_text(&body).contains("phone"), "{body}");
+    let answer = serde_json::json!({ "notification_id": 1, "decision": "approve" });
+    let (status, _) = post_json(&r, "/v1/approvals/answer", &lead, answer).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     // profile_env: the Lead passes the transport (the daemon decides).
     let env = serde_json::json!({ "profile": "lead" });
     assert_eq!(
@@ -11320,6 +11345,110 @@ async fn b155_spine_verbs_scope_and_lead_rows() {
             .0,
         authorized
     );
+}
+
+#[tokio::test]
+async fn device_approvals_list_is_filtered() {
+    let r = rig(false);
+    *r.api.approvals_pending.lock().unwrap() = serde_json::json!([
+        {"notification_id":1,"worktree":"/work"},
+        {"notification_id":2,"worktree":"/other"},
+        {"notification_id":3,"worktree":""}
+    ]);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .with_approvals()
+        .to_json()
+        .unwrap();
+    let phone = device_token_with_scopes(&r, "phone", "read,write", Some(&policy));
+    let (status, body) = post_json(&r, "/v1/approvals/list", &phone, serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["approvals"], serde_json::json!([]));
+    assert_eq!(body["pending"].as_array().unwrap().len(), 1);
+    assert_eq!(body["pending"][0]["notification_id"], 1);
+    let ordinary = token(&r, "write");
+    let (status, body) = post_json(&r, "/v1/approvals/list", &ordinary, serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["approvals"].as_array().unwrap().len(), 1);
+    assert_eq!(body["pending"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn device_answer_outside_allowlist_is_403() {
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    *r.api.approvals_pending.lock().unwrap() = serde_json::json!([
+        {"notification_id":2,"worktree":"/other"}
+    ]);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .with_approvals()
+        .to_json()
+        .unwrap();
+    let phone = device_token_with_scopes(&r, "phone", "read,write", Some(&policy));
+    let (status, body) = post_json(&r, "/v1/approvals/answer", &phone,
+        serde_json::json!({"notification_id":2,"decision":"approve"})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(refusal_text(&body).contains("not allowed for this device"), "{body}");
+    assert!(!r.api.calls.lock().unwrap().iter().any(|call| call.starts_with("approvals_answer:")));
+    assert!(captured.records().iter().any(|record|
+        record.get("capability").map(String::as_str) == Some("approvals.answer")
+            && record.get("outcome").map(String::as_str) == Some("device_policy")));
+    let (status, _) = post_json(&r, "/v1/approvals/answer", &phone,
+        serde_json::json!({"notification_id":999,"decision":"approve"})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let ordinary = token(&r, "write");
+    let (status, _) = post_json(&r, "/v1/approvals/answer", &ordinary,
+        serde_json::json!({"notification_id":2,"decision":"approve"})).await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    let no_answer_policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json().unwrap();
+    let no_answer = device_token_with_scopes(&r, "phone-readonly", "read,write", Some(&no_answer_policy));
+    let (status, _) = post_json(&r, "/v1/approvals/answer", &no_answer,
+        serde_json::json!({"notification_id":2,"decision":"approve"})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn approvals_redeem_still_requires_signed_inbox() {
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+    let mut policy = policy;
+    policy.capabilities.insert("approvals.redeem".into());
+    let policy = policy.to_json().unwrap();
+    let phone = device_token_with_scopes(&r, "phone", "read,write", Some(&policy));
+    let (status, body) = post_json(
+        &r,
+        "/v1/approvals/redeem",
+        &phone,
+        serde_json::json!({ "nonce": "n", "decision": "approve" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    assert!(refusal_text(&body).contains("signed push inbox"), "{body}");
+    assert!(!r.api.calls().iter().any(|call| call == "approvals_redeem"));
+}
+
+#[tokio::test]
+async fn device_answer_is_audited() {
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    *r.api.approvals_pending.lock().unwrap() = serde_json::json!([
+        {"notification_id":9,"worktree":"/work"}
+    ]);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .with_approvals()
+        .to_json()
+        .unwrap();
+    let phone = device_token_with_scopes(&r, "phone", "read,write", Some(&policy));
+    let (status, _) = post_json(&r, "/v1/approvals/answer", &phone,
+        serde_json::json!({"notification_id":9,"decision":"approve"})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(r.api.calls.lock().unwrap().iter().any(|call| call.starts_with("approvals_answer:device:")));
+    assert!(captured.records().iter().any(|record|
+        record.get("capability").map(String::as_str) == Some("approvals.answer")
+            && record.get("outcome").map(String::as_str) == Some("ok")
+            && record.get("resource").map(String::as_str) == Some("notification:9")));
 }
 
 /// b155 review: a non-Lead Write token on a token-authenticated listener
