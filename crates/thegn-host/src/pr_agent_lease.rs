@@ -305,6 +305,12 @@ fn observe_own_head_with_reason(
     let thegn_core::remote::GitLoc::Local(path) = loc else {
         return Ok(None);
     };
+    // `admitted` is the forge's head for the PR. Only a full object id may reach
+    // `git merge-base`: a revision expression such as `HEAD` would make any local
+    // head "descend" from itself, and a leading `-` would be parsed as an option.
+    if !is_full_oid(admitted) {
+        return Ok(None);
+    }
     let Some(local) = read_head(loc)? else {
         return Ok(None);
     };
@@ -321,6 +327,10 @@ fn observe_own_head_with_reason(
         remote_head().as_deref(),
         descends,
     ))
+}
+
+fn is_full_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn read_head(loc: &thegn_core::remote::GitLoc) -> Result<Option<String>, String> {
@@ -849,6 +859,16 @@ mod tests {
             observe_own_head(&loc, &admitted, || Some(pushed.clone())),
             Some(pushed.clone())
         );
+        // A forge head that is not a full object id never reaches git: `HEAD`
+        // and `HEAD~1` would make a foreign push look like the agent's own, and
+        // a dash-prefixed value would be parsed as a `merge-base` option.
+        for forged in ["HEAD", "HEAD~1", "--all", &admitted[..12]] {
+            assert_eq!(
+                observe_own_head(&loc, forged, || Some(pushed.clone())),
+                None,
+                "forged admitted head {forged:?}"
+            );
+        }
         assert_eq!(
             observe_own_head(&loc, &admitted, || Some(admitted.clone())),
             None
