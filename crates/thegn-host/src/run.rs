@@ -10828,7 +10828,9 @@ async fn event_loop<T: Terminal>(
         if let Some(db) = startup_db.as_ref()
             && let Ok(Some(json)) = db.pin_state(&session.id)
         {
-            for pp in crate::pins::PinSupervisor::parse_persisted(&json, &current_config) {
+            for pp in
+                crate::pins::PinSupervisor::parse_persisted(&json, &current_config, ws.as_deref())
+            {
                 if !to_launch.iter().any(|p| p.name == pp.name)
                     && let Some(p) = current_config.pin(&pp.name)
                 {

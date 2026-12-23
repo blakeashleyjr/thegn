@@ -371,13 +371,17 @@ impl PinSupervisor {
     }
 
     /// Parse a persisted pin set; bad JSON degrades to empty (never blocks
-    /// resurrect). Only pins still present in `cfg` (by name) are returned, so a
-    /// removed `[[pins]]` entry doesn't resurrect.
-    pub fn parse_persisted(json: &str, cfg: &Config) -> Vec<PersistedPin> {
+    /// resurrect). Only pins still present in `cfg` (by name) AND visible from
+    /// `workspace` are returned, so a removed `[[pins]]` entry doesn't
+    /// resurrect, and neither does a workspace-scoped pin recorded under
+    /// another workspace's session (the supervisor outlives warm workspace
+    /// switches, so a switch can persist another workspace's live pins here).
+    pub fn parse_persisted(json: &str, cfg: &Config, workspace: Option<&str>) -> Vec<PersistedPin> {
+        let visible = Self::resolve(cfg, workspace);
         serde_json::from_str::<Vec<PersistedPin>>(json)
             .unwrap_or_default()
             .into_iter()
-            .filter(|p| cfg.pin(&p.name).is_some())
+            .filter(|p| visible.iter().any(|pin| pin.name == p.name))
             .collect()
     }
 
@@ -888,7 +892,7 @@ mod tests {
         sup.attach(&cfg.pins[0], 1);
         sup.attach(&cfg.pins[1], 2);
         let json = sup.to_json();
-        let back = PinSupervisor::parse_persisted(&json, &cfg);
+        let back = PinSupervisor::parse_persisted(&json, &cfg, None);
         assert_eq!(back.len(), 2);
         assert_eq!(back[0].name, "mail");
         assert_eq!(back[0].placement, "float");
@@ -896,12 +900,41 @@ mod tests {
 
         // A pin no longer in config is dropped on resurrect.
         cfg.pins.remove(0);
-        let back2 = PinSupervisor::parse_persisted(&json, &cfg);
+        let back2 = PinSupervisor::parse_persisted(&json, &cfg, None);
         assert_eq!(back2.len(), 1);
         assert_eq!(back2[0].name, "logs");
 
         // Bad JSON degrades to empty.
-        assert!(PinSupervisor::parse_persisted("not json", &cfg).is_empty());
+        assert!(PinSupervisor::parse_persisted("not json", &cfg, None).is_empty());
+    }
+
+    #[test]
+    fn persisted_workspace_pin_does_not_resurrect_in_another_workspace() {
+        // A warm switch keeps the supervisor (and repoA's live workspace pin)
+        // while `session.id` becomes repoB, so repoB's persisted state can name
+        // a pin scoped to repoA. Resurrecting it in repoB would run repoA's
+        // program, with its env, in repoB's worktree.
+        let mut scoped = pin("prod-console", PinLocation::Strip);
+        scoped.scope = PinScope::Workspace;
+        scoped.workspace = Some("repoA".into());
+        let cfg = Config {
+            pins: vec![pin("mail", PinLocation::Float), scoped],
+            ..Config::default()
+        };
+        let mut sup = PinSupervisor::new(true, 0.2);
+        sup.attach(&cfg.pins[0], 1);
+        sup.attach(&cfg.pins[1], 2);
+        let json = sup.to_json();
+
+        let names = |ws: Option<&str>| -> Vec<String> {
+            PinSupervisor::parse_persisted(&json, &cfg, ws)
+                .into_iter()
+                .map(|p| p.name)
+                .collect()
+        };
+        assert_eq!(names(Some("repoB")), vec!["mail"]);
+        assert_eq!(names(None), vec!["mail"]);
+        assert_eq!(names(Some("repoA")), vec!["mail", "prod-console"]);
     }
 
     #[test]

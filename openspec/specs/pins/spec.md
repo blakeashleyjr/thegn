@@ -23,6 +23,11 @@ A `PinSupervisor` SHALL own pinned program panes independently of the active tab
 - **WHEN** thegn restarts
 - **THEN** previously running pins are resurrected from persisted pin state
 
+#### Scenario: A workspace-scoped pin resurrects only in its workspace
+
+- **WHEN** a session's persisted pin state names a workspace-scoped pin whose workspace is not the session's (a warm switch can persist another workspace's live pins)
+- **THEN** that pin is not resurrected; only pins visible from the session's workspace are relaunched
+
 ### Requirement: Launch-or-focus with restart-on-exit policy
 
 A pin keybind SHALL launch the pin if not running or focus it if running, and on PTY exit the supervisor MUST apply the pin's `on_exit` policy (never / always / on-failure).
