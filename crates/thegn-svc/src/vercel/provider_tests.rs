@@ -698,6 +698,57 @@ async fn create_conflict_keeps_the_record() {
 }
 
 #[tokio::test]
+async fn create_conflict_adopts_our_tagged_sandbox() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let controller = crate::vps::controller::controller_id().unwrap();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    fake.by_name
+        .lock()
+        .unwrap()
+        .insert(NAME.into(), tagged(NAME, &controller));
+    *fake.create.lock().unwrap() = Some(Err("vercel create failed (409 Conflict)".into()));
+    let handle = provider(&fake, ledger.path(), 2).create().await.unwrap();
+    assert_eq!(handle.id, NAME);
+    let ExecKind::Command(argv) = handle.exec else {
+        panic!("vercel rides the self-bridge");
+    };
+    assert_eq!(&argv[1..], ["vercel-exec", NAME, "--"]);
+    let record = registry::read_at(ledger.path(), NAME).expect("ready record");
+    assert_eq!(record.state, "ready");
+    assert_eq!(record.instance_id, NAME);
+    assert_eq!(fake.count("delete"), 0, "{:?}", fake.calls());
+    assert_eq!(fake.count("policy"), 1, "{:?}", fake.calls());
+    assert_eq!(
+        fake.policies.lock().unwrap().get(NAME),
+        Some(&thegn_core::vercel::api::network_policy_body(&[]))
+    );
+}
+
+#[tokio::test]
+async fn create_conflict_with_untagged_or_foreign_sandbox_is_refused() {
+    for foreign in [
+        view(NAME, SessionStatus::Running, Some("s")),
+        tagged(NAME, "other-controller"),
+    ] {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let ledger = tempfile::tempdir().unwrap();
+        let fake = Arc::new(FakeApi::default());
+        fake.by_name.lock().unwrap().insert(NAME.into(), foreign);
+        *fake.create.lock().unwrap() = Some(Err("vercel create failed (409 Conflict)".into()));
+        let error = provider(&fake, ledger.path(), 2)
+            .create()
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("already exists"), "{error:#}");
+        let record = registry::read_at(ledger.path(), NAME).expect("intent kept");
+        assert_eq!(record.state, "creating");
+        assert_eq!(fake.count("delete"), 0, "{:?}", fake.calls());
+        assert_eq!(fake.count("policy"), 0, "{:?}", fake.calls());
+    }
+}
+
+#[tokio::test]
 async fn create_records_ready_and_returns_the_bridge_handle() {
     let _state = thegn_core::testenv::IsolatedState::new();
     let ledger = tempfile::tempdir().unwrap();

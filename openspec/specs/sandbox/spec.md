@@ -1617,6 +1617,20 @@ empty).
 - **THEN** the reserved `creating` ledger record is retained for reconciliation
   rather than removed as a definite rejection
 
+#### Scenario: A Vercel create conflict on our own sandbox adopts it
+
+- **WHEN** a Vercel create answers HTTP 409
+- **AND** the sandbox carries this controller's tag
+- **AND** the ledger still holds this call's `creating` intent
+- **THEN** the egress policy is applied, the record becomes `ready` and the
+  handle is returned
+
+#### Scenario: An untagged or foreign Vercel create conflict is refused
+
+- **WHEN** a Vercel create answers HTTP 409 for a sandbox without this
+  controller's tag
+- **THEN** the create is refused with the intent kept and nothing is deleted
+
 #### Scenario: A transient DELETE transport failure is retried before retirement
 
 - **WHEN** a VPS destroy DELETE fails with a transient transport error,
