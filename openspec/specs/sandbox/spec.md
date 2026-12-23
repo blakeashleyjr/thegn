@@ -1623,6 +1623,13 @@ empty).
 - **THEN** the reserved `creating` ledger record is retained for reconciliation
   rather than removed as a definite rejection
 
+#### Scenario: An ambiguous Vercel create keeps its intent until absence is confirmed
+
+- **WHEN** a Vercel create POST fails ambiguously and the cleanup GET answers 404
+- **THEN** no DELETE is issued and the `creating` intent is kept
+- **AND** the reaper deletes the sandbox if it later appears, or drops the
+  record once a stale-intent pass confirms absence
+
 #### Scenario: A Vercel create conflict on our own sandbox adopts it
 
 - **WHEN** a Vercel create answers HTTP 409

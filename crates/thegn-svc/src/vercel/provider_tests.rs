@@ -713,6 +713,30 @@ async fn failure_after_create_with_landed_delete_clears_the_record() {
 }
 
 #[tokio::test]
+async fn ambiguous_create_keeps_the_intent_when_the_sandbox_is_not_visible_yet() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let controller = crate::vps::controller::controller_id().unwrap();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    {
+        let mut gets = fake.gets.lock().unwrap();
+        gets.push_back(None);
+        gets.push_back(Some(tagged(NAME, &controller)));
+    }
+    *fake.create.lock().unwrap() = Some(Err(
+        "vercel POST /v2/sandboxes failed (503 Service Unavailable)".into(),
+    ));
+
+    provider(&fake, ledger.path(), 2).create().await.unwrap_err();
+
+    assert_eq!(fake.count("delete"), 0, "{:?}", fake.calls());
+    let kept = registry::read_at(ledger.path(), NAME).expect("intent survives an unconfirmed 404");
+    assert_eq!(kept.state, "creating");
+    assert_eq!(kept.provider, "vercel");
+    assert!(fake.get(NAME, false).await.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn cleanup_never_deletes_an_untagged_sandbox() {
     let _state = thegn_core::testenv::IsolatedState::new();
     let ledger = tempfile::tempdir().unwrap();
