@@ -4590,7 +4590,7 @@ fn build_panel_with_loc(
         Ok(None) => crate::panel::ZoneChip::Unzoned,
         Err(_) => crate::panel::ZoneChip::Unknown,
     };
-    let unresolved = thegn_svc::git::conflict_count(&lists.status);
+    let unresolved = lists.conflicts;
     // Host-path key (never `loc.path()` — see `worktree_cache_key`): two
     // provider worktrees sharing `/workspace` cross-contaminated each other's
     // "N/M resolved" merge banner through this row.
