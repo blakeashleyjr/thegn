@@ -47,7 +47,11 @@ the unavailable per-line capture time. Search SHALL include the daemon's
 bounded recent tombstone tails as well as live histories. Result count and
 serialized output bytes SHALL be bounded, and replies SHALL indicate
 truncation. Matching SHALL use rendered terminal history and
-the same core matcher as the overlay. Output lines SHALL pass through the
+the same core matcher as the overlay. History stripping SHALL recover from
+interrupted or canceled CSI and control sequences, SHALL consume complete
+intermediate escape sequences even when ordinary controls or DEL are
+interleaved, and SHALL still recognize an alternate-screen switch that follows
+an interrupted CSI. Output lines SHALL pass through the
 existing log redactor. MCP exposure SHALL require `[mcp] terminal_search =
 true` and a client with `read` scope; it is disabled by default.
 
@@ -119,6 +123,15 @@ fields; JSON output SHALL remain valid terminal-safe JSON and preserve values.
 - **WHEN** a matching history line contains terminal control or Unicode format
   characters
 - **THEN** human-readable output escapes them before writing to the terminal
+
+#### Scenario: Rendered history recovers from interrupted and intermediate escapes
+
+- **WHEN** terminal output contains an interrupted or canceled CSI or control
+  string, or a complete intermediate escape sequence with interleaved controls
+  or DEL
+- **THEN** history strips the sequence and keeps the visible text after it
+- **AND** an alternate-screen switch that follows an interrupted CSI is still
+  recognized
 
 #### Scenario: Search output is bounded
 
