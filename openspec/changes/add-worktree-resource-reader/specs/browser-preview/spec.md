@@ -9,12 +9,18 @@ browser transport and SHALL NOT change the `preview.fetch` diagnostic
 contract.
 
 The path SHALL be resolved at open time beneath the held root descriptor with
-no symlink, magic link or mount crossing in any component. Non-canonical path
-variants (absolute, empty, `.` or `..` components, backslashes, control
-characters) SHALL be refused, not normalized. Hard-linked files, directories
-(no listing), FIFOs, sockets, devices, `.git` components and directories that
-are nested repository roots SHALL be refused. Each type SHALL be fixed by the
-resource set. PNG, JPEG, GIF, WebP, PDF, WOFF and WOFF2 SHALL also be checked
+no symlink or magic link in any component. On the `openat2` path, mount
+crossings SHALL be refused. If `openat2` is unavailable and the component walk
+is used, each opened component SHALL be checked against the root's device; this
+compatibility fallback cannot detect same-filesystem bind mounts and is not
+atomic against concurrent directory renames. Deployments requiring those
+stronger guarantees SHALL fail closed rather than use the fallback.
+Non-canonical path variants (absolute, empty, `.` or `..` components,
+backslashes, control characters) SHALL be refused, not normalized. Hard-linked
+files, directories (no listing), FIFOs, sockets, devices, `.git` components
+and directories that are nested repository roots SHALL be refused. Each type
+SHALL be fixed by the resource set. PNG, JPEG, GIF, WebP, PDF, WOFF and WOFF2
+SHALL also be checked
 against their leading magic bytes. CSS and opaque binary assets have no magic
 signature and SHALL be admitted only by an exact approved resource-set path.
 SVG and HTML are not servable types.
