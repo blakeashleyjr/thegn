@@ -357,8 +357,10 @@ impl RowClaim {
     }
 }
 
+/// A claim is live only while its lease deadline is strictly later than `now_ms`:
+/// at the deadline itself the store already lets another drain recover the row.
 pub(super) fn claim_is_lost_at(claim: &MergeClaim, lost: &AtomicBool, now_ms: i64) -> bool {
-    lost.load(Ordering::Acquire) || claim.lease_until_ms < now_ms
+    lost.load(Ordering::Acquire) || claim.lease_until_ms <= now_ms
 }
 
 impl Drop for RowClaim {
