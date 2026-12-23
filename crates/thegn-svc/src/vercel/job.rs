@@ -129,6 +129,21 @@ const RECONCILE_SLACK: Duration = Duration::from_secs(60);
 /// (live heartbeat or live owner process) vouches for it.
 const RECONCILE_CLOCK_MARGIN: Duration = Duration::from_secs(120);
 
+fn recovery_is_stale(record: &AttemptRecord, now_ms: i64) -> bool {
+    if record
+        .lease
+        .as_ref()
+        .is_some_and(|lease| lease.is_live(now_ms))
+    {
+        return false;
+    }
+    let allowance = Duration::from_secs(record.transfer_budget_secs)
+        + CLEANUP_BUDGET
+        + RECONCILE_SLACK
+        + RECONCILE_CLOCK_MARGIN;
+    now_ms >= record.deadline_ms.saturating_add(millis_i64(allowance))
+}
+
 /// Consecutive command-status errors tolerated while waiting for an exit.
 const WAIT_ERROR_LIMIT: u32 = 3;
 
@@ -379,6 +394,10 @@ pub struct AttemptRecord {
     pub spent_micros: Option<u64>,
     pub created_ms: i64,
     pub deadline_ms: i64,
+    /// Transfer budget pinned by the reserving runner. Older ledgers used the
+    /// default 900-second allowance and deserialize with that value.
+    #[serde(default = "legacy_transfer_budget_secs")]
+    pub transfer_budget_secs: u64,
     pub finished_ms: Option<i64>,
     pub exit: Option<i32>,
     pub signal: Option<i32>,
@@ -395,6 +414,10 @@ pub struct AttemptRecord {
     /// The running owner's lease; absent on rows written before leases existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<OwnerLease>,
+}
+
+fn legacy_transfer_budget_secs() -> u64 {
+    DEFAULT_TRANSFER_BUDGET.as_secs()
 }
 
 impl AttemptRecord {
@@ -483,6 +506,7 @@ pub struct ReserveRequest<'a> {
     pub source: &'a Digest,
     pub checkout_root: &'a str,
     pub deadline_ms: i64,
+    pub transfer_budget_secs: u64,
     pub spend_cap_micros: u64,
     pub spend_envelope_micros: u64,
 }
@@ -823,6 +847,7 @@ impl AttemptStore {
             spent_micros: None,
             created_ms: thegn_core::util::now_ms(),
             deadline_ms: request.deadline_ms,
+            transfer_budget_secs: request.transfer_budget_secs,
             finished_ms: None,
             exit: None,
             signal: None,
@@ -1160,6 +1185,7 @@ impl VercelSelectedRunner {
         let binding = self.binding.clone();
         let source = source.clone();
         let root = self.options.checkout_root.clone();
+        let transfer_budget_secs = self.options.transfer_budget.as_secs();
         let deadline_ms = thegn_core::util::now_ms().saturating_add(millis_i64(deadline));
         let spend_cap_micros = self.options.spend_cap_micros;
         let spend_envelope_micros = self.options.spend_envelope_micros;
@@ -1172,6 +1198,7 @@ impl VercelSelectedRunner {
                     source: &source,
                     checkout_root: &root,
                     deadline_ms,
+                    transfer_budget_secs,
                     spend_cap_micros,
                     spend_envelope_micros,
                 },
@@ -1968,28 +1995,10 @@ impl VercelSelectedRunner {
             .map_err(|error| anyhow!("ledger task failed: {error}"))?
     }
 
-    /// The age past which a non-terminal row can no longer belong to a live run:
-    /// its deadline plus the transfer budget, kill budget, slack and clock margin.
-    fn stale_after_ms(&self) -> i64 {
-        millis_i64(
-            self.options.transfer_budget
-                + CLEANUP_BUDGET
-                + RECONCILE_SLACK
-                + RECONCILE_CLOCK_MARGIN,
-        )
-    }
-
     /// False for a row whose owner lease is live, whatever its age; otherwise
     /// the age-only rule (rows without a lease keep it).
     fn is_stale(&self, record: &AttemptRecord, now_ms: i64) -> bool {
-        if record
-            .lease
-            .as_ref()
-            .is_some_and(|lease| lease.is_live(now_ms))
-        {
-            return false;
-        }
-        now_ms >= record.deadline_ms.saturating_add(self.stale_after_ms())
+        recovery_is_stale(record, now_ms)
     }
 
     /// Refresh the owner's heartbeat by compare-and-swap against the row this
@@ -2435,6 +2444,7 @@ mod tests {
             spent_micros: None,
             created_ms: 0,
             deadline_ms: 0,
+            transfer_budget_secs: DEFAULT_TRANSFER_BUDGET.as_secs(),
             finished_ms: None,
             exit: None,
             signal: None,
@@ -2457,5 +2467,88 @@ mod tests {
         );
         record.state = AttemptState::Dispatching;
         assert_eq!(record.resume(), Resume::UnknownDispatch);
+    }
+
+    #[test]
+    fn pre_budget_vercel_rows_keep_the_legacy_transfer_allowance() {
+        let record = AttemptRecord {
+            provider: PROVIDER.to_owned(),
+            project: "p".to_owned(),
+            team_id: "team_a".to_owned(),
+            project_id: "prj_a".to_owned(),
+            attempt: 1,
+            key: "1-aaaa".to_owned(),
+            recipe: Recipe::CargoBuild,
+            source: Digest::of(b"x"),
+            sandbox: "tg-job-0".to_owned(),
+            checkout: "/c".to_owned(),
+            state: AttemptState::Running,
+            session: None,
+            command: None,
+            reserved_micros: 0,
+            spent_micros: None,
+            created_ms: 0,
+            deadline_ms: 0,
+            transfer_budget_secs: 900,
+            finished_ms: None,
+            exit: None,
+            signal: None,
+            cleanup: Cleanup::NotNeeded,
+            materialized: None,
+            outputs: BTreeMap::new(),
+            outputs_fenced: false,
+            sandbox_deleted: false,
+            error: None,
+            lease: None,
+        };
+        let mut value = serde_json::to_value(record).expect("encode ledger row");
+        value.as_object_mut().unwrap().remove("transferBudgetSecs");
+        let decoded: AttemptRecord = serde_json::from_value(value).expect("decode old ledger row");
+        assert_eq!(decoded.transfer_budget_secs, 900);
+    }
+
+    #[test]
+    fn recovery_uses_the_attempt_budget_even_when_current_budget_is_shorter() {
+        let record = AttemptRecord {
+            provider: PROVIDER.to_owned(),
+            project: "p".to_owned(),
+            team_id: "team_a".to_owned(),
+            project_id: "prj_a".to_owned(),
+            attempt: 1,
+            key: "1-aaaa".to_owned(),
+            recipe: Recipe::CargoBuild,
+            source: Digest::of(b"x"),
+            sandbox: "tg-job-0".to_owned(),
+            checkout: "/c".to_owned(),
+            state: AttemptState::Running,
+            session: None,
+            command: None,
+            reserved_micros: 0,
+            spent_micros: None,
+            created_ms: 0,
+            deadline_ms: 10_000,
+            transfer_budget_secs: 900,
+            finished_ms: None,
+            exit: None,
+            signal: None,
+            cleanup: Cleanup::NotNeeded,
+            materialized: None,
+            outputs: BTreeMap::new(),
+            outputs_fenced: false,
+            sandbox_deleted: false,
+            error: None,
+            lease: None,
+        };
+        let current_budget_threshold = record.deadline_ms.saturating_add(millis_i64(
+            Duration::from_secs(30) + CLEANUP_BUDGET + RECONCILE_SLACK + RECONCILE_CLOCK_MARGIN,
+        ));
+        assert!(!recovery_is_stale(&record, current_budget_threshold + 1));
+        let persisted_threshold = record.deadline_ms.saturating_add(millis_i64(
+            Duration::from_secs(record.transfer_budget_secs)
+                + CLEANUP_BUDGET
+                + RECONCILE_SLACK
+                + RECONCILE_CLOCK_MARGIN,
+        ));
+        assert!(recovery_is_stale(&record, persisted_threshold + 1));
     }
 }

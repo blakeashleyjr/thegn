@@ -70,10 +70,20 @@ impl JobsConfig {
     /// job runner uses: a nonzero per-env value wins, else the `[jobs]` value.
     pub fn attempt_budgets_secs(&self, pc: &EnvProviderConfig) -> (u64, u64) {
         let pick = |own: u64, inherited: u64| if own == 0 { inherited } else { own };
-        (
-            pick(pc.job_attempt_deadline_secs, self.attempt_deadline_secs),
-            pick(pc.job_transfer_budget_secs, self.transfer_budget_secs),
-        )
+        let transfer = pick(pc.job_transfer_budget_secs, self.transfer_budget_secs);
+        let deadline = pick(pc.job_attempt_deadline_secs, self.attempt_deadline_secs);
+        let ceiling = match pc.max_lifetime_secs {
+            0 => VERCEL_SESSION_CEILING_SECS,
+            lifetime => lifetime.min(VERCEL_SESSION_CEILING_SECS),
+        };
+        let deadline = if EnvProviderKind::of(&pc.provider) == EnvProviderKind::Vercel
+            && pc.job_attempt_deadline_secs == 0
+        {
+            deadline.min(ceiling.saturating_sub(transfer.saturating_add(VERCEL_SANDBOX_SLACK_SECS)))
+        } else {
+            deadline
+        };
+        (deadline, transfer)
     }
 
     /// Semantic checks: a selected runner must be a configured Sprites, Vercel,
@@ -135,6 +145,8 @@ impl JobsConfig {
     /// runner still refuses such a job at submit.
     fn is_job_env(&self, name: &str, env: &EnvConfig, cfg: &Config) -> bool {
         self.runner.trim() == name
+            || self.attempt_deadline_secs != DEFAULT_ATTEMPT_DEADLINE_SECS
+            || self.transfer_budget_secs != DEFAULT_TRANSFER_BUDGET_SECS
             || env.provider.job_attempt_deadline_secs != 0
             || env.provider.job_transfer_budget_secs != 0
             || cfg
@@ -597,5 +609,29 @@ mod tests {
         // The same budgets are fine on a Sprite, which has no session ceiling.
         cfg.env.get_mut("vx").unwrap().provider.provider = "sprites".into();
         assert!(cfg.jobs.validate("jobs", &cfg).is_empty());
+    }
+
+    #[test]
+    fn inherited_deadline_is_clamped_to_a_shorter_vercel_lifetime() {
+        let mut cfg = Config::default();
+        cfg.env.insert("vx".into(), env("vercel"));
+        cfg.env.get_mut("vx").unwrap().provider.max_lifetime_secs = 2700;
+        let pc = &cfg.env["vx"].provider;
+        assert_eq!(cfg.jobs.attempt_budgets_secs(pc), (1500, 900));
+        assert!(cfg.jobs.validate("jobs", &cfg).is_empty());
+
+        cfg.env.get_mut("vx").unwrap().provider.job_attempt_deadline_secs = 1200;
+        assert_eq!(cfg.jobs.attempt_budgets_secs(&cfg.env["vx"].provider), (1200, 900));
+        assert!(cfg.jobs.validate("jobs", &cfg).is_empty());
+    }
+
+    #[test]
+    fn impossible_global_budget_is_checked_for_runner_flag_selectable_vercel_envs() {
+        let mut cfg = Config::default();
+        cfg.env.insert("vx".into(), env("vercel"));
+        cfg.jobs.transfer_budget_secs = 18_000;
+        let errs = cfg.jobs.validate("jobs", &cfg);
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].contains("transfer budget 18000s"), "{errs:?}");
     }
 }
