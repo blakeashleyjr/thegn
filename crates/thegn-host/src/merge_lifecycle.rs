@@ -419,7 +419,7 @@ pub(crate) fn apply_landed(
     if let Some(text) = hold_notice(&notes) {
         tracing::info!(
             target: "thegn::git_audit",
-            worktree = %worktree,
+            worktree = ?worktree,
             commit = %commit,
             class = "hold",
             "landed cleanup hold recorded"
@@ -618,7 +618,8 @@ fn apply_inner(
     };
     if let Err(error) = result {
         notes.push(LifecycleNote::Warn(format!(
-            "merge lifecycle bookkeeping unavailable: {error}"
+            "merge lifecycle bookkeeping unavailable: {}",
+            crate::merge_sweep::safe_display(&error.to_string())
         )));
     }
     notes
@@ -821,7 +822,7 @@ fn audit_cleanup_outcome(worktree: &str, landed: Option<&str>, outcome: &Cleanup
     };
     tracing::info!(
         target: "thegn::git_audit",
-        worktree = %worktree,
+        worktree = ?worktree,
         commit = %landed.unwrap_or(""),
         class,
         "landed cleanup attempt"
@@ -987,7 +988,7 @@ fn retire_row_of_gone_checkout(
     };
     tracing::info!(
         target: "thegn::git_audit",
-        worktree = %worktree,
+        worktree = ?worktree,
         commit = %landed.unwrap_or(""),
         class = "already_gone",
         queue_removed,
@@ -2777,6 +2778,39 @@ mod tests {
             },
         ));
         assert!(session.worktrees.is_empty());
+    }
+
+    /// Bookkeeping errors can quote a workspace path (a tombstone refusal names
+    /// it), and lifecycle notes reach toasts, drain warnings and the inbox. Like
+    /// every other note, that text must be display-safe.
+    #[test]
+    fn bookkeeping_error_note_strips_terminal_controls() {
+        let db = Db::open_memory().unwrap();
+        let root = Path::new("/nonexistent/thegn-hunt/repo-\u{1b}]52;c;SGVsbG8=\u{7}");
+        let root_s = root.to_string_lossy().into_owned();
+        db.tombstone_workspace(&root_s).unwrap();
+
+        let notes = apply_reported(
+            &cfg(OnLanded::Move),
+            &db,
+            root,
+            "/nonexistent/thegn-hunt/feat",
+            "feat",
+            LifecycleEvent::Enqueued,
+        );
+
+        let warn = notes
+            .iter()
+            .find_map(|note| match note {
+                LifecycleNote::Warn(text) => Some(text),
+                LifecycleNote::Info(_) => None,
+            })
+            .expect("tombstoned workspace refuses folder bookkeeping");
+        assert!(warn.contains("bookkeeping unavailable"), "{warn}");
+        assert!(
+            !warn.chars().any(char::is_control),
+            "terminal control survived in lifecycle note: {warn:?}"
+        );
     }
 
     #[test]

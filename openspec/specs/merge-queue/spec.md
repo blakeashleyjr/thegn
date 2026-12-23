@@ -682,7 +682,12 @@ the ungrouped repo root, but MUST only clear membership of a folder the
 lifecycle itself manages — a folder the user filed the worktree into by hand
 is never touched. Folder bookkeeping MUST be best-effort (a DB failure never
 fails a merge), MUST never file or remove the home/main checkout, and MUST
-honor the per-repo `[workspace.<slug>.merge_queue]` overlay. With
+honor the per-repo `[workspace.<slug>.merge_queue]` overlay. Diagnostics for
+failed bookkeeping (terminal warnings, the `thegn land` degraded line) MUST
+neutralize control characters and bound the rendered error, because the error
+can embed an untrusted repo or worktree path; cleanup audit events MUST record
+worktree paths escaped (debug-quoted) so the identity is kept but terminal
+instructions are not. With
 `organize_folders = false` the whole lifecycle SHALL be inert.
 
 #### Scenario: Enqueue files into the queued folder

@@ -433,7 +433,12 @@ pub fn run(
             branch,
         )
         .err()
-        .map(|error| format!("sidebar lifecycle bookkeeping unavailable: {error}"))
+        .map(|error| {
+            format!(
+                "sidebar lifecycle bookkeeping unavailable: {}",
+                crate::merge_sweep::safe_display(&error.to_string())
+            )
+        })
     };
     let record_landed = |commit: &str| {
         record_manual_landed_row(
