@@ -15,7 +15,8 @@
 //!   [`crate::daemon::tui_seed`] (its own database connection, opened off the
 //!   loop);
 //! - `--connect <origin>` or `THEGN_CONNECT` — a remote daemon with the scoped
-//!   token from `THEGN_CONNECT_TOKEN` or `THEGN_CONNECT_TOKEN_FILE`;
+//!   token from `THEGN_CONNECT_TOKEN` or `THEGN_CONNECT_TOKEN_FILE`; a
+//!   command-line verb honours `THEGN_CONNECT` too, through the same resolver;
 //! - `--connect peer:NAME` — the saved direct Iroh peer `NAME`;
 //! - `THEGN_CONTROL_ADDR` + `THEGN_CONTROL_TOKEN` — the legacy TCP alias.
 //!
@@ -26,8 +27,11 @@
 use std::sync::Arc;
 
 use thegn_core::config::Config;
+use thegn_core::secretref::{BareAs, SecretRef};
 use thegn_svc::control::client::{ControlAddr, ControlClient};
 use thegn_ui_core::Waker;
+
+use crate::secret::SecretResolveFailure;
 
 use super::{
     Caller, ConnectInputs, ControlHandle, HandleError, HandleResult, NoWake, SelectError,
@@ -75,24 +79,55 @@ pub(crate) fn ambient_connect_inputs(connect_flag: Option<&str>) -> ConnectInput
 pub(crate) fn resolve_ambient_connect(
     connect_flag: Option<&str>,
 ) -> Result<Option<ControlAddr>, SelectError> {
-    resolve_connect(
+    let mut token_error = None;
+    let resolved = resolve_connect(
         &ambient_connect_inputs(connect_flag),
-        read_connect_token,
+        || {
+            read_connect_token(
+                std::env::var("THEGN_CONNECT_TOKEN").ok(),
+                std::env::var_os("THEGN_CONNECT_TOKEN_FILE"),
+            )
+            .unwrap_or_else(|error| {
+                token_error = Some(error);
+                None
+            })
+        },
         resolve_peer,
-    )
+    );
+    // An unreadable token file reaches `resolve_connect` as "no token"; report
+    // the file, not a request to set the variable the user already set.
+    match (resolved, token_error) {
+        (Err(SelectError::MissingToken), Some(error)) => Err(error),
+        (resolved, _) => resolved,
+    }
 }
 
-/// The token for an origin: `THEGN_CONNECT_TOKEN`, else the file
-/// `THEGN_CONNECT_TOKEN_FILE` names. Blocking.
-fn read_connect_token() -> Option<String> {
-    if let Ok(token) = std::env::var("THEGN_CONNECT_TOKEN") {
-        return Some(token);
+/// The token for an origin: a non-blank `THEGN_CONNECT_TOKEN`, else the file
+/// `THEGN_CONNECT_TOKEN_FILE` names. A file that is set but unreadable is an
+/// error naming its path. Blocking (reads the file).
+fn read_connect_token(
+    env_token: Option<String>,
+    token_file: Option<std::ffi::OsString>,
+) -> Result<Option<String>, SelectError> {
+    if let Some(token) = env_token.filter(|token| !token.trim().is_empty()) {
+        return Ok(Some(token));
     }
-    let path = std::env::var_os("THEGN_CONNECT_TOKEN_FILE")?;
-    crate::secret::resolve(&format!(
-        "file:{}",
-        std::path::PathBuf::from(path).display()
-    ))
+    let Some(path) = token_file.filter(|path| !path.is_empty()) else {
+        return Ok(None);
+    };
+    let path = std::path::PathBuf::from(path).display().to_string();
+    let reference = SecretRef::parse(&format!("file:{path}"), BareAs::Literal);
+    match crate::secret::resolve_ref_for_outcome(&reference, "connect") {
+        Ok(Some(token)) => Ok(Some(token)),
+        Ok(None) | Err(SecretResolveFailure::Missing) => Err(SelectError::TokenFile {
+            path,
+            reason: "the file does not exist or is empty".to_owned(),
+        }),
+        Err(failure) => Err(SelectError::TokenFile {
+            path,
+            reason: failure.to_string(),
+        }),
+    }
 }
 
 /// `peer:NAME` → the saved direct profile's Iroh address. Blocking.
@@ -182,32 +217,58 @@ fn tui_inputs(cfg: &Config, remote: Option<ControlAddr>) -> SelectInputs {
     }
 }
 
-/// The handle a command-line verb uses: the service that is already running, or
-/// an error that names the fix. Never hosts a service and never starts a daemon.
+/// The handle a command-line verb uses: the remote service `THEGN_CONNECT` names
+/// (with its token), else the service that is already running, else an error
+/// that names the fix. Never hosts a service and never starts a daemon.
 ///
-/// The service is the socket `THEGN_CONTROL_SOCKET` names (a pane's own service,
-/// whether the daemon's or the terminal UI's host) when it answers, else the
-/// local daemon found the way every CLI verb finds it (registry discovery, then
-/// the configured socket, scope-checked).
+/// A remote wins over the local socket, as it does for the terminal UI. Without
+/// one, the service is the socket `THEGN_CONTROL_SOCKET` names (a pane's own
+/// service, whether the daemon's or the terminal UI's host) when it answers,
+/// else the local daemon found the way every CLI verb finds it (registry
+/// discovery, then the configured socket, scope-checked).
 pub(crate) async fn open_for_cli(cfg: &Config) -> HandleResult<ControlHandle> {
+    let remote = tokio::task::spawn_blocking(|| resolve_ambient_connect(None))
+        .await
+        .map_err(|error| HandleError::Transport(error.into()))?
+        .map_err(|error| HandleError::Transport(error.into()))?;
     open_for_cli_with(
         cfg,
         control_socket_addr(std::env::var_os("THEGN_CONTROL_SOCKET")),
+        remote,
     )
     .await
 }
 
-/// [`open_for_cli`] with the environment's control socket passed in, so a test
-/// does not depend on the shell it runs in.
+/// [`open_for_cli`] pinned to the local service, ignoring `THEGN_CONNECT`: for
+/// verbs that must act on this machine's own daemon (pairing approvals).
+pub(crate) async fn open_for_cli_local(cfg: &Config) -> HandleResult<ControlHandle> {
+    open_for_cli_with(
+        cfg,
+        control_socket_addr(std::env::var_os("THEGN_CONTROL_SOCKET")),
+        None,
+    )
+    .await
+}
+
+/// [`open_for_cli`] with the environment's control socket and the resolved
+/// remote selection passed in, so a test does not depend on the shell it runs
+/// in.
 pub(crate) async fn open_for_cli_with(
     cfg: &Config,
     env_socket: Option<ControlAddr>,
+    remote: Option<ControlAddr>,
 ) -> HandleResult<ControlHandle> {
-    let live = live_service(cfg, env_socket).await;
+    // A remote wins over everything, so probing local services is wasted.
+    let live = if remote.is_some() {
+        None
+    } else {
+        live_service(cfg, env_socket).await
+    };
     let inputs = SelectInputs {
         caller: Caller::Cli,
         daemon_enabled: cfg.daemon.enabled,
         live_service: live.as_ref().map(|client| client.addr().clone()),
+        remote,
         ..SelectInputs::default()
     };
     match select_transport(&inputs).map_err(|error| HandleError::Transport(error.into()))? {
@@ -297,12 +358,57 @@ mod tests {
         for enabled in [false, true] {
             let mut cfg = Config::default();
             cfg.daemon.enabled = enabled;
-            let Err(error) = open_for_cli_with(&cfg, None).await else {
+            let Err(error) = open_for_cli_with(&cfg, None, None).await else {
                 panic!("nothing is running, so there is nothing to open (enabled={enabled})");
             };
             let message = error.to_string();
             assert!(message.contains("thegn serve"), "{message}");
         }
+    }
+
+    /// A remote selection beats every local service for a CLI verb. Building the
+    /// client does not dial, so no server is needed.
+    #[tokio::test]
+    async fn a_command_line_open_with_an_origin_and_token_in_the_environment_goes_remote() {
+        let _state = IsolatedState::with_env(&[
+            ("THEGN_CONNECT", "http://127.0.0.1:5380"),
+            ("THEGN_CONNECT_TOKEN", "tok"),
+        ]);
+        let remote = resolve_ambient_connect(None).unwrap();
+        assert!(remote.is_some());
+        let handle = open_for_cli_with(&Config::default(), None, remote)
+            .await
+            .unwrap();
+        assert_eq!(handle.transport_kind(), super::super::TransportKind::Remote);
+    }
+
+    #[test]
+    fn a_blank_token_variable_does_not_shadow_the_token_file() {
+        let temp = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
+        let file = temp.path().join("connect.tok");
+        std::fs::write(&file, "tok-from-file\n").unwrap();
+        thegn_core::fsperm::restrict_to_owner(&file).unwrap();
+        let token = read_connect_token(Some("  ".into()), Some(file.into())).unwrap();
+        assert_eq!(token.as_deref().map(str::trim), Some("tok-from-file"));
+    }
+
+    #[test]
+    fn an_unreadable_token_file_is_its_own_error_naming_the_path() {
+        let temp = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
+        for path in [temp.path().to_path_buf(), temp.path().join("missing")] {
+            let named = path.display().to_string();
+            let error = read_connect_token(None, Some(path.into())).unwrap_err();
+            assert!(matches!(error, SelectError::TokenFile { .. }), "{error}");
+            assert!(error.to_string().contains(&named), "{error}");
+        }
+    }
+
+    #[test]
+    fn no_token_file_means_no_token() {
+        assert_eq!(read_connect_token(None, None), Ok(None));
+        assert_eq!(read_connect_token(None, Some("".into())), Ok(None));
     }
 
     /// A control socket that does not answer is not a service: the environment's
@@ -311,7 +417,7 @@ mod tests {
     async fn a_dead_control_socket_in_the_environment_is_not_a_service() {
         let state = IsolatedState::new();
         let dead = ControlAddr::Unix(state.root().join("gone").join("tui-1-0.sock"));
-        let error = open_for_cli_with(&Config::default(), Some(dead))
+        let error = open_for_cli_with(&Config::default(), Some(dead), None)
             .await
             .err()
             .expect("a dead socket is not a service");
