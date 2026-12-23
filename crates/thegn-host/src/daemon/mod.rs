@@ -1775,6 +1775,15 @@ async fn run(
         let mut log = cfg.log.clone();
         log.file = cfg.log.file || std::env::var_os("THEGN_LOG").is_some();
         let role = if serve.is_some() {
+            // Serve logs WARN+ unless `[log] level`, `THEGN_LOG_LEVEL` or
+            // `THEGN_LOG` says otherwise; plain daemon keeps `cfg.log` as is.
+            log = thegn_core::log_trace::serve_log_config(
+                &log,
+                thegn_core::config::LogConfig::level_configured(
+                    crate::config_source::path(),
+                    &crate::config_source::overrides(),
+                ),
+            );
             thegn_core::log_trace::Role::Serve
         } else {
             thegn_core::log_trace::Role::Daemon

@@ -298,6 +298,20 @@ where
     })
 }
 
+/// The `[log]` settings `thegn serve` installs with. Serve's stderr feeds a log
+/// collector, so an unconfigured level defaults to WARN instead of the usual
+/// INFO. `level_configured` says `[log] level` was set by the config file, the
+/// profile overlay or a `--set` override; `THEGN_LOG` and `THEGN_LOG_LEVEL` are
+/// read here. Any of them keeps `cfg.level` untouched, so an explicit `info`
+/// still means INFO.
+pub fn serve_log_config(cfg: &LogConfig, level_configured: bool) -> LogConfig {
+    let mut cfg = cfg.clone();
+    if !level_configured && !level_requested() {
+        cfg.level = LogLevel::Warn;
+    }
+    cfg
+}
+
 /// Install the global subscriber. Called unconditionally at process start: the
 /// minimal WARN+ in-memory ring layer is ALWAYS installed (it does zero I/O
 /// until a crash report or bundle reads it); a file/stderr sink is added only
@@ -2160,6 +2174,10 @@ mod tests {
             command.env("THEGN_LOG", "debug");
         } else if case == "host-filter-override" {
             command.env("THEGN_LOG", "warn,log=warn");
+        } else if case == "serve-env-filter" {
+            command.env("THEGN_LOG", "info");
+        } else if case == "serve-env-level" {
+            command.env("THEGN_LOG_LEVEL", "info");
         }
         command.output().unwrap()
     }
@@ -2177,6 +2195,9 @@ mod tests {
             "daemon-default",
             "serve-default",
             "serve-level",
+            "serve-info",
+            "serve-env-filter",
+            "serve-env-level",
             "serve-json-file",
             "serve-bad-file",
             "bad-file",
@@ -2218,7 +2239,11 @@ mod tests {
                 assert!(stderr.contains("WARN"), "{stderr}");
                 assert_eq!(stderr.matches("serve msg warning").count(), 1, "{stderr}");
                 assert!(!stderr.contains("serve debug"), "{stderr}");
+                assert!(!stderr.contains("serve info"), "{stderr}");
                 assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+            } else if matches!(case, "serve-info" | "serve-env-filter" | "serve-env-level") {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(stderr.contains("serve info"), "case={case} {stderr}");
             } else if case == "serve-level" {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 assert!(stderr.contains("serve error"), "{stderr}");
@@ -2425,9 +2450,10 @@ mod tests {
                 tracing::warn!(target: "thegn::install-test", "daemon stays silent");
             }
             "serve-default" => {
-                install(Role::Serve, &LogConfig::default());
+                install(Role::Serve, &serve_log_config(&LogConfig::default(), false));
                 assert!(ready());
                 tracing::debug!(target: "thegn::install-test", "serve debug");
+                tracing::info!(target: "thegn::install-test", "serve info");
                 tracing::warn!(target: "thegn::install-test", "serve warning");
                 crate::msg::warn("serve msg warning");
             }
@@ -2436,9 +2462,20 @@ mod tests {
                     level: LogLevel::Error,
                     ..LogConfig::default()
                 };
-                install(Role::Serve, &cfg);
+                install(Role::Serve, &serve_log_config(&cfg, true));
                 tracing::warn!(target: "thegn::install-test", "serve warning");
                 tracing::error!(target: "thegn::install-test", "serve error");
+            }
+            "serve-info" | "serve-env-filter" | "serve-env-level" => {
+                // Explicit `[log] level = "info"` (`serve-info`) or the
+                // environment (`THEGN_LOG`, `THEGN_LOG_LEVEL`) beat the WARN default.
+                let configured = case == "serve-info";
+                install(
+                    Role::Serve,
+                    &serve_log_config(&LogConfig::default(), configured),
+                );
+                assert!(ready());
+                tracing::info!(target: "thegn::install-test", "serve info");
             }
             "serve-json-file" => {
                 let cfg = LogConfig {

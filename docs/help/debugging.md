@@ -199,7 +199,8 @@ rotating file sink under the state log directory (`thegn.log` and
 `thegn-daemon.log`). A CLI command can also show its filtered tracing output
 on stderr. `thegn serve` also writes its filtered tracing output to stderr
 when stderr is not a terminal, for example under a container log collector such
-as `fly logs`; `[log] format = "json"` makes those lines JSON. This tracing
+as `fly logs`, at WARN unless `[log] level`, `THEGN_LOG_LEVEL` or `THEGN_LOG`
+sets a level; `[log] format = "json"` makes those lines JSON. This tracing
 stream is separate from raw file-descriptor-2
 capture: while the compositor owns the alternate screen, stray writes to
 stderr are redirected to `thegn-stderr.log`, with the configured size cap.

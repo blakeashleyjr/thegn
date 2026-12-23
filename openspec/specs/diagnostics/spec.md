@@ -395,16 +395,30 @@ JSON identification reports SHALL expose the stale state.
 ### Requirement: Serve mirrors its log to a non-terminal stderr
 
 `thegn serve` SHALL write its filtered tracing output to stderr when stderr is
-not a terminal, whether or not a file sink is configured. The `THEGN_LOG` filter
-SHALL win over `[log] level`, and `[log] format = "json"` SHALL make those lines
-JSON. Standard output SHALL carry only the serve banner. A plain `thegn daemon`
-SHALL NOT write tracing output to stderr.
+not a terminal, whether or not a file sink is configured. When no level is
+configured, serve SHALL log at WARN. A level set by `[log] level` (including an
+explicit `info`), by `--set log.level`, by `THEGN_LOG_LEVEL` or by a `THEGN_LOG`
+filter SHALL win over that default, and `THEGN_LOG` SHALL win over `[log] level`.
+`[log] format = "json"` SHALL make those lines JSON. Standard output SHALL carry
+only the serve banner. A plain `thegn daemon` SHALL NOT write tracing output to
+stderr and keeps its `[log] level` default of INFO.
 
 #### Scenario: Serve warns under a log collector
 
 - **WHEN** `thegn serve` runs with default log settings and piped stderr, and
   startup logs a warning
 - **THEN** the warning SHALL appear on stderr and SHALL NOT appear on stdout
+
+#### Scenario: Serve with an unconfigured level
+
+- **WHEN** `thegn serve` runs with piped stderr and no `[log] level`,
+  `THEGN_LOG_LEVEL` or `THEGN_LOG`, and logs an INFO event
+- **THEN** the INFO event SHALL NOT appear on stderr
+
+#### Scenario: Serve with an explicit info level
+
+- **WHEN** `thegn serve` runs with `[log] level = "info"` or `THEGN_LOG_LEVEL=info`
+- **THEN** INFO events SHALL appear on stderr
 
 #### Scenario: Serve runs in a terminal
 

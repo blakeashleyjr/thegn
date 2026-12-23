@@ -612,6 +612,13 @@ fn cli_serve_mirrors_warnings_to_non_tty_stderr() {
     const WARNING: &str = "legacy runtime daemon endpoint is not a socket";
     let fixture = Fixture::new();
     fixture.configure_bundle(&fixture.assets);
+    // Initialize the private state DB before serve starts: its startup opens the
+    // DB from several places at once, and a competing opener can see the empty
+    // file mid-migration and refuse, which would keep the forced WARN from firing.
+    drop(
+        thegn_core::db::Db::open_at(&fixture.path.join("state/thegn/thegn.db"))
+            .expect("initialize the isolated state db"),
+    );
     // A regular file at the legacy runtime endpoint makes every daemon start
     // log one deterministic WARN, after logging is installed.
     let legacy_dir = fixture.runtime.path().join("thegn");
