@@ -187,7 +187,7 @@ reaped, and when the exit was observed — and SHALL derive from it a liveness
 that separates a row whose worker is still running from a row whose worker has
 finished but which no supervisor has closed. Absence of an exit stamp MUST mean
 _unknown_, never _exited_: a row from before the column existed, or one whose
-daemon died before it could stamp, MUST NOT be reported as finished. A row
+hosting daemon is not recorded, MUST NOT be reported as finished. A row
 whose worker has exited MUST still count as occupying its stage slot until a
 supervisor closes it — exiting is not the same as being reconciled.
 
@@ -201,10 +201,31 @@ supervisor closes it — exiting is not the same as being reconciled.
 
 #### Scenario: A row with no exit stamp is treated as live
 
-- **WHEN** a roster row predates the exit columns, or its daemon went away
-  before stamping
+- **WHEN** a roster row predates the exit columns, or no daemon epoch is
+  recorded on its run
 - **THEN** the row reports as live, so nothing closes work that may still be
   running
+
+#### Scenario: A daemon restart stamps the runs the old daemon hosted
+
+- **GIVEN** a daemon records its per-boot epoch on every run it binds or
+  relaunches, including the initial publication of a `session open --track`
+  reservation
+- **WHEN** a later daemon starts, or runs a reap pass, and an active run
+  without an exit stamp carries an epoch that is neither its own nor that of
+  another registered running daemon, and the run's session is not live
+- **THEN** it stamps the exit time without an exit code, fenced on the
+  observed run, status and epoch, before the stage executor's start-up
+  reconcile
+- **AND** a slot-holding row is noted `daemon restarted; worker lost`, a parked
+  row keeps its note, and the row's status is left to the reap classification
+
+#### Scenario: A live session is never treated as lost
+
+- **WHEN** the run's session is live, its epoch belongs to a registered daemon
+  whose process is still alive, or it is hosted by a UI process that registers
+  no daemon
+- **THEN** the run is not stamped
 
 #### Scenario: An unobservable handoff stays active for retry
 
