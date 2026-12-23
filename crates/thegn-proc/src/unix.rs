@@ -92,11 +92,7 @@ impl TreeOwnerInner {
         owner_group_empty(&self.guard, liveness)
     }
 
-    fn wait_group_empty(
-        &mut self,
-        deadline: Instant,
-        liveness: &mut LivenessScan,
-    ) -> Option<bool> {
+    fn wait_group_empty(&mut self, deadline: Instant, liveness: &mut LivenessScan) -> Option<bool> {
         let mut backoff = POLL_INTERVAL;
         loop {
             match self.group_empty(liveness) {
@@ -130,8 +126,7 @@ impl TreeOwnerInner {
                 TreeStopState::Terminated
             } else {
                 owner_signal_group(&self.guard, Signal::SIGKILL);
-                if self.wait_group_empty(owner_deadline(kill_settle), &mut liveness) == Some(true)
-                {
+                if self.wait_group_empty(owner_deadline(kill_settle), &mut liveness) == Some(true) {
                     TreeStopState::Terminated
                 } else {
                     TreeStopState::Unverified
@@ -341,7 +336,9 @@ impl Accumulator {
                             // buffer instead of growing to the full chunk size
                             // and shifting the old bytes out again.
                             self.capture.bytes.clear();
-                            self.capture.bytes.extend_from_slice(&bytes[bytes.len() - cap..]);
+                            self.capture
+                                .bytes
+                                .extend_from_slice(&bytes[bytes.len() - cap..]);
                         } else {
                             self.capture.bytes.extend_from_slice(bytes);
                             // Let the buffer grow to 2x cap before trimming so a
@@ -513,6 +510,8 @@ thread_local! {
     static WAITPID_INTERRUPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Fault injection: make the next detached reaper thread spawn fail.
     static FAIL_REAPER_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Observation: the span of every `nap` that had no pipe left to poll.
+    static BLIND_NAPS: std::cell::RefCell<Vec<Duration>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[derive(Default)]
@@ -635,8 +634,9 @@ fn owner_group_empty(guard: &Guard, liveness: &mut LivenessScan) -> Option<bool>
     match leader_exited(guard.pid) {
         Ok(false) => Some(false),
         Err(_) => None,
-        Ok(true) => cached_owner_group_scan(Path::new("/proc"), guard.pid, liveness)
-            .map(|live| !live),
+        Ok(true) => {
+            cached_owner_group_scan(Path::new("/proc"), guard.pid, liveness).map(|live| !live)
+        }
     }
 }
 
@@ -1105,6 +1105,17 @@ fn drain(
     Ok(result)
 }
 
+/// Output progress for backoff resets: bytes read so far and which pipes are
+/// still open. A pipe reaching EOF counts as progress, since a leader usually
+/// exits right after closing its output.
+fn progress(pipes: &Pipes<'_>, out: &Accumulator, err: &Accumulator) -> (u64, bool, bool) {
+    (
+        out.capture.total.saturating_add(err.capture.total),
+        pipes.out_open,
+        pipes.err_open,
+    )
+}
+
 fn nap(pipes: &mut Pipes<'_>, backoff: Duration) -> io::Result<()> {
     if pipes.out_open || pipes.err_open || pipes.feed.pending() {
         match poll_pipes(pipes, backoff) {
@@ -1129,6 +1140,8 @@ fn nap(pipes: &mut Pipes<'_>, backoff: Duration) -> io::Result<()> {
             }
         }
     } else {
+        #[cfg(test)]
+        BLIND_NAPS.with(|naps| naps.borrow_mut().push(backoff));
         std::thread::sleep(backoff);
     }
     Ok(())
@@ -1164,11 +1177,11 @@ fn wait_empty(
                 output_limit,
             });
         }
-        let before = out.capture.total.saturating_add(err.capture.total);
+        let before = progress(pipes, out, err);
         if let Some(which) = drain(pipes, out, err)? {
             output_limit.get_or_insert(which);
         }
-        if out.capture.total.saturating_add(err.capture.total) > before {
+        if progress(pipes, out, err) != before {
             *backoff = POLL_INTERVAL;
         }
         let remaining = deadline.remaining();
@@ -1518,7 +1531,7 @@ fn run_inner(
                     if cancel.load(Ordering::Acquire) {
                         break End::Cancelled;
                     }
-                    let before = out.capture.total.saturating_add(err.capture.total);
+                    let before = progress(&pipes, &out, &err);
                     match drain(&mut pipes, &mut out, &mut err) {
                         Ok(Some(which)) => break End::OutputLimit(which),
                         Ok(None) => {}
@@ -1527,7 +1540,7 @@ fn run_inner(
                     if !own_group_live(&mut guard, &mut child, &mut liveness) {
                         break End::LeaderExited;
                     }
-                    if out.capture.total.saturating_add(err.capture.total) > before {
+                    if progress(&pipes, &out, &err) != before {
                         backoff = POLL_INTERVAL;
                     }
                     if quiesce.expired() {
@@ -1545,13 +1558,19 @@ fn run_inner(
         if deadline.expired() {
             break End::TimedOut;
         }
-        let before = out.capture.total.saturating_add(err.capture.total);
+        let before = progress(&pipes, &out, &err);
         if let Some(which) = drain(&mut pipes, &mut out, &mut err).unwrap_or_default() {
             break End::OutputLimit(which);
         }
-        if out.capture.total.saturating_add(err.capture.total) > before {
+        let after = progress(&pipes, &out, &err);
+        if after.0 > before.0 {
             backoff = POLL_INTERVAL;
             last_output = Instant::now();
+        } else if after != before {
+            // EOF only: re-check the leader soon rather than sleep out a long
+            // backoff with no pipe left to wake the nap. EOF is not output, so
+            // the idle clock keeps running.
+            backoff = POLL_INTERVAL;
         }
         // Checked after the drain, so output that arrived during the last nap
         // resets the clock before it can expire.
@@ -1907,7 +1926,10 @@ mod tests {
             consume: false,
         };
         let mut consume = |_which: Which, _bytes: &[u8]| {};
-        assert_eq!(out.read(read.as_raw_fd(), &mut consume).unwrap(), (false, false));
+        assert_eq!(
+            out.read(read.as_raw_fd(), &mut consume).unwrap(),
+            (false, false)
+        );
         assert_eq!(out.capture.bytes, vec![7_u8; 64]);
         assert!(out.capture.truncated);
         assert!(
@@ -2261,6 +2283,57 @@ mod tests {
         assert!(matches!(&result.end, End::LeaderExited), "{:?}", result.end);
         assert_eq!(result.group, GroupState::Drained);
         assert!(matches!(&result.leader, Leader::Reaped(status) if status.code() == Some(3)));
+    }
+
+    #[test]
+    fn pipe_eof_resets_the_backoff_before_a_blind_nap() {
+        // Silent long enough for the backoff to climb well past POLL_INTERVAL,
+        // then close both pipes while the leader keeps running. With no pipe
+        // left to poll the nap is a plain sleep, so it must start short: the
+        // leader usually exits right after closing its output.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 0.6; exec >/dev/null 2>&1; sleep 0.4"]);
+        BLIND_NAPS.with(|naps| naps.borrow_mut().clear());
+        let result = run(
+            &mut cmd,
+            &limits(Duration::from_secs(10)),
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(&result.end, End::LeaderExited), "{:?}", result.end);
+        let first = BLIND_NAPS.with(|naps| naps.borrow().first().copied());
+        assert_eq!(
+            first,
+            Some(POLL_INTERVAL),
+            "first nap after EOF slept a stale backoff"
+        );
+    }
+
+    #[test]
+    fn pipe_eof_during_quiesce_resets_the_backoff_before_a_blind_nap() {
+        // Same as above, but the pipes are held by a member left behind after
+        // the leader exits, so the quiesce loop is the one napping.
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "(sleep 0.6; exec >/dev/null 2>&1; sleep 0.4) & exit 0",
+        ]);
+        BLIND_NAPS.with(|naps| naps.borrow_mut().clear());
+        let result = run(
+            &mut cmd,
+            &Limits {
+                quiesce_after_leader: None,
+                ..limits(Duration::from_secs(10))
+            },
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(&result.end, End::LeaderExited), "{:?}", result.end);
+        assert_eq!(result.group, GroupState::Drained);
+        let first = BLIND_NAPS.with(|naps| naps.borrow().first().copied());
+        assert_eq!(
+            first,
+            Some(POLL_INTERVAL),
+            "first quiesce nap after EOF slept a stale backoff"
+        );
     }
 
     #[cfg(target_os = "macos")]
