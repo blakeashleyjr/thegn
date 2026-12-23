@@ -83,6 +83,81 @@ async fn playlist_page_with_transport<T: PlaylistTransport>(
     Ok(playlist_page_from(rows, reported))
 }
 
+/// The reads that follow player selection in a capability snapshot.
+trait SnapshotTransport: Sync {
+    fn owner_of<'a>(&'a self, bus: &'a str) -> BoxFuture<'a, Result<String, MediaError>>;
+
+    fn root_props<'a>(
+        &'a self,
+        owner: &'a str,
+    ) -> BoxFuture<'a, Result<HashMap<String, OwnedValue>, MediaError>>;
+
+    fn has_playlists<'a>(&'a self, owner: &'a str) -> BoxFuture<'a, Result<bool, MediaError>>;
+
+    fn has_tracklist<'a>(&'a self, owner: &'a str) -> BoxFuture<'a, Result<bool, MediaError>>;
+
+    fn introspection<'a>(&'a self, owner: &'a str) -> BoxFuture<'a, Result<String, MediaError>>;
+}
+
+/// Read the selected player's capabilities and publish the snapshot. An owner
+/// change fails it; a failed capability probe only hides that capability.
+async fn snapshot_selected_player<T: SnapshotTransport>(
+    transport: &T,
+    bus: &str,
+    owner: String,
+    player: &HashMap<String, OwnedValue>,
+    playlist_warned: &std::sync::Mutex<HashSet<String>>,
+    observed: &std::sync::Mutex<Option<(String, String)>>,
+) -> Result<Option<MediaSnapshot>, MediaError> {
+    let (root, playlists, tracklist, introspection) = futures::join!(
+        transport.root_props(&owner),
+        transport.has_playlists(&owner),
+        transport.has_tracklist(&owner),
+        transport.introspection(&owner)
+    );
+    if transport.owner_of(bus).await? != owner {
+        return Err(MediaError::Stale(
+            "selected player owner changed while reading capabilities".into(),
+        ));
+    }
+    let root = match root {
+        Ok(props) => Some(props),
+        Err(error) => {
+            tracing::debug!(target: "thegn::media", bus = %bus, %error, "MPRIS root capabilities unavailable");
+            None
+        }
+    };
+    let playlists = playlists_capability(playlists, playlist_warned, bus);
+    let introspection = match introspection {
+        Ok(xml) => Some(xml),
+        Err(error) => {
+            tracing::debug!(target: "thegn::media", bus = %bus, %error, "MPRIS property access metadata unavailable");
+            None
+        }
+    };
+    let mut state = parse_state(tail(bus), player);
+    state.track_id = state
+        .track_id
+        .take()
+        .map(|track_id| bound_track_id(&owner, &track_id));
+    let caps = caps_from_props(
+        player,
+        root.as_ref(),
+        playlists,
+        tracklist.unwrap_or(false),
+        introspection.as_deref(),
+    );
+    if let Ok(mut observed) = observed.lock() {
+        *observed = Some((bus.to_string(), owner));
+    }
+    tracing::debug!(
+        target: "thegn::media",
+        bus = %bus, state = ?state.state, title = %state.title, artist = %state.artist,
+        "MPRIS snapshot with capabilities",
+    );
+    Ok(Some(MediaSnapshot { state, caps }))
+}
+
 /// A connected MPRIS controller. Holds one session-bus connection; the active
 /// player is re-resolved per call so launching/quitting a player is picked up.
 pub struct MprisZbus {
@@ -447,6 +522,32 @@ impl MprisZbus {
     }
 }
 
+// Inherent methods take precedence over trait methods, so these delegate.
+impl SnapshotTransport for MprisZbus {
+    fn owner_of<'a>(&'a self, bus: &'a str) -> BoxFuture<'a, Result<String, MediaError>> {
+        Box::pin(MprisZbus::owner_of(self, bus))
+    }
+
+    fn root_props<'a>(
+        &'a self,
+        owner: &'a str,
+    ) -> BoxFuture<'a, Result<HashMap<String, OwnedValue>, MediaError>> {
+        Box::pin(MprisZbus::root_props(self, owner))
+    }
+
+    fn has_playlists<'a>(&'a self, owner: &'a str) -> BoxFuture<'a, Result<bool, MediaError>> {
+        Box::pin(MprisZbus::has_playlists(self, owner))
+    }
+
+    fn has_tracklist<'a>(&'a self, owner: &'a str) -> BoxFuture<'a, Result<bool, MediaError>> {
+        Box::pin(MprisZbus::has_tracklist(self, owner))
+    }
+
+    fn introspection<'a>(&'a self, owner: &'a str) -> BoxFuture<'a, Result<String, MediaError>> {
+        Box::pin(MprisZbus::introspection(self, owner))
+    }
+}
+
 impl PlaylistTransport for MprisZbus {
     fn get_playlists<'a>(
         &'a self,
@@ -549,53 +650,15 @@ impl MediaBackend for MprisZbus {
             let Some((bus, owner, player)) = self.active_snapshot_data().await? else {
                 return Ok(None);
             };
-            let (root, playlists, tracklist, introspection) = futures::join!(
-                self.root_props(&owner),
-                self.has_playlists(&owner),
-                self.has_tracklist(&owner),
-                self.introspection(&owner)
-            );
-            if self.owner_of(&bus).await? != owner {
-                return Err(MediaError::Stale(
-                    "selected player owner changed while reading capabilities".into(),
-                ));
-            }
-            let root = match root {
-                Ok(props) => Some(props),
-                Err(error) => {
-                    tracing::debug!(target: "thegn::media", bus = %bus, %error, "MPRIS root capabilities unavailable");
-                    None
-                }
-            };
-            let playlists = playlists_capability(playlists, &self.playlist_warned, &bus);
-            let introspection = match introspection {
-                Ok(xml) => Some(xml),
-                Err(error) => {
-                    tracing::debug!(target: "thegn::media", bus = %bus, %error, "MPRIS property access metadata unavailable");
-                    None
-                }
-            };
-            let mut state = parse_state(tail(&bus), &player);
-            state.track_id = state
-                .track_id
-                .take()
-                .map(|track_id| bound_track_id(&owner, &track_id));
-            let caps = caps_from_props(
+            snapshot_selected_player(
+                self,
+                &bus,
+                owner,
                 &player,
-                root.as_ref(),
-                playlists,
-                tracklist.unwrap_or(false),
-                introspection.as_deref(),
-            );
-            if let Ok(mut observed) = self.observed.lock() {
-                *observed = Some((bus.clone(), owner.clone()));
-            }
-            tracing::debug!(
-                target: "thegn::media",
-                bus = %bus, state = ?state.state, title = %state.title, artist = %state.artist,
-                "MPRIS snapshot with capabilities",
-            );
-            Ok(Some(MediaSnapshot { state, caps }))
+                &self.playlist_warned,
+                &self.observed,
+            )
+            .await
         })
     }
 
@@ -1778,7 +1841,19 @@ mod tests {
 
     #[test]
     fn playlists_probe_treats_invalid_args_as_missing() {
+        let reply = zbus::Message::method_call(MPRIS_PATH, "Get")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        let method_error = zbus::fdo::Error::ZBus(zbus::Error::MethodError(
+            zbus::names::ErrorName::try_from("org.freedesktop.DBus.Error.InvalidArgs")
+                .unwrap()
+                .into(),
+            None,
+            reply,
+        ));
         for error in [
+            method_error,
             zbus::fdo::Error::InvalidArgs("No such interface".into()),
             zbus::fdo::Error::UnknownInterface("x".into()),
             zbus::fdo::Error::UnknownProperty("x".into()),
@@ -1807,6 +1882,63 @@ mod tests {
         }
         assert!(playlists_capability(Ok(true), &seen, bus));
         assert!(!playlists_capability(Ok(false), &seen, bus));
+    }
+
+    /// A player whose Playlists probe fails while its owner stays put.
+    struct FailingPlaylistsFixture;
+
+    impl SnapshotTransport for FailingPlaylistsFixture {
+        fn owner_of<'a>(&'a self, _bus: &'a str) -> BoxFuture<'a, Result<String, MediaError>> {
+            Box::pin(async { Ok(":1.42".to_string()) })
+        }
+
+        fn root_props<'a>(
+            &'a self,
+            _owner: &'a str,
+        ) -> BoxFuture<'a, Result<HashMap<String, OwnedValue>, MediaError>> {
+            Box::pin(async { Ok(HashMap::new()) })
+        }
+
+        fn has_playlists<'a>(&'a self, _owner: &'a str) -> BoxFuture<'a, Result<bool, MediaError>> {
+            Box::pin(async { Err(MediaError::Backend("probe failed".into())) })
+        }
+
+        fn has_tracklist<'a>(&'a self, _owner: &'a str) -> BoxFuture<'a, Result<bool, MediaError>> {
+            Box::pin(async { Ok(false) })
+        }
+
+        fn introspection<'a>(
+            &'a self,
+            _owner: &'a str,
+        ) -> BoxFuture<'a, Result<String, MediaError>> {
+            Box::pin(async { Ok(String::new()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_survives_a_failed_playlists_probe() {
+        let player = props(&[
+            ("PlaybackStatus", Value::from("Playing")),
+            ("CanControl", Value::Bool(true)),
+        ]);
+        let warned = std::sync::Mutex::new(HashSet::new());
+        let observed = std::sync::Mutex::new(None);
+
+        let result = snapshot_selected_player(
+            &FailingPlaylistsFixture,
+            "org.mpris.MediaPlayer2.firefox",
+            ":1.42".to_string(),
+            &player,
+            &warned,
+            &observed,
+        )
+        .await;
+
+        let Ok(Some(snapshot)) = result else {
+            panic!("a failed Playlists probe must not fail the snapshot");
+        };
+        assert_eq!(snapshot.state.state, PlaybackState::Playing);
+        assert!(!snapshot.caps.playlists);
     }
 
     #[test]
