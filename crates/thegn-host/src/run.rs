@@ -22352,6 +22352,7 @@ async fn event_loop<T: Terminal>(
                         // Front, not back: the leftover precedes whatever is still queued.
                         pending_input.push_front(ev);
                     }
+                    let mx2 = (m2.x as usize).saturating_sub(1);
                     let my2 = (m2.y as usize).saturating_sub(1);
                     if let Some(r) = chrome.sidebar
                         && crate::handlers::sidebar_mouse::on_drag_move(
@@ -22359,6 +22360,7 @@ async fn event_loop<T: Terminal>(
                             &mut sb,
                             &mut model,
                             r,
+                            mx2,
                             my2,
                         )
                     {
@@ -22508,6 +22510,9 @@ async fn event_loop<T: Terminal>(
                     match crate::handlers::sidebar_mouse::on_release(
                         &mut sidebar_mouse_ui,
                         &mut model,
+                        chrome.sidebar,
+                        mx,
+                        my,
                     ) {
                         crate::handlers::sidebar_mouse::ReleaseOut::NotOurs => {}
                         crate::handlers::sidebar_mouse::ReleaseOut::Click => {
