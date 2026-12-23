@@ -121,10 +121,6 @@ const LIVE_WITHOUT_HOOK: &[(&str, &str)] = &[
         "monitor.processes",
         "read from `current_config` on every tick: run.rs `wants_process_scan` call sites",
     ),
-    (
-        "workflow.paused",
-        "active workflow reads the unconditionally republished current_config snapshot",
-    ),
 ];
 
 #[test]

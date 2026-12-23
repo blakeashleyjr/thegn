@@ -24,7 +24,7 @@
 //! 9. [`KeepReason::QueuedLane`] — a queued or running fleet lane uses it.
 //! 10. [`KeepReason::MergeQueueRow`] — it has a merge-queue row.
 //! 11. [`KeepReason::LiveProcess`] — a process has its cwd inside the worktree.
-//! 12. [`KeepReason::LiveSession`] — held by a live session, active dispatch,
+//! 12. [`KeepReason::InFlight`] — held by a live session, active dispatch,
 //!     or explicitly pinned lane.
 
 /// Facts about one worktree, gathered by the host.
@@ -164,7 +164,7 @@ pub enum KeepReason {
     QueuedLane,
     MergeQueueRow,
     LiveProcess,
-    LiveSession,
+    InFlight,
     ProviderSandbox,
     Locked,
 }
@@ -182,7 +182,7 @@ impl KeepReason {
             Self::QueuedLane => "queued-lane",
             Self::MergeQueueRow => "merge-queue-row",
             Self::LiveProcess => "live-process",
-            Self::LiveSession => "live-session",
+            Self::InFlight => "in-flight",
             Self::ProviderSandbox => "provider-sandbox",
             Self::Locked => "locked",
         }
@@ -200,7 +200,7 @@ impl KeepReason {
             Self::QueuedLane => "used by a queued or running lane",
             Self::MergeQueueRow => "has a merge-queue row",
             Self::LiveProcess => "a process is running inside it",
-            Self::LiveSession => "held by a live session or pinned dispatch",
+            Self::InFlight => "held by a live session or active dispatch",
             Self::ProviderSandbox => {
                 "bound to a provider sandbox: `thegn land --release-sandbox` or `thegn env down --worktree <wt>` first (prune never destroys a sandbox)"
             }
@@ -261,7 +261,7 @@ pub fn decide(f: &PruneFacts) -> PruneDecision {
         return PruneDecision::Keep(LiveProcess);
     }
     if f.held_by_session {
-        return PruneDecision::Keep(LiveSession);
+        return PruneDecision::Keep(InFlight);
     }
     PruneDecision::Remove {
         delete_branch: false,
@@ -341,6 +341,13 @@ mod tests {
             }
         );
         assert_eq!(render("/w/a", &d), "remove /w/a");
+    }
+
+    #[test]
+    fn active_dispatch_keeps_a_merged_clean_worktree_as_in_flight() {
+        let mut facts = removable();
+        facts.held_by_session = true;
+        assert_eq!(decide(&facts), PruneDecision::Keep(KeepReason::InFlight));
     }
 
     #[test]
@@ -618,7 +625,7 @@ mod tests {
             ),
             (
                 Box::new(|f| f.held_by_session = true),
-                KeepReason::LiveSession,
+                KeepReason::InFlight,
             ),
             (
                 Box::new(|f| f.provider_sandbox = true),
@@ -659,7 +666,7 @@ mod tests {
             KeepReason::QueuedLane,
             KeepReason::MergeQueueRow,
             KeepReason::LiveProcess,
-            KeepReason::LiveSession,
+            KeepReason::InFlight,
         ];
         for want in order {
             assert_eq!(decide(&f), PruneDecision::Keep(want));
@@ -675,7 +682,7 @@ mod tests {
                 KeepReason::QueuedLane => f.queued_or_running_lane = false,
                 KeepReason::MergeQueueRow => f.merge_queue_row = false,
                 KeepReason::LiveProcess => f.live_cwd_pids.clear(),
-                KeepReason::LiveSession => f.held_by_session = false,
+                KeepReason::InFlight => f.held_by_session = false,
             }
         }
         assert!(matches!(decide(&f), PruneDecision::Remove { .. }));
@@ -724,7 +731,7 @@ mod tests {
             KeepReason::QueuedLane,
             KeepReason::MergeQueueRow,
             KeepReason::LiveProcess,
-            KeepReason::LiveSession,
+            KeepReason::InFlight,
         ];
         let mut codes = std::collections::HashSet::new();
         for r in all {

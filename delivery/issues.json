@@ -2786,6 +2786,13 @@
       ]
     },
     {
+      "issue": "THE-4023",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "usage-tracking-opt-in-default"
+      ]
+    },
+    {
       "issue": "THE-4033",
       "project": "Agent & Workflow Platform",
       "changes": [
