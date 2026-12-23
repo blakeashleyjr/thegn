@@ -447,7 +447,8 @@ fn tick(watches: &mut HashMap<u32, Watch>) -> bool {
     }
     let now = now_ms();
     let mut guard = lock();
-    remove_gone_targets(&mut guard.targets, &mut guard.badge, &gone);
+    let Shared { targets, badge, .. } = &mut *guard;
+    remove_gone_targets(targets, badge, &gone);
     for (id, agent) in agents {
         match agent {
             Some(agent) => {
@@ -734,7 +735,7 @@ mod tests {
         remove_gone_targets(&mut targets, &mut badges, &[(9_000_012, 123)]);
 
         assert_eq!(targets.get(&9_000_012).map(|target| target.pid), Some(456));
-        assert!(badges.get(&9_000_012).is_none());
+        assert!(!badges.contains_key(&9_000_012));
         assert!(!Watch::new(456).badged);
     }
 

@@ -594,11 +594,13 @@ fn stdio_response(
 /// Render a config key's layer-resolution trace (effective value + which layer
 /// set it + the value at each layer) as plain text for the `explain_config`
 /// tool.
+#[cfg(test)]
 fn explain_key(key: &str, path: PathBuf) -> String {
     let repo_root = thegn_core::repo::main_worktree(&startup_worktree());
     explain_key_for_repo(key, path, repo_root.as_deref())
 }
 
+#[cfg(test)]
 fn explain_key_for_repo(key: &str, path: PathBuf, repo_root: Option<&Path>) -> String {
     use thegn_core::config::ProcessEnv;
     use thegn_core::config_resolve;
@@ -613,10 +615,12 @@ fn explain_key_for_repo(key: &str, path: PathBuf, repo_root: Option<&Path>) -> S
         Err(error) => return format!("{key}: unadmitted configuration: {error}\n"),
     };
     thegn_core::redact::redact_config_origin(&mut origin);
-    let safe_value = thegn_core::pipeline_report::json_terminal_safe(&origin.value.to_string());
+    let rendered = origin.value.to_string();
+    let safe_value = thegn_core::pipeline_report::json_terminal_safe(&rendered);
     let mut s = format!("{} = {}\n  set by: {}\n", origin.key, safe_value, origin.origin.as_str());
     for (layer, val) in &origin.trace {
-        let safe = thegn_core::pipeline_report::json_terminal_safe(&val.to_string());
+        let rendered = val.to_string();
+        let safe = thegn_core::pipeline_report::json_terminal_safe(&rendered);
         writeln!(s, "    {}: {safe}", layer.as_str()).expect("writing to String cannot fail");
     }
     s
@@ -643,10 +647,12 @@ fn explain_key_loaded(
         Err(error) => return format!("{key}: unadmitted configuration: {error}\n"),
     };
     thegn_core::redact::redact_config_origin(&mut origin);
-    let safe_value = thegn_core::pipeline_report::json_terminal_safe(&origin.value.to_string());
+    let rendered = origin.value.to_string();
+    let safe_value = thegn_core::pipeline_report::json_terminal_safe(&rendered);
     let mut text = format!("{} = {}\n  set by: {}\n", origin.key, safe_value, origin.origin.as_str());
     for (layer, value) in origin.trace {
-        let safe = thegn_core::pipeline_report::json_terminal_safe(&value.to_string());
+        let rendered = value.to_string();
+        let safe = thegn_core::pipeline_report::json_terminal_safe(&rendered);
         writeln!(text, "    {}: {safe}", layer.as_str()).expect("writing to String cannot fail");
     }
     text

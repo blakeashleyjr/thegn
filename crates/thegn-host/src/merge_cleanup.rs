@@ -356,7 +356,7 @@ fn parse_mount_sources(
                 let low = hex_digit(pair[1]).ok_or("mount source was not valid hex")?;
                 Ok((high << 4) | low)
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, &str>>()?;
         let source = std::str::from_utf8(&decoded).map_err(|_| "mount source was not UTF-8")?;
         sources.push(PathBuf::from(source));
     }

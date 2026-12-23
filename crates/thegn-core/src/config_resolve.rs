@@ -1372,7 +1372,6 @@ use crate::config::Config;
 use crate::env::Environment;
 use crate::git_run::{GitOutcome, GitTextError};
 use crate::remote::GitLoc;
-use std::path::Path;
 
 impl Config {
     /// Neutralise experimental subsystems that are not allowed in `channel`.

@@ -306,7 +306,8 @@ fn explain_text(
     }
     let mut output = String::new();
     use thegn_core::pipeline_report::json_terminal_safe;
-    let safe_value = json_terminal_safe(&origin.value.to_string());
+    let rendered = origin.value.to_string();
+    let safe_value = json_terminal_safe(&rendered);
     output.push_str(&format!("{} = {}\n", origin.key, safe_value));
     output.push_str(&format!("  set by: {}\n", origin.origin.as_str()));
     for (layer, val) in &origin.trace {

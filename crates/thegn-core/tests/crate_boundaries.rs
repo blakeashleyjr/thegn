@@ -171,6 +171,7 @@ fn shared_lock_version_mismatches(root_lock: &toml::Value, gui_lock: &toml::Valu
                 .flatten()
                 .filter(|package| package["name"].as_str() == Some(name))
                 .filter_map(|package| package["version"].as_str())
+                .map(str::to_owned)
                 .collect::<Vec<_>>()
         };
         let root_versions = versions(root_lock);
