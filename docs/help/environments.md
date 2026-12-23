@@ -890,6 +890,10 @@ ready. Coding-agent install, agent logins, shell history and the snapshot finish
 in the background, with progress on the status line (`background setup: <step>…`).
 On Vercel the agent install and snapshot also run after the prompt now.
 
+- The snapshot is taken after the agent install and before agent logins,
+  integrations and shell-history sync, so a base checkpoint, machine0 image or
+  warm-pool spare never contains login files or atuin credentials. Logins are
+  copied again after it on every create.
 - An agent launched meanwhile waits for its CLI and login before it starts.
 - `thegn env up` in a terminal returns as soon as a shell can open and finishes
   the background steps in a detached `thegn env up --wait` (log:
