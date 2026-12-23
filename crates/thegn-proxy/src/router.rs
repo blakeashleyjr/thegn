@@ -618,7 +618,12 @@ async fn try_stream_chain(
                 continue;
             }
             let wait = state.limiter.reserve(&ident, backend.rate, Instant::now());
-            if wait > cfg.first_byte.saturating_sub(attempt_started.elapsed()) {
+            let rate_wait_budget = if backend.is_anthropic() {
+                state.deadlines.buffered_total
+            } else {
+                cfg.first_byte
+            };
+            if wait > rate_wait_budget.saturating_sub(attempt_started.elapsed()) {
                 state
                     .metrics
                     .inc_fallthrough(&ident, "rate_wait_exceeds_deadline");
@@ -2477,6 +2482,46 @@ mod tests {
                 .render()
                 .contains("reason=\"rate_wait_exceeds_deadline\"")
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn anthropic_stream_rate_wait_uses_buffered_total_budget() {
+        let mut backend = lane("anthropic-rate-wait", "", None);
+        backend.wire = crate::model::Wire::Anthropic;
+        backend.rate = RatePolicy {
+            rpm: 1.0,
+            burst: 1.0,
+        };
+        backend.base_url = completion_server().await;
+        let ident = backend.identity();
+        let route = streaming_route(backend.clone());
+        let state = proxy_state(crate::relay::RelayConfig {
+            first_byte: Duration::from_secs(45),
+            idle: Duration::from_secs(120),
+            heartbeat: Duration::from_secs(10),
+        });
+        assert!(
+            state
+                .limiter
+                .try_acquire(&ident, backend.rate, Instant::now())
+        );
+        let started = tokio::time::Instant::now();
+
+        let outcome = route_streaming(
+            state.clone(),
+            Identity::global(),
+            Surface::OpenAi,
+            &route,
+            "m",
+            br#"{"model":"m","stream":true}"#,
+            false,
+        )
+        .await;
+
+        let metrics = state.metrics.render();
+        assert!(matches!(outcome, StreamOutcome::Body(_)), "{metrics}");
+        assert!(started.elapsed() >= Duration::from_secs(60));
+        assert!(!metrics.contains("rate_wait_exceeds_deadline"), "{metrics}");
     }
 
     #[tokio::test]

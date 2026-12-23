@@ -527,10 +527,10 @@ distinct.
 - **THEN** the request falls through, and the lane remains first choice for the
   next request
 
-#### Scenario: Slow first byte falls through
+#### Scenario: Slow live-stream first byte falls through
 
-- **WHEN** a streaming lane produces no usable output within the first-byte
-  window
+- **WHEN** a live streaming lane produces no usable output within the
+  first-byte window
 - **THEN** the request is retried on the next lane and the client stream carries
   the successful lane's output
 
