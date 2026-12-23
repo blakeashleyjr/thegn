@@ -1,8 +1,7 @@
-test(core): make the attention batch tests detect per-row commits
+feat(claude-managed): map session statuses to worker states
 
-Seed live session hands for every worktree and assert only the targeted ones
-are cleared. Install a commit hook and assert one commit per batch. The
-notification batch test now dismisses two of three rows and checks the
-remaining unread id.
+Add a tested mapping for the Managed Agents session statuses needed by the
+worker adapter, and leave unknown statuses unresolved so callers can fail
+safely.
 
-Refs: THE-3816
+Refs: THE-2853
