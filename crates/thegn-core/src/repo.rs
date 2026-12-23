@@ -248,14 +248,15 @@ fn root_of_common_dir(common: PathBuf) -> PathBuf {
 }
 
 /// What `git rev-parse --path-format=absolute --git-common-dir` would answer
-/// for a worktree root, read from the admin files: `<dir>/.git` as a directory
-/// is the common dir; a `.git` file names the per-worktree git dir, whose
-/// `commondir` file points at the common dir (a submodule's git dir has none
-/// and is its own common dir). The result is canonicalised, as git's absolute
-/// path format is. `None` when `<dir>/.git` is absent or the layout is not one
-/// git would accept (no `HEAD`, no `objects`/`refs` in the common dir), so the
-/// caller asks git instead of guessing.
-fn main_worktree_from_files(dir: &Path) -> Option<PathBuf> {
+/// for a worktree root, read from the admin files without spawning git:
+/// `<dir>/.git` as a directory is the common dir; a `.git` file names the
+/// per-worktree git dir, whose `commondir` file points at the common dir (a
+/// submodule's git dir has none and is its own common dir). The result is
+/// canonicalised, as git's absolute path format is. `None` when `<dir>/.git`
+/// is absent or the layout is not one git would accept (no `HEAD`, no
+/// `objects`/`refs` in the common dir), so the caller asks git instead of
+/// guessing.
+pub fn main_worktree_from_files(dir: &Path) -> Option<PathBuf> {
     let gitdir = git_memo::git_dir(dir)?;
     if !gitdir.join("HEAD").is_file() {
         return None;
