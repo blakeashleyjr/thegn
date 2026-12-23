@@ -2977,14 +2977,21 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
     }
     let cfg = cfg;
     // Best-effort `[[presets]]` warnings (duplicate names, unknown template
-    // refs) — soft, never blocking; hard errors surface in `config validate`.
-    for w in thegn_core::config_presets::preset_warnings(&cfg) {
-        thegn_core::config::config_warn(&w);
-    }
-    // Same soft channel for `[[pipeline.stages]]`: a stage no `next` reaches is
-    // usually a renamed edge, never a reason to refuse to start.
-    for w in thegn_core::config_pipeline::pipeline_warnings(&cfg) {
-        thegn_core::config::config_warn(&w);
+    // refs) and `[[pipeline.stages]]` warnings (a stage no `next` reaches is
+    // usually a renamed edge) — soft, never blocking. THE-4024: they are
+    // static facts about the config, so a CLI verb does not repeat them on
+    // every invocation: `thegn config doctor` (alias of `config validate`)
+    // lists each with its file until fixed, and `THEGN_LOG=debug` logs them
+    // here. Hard errors surface in `config validate`.
+    for w in thegn_core::config_presets::preset_warnings(&cfg)
+        .into_iter()
+        .chain(thegn_core::config_pipeline::pipeline_warnings(&cfg))
+    {
+        tracing::debug!(
+            target: "thegn::config",
+            warning = %w,
+            "config warning (`thegn config doctor` lists it)"
+        );
     }
     crate::forge_handle::install(&cfg);
     crate::provider_factory::install_managed_key_scope(cfg.credentials.ssh.managed_key_scope);

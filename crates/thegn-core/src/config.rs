@@ -7233,7 +7233,15 @@ impl Config {
             if let Ok(raw) = toml::from_str::<toml::Value>(&normalized.body) {
                 for key in crate::config_validate::LEGACY_KEYS {
                     if raw.get(key).is_some() {
-                        config_warn(&format!("[{key}] is no longer supported and is ignored"));
+                        // THE-4024: a static fact about the file, not worth a
+                        // line on every CLI invocation. `thegn config doctor`
+                        // lists it per file until the section is removed;
+                        // `THEGN_LOG=debug` shows it here.
+                        tracing::debug!(
+                            target: "thegn::config",
+                            "[{key}] is no longer supported and is ignored \
+                             (`thegn config doctor` lists it)"
+                        );
                     }
                 }
             }
