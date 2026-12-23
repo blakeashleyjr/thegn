@@ -2281,9 +2281,15 @@ pub fn reconcile_rename_intent(root: &Path) -> Result<Option<RenameRecovery>, St
 /// only. This does not run git or acquire the repository mutation lock.
 pub fn rename_intent_pending(root: &Path) -> Result<bool, String> {
     let path = rename_intent_path(root);
-    let directory = match open_rename_intent_dir(root) {
+    // A probe must not create the state directory: the startup sweep calls this
+    // for every registered repository, and creating it fails (or litters
+    // `.git`) where the repository is read-only.
+    let directory = match crate::fsperm::open_existing_dir_beneath(
+        &util::git_common_dir(root),
+        Path::new(&rename_intent_dir_name()),
+    ) {
         Ok(directory) => directory,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
             return Err(format!(
                 "could not inspect rename intent at {}: {error}",
@@ -2291,14 +2297,15 @@ pub fn rename_intent_pending(root: &Path) -> Result<bool, String> {
             ));
         }
     };
-    if directory
-        .entry_exists_nofollow(RENAME_INTENT_FILE)
-        .map_err(|error| {
-            format!(
-                "could not inspect rename intent at {}: {error}",
-                path.display()
-            )
-        })?
+    if let Some(directory) = directory
+        && directory
+            .entry_exists_nofollow(RENAME_INTENT_FILE)
+            .map_err(|error| {
+                format!(
+                    "could not inspect rename intent at {}: {error}",
+                    path.display()
+                )
+            })?
     {
         return Ok(true);
     }
@@ -2316,8 +2323,22 @@ pub(crate) fn reconcile_rename_intent_locked(
     root: &Path,
 ) -> Result<Option<RenameRecovery>, String> {
     let path = rename_intent_path(root);
-    let directory = match open_rename_intent_dir(root) {
-        Ok(directory) => directory,
+    // Every worktree creation reconciles first, so only look for the state
+    // directory; it is created below solely to migrate a legacy journal.
+    let existing = match crate::fsperm::open_existing_dir_beneath(
+        &util::git_common_dir(root),
+        Path::new(&rename_intent_dir_name()),
+    ) {
+        // The directory exists: re-open it through the creating helper, which
+        // tightens the held directory to 0700 before anything is read or
+        // migrated, and fails if owner-only access cannot be established.
+        Ok(Some(_)) => Some(open_rename_intent_dir(root).map_err(|error| {
+            format!(
+                "could not secure rename intent directory at {}: {error}",
+                path.display()
+            )
+        })?),
+        Ok(None) => None,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(format!(
@@ -2326,10 +2347,23 @@ pub(crate) fn reconcile_rename_intent_locked(
             ));
         }
     };
-    let bytes = match directory.read_regular(RENAME_INTENT_FILE, RENAME_INTENT_LIMIT) {
+    let stored = match &existing {
+        Some(directory) => directory.read_regular(RENAME_INTENT_FILE, RENAME_INTENT_LIMIT),
+        None => Ok(None),
+    };
+    let bytes = match stored {
         Ok(Some(bytes)) => bytes,
         Ok(None) => match read_legacy_rename_intent(root) {
             Ok(Some(bytes)) => {
+                let directory = match existing {
+                    Some(directory) => directory,
+                    None => open_rename_intent_dir(root).map_err(|error| {
+                        format!(
+                            "could not migrate rename intent at {}: {error}",
+                            path.display()
+                        )
+                    })?,
+                };
                 directory
                     .write_owner_only_atomic(RENAME_INTENT_FILE, &bytes)
                     .map_err(|error| {
@@ -5347,6 +5381,9 @@ mod tests {
         let old_path = allocate_worktree_path(&repo, "old", &cfg).unwrap();
         add_checked(&repo, "old", "main", &old_path, &cfg).unwrap();
         let journal = rename_intent_path(&repo);
+        // Creation no longer makes the state directory through a reconcile
+        // probe, so the fixture creates the private directory itself.
+        open_rename_intent_dir(&repo).unwrap();
         std::fs::write(&journal, b"not json").unwrap();
         let path = allocate_worktree_path(&repo, "other", &cfg).unwrap();
 
@@ -5580,6 +5617,48 @@ mod tests {
         assert!(rename_intent_pending(&repo).unwrap());
 
         assert!(!rename_intent_pending(&repo.join("missing")).unwrap());
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[test]
+    fn rename_intent_pending_does_not_create_the_state_directory() {
+        let repo = temp_repo("rename-intent-pending-no-mkdir");
+        assert!(!rename_intent_pending(&repo).unwrap());
+        assert!(!rename_intent_dir_path(&repo).exists());
+        assert_eq!(reconcile_rename_intent(&repo).unwrap(), None);
+        assert!(!rename_intent_dir_path(&repo).exists());
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconcile_tightens_a_non_private_state_directory_before_reading() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = temp_repo("rename-intent-non-private-dir");
+        let cfg = scratch_cfg(&repo);
+        let old_path = allocate_worktree_path(&repo, "old", &cfg).unwrap();
+        add_checked(&repo, "old", "main", &old_path, &cfg).unwrap();
+        let state_dir = rename_intent_dir_path(&repo);
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+
+        // Successful recovery from a group/other-accessible directory.
+        write_rename_intent(&repo, &rename_intent_for(&repo, &old_path, &cfg)).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            reconcile_rename_intent(&repo).unwrap(),
+            Some(RenameRecovery::NotStarted)
+        );
+        assert_eq!(mode(&state_dir), 0o700);
+
+        // Failed recovery retains the journal and still leaves the directory private.
+        let journal = rename_intent_path(&repo);
+        std::fs::write(&journal, b"not json").unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let error = reconcile_rename_intent(&repo).unwrap_err();
+        assert!(error.contains("malformed rename intent"), "{error}");
+        assert!(journal.exists());
+        assert_eq!(mode(&state_dir), 0o700);
         std::fs::remove_dir_all(&repo).unwrap();
     }
 

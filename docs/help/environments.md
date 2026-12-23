@@ -1231,7 +1231,7 @@ restore records SSH custody for the recreated VM. The
 Sprites list follows every page and refuses results over its page or row limit, or an ambiguous
 continuation, rather than treating a partial list as complete. Configured
 provider ids at `env.<name>.provider.id` must be lowercase for Sprites,
-Hetzner, DigitalOcean, Fly and machine0; validation refuses uppercase ids.
+Hetzner, DigitalOcean, Fly, machine0 and Vercel; validation refuses uppercase ids.
 
 Machine0 `provision_flake` accepts an absolute local flake path or a pinned
 `github:`, `gitlab:`, or `sourcehut:` ref with a 40- or 64-digit hexadecimal

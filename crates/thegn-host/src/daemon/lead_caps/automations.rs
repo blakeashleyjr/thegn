@@ -719,6 +719,7 @@ mod tests {
                     thegn_core::util::now_ms(),
                     0,
                     50,
+                    None,
                 )
             })
             .await
@@ -748,6 +749,7 @@ mod tests {
                 thegn_core::util::now_ms(),
                 0,
                 50,
+                None,
             )
         })
         .await

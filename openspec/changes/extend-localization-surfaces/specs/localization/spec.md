@@ -43,8 +43,8 @@ key is unavailable rather than returning an empty value or panicking.
 
 #### Scenario: Portable default locale does not emit a warning
 
-- **WHEN** `LC_ALL` or `LANG` selects `C` or `POSIX`, with or without a
-  codeset suffix such as `.UTF-8`
+- **WHEN** `LC_ALL`, `LC_MESSAGES`, or `LANG` selects `C` or `POSIX`, with or
+  without a codeset suffix such as `.UTF-8`
 - **THEN** startup selects the built-in default locale, preserves the
   environment variable as the locale source, and emits no invalid-language
   diagnostic

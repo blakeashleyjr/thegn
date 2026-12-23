@@ -135,6 +135,23 @@ and nothing else. It cannot read user-level topics (`views.get` of
 capability in `allow` answers `forbidden_topic` or a redacted report. It
 cannot invoke actions, mint a WebSocket ticket or open a stream.
 
+## Answering from the app (device policy)
+
+Create a phone pairing with `thegn pair phone --worktree /path/to/worktree
+--approvals`. Repeat `--worktree` for each allowed worktree. The flag adds
+`approvals.list` and `approvals.answer`; it never adds `approvals.redeem`.
+The app sees pending approval requests only when their worktree is in the
+pairing allowlist. Approval history is not returned to the device. Answers
+name the notification id shown by the list, and the daemon checks the stored
+request worktree again before resolving it. The app receives a daemon-derived
+description from the verified approval payload; requester-provided reason text
+is not a trusted description.
+
+The app must pass its biometric gate before sending an answer, regardless of
+the reply setting. The daemon cannot inspect or enforce that app-side gate.
+The recorded approver is `device:<pairing id>`. `approvals.redeem` remains
+available only through the signed push inbox or the local control socket.
+
 ## A terminal on your phone (mosh)
 
 For a full interactive session, use a mosh client app (Blink, Termius) to

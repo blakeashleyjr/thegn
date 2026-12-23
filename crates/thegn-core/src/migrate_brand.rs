@@ -7,7 +7,7 @@
 //! **iff** the new one doesn't exist yet:
 //!
 //! - `$XDG_STATE_HOME/superzej/` → `$XDG_STATE_HOME/thegn/` (then
-//!   `superzej.db{,-wal,-shm}` → `thegn.db*` inside it),
+//!   `superzej.db{,-wal,-shm,-journal}` → `thegn.db*` inside it),
 //! - `$XDG_CONFIG_HOME/superzej/` → `$XDG_CONFIG_HOME/thegn/`,
 //! - `~/.superzej/` → `~/.thegn/` (skipped when `THEGN_DIR` relocates the
 //!   app home — there is nothing default-located to migrate).
@@ -119,7 +119,7 @@ impl MigrationReport {
 
 /// Pure decision for one root pair.
 pub(crate) fn plan_root(old: &Path, new: &Path) -> RootAction {
-    if new.exists() {
+    if path_entry_exists(new) {
         RootAction::NewExists
     } else if path_entry_exists(old) {
         RootAction::Migrate
@@ -176,7 +176,7 @@ fn record_migrate_result(
 ) {
     match result {
         Ok(()) => report.moved.push((old.to_path_buf(), new.to_path_buf())),
-        Err(_) if new.exists() && path_entry_exists(old) => {
+        Err(_) if path_entry_exists(new) && path_entry_exists(old) => {
             report.notices.push(both_exist_notice(old, new));
         }
         Err(e) => {
@@ -215,10 +215,42 @@ fn old_db_busy(db: &Path) -> bool {
     }
 }
 
-/// Rename `superzej.db{,-wal,-shm}` → `thegn.db*` inside the moved state dir.
+/// Rename `superzej.db` and its SQLite sidecars to `thegn.db*` inside the
+/// moved state dir. Sidecars move only with a successful main DB rename, so an
+/// orphaned `superzej.db-journal` can never be attached to an unrelated
+/// `thegn.db`; destination sidecar collisions abort before moving the base.
 fn rename_db_files(state_new: &Path) -> Vec<String> {
+    const SIDECARS: &[&str] = &["-wal", "-shm", "-journal"];
     let mut warnings = Vec::new();
-    for suffix in ["", "-wal", "-shm"] {
+    let old_db = state_new.join("superzej.db");
+    let new_db = state_new.join("thegn.db");
+    if !old_db.exists() || new_db.exists() {
+        return warnings;
+    }
+    // A pre-existing destination sidecar (for example a stale rollback
+    // journal) must not be paired with the newly moved DB: SQLite could replay
+    // its unrelated pages. Refuse the whole group before moving the base.
+    let mut conflict = false;
+    for suffix in SIDECARS {
+        let old = state_new.join(format!("superzej.db{suffix}"));
+        let new = state_new.join(format!("thegn.db{suffix}"));
+        if new.exists() {
+            warnings.push(format!(
+                "rename {} skipped: {} already exists",
+                old.display(),
+                new.display()
+            ));
+            conflict = true;
+        }
+    }
+    if conflict {
+        return warnings;
+    }
+    if let Err(e) = std::fs::rename(&old_db, &new_db) {
+        warnings.push(format!("rename {} failed: {e}", old_db.display()));
+        return warnings;
+    }
+    for suffix in SIDECARS {
         let old = state_new.join(format!("superzej.db{suffix}"));
         let new = state_new.join(format!("thegn.db{suffix}"));
         if old.exists()
@@ -443,7 +475,7 @@ pub fn run_startup_migration() -> MigrationReport {
     }
     // A relocated app home (THEGN_DIR) has no default-located ~/.superzej
     // counterpart to migrate.
-    let migrate_app_home = std::env::var_os("THEGN_DIR").is_none();
+    let migrate_app_home = std::env::var_os("THEGN_DIR").is_none_or(|value| value.is_empty());
     let state_parent = util::xdg_state_home();
     let config_parent = util::xdg_config_home();
     let home = util::home();
@@ -456,7 +488,7 @@ pub fn run_startup_migration() -> MigrationReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testenv::EnvGuard;
+    use crate::testenv::{EnvGuard, IsolatedState};
 
     fn touch(p: &Path) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -526,6 +558,33 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn dangling_new_symlink_counts_as_both_existing() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let old = t.path().join("old");
+        let new = t.path().join("new");
+        std::fs::create_dir_all(&old).unwrap();
+        symlink(t.path().join("missing"), &new).unwrap();
+
+        assert_eq!(plan_root(&old, &new), RootAction::NewExists);
+
+        let mut report = MigrationReport::default();
+        record_migrate_result(
+            &mut report,
+            &old,
+            &new,
+            Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
+        );
+        assert!(report.moved.is_empty(), "nothing moved: {report:?}");
+        assert_eq!(report.notices.len(), 1, "{report:?}");
+        assert!(report.notices[0].contains("both"), "{report:?}");
+        assert!(report.warnings.is_empty(), "{report:?}");
+        assert!(old.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn dangling_old_symlink_after_planning_is_reported_not_moved() {
         use std::os::unix::fs::symlink;
 
@@ -561,6 +620,7 @@ mod tests {
         );
         touch(&state.join("superzej/superzej.db"));
         touch(&state.join("superzej/superzej.db-wal"));
+        touch(&state.join("superzej/superzej.db-journal"));
         touch(&state.join("superzej/logs/thegn.log"));
         touch(&config.join("superzej/config.toml"));
         touch(&home.join(".superzej/activity.json"));
@@ -568,10 +628,12 @@ mod tests {
         let report = migrate_at(&state, &config, &home, true);
         assert_eq!(report.moved.len(), 3, "{:?}", report.warnings);
         assert!(state.join("thegn/thegn.db").exists());
-        // The busy probe may legitimately checkpoint away a stale -wal; the
-        // contract is only that no superzej-named db files remain.
+        // The busy probe may legitimately checkpoint away a stale -wal or
+        // consume a stale -journal; the contract is only that no
+        // superzej-named db files remain.
         assert!(!state.join("thegn/superzej.db").exists());
         assert!(!state.join("thegn/superzej.db-wal").exists());
+        assert!(!state.join("thegn/superzej.db-journal").exists());
         assert!(state.join("thegn/logs/thegn.log").exists());
         assert!(config.join("thegn/config.toml").exists());
         assert!(home.join(".thegn/activity.json").exists());
@@ -875,6 +937,81 @@ mod tests {
             "moved worktree healthy after repair: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn rename_db_files_moves_db_and_journal_together() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("st/thegn");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("superzej.db"), b"db-bytes").unwrap();
+        std::fs::write(state.join("superzej.db-journal"), b"journal-bytes").unwrap();
+
+        let warnings = rename_db_files(&state);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(std::fs::read(state.join("thegn.db")).unwrap(), b"db-bytes");
+        assert_eq!(
+            std::fs::read(state.join("thegn.db-journal")).unwrap(),
+            b"journal-bytes"
+        );
+        assert!(!state.join("superzej.db").exists());
+        assert!(!state.join("superzej.db-journal").exists());
+    }
+
+    #[test]
+    fn orphan_journal_stays_away_from_existing_new_db() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("st/thegn");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("superzej.db-journal"), b"orphan").unwrap();
+        std::fs::write(state.join("thegn.db"), b"existing").unwrap();
+
+        let warnings = rename_db_files(&state);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(std::fs::read(state.join("thegn.db")).unwrap(), b"existing");
+        assert!(!state.join("thegn.db-journal").exists());
+        assert_eq!(
+            std::fs::read(state.join("superzej.db-journal")).unwrap(),
+            b"orphan"
+        );
+    }
+
+    #[test]
+    fn destination_journal_collision_blocks_db_rename() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("st/thegn");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("superzej.db"), b"old-db").unwrap();
+        std::fs::write(state.join("superzej.db-journal"), b"old-journal").unwrap();
+        std::fs::write(state.join("thegn.db-journal"), b"dest-journal").unwrap();
+
+        let warnings = rename_db_files(&state);
+        assert!(
+            warnings.iter().any(|w| w.contains("already exists")),
+            "{warnings:?}"
+        );
+        assert_eq!(std::fs::read(state.join("superzej.db")).unwrap(), b"old-db");
+        assert_eq!(
+            std::fs::read(state.join("superzej.db-journal")).unwrap(),
+            b"old-journal"
+        );
+        assert_eq!(
+            std::fs::read(state.join("thegn.db-journal")).unwrap(),
+            b"dest-journal"
+        );
+        assert!(!state.join("thegn.db").exists());
+    }
+
+    #[test]
+    fn empty_thegn_dir_still_migrates_the_default_app_home() {
+        let state = IsolatedState::with_env(&[("THEGN_NO_MIGRATE", ""), ("THEGN_DIR", "")]);
+        let home = state.root();
+        touch(&home.join(".superzej/activity.json"));
+
+        let report = run_startup_migration();
+        assert!(report.migrated_anything(), "{:?}", report.warnings);
+        assert!(home.join(".thegn/activity.json").exists());
+        assert!(!home.join(".superzej").exists());
     }
 
     #[test]

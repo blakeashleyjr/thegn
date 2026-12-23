@@ -236,18 +236,20 @@ subtree, leaving its `.git`, `Cargo.toml` and sources. A checkout lane directory
 SHALL never be removed whole. A bare Cargo target dir is itself build output: it
 SHALL be reported `unknown` and kept until an ownership proof exists, and SHALL
 be removed whole only on that proof. The proof is an owner marker
-(`.thegn-lane-owner`) that is a regular file within the bounded marker size
-limit, read without following symlinks, whose worktree id equals its absolute
-creator path and names a registered worktree, whose creator path no longer
-exists while its parent directory does, and whose last use is outside the
-recent-activity window, on a lane that holds no `.git`, `Cargo.toml`, `src/` or
-`.rs` file and no held Cargo lock. A marker that is not a regular file, is
-reached through a symlink, or exceeds the size limit SHALL NOT prove ownership,
-and its lane SHALL be reported `unknown` and kept. Shared build targets created
+(`.thegn-lane-owner`) whose worktree id equals its absolute creator path and
+names a registered worktree, whose creator path no longer exists while its
+parent directory does, and whose last use is outside the recent-activity window,
+on a lane that holds no `.git`, `Cargo.toml`, `src/` or `.rs` file and no held
+Cargo lock. An owner marker SHALL be a regular file no larger than 512 KiB
+(524288 bytes), including its JSON body and trailing newline. The reader SHALL
+open the marker without following symlinks and read the checked regular-file
+descriptor, refusing oversized, symlinked, or other non-regular markers as
+ownership proof; such a marker SHALL leave its lane `unknown` and kept. The
+writer SHALL refuse to publish a marker whose final serialized bytes exceed
+that limit, leaving any existing marker unchanged. Shared build targets created
 for a worktree SHALL carry an atomically written owner marker naming that
-worktree before Cargo receives the target path; a marker exceeding the same
-serialized-byte limit SHALL NOT be published and any existing marker SHALL be
-preserved. Cargo build locks SHALL be held across each removal, and a
+worktree before Cargo receives the target path. Cargo build locks SHALL be held
+across each removal, and a
 failed or partial removal SHALL make the command exit non-zero.
 Rebuild-cost measurement is a manual operator step. The selected checkout, other lanes, ordinary `target/` output, and lane
 evidence outside the removed output MUST remain untouched. The apply report

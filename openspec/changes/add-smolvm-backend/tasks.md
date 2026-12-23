@@ -22,7 +22,10 @@
       liveness code and no matrix-class flip before the CLI surface is verified
       against a real live smolvm install. A failed path-preserving mount check
       keeps smolvm unshipped; absent read-only/discard rootfs support means
-      `read_only_root = "unsupported"` and sealed refusal.
+      `read_only_root = "unsupported"` and sealed refusal. Verify the rootfs
+      option with a same-instance cross-pane check: write a root file in one
+      pane, read it from later enters of the same running instance, then
+      stop/start and read again; any visible write fails the check.
 - [ ] 1.4 Manually complete the observations not established by the probe:
       check 7 DNS lookup; check 9 hostname re-resolution after an IP change;
       check 10 argv while secret-bearing exec is active; and check 16 with one

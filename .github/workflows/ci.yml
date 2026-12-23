@@ -467,6 +467,43 @@ jobs:
           path: e2e-results/
           if-no-files-found: ignore
           retention-days: 14
+  # The packaged browser client (`.#thegn-web`, the bundle the server image
+  # ships) served by a disposable `thegn serve`: pair from the advertised /pair
+  # link, authenticated session list, attach, typed input, connection loss and
+  # reconnect, in Chromium. See test/web-client-smoke.sh.
+  web-client-smoke:
+    if: |-
+      ${{ github.event_name != 'pull_request' &&
+        (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/ci-setup
+        with:
+          cache-lane: nix-build
+      - name: Build the packaged web client and the binary
+        run: |
+          set -euo pipefail
+          nix build .#thegn-web --print-build-logs --out-link "$RUNNER_TEMP/web"
+          nix build .#thegn-nobridge --print-build-logs --out-link "$RUNNER_TEMP/thegn"
+      - name: Install Playwright and Chromium
+        run: |
+          set -euo pipefail
+          npm install --prefix gui/web/tests --no-save --no-package-lock playwright@1.54.2
+          node gui/web/tests/node_modules/playwright/cli.js install --with-deps chromium
+      - name: Web client smoke
+        env:
+          EVIDENCE_DIR: ${{ runner.temp }}/web-smoke
+        run: bash test/web-client-smoke.sh "$RUNNER_TEMP/thegn/bin/thegn" "$RUNNER_TEMP/web"
+      - name: Upload web smoke screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-client-smoke
+          path: ${{ runner.temp }}/web-smoke/
+          if-no-files-found: ignore
+          retention-days: 14
   macos:
     # OPT-IN (10x minute cost): runs only when dispatched with `extras: true`,
     # the same gate as `windows` and `e2e`. macos-15 = GitHub-hosted Apple

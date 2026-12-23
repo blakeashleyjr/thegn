@@ -259,7 +259,7 @@ pub fn detect_and_parse(worktree: &Path) -> Option<Result<DevContainer, ParseErr
 
 /// Parse devcontainer.json (JSONC) text into a normalized [`DevContainer`].
 pub fn parse(text: &str) -> Result<DevContainer, ParseError> {
-    let stripped = strip_jsonc(text);
+    let stripped = strip_jsonc(text)?;
     let value: Value =
         serde_json::from_str(&stripped).map_err(|e| ParseError::Json(e.to_string()))?;
     validate_collection_budgets(&value, "nested")?;
@@ -809,8 +809,8 @@ fn value_to_string(v: &Value) -> Option<String> {
 
 /// Strip JSONC (`//` line comments, `/* */` block comments, and trailing commas
 /// before `}`/`]`) to strict JSON, preserving comment-like sequences inside
-/// string literals.
-pub fn strip_jsonc(input: &str) -> String {
+/// string literals. Returns an error for an unterminated block comment.
+pub fn strip_jsonc(input: &str) -> Result<String, ParseError> {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
@@ -854,12 +854,22 @@ pub fn strip_jsonc(input: &str) -> String {
                 }
             }
             b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                // Block comment — skip to `*/`.
+                // Block comment — skip to `*/`; an unfinished one is invalid
+                // JSONC, not a comment that silently eats the rest of the file.
+                let start = i;
                 i += 2;
                 while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                     i += 1;
                 }
+                if i + 1 >= bytes.len() {
+                    return Err(ParseError::Json(format!(
+                        "unterminated block comment at byte {start}"
+                    )));
+                }
                 i += 2;
+                // Comments can separate tokens (`1/*c*/2` is not `12`), so
+                // leave a space where the comment was.
+                out.push(' ');
             }
             b',' => {
                 // Drop a trailing comma: look ahead past whitespace/comments for
@@ -882,7 +892,7 @@ pub fn strip_jsonc(input: &str) -> String {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Index of the next non-whitespace, non-comment byte at or after `start`.
@@ -943,6 +953,26 @@ mod tests {
         let d = dc(r#"{ "image": "reg.io/x//y:1", "workspaceFolder": "/a/*b*/c" }"#);
         assert_eq!(d.source, ImageSource::Image("reg.io/x//y:1".into()));
         assert_eq!(d.workspace_folder.as_deref(), Some("/a/*b*/c"));
+    }
+
+    #[test]
+    fn block_comments_do_not_merge_adjacent_tokens() {
+        // Dropping the comment without a separator used to turn `1 2` into `12`.
+        assert!(matches!(
+            parse(r#"{ "forwardPorts": [1/*two*/2] }"#),
+            Err(ParseError::Json(_))
+        ));
+        let d = dc(r#"{ "image": "x" /* comment */, "remoteUser": "vscode" }"#);
+        assert_eq!(d.remote_user.as_deref(), Some("vscode"));
+    }
+
+    #[test]
+    fn unterminated_block_comment_is_rejected() {
+        assert!(matches!(
+            parse(r#"{ "image": "alpine" } /* unfinished"#),
+            Err(ParseError::Json(_))
+        ));
+        assert!(matches!(strip_jsonc("{} /*"), Err(ParseError::Json(_))));
     }
 
     #[test]

@@ -76,10 +76,10 @@ impl ReconnectPolicy {
         if attempt == 0 || attempt > self.max_attempts {
             return None;
         }
-        let shift = (attempt - 1).min(20);
+        let factor = 1u64.checked_shl(attempt - 1).unwrap_or(u64::MAX);
         let ms = self
             .base_delay_ms
-            .saturating_mul(1u64 << shift)
+            .saturating_mul(factor)
             .min(self.max_delay_ms);
         Some(std::time::Duration::from_millis(ms))
     }
@@ -199,7 +199,7 @@ mod tests {
             max_delay_ms: 3_000,
         };
         assert_eq!(capped.backoff(10).unwrap().as_millis(), 3000, "cap holds");
-        assert_eq!(capped.backoff(25).unwrap().as_millis(), 3000, "shift clamp");
+        assert_eq!(capped.backoff(25).unwrap().as_millis(), 3000, "cap holds");
     }
 
     #[test]
@@ -352,6 +352,19 @@ mod tests {
             policy.backoff(u32::MAX),
             Some(Duration::from_millis(u64::MAX))
         );
+    }
+
+    #[test]
+    fn backoff_keeps_growing_past_the_old_shift_clamp() {
+        // A ceiling far above `base * 2^20` must still be reached by doubling.
+        let policy = ReconnectPolicy {
+            max_attempts: 30,
+            base_delay_ms: 1,
+            max_delay_ms: u64::MAX,
+        };
+        assert_eq!(policy.backoff(21).unwrap().as_millis(), 1 << 20);
+        assert_eq!(policy.backoff(22).unwrap().as_millis(), 1 << 21);
+        assert_eq!(policy.backoff(30).unwrap().as_millis(), 1 << 29);
     }
 
     #[test]

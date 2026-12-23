@@ -143,7 +143,9 @@ pub fn provider_base(name: &str) -> &str {
 pub fn split_keys(raw: &str) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for k in raw.split(['\n', '\r', '\t', ' ', ',', ';']) {
+    for k in raw.split(|character: char| {
+        character.is_whitespace() || matches!(character, ',' | ';')
+    }) {
         let k = k.trim();
         if k.is_empty() || !seen.insert(k.to_string()) {
             continue;
@@ -221,5 +223,11 @@ mod tests {
         let keys = split_keys("a, b\nc;a  d");
         assert_eq!(keys, vec!["a", "b", "c", "d"]);
         assert!(split_keys("   ").is_empty());
+    }
+
+    #[test]
+    fn split_keys_splits_on_all_whitespace() {
+        let keys = split_keys("a\u{0b}b\u{0c}c\u{00a0}d");
+        assert_eq!(keys, vec!["a", "b", "c", "d"]);
     }
 }

@@ -6,7 +6,7 @@
 //! callers surface the results as worktree-template/layout sources.
 
 use anyhow::{Context, Result, bail};
-use std::path::Path;
+use std::path::{Component, Path};
 
 /// One window of an imported layout: a name plus the optional cwd/command it
 /// was declared with. Missing fields default to "a plain shell in the layout
@@ -76,13 +76,36 @@ fn cd_for(root: &str, cwd: &str) -> Option<String> {
     if !absolute {
         return Some(format!("cd {}", sh_quote(&format!("./{cwd}"))));
     }
+    // A `..` that climbs above the root (`/repo/../etc`) leaves the project,
+    // so it is not "under the root": rebasing it would `cd` beside the
+    // worktree instead of where the window was declared. A `..` balanced by a
+    // preceding component (`/repo/sub/../api`) stays inside and is rebased.
     if !root.is_empty()
         && let Ok(relative) = cwd_path.strip_prefix(root_path)
     {
         if relative.as_os_str().is_empty() {
             return None;
         }
-        if let Some(relative) = relative.to_str() {
+        let mut depth = 0usize;
+        let mut contained = true;
+        for component in relative.components() {
+            match component {
+                Component::Normal(_) => depth += 1,
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if depth == 0 {
+                        contained = false;
+                        break;
+                    }
+                    depth -= 1;
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    contained = false;
+                    break;
+                }
+            }
+        }
+        if contained && let Some(relative) = relative.to_str() {
             return Some(format!("cd {}", sh_quote(&format!("./{relative}"))));
         }
     }
@@ -505,6 +528,46 @@ name = "scratch"
         assert_eq!(
             root.to_worktree_template().commands,
             vec!["cd './api' && { cargo run; }"]
+        );
+    }
+
+    /// An absolute cwd that names the root but climbs out of it with `..`
+    /// is outside the project: entered as written, never rebased onto the
+    /// worktree (which would land in `<worktree>/../etc`).
+    #[test]
+    fn to_worktree_template_does_not_rebase_a_cwd_that_climbs_out_of_root() {
+        let win = |cwd: &str| ImportedWindow {
+            name: "w".into(),
+            cwd: Some(cwd.into()),
+            command: Some("ls".into()),
+        };
+        let layout = ImportedLayout {
+            name: "p".into(),
+            root: "/repo".into(),
+            windows: vec![
+                win("/repo/../etc"),
+                win("/repo/api/../../srv"),
+                win("/repo/api"),
+                win("/repo/sub/../api"),
+            ],
+        };
+        assert_eq!(
+            layout.to_worktree_template().commands,
+            vec![
+                "cd '/repo/../etc' && { ls; }",
+                "cd '/repo/api/../../srv' && { ls; }",
+                "cd './api' && { ls; }",
+                "cd './sub/../api' && { ls; }",
+            ]
+        );
+        let home = ImportedLayout {
+            name: "h".into(),
+            root: "~/code/widget".into(),
+            windows: vec![win("~/code/widget/../other")],
+        };
+        assert_eq!(
+            home.to_worktree_template().commands,
+            vec!["cd ~/'code/widget/../other' && { ls; }"]
         );
     }
 

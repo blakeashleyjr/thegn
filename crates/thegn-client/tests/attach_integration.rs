@@ -6,6 +6,10 @@
 //! snapshot then deltas, reconnect with a history-free resnapshot and stale
 //! delta discard, and a typed transport error (never a session exit) when the
 //! daemon drops the socket.
+//!
+//! Every test but the two unix-socket specific ones runs over the unix socket
+//! and, with `--features iroh`, over a direct Iroh endpoint as well
+//! (`via/mod.rs`).
 
 #![cfg(unix)]
 
@@ -20,16 +24,19 @@ use thegn_client::{
 };
 #[path = "chaos/mod.rs"]
 mod chaos;
+#[macro_use]
+#[path = "via/mod.rs"]
+mod via;
 use chaos::{ChaosLink, Fault};
 use thegn_core::control_wire::EventFrame as CoreFrame;
 use thegn_core::db::Db;
 use thegn_core::store::LeaseRow;
-use thegn_svc::control::http::{ControlState, router};
+use thegn_svc::control::http::ControlState;
 use thegn_svc::control::{
     AttachKind as SvcKind, AttachReply, ControlApi, ControlError, ControlResult, GitFileStatus,
     OpenSpec, SessionInfo,
 };
-use thegn_svc::ipc::{BindOutcome, IpcConnectInfo, IpcEndpoint, IpcListener};
+use via::{Served, Via, serve};
 
 /// One scripted attach: the snapshot sequence, the frames queued behind it,
 /// and whether the daemon then drops the connection.
@@ -244,20 +251,10 @@ impl ControlApi for MockApi {
 
 struct Daemon {
     api: Arc<MockApi>,
-    socket: std::path::PathBuf,
-    _dir: tempfile::TempDir,
-    server: tokio::task::JoinHandle<()>,
+    served: Served,
 }
 
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        self.server.abort();
-    }
-}
-
-async fn daemon(scripts: Vec<Script>) -> Daemon {
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("control.sock");
+async fn daemon(via: Via, scripts: Vec<Script>) -> Daemon {
     let api = Arc::new(MockApi {
         scripts: Mutex::new(scripts.into()),
         ..Default::default()
@@ -278,31 +275,14 @@ async fn daemon(scripts: Vec<Script>) -> Daemon {
         shutdown: Default::default(),
         input_idempotency: Default::default(),
     };
-    let BindOutcome::Bound(listener) =
-        IpcListener::bind_exclusive(&IpcEndpoint::for_socket_path(&socket))
-            .await
-            .unwrap()
-    else {
-        panic!("a fresh temp socket cannot already be served");
-    };
-    let app = router(state).into_make_service_with_connect_info::<IpcConnectInfo>();
-    let server = tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
-            panic!("control server: {e}");
-        }
-    });
     Daemon {
         api,
-        socket,
-        _dir: dir,
-        server,
+        served: serve(via, state).await,
     }
 }
 
 fn client(d: &Daemon, policy: ReconnectPolicy) -> Client {
-    Client::connect(Endpoint::Unix(d.socket.clone()))
-        .unwrap()
-        .with_reconnect(policy)
+    thegn_client::Client::new(d.served.transport()).with_reconnect(policy)
 }
 
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -322,7 +302,7 @@ async fn next_frame(stream: &mut thegn_client::LiveStream) -> EventFrame {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lists_sessions_over_the_unix_socket() {
-    let d = daemon(vec![]).await;
+    let d = daemon(Via::Unix, vec![]).await;
     let sessions = client(&d, ReconnectPolicy::never())
         .list_sessions()
         .await
@@ -332,13 +312,15 @@ async fn lists_sessions_over_the_unix_socket() {
     assert_eq!((sessions[0].rows, sessions[0].cols), (24, 80));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn hello_first_then_snapshot_then_deltas_and_input() {
-    let d = daemon(vec![Script {
-        snapshot_seq: 5,
-        frames: vec![delta("s1", 6), delta("s1", 7)],
-        drop_after: false,
-    }])
+async fn hello_first_then_snapshot_then_deltas_and_input(via: Via) {
+    let d = daemon(
+        via,
+        vec![Script {
+            snapshot_seq: 5,
+            frames: vec![delta("s1", 6), delta("s1", 7)],
+            drop_after: false,
+        }],
+    )
     .await;
     let c = client(&d, ReconnectPolicy::never());
     let mut s = c
@@ -386,28 +368,30 @@ async fn hello_first_then_snapshot_then_deltas_and_input() {
     assert_eq!(d.api.attaches.lock().unwrap()[0], (client_id, true));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reconnect_resnapshots_and_discards_stale_deltas() {
-    let d = daemon(vec![
-        Script {
-            snapshot_seq: 5,
-            frames: vec![delta("s1", 6)],
-            drop_after: true,
-        },
-        Script {
-            snapshot_seq: 20,
-            frames: vec![
-                delta("s1", 19),
-                delta("s1", 20),
-                delta("s1", 21),
-                CoreFrame::SessionExit {
-                    session: "s1".into(),
-                    code: Some(0),
-                },
-            ],
-            drop_after: true,
-        },
-    ])
+async fn reconnect_resnapshots_and_discards_stale_deltas(via: Via) {
+    let d = daemon(
+        via,
+        vec![
+            Script {
+                snapshot_seq: 5,
+                frames: vec![delta("s1", 6)],
+                drop_after: true,
+            },
+            Script {
+                snapshot_seq: 20,
+                frames: vec![
+                    delta("s1", 19),
+                    delta("s1", 20),
+                    delta("s1", 21),
+                    CoreFrame::SessionExit {
+                        session: "s1".into(),
+                        code: Some(0),
+                    },
+                ],
+                drop_after: true,
+            },
+        ],
+    )
     .await;
     let policy = ReconnectPolicy {
         base: Duration::from_millis(10),
@@ -470,13 +454,15 @@ async fn reconnect_resnapshots_and_discards_stale_deltas() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_abrupt_close_is_a_transport_error_not_an_exit() {
-    let d = daemon(vec![Script {
-        snapshot_seq: 1,
-        frames: vec![delta("s1", 2)],
-        drop_after: true,
-    }])
+async fn an_abrupt_close_is_a_transport_error_not_an_exit(via: Via) {
+    let d = daemon(
+        via,
+        vec![Script {
+            snapshot_seq: 1,
+            frames: vec![delta("s1", 2)],
+            drop_after: true,
+        }],
+    )
     .await;
     let mut s = client(&d, ReconnectPolicy::never())
         .attach("s1", AttachKind::Interactive, 24, 80)
@@ -497,9 +483,8 @@ async fn an_abrupt_close_is_a_transport_error_not_an_exit() {
     assert_eq!(next(&mut s).await, Ok(None));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unknown_session_is_refused_before_the_greeting() {
-    let d = daemon(vec![]).await;
+async fn an_unknown_session_is_refused_before_the_greeting(via: Via) {
+    let d = daemon(via, vec![]).await;
     let err = client(&d, ReconnectPolicy::never())
         .attach("missing", AttachKind::Observer, 24, 80)
         .await
@@ -525,15 +510,17 @@ async fn an_absent_daemon_is_a_connect_error() {
     ));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chaos_half_open_holds_attach_frames_until_link_resumes() {
-    let d = daemon(vec![Script {
-        snapshot_seq: 1,
-        frames: vec![],
-        drop_after: false,
-    }])
+async fn chaos_half_open_holds_attach_frames_until_link_resumes(via: Via) {
+    let d = daemon(
+        via,
+        vec![Script {
+            snapshot_seq: 1,
+            frames: vec![],
+            drop_after: false,
+        }],
+    )
     .await;
-    let transport = thegn_client::default_transport(Endpoint::Unix(d.socket.clone())).unwrap();
+    let transport = d.served.transport();
     let link = ChaosLink::new(transport, Fault::HalfOpen);
     let mut s = thegn_client::Client::new(link.clone())
         .with_reconnect(ReconnectPolicy::never())
@@ -576,7 +563,7 @@ async fn attach_via(
     fault: Fault,
     policy: ReconnectPolicy,
 ) -> (Arc<ChaosLink>, Client, thegn_client::LiveStream) {
-    let transport = thegn_client::default_transport(Endpoint::Unix(d.socket.clone())).unwrap();
+    let transport = d.served.transport();
     let link = ChaosLink::new(transport, fault);
     let client = thegn_client::Client::new(link.clone()).with_reconnect(policy);
     let mut stream = client
@@ -616,20 +603,22 @@ async fn expect_resnapshot(s: &mut thegn_client::LiveStream, seq: u64) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chaos_reordered_deltas_are_never_applied_out_of_order() {
-    let d = daemon(vec![
-        Script {
-            snapshot_seq: 1,
-            frames: vec![],
-            drop_after: false,
-        },
-        Script {
-            snapshot_seq: 10,
-            frames: vec![],
-            drop_after: false,
-        },
-    ])
+async fn chaos_reordered_deltas_are_never_applied_out_of_order(via: Via) {
+    let d = daemon(
+        via,
+        vec![
+            Script {
+                snapshot_seq: 1,
+                frames: vec![],
+                drop_after: false,
+            },
+            Script {
+                snapshot_seq: 10,
+                frames: vec![],
+                drop_after: false,
+            },
+        ],
+    )
     .await;
     let (link, _c, mut s) = attach_via(&d, Fault::HalfOpen, quick_reconnect()).await;
     link.reorder_next_frames();
@@ -642,20 +631,22 @@ async fn chaos_reordered_deltas_are_never_applied_out_of_order() {
     s.detach().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chaos_a_lost_delta_is_repaired_by_a_resnapshot() {
-    let d = daemon(vec![
-        Script {
-            snapshot_seq: 1,
-            frames: vec![],
-            drop_after: false,
-        },
-        Script {
-            snapshot_seq: 10,
-            frames: vec![],
-            drop_after: false,
-        },
-    ])
+async fn chaos_a_lost_delta_is_repaired_by_a_resnapshot(via: Via) {
+    let d = daemon(
+        via,
+        vec![
+            Script {
+                snapshot_seq: 1,
+                frames: vec![],
+                drop_after: false,
+            },
+            Script {
+                snapshot_seq: 10,
+                frames: vec![],
+                drop_after: false,
+            },
+        ],
+    )
     .await;
     let (link, _c, mut s) = attach_via(&d, Fault::HalfOpen, quick_reconnect()).await;
     link.drop_next_frames(1);
@@ -666,13 +657,15 @@ async fn chaos_a_lost_delta_is_repaired_by_a_resnapshot() {
     s.detach().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chaos_a_truncated_attach_frame_is_a_typed_error() {
-    let d = daemon(vec![Script {
-        snapshot_seq: 1,
-        frames: vec![],
-        drop_after: false,
-    }])
+async fn chaos_a_truncated_attach_frame_is_a_typed_error(via: Via) {
+    let d = daemon(
+        via,
+        vec![Script {
+            snapshot_seq: 1,
+            frames: vec![],
+            drop_after: false,
+        }],
+    )
     .await;
     let (link, _c, mut s) = attach_via(&d, Fault::HalfOpen, ReconnectPolicy::never()).await;
     link.truncate_next_frame();
@@ -684,14 +677,16 @@ async fn chaos_a_truncated_attach_frame_is_a_typed_error() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chaos_latency_delays_but_never_loses_or_reorders_frames() {
+async fn chaos_latency_delays_but_never_loses_or_reorders_frames(via: Via) {
     let frames: Vec<CoreFrame> = (2..=40).map(|n| delta("s1", n)).collect();
-    let d = daemon(vec![Script {
-        snapshot_seq: 1,
-        frames,
-        drop_after: false,
-    }])
+    let d = daemon(
+        via,
+        vec![Script {
+            snapshot_seq: 1,
+            frames,
+            drop_after: false,
+        }],
+    )
     .await;
     let (_link, _c, mut s) = attach_via(
         &d,
@@ -708,20 +703,22 @@ async fn chaos_latency_delays_but_never_loses_or_reorders_frames() {
     assert_eq!(s.discarded(), 0);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chaos_a_severed_attach_reconnects_with_a_resnapshot() {
-    let d = daemon(vec![
-        Script {
-            snapshot_seq: 1,
-            frames: vec![],
-            drop_after: false,
-        },
-        Script {
-            snapshot_seq: 7,
-            frames: vec![],
-            drop_after: false,
-        },
-    ])
+async fn chaos_a_severed_attach_reconnects_with_a_resnapshot(via: Via) {
+    let d = daemon(
+        via,
+        vec![
+            Script {
+                snapshot_seq: 1,
+                frames: vec![],
+                drop_after: false,
+            },
+            Script {
+                snapshot_seq: 7,
+                frames: vec![],
+                drop_after: false,
+            },
+        ],
+    )
     .await;
     let (link, _c, mut s) = attach_via(&d, Fault::HalfOpen, quick_reconnect()).await;
     link.sever();
@@ -755,10 +752,9 @@ async fn chaos_a_severed_attach_reconnects_with_a_resnapshot() {
 // retried behind the caller's back.
 // ---------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chaos_a_mutation_retried_after_a_lost_response_runs_once() {
-    let d = daemon(vec![]).await;
-    let transport = thegn_client::default_transport(Endpoint::Unix(d.socket.clone())).unwrap();
+async fn chaos_a_mutation_retried_after_a_lost_response_runs_once(via: Via) {
+    let d = daemon(via, vec![]).await;
+    let transport = d.served.transport();
     let link = ChaosLink::new(transport, Fault::DropResponse);
     let c = thegn_client::Client::new(link.clone());
     let body = serde_json::json!({ "title": "deploy finished" });
@@ -790,10 +786,9 @@ async fn chaos_a_mutation_retried_after_a_lost_response_runs_once() {
 /// client must not retry on its own: one call is one request, the lost
 /// response is surfaced as an error, and only the caller's explicit second
 /// call runs the mutation again (it is a new operation, not a duplicate).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chaos_an_unkeyed_mutation_with_a_lost_response_is_surfaced_not_retried() {
-    let d = daemon(vec![]).await;
-    let transport = thegn_client::default_transport(Endpoint::Unix(d.socket.clone())).unwrap();
+async fn chaos_an_unkeyed_mutation_with_a_lost_response_is_surfaced_not_retried(via: Via) {
+    let d = daemon(via, vec![]).await;
+    let transport = d.served.transport();
     let link = ChaosLink::new(transport, Fault::DropResponse);
     let c = thegn_client::Client::new(link.clone());
     let body = serde_json::json!({ "title": "unkeyed" });
@@ -826,20 +821,22 @@ async fn chaos_an_unkeyed_mutation_with_a_lost_response_is_surfaced_not_retried(
     assert_eq!(d.api.pushes.lock().unwrap().len(), 2);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chaos_input_retried_after_a_lost_response_is_typed_once() {
-    let d = daemon(vec![
-        Script {
-            snapshot_seq: 1,
-            frames: vec![],
-            drop_after: false,
-        },
-        Script {
-            snapshot_seq: 1,
-            frames: vec![],
-            drop_after: false,
-        },
-    ])
+async fn chaos_input_retried_after_a_lost_response_is_typed_once(via: Via) {
+    let d = daemon(
+        via,
+        vec![
+            Script {
+                snapshot_seq: 1,
+                frames: vec![],
+                drop_after: false,
+            },
+            Script {
+                snapshot_seq: 1,
+                frames: vec![],
+                drop_after: false,
+            },
+        ],
+    )
     .await;
     let (link, _c, mut stream) = attach_via(&d, Fault::HalfOpen, ReconnectPolicy::default()).await;
     link.drop_next_frames(1); // lose the first InputAck after the daemon applies input
@@ -879,13 +876,15 @@ async fn chaos_input_retried_after_a_lost_response_is_typed_once() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chaos_input_sent_into_a_half_open_socket_is_not_lost_silently() {
-    let d = daemon(vec![Script {
-        snapshot_seq: 1,
-        frames: vec![],
-        drop_after: false,
-    }])
+async fn chaos_input_sent_into_a_half_open_socket_is_not_lost_silently(via: Via) {
+    let d = daemon(
+        via,
+        vec![Script {
+            snapshot_seq: 1,
+            frames: vec![],
+            drop_after: false,
+        }],
+    )
     .await;
     let (link, _c, mut s) = attach_via(&d, Fault::HalfOpen, ReconnectPolicy::never()).await;
     assert!(s.supports("input-ack.v1"));
@@ -908,20 +907,22 @@ async fn chaos_input_sent_into_a_half_open_socket_is_not_lost_silently() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chaos_input_queued_during_a_blackout_is_not_replayed_stale() {
-    let d = daemon(vec![
-        Script {
-            snapshot_seq: 1,
-            frames: vec![],
-            drop_after: false,
-        },
-        Script {
-            snapshot_seq: 5,
-            frames: vec![],
-            drop_after: false,
-        },
-    ])
+async fn chaos_input_queued_during_a_blackout_is_not_replayed_stale(via: Via) {
+    let d = daemon(
+        via,
+        vec![
+            Script {
+                snapshot_seq: 1,
+                frames: vec![],
+                drop_after: false,
+            },
+            Script {
+                snapshot_seq: 5,
+                frames: vec![],
+                drop_after: false,
+            },
+        ],
+    )
     .await;
     let (link, _c, mut s) = attach_via(&d, Fault::HalfOpen, quick_reconnect()).await;
     // The replay window is the sender's own setting; a short one keeps the
@@ -957,13 +958,15 @@ async fn chaos_input_queued_during_a_blackout_is_not_replayed_stale() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chaos_cancelling_next_mid_send_keeps_queued_input() {
-    let d = daemon(vec![Script {
-        snapshot_seq: 1,
-        frames: vec![],
-        drop_after: false,
-    }])
+async fn chaos_cancelling_next_mid_send_keeps_queued_input(via: Via) {
+    let d = daemon(
+        via,
+        vec![Script {
+            snapshot_seq: 1,
+            frames: vec![],
+            drop_after: false,
+        }],
+    )
     .await;
     let (link, _c, mut s) = attach_via(&d, Fault::HalfOpen, ReconnectPolicy::never()).await;
     link.pause();
@@ -994,13 +997,15 @@ async fn chaos_cancelling_next_mid_send_keeps_queued_input() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn attach_input_queue_is_bounded_by_bytes() {
-    let d = daemon(vec![Script {
-        snapshot_seq: 1,
-        frames: vec![],
-        drop_after: false,
-    }])
+async fn attach_input_queue_is_bounded_by_bytes(via: Via) {
+    let d = daemon(
+        via,
+        vec![Script {
+            snapshot_seq: 1,
+            frames: vec![],
+            drop_after: false,
+        }],
+    )
     .await;
     let (_link, _c, s) = attach_via(&d, Fault::HalfOpen, ReconnectPolicy::never()).await;
     let sender = s.sender();
@@ -1009,4 +1014,41 @@ async fn attach_input_queue_is_bounded_by_bytes() {
         sender.send_input(vec![1]),
         Err(ClientError::Unsupported("outgoing queue limit exceeded"))
     );
+}
+
+async fn requests_reach_the_daemon_and_use_the_relay_when_one_is_configured(via: Via) {
+    let d = daemon(via, vec![]).await;
+    let sessions = client(&d, ReconnectPolicy::never())
+        .list_sessions()
+        .await
+        .unwrap();
+    assert_eq!(sessions.len(), 1);
+    if via == Via::Unix {
+        assert_eq!(d.served.relay_accepts(), None);
+    }
+    if let Some(accepts) = d.served.relay_accepts() {
+        assert!(accepts > 0, "the relay-only path never reached the relay");
+    }
+}
+
+over_each_transport! {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    requests_reach_the_daemon_and_use_the_relay_when_one_is_configured,
+    hello_first_then_snapshot_then_deltas_and_input,
+    reconnect_resnapshots_and_discards_stale_deltas,
+    an_abrupt_close_is_a_transport_error_not_an_exit,
+    an_unknown_session_is_refused_before_the_greeting,
+    chaos_half_open_holds_attach_frames_until_link_resumes,
+    chaos_reordered_deltas_are_never_applied_out_of_order,
+    chaos_a_lost_delta_is_repaired_by_a_resnapshot,
+    chaos_a_truncated_attach_frame_is_a_typed_error,
+    chaos_latency_delays_but_never_loses_or_reorders_frames,
+    chaos_a_severed_attach_reconnects_with_a_resnapshot,
+    chaos_a_mutation_retried_after_a_lost_response_runs_once,
+    chaos_an_unkeyed_mutation_with_a_lost_response_is_surfaced_not_retried,
+    chaos_input_retried_after_a_lost_response_is_typed_once,
+    chaos_input_sent_into_a_half_open_socket_is_not_lost_silently,
+    chaos_input_queued_during_a_blackout_is_not_replayed_stale,
+    chaos_cancelling_next_mid_send_keeps_queued_input,
+    attach_input_queue_is_bounded_by_bytes,
 }

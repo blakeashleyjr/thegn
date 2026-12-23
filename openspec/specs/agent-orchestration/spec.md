@@ -570,6 +570,31 @@ evidence for a run MUST be bounded in both line count and line length.
 - **THEN** the run is classified as a build break, because no later signal in
   that output says anything until the code compiles
 
+#### Scenario: A Mix compile failure is a build break
+
+- **WHEN** an `elixir` validation run prints Mix's `== Compilation error in
+  file` banner or a top-level `** (CompileError)`, `** (SyntaxError)`, or
+  `** (TokenMissingError)` at the start of a line
+- **THEN** the run is classified as a build break, even when a test runner also
+  prints failure output, and its stored evidence keeps the compiler diagnostic
+
+#### Scenario: An ExUnit failure raising a compiler exception stays a test failure
+
+- **WHEN** an `elixir` test run fails with an indented ExUnit failure block
+  whose raised exception is `CompileError`, `SyntaxError`, or
+  `TokenMissingError`, such as a test calling `Code.eval_string` or
+  `Code.compile_string`
+- **THEN** the run is classified as a test failure rather than a build break,
+  and its stored evidence keeps the failing exception line
+
+#### Scenario: A padded RSpec matcher keeps failed-example evidence
+
+- **WHEN** the configured matcher is `rspec` (or `ruby`) with surrounding
+  whitespace and a failing run prints `rspec ./…` failed-example lines
+- **THEN** the matcher is trimmed for classification and digest selection
+  alike, and the stored evidence keeps the failed-example lines rather than
+  falling back to the tail
+
 #### Scenario: A command that never ran blames nothing
 
 - **WHEN** a validation command cannot be launched, is not executable, is not
@@ -691,6 +716,13 @@ change.
 - **WHEN** a lane's commits are already an ancestor of the target branch
 - **THEN** it is reported as finished, and no validation, transition or finding
   is proposed for it
+
+#### Scenario: A lane in a closed or unrecognized status is left alone
+
+- **WHEN** a roster row's status is a closed lane disposition (landed,
+  superseded, or keep) or an unrecognized stored status
+- **THEN** the supervisor holds the lane, proposing no validation, transition
+  or finding for it
 
 #### Scenario: Deciding twice over unchanged facts decides the same thing
 

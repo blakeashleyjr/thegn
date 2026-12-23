@@ -32,7 +32,9 @@ definition remains blocked until live evidence is recorded.
   unverified result.
 - **WS07-P2-03 and later** remain gated; no shipped definition or implementation
   is authorized by an unrun probe.
-- **Affected spec:** `sandbox` receives two ADDED requirements. This change does
+- **Affected spec:** `sandbox` receives three ADDED requirements, the third (sealed refuses
+  guest-kernel backends without a read-only root) recording owner decision
+  O23. This change does
   not modify “Backends are described by one profile table,” which WS02 owns.
 - **No code, config, help page, or database change.**
 

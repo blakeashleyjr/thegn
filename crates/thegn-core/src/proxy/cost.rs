@@ -484,7 +484,10 @@ pub fn versioned_receipt(
             continue;
         }
         let Some(count) = count else {
-            if tariff.rate(category).is_some() {
+            // Without any tariff rates every category is potentially billable,
+            // so an unreported counter leaves the estimate unknown; reported
+            // zeros still price to an exact zero.
+            if tariff.rate(category).is_some() || tariff.rates.is_empty() {
                 missing = true;
             }
             continue;
@@ -796,6 +799,38 @@ mod versioned_tests {
             old.rates.iter().map(|(category, rate)| (*category, *rate)),
         );
         assert_ne!(old.revision(), same_rates_new_window.revision());
+    }
+
+    #[test]
+    fn empty_tariff_does_not_price_unknown_usage_as_free() {
+        let empty = TariffRevision::new(0, "no-rates", []);
+        let receipt = versioned_receipt(&empty, ProviderUsage::default(), None, (1, 1), false);
+        assert_eq!(receipt.estimate_micro_usd, None);
+        assert_eq!(receipt.local_billed_micro_usd, None);
+        assert_eq!(receipt.cost_source, ReceiptCostSource::Unknown);
+    }
+
+    #[test]
+    fn empty_tariff_prices_explicit_zero_usage_as_zero() {
+        let empty = TariffRevision::new(0, "no-rates", []);
+        let zero_usage = ProviderUsage {
+            input: Some(0),
+            output: Some(0),
+            cache_read: Some(0),
+            cache_write_5m: Some(0),
+            cache_write_1h: Some(0),
+            reasoning: Some(0),
+            context_128k: Some(0),
+            context_200k: Some(0),
+            batch_input: Some(0),
+            batch_output: Some(0),
+            server_tool_calls: Some(0),
+            ..Default::default()
+        };
+        let receipt = versioned_receipt(&empty, zero_usage, None, (1, 1), false);
+        assert_eq!(receipt.estimate_micro_usd, Some(0));
+        assert_eq!(receipt.local_billed_micro_usd, Some(0));
+        assert_eq!(receipt.cost_source, ReceiptCostSource::PriceBookEstimate);
     }
 
     #[test]

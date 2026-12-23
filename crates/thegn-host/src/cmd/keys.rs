@@ -231,7 +231,7 @@ fn collision_lines(collisions: &[Collision]) -> Vec<String> {
                 safe(&ids.join(", "))
             ),
             Collision::Reserved { chord, id } => format!(
-                "✗ {} is bound to {}, which is reserved for the terminal",
+                "✗ {} is bound to {}, which starts with a terminal-reserved key",
                 safe(id),
                 safe(chord)
             ),
