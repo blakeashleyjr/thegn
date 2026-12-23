@@ -382,11 +382,18 @@ fn resolve_atuin_path(path: PathBuf, base: &Path, home: &Path) -> PathBuf {
 }
 
 fn push_sqlite_credential(push: &mut impl FnMut(PathBuf), path: &Path, home_canon: &Path) {
+    // Append the suffix to the native OS string: `Path::display` is lossy, so
+    // a non-UTF-8 path would name a sidecar that does not exist.
+    let sidecar = |suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
     for candidate in [
         path.to_path_buf(),
-        PathBuf::from(format!("{}-wal", path.display())),
-        PathBuf::from(format!("{}-shm", path.display())),
-        PathBuf::from(format!("{}-journal", path.display())),
+        sidecar("-wal"),
+        sidecar("-shm"),
+        sidecar("-journal"),
     ] {
         if let Some(target) = hide_target(&candidate, home_canon) {
             push(target);
@@ -934,6 +941,42 @@ mod tests {
             hidden.contains(&home.join(".aws")),
             "path was lost: {hidden:?}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn atuin_sqlite_sidecars_under_non_utf8_home_are_hidden() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let f = fixture();
+        let home = f
+            .home
+            .parent()
+            .unwrap()
+            .join(std::ffi::OsStr::from_bytes(b"home-\xfe"));
+        let data = home.join(".atuin/data");
+        std::fs::create_dir_all(&data).unwrap();
+        for name in ["meta.db", "meta.db-wal", "meta.db-shm", "key-journal"] {
+            std::fs::write(data.join(name), b"secret").unwrap();
+        }
+        let worktree = home.join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        let hidden = standard_hidden_paths_with_env(
+            &home,
+            HostOs::Linux,
+            &worktree,
+            None,
+            None,
+            None,
+            &|_: &str| None,
+        );
+        for name in ["meta.db", "meta.db-wal", "meta.db-shm", "key-journal"] {
+            assert!(
+                hidden.contains(&data.join(name)),
+                "{name} not hidden: {hidden:?}"
+            );
+        }
     }
 
     #[test]
