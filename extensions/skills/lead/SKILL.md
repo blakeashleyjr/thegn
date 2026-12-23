@@ -108,8 +108,9 @@ refused), and why.
 
 `automations_put` creates a rule that reacts to events. Rules you author are
 limited to four actions: `notify.push`, `sessions.open`, `lead.wake` and
-`pipeline.start`. `merge.add` and `tools.run` are refused. `automations_enable`, `automations_rm` and
-`automations_runs` manage and audit them. Config-defined rules are read-only.
+`pipeline.start`. `merge.add` and `tools.run` are refused. `automations_enable`,
+`automations_rm` and `automations_runs` manage and audit them. Config-defined
+rules are read-only.
 `autopilot.run` is config-only and capped at `review`; never attempt to create
 or enable it through Lead tools. Automation budgets and the operator's pause
 cover autopilot as well as Lead spawns.
