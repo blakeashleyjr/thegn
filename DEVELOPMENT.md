@@ -263,7 +263,8 @@ pass is a THIRD full-workspace compile (after clippy's and nextest's) and this
 repo has no runnable doctests to show for it: every doc fence is tagged non-Rust
 or `ignore`. It runs only in the CI `doc` job, not in `just ci`;
 `test/doctest-fence-guard.py` in `just ratchets` fails if a fence rustdoc would
-compile is added.
+compile is added. The guard permits `text`, `ignore`, `sh`, `bash`, `toml`,
+`json`, `no_run`, and `compile_fail` fences.
 
 **A `PreToolUse` hook enforces this policy for AI agents** (`.claude/settings.json`
 → `test/heavy-guard.sh`): the full-workspace gates are refused with a pointer to

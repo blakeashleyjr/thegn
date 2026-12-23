@@ -132,6 +132,34 @@ The workspace SHALL enable `clippy::let_underscore_future` (deny) — a dropped 
 - **WHEN** a `let _ = some_async_fn();` is written
 - **THEN** clippy fails the build
 
+### Requirement: Doctest compilation is guarded when it is excluded from `ci`
+
+The `test-doc` recipe SHALL remain available to the CI `doc` job, but SHALL
+remain outside the `ci` recipe to avoid another full-workspace compile there.
+The source-only ratchets SHALL run `test/doctest-fence-guard.py`, which scans
+Rust line doc comments under `crates/` and fails for fences rustdoc may compile.
+Fences tagged `text`, `ignore`, `sh`, `bash`, `toml`, `json`, `no_run`, or
+`compile_fail` are permitted. Markdown blockquote and list containers SHALL
+not hide a fence, and ordinary Rust comments, block comments, and string
+literals SHALL not be treated as doc comments.
+
+#### Scenario: A compiled doctest fence is added
+
+- **WHEN** a runnable fence is added to a Rust line doc comment, including
+  inside a Markdown blockquote or list item
+- **THEN** `just ratchets` fails and directs the author to tag the fence or
+  restore `test-doc` to `ci`
+
+#### Scenario: A permitted rustdoc mode is used
+
+- **WHEN** a doc fence is tagged `no_run` or `compile_fail`
+- **THEN** the doctest fence guard permits it
+
+#### Scenario: Rust source text resembles a doc comment
+
+- **WHEN** fence-like text appears in an ordinary comment or multiline string
+- **THEN** the doctest fence guard ignores it
+
 ### Requirement: Agent sessions are steered off full-workspace gates while iterating
 
 The repository's AI-harness configuration SHALL register a `PreToolUse`
