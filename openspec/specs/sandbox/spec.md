@@ -1836,6 +1836,16 @@ endpoint selects the provider default and SHALL be accepted.
 - **THEN** provisioning stops before IPv4 allocation and keeps the intent and
   managed SSH custody records for reconciliation
 
+#### Scenario: A failed create deletes an app that never gained a Machine
+
+- **WHEN** IPv4 allocation or Machine creation fails after the Fly app exists
+  and the app lists no live Machine
+- **THEN** rollback, or a later destroy of the still-pending row, deletes the
+  app on the scoped reservation alone and retires the intent and custody
+  records
+- **AND** any live Machine, managed or not, still requires the controller and
+  account metadata proof before the app is deleted
+
 ### Requirement: Fly envs are scale-to-zero, not destroy-on-idle
 
 thegn SHALL treat Fly as scale-to-zero because a stopped Fly Machine is
