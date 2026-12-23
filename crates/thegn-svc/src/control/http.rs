@@ -1852,11 +1852,10 @@ async fn publish_pairing_state(state: &ControlState, pairing_id: &str, ps: Pairi
     state.api.publish_pairing(pairing_id, &label, &scope, ps);
 }
 
-/// One-shot check that a pairing still resolves as a live approved token.
-/// Local-admin peers have no pairing row to recheck. It waits for the store
-/// lock (bounded by a deadline) instead of `try_lock`, so contention is not
-/// read as revocation. Periodic re-verification of an open stream uses
-/// `ReauthCache`, which tolerates a busy store.
+/// Admission-time check that a pairing still resolves as a live approved
+/// token. Local-admin peers have no pairing row to recheck. It waits up to
+/// 250 ms for the store and fails closed after that. Periodic re-verification
+/// of an open stream uses `ReauthCache`, which tolerates a busy store.
 pub(super) async fn pairing_is_live(state: &ControlState, ctx: &AuthCtx) -> bool {
     if ctx.pairing_id == "local" {
         return true;
@@ -5143,7 +5142,12 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                     // The frame that revoked this credential may be among the
                     // missed ones.
-                    if !pairing_is_live(&state, &ctx).await {
+                    if !reauth.still_authorised(
+                        &state.store,
+                        &ctx,
+                        now_ms(),
+                        state.device_token_max_secs,
+                    ) {
                         close_revoked_socket(&mut socket).await;
                         return;
                     }
@@ -5259,7 +5263,12 @@ pub(super) async fn events_sse(
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                             // The frame that revoked this credential may be
                             // among the missed ones.
-                            if !pairing_is_live(&state, &ctx).await {
+                            if !reauth.still_authorised(
+                                &state.store,
+                                &ctx,
+                                now_ms(),
+                                state.device_token_max_secs,
+                            ) {
                                 return None;
                             }
                             if filter.signal_lag {

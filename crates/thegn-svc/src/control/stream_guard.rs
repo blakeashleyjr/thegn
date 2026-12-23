@@ -165,9 +165,7 @@ impl ReauthCache {
         self.consecutive_errors < 3
             && self
                 .last_success
-                .is_some_and(|checked| {
-                    now.saturating_duration_since(checked) <= REAUTH_PERIOD * 3
-                })
+                .is_some_and(|checked| now.saturating_duration_since(checked) <= REAUTH_PERIOD * 3)
     }
 }
 
@@ -552,6 +550,13 @@ mod reauth_cache_tests {
             !cache.tolerate_store_error(now),
             "third consecutive miss fails closed"
         );
+    }
+
+    #[test]
+    fn record_success_makes_the_first_busy_miss_tolerable() {
+        let mut cache = ReauthCache::default();
+        cache.record_success();
+        assert!(cache.tolerate_store_error(std::time::Instant::now()));
     }
 
     #[test]
