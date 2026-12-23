@@ -1146,6 +1146,73 @@ fn a_cancel_kills_the_remote_process_group() {
 }
 
 #[test]
+fn a_kill_without_ps_session_ids_still_stops_the_group() {
+    if cfg!(windows) {
+        return;
+    }
+    #[cfg(unix)]
+    a_kill_without_ps_session_ids_still_stops_the_group_unix();
+}
+
+#[cfg(unix)]
+fn a_kill_without_ps_session_ids_still_stops_the_group_unix() {
+    let rig = Rig::new(QUICK_CARGO);
+    let real_ps = std::process::Command::new("sh")
+        .args(["-c", "command -v ps"])
+        .output()
+        .unwrap();
+    let real_ps = String::from_utf8_lossy(&real_ps.stdout).trim().to_owned();
+    assert!(!real_ps.is_empty(), "could not find the real ps executable");
+    write_exec(
+        &rig.home.join(".cargo/bin/ps"),
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in *sid*) echo \"ps: sid: keyword not found\" >&2; exit 1 ;; esac\n\
+             exec '{}' \"$@\"\n",
+            real_ps
+        ),
+    );
+
+    use std::os::unix::process::CommandExt;
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "sleep 60 & wait"])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let waiter = std::thread::spawn(move || child.wait().unwrap());
+
+    let run = rig.base().join("runs/demo/kill-bsd");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(run.join("pid"), format!("{pid}\n")).unwrap();
+    let out = rig
+        .runner()
+        .exec(
+            &scripts::kill(),
+            &["demo".to_owned(), "kill-bsd".to_owned()],
+            fast().kill_timeout,
+        )
+        .unwrap();
+    if !out.ok() {
+        let pid_text = pid.to_string();
+        drop(std::process::Command::new("sh")
+            .args(["-c", "kill -KILL \"-$1\" 2>/dev/null || true", "t", &pid_text])
+            .status()
+            .unwrap());
+    }
+    assert!(out.ok(), "{}", out.failure());
+    let pid_text = pid.to_string();
+    let alive = std::process::Command::new("sh")
+        .args(["-c", "kill -0 \"-$1\"", "t", &pid_text])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    assert!(!alive, "the process group {pid} is gone");
+    assert!(run.join("cancelled").is_file());
+    drop(waiter.join().unwrap());
+}
+
+#[test]
 fn a_cancel_before_dispatch_sends_nothing() {
     if cfg!(windows) {
         return; // the fake builder is a POSIX sh script
