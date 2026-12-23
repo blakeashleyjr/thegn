@@ -1723,6 +1723,7 @@ impl serde::Serialize for PrQueueRow {
 // Share/forward resurrection rows live in `models` (size-capped file); the
 // `crate::db::{ShareRow, ForwardRow}` paths stay valid via this re-export.
 pub use crate::db_dispatch::DispatchAdmissionDecision;
+pub use crate::db_dispatch::PlainAdmission;
 pub use crate::db_dispatch::ResumeDispatchConflict;
 pub use crate::db_dispatch::StageLaunchIntent;
 pub use crate::db_dispatch::{DispatchNoteQuotaExceeded, NoteQuotaKind};

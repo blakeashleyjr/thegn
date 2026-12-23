@@ -1169,6 +1169,9 @@ worktree's environment pin (the same pin changed by `env set`), and
 `--track <ISSUE>` to record the
 run in the dispatch roster under an issue id. `--account <name>` qualifies the
 tracked identity with a configured tracker account and requires `--track`.
+A `waiting_human` row whose worker has exited does not block a re-run; it is
+abandoned as `superseded by dispatch N`. `--supersede` (needs `--track`) does the
+same for a live row, but does not stop the old worker session.
 
 Add `--wait` to block for completion and print the output tail. The default
 wait limit is 3600 seconds; an explicit `--timeout <SECS>` requires `--wait`
