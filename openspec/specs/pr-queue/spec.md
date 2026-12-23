@@ -484,6 +484,26 @@ notifications or status text.
 - **THEN** the queue reports it under `queued`, leaves it pending confirmation,
   and does not count it as merged or as a generic direct request
 
+#### Scenario: A follow-up read that omits the PR head is classified by the operation result
+
+- **WHEN** a direct or auto-merge request succeeds and the follow-up read omits
+  the PR head (empty `headRefOid`)
+- **THEN** the queue reports the direct request as requested or the auto-merge as
+  armed, not as stale, queued, or merged
+- **WHEN** a direct or auto-merge request is definitively refused and the
+  follow-up read omits the PR head
+- **THEN** the outcome is reported as rejected
+- **WHEN** the operation result is ambiguous and the follow-up read omits the PR
+  head
+- **THEN** the outcome is reported as unknown
+- **WHEN** the follow-up read reports merge state `QUEUED` without reporting
+  the reviewed head
+- **THEN** the queue does not report server-queue acceptance and classifies the
+  request from the operation result
+- **WHEN** the follow-up read reports the PR `MERGED` but omits the head, or both
+  the expected and observed heads are empty
+- **THEN** the outcome is reported as unknown rather than confirmed
+
 #### Scenario: A pull request closed during the merge request is recorded closed
 
 - **WHEN** a direct or auto-merge request returns and the follow-up read of the
