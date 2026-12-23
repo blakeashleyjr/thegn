@@ -82,6 +82,7 @@ pub fn normalize_admission(body: &str) -> Result<NormalizedToml, NormalizeError>
     }
 
     normalize_project_tables(root, &mut diagnostics);
+    strip_removed_workflow_tables(root, &mut diagnostics);
 
     // Preflight the encoded size arithmetic before TOML's serializer allocates.
     // Header paths repeat for every descendant table, so account for the full
@@ -202,6 +203,32 @@ fn normalize_project_tables(
             );
             canonical_table.insert(slug, item);
         }
+    }
+}
+
+/// Top-level tables of the removed declarative workflow config. Nothing ever
+/// ran them; `[[pipeline.stages]]` is the Lead's chart.
+const REMOVED_WORKFLOW_ROOTS: [&str; 2] = ["workflow", "workflows"];
+
+/// Drop `[workflow]` / `[workflows.*]` from an older config so it still loads,
+/// reporting the removal once per document however many charts it held.
+fn strip_removed_workflow_tables(
+    root: &mut toml::map::Map<String, toml::Value>,
+    diagnostics: &mut Vec<String>,
+) {
+    let mut first = None;
+    for key in REMOVED_WORKFLOW_ROOTS {
+        if root.remove(key).is_some() {
+            first.get_or_insert(key);
+        }
+    }
+    if let Some(key) = first {
+        push_diagnostic(
+            diagnostics,
+            format_args!(
+                "deprecated config key `{key}`; `[workflow]` and `[workflows.*]` were removed and are ignored, so delete them (configure `[[pipeline.stages]]` for the Lead's chart)"
+            ),
+        );
     }
 }
 
@@ -567,6 +594,32 @@ base_branch = "develop"
             canonical_key("tracker.workspace_id"),
             "tracker.workspace_id"
         );
+    }
+
+    #[test]
+    fn removed_workflow_tables_are_stripped_with_one_warning() {
+        let out = normalize(
+            "[workflow]\ndefault = \"x\"\npaused = true\n[workflows.x]\nstart = \"a\"\n[[workflows.x.steps]]\nname = \"a\"\nkind = \"land\"\n[workflows.y]\n[[pipeline.stages]]\nname = \"code\"\nagent = \"claude\"\nprompt = \"Implement.\"\n",
+        )
+        .unwrap();
+        assert_eq!(out.diagnostics.len(), 1, "{:?}", out.diagnostics);
+        assert!(
+            out.diagnostics[0].starts_with("deprecated config key `workflow`;"),
+            "{:?}",
+            out.diagnostics
+        );
+        let cfg: toml::Value = toml::from_str(&out.body).unwrap();
+        assert!(cfg.get("workflow").is_none());
+        assert!(cfg.get("workflows").is_none());
+        // The kept chart passes through untouched.
+        assert_eq!(cfg["pipeline"]["stages"][0]["name"].as_str(), Some("code"));
+
+        let only_charts =
+            normalize("[workflows.x]\n[[workflows.x.steps]]\nname = \"a\"\n").unwrap();
+        assert_eq!(only_charts.diagnostics.len(), 1);
+        assert!(only_charts.diagnostics[0].contains("`workflows`"));
+
+        assert!(normalize("[pipeline]\n").unwrap().diagnostics.is_empty());
     }
 
     #[test]

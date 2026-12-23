@@ -252,6 +252,23 @@ jobs:
         with:
           ref: ${{ needs.admit.outputs.sha }}
           persist-credentials: false
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel=$(python3 - <<'PY'
+          import tomllib
+          with open("rust-toolchain.toml", "rb") as stream:
+              print(tomllib.load(stream)["toolchain"]["channel"])
+          PY
+          )
+          rustup toolchain install "$channel" --profile minimal --no-self-update
+          rustc -V
+          rustc_version="$(rustc -V | cut -d' ' -f2)"
+          if [ "$rustc_version" != "$channel" ]; then
+            echo "::error::rustc is not the pinned $channel"
+            exit 1
+          fi
       - name: Check Nix source roots
         run: python3 -B test/nix_metadata_test.py
       - name: Install musl tools
@@ -386,6 +403,23 @@ jobs:
         with:
           ref: ${{ needs.admit.outputs.sha }}
           persist-credentials: false
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel=$(python3 - <<'PY'
+          import tomllib
+          with open("rust-toolchain.toml", "rb") as stream:
+              print(tomllib.load(stream)["toolchain"]["channel"])
+          PY
+          )
+          rustup toolchain install "$channel" --profile minimal --no-self-update
+          rustc -V
+          rustc_version="$(rustc -V | cut -d' ' -f2)"
+          if [ "$rustc_version" != "$channel" ]; then
+            echo "::error::rustc is not the pinned $channel"
+            exit 1
+          fi
       - name: Verify tag still names the admitted commit
         env:
           TAG: ${{ needs.admit.outputs.tag }}
@@ -716,13 +750,23 @@ jobs:
         with:
           ref: ${{ needs.admit.outputs.sha }}
           persist-credentials: false
-      # Same toolchain pin the ci.yml jobs use, rather than whatever rustup
-      # version the runner image happens to ship.
-      # Pinned by SHA, so the toolchain can no longer be inferred from the ref
-      # name (`@stable`) and must be named explicitly.
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: stable
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel=$(python3 - <<'PY'
+          import tomllib
+          with open("rust-toolchain.toml", "rb") as stream:
+              print(tomllib.load(stream)["toolchain"]["channel"])
+          PY
+          )
+          rustup toolchain install "$channel" --profile minimal --no-self-update
+          rustc -V
+          rustc_version="$(rustc -V | cut -d' ' -f2)"
+          if [ "$rustc_version" != "$channel" ]; then
+            echo "::error::rustc is not the pinned $channel"
+            exit 1
+          fi
       - name: Build thegn
         env:
           THEGN_RELEASE_BUILD: "1"

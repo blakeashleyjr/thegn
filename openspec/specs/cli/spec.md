@@ -29,10 +29,13 @@ confirmation prompt. A provider sandbox whose Git pull or provider file-sync
 pull fails, or that has uncommitted changes, MUST remain with its row unless
 `--discard-sandbox` is supplied;
 without `--yes`, that flag MUST require an interactive confirmation naming the
-sandbox and possible loss. Deprecated `--force` MUST warn and behave as
-`--yes --discard-sandbox`. The combined flags MUST retain forced removal's
-hook-veto override and offline remote branch resolution for this compatibility
-period. `--discard-sandbox` MUST NOT override uncertain sandbox identity,
+sandbox and possible loss. `wt rm` MUST keep local uncommitted and untracked
+files, and let Git refuse the removal, unless `--discard-changes` or deprecated
+`--force` is supplied; `--yes --discard-sandbox` MUST NOT discard local checkout
+changes. Deprecated `--force` MUST warn and behave as `--yes --discard-sandbox
+--discard-changes`. The combined flags MUST retain forced removal's hook-veto
+override and offline remote branch resolution for this compatibility period.
+`--discard-sandbox` MUST NOT override uncertain sandbox identity,
 ownership, or provider presence. A provider-confirmed not-found sandbox MAY be removed under `--yes` and
 MUST be reported as already gone. A `wt rm` short-name target that matches a
 local worktree's `{branch_prefix}{target}` branch MUST resolve without live
@@ -67,6 +70,11 @@ least one non-empty member name; an empty filter is a public usage refusal.
   from a proven-present sandbox, or finds uncommitted changes
 - **THEN** the sandbox is destroyed and the warning says that unpulled work is lost
 
+#### Scenario: Keep local untracked files when discarding a sandbox
+
+- **WHEN** `thegn wt rm <local> --yes --discard-sandbox` runs on a checkout with an untracked file
+- **THEN** removal is refused, the file survives, and the error names `--discard-changes`
+
 #### Scenario: Already missing sandbox
 
 - **WHEN** `thegn wt rm <path> --yes` finds that the provider sandbox is not found
@@ -75,7 +83,7 @@ least one non-empty member name; an empty filter is a public usage refusal.
 #### Scenario: Legacy force alias
 
 - **WHEN** `thegn wt rm <path> --force` runs
-- **THEN** it warns on stderr and behaves as `--yes --discard-sandbox`
+- **THEN** it warns on stderr and behaves as `--yes --discard-sandbox --discard-changes`
 
 #### Scenario: Missing local folders remain visible in reconciliation output
 

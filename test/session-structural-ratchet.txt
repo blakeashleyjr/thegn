@@ -1,0 +1,22 @@
+# Structural session mutation goes through crate::session_handle::SessionHandle
+# (THE-3246, D-wave epic THE-3198). Each line pins a file at its true count of
+# direct-mutation lines (see crates/thegn-host/src/session_structural_ratchet_tests.rs).
+# The list is shrink-only: a count above or below its pin fails, as does a new
+# file. Some hits are same-named methods on non-session types; they stay pinned
+# at their true count.
+actions.rs 8
+chrome.rs 1
+handlers/adopt.rs 4
+handlers/launch.rs 6
+handlers/overlay.rs 1
+handlers/pane_geometry.rs 1
+handlers/sidebar_activate.rs 1
+handlers/terminal.rs 2
+handlers/workspace_remove.rs 1
+handlers/worktree_delete.rs 1
+panes.rs 3
+pty_drain.rs 3
+review_handoff.rs 1
+run.rs 9
+search_sources.rs 1
+workspace_pool.rs 3

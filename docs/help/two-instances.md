@@ -25,7 +25,11 @@ Each instance has its own daemon, database, worktrees and config.
 `thegn` on `PATH` always means stable. `thegn-dev` (short form `tg-dev`) means
 the dev instance, with or without a command: `thegn-dev`, `thegn-dev doctor`.
 
-`just start` and `just start-dev` remain throwaway instances with their own state but the shared config.
+The instance selector also sets `THEGN_STATE_DIR` to the instance's state root.
+It outranks `XDG_STATE_HOME`, so a shell that re-exports `XDG_STATE_HOME` cannot point the dev instance at the stable database or crash directory.
+The dev instance also sets `THEGN_CACHE_DIR` and `THEGN_DATA_DIR` under `~/.thegn-devel`, which outrank `XDG_CACHE_HOME` and `XDG_DATA_HOME` for thegn's own cache and data.
+
+`just start` and `just start-dev` remain throwaway instances with their own state but the shared config. `just start` has its own home, config and state under `~/.thegn-<name>` and never reads the stable config.
 
 ## Set it up
 
@@ -106,9 +110,14 @@ stable one, and both instances mask it. `~/.thegn-devel/run` remains only the
 launcher's pidfile dir. Because the runtime dir is the login one, rootless
 podman shares the login runroot, as it does for the stable instance.
 
-The launcher leaves `PATH` alone, so `thegn` is the stable binary in a dev pane
-too; run `thegn-dev` there.
-`thegn doctor` names that mismatch ("`thegn` on PATH is X, not this binary
+The launcher also puts the dev binary's directory (`~/.thegn-devel/bin`) first
+on `PATH` for the dev TUI, the dev daemon and `--print-env`, so a pane in the dev
+instance finds the dev `thegn`. `thegn` remains the stable command outside the
+dev instance; use `thegn-dev` there. Login files can reset `PATH` and
+`XDG_STATE_HOME`, so launched panes receive the selected instance's cleaned
+environment and a local shell restores it after its rc files run. Remote and
+sandboxed launchers receive the cleaned environment without instance paths.
+`thegn doctor` names a remaining mismatch ("`thegn` on PATH is X, not this binary
 (Y)") and a pane that belongs to the other instance.
 Local `thegn api call` commands also verify the daemon's channel before making
 the request, and include the daemon's channel and state-scope identity in their

@@ -141,7 +141,6 @@ crates/thegn-host/src/cli_help.rs
 crates/thegn-host/src/clipboard.rs
 crates/thegn-host/src/cmd/attach.rs
 crates/thegn-host/src/cmd/ci.rs
-crates/thegn-host/src/cmd/config.rs
 crates/thegn-host/src/cmd/diff.rs
 crates/thegn-host/src/cmd/disk.rs
 crates/thegn-host/src/cmd/doctor.rs
@@ -323,7 +322,6 @@ crates/thegn-svc/src/bin/fake_lsp.rs
 crates/thegn-svc/src/bridge/mod.rs
 crates/thegn-svc/src/calendar/tests.rs
 crates/thegn-svc/src/control/client.rs
-crates/thegn-svc/src/control/grpc.rs
 crates/thegn-svc/src/control/http.rs
 crates/thegn-svc/src/control/tests.rs
 crates/thegn-svc/src/fly/mod.rs
