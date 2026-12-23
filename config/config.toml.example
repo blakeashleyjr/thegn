@@ -2143,14 +2143,17 @@ command = "git diff"
 # can park a row but never finish one (it writes neither `done` nor `failed`).
 # Signature lists below remain for compatibility but are not consulted.
 #
-#   enabled               master switch for automatic retry (default true)
+#   enabled               master switch (default false). INERT even when true:
+#                         no typed exit category exists yet (LD-38), so every
+#                         nonzero exit is parked and nothing is relaunched;
+#                         `config validate` and `doctor lead` warn about it
 #   max_attempts          retry budget for trusted typed evidence; no typed
 #                         evidence is wired yet, so current exits do not retry
 #   backoff_ms            base backoff; doubles per attempt, capped at 60 s
 #   transport_signatures  deprecated compatibility setting; ignored
 #   limit_signatures      deprecated compatibility setting; ignored
 # [pipeline.transport_retry]
-# enabled = true
+# enabled = false
 # max_attempts = 3
 # backoff_ms = 2000
 # transport_signatures = ["connection error.", "overloaded_error", "bad gateway"]

@@ -499,6 +499,14 @@ pub fn validate_diagnostics_with_policy(
                 message: message.to_string(),
             });
         }
+        if let Some(message) =
+            crate::config_pipeline::transport_retry_inert_warning(&cfg.pipeline.transport_retry)
+        {
+            diagnostics.push(ValidationDiagnostic {
+                severity: ValidationSeverity::Warning,
+                message,
+            });
+        }
         diagnostics.extend(
             crate::config_calendar::display_warnings(&cfg.calendar)
                 .into_iter()

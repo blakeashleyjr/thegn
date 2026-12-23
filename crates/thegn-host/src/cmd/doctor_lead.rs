@@ -395,6 +395,19 @@ pub(crate) fn check_supervisor(f: &SupervisorFacts) -> Check {
     }
 }
 
+/// `[pipeline.transport_retry]`: `Some` only when enabled, because it is inert
+/// until typed exit categories land (LD-38).
+pub(crate) fn check_transport_retry(warning: Option<String>) -> Option<Check> {
+    warning.map(|text| {
+        check(
+            "transport_retry",
+            Level::Warn,
+            text,
+            Some("set [pipeline.transport_retry] enabled = false"),
+        )
+    })
+}
+
 pub(crate) struct MergeFacts {
     pub gate_on: bool,
     pub gate_command_set: bool,
@@ -852,6 +865,11 @@ pub(crate) fn inspect(cfg: &Config) -> LeadReadiness {
                 missing_tasks,
                 test_timeout_secs: cfg.limits.test_timeout_secs,
             }));
+            checks.extend(check_transport_retry(
+                thegn_core::config_pipeline::transport_retry_inert_warning(
+                    &cfg.pipeline.transport_retry,
+                ),
+            ));
             let mq = &cfg.merge_queue;
             checks.push(check_merge(&MergeFacts {
                 gate_on: mq.gate_on,
@@ -1481,6 +1499,14 @@ mod tests {
             Level::Warn
         );
         assert_eq!(lv(&check_supervisor(&f(true, 2, vec![], 0))), Level::Warn);
+    }
+
+    #[test]
+    fn transport_retry_listed_only_when_enabled() {
+        assert!(check_transport_retry(None).is_none());
+        let c = check_transport_retry(Some("inert".into())).expect("listed");
+        assert_eq!(c.level, Level::Warn);
+        assert_eq!(c.id, "transport_retry");
     }
 
     #[test]
