@@ -1051,7 +1051,6 @@ pub fn section_rows(
     cols: usize,
     rows: usize,
 ) -> usize {
-    let header_len = header_rows(model, false, cols).len();
     // At Full width, and at Half for the commit/branch/stash homes, git-family
     // sections are rendered by the lazygit frame
     // (`gitfull::build_git_full`, see `build_panel`), NOT by
@@ -1074,7 +1073,17 @@ pub fn section_rows(
     {
         return super::gitui::display_map(&ui.git, view, &model.panel).len();
     }
-    if (ui.width == crate::layout::PanelWidth::Full || section == crate::panel::Section::Files)
+    // The header is only needed for the row estimate of the paths below; the
+    // git display-map count above never reads it.
+    let header_len = header_rows(model, false, cols).len();
+    // Every visible log line is one cursor row at every width, so the
+    // accordion count equals the list length. Building the body instead
+    // formatted (and timestamp-parsed) every retained line on each cursor
+    // keystroke only to count its hits. An off section renders no hit rows.
+    let logs_by_len = section == crate::panel::Section::Logs && ui.off_reason(section).is_none();
+    if (ui.width == crate::layout::PanelWidth::Full
+        || section == crate::panel::Section::Files
+        || logs_by_len)
         && let Some(count) = sections::list_len(
             section,
             &section_ctx(model, ui, cols, rows.saturating_sub(1), header_len),
@@ -1219,6 +1228,71 @@ mod tests {
             crate::handlers::panel_changes::resolve_change_hit(&ui, &model, 1, true),
             Some((2, 1))
         );
+    }
+
+    #[test]
+    fn accordion_log_rows_count_matches_the_rendered_hit_rows() {
+        use thegn_core::log::parser::{LogLevel, ParsedLog};
+        let log = |i: usize, level: LogLevel| ParsedLog {
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            level,
+            message: format!("line-{i}"),
+            original: format!("line-{i}"),
+            worktree: None,
+            target: Some("thegn::test".into()),
+        };
+        let model = model_with(PanelData {
+            log_lines_structured: (0..60)
+                .map(|i| {
+                    log(
+                        i,
+                        if i % 3 == 0 {
+                            LogLevel::Error
+                        } else {
+                            LogLevel::Info
+                        },
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        });
+        let hits = |ui: &PanelUi| {
+            let header_len = header_rows(&model, false, 80).len();
+            let ctx = section_ctx(&model, ui, 80, 23, header_len);
+            sections::content(Section::Logs, &ctx)
+                .iter()
+                .filter(|row| matches!(row.hit, Some(PanelHit::Row(Section::Logs, _))))
+                .count()
+        };
+        for width in [
+            crate::layout::PanelWidth::Normal,
+            crate::layout::PanelWidth::Half,
+        ] {
+            let mut ui = PanelUi {
+                open: Section::Logs,
+                tab: PanelTab::System,
+                width,
+                ..Default::default()
+            };
+            assert_eq!(section_rows(Section::Logs, &model, &ui, 80, 24), 60);
+            assert_eq!(hits(&ui), 60, "{width:?}");
+
+            ui.logs_filter = "line-1".into();
+            let filtered = section_rows(Section::Logs, &model, &ui, 80, 24);
+            assert_eq!(filtered, hits(&ui), "{width:?} filter");
+            assert_eq!(filtered, 11, "line-1 and line-10..=19");
+
+            ui.logs_filter.clear();
+            ui.logs_level = Some(thegn_core::log_view::LogLevel::Error);
+            assert_eq!(section_rows(Section::Logs, &model, &ui, 80, 24), 20);
+            assert_eq!(hits(&ui), 20, "{width:?} level");
+
+            // An off section renders only its reason: nothing to land on.
+            ui.logs_level = None;
+            ui.off = vec![(Section::Logs, "disabled in config")];
+            assert_eq!(section_rows(Section::Logs, &model, &ui, 80, 24), 0);
+            assert_eq!(hits(&ui), 0);
+        }
     }
 
     #[test]
