@@ -477,7 +477,7 @@ mod join_reader_tests {
             if self.entered.send(()).is_err() {
                 return;
             }
-            let _ = self.release.recv();
+            drop(self.release.recv());
         }
     }
 
@@ -513,7 +513,7 @@ mod join_reader_tests {
         let result = done_rx.recv_timeout(Duration::from_secs(2));
         let elapsed = started.elapsed();
         // Always release the TLS destructor before asserting so a blocking join cannot hang the suite.
-        let _ = release_tx.send(());
+        drop(release_tx.send(()));
         assert!(
             cleanup.join().is_ok(),
             "cleanup thread should return after the destructor is released"
@@ -535,7 +535,7 @@ mod join_reader_tests {
             if reader_started_tx.send(()).is_err() {
                 return;
             }
-            let _ = release_rx.recv();
+            drop(release_rx.recv());
         });
         reader_started_rx
             .recv_timeout(Duration::from_secs(2))
@@ -546,13 +546,13 @@ mod join_reader_tests {
                 Some(reader),
                 Instant::now() + Duration::from_secs(5),
                 move || {
-                    let _ = wait_tx.send(());
+                    drop(wait_tx.send(()));
                 },
             )
         });
         let wait_started = wait_rx.recv_timeout(Duration::from_secs(1));
         // Always release the reader even if the wait did not start while it was blocked.
-        let _ = release_tx.send(());
+        drop(release_tx.send(()));
         let joined = cleanup.join().expect("cleanup thread should not panic");
         assert!(
             wait_started.is_ok(),
@@ -569,7 +569,7 @@ mod join_reader_tests {
             if reader_started_tx.send(()).is_err() {
                 return;
             }
-            let _ = reader_release_rx.recv();
+            drop(reader_release_rx.recv());
         });
         reader_started_rx
             .recv_timeout(Duration::from_secs(2))
@@ -583,9 +583,9 @@ mod join_reader_tests {
                 if wait_tx.send(()).is_err() {
                     return;
                 }
-                let _ = wait_release_rx.recv();
+                drop(wait_release_rx.recv());
             });
-            let _ = cleanup_tx.send(joined);
+            drop(cleanup_tx.send(joined));
         });
         wait_rx
             .recv_timeout(Duration::from_secs(2))
@@ -595,11 +595,11 @@ mod join_reader_tests {
             thread::sleep(deadline - now + Duration::from_millis(20));
         }
         let released = Instant::now();
-        let _ = wait_release_tx.send(());
+        drop(wait_release_tx.send(()));
         let result = cleanup_rx.recv_timeout(Duration::from_millis(100));
         let waited = released.elapsed();
         // Always release the reader so a regression waiting on it cannot hang the suite.
-        let _ = reader_release_tx.send(());
+        drop(reader_release_tx.send(()));
         assert!(
             cleanup.join().is_ok(),
             "cleanup thread should return after the reader is released"
@@ -1040,8 +1040,11 @@ pub struct Capture {
     pub total: u64,
     /// Some bytes were dropped (Head, Tail trimming, aggregate fit) or the HeadOrFail cap was exceeded.
     pub truncated: bool,
-    /// The pipe reached EOF (false: a reader failed, it was closed by us after reader_grace,
-    /// a holder escaped the group, or Null).
+    /// A pipe read returned an error. This is distinct from `eof == false`, which can also mean
+    /// reader grace elapsed or a detached descendant still held the pipe.
+    pub read_error: bool,
+    /// The pipe reached EOF (false: it failed to read, was closed after reader_grace, was held by
+    /// a detached descendant, or was Null). Use `read_error` to identify an actual read failure.
     pub eof: bool,
 }
 
@@ -1131,8 +1134,16 @@ impl Run {
             (End::TimedOut, _) => Some(ProcError::TimedOut),
             (End::Cancelled, _) => Some(ProcError::Cancelled),
             (End::OutputLimit(which), _) => Some(ProcError::OutputLimit(*which)),
-            (End::LeaderExited, Leader::Reaped(status)) if status.success() => None,
-            (End::LeaderExited, Leader::Reaped(status)) => Some(ProcError::NonZero(*status)),
+            (End::LeaderExited, Leader::Reaped(status)) if !status.success() => {
+                Some(ProcError::NonZero(*status))
+            }
+            (End::LeaderExited, Leader::Reaped(_)) if self.stdout.read_error => {
+                Some(ProcError::Read { which: Which::Stdout })
+            }
+            (End::LeaderExited, Leader::Reaped(_)) if self.stderr.read_error => {
+                Some(ProcError::Read { which: Which::Stderr })
+            }
+            (End::LeaderExited, Leader::Reaped(_)) => None,
             (End::LeaderExited, Leader::ReapFailed(error)) => Some(ProcError::Reap {
                 message: error.to_string(),
             }),
