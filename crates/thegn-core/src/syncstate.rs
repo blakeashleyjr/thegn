@@ -170,7 +170,7 @@ pub fn capture_script_staged(workdir: &str, dir: &str) -> String {
            head=none; branch=$(git symbolic-ref --short HEAD 2>/dev/null) || exit 1; \
            tg_base=$(git hash-object -t tree /dev/null 2>/dev/null) || exit 1; \
          fi; \
-         git diff --binary \"$tg_base\" -- > {patch} 2>/dev/null || exit 1; \
+         git -c diff.noprefix=false -c diff.mnemonicPrefix=false diff --binary --no-color --no-ext-diff --no-textconv \"$tg_base\" -- > {patch} 2>/dev/null || exit 1; \
          git ls-files --others --exclude-standard -z > {list} 2>/dev/null || exit 1; \
          if [ -s {list} ]; then tar -C {wd} --null -T {list} -czf {tar} 2>/dev/null || exit 1; fi; \
          rm -f -- {list} || exit 1; \
@@ -201,6 +201,9 @@ pub fn parse_capture_output(out: &str) -> Result<CaptureReport, String> {
         if line == "TG-CAPTURE-OK" {
             complete = true;
         } else if let Some(rest) = line.strip_prefix("TG-HEAD ") {
+            if head.is_some() {
+                return Err(format!("duplicate TG-HEAD line: {line:?}"));
+            }
             let h = rest.trim();
             if h == "none" {
                 head = Some(None);
@@ -210,6 +213,9 @@ pub fn parse_capture_output(out: &str) -> Result<CaptureReport, String> {
                 return Err(format!("bad HEAD in capture report: {line:?}"));
             }
         } else if let Some(rest) = line.strip_prefix("TG-BRANCH ") {
+            if branch.is_some() {
+                return Err(format!("duplicate TG-BRANCH line: {line:?}"));
+            }
             branch = Some(rest.trim().to_string());
         } else if let Some(rest) = line.strip_prefix("TG-ART ") {
             let mut parts = rest.split_whitespace();
@@ -217,6 +223,9 @@ pub fn parse_capture_output(out: &str) -> Result<CaptureReport, String> {
             let (Some(name), Some(bytes), Some(sha)) = (name, bytes, sha) else {
                 return Err(format!("malformed TG-ART line: {line:?}"));
             };
+            if parts.next().is_some() {
+                return Err(format!("malformed TG-ART line: {line:?}"));
+            }
             if !ARTIFACT_NAMES.contains(&name) {
                 return Err(format!("unknown artifact {name:?} in capture report"));
             }
@@ -226,6 +235,9 @@ pub fn parse_capture_output(out: &str) -> Result<CaptureReport, String> {
             let bytes: u64 = bytes
                 .parse()
                 .map_err(|_| format!("bad artifact size in {line:?}"))?;
+            if bytes == 0 {
+                return Err(format!("empty artifact in capture report: {line:?}"));
+            }
             if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(format!("bad sha256 in {line:?}"));
             }
@@ -477,20 +489,38 @@ pub fn shallow_seed_script(
     let shallow = sh_quote(staged_shallow);
     let br = sh_quote(branch);
     let oid = sh_quote(expected_oid);
+    let local_ref = sh_quote(&format!("refs/heads/{branch}"));
     format!(
         "fail() {{ printf 'TG-SEED-ERROR:%s\\n' \"$1\"; exit 70; }}; \
          cleanup() {{ rm -f -- {pack} {shallow} || fail cleanup; rmdir -- \"$(dirname -- {pack})\" 2>/dev/null || :; }}; \
-         if [ -e {wd}/.git ] && [ \"$(git -C {wd} rev-parse HEAD 2>/dev/null)\" = {oid} ] && git -C {wd} diff-index --quiet HEAD -- 2>/dev/null; then cleanup; echo 'TG-SEED-OK present'; exit 0; fi; \
+         contains() {{ git -C {wd} merge-base --is-ancestor {oid} HEAD >/dev/null 2>&1; }}; \
+         if [ -e {wd}/.git ] && git -C {wd} rev-parse --verify HEAD >/dev/null 2>&1 && contains; then cleanup; echo 'TG-SEED-OK present'; exit 0; fi; \
          [ -s {pack} ] && [ -f {shallow} ] || fail artifact_validation; \
          mkdir -p -- {wd} || fail workdir; \
+         had_head=0; \
          if [ ! -e {wd}/.git ]; then \
            [ -z \"$(ls -A -- {wd} 2>/dev/null)\" ] || fail workdir; \
            git -C {wd} init -q 2>&1 || fail init; \
+         elif git -C {wd} rev-parse --verify HEAD >/dev/null 2>&1; then \
+           git -C {wd} diff-index --quiet HEAD -- 2>/dev/null || fail existing_checkout; \
+           had_head=1; \
+         else \
+           [ \"$(ls -A -- {wd} 2>/dev/null)\" = .git ] || fail workdir; \
          fi; \
-         if [ -s {shallow} ]; then cp -- {shallow} {wd}/.git/shallow || fail boundary; fi; \
+         if [ \"$had_head\" = 0 ] && [ -s {shallow} ]; then cp -- {shallow} {wd}/.git/shallow || fail boundary; fi; \
          git -C {wd} index-pack --stdin < {pack} 2>&1 || fail index; \
-         git -C {wd} update-ref refs/heads/{br} {oid} 2>&1 || fail ref; \
-         git -C {wd} checkout -q {br} 2>&1 || fail checkout; \
+         if [ \"$had_head\" = 1 ]; then \
+           git -C {wd} merge-base --is-ancestor HEAD {oid} >/dev/null 2>&1 || fail existing_checkout; \
+           if [ \"$(git -C {wd} symbolic-ref -q HEAD 2>/dev/null)\" = {local_ref} ]; then \
+             git -C {wd} merge -q --ff-only {oid} 2>&1 || fail checkout; \
+           else \
+             git -C {wd} checkout -q -B {br} {oid} -- 2>&1 || fail checkout; \
+           fi; \
+           if [ -s {shallow} ]; then cp -- {shallow} {wd}/.git/shallow || fail boundary; fi; \
+         else \
+           git -C {wd} update-ref {local_ref} {oid} 2>&1 || fail ref; \
+           git -C {wd} checkout -q {br} 2>&1 || fail checkout; \
+         fi; \
          [ \"$(git -C {wd} rev-parse HEAD 2>/dev/null)\" = {oid} ] || fail verify; \
          cleanup; echo 'TG-SEED-OK seeded'"
     )
@@ -559,10 +589,20 @@ pub fn parse_pull_markers(out: &str) -> Result<PullMarkers, String> {
     for line in out.lines() {
         let line = line.trim();
         if let Some(stage) = line.strip_prefix("TG-PULL-ERROR:") {
-            return Err(format!(
-                "pull-back failed in the sandbox at {}",
-                stage.trim()
-            ));
+            // The sandbox writes this text and the host shows it: only a plain
+            // stage token passes, never escape sequences or other bytes.
+            let stage = stage.trim();
+            let stage = if !stage.is_empty()
+                && stage.len() <= 32
+                && stage
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                stage
+            } else {
+                "an unrecognized stage"
+            };
+            return Err(format!("pull-back failed in the sandbox at {stage}"));
         } else if let Some(rest) = line.strip_prefix("TG-PULL-HEAD ") {
             let oid = rest.trim();
             if !is_hex_oid(oid) {
@@ -658,6 +698,164 @@ mod tests {
         assert!(script.contains(OID));
         assert!(script.contains("diff-index --quiet HEAD --"));
         assert!(script.contains("if [ ! -e '/work/it'\\''s here'/.git ]; then"));
+        assert!(script.contains("merge -q --ff-only"));
+        assert!(script.contains("fail existing_checkout"));
+    }
+
+    #[test]
+    fn shallow_seed_fast_forwards_an_existing_checkout_and_preserves_a_descendant() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let probe = Command::new("sh")
+            .arg("-c")
+            .arg("command -v git >/dev/null 2>&1")
+            .status();
+        if !probe.is_ok_and(|status| status.success()) {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let host = root.path().join("host");
+        std::fs::create_dir_all(&host).unwrap();
+        let run = |cwd: &std::path::Path, args: &[&str]| {
+            crate::util::git_cmd(cwd)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap()
+        };
+        assert!(run(&host, &["init", "-q", "-b", "lane"]).status.success());
+        assert!(
+            run(&host, &["config", "user.name", "Seed Test"])
+                .status
+                .success()
+        );
+        assert!(
+            run(&host, &["config", "user.email", "seed@example.invalid"])
+                .status
+                .success()
+        );
+        std::fs::write(host.join("seed.txt"), "first\n").unwrap();
+        assert!(run(&host, &["add", "seed.txt"]).status.success());
+        assert!(run(&host, &["commit", "-q", "-m", "first"]).status.success());
+        let first = String::from_utf8(run(&host, &["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        std::fs::write(host.join("seed.txt"), "second\n").unwrap();
+        assert!(
+            run(&host, &["commit", "-q", "-am", "second"])
+                .status
+                .success()
+        );
+        let second = String::from_utf8(run(&host, &["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let pack_for = |tip: &str| -> Vec<u8> {
+            let mut child = crate::util::git_cmd(&host)
+                .args(["pack-objects", "--stdout", "--revs"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(format!("{tip}\n").as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            out.stdout
+        };
+        let sh = |script: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(script);
+            for var in crate::util::GIT_ENV_VARS {
+                cmd.env_remove(var);
+            }
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap()
+        };
+        let sandbox = root.path().join("sandbox");
+        let stage = |name: &str, pack: &[u8]| -> (std::path::PathBuf, std::path::PathBuf) {
+            let dir = root.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let pack_path = dir.join("seed.pack");
+            let shallow_path = dir.join("seed.shallow");
+            std::fs::write(&pack_path, pack).unwrap();
+            std::fs::write(&shallow_path, b"").unwrap();
+            (pack_path, shallow_path)
+        };
+
+        let (pack, shallow) = stage("stage-first", &pack_for(&first));
+        let out = sh(&shallow_seed_script(
+            sandbox.to_str().unwrap(),
+            pack.to_str().unwrap(),
+            shallow.to_str().unwrap(),
+            "lane",
+            &first,
+        ));
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            std::fs::read_to_string(sandbox.join("seed.txt")).unwrap(),
+            "first\n"
+        );
+
+        let (pack, shallow) = stage("stage-second", &pack_for(&second));
+        let out = sh(&shallow_seed_script(
+            sandbox.to_str().unwrap(),
+            pack.to_str().unwrap(),
+            shallow.to_str().unwrap(),
+            "lane",
+            &second,
+        ));
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8(run(&sandbox, &["rev-parse", "HEAD"]).stdout)
+                .unwrap()
+                .trim(),
+            second
+        );
+        assert_eq!(
+            std::fs::read_to_string(sandbox.join("seed.txt")).unwrap(),
+            "second\n",
+            "re-seeding an existing branch must move the checkout, not only the ref"
+        );
+
+        // A descendant commit in the sandbox survives a repeat seed of the older tip.
+        std::fs::write(sandbox.join("local.txt"), "local\n").unwrap();
+        assert!(run(&sandbox, &["add", "local.txt"]).status.success());
+        assert!(
+            run(&sandbox, &["commit", "-q", "-m", "local"])
+                .status
+                .success()
+        );
+        let local_head = String::from_utf8(run(&sandbox, &["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        let (pack, shallow) = stage("stage-present", &pack_for(&second));
+        let out = sh(&shallow_seed_script(
+            sandbox.to_str().unwrap(),
+            pack.to_str().unwrap(),
+            shallow.to_str().unwrap(),
+            "lane",
+            &second,
+        ));
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8(run(&sandbox, &["rev-parse", "HEAD"]).stdout)
+                .unwrap()
+                .trim(),
+            local_head
+        );
     }
 
     #[test]
@@ -727,6 +925,17 @@ mod tests {
     }
 
     #[test]
+    fn parse_pull_markers_never_echoes_sandbox_control_bytes() {
+        // A hostile sandbox controls this output; the error reaches the
+        // host's terminal and logs, so escape sequences must not pass through.
+        let err = parse_pull_markers("TG-PULL-ERROR:\u{1b}]0;owned\u{7}\u{1b}[2J\n").unwrap_err();
+        assert!(!err.contains('\u{1b}') && !err.contains('\u{7}'), "{err:?}");
+        assert!(err.contains("an unrecognized stage"), "{err}");
+        let err = parse_pull_markers("TG-PULL-ERROR:head\n").unwrap_err();
+        assert!(err.ends_with("at head"), "{err}");
+    }
+
+    #[test]
     fn parse_pull_markers_reads_dirty_counts() {
         let base = format!("TG-PULL-HEAD {OID}\nTG-PULL-NONE\n");
         assert_eq!(
@@ -751,9 +960,11 @@ mod tests {
         let s = capture_script_staged("/work/tree", "/tmp/tg-parity-op");
         assert!(s.starts_with("cd /work/tree || exit 1;"));
         assert!(s.contains("git bundle create /tmp/tg-parity-op/bundle HEAD --not --remotes"));
-        assert!(s.contains("git diff --binary \"$tg_base\" -- > /tmp/tg-parity-op/patch"));
         assert!(s.contains(
-            "git diff --binary \"$tg_base\" -- > /tmp/tg-parity-op/patch 2>/dev/null || exit 1"
+            "-c diff.noprefix=false -c diff.mnemonicPrefix=false diff --binary --no-color --no-ext-diff --no-textconv \"$tg_base\" -- > /tmp/tg-parity-op/patch"
+        ));
+        assert!(s.contains(
+            "diff --binary --no-color --no-ext-diff --no-textconv \"$tg_base\" -- > /tmp/tg-parity-op/patch 2>/dev/null || exit 1"
         ));
         assert!(s.contains("git ls-files --others --exclude-standard -z > /tmp/tg-parity-op/list"));
         assert!(s.contains(
@@ -774,6 +985,79 @@ mod tests {
         assert!(!s.contains("rm -rf"));
         let odd = capture_script_staged("/work/my tree", "/tmp/tg-parity-op");
         assert!(odd.starts_with("cd '/work/my tree' || exit 1;"));
+    }
+
+    #[test]
+    fn staged_capture_ignores_color_and_prefix_config() {
+        use std::process::Command;
+
+        let probe = Command::new("sh")
+            .arg("-c")
+            .arg("command -v git >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1 && command -v tar >/dev/null 2>&1")
+            .status();
+        if !probe.is_ok_and(|status| status.success()) {
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            crate::util::git_cmd(repo.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(run_git(&["init", "-q"]).status.success());
+        assert!(
+            run_git(&["config", "user.name", "Capture Test"])
+                .status
+                .success()
+        );
+        assert!(
+            run_git(&["config", "user.email", "capture@example.invalid"])
+                .status
+                .success()
+        );
+        assert!(run_git(&["config", "color.ui", "always"]).status.success());
+        assert!(run_git(&["config", "diff.noprefix", "true"]).status.success());
+        std::fs::write(repo.path().join("tracked.txt"), "one\n").unwrap();
+        assert!(run_git(&["add", "tracked.txt"]).status.success());
+        assert!(
+            run_git(&["commit", "-q", "-m", "initial"])
+                .status
+                .success()
+        );
+        std::fs::write(repo.path().join("tracked.txt"), "two\n").unwrap();
+
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("stage");
+        let dir = dir.to_str().unwrap();
+        let sh = |script: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(script);
+            for var in crate::util::GIT_ENV_VARS {
+                cmd.env_remove(var);
+            }
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap()
+        };
+        assert!(sh(&stage_dir_script(dir)).status.success());
+        let out = sh(&capture_script_staged(repo.path().to_str().unwrap(), dir));
+        assert!(out.status.success(), "{out:?}");
+        let patch = std::fs::read(staged_artifact_path(dir, "patch")).unwrap();
+        let patch = String::from_utf8_lossy(&patch);
+        assert!(
+            patch.contains("diff --git a/tracked.txt b/tracked.txt"),
+            "{patch}"
+        );
+        assert!(patch.contains("--- a/tracked.txt"), "{patch}");
+        assert!(patch.contains("+++ b/tracked.txt"), "{patch}");
+        assert!(
+            !patch.contains('\u{1b}'),
+            "ANSI color leaked into captured patch: {patch:?}"
+        );
     }
 
     #[test]
@@ -1060,6 +1344,33 @@ mod tests {
         assert!(parse_capture_output("TG-HEAD none\nTG-BRANCH HEAD\n").is_err());
         let bad = "z".repeat(64);
         assert!(parse_capture_output(&format!("{head}TG-ART tar 12 {bad}\n")).is_err());
+        // Duplicate header lines, trailing TG-ART fields and zero-size artifacts
+        // are malformed even with a completion marker present.
+        let second_head = "e".repeat(40);
+        assert!(
+            parse_capture_output(&format!(
+                "{head}TG-HEAD {second_head}\nTG-CAPTURE-OK\n"
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_capture_output(&format!(
+                "{head}TG-BRANCH main\nTG-BRANCH dev\nTG-CAPTURE-OK\n"
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_capture_output(&format!(
+                "{head}TG-ART patch 12 {sha} extra\nTG-CAPTURE-OK\n"
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_capture_output(&format!(
+                "{head}TG-ART patch 0 {sha}\nTG-CAPTURE-OK\n"
+            ))
+            .is_err()
+        );
     }
 
     #[test]

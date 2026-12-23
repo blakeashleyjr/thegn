@@ -286,38 +286,41 @@ pub(crate) fn drain_prefetch_results(
         // Keyed like the switch detection: a terminal never matches a dir's
         // prefetch, so the launch-dir worktree's panel can't paint onto it.
         let is_active = path == crate::hydrate::active_slice_key(session);
-        let slice = cache.entry(path).or_default();
-        slice.panel = panel.clone();
-        slice.loc = loc.clone();
-        slice.disk = disk;
-        // A prefetched panel is fresh — stamps the re-warm TTL.
-        slice.seeded_at = Some(std::time::Instant::now());
-        if !current_generation {
-            continue;
-        }
         // A fast-fill for the worktree the user just cold-switched to (still
         // active + pending) paints the live frame: preserve loop-owned
         // now-playing media and re-merge this worktree's LSP diags (the fresh
         // panel carries only git/db diags), mirroring the full model swap.
-        if is_active && model.panel_pending {
-            let media = model.panel.media.take();
-            model.panel = panel;
-            model.panel.media = media;
-            if !lsp.is_empty() {
-                lsp.merge_into(
-                    &crate::hydrate::active_tab_path(session),
-                    &mut model.panel.diagnostics,
-                );
-            }
-            // The chips too: `WorktreeSlice::clear` blanked them on the cold
-            // switch, and the full hydration that would refill them is the slow
-            // path we are racing. Both are cached values, so this is free.
-            model.loc = loc;
-            model.active_worktree_disk = disk;
-            model.panel_pending = false;
-            model.panel_error = None;
-            painted = true;
+        let paints = current_generation && is_active && model.panel_pending;
+        let slice = cache.entry(path).or_default();
+        slice.disk = disk;
+        // A prefetched panel is fresh — stamps the re-warm TTL.
+        slice.seeded_at = Some(std::time::Instant::now());
+        if !paints {
+            // Neighbor warms (the common case) only seed the cache: move the
+            // panel in rather than deep-cloning it and dropping the original.
+            slice.panel = panel;
+            slice.loc = loc;
+            continue;
         }
+        slice.panel = panel.clone();
+        slice.loc = loc.clone();
+        let media = model.panel.media.take();
+        model.panel = panel;
+        model.panel.media = media;
+        if !lsp.is_empty() {
+            lsp.merge_into(
+                &crate::hydrate::active_tab_path(session),
+                &mut model.panel.diagnostics,
+            );
+        }
+        // The chips too: `WorktreeSlice::clear` blanked them on the cold
+        // switch, and the full hydration that would refill them is the slow
+        // path we are racing. Both are cached values, so this is free.
+        model.loc = loc;
+        model.active_worktree_disk = disk;
+        model.panel_pending = false;
+        model.panel_error = None;
+        painted = true;
     }
     painted
 }
@@ -486,6 +489,128 @@ mod tests {
             &thegn_core::config::Config::default(),
         );
         assert!(loc.is_none());
+    }
+
+    fn prefetched(path: &str, generation: Option<u64>, branch: &str) -> PrefetchResult {
+        PrefetchResult {
+            path: path.into(),
+            generation,
+            panel: crate::panel::PanelData {
+                branch: branch.into(),
+                ..Default::default()
+            },
+            loc: Some(thegn_core::loc::LocReport::total_only(7)),
+            disk: Some(64),
+            successful: true,
+            error: None,
+        }
+    }
+
+    /// Neighbor warms move their panel into the cache (no paint), while the
+    /// active cold-switch fast-fill both seeds the cache and paints the live
+    /// frame. Pins the move-instead-of-clone split in `drain_prefetch_results`:
+    /// the cached allocations keep the source addresses, which only holds when
+    /// the paint-free path moves instead of cloning.
+    #[test]
+    fn drain_seeds_neighbors_without_painting_and_paints_the_pending_active_fill() {
+        use crate::session::{GroupKind, Session, WorktreeGroup};
+        let session = Session {
+            id: "/tmp/app".into(),
+            worktrees: vec![
+                WorktreeGroup::new("app/home", GroupKind::Home, "/tmp/app"),
+                WorktreeGroup::new("app/feat", GroupKind::Branch, "/tmp/app-feat"),
+            ],
+            active: 0,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut cache = std::collections::HashMap::new();
+        let mut inflight = crate::handlers::prefetch_policy::PrefetchInflight::new();
+        let neighbor = std::path::Path::new("/tmp/app-feat");
+        assert!(inflight.try_begin(neighbor));
+        let generation = inflight.generation(neighbor);
+        let mut model = FrameModel {
+            panel_pending: true,
+            ..Default::default()
+        };
+        let lsp = crate::lsp::LspDiagnostics::default();
+        let mut loop_perf = crate::perf::LoopPerf::default();
+
+        let neighbor_result = PrefetchResult {
+            path: "/tmp/app-feat".into(),
+            generation,
+            panel: crate::panel::PanelData {
+                branch: "feat".into(),
+                ..Default::default()
+            },
+            loc: Some(thegn_core::loc::LocReport::from_langs(vec![
+                thegn_core::loc::LocLang {
+                    name: "Rust".into(),
+                    files: 1,
+                    lines: 10,
+                    code: 7,
+                    comments: 2,
+                    blanks: 1,
+                },
+            ])),
+            disk: Some(64),
+            successful: true,
+            error: None,
+        };
+        let branch_ptr = neighbor_result.panel.branch.as_ptr();
+        let loc_langs_ptr = neighbor_result
+            .loc
+            .as_ref()
+            .expect("neighbor result carries a LOC report")
+            .langs
+            .as_ptr();
+        tx.send(neighbor_result).unwrap();
+        assert!(!drain_prefetch_results(
+            &mut rx,
+            &mut cache,
+            &mut inflight,
+            &mut model,
+            &session,
+            &lsp,
+            &mut loop_perf,
+        ));
+        let warmed = &cache[neighbor];
+        assert_eq!(warmed.panel.branch, "feat");
+        assert_eq!(
+            warmed.panel.branch.as_ptr(),
+            branch_ptr,
+            "neighbor warm moves the branch allocation into the cache instead of cloning it"
+        );
+        assert_eq!(warmed.loc.as_ref().map(|r| r.total_code), Some(7));
+        assert_eq!(
+            warmed
+                .loc
+                .as_ref()
+                .expect("cached slice carries the LOC report")
+                .langs
+                .as_ptr(),
+            loc_langs_ptr,
+            "neighbor warm moves the LOC rows into the cache instead of cloning them"
+        );
+        assert_eq!(warmed.disk, Some(64));
+        assert!(warmed.is_fresh());
+        assert!(model.panel_pending, "a neighbor warm never paints");
+        assert!(model.panel.branch.is_empty());
+
+        tx.send(prefetched("/tmp/app", None, "main")).unwrap();
+        assert!(drain_prefetch_results(
+            &mut rx,
+            &mut cache,
+            &mut inflight,
+            &mut model,
+            &session,
+            &lsp,
+            &mut loop_perf,
+        ));
+        assert_eq!(cache[std::path::Path::new("/tmp/app")].panel.branch, "main");
+        assert_eq!(model.panel.branch, "main");
+        assert_eq!(model.loc.as_ref().map(|r| r.total_code), Some(7));
+        assert_eq!(model.active_worktree_disk, Some(64));
+        assert!(!model.panel_pending);
     }
 
     #[test]

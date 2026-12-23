@@ -4,7 +4,8 @@
 //! deliberately does not inspect or intercept arbitrary process commands.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::ThreadId;
 use std::time::Duration;
 
 use thegn_cas::Digest;
@@ -107,6 +108,29 @@ type CancelHook = Box<dyn Fn() + Send + Sync>;
 struct CancelState {
     cancelled: AtomicBool,
     hooks: Mutex<Vec<CancelHook>>,
+    /// The thread currently running drained hooks, if any. Held separately
+    /// from `hooks` so user code never runs under the hook-list lock.
+    delivering: Mutex<Option<ThreadId>>,
+    /// Signalled when the delivering thread finishes its hook run.
+    delivered: Condvar,
+}
+
+/// Clears the in-progress delivery marker and wakes waiting cancellers, even
+/// if the delivering thread unwinds.
+struct DeliveryGuard<'a> {
+    state: &'a CancelState,
+}
+
+impl Drop for DeliveryGuard<'_> {
+    fn drop(&mut self) {
+        let mut delivering = self
+            .state
+            .delivering
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *delivering = None;
+        self.state.delivered.notify_all();
+    }
 }
 
 /// A user cancel handle for one selected submission. Clones share the state;
@@ -133,8 +157,41 @@ impl SelectedCancel {
     }
 
     /// Request cancellation and run every registered hook once.
+    ///
+    /// When this returns, every hook registered before the token was
+    /// cancelled has finished running, even if another thread's concurrent
+    /// `cancel` is the one that ran it. Only the thread that runs the hooks
+    /// re-raises a hook panic. A hook that calls `cancel` on the same token
+    /// returns at once instead of waiting for its own delivery.
     pub fn cancel(&self) {
         self.state.cancelled.store(true, Ordering::SeqCst);
+        let me = std::thread::current().id();
+        {
+            let mut delivering = self
+                .state
+                .delivering
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            loop {
+                match *delivering {
+                    // Re-entered from one of our own hooks: the outer call
+                    // finishes delivery, so waiting here would deadlock.
+                    Some(owner) if owner == me => return,
+                    Some(_) => {
+                        delivering = self
+                            .state
+                            .delivered
+                            .wait(delivering)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                    None => {
+                        *delivering = Some(me);
+                        break;
+                    }
+                }
+            }
+        }
+        let _delivery = DeliveryGuard { state: &self.state };
         let hooks = {
             let mut guard = self
                 .state

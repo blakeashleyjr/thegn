@@ -754,7 +754,8 @@ check-features:
     cargo check -p thegn-host --features profiling
     cargo check -p thegn-host --features iroh
     cargo clippy -p thegn-svc -p thegn-host --features thegn-host/iroh --all-targets -- -D warnings
-    cargo nextest run -p thegn-svc --features iroh -E 'test(iroh_reach::) | test(/^control::tests::.*(iroh|relay_policy|control_address)/)'
+    cargo nextest run -p thegn-svc --features iroh -E 'test(iroh_reach::) | test(/^control::tests::.*(iroh|relay|relay_policy|control_address)/)'
+    cargo nextest run -p thegn-host --features iroh --test serve_iroh_relay_process
     cargo check -p tg-kit --features standalone
 
 # Offline conformance for `thegn plugin preview` and the embedded app-tab PTY conformance (build the host first: `cargo build -p thegn-host`). Not part of `ci`.
@@ -1181,7 +1182,7 @@ fmt-check:
 # `cargo test`. This recipe is the single source of truth shared by the CI
 # `test` job and the pre-push hook. Doctests are `test-doc` (CI-only) — see
 # the note there.
-_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin
+_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub
     @echo "test shell checks passed"
 
 test: _test-shell
@@ -1192,10 +1193,10 @@ test: _test-shell
       exit 1
     fi
 
-    # Main currently discovers two plugin_api_wire tests, three control_schema
-    # tests, and one surface-gap ratchet: six tests total. Keep this pin here
+    # Main currently discovers three plugin_api_wire tests, three control_schema
+    # tests, and one surface-gap ratchet: seven tests total. Keep this pin here
     # so a silently narrowed workspace filter cannot make the gate incomplete.
-    expected_contract_tests=6
+    expected_contract_tests=7
     contract_filter='binary(/plugin_api_wire/) or binary(/control_schema/) or test(ratchet_pins_surface_gaps)'
     print_contract_owners() {
       echo "  plugin API schema and accepted extension points: plugin-api / align-plugin-v03-contract"
@@ -1819,6 +1820,12 @@ test-build-metadata:
 # (THE-3101). Needs just and git; builds nothing.
 test-justfile-bin:
     bash test/justfile-bin-test.sh
+
+# The GUI fixture and web-demo harnesses must not pass the caller's THEGN_*, git
+# or credential variables to their children, also under a bash without
+# `compgen` (THE-3774). Stub binaries; builds and starts nothing.
+test-env-scrub:
+    bash test/env-scrub-test.sh
 
 # Nix package identity and license metadata drift regression; pure Python.
 test-nix-metadata:

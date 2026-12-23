@@ -16,7 +16,8 @@ use thegn_svc::issue::kaneo_auth;
 #[derive(clap::Subcommand, Clone)]
 pub enum Action {
     /// Authenticate to a Kaneo instance in the browser (OAuth device flow) and
-    /// store the token locally.
+    /// store the token locally. Waits at most one hour for approval (15 minutes
+    /// when the server omits expiry).
     Login {
         /// Instance base URL (defaults to `[issues.kaneo].base_url`).
         #[arg(long)]
@@ -367,11 +368,7 @@ fn login(cfg: &Config, base_url: Option<String>, client_id: String) -> Result<()
         for line in device_prompt_lines(&code) {
             outln!("{line}");
         }
-        let timeout = if code.expires_in > 0 {
-            Duration::from_secs(code.expires_in)
-        } else {
-            Duration::from_secs(15 * 60)
-        };
+        let timeout = device_flow_timeout(code.expires_in);
         kaneo_auth::poll_access_token(
             &base,
             &client_id,
@@ -394,6 +391,21 @@ fn login(cfg: &Config, base_url: Option<String>, client_id: String) -> Result<()
         },
         Err(e) => msg::die(&format!("kaneo login failed: {e}")),
     }
+}
+
+/// The longest `kaneo login` waits for browser approval, whatever the server
+/// says.
+const MAX_DEVICE_FLOW_WAIT: Duration = Duration::from_secs(60 * 60);
+
+/// How long to poll for approval. `expires_in` is the server's number: an
+/// absurd value overflowed the poll deadline (`Instant + Duration` panics) and
+/// a merely large one kept the login waiting for as long as the server liked,
+/// so it is capped. Zero (the field was omitted) keeps the 15 minute default.
+fn device_flow_timeout(expires_in: u64) -> Duration {
+    if expires_in == 0 {
+        return Duration::from_secs(15 * 60);
+    }
+    Duration::from_secs(expires_in).min(MAX_DEVICE_FLOW_WAIT)
 }
 
 fn device_prompt_lines(code: &kaneo_auth::DeviceCode) -> Vec<String> {
@@ -507,7 +519,7 @@ fn kaneo_instance_fence(base: &str) -> Result<std::fs::File> {
 fn status(cfg: &Config, base_url: Option<String>) -> Result<()> {
     let base = resolve_base(cfg, base_url)?;
     outln!("Instance: {base}");
-    let has_api_key = api_key_configured(&cfg.issues.kaneo.api_key);
+    let has_api_key = api_key_configured(&configured_api_key(cfg, &base));
     let stored = thegn_core::db::Db::open()
         .ok()
         .and_then(|db| db.get_kaneo_token(&base).ok().flatten());
@@ -520,6 +532,25 @@ fn status(cfg: &Config, base_url: Option<String>) -> Result<()> {
         None => outln!("Device token: none (run `thegn kaneo login`)"),
     }
     Ok(())
+}
+
+/// The API key reference configured for the instance at `base`: the token of
+/// the first active Kaneo account whose `base_url` is that instance (even when
+/// the token is empty, which selects the stored device-flow login), else the
+/// legacy `[issues.kaneo].api_key` only when `[issues.kaneo].base_url` names
+/// that same instance.
+fn configured_api_key(cfg: &Config, base: &str) -> String {
+    if let Some(account) = cfg.issues.active_accounts().into_iter().find(|a| {
+        a.provider == thegn_core::config::IssueProviderKind::Kaneo
+            && a.base_url.trim_end_matches('/') == base
+    }) {
+        return account.token;
+    }
+    if cfg.issues.kaneo.base_url.trim_end_matches('/') == base {
+        cfg.issues.kaneo.api_key.clone()
+    } else {
+        String::new()
+    }
 }
 
 /// Whether the configured Kaneo `api_key` resolves to a usable value. It uses
@@ -582,6 +613,69 @@ mod tests {
         assert!(!api_key_configured("keyring:"));
         assert!(api_key_configured("kaneo_literal_key"));
         assert!(!api_key_configured(""));
+    }
+
+    /// `status` names the instance of the first active Kaneo account, so the
+    /// key it reports must be that account's token (including an empty token,
+    /// which means device-flow auth). It once read only the legacy
+    /// `[issues.kaneo].api_key`, so a named account without a token borrowed a
+    /// legacy key configured for another instance.
+    #[test]
+    fn status_reads_the_api_key_of_the_account_it_names() {
+        let mut cfg = Config::default();
+        cfg.issues
+            .issue_accounts
+            .push(thegn_core::config::IssueAccount {
+                name: "work".into(),
+                provider: thegn_core::config::IssueProviderKind::Kaneo,
+                enabled: true,
+                token: "kaneo_account_key".into(),
+                base_url: "https://kaneo.example/".into(),
+                ..Default::default()
+            });
+        let base = resolve_base(&cfg, None).unwrap();
+        assert_eq!(base, "https://kaneo.example");
+        assert_eq!(configured_api_key(&cfg, &base), "kaneo_account_key");
+        assert!(api_key_configured(&configured_api_key(&cfg, &base)));
+
+        // An unrelated explicit base URL borrows neither the account's key nor
+        // a legacy key configured for another instance.
+        cfg.issues.kaneo.base_url = "https://old.example".into();
+        cfg.issues.kaneo.api_key = "kaneo_legacy_key".into();
+        let other = resolve_base(&cfg, Some("https://other.example".into())).unwrap();
+        assert_eq!(other, "https://other.example");
+        assert_eq!(configured_api_key(&cfg, &other), "");
+        assert!(!api_key_configured(&configured_api_key(&cfg, &other)));
+
+        // An empty named token means device-flow auth: it stays empty instead
+        // of falling through to the legacy key for another instance.
+        cfg.issues.issue_accounts[0].token.clear();
+        assert_eq!(configured_api_key(&cfg, &base), "");
+        assert!(!api_key_configured(&configured_api_key(&cfg, &base)));
+
+        // The first matching account wins even when its token is empty, rather
+        // than skipping it for a later account at the same URL.
+        cfg.issues
+            .issue_accounts
+            .push(thegn_core::config::IssueAccount {
+                name: "work-token".into(),
+                provider: thegn_core::config::IssueProviderKind::Kaneo,
+                enabled: true,
+                token: "kaneo_second_key".into(),
+                base_url: "https://kaneo.example".into(),
+                ..Default::default()
+            });
+        assert_eq!(configured_api_key(&cfg, &base), "");
+
+        // The legacy sub-table still answers for its own instance only.
+        let mut legacy = Config::default();
+        legacy.issues.kaneo.base_url = "https://kaneo.example".into();
+        legacy.issues.kaneo.api_key = "kaneo_legacy_key".into();
+        assert_eq!(
+            configured_api_key(&legacy, "https://kaneo.example"),
+            "kaneo_legacy_key"
+        );
+        assert_eq!(configured_api_key(&legacy, "https://other.example"), "");
     }
 
     use thegn_core::db::Db;
@@ -777,6 +871,23 @@ mod tests {
             assert!(!line.contains('\x1b') && !line.contains('\x07'), "{line:?}");
         }
         assert!(lines.iter().any(|line| line.contains("kaneo.example")));
+    }
+
+    /// The server's `expires_in` is untrusted: `u64::MAX` seconds overflowed the
+    /// poll deadline and panicked the login. It is capped; the default and
+    /// ordinary values are unchanged.
+    #[test]
+    fn device_flow_wait_is_capped_whatever_the_server_claims() {
+        assert_eq!(device_flow_timeout(0), Duration::from_secs(15 * 60));
+        assert_eq!(device_flow_timeout(600), Duration::from_secs(600));
+        assert_eq!(device_flow_timeout(u64::MAX), MAX_DEVICE_FLOW_WAIT);
+        assert_eq!(device_flow_timeout(86_400 * 365), MAX_DEVICE_FLOW_WAIT);
+        // The deadline the poll loop builds from it cannot overflow.
+        assert!(
+            std::time::Instant::now()
+                .checked_add(device_flow_timeout(u64::MAX))
+                .is_some()
+        );
     }
 
     /// A broker that echoes the raw value back (a misbehaving store) is refused,

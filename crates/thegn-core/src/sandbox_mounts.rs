@@ -914,6 +914,14 @@ pub const AGENT_EXEC_CONFIG: &[(&str, &[AgentExecConfigEntry])] = &[
                 kind: AgentExecConfigKind::Directory,
                 placeholder: None,
             },
+            // Codex sources these snapshot scripts before the commands it runs,
+            // so the writable runtime carve must be pinned back read-only (the
+            // same rule as Claude's `shell-snapshots`).
+            AgentExecConfigEntry {
+                path: "shell_snapshots",
+                kind: AgentExecConfigKind::Directory,
+                placeholder: None,
+            },
         ],
     ),
 ];
@@ -928,27 +936,78 @@ pub fn agent_exec_config_entries(provider_id: &str) -> &'static [AgentExecConfig
         .unwrap_or(&[])
 }
 
+/// Classification of one executable-config entry for pinning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentExecConfigPinStatus {
+    Pinned,
+    Unpinnable,
+}
+
+/// Classify one executable-config entry from metadata already read for it.
+/// Symlinks are unpinnable because rebinding their target would pin the wrong
+/// inode; entries of the wrong type are ignored.
+pub fn agent_exec_config_pin_status(
+    kind: AgentExecConfigKind,
+    metadata: &std::fs::Metadata,
+) -> Option<AgentExecConfigPinStatus> {
+    if metadata.file_type().is_symlink() {
+        return Some(AgentExecConfigPinStatus::Unpinnable);
+    }
+    let matches_kind = match kind {
+        AgentExecConfigKind::File => metadata.is_file(),
+        AgentExecConfigKind::Directory => metadata.is_dir(),
+    };
+    matches_kind.then_some(AgentExecConfigPinStatus::Pinned)
+}
+
+/// Read executable-config entry metadata from the host filesystem.
+pub fn agent_exec_config_symlink_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    std::fs::symlink_metadata(path)
+}
+
+/// Enumerate one executable-config directory from the host filesystem.
+pub fn agent_exec_config_dir_entries(dir: &Path) -> std::io::Result<std::fs::ReadDir> {
+    std::fs::read_dir(dir)
+}
+
 /// Existing executable-config entries for a provider. Symlinks are reported
 /// and omitted because rebinding their target would pin the wrong inode.
 pub fn agent_exec_config_paths(provider_id: &str, dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    agent_exec_config_paths_with(
+        provider_id,
+        dir,
+        &mut |path: &Path| agent_exec_config_symlink_metadata(path),
+        &mut |dir: &Path| agent_exec_config_dir_entries(dir),
+    )
+}
+
+/// Existing executable-config entries for a provider, reading the filesystem
+/// through the supplied probes so callers can share or observe one pass.
+pub fn agent_exec_config_paths_with<M, R>(
+    provider_id: &str,
+    dir: &Path,
+    symlink_metadata: &mut M,
+    read_dir: &mut R,
+) -> (Vec<PathBuf>, Vec<PathBuf>)
+where
+    M: FnMut(&Path) -> std::io::Result<std::fs::Metadata>,
+    R: FnMut(&Path) -> std::io::Result<std::fs::ReadDir>,
+{
     let Some((_, entries)) = AGENT_EXEC_CONFIG.iter().find(|(id, _)| *id == provider_id) else {
         return (Vec::new(), Vec::new());
     };
     let mut pinned = Vec::new();
     let mut unpinnable = Vec::new();
+    let mut inspected = Vec::new();
     for entry in *entries {
         let path = dir.join(entry.path);
-        match std::fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => unpinnable.push(path),
-            Ok(metadata)
-                if match entry.kind {
-                    AgentExecConfigKind::File => metadata.is_file(),
-                    AgentExecConfigKind::Directory => metadata.is_dir(),
-                } =>
-            {
-                pinned.push(path)
-            }
-            Ok(_) => {}
+        inspected.push(path.clone());
+        match symlink_metadata(&path) {
+            Ok(metadata) => match agent_exec_config_pin_status(entry.kind, &metadata) {
+                Some(AgentExecConfigPinStatus::Pinned) => pinned.push(path),
+                Some(AgentExecConfigPinStatus::Unpinnable) => unpinnable.push(path),
+                None => {}
+            },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => tracing::warn!(
                 target: "thegn::sandbox",
@@ -958,46 +1017,84 @@ pub fn agent_exec_config_paths(provider_id: &str, dir: &Path) -> (Vec<PathBuf>, 
             ),
         }
     }
+    append_claude_extra_exec_config_pins(
+        provider_id,
+        dir,
+        &inspected,
+        &mut pinned,
+        &mut unpinnable,
+        symlink_metadata,
+        read_dir,
+    );
+    (pinned, unpinnable)
+}
+
+/// Append Claude's additional `settings*.json` pins, classifying each extra
+/// path once and skipping paths the caller already inspected.
+pub fn append_claude_extra_exec_config_pins<M, R>(
+    provider_id: &str,
+    dir: &Path,
+    inspected: &[PathBuf],
+    pinned: &mut Vec<PathBuf>,
+    unpinnable: &mut Vec<PathBuf>,
+    symlink_metadata: &mut M,
+    read_dir: &mut R,
+) where
+    M: FnMut(&Path) -> std::io::Result<std::fs::Metadata>,
+    R: FnMut(&Path) -> std::io::Result<std::fs::ReadDir>,
+{
+    if provider_id != "claude" {
+        return;
+    }
     // Claude accepts additional settings*.json files as executable policy.
-    if provider_id == "claude"
-        && let Ok(entries) = std::fs::read_dir(dir)
-    {
-        for item in entries {
-            let Ok(item) = item else {
-                tracing::warn!(
-                    target: "thegn::sandbox",
-                    dir = %dir.display(),
-                    "could not enumerate Claude settings files"
-                );
-                continue;
-            };
-            let path = item.path();
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if name.starts_with("settings") && name.ends_with(".json") && !pinned.contains(&path) {
-                match std::fs::symlink_metadata(&path) {
-                    Ok(metadata) if metadata.file_type().is_symlink() => unpinnable.push(path),
-                    Ok(metadata) if metadata.is_file() => pinned.push(path),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => tracing::warn!(
-                        target: "thegn::sandbox",
-                        path = %path.display(),
-                        %error,
-                        "could not inspect Claude settings file"
-                    ),
-                    _ => {}
+    let entries = match read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => {
+            tracing::warn!(
+                target: "thegn::sandbox",
+                dir = %dir.display(),
+                "could not enumerate Claude settings files"
+            );
+            return;
+        }
+    };
+    for item in entries {
+        let Ok(item) = item else {
+            tracing::warn!(
+                target: "thegn::sandbox",
+                dir = %dir.display(),
+                "could not enumerate Claude settings files"
+            );
+            continue;
+        };
+        let path = item.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with("settings")
+            && name.ends_with(".json")
+            && !pinned.contains(&path)
+            && !unpinnable.contains(&path)
+            && !inspected.contains(&path)
+        {
+            match symlink_metadata(&path) {
+                Ok(metadata) => {
+                    match agent_exec_config_pin_status(AgentExecConfigKind::File, &metadata) {
+                        Some(AgentExecConfigPinStatus::Pinned) => pinned.push(path),
+                        Some(AgentExecConfigPinStatus::Unpinnable) => unpinnable.push(path),
+                        None => {}
+                    }
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => tracing::warn!(
+                    target: "thegn::sandbox",
+                    path = %path.display(),
+                    %error,
+                    "could not inspect Claude settings file"
+                ),
             }
         }
-    } else if provider_id == "claude" {
-        tracing::warn!(
-            target: "thegn::sandbox",
-            dir = %dir.display(),
-            "could not enumerate Claude settings files"
-        );
     }
-    (pinned, unpinnable)
 }
 
 /// Read-only mount pins for the existing executable configuration of one
@@ -1030,16 +1127,20 @@ pub fn agent_exec_config_mounts(provider_id: &str, dir: &Path) -> Vec<Mount> {
 /// sandboxed agent may write (THE-2695): the provider's runtime state plus its
 /// login file `auth_marker`, which the agent refreshes in place. Everything
 /// else in the dir (settings, hooks, plugins, skills, installed binaries)
-/// stays read-only. An unknown provider gets only its login file.
+/// stays read-only. An unknown provider gets only its login file. An entry the
+/// provider also lists as executable config (the snapshot dirs the host agent
+/// sources) is never returned: a writable carve first would win over its
+/// read-only pin in every first-destination-wins mount assembler.
 pub fn agent_runtime_state_paths(provider_id: &str, auth_marker: &str, dir: &Path) -> Vec<PathBuf> {
     let names: &[&str] = match provider_id {
         "claude" => CLAUDE_RUNTIME_STATE,
         "codex" => CODEX_RUNTIME_STATE,
         _ => &[],
     };
+    let exec = agent_exec_config_entries(provider_id);
     let mut paths: Vec<PathBuf> = Vec::new();
     for name in names.iter().copied().chain(std::iter::once(auth_marker)) {
-        if name.is_empty() {
+        if name.is_empty() || exec.iter().any(|entry| entry.path == name) {
             continue;
         }
         let path = dir.join(name);
@@ -1183,17 +1284,19 @@ fn xdg_mount_root(
 /// assembled in `existing`. Returns `true` to keep it.
 ///
 /// The tightest already-mounted parent wins:
-/// - not covered by any parent → keep;
 /// - exact duplicate of an existing mount → drop;
-/// - a read-write **directory or existing file** strictly under a **read-only**
-///   parent → keep: it overmounts the parent read-write (e.g. `~/tmp` or
-///   `~/.gnupg`, or a history *file* like `~/.zsh_history`, under a read-only
-///   `$HOME`). The mountpoint already exists inside the ro parent bind, so bwrap
-///   binds over the existing inode without creating anything. This is what makes
-///   the writable carve-outs work;
-/// - anything else already covered (a read-only entry, a read-write path under
-///   a read-write parent, or a mountpoint that doesn't exist on the host so
-///   bwrap can't create it inside the ro parent) → drop.
+/// - a path-preserving parent (an existing mount shows `m`'s host path at
+///   `m`'s destination): a read-write **directory or existing file** strictly
+///   under a **read-only** parent → keep because it overmounts the parent
+///   read-write (e.g. `~/tmp` or `~/.gnupg`, or a history *file* like
+///   `~/.zsh_history`, under a read-only `$HOME`). The mountpoint already
+///   exists inside the ro parent bind, so bwrap binds over the existing inode
+///   without creating anything. This is what makes the writable carve-outs
+///   work; anything else already covered (a read-only entry, a read-write path
+///   under a read-write parent, or a mountpoint that doesn't exist) → drop;
+/// - an explicit remap to another destination → keep unless the destination
+///   lies inside an existing read-only bind and its mountpoint does not exist
+///   in that bind's host tree (bwrap cannot create it there).
 pub fn keep_cfg_mount(existing: &[Mount], m: &Mount) -> bool {
     let mpath = std::path::Path::new(&m.host);
     let m_dest = std::path::Path::new(&m.dest);
@@ -1206,13 +1309,42 @@ pub fn keep_cfg_mount(existing: &[Mount], m: &Mount) -> bool {
     {
         return false;
     }
+    // A parent covers `m` only when it already shows `m`'s host path at `m`'s
+    // destination. A remap (`~/data:/data:ro`) is not shadowed by the `$HOME`
+    // bind that happens to contain its source: dropping it would leave the
+    // requested destination missing in the guest.
     let parent = existing
         .iter()
-        .filter(|e| mpath.starts_with(&e.host))
+        .filter(|e| {
+            mpath
+                .strip_prefix(&e.host)
+                .is_ok_and(|rel| m_dest == std::path::Path::new(&e.dest).join(rel))
+        })
         .max_by_key(|e| e.host.len());
     match parent {
-        None => true,
         Some(p) => !m.ro && p.ro && (mpath.is_dir() || mpath.is_file()),
+        None => {
+            // An explicit remap can land inside an existing bind too. bwrap
+            // can overmount such a destination only when the mountpoint
+            // already exists in that bind's host tree; it cannot create one
+            // inside a read-only bind.
+            let dest_parent = existing
+                .iter()
+                .filter_map(|e| {
+                    m_dest
+                        .strip_prefix(Path::new(&e.dest))
+                        .ok()
+                        .map(|rel| (e, rel))
+                })
+                .max_by_key(|(e, _)| e.dest.len());
+            match dest_parent {
+                Some((e, rel)) if e.ro && !rel.as_os_str().is_empty() => {
+                    let mountpoint = Path::new(&e.host).join(rel);
+                    mountpoint.is_dir() || mountpoint.is_file()
+                }
+                _ => true,
+            }
+        }
     }
 }
 
@@ -1220,11 +1352,19 @@ pub fn keep_cfg_mount(existing: &[Mount], m: &Mount) -> bool {
 /// with `ro`, `rw`, and `cache` variants — into a [`Mount`]. `~/`-prefixed
 /// paths are tilde-expanded so the spec is a valid filesystem path (bwrap does
 /// no shell expansion). Extracted from `sandbox.rs` (god-file ratchet ceiling).
+/// Production callers go through `parse_mount_checked`; this unchecked form is
+/// kept for tests that pin the lenient field mapping.
+#[cfg(test)]
 pub(crate) fn parse_mount(spec: &str) -> Mount {
-    // "host", "host:ro", or "host:dest" / "host:dest:ro".
     // Paths starting with "~/" are expanded to the real home directory so the
     // mount spec is valid as a filesystem path (bwrap does not do shell expansion).
-    let expand = |p: &str| crate::util::expand_tilde(p);
+    parse_mount_with(spec, crate::util::expand_tilde)
+}
+
+/// `parse_mount` with an explicit tilde expander, so a caller validating
+/// against a given home gets paths expanded against that same home.
+fn parse_mount_with(spec: &str, expand: impl Fn(&str) -> String) -> Mount {
+    // "host", "host:ro", or "host:dest" / "host:dest:ro".
     let parts: Vec<&str> = spec.split(':').collect();
     match parts.as_slice() {
         [host] => Mount {
@@ -1371,7 +1511,7 @@ fn parse_mount_checked_with(
             return Err(MountSpecError::RelativeDest(dest.to_string()));
         }
     }
-    Ok(parse_mount(spec))
+    Ok(parse_mount_with(spec, expand))
 }
 
 /// Return the parsed host source and guest destination for a configured mount.
@@ -1596,8 +1736,9 @@ const SEALED_HOME_ALLOW: &[&str] = &[
 /// approved non-secret root (the home itself minus the deny list, or the Nix
 /// store / `/usr` / `/etc`), not under a denied path, and not an *ancestor* of
 /// one (a link to `~/.config` would drag `~/.config/gh` in with it).
-fn sealed_target_ok(target: &Path, home: &Path) -> bool {
-    !sealed_deny_hit(target, &deny_homes(home))
+/// `entries` is `deny_entries(&deny_homes(home))`, resolved once by the caller.
+fn sealed_target_ok(target: &Path, home: &Path, entries: &[PathBuf]) -> bool {
+    !sealed_deny_hit(target, entries)
         && (target.starts_with(home) || SEALED_ABS_APPROVED.iter().any(|r| target.starts_with(r)))
 }
 
@@ -1636,7 +1777,11 @@ fn deny_homes(home: &Path) -> Vec<PathBuf> {
 
 /// Every deny entry (absolute) for the given home spellings, including thegn's
 /// own state dir wherever `XDG_STATE_HOME` puts it.
+/// Building this reads and parses the Atuin config, so callers resolve it once
+/// per check rather than once per path spelling or allowlist entry.
 fn deny_entries(homes: &[PathBuf]) -> Vec<PathBuf> {
+    #[cfg(test)]
+    count_deny_entries_build();
     let mut entries = homes
         .iter()
         .flat_map(|h| SEALED_HOME_DENY.iter().map(move |d| h.join(d)))
@@ -1709,9 +1854,23 @@ fn deny_covers(target: &Path, entries: &[PathBuf]) -> bool {
     !managed_account_exempt(target) && entries.iter().any(|d| d.starts_with(target))
 }
 
-fn sealed_deny_hit(target: &Path, homes: &[PathBuf]) -> bool {
-    let e = deny_entries(homes);
-    deny_inside(target, &e) || deny_covers(target, &e)
+fn sealed_deny_hit(target: &Path, entries: &[PathBuf]) -> bool {
+    deny_inside(target, entries) || deny_covers(target, entries)
+}
+
+#[cfg(test)]
+thread_local! {
+    static DENY_ENTRIES_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_deny_entries_build() {
+    DENY_ENTRIES_BUILDS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+fn deny_entries_builds() -> usize {
+    DENY_ENTRIES_BUILDS.with(std::cell::Cell::get)
 }
 
 /// Whether a path would be unsafe in a systemd `BindPaths=`/OCI `-v` spec, which
@@ -1888,10 +2047,10 @@ pub(crate) fn path_reaches_protected(path: &Path, protected: &[PathBuf]) -> bool
 /// an ancestor of it. Sealed panes drop such entries: `mounts` is the extension
 /// point for the allowlist, never a way to bring `~/.gnupg` or `~/.ssh` back.
 pub fn sealed_denies_mount(m: &Mount, home: &Path) -> bool {
-    let homes = deny_homes(home);
+    let entries = deny_entries(&deny_homes(home));
     [&m.host, &m.dest]
         .iter()
-        .any(|p| spellings(p).iter().any(|s| sealed_deny_hit(s, &homes)))
+        .any(|p| spellings(p).iter().any(|s| sealed_deny_hit(s, &entries)))
 }
 
 /// A mount whose host path or destination lies inside the deny list (the final
@@ -1989,7 +2148,8 @@ pub(crate) fn sealed_mount_still_ok_for_worktree(
             .any(|rel| Path::new(&m.dest) == home.join(rel));
     if from_allowlist {
         let canon_home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
-        return sealed_target_ok(&resolve_lenient(Path::new(&m.host)), &canon_home);
+        let entries = deny_entries(&deny_homes(&canon_home));
+        return sealed_target_ok(&resolve_lenient(Path::new(&m.host)), &canon_home, &entries);
     }
     true
 }
@@ -2011,7 +2171,8 @@ fn scoped_issue_handoff_mount(mount: &Mount, home: &Path, worktree: &Path) -> bo
     let hash = crate::util::hex_lower(sha2::Sha256::digest(root_bytes));
     let state_root = absolute_state_home().join("thegn");
     let destination = Path::new(&mount.dest);
-    if deny_entries(&deny_homes(home)).iter().any(|denied| {
+    let denied_entries = deny_entries(&deny_homes(home));
+    if denied_entries.iter().any(|denied| {
         denied != &state_root
             && (destination.starts_with(denied) || denied.starts_with(destination))
     }) {
@@ -2048,7 +2209,7 @@ fn scoped_issue_handoff_mount(mount: &Mount, home: &Path, worktree: &Path) -> bo
     {
         return false;
     }
-    !deny_entries(&deny_homes(home)).iter().any(|denied| {
+    !denied_entries.iter().any(|denied| {
         denied != &state_root && (expected.starts_with(denied) || denied.starts_with(&expected))
     })
 }
@@ -2149,11 +2310,16 @@ pub fn sealed_home_allowlist(home: &Path) -> Vec<Mount> {
     let Ok(canon_home) = home.canonicalize() else {
         return Vec::new();
     };
+    let mut entries: Option<Vec<PathBuf>> = None;
     SEALED_HOME_ALLOW
         .iter()
         .filter_map(|rel| {
             let target = home.join(rel).canonicalize().ok()?;
-            (target.is_file() && sealed_target_ok(&target, &canon_home)).then(|| Mount {
+            if !target.is_file() {
+                return None;
+            }
+            let entries = entries.get_or_insert_with(|| deny_entries(&deny_homes(&canon_home)));
+            sealed_target_ok(&target, &canon_home, entries.as_slice()).then(|| Mount {
                 host: target.to_string_lossy().into_owned(),
                 dest: home.join(rel).to_string_lossy().into_owned(),
                 ro: true,
@@ -3332,6 +3498,103 @@ mod tests {
     }
 
     #[test]
+    fn codex_shell_snapshots_carve_is_pinned_read_only() {
+        // Codex sources `shell_snapshots/*.sh` before each command it runs on
+        // the host. The directory is executable config, so the runtime-state
+        // carve must not list it (a writable mount first would win over the
+        // pin) and the exec-config pin must be read-only.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("shell_snapshots")).unwrap();
+        std::fs::create_dir(dir.path().join("sessions")).unwrap();
+        let snapshots = dir.path().join("shell_snapshots");
+        let runtime = agent_runtime_state_paths("codex", "auth.json", dir.path());
+        assert!(!runtime.contains(&snapshots), "{runtime:?}");
+        assert!(runtime.contains(&dir.path().join("sessions")), "{runtime:?}");
+        let (pinned, _) = agent_exec_config_paths("codex", dir.path());
+        assert!(pinned.contains(&snapshots), "{pinned:?}");
+        let pins: Vec<Mount> = agent_exec_config_mounts("codex", dir.path())
+            .into_iter()
+            .filter(|m| Path::new(&m.host) == snapshots)
+            .collect();
+        assert_eq!(pins.len(), 1);
+        assert!(pins[0].ro);
+    }
+
+    #[test]
+    fn default_carveouts_keep_snapshot_dirs_read_only_beside_writable_state() {
+        // Final default plan for both providers: each snapshot dir appears once,
+        // read-only, while another runtime-state entry stays writable.
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("tg-snapcfg-{}", crate::util::now()));
+        let claude = base.join("claude");
+        let codex = base.join("codex");
+        for (dir, snap, state) in [
+            (&claude, "shell-snapshots", "todos"),
+            (&codex, "shell_snapshots", "sessions"),
+        ] {
+            std::fs::create_dir_all(dir.join(snap)).unwrap();
+            std::fs::create_dir_all(dir.join(state)).unwrap();
+        }
+        let prev_claude = std::env::var("CLAUDE_CONFIG_DIR").ok(); // best-effort: test: the saved env value may legitimately be unset
+        let prev_codex = std::env::var("CODEX_HOME").ok(); // best-effort: test: the saved env value may legitimately be unset
+        // SAFETY: single-threaded test; both variables are read only by
+        // `account::effective_config_dir`, reached via `default_writable_carveouts`.
+        unsafe {
+            std::env::set_var("CLAUDE_CONFIG_DIR", &claude);
+            std::env::set_var("CODEX_HOME", &codex);
+        }
+        let plan = default_writable_carveouts(SandboxProfile::Hardened);
+        unsafe {
+            match prev_claude {
+                Some(v) => std::env::set_var("CLAUDE_CONFIG_DIR", v),
+                None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
+            }
+            match prev_codex {
+                Some(v) => std::env::set_var("CODEX_HOME", v),
+                None => std::env::remove_var("CODEX_HOME"),
+            }
+        }
+        std::fs::remove_dir_all(&base).ok(); // best-effort: test cleanup: scratch removal must never fail the test
+
+        for (dir, snap, state) in [
+            (&claude, "shell-snapshots", "todos"),
+            (&codex, "shell_snapshots", "sessions"),
+        ] {
+            let snap = dir.join(snap).to_string_lossy().into_owned();
+            let state = dir.join(state).to_string_lossy().into_owned();
+            let on_snap: Vec<&Mount> = plan.iter().filter(|m| m.dest == snap).collect();
+            assert_eq!(on_snap.len(), 1, "{snap}: {on_snap:?}");
+            assert!(on_snap[0].ro, "{snap} must be read-only");
+            assert!(
+                plan.iter().any(|m| m.dest == state && !m.ro),
+                "{state} must stay writable"
+            );
+        }
+    }
+
+    #[test]
+    fn every_snapshot_runtime_carve_has_a_read_only_pin() {
+        // Snapshot dirs hold scripts the host agent sources; any provider that
+        // carves one writable must also list it as executable config.
+        for (provider, names) in [
+            ("claude", CLAUDE_RUNTIME_STATE),
+            ("codex", CODEX_RUNTIME_STATE),
+        ] {
+            for name in names.iter().filter(|name| name.contains("snapshot")) {
+                assert!(
+                    agent_exec_config_entries(provider)
+                        .iter()
+                        .any(|entry| entry.path == *name
+                            && entry.kind == AgentExecConfigKind::Directory),
+                    "{provider}: {name} is carved writable but never pinned read-only"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn agent_exec_config_placeholder_contents_match_file_formats() {
         let entry = |provider, name| {
             AGENT_EXEC_CONFIG
@@ -3459,6 +3722,62 @@ mod tests {
     }
 
     #[test]
+    fn keep_cfg_mount_keeps_read_only_remap_of_path_under_ro_home() {
+        // `~/data:/data:ro` names a source inside the read-only `$HOME` bind,
+        // but the guest only sees it at `/home/u/data`; `/data` must still be
+        // bound or the requested destination is missing.
+        let existing = [Mount {
+            host: "/home/u".into(),
+            dest: "/home/u".into(),
+            ro: true,
+            cache: false,
+        }];
+        let remap = Mount {
+            host: "/home/u/data".into(),
+            dest: "/data".into(),
+            ro: true,
+            cache: false,
+        };
+        assert!(keep_cfg_mount(&existing, &remap));
+        // The path-preserving spelling is still covered by the `$HOME` bind.
+        let same_path = Mount {
+            host: "/home/u/data".into(),
+            dest: "/home/u/data".into(),
+            ro: true,
+            cache: false,
+        };
+        assert!(!keep_cfg_mount(&existing, &same_path));
+    }
+
+    #[test]
+    fn keep_cfg_mount_drops_remap_to_missing_destination_under_ro_home() {
+        // An explicit remap retained by the covered-source rule must still be
+        // mountable: bwrap cannot create a missing destination inside the
+        // read-only `$HOME` bind.
+        let td = tempfile::tempdir().unwrap();
+        let home = td.path().to_string_lossy().into_owned();
+        let data = td.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let existing = [Mount {
+            host: home.clone(),
+            dest: home.clone(),
+            ro: true,
+            cache: false,
+        }];
+        let remap = Mount {
+            host: data.to_string_lossy().into_owned(),
+            dest: td.path().join("alias").to_string_lossy().into_owned(),
+            ro: true,
+            cache: false,
+        };
+        assert!(!keep_cfg_mount(&existing, &remap));
+        // Once the destination exists inside the read-only bind, the remap is
+        // available and retained.
+        std::fs::create_dir_all(td.path().join("alias")).unwrap();
+        assert!(keep_cfg_mount(&existing, &remap));
+    }
+
+    #[test]
     fn keep_cfg_mount_rw_file_overmounts_ro_parent() {
         // A read-write *existing file* strictly under a read-only parent is kept
         // (bwrap overmounts the existing inode). Use a real file under a
@@ -3501,6 +3820,24 @@ mod tests {
         assert_eq!(mount.host, expected);
         assert_eq!(mount.dest, expected);
         assert!(!mount.ro);
+    }
+
+    #[test]
+    fn checked_mount_host_expands_against_the_given_home() {
+        // The diagnostic form validates against `home`; the path it returns
+        // must be expanded against that same home, not the process `$HOME`.
+        let td = tempfile::tempdir().unwrap();
+        let home = td.path();
+        assert_ne!(home, crate::util::home().as_path());
+        assert_eq!(
+            checked_mount_host("~/.gnupg:ro", home),
+            Some(home.join(".gnupg"))
+        );
+        assert_eq!(
+            checked_mount_host("~/src:~/work:rw", home),
+            Some(home.join("src"))
+        );
+        assert_eq!(checked_mount_host("relative/path", home), None);
     }
 
     #[test]
@@ -3725,5 +4062,86 @@ mod tests {
             first.path(),
             true,
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sealed_denies_mount_resolves_the_deny_list_once() {
+        // Each deny-list build reads and parses the Atuin config; one mount
+        // check (two paths x two spellings) must build it once, not per spelling.
+        let home = private_tempdir();
+        let mount = Mount {
+            host: "/srv/data".into(),
+            dest: "/srv/view".into(),
+            ro: true,
+            cache: false,
+        };
+        let before = deny_entries_builds();
+        assert!(!sealed_denies_mount(&mount, home.path()));
+        assert_eq!(deny_entries_builds() - before, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sealed_home_allowlist_resolves_the_deny_list_once() {
+        // The allowlist used to rebuild the deny list (and reread /etc/passwd)
+        // for every present dotfile.
+        let home = private_tempdir();
+        for rel in [".zshrc", ".bashrc", ".profile"] {
+            std::fs::write(home.path().join(rel), "").unwrap();
+        }
+        let before = deny_entries_builds();
+        let allowlist = sealed_home_allowlist(home.path());
+        assert_eq!(allowlist.len(), 3, "{allowlist:?}");
+        assert_eq!(deny_entries_builds() - before, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sealed_home_allowlist_skips_the_deny_list_without_regular_files() {
+        // No allowlist file exists (or the path is not a regular file), so
+        // there is no target to judge and no deny-list build at all.
+        let home = private_tempdir();
+        let before = deny_entries_builds();
+        assert!(sealed_home_allowlist(home.path()).is_empty());
+        std::fs::create_dir(home.path().join(".zshrc")).unwrap();
+        assert!(sealed_home_allowlist(home.path()).is_empty());
+        assert_eq!(deny_entries_builds() - before, 0);
+    }
+
+    #[test]
+    fn scoped_issue_handoff_mount_resolves_the_deny_list_once() {
+        use sha2::Digest;
+
+        let _state = crate::testenv::IsolatedState::new();
+        let worktree = tempfile::tempdir().expect("worktree");
+        let root = worktree.path().canonicalize().expect("canonical worktree");
+        #[cfg(unix)]
+        let root_bytes = {
+            use std::os::unix::ffi::OsStrExt;
+            root.as_os_str().as_bytes().to_vec()
+        };
+        #[cfg(not(unix))]
+        let root_bytes = root.to_string_lossy().into_owned().into_bytes();
+        let path = absolute_state_home()
+            .join("thegn/worktrees")
+            .join(crate::util::hex_lower(sha2::Sha256::digest(root_bytes)))
+            .join("pipeline/THE-9301")
+            .to_string_lossy()
+            .into_owned();
+        std::fs::create_dir_all(&path).expect("host-provisioned handoff");
+        let handoff = Mount {
+            host: path.clone(),
+            dest: path,
+            ro: false,
+            cache: false,
+        };
+        let before = deny_entries_builds();
+        assert!(scoped_issue_handoff_mount(
+            &handoff,
+            Path::new("/home/test"),
+            &root
+        ));
+        assert_eq!(deny_entries_builds() - before, 1);
     }
 }

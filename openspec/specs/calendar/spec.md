@@ -269,9 +269,15 @@ The budget MUST be enforced while a source is parsed or decoded — before the
 next event is built — and it MUST cover events, deletions, and retained bytes.
 The byte budget MUST scale with `max_events`. For whole-document sources
 (local and subscribed iCalendar), only events that can occur within the sync
-horizon MUST count toward the budget; events outside it are neither admitted
-nor cached, so a month outside `horizon_past_days`/`horizon_future_days` shows
-no events for those accounts, as it already does for server-windowed sources.
+horizon and detached recurrence overrides needed to suppress an in-horizon
+occurrence MUST count toward the budget; other events outside it are neither
+admitted nor cached, so a month outside
+`horizon_past_days`/`horizon_future_days` shows no events for those accounts,
+as it already does for server-windowed sources. An override whose original
+occurrence (its `RECURRENCE-ID`, extended by the series' duration) can
+intersect the horizon MUST be admitted and cached even when it moves outside
+it; it counts against the budget like any other admitted event and MAY appear
+when its destination date is viewed.
 It MUST also enforce per-event size and child-count ceilings, a
 content-line ceiling, and a source-document ceiling. A process-wide budget
 MUST bound admitted records and reserved bytes across every concurrent fetch.
@@ -308,8 +314,25 @@ the account.
 
 - **WHEN** a subscribed iCalendar feed holds more past events than
   `max_events`, but few of them fall within the sync horizon
-- **THEN** only the events that can occur in the horizon are counted and
-  cached, and the feed is admitted
+- **THEN** only the events that can occur in the horizon and the overrides
+  needed to suppress in-horizon occurrences are counted and cached, and the
+  feed is admitted
+
+#### Scenario: An override moved outside the horizon
+
+- **WHEN** an iCalendar feed overrides an in-horizon occurrence and moves it to
+  a date outside the horizon
+- **THEN** the override is admitted and cached, counts toward the budget and
+  keeps the original in-horizon slot empty, and appears when its destination
+  date is viewed
+
+#### Scenario: A long-history feed still bounds its parser scratch
+
+- **WHEN** a whole-document feed carries enough out-of-window events that the
+  revision history and indexes built to resolve them exceed the process-wide
+  byte budget
+- **THEN** parsing fails with a typed admission error, releases its temporary
+  reservations, and does not count those events as admitted records
 
 #### Scenario: An incremental delta over the budget
 
@@ -333,10 +356,14 @@ occurrence limit.
 
 Week numbers MUST count weeks starting on the rule's week start, with week 1
 being the first week that has at least four days in the year. A set-position
-selection MUST apply to each interval of the rule's frequency. When BYSETPOS is
-present on a secondly, minutely or hourly rule that uses BYMINUTE/BYSECOND
-expansion, the expander MUST return a typed refusal until it can select from
-the resulting candidate set.
+selection MUST apply to each interval of the rule's frequency. Within a
+secondly, minutely or hourly interval, BYMINUTE (hourly) and BYSECOND (hourly
+and minutely) MUST expand the interval into one candidate per listed value,
+defaulting to the start's own minute or second, while coarser parts limit; a
+set-position selection then chooses from that expanded candidate set.
+`BYSECOND=60` names a leap second, which cannot be represented: a sub-daily rule
+listing 60 MUST return an unsupported-recurrence refusal rather than dropping
+that candidate from the set.
 
 YEARLY rules SHALL support BYDAY across the whole year when BYMONTH is absent,
 and BYMONTHDAY across every month when BYMONTH is absent. BYYEARDAY SHALL
@@ -383,10 +410,21 @@ no more than one with an end.
 - **THEN** week 1 is the Sunday-start week containing January 4th, not the
   ISO week 1
 
+#### Scenario: An hourly rule with several minutes
+
+- **WHEN** an hourly rule starting at 09:00 lists minutes 0 and 30
+- **THEN** each hour produces an occurrence at :00 and at :30
+
 #### Scenario: A set position on an hourly rule
 
 - **WHEN** an hourly rule limited to some hours selects set position 2
 - **THEN** no occurrence is produced, because each hour holds one candidate
+
+#### Scenario: A sub-daily leap-second BYSECOND
+
+- **WHEN** a minutely rule lists `BYSECOND=0,60` and selects set position 2
+- **THEN** expansion returns an unsupported-recurrence refusal instead of
+  selecting from a set with the leap second omitted
 
 #### Scenario: Additional dates without a rule
 
@@ -415,12 +453,18 @@ A recurring event SHALL include every instance whose span overlaps the window,
 including an instance that starts before the window (the expansion looks back by
 the event's own duration). A rule without COUNT MAY be fast-forwarded to the
 window; a COUNT rule is walked from DTSTART under the shared work budget.
+A COUNT rule SHALL stop once its final counted occurrence is processed, even
+when that occurrence lies before the window. A sub-daily rule SHALL check the
+local window before stepping beyond it and SHALL stop once a DATE or floating
+UNTIL bound is exceeded; only a UTC UNTIL, whose resolved instant can move
+backwards across a DST gap, keeps scanning within the nominal safety margin.
 
-A defect in ONE source row — a malformed span, or a payload/child-entry
-ceiling only that row exceeds — SHALL cost that row alone: it is skipped and
-counted, the rest of the expansion stands, and the view reports itself
-incomplete. Only the shared budget dimensions, an invalid window, or an
-arithmetic failure MAY fail the whole call. (A bad row stays in the cache, so
+A defect in ONE source row — a malformed or unrepresentable span or
+recurrence value, a payload/child-entry ceiling only that row exceeds, or a
+sub-daily rule whose walk exceeds the per-rule step ceiling — SHALL cost that
+row alone: it is skipped and counted, the rest of the expansion stands, and
+the view reports itself incomplete. Only the shared budget dimensions, an
+invalid window, or an arithmetic failure MAY fail the whole call. (A bad row stays in the cache, so
 escalating it would blank the month and silence reminders permanently.)
 
 One expansion budget SHALL cover the whole call — source visits, recurrence
@@ -450,6 +494,13 @@ occurrence list so a multi-day event cannot duplicate notifications.
 - **THEN** the month keeps its last valid snapshot marked stale, or shows
   "unavailable" on first load (never "no events"), and reminders raise nothing
   and keep their evaluation cursor for retry
+
+#### Scenario: A cancelled detached instance has no byte budget
+
+- **WHEN** a cancelled override row carries a `RECURRENCE-ID` and the call has
+  no retained-byte budget
+- **THEN** expansion refuses with the retained-byte limit before allocating
+  the detached-instance index
 
 #### Scenario: A reminder evaluation is acknowledged
 
@@ -534,8 +585,10 @@ existing notification routing, priority, quiet-hours and desktop settings apply
 without calendar-specific configuration.
 
 A reminder MUST be raised once and not repeat, including across a restart. A
-cancelled event MUST NOT raise one. A large jump in the system clock MUST NOT
-cause a backlog of reminders to be raised at once.
+cancelled event MUST NOT raise one. Repeated identical lead times on one event
+SHALL be collapsed so one occurrence yields at most one reminder per distinct
+lead. A large jump in the system clock MUST NOT cause a backlog of reminders to
+be raised at once.
 
 The firing identity MUST include the calendar source/account, series and
 recurrence instance, occurrence start, and trigger lead, independent of event
