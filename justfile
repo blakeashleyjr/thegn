@@ -1167,13 +1167,34 @@ lint: ratchets perf-selftest check-wasm-test check-android-test
     # Tracked TOML only. Bare `taplo lint` walks the whole cwd and was linting
     # .direnv/flake-inputs (i.e. nixpkgs) and target/ — 122 files, almost none
     # of them ours.
-    git ls-files -z '*.toml' | xargs -0 taplo lint
+    # starter.toml names its schema by URL, which this pass would fetch; it is
+    # linted against the committed schema instead.
+    git ls-files -z '*.toml' ':!config/starter.toml' | xargs -0 taplo lint
+    just config-schema-lint
     # LAST, not first. Bookkeeping, not code: it fails on the OpenSpec archive
     # backlog and on the calendar, so putting it ahead of clippy meant a stale
     # archive row masked every real lint finding. Still a gate — just no longer
     # one that can hide the others. See the note on `ratchets`.
     just delivery-check
     @if [ "{{gate_timings}}" = 1 ]; then echo "gate timings: clippy build report {{_gate_target}}/cargo-timings/cargo-timing.html"; fi
+
+# Validate the shipped configs against the committed schema, offline. Files go
+# through stdin: given a path, taplo skips `config.toml.example` (not `*.toml`)
+# and still exits 0. The probe proves the schema is really being applied.
+config-schema-lint:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    schema="file://$PWD/docs/api/config-v1.json"
+    if printf 'window_margin = "wide"\n' | taplo lint --schema "$schema" - 2>/dev/null; then
+      echo "ERROR: taplo accepted an invalid config; $schema is not being applied" >&2
+      exit 1
+    fi
+    for file in config/config.toml.example config/starter.toml; do
+      taplo lint --schema "$schema" - <"$file" || {
+        echo "ERROR: $file does not match docs/api/config-v1.json" >&2
+        exit 1
+      }
+    done
 
 # Explicit developer repair only (never a checkout hook): strip a stray
 # `core.worktree` that an external

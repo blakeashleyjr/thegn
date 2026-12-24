@@ -101,6 +101,7 @@ pub mod config_remote;
 pub mod config_repo;
 pub mod config_resolve;
 pub mod config_sandbox;
+pub mod config_schema;
 pub mod config_skills;
 pub mod config_theme;
 pub mod config_ui;

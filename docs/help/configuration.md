@@ -19,6 +19,20 @@ are accepted individually. If multiple candidates exist, thegn refuses to load
 any of them and names the conflicting paths. Repo overlays are limited to
 4 MiB; an oversized candidate is reported unreadable and is not loaded.
 
+For completion and validation in a TOML editor (Taplo, Even Better TOML), put
+this in the comment block at the top of your config file; the starter and
+example files already have it:
+
+```toml
+#:schema https://raw.githubusercontent.com/blakeashleyjr/thegn/main/docs/api/config-v1.json
+```
+
+It describes the current development version. For the schema of the build you
+run, save `thegn config schema` to a file and name that file's path instead.
+The editor compares choice values exactly, so write them as listed: thegn also
+accepts other letter case and surrounding spaces (`" OFF "`), which the editor
+marks as an error. `thegn config validate` has the final say.
+
 Stable includes placement, SSH/mosh remote worktrees, Sprites, Vercel Sandbox,
 plugin app tabs, issue trackers, and opt-in voice. Admission preserves
 Kubernetes and provider environments plus the configured host pool. When Iroh

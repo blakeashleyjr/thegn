@@ -2793,13 +2793,6 @@
       ]
     },
     {
-      "issue": "THE-3730",
-      "project": "Distribution & Release Readiness",
-      "changes": [
-        "the-3730-mac-host-recipe"
-      ]
-    },
-    {
       "issue": "THE-3965",
       "project": "Client API & Remote Access",
       "changes": [
@@ -2811,6 +2804,13 @@
       "project": "Client API & Remote Access",
       "changes": [
         "gui-client-iroh-transport"
+      ]
+    },
+    {
+      "issue": "THE-3989",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "publish-config-schema"
       ]
     },
     {
