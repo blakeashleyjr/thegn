@@ -211,7 +211,8 @@ it. Its height follows the panel:
  PROJ-12 review asked 4m              Alt i
 ```
 
-`lanes` is the automation lane budget. `all N` after it shows the exact count of
+`lanes` is the lane budget every launcher shares (see [[automations]]). `all N`
+after it shows the exact count of
 occupied dispatch rows with nonempty session IDs across all launchers, such as
 `thegn agent run`. Multiple sessions on one issue each count, and rows without
 a session do not. The count can be lower than the budget meter while a lane
@@ -300,6 +301,21 @@ answer: press `y` or `n` on the request in the Notifications section, check
 `thegn lead status` for pending requests, or answer from your phone (see [[mobile-access]]). Calls
 that reach outside thegn, such as `issues.comment` and `issues.update`, ask
 you first unless the cap is listed in `[lead] outward_allow` (default empty).
+
+## Worker defaults
+
+Three optional `[lead]` keys tell the Lead what to dispatch:
+
+- `coder`: the `[[agents]]` entry it opens to write code. Unset, it uses the
+  agent of the pipeline stage named `code` or `coder`.
+- `reviewer`: the `[[agents]]` entry it opens to review. Unset, it uses the
+  agent of the pipeline stage named `review` or `reviewer`.
+- `base`: the branch lanes start from and are reviewed against. Unset, it is
+  each repository's default branch.
+
+The Lead reads them from its skill file, which is rewritten at each launch, so a
+change applies the next time the Lead opens. They are defaults, not limits: you
+can name another agent or branch in the chat.
 
 ## Automation and the kill switch
 

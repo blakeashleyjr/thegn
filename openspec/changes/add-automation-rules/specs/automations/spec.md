@@ -186,10 +186,16 @@ SHALL serialize the budget check and consumption so at most one distinct
 approval can consume that slot. The owning proposal/approval contract remains
 the authority for approval identity and policy.
 
-An executor advance of an existing lane to its next stage MUST NOT consume a
-daily spawn and MUST NOT be refused because the daily spawns are used up. A
-limit of `0` SHALL refuse every spawn, including an advance. A limit refusal
-SHALL name the configuration key that caused it.
+Automation, the Lead and tracked operator launches (`thegn agent run --track`)
+SHALL draw on one lane budget: `[automations] max_concurrent_lanes` and
+`max_spawns_per_day`. Opening a later stage of an existing lane MUST NOT consume
+a daily spawn and MUST NOT be refused because the daily spawns are used up,
+whether the executor, the Lead or a tracked launch opens it. Outside the
+executor, a lane SHALL count as existing only when an earlier dispatch row of
+the same issue was bound to a session. A limit of `0` SHALL refuse every spawn
+by automation or the Lead, including an advance, and SHALL NOT limit the
+operator's own launches. A limit refusal SHALL name the configuration key that
+caused it.
 
 #### Scenario: Distinct approvals compete for one spawn slot
 
@@ -203,6 +209,19 @@ SHALL name the configuration key that caused it.
   daily spawns are used up
 - **THEN** each advance is admitted, the lane counts as one spawn, and a new
   lane is refused naming `[automations] max_spawns_per_day`
+
+#### Scenario: A tracked launch meets the shared cap
+
+- **WHEN** every lane slot is taken and the operator starts a tracked
+  `thegn agent run` for a new issue
+- **THEN** it is refused before a session opens, its reservation is closed, and
+  the refusal names `[automations] max_concurrent_lanes`
+
+#### Scenario: Recording a row does not make a next stage
+
+- **WHEN** a Lead records a dispatch row, with or without a parent, for an issue
+  whose rows never had a session, and that row is opened
+- **THEN** the open is admitted as a new lane and draws a daily spawn
 
 ### Requirement: Session and scheduled facts use the ordinary event path
 

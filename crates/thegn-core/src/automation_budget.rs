@@ -1,8 +1,10 @@
-//! Automation budgets (6e): how many automation-started lanes may be active
-//! at once and how many automation spawns a rolling 24 h window allows.
+//! The lane budget (6e, THE-4063): how many lanes may be active at once and how
+//! many new spawns a rolling 24 h window allows, across automation, the Lead
+//! and tracked operator launches.
 //!
 //! Usage is counted from the DB (`automation_budget_usage`); the policy here
-//! is pure. `0` in either limit means automation may spawn nothing.
+//! is pure. `0` in either limit means automation may spawn nothing; it does
+//! not bind the operator's own launches ([`Budgets::for_operator`]).
 
 use crate::config_automations::AutomationsConfig;
 
@@ -16,18 +18,19 @@ pub struct Budgets {
 /// What the DB says is in use now.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BudgetUsage {
-    /// Automation lanes, the count admission budgets: distinct issues with an
-    /// occupied dispatch row ([`crate::issue::AgentDispatch::occupies_lane`])
-    /// carrying an automation rule, plus in-flight lane-opening runs and
-    /// non-terminal issue-autopilot runs (THE-2196).
+    /// Lanes from every launcher, the count admission budgets: distinct issues
+    /// with an occupied dispatch row
+    /// ([`crate::issue::AgentDispatch::occupies_lane`]), plus in-flight
+    /// lane-opening runs and non-terminal issue-autopilot runs (THE-2196). A
+    /// manual row still queued without a session holds no lane.
     pub active_lanes: u32,
     /// Occupied dispatch rows with a nonempty session ID from ANY launcher
     /// (automation, `thegn agent run`, the Lead, a manual dispatch). Multiple
     /// sessions for one issue count separately; rows without a session are not
     /// part of the live roster. Display only: admission budgets `active_lanes`.
     pub all_lanes: u32,
-    /// Automation spawns in the last 24 h. A stage advance of an existing lane
-    /// is not one: its lane already drew a spawn when it started (THE-4063).
+    /// Spawns in the last 24 h. A later stage of an existing lane is not one:
+    /// its lane already drew a spawn when it started (THE-4063).
     pub spawns_24h: u32,
 }
 
@@ -35,12 +38,12 @@ pub struct BudgetUsage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpawnKind {
     /// A new lane (`pipeline.start` at review or merge, an autopilot pickup
-    /// or `autopilot.run`).
+    /// or `autopilot.run`, a Lead's first open, a tracked `agent run`).
     NewLane,
-    /// The executor advancing an existing lane to its next stage. Draws no
+    /// The executor or a Lead opening an existing lane's next stage. Draws no
     /// daily spawn.
     NextStage,
-    /// A session (`sessions.open`, `lead.wake`, a Lead's manual open).
+    /// A rule's session (`sessions.open`, `lead.wake`).
     Session,
 }
 
@@ -66,11 +69,11 @@ impl std::fmt::Display for BudgetRefusal {
         match self {
             Self::ConcurrentLanes { limit, active } => write!(
                 f,
-                "automation lane budget reached: {active} of {limit} lanes active ([automations] max_concurrent_lanes)"
+                "lane budget reached: {active} of {limit} lanes active ([automations] max_concurrent_lanes)"
             ),
             Self::SpawnsPerDay { limit, used } => write!(
                 f,
-                "automation spawn budget reached: {used} of {limit} in the last 24 h ([automations] max_spawns_per_day)"
+                "spawn budget reached: {used} of {limit} in the last 24 h ([automations] max_spawns_per_day)"
             ),
             Self::Unreadable { error } => {
                 write!(f, "automation budget unreadable (refusing): {error}")
@@ -85,6 +88,16 @@ impl Budgets {
         Self {
             max_concurrent_lanes: c.max_concurrent_lanes,
             max_spawns_per_day: c.max_spawns_per_day,
+        }
+    }
+
+    /// The limits as they bind the operator's own launch: the same shared
+    /// caps, except that `0` only switches unattended spawning off.
+    pub fn for_operator(self) -> Self {
+        let unattended_only = |limit: u32| if limit == 0 { u32::MAX } else { limit };
+        Self {
+            max_concurrent_lanes: unattended_only(self.max_concurrent_lanes),
+            max_spawns_per_day: unattended_only(self.max_spawns_per_day),
         }
     }
 }
@@ -200,6 +213,13 @@ mod tests {
         for (b, u, kind, want) in table {
             assert_eq!(&check(b, u, *kind), want, "{b:?} {u:?} {kind:?}");
         }
+    }
+
+    #[test]
+    fn a_zero_limit_does_not_bind_the_operator() {
+        assert_eq!(budgets(2, 12).for_operator(), budgets(2, 12));
+        let off = budgets(0, 0).for_operator();
+        assert_eq!(check(&off, &usage(9, 99), SpawnKind::NewLane), Ok(()));
     }
 
     #[test]

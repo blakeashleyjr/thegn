@@ -322,7 +322,7 @@ impl AutomationStore for Db {
         let conn = self.conn();
         let (active, all): (i64, i64) = conn.query_row(
             &format!(
-                "SELECT COUNT(DISTINCT CASE WHEN automation_rule IS NOT NULL THEN issue_id END), \
+                "SELECT COUNT(DISTINCT CASE WHEN {LANE_ROW} THEN issue_id END), \
                         COUNT(CASE WHEN session_id IS NOT NULL AND session_id <> '' THEN 1 END) \
                  FROM agent_dispatches WHERE {}",
                 occupied_dispatch_sql()
@@ -342,35 +342,38 @@ impl AutomationStore for Db {
         )?;
         let since_secs = (now_ms / 1000).saturating_sub(DAY_SECS);
         // A `pipeline.start` or `autopilot.run` still in flight (`started`) is
-        // about to open a lane with no dispatch or autopilot row yet: it holds
-        // a lane slot. Like `automation_run_in_flight`, a started row older
-        // than IN_FLIGHT_WINDOW_SECS is a crash orphan and no longer holds a
-        // lane (it still counts as a spawn below for the full 24 h).
+        // about to open a lane with no dispatch or autopilot row yet, and a
+        // Lead's first open of a lane has no session yet: each holds a lane
+        // slot. Like `automation_run_in_flight`, a started row older than
+        // IN_FLIGHT_WINDOW_SECS is a crash orphan and no longer holds a lane
+        // (it still counts as a spawn below for the full 24 h).
         let in_flight_since = (now_ms / 1000).saturating_sub(IN_FLIGHT_WINDOW_SECS);
         let lanes_in_flight: i64 = conn.query_row(
             &format!(
                 "SELECT COUNT(*) FROM automation_runs \
-                 WHERE action_cap IN ('pipeline.start','autopilot.run') AND outcome = 'started' \
-                   AND NOT {PROPOSE_ONLY} AND started_at > ?1"
+                 WHERE (action_cap IN ('pipeline.start','autopilot.run') \
+                        OR rule_id = 'lead:manual') \
+                   AND outcome = 'started' AND NOT {PROPOSE_ONLY} \
+                   AND NOT {LEAD_NEXT_STAGE} AND started_at > ?1"
             ),
             params![in_flight_since],
             |row| row.get(0),
         )?;
         // automation_runs.started_at is unix seconds (see `now()` callers and
-        // the six-hour IN_FLIGHT_WINDOW_SECS). Runs
-        // still in flight (`started`) count as well as succeeded ones, so
-        // several rules on one event (or concurrent events) cannot each see
-        // the same free slot and together spawn past the limit. `failed` and
-        // `timed_out` runs count too: a spawning action that timed out (or
-        // failed after its side effect) may still have started a session. A
-        // stage the executor advanced a lane to (a parented dispatch row) is
-        // not a spawn: the lane's own start already is one (THE-4063).
+        // the six-hour IN_FLIGHT_WINDOW_SECS). Runs still in flight
+        // (`started`) count as well as succeeded ones, so several rules on one
+        // event (or concurrent events) cannot each see the same free slot and
+        // together spawn past the limit. `failed` and `timed_out` runs count
+        // too: a spawning action that timed out (or failed after its side
+        // effect) may still have started a session. A later stage of a lane is
+        // not a spawn, whether the executor or a Lead opened it: the lane's
+        // own start already is one (THE-4063).
         let runs: i64 = conn.query_row(
             &format!(
                 "SELECT COUNT(*) FROM automation_runs \
                  WHERE action_cap IN ({}) \
                    AND outcome IN ('started','succeeded','failed','timed_out') \
-                   AND NOT {PROPOSE_ONLY} AND started_at >= ?1",
+                   AND NOT {PROPOSE_ONLY} AND NOT {LEAD_NEXT_STAGE} AND started_at >= ?1",
                 sql_list(&SPAWN_CAPS)
             ),
             params![since_secs],
@@ -429,8 +432,7 @@ impl AutomationStore for Db {
                    AND outcome <> 'started' \
                    AND NOT (action_cap IN ({}) \
                             AND outcome IN ('started','succeeded','failed','timed_out') \
-                            AND NOT (action_cap = 'pipeline.start' \
-                                     AND COALESCE(autonomy,'') = 'propose') \
+                            AND NOT {PROPOSE_ONLY} AND NOT {LEAD_NEXT_STAGE} \
                             AND started_at >= CAST(strftime('%s','now') AS INTEGER) - ?4)",
                 sql_list(&SPAWN_CAPS)
             ))?;
@@ -467,6 +469,24 @@ struct RuleLedgers {
 }
 
 impl Db {
+    /// Whether dispatch row `id` is a later stage of a lane that already ran:
+    /// an earlier row of the same issue, in the same worktree or as its
+    /// parent, was bound to a session. Only the daemon and the launch path
+    /// bind sessions (a Lead's `dispatches.put` cannot name one), so recording
+    /// rows alone never makes an open look like a next stage. A missing row
+    /// continues nothing.
+    pub fn dispatch_continues_lane(&self, id: i64) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_dispatches cur \
+               JOIN agent_dispatches prev ON prev.issue_id = cur.issue_id \
+                AND prev.id < cur.id \
+                AND (prev.worktree_path = cur.worktree_path OR prev.id = cur.parent_id) \
+             WHERE cur.id = ?1 AND COALESCE(prev.session_id,'') <> '')",
+            params![id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Take the single headless Lead turn slot for `caller` (that turn's own
     /// `lead:wake/<run_id>` label) until `now_ms + ttl_ms`. One atomic
     /// statement, so it is exclusive across every process sharing this
@@ -787,6 +807,20 @@ fn occupied_dispatch_sql() -> String {
 /// autonomy ceiling and spawns at `propose` too, so it must still count.
 const PROPOSE_ONLY: &str = "(action_cap = 'pipeline.start' AND COALESCE(autonomy,'') = 'propose')";
 
+/// SQL predicate for the run a Lead's manual open of a lane's later stage
+/// records: audited, but neither a spawn nor a new lane (THE-4063). The
+/// `lead:manual` rule id is reserved, so no rule can produce this shape.
+const LEAD_NEXT_STAGE: &str = "(rule_id = 'lead:manual' AND trigger_kind = 'lead_next_stage')";
+
+/// SQL predicate over an occupied `agent_dispatches` row that holds a budgeted
+/// lane, whichever launcher started it. A manual row still queued without a
+/// session is only recorded work, and an autopilot worker's row is counted
+/// through its `autopilot_runs` row instead.
+const LANE_ROW: &str = "(automation_rule IS NOT NULL \
+     OR ((status <> 'queued' OR COALESCE(session_id,'') <> '') \
+         AND NOT EXISTS (SELECT 1 FROM autopilot_runs a \
+                         WHERE a.dispatch_id = agent_dispatches.id)))";
+
 /// The automation actions whose succeeded runs count as spawns (6e). A Lead
 /// manual open is recorded as `sessions.open` (`rule_id = "lead:manual"`);
 /// an autopilot pickup as `autopilot.run` (THE-2196).
@@ -1073,7 +1107,8 @@ mod tests {
             db.automation_budget_usage(now_ms).unwrap(),
             crate::automation_budget::BudgetUsage::default()
         );
-        // Lanes: two rows of THE-1 count once; a manual row and a done row do not.
+        // Lanes: two rows of THE-1 count once, a manual row counts and a done
+        // row does not.
         let root = budget_dispatch(
             &db,
             "THE-1",
@@ -1161,7 +1196,7 @@ mod tests {
             counted += usize::from(counts);
         }
         let usage = db.automation_budget_usage(now_ms).unwrap();
-        assert_eq!(usage.active_lanes, 2, "THE-1 and THE-2");
+        assert_eq!(usage.active_lanes, 3, "THE-1, THE-2 and the manual THE-3");
         assert_eq!(usage.all_lanes, 3, "THE-1, THE-2 and the manual THE-3");
         // The two parent-linked advances inside 24 h are not spawns.
         assert_eq!(counted, 6);
@@ -1247,7 +1282,7 @@ mod tests {
         db.start_automation_run(&reservation).unwrap();
 
         let usage = db.automation_budget_usage(now_ms).unwrap();
-        assert_eq!(usage.active_lanes, 1, "in-flight reservation");
+        assert_eq!(usage.active_lanes, 2, "reservation and manual session");
         assert_eq!(usage.all_lanes, 1, "manual session stays visible");
     }
 
@@ -1280,8 +1315,60 @@ mod tests {
     }
 
     #[test]
-    fn budget_usage_counts_agent_run_row_only_in_all_lanes() {
-        assert_eq!(lanes_of_one_row("running", None, "session_id='s2'"), (0, 1));
+    fn budget_usage_counts_agent_run_row_as_a_lane() {
+        assert_eq!(lanes_of_one_row("running", None, "session_id='s2'"), (1, 1));
+        // A reservation holds its lane before the session is bound; a row that
+        // is only recorded does not.
+        assert_eq!(
+            lanes_of_one_row("spawning", None, "session_id=NULL"),
+            (1, 0)
+        );
+        assert_eq!(lanes_of_one_row("queued", None, "session_id=NULL"), (0, 0));
+    }
+
+    /// An autopilot worker's dispatch row and its run are one lane.
+    #[test]
+    fn budget_usage_counts_an_autopilot_worker_once() {
+        let db = Db::open_memory().unwrap();
+        let row = budget_dispatch(&db, "THE-1", "running", None, None, 1_000);
+        db.conn()
+            .execute(
+                "INSERT INTO autopilot_runs(provider,account,issue_id,repo_root,state,\
+                 dispatch_id,created_at,updated_at) \
+                 VALUES('linear','work','THE-1','/repo','working',?1,1,1)",
+                params![row],
+            )
+            .unwrap();
+        assert_eq!(db.automation_budget_usage(10_000).unwrap().active_lanes, 1);
+    }
+
+    #[test]
+    fn dispatch_continues_lane_needs_an_earlier_session_of_the_same_issue() {
+        let db = Db::open_memory().unwrap();
+        let set = |id: i64, stamps: &str| {
+            db.conn()
+                .execute(
+                    &format!("UPDATE agent_dispatches SET {stamps} WHERE id=?1"),
+                    params![id],
+                )
+                .unwrap();
+        };
+        let coder = budget_dispatch(&db, "THE-1", "queued", None, None, 1_000);
+        assert!(!db.dispatch_continues_lane(coder).unwrap(), "first open");
+        // A recorded parent that never ran proves nothing.
+        let review = budget_dispatch(&db, "THE-1", "queued", None, Some(coder), 1_000);
+        assert!(!db.dispatch_continues_lane(review).unwrap());
+        set(coder, "session_id='s1', status='done'");
+        assert!(db.dispatch_continues_lane(review).unwrap());
+        // Another worktree is the same lane only through its parent.
+        set(review, "worktree_path='/wt/other'");
+        assert!(db.dispatch_continues_lane(review).unwrap());
+        set(review, "parent_id=NULL");
+        assert!(!db.dispatch_continues_lane(review).unwrap());
+        // Naming another issue's row as parent buys nothing.
+        let other = budget_dispatch(&db, "THE-2", "queued", None, Some(coder), 1_000);
+        assert!(!db.dispatch_continues_lane(other).unwrap());
+        assert!(!db.dispatch_continues_lane(9_999).unwrap());
     }
 
     #[test]

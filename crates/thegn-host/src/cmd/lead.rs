@@ -355,7 +355,7 @@ fn format_status(v: &StatusView) -> Vec<String> {
                 u.active_lanes, v.limits.max_concurrent_lanes
             ));
             out.push(format!(
-                "all lanes: {} occupied (every launcher; not budgeted)",
+                "all lanes: {} occupied (live sessions, every launcher)",
                 u.all_lanes
             ));
             out.push(format!(
@@ -364,7 +364,7 @@ fn format_status(v: &StatusView) -> Vec<String> {
             ));
         }
         Err(e) => out.push(format!(
-            "budget: unreadable ({}); automation spawns are refused",
+            "budget: unreadable ({}); new lanes are refused",
             single_line_field(e)
         )),
     }

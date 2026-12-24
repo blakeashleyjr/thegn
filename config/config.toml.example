@@ -2323,8 +2323,10 @@ max_concurrent = 2          # bounded off-loop actions (1..16)
 queue_capacity = 64         # pending action plans before overflow drops (1..1024)
 action_timeout_secs = 300   # per-action deadline (1..3600)
 audit_retention_per_rule = 200 # newest audit rows retained per rule (1..10000)
-max_concurrent_lanes = 2    # automation-started lanes active at once (0..64; 0 = none)
-max_spawns_per_day = 12     # automation spawns per rolling 24 h (0..1000; 0 = none)
+# One lane budget for every launcher: automation, the Lead and tracked
+# `thegn agent run --track`. 0 stops automation and the Lead, not the operator.
+max_concurrent_lanes = 40   # lanes active at once (0..64)
+max_spawns_per_day = 200    # new lanes and sessions per rolling 24 h (0..1000); later stages are free
 
 # One rule is exactly one normalized event (`when`) and one catalog action
 # (`then.cap`). Rules run in file order. Unknown events/caps/params, duplicate or
@@ -2429,8 +2431,8 @@ max_spawns_per_day = 12     # automation spawns per rolling 24 h (0..1000; 0 = n
 # queue_capacity = 64
 # action_timeout_secs = 300
 # audit_retention_per_rule = 200
-# max_concurrent_lanes = 2
-# max_spawns_per_day = 12
+# max_concurrent_lanes = 40
+# max_spawns_per_day = 200
 # [[profiles.work.automations.rules]]
 # name = "profile-rule"
 # enabled = true
@@ -5494,6 +5496,9 @@ poll_interval_secs = 3
 # macos_keychain = true              # macOS only: allow login-keychain access in the Lead Seatbelt sandbox
 # token_ttl_secs = 43200            # Lead token lifetime (300..604800); slides on use, capped at 7 days from minting
 # outward_allow = []                # outward caps ("issues.comment", "issues.update") allowed without a per-call owner approval
+# coder = "codex"                   # [[agents]] entry the Lead opens to write code (default: the "code"/"coder" pipeline stage's agent)
+# reviewer = "claude"               # [[agents]] entry the Lead opens to review (default: the "review"/"reviewer" pipeline stage's agent)
+# base = "main"                     # branch lanes start from and are reviewed against (default: each repo's default branch)
 # preview = false                   # written by the in-app setup flow: keeps [lead] active on the stable channel (preview)
 
 # ── Voice mode (stable, opt-in) ─────────────────────────────────────────────

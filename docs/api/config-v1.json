@@ -1148,8 +1148,8 @@
       "default": {
         "enabled": false,
         "max_concurrent": 2,
-        "max_concurrent_lanes": 2,
-        "max_spawns_per_day": 12,
+        "max_concurrent_lanes": 40,
+        "max_spawns_per_day": 200,
         "queue_capacity": 64,
         "action_timeout_secs": 300,
         "audit_retention_per_rule": 200,
@@ -9398,17 +9398,17 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0,
-          "description": "Most automation-started lanes active at once (distinct issues with an\nactive dispatch row carrying an `automation_rule`). `0` = none (6e).",
+          "description": "Most lanes active at once, whichever launcher started them (automation,\nthe Lead or a tracked `agent run`). `0` = automation and the Lead start\nnone; the operator's own launches are then not limited.",
           "maximum": 64,
-          "default": 2
+          "default": 40
         },
         "max_spawns_per_day": {
           "type": "integer",
           "format": "uint32",
           "minimum": 0,
-          "description": "Most automation spawns in a rolling 24 h window. `0` = none (6e).",
+          "description": "Most new lanes and sessions in a rolling 24 h window. A lane's later\nstages are not counted. `0` works as in `max_concurrent_lanes`.",
           "maximum": 1000,
-          "default": 12
+          "default": 200
         },
         "queue_capacity": {
           "type": "integer",
@@ -17141,6 +17141,27 @@
           },
           "description": "Outward caps (`issues.comment`, `issues.update`) the Lead may call\nwithout a per-call owner approval. Default empty: every outward call\nasks first.",
           "default": []
+        },
+        "coder": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "`[[agents]]` entry the Lead opens to write code. Unset = the agent of\nthe `[[pipeline.stages]]` entry named `code` or `coder`."
+        },
+        "reviewer": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "`[[agents]]` entry the Lead opens to review. Unset = the agent of the\n`[[pipeline.stages]]` entry named `review` or `reviewer`."
+        },
+        "base": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Branch lanes start from and are reviewed against. Unset = each\nrepository's default branch."
         },
         "preview": {
           "type": "boolean",

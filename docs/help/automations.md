@@ -272,22 +272,24 @@ available over MCP), so the Lead can stop rules but not restart them.
 
 ## Budgets
 
-Two `[automations]` keys bound how much work automation may start on its own:
+Two `[automations]` keys form one lane budget. Automation, the Lead and tracked
+launches (`thegn agent run --track <issue>`) all draw on it:
 
 ```toml
 [automations]
-max_concurrent_lanes = 2  # automation-started lanes active at once
-max_spawns_per_day = 12   # automation spawns in a rolling 24 h window
+max_concurrent_lanes = 40  # lanes active at once
+max_spawns_per_day = 200   # new lanes and sessions in a rolling 24 h window
 ```
 
-- An active lane is a tracker issue with a dispatch row that an automation
-  rule started, whose status is queued, spawning or running and whose worker
+- An active lane is a tracker issue with a dispatch row, from any launcher,
+  whose status is queued, spawning or running and whose worker
   has not recorded an exit (parked `waiting_human` and `pr_open` rows and
   finished rows never hold a slot), plus each
   `pipeline.start` or `autopilot.run` run still in flight (a run left
   unfinished by a crash stops holding its lane after six hours, though it
-  still counts as a spawn for the 24 h window). Manual dispatches never
-  count; autopilot runs and the Lead's manual spawns do. The shared occupancy
+  still counts as a spawn for the 24 h window). A manual row that is still
+  queued and has no session does not count. Neither does an `agent run`
+  without `--track`: it has no dispatch row. The shared occupancy
   rule counts queued, spawning or running dispatches whose worker has neither
   an exit code nor an exit timestamp. `thegn lead status` (`all lanes`) and the
   Lead footer (`all N` after the meter, where it fits) show each occupied
@@ -306,13 +308,19 @@ max_spawns_per_day = 12   # automation spawns in a rolling 24 h window
   rules firing on one event share the budget: each takes a slot in turn, and
   the ones past the limit are skipped. Audit pruning never drops a spawn inside
   the 24 h window.
-- A new lane needs both a free lane slot and a spawn; a session and a Lead wake
-  need only a spawn. The next stage the executor opens for an existing lane
-  needs neither, so a lane is one spawn however many stages it runs.
-- `0` in either key means automation may spawn nothing.
+- A new lane needs both a free lane slot and a spawn; a rule's session and a
+  Lead wake need only a spawn. A later stage of a lane that already ran needs
+  neither, whether the executor, the Lead or a tracked launch opens it, so a
+  lane is one spawn however many stages it runs.
+- `0` in either key means automation and the Lead may spawn nothing. It does not
+  limit your own tracked launches.
 - Budgets are checked when a rule fires, again just before the action runs,
-  and before every executor advance or land. A refused run is audited as skipped (`budget`) and the first refusal
-  each day files one automation notification.
+  and before every executor advance or land. For an advance or a land, only a
+  `0` limit or an unreadable usage can refuse. A refused run is audited as
+  skipped (`budget`) and the first refusal each day files one automation
+  notification.
+- A tracked launch over the budget is refused before anything opens, and the
+  message names the key to raise.
 - If the usage cannot be read from the database, the spawn is refused
   ("budget unreadable"): a budget failure never lets work through.
 
