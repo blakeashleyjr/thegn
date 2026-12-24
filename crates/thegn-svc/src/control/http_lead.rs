@@ -1,11 +1,10 @@
 //! HTTP adapters for the Lead tool surface (THE-2172).
 //!
-//! Every route is a `POST` with a JSON object body, reads included (the
-//! `automations.test` / `preview.fetch` precedent), so the generic client's
-//! `build_call` carries typed bodies unchanged. The [`super::ControlApi`]
-//! methods take and return `serde_json::Value`; the typed DTOs live in each
-//! verb's owning thegn-core module. These handlers only authenticate, check
-//! the body is an object, and forward.
+//! Every route is a `POST` with a typed request body. The [`super::ControlApi`]
+//! methods still take and return `serde_json::Value`; these handlers decode the
+//! request DTO after authorization, then forward its serialized form. A malformed
+//! body is authorized against an empty target before returning 400, so an
+//! unauthenticated malformed request receives 401 before the body error.
 //!
 //! Confinement: a provider-injected route-to-host token (the only
 //! target-confined credential, see
@@ -19,8 +18,20 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::future::BoxFuture;
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
+use thegn_core::approval_request::{
+    ApprovalAnswer, ApprovalRedeem, ApprovalRequest, ApprovalResolve, ApprovalsListReply,
+    ApprovalsListRequest,
+};
+use thegn_core::automation_authoring::{
+    AutomationRunsQuery, LeadRuleEnable, LeadRulePut, LeadRuleRm,
+};
+use thegn_core::automation_control::{HaltRequest, MergeDrainRequest};
 use thegn_core::control::{RouteToHostTokenBinding, Scope, Verb};
+use thegn_core::control_wire::ProfileEnvRequest;
+use thegn_core::notification_query::{NotificationsAckRequest, NotificationsListRequest};
+use thegn_core::overview::OverviewRequest;
 
 use super::http::{
     ControlState, RequestAuth, authed_shaped, authed_target, bad_request, forbidden_topic_response,
@@ -73,16 +84,27 @@ fn inbox_refused(verb: Verb, ctx: &super::auth::AuthCtx) -> bool {
         && !ctx.allows_user_topic(INBOX_TOPIC)
 }
 
-/// Authenticate, refuse confined tokens and non-object bodies, then call the
-/// verb's trait method and serialize its reply.
-async fn lead_post(
+/// Authenticate, refuse confined tokens, then validate and forward the body.
+async fn lead_post<T>(
     state: &ControlState,
     headers: &RequestAuth,
     verb: Verb,
-    body: Value,
+    body: Result<axum::Json<T>, axum::extract::rejection::JsonRejection>,
     call: LeadCall,
-) -> Response {
-    let target = lead_target(verb, &body);
+) -> Response
+where
+    T: DeserializeOwned + Serialize,
+{
+    let (target, parsed, serialized) = match body {
+        Ok(axum::Json(request)) => {
+            let value = serde_json::to_value(&request);
+            let target = value
+                .as_ref()
+                .map_or_else(|_| String::new(), |body| lead_target(verb, body));
+            (target, Ok(request), Some(value))
+        }
+        Err(rejection) => (String::new(), Err(rejection), None),
+    };
     let ctx = match authed_target(state, headers, verb, &target).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
@@ -108,9 +130,18 @@ async fn lead_post(
     if matches!(verb, Verb::MergeDrain) && !ctx.may_route_merge(&target) {
         return ControlError::NoScope { need: Scope::Git }.into_response();
     }
-    if !body.is_object() {
-        return bad_request("request body must be a JSON object");
+    match parsed {
+        Ok(_) => {}
+        Err(rejection) => return bad_request(&rejection.body_text()),
     }
+    let body = match serialized {
+        Some(Ok(body)) => body,
+        Some(Err(error)) => return ControlError::Internal(error.into()).into_response(),
+        None => {
+            return ControlError::Internal(anyhow::anyhow!("decoded request body disappeared"))
+                .into_response();
+        }
+    };
     if verb == Verb::OverviewGet
         && let Some(device) = &ctx.device
     {
@@ -136,25 +167,25 @@ async fn lead_post(
     if verb == Verb::ApprovalsList
         && let Some(device) = &ctx.device
     {
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct DeviceListRequest {
-            #[serde(default)] limit: Option<usize>,
-            #[serde(default)] issue_id: Option<String>,
-        }
-        let request: DeviceListRequest = match serde_json::from_value(body) {
+        let request: ApprovalsListRequest = match serde_json::from_value(body) {
             Ok(request) => request,
             Err(error) => return bad_request(&error.to_string()),
         };
-        let limit = request.limit.unwrap_or(50).clamp(1, thegn_core::approval_request::MAX_LIST_LIMIT);
+        let limit = request
+            .limit
+            .unwrap_or(50)
+            .clamp(1, thegn_core::approval_request::MAX_LIST_LIMIT);
         let mut full = serde_json::json!({"worktrees": device.policy.worktrees});
         if let (Some(issue_id), Some(object)) = (request.issue_id, full.as_object_mut()) {
             object.insert("issue_id".into(), Value::String(issue_id));
         }
         full["limit"] = serde_json::json!(thegn_core::approval_request::MAX_LIST_LIMIT);
         return match state.api.approvals_list(full).await {
-            Ok(reply) => axum::Json(filter_approvals_for_device(&device.policy, reply, limit))
-                .into_response(),
+            Ok(reply) => match serde_json::from_value::<ApprovalsListReply>(reply) {
+                Ok(reply) => axum::Json(filter_approvals_for_device(&device.policy, reply, limit))
+                    .into_response(),
+                Err(error) => ControlError::Internal(error.into()).into_response(),
+            },
             Err(error) => error.into_response(),
         };
     }
@@ -166,40 +197,40 @@ async fn lead_post(
 
 /// Declare one `POST` handler per Lead verb: `(handler, Verb, trait method)`.
 macro_rules! lead_handlers {
-    ($(($handler:ident, $verb:ident, $method:ident)),+ $(,)?) => {
+    ($(($handler:ident, $verb:ident, $method:ident, $request:ty)),+ $(,)?) => {
         $(
             pub(super) async fn $handler(
                 State(state): State<ControlState>,
                 headers: RequestAuth,
-                body: axum::Json<Value>,
+                body: Result<axum::Json<$request>, axum::extract::rejection::JsonRejection>,
             ) -> Response {
-                lead_post(&state, &headers, Verb::$verb, body.0, |api, req| api.$method(req)).await
+                lead_post(&state, &headers, Verb::$verb, body, |api, req| api.$method(req)).await
             }
         )+
     };
 }
 
 lead_handlers!(
-    (overview_get, OverviewGet, overview_get),
+    (overview_get, OverviewGet, overview_get, OverviewRequest),
     // b163: producer and inbox state (Read; the Lead may call it).
-    (producers_status, ProducersStatus, producers_status),
-    (notifications_list, NotificationsList, notifications_list),
-    (notifications_ack, NotificationsAck, notifications_ack),
-    (automations_put, AutomationsPut, automations_put),
-    (automations_rm, AutomationsRm, automations_rm),
-    (automations_enable, AutomationsEnable, automations_enable),
-    (automations_runs, AutomationsRuns, automations_runs),
-    (approvals_list, ApprovalsList, approvals_list),
-    (approvals_request, ApprovalsRequest, approvals_request),
-    (approvals_resolve, ApprovalsResolve, approvals_resolve),
-    (merge_drain, MergeDrain, merge_drain),
+    (producers_status, ProducersStatus, producers_status, super::EmptyRequest),
+    (notifications_list, NotificationsList, notifications_list, NotificationsListRequest),
+    (notifications_ack, NotificationsAck, notifications_ack, NotificationsAckRequest),
+    (automations_put, AutomationsPut, automations_put, LeadRulePut),
+    (automations_rm, AutomationsRm, automations_rm, LeadRuleRm),
+    (automations_enable, AutomationsEnable, automations_enable, LeadRuleEnable),
+    (automations_runs, AutomationsRuns, automations_runs, AutomationRunsQuery),
+    (approvals_list, ApprovalsList, approvals_list, ApprovalsListRequest),
+    (approvals_request, ApprovalsRequest, approvals_request, ApprovalRequest),
+    (approvals_resolve, ApprovalsResolve, approvals_resolve, ApprovalResolve),
+    (merge_drain, MergeDrain, merge_drain, MergeDrainRequest),
     // THE-2197 kill switch: pause is Write; resume is Admin (operator only).
-    (automations_pause, AutomationsPause, automations_pause),
-    (automations_resume, AutomationsResume, automations_resume),
+    (automations_pause, AutomationsPause, automations_pause, super::EmptyRequest),
+    (automations_resume, AutomationsResume, automations_resume, super::EmptyRequest),
     // b155: the phone's answer (Write; the Lead is refused) and the
     // operator's kill switch (Admin).
-    (approvals_redeem, ApprovalsRedeem, approvals_redeem),
-    (automations_halt, AutomationsHalt, automations_halt),
+    (approvals_redeem, ApprovalsRedeem, approvals_redeem, ApprovalRedeem),
+    (automations_halt, AutomationsHalt, automations_halt, HaltRequest),
 );
 
 /// `approvals.answer` is restricted to paired devices and binds attribution
@@ -207,9 +238,10 @@ lead_handlers!(
 pub(super) async fn approvals_answer(
     State(state): State<ControlState>,
     headers: RequestAuth,
-    body: axum::Json<Value>,
+    body: Result<axum::Json<ApprovalAnswer>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let target = body.0.get("notification_id").and_then(Value::as_i64)
+    let parsed = body.as_ref().ok().map(|axum::Json(answer)| answer.notification_id);
+    let target = parsed
         .map_or_else(|| "notification:unknown".into(), |id| format!("notification:{id}"));
     let ctx = match authed_target(&state, &headers, Verb::ApprovalsAnswer, &target).await {
         Ok(ctx) => ctx,
@@ -223,23 +255,27 @@ pub(super) async fn approvals_answer(
             "approvals.answer is for paired devices; use approvals.resolve or the push inbox".into(),
         ).into_response();
     };
-    let answer: thegn_core::approval_request::ApprovalAnswer = match serde_json::from_value(body.0.clone()) {
-        Ok(answer) => answer,
-        Err(error) => return ControlError::InvalidArgument(error.to_string()).into_response(),
+    let answer = match body {
+        Ok(axum::Json(answer)) => answer,
+        Err(rejection) => return bad_request(&rejection.body_text()),
     };
     let pending = match state
         .api
-        .approvals_list(
-            serde_json::json!({ "limit": thegn_core::approval_request::MAX_LIST_LIMIT, "worktrees": device.policy.worktrees }),
-        )
+        .approvals_list(serde_json::json!({
+            "limit": thegn_core::approval_request::MAX_LIST_LIMIT,
+            "worktrees": device.policy.worktrees
+        }))
         .await
     {
-        Ok(reply) => reply["pending"].as_array().cloned().unwrap_or_default(),
+        Ok(reply) => match serde_json::from_value::<ApprovalsListReply>(reply) {
+            Ok(reply) => reply.pending,
+            Err(error) => return ControlError::Internal(error.into()).into_response(),
+        },
         Err(error) => return error.into_response(),
     };
     let Some(row) = pending
         .iter()
-        .find(|row| row["notification_id"].as_i64() == Some(answer.notification_id))
+        .find(|row| row.notification_id == answer.notification_id)
     else {
         return ControlError::NotFound(format!(
             "no pending approval with id {}",
@@ -247,10 +283,10 @@ pub(super) async fn approvals_answer(
         ))
         .into_response();
     };
-    if row["description"].as_str().is_none_or(str::is_empty) {
+    if row.description.is_empty() {
         return ControlError::FailedPrecondition("approval request is unverified".into()).into_response();
     }
-    let worktree = row["worktree"].as_str();
+    let worktree = Some(row.worktree.as_str());
     let facts = thegn_core::device_policy::TargetFacts {
         verb: Verb::ApprovalsAnswer,
         worktree,
@@ -273,7 +309,14 @@ pub(super) async fn approvals_answer(
     super::http::audit_lead_allowed(&ctx.pairing_id, &ctx.label, Verb::ApprovalsAnswer, &target);
     match state
         .api
-        .approvals_answer(body.0, format!("device:{}", ctx.pairing_id), device.policy.worktrees.clone())
+        .approvals_answer(
+            match serde_json::to_value(answer) {
+                Ok(body) => body,
+                Err(error) => return ControlError::Internal(error.into()).into_response(),
+            },
+            format!("device:{}", ctx.pairing_id),
+            device.policy.worktrees.clone(),
+        )
         .await
     {
         Ok(reply) => axum::Json(reply).into_response(),
@@ -285,24 +328,14 @@ pub(super) async fn approvals_answer(
 /// registered worktree before applying the device's requested limit.
 fn filter_approvals_for_device(
     policy: &thegn_core::device_policy::DevicePolicy,
-    mut reply: Value,
+    mut reply: thegn_core::approval_request::ApprovalsListReply,
     limit: usize,
-) -> Value {
-    reply["approvals"] = serde_json::json!([]);
-    let pending = reply["pending"].as_array().cloned().unwrap_or_default();
-    reply["pending"] = Value::Array(
-        pending
-            .into_iter()
-            .filter(|row| {
-                row["worktree"]
-                    .as_str()
-                    .is_some_and(|worktree| {
-                        thegn_core::device_policy::allows_worktree(policy, worktree)
-                    })
-            })
-            .take(limit)
-            .collect(),
-    );
+) -> thegn_core::approval_request::ApprovalsListReply {
+    reply.approvals.clear();
+    reply.pending.retain(|row| {
+        thegn_core::device_policy::allows_worktree(policy, &row.worktree)
+    });
+    reply.pending.truncate(limit);
     reply
 }
 
@@ -313,7 +346,7 @@ fn filter_approvals_for_device(
 pub(super) async fn mcp_proxy_profile_env(
     State(state): State<ControlState>,
     headers: RequestAuth,
-    body: axum::Json<Value>,
+    body: Result<axum::Json<ProfileEnvRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let ctx = match authed_shaped(
         &state,
@@ -330,11 +363,16 @@ pub(super) async fn mcp_proxy_profile_env(
     if RouteToHostTokenBinding::parse_label(&ctx.label).is_some() {
         return ControlError::FailedPrecondition("confined token".into()).into_response();
     }
-    if !body.is_object() {
-        return bad_request("request body must be a JSON object");
-    }
+    let body = match body {
+        Ok(axum::Json(body)) => body,
+        Err(rejection) => return bad_request(&rejection.body_text()),
+    };
     let caller = profile_env_caller(&ctx);
-    match state.api.mcp_proxy_profile_env(body.0, caller).await {
+    let body = match serde_json::to_value(body) {
+        Ok(body) => body,
+        Err(error) => return ControlError::Internal(error.into()).into_response(),
+    };
+    match state.api.mcp_proxy_profile_env(body, caller).await {
         Ok(reply) => axum::Json(reply).into_response(),
         Err(error) => error.into_response(),
     }
@@ -475,17 +513,25 @@ mod tests {
     #[test]
     fn filter_approvals_for_device_filters_trailing_slashes_before_limit() {
         let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work/"]);
-        let reply = json!({
-            "approvals": [{"issue_id":"history"}],
-            "pending": [
-                {"notification_id":1,"worktree":"/other"},
-                {"notification_id":2,"worktree":"/work"},
-                {"notification_id":3,"worktree":"/work/"}
-            ]
-        });
+        let pending = |notification_id, worktree: &str| {
+            thegn_core::approval_request::PendingApproval {
+                issue_id: format!("i{notification_id}"),
+                stage: "s".into(),
+                commit_sha: "c".into(),
+                worktree: worktree.into(),
+                requested_at: notification_id,
+                notification_id,
+                message: String::new(),
+                description: String::new(),
+            }
+        };
+        let reply = thegn_core::approval_request::ApprovalsListReply {
+            approvals: Vec::new(),
+            pending: vec![pending(1, "/other"), pending(2, "/work"), pending(3, "/work/")],
+        };
         let filtered = filter_approvals_for_device(&policy, reply, 1);
-        assert_eq!(filtered["approvals"], json!([]));
-        assert_eq!(filtered["pending"].as_array().unwrap().len(), 1);
-        assert_eq!(filtered["pending"][0]["notification_id"], 2);
+        assert!(filtered.approvals.is_empty());
+        assert_eq!(filtered.pending.len(), 1);
+        assert_eq!(filtered.pending[0].notification_id, 2);
     }
 }

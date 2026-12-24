@@ -627,17 +627,20 @@ impl FlyProvider {
 
     /// Idempotently ensure the app exists (create on 404, tolerate a concurrent
     /// 409/422 uniqueness win once a follow-up GET confirms the app exists).
-    async fn ensure_app(&self, app: &str, org_slug: &str, controller: &str) -> Result<()> {
+    async fn ensure_app(&self, app: &str, org_slug: &str, controller: &str) -> Result<bool> {
         let base = self.spec.api_base()?;
         let app_url = machines::app_url(&base, app);
         match self.get_json(&app_url).await {
-            Ok(_) => return self.verify_app_identity(app, controller).await.map(|_| ()),
+            Ok(_) => {
+                self.verify_app_identity(app, controller).await?;
+                return Ok(false);
+            }
             Err(error) if crate::provider::is_provider_auth_expired(&error) => return Err(error),
             Err(_) => {}
         }
         let body = machines::create_app_body(app, org_slug);
         match self.post_json(&machines::apps_url(&base), &body).await {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(true),
             Err(e)
                 if e.to_string().contains("failed (409")
                     || e.to_string().contains("failed (422") =>
@@ -645,7 +648,10 @@ impl FlyProvider {
                 // A 422 also covers real rejections (an invalid org slug):
                 // only an app that now exists means a concurrent create won.
                 match self.get_json(&app_url).await {
-                    Ok(_) => self.verify_app_identity(app, controller).await.map(|_| ()),
+                    Ok(_) => {
+                        self.verify_app_identity(app, controller).await?;
+                        Ok(false)
+                    }
                     Err(error) if error.to_string().contains("failed (404") => {
                         Err(anyhow::Error::new(ConfirmedAppRejection(e)))
                     }
@@ -677,6 +683,47 @@ impl FlyProvider {
             "fly: existing app {app} belongs to a different or unknown provider identity"
         );
         Ok(machine)
+    }
+
+    /// Ownership proof before deleting the app of a scoped row. A pending
+    /// create (no Machine id persisted) whose app has no Machine entries is
+    /// proven by a scoped reservation marked after its successful app-create
+    /// request. Any Machine entry requires the managed-metadata proof.
+    async fn verify_destroy_target(
+        &self,
+        id: &str,
+        controller: &str,
+        expected: &registry::ScopedRecord,
+    ) -> Result<()> {
+        let app = app_name(id);
+        // `destroying` counts as pending too: a rollback moves the row there
+        // before its DELETE, so a retry after a failed DELETE starts from it.
+        let pending = expected.record.instance_id.is_empty()
+            && expected
+                .record
+                .intent_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("fly-app-created:"))
+            && matches!(expected.record.state.as_str(), "creating" | "destroying");
+        if pending {
+            let url = machines::machines_url(&self.spec.api_base()?, &app);
+            match self.get_json(&url).await {
+                Ok(body) => {
+                    let count = machines::live_machine_count(&body)
+                        .map_err(|error| anyhow!("fly: app {app}: {error}"))?;
+                    if count == 0 {
+                        return Ok(());
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let machine = self.verify_app_identity(&app, controller).await?;
+        anyhow::ensure!(
+            expected.record.instance_id.is_empty() || machine.id == expected.record.instance_id,
+            "fly: scoped record for {id} does not match the live provider Machine"
+        );
+        Ok(())
     }
 
     /// Ensure the app has a dedicated IPv4 (reuse an existing one, else allocate).
@@ -1227,13 +1274,8 @@ impl FlyProvider {
             ),
             "fly: scoped record for {id} has an unsupported lifecycle state"
         );
-        let machine = self
-            .verify_app_identity(&app_name(id), scope.controller())
+        self.verify_destroy_target(id, scope.controller(), &expected)
             .await?;
-        anyhow::ensure!(
-            expected.record.instance_id.is_empty() || machine.id == expected.record.instance_id,
-            "fly: scoped record for {id} does not match the live provider Machine"
-        );
         if destroying.record.state != "destroying" {
             destroying.record.state = "destroying".into();
             let transition_key = scope.clone();
@@ -1488,7 +1530,7 @@ impl RemoteProvider for FlyProvider {
                 account: account.clone(),
                 worktree: String::new(),
             };
-            let intent = registry::ScopedRecord::new(scope.clone(), intent_record)?;
+            let mut intent = registry::ScopedRecord::new(scope.clone(), intent_record)?;
             let cap = self.spec.max_instances();
             let reservation_name = name.clone();
             let (custody_account, custody_name) = (
@@ -1577,28 +1619,54 @@ impl RemoteProvider for FlyProvider {
             // best-effort delete the app (cascading machine + IP) and only clear the
             // record if that delete succeeds; otherwise the record stays so destroy/
             // the reaper can reconcile the leak.
-            if let Err(e) = self.ensure_app(&app, &admitted.org_slug, &controller).await {
-                if e.downcast_ref::<ConfirmedAppRejection>().is_some() {
-                    let (account, name) = (custody_account, name.clone());
-                    let rejected_key = scope.clone();
-                    let rejected_intent = intent.clone();
-                    off_runtime("custody retire", move || {
-                        note_ledger_io(&name, "retire_rejected");
-                        anyhow::ensure!(
-                            registry::compare_remove_scoped_at(
-                                &registry::dir(),
-                                &rejected_key,
-                                &rejected_intent,
-                            )?,
-                            "fly: rejected app reservation changed before cleanup"
-                        );
-                        thegn_core::managed_ssh::record_revoked("fly", &account, &name)
-                            .context("fly: retire SSH custody after app creation was rejected")?;
-                        Ok(())
-                    })
-                    .await?;
+            let app_created = match self.ensure_app(&app, &admitted.org_slug, &controller).await {
+                Ok(created) => created,
+                Err(e) => {
+                    if e.downcast_ref::<ConfirmedAppRejection>().is_some() {
+                        let (account, name) = (custody_account, name.clone());
+                        let rejected_key = scope.clone();
+                        let rejected_intent = intent.clone();
+                        off_runtime("custody retire", move || {
+                            note_ledger_io(&name, "retire_rejected");
+                            anyhow::ensure!(
+                                registry::compare_remove_scoped_at(
+                                    &registry::dir(),
+                                    &rejected_key,
+                                    &rejected_intent,
+                                )?,
+                                "fly: rejected app reservation changed before cleanup"
+                            );
+                            thegn_core::managed_ssh::record_revoked("fly", &account, &name)
+                                .context("fly: retire SSH custody after app creation was rejected")?;
+                            Ok(())
+                        })
+                        .await?;
+                    }
+                    return Err(e);
                 }
-                return Err(e);
+            };
+            if app_created {
+                let mut app_created_intent = intent.clone();
+                let Some(intent_id) = app_created_intent.record.intent_id.as_mut() else {
+                    anyhow::bail!("fly: creating reservation has no durable intent id");
+                };
+                *intent_id = format!("fly-app-created:{intent_id}");
+                let update_key = scope.clone();
+                let expected_intent = intent.clone();
+                let replacement = app_created_intent.clone();
+                anyhow::ensure!(
+                    off_runtime("app creation evidence", move || {
+                        registry::compare_update_scoped_at(
+                            &registry::dir(),
+                            &update_key,
+                            &expected_intent,
+                            &replacement,
+                        )
+                    })
+                    .await?,
+                    "fly: scoped ownership changed after app creation"
+                );
+                intent = app_created_intent;
             }
 
             let create = async {
@@ -2438,7 +2506,9 @@ mod tests {
     async fn destroy_waits_until_the_app_is_gone() {
         let _state = thegn_core::testenv::IsolatedState::new();
         let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let (base, _srv) = fake_fly_server_with_destroy_state(hits.clone(), Some(2), false).await;
+        let (base, _srv) =
+            fake_fly_server_with_destroy_state(hits.clone(), Some(2), false, FakeMachines::Owned)
+                .await;
         let provider = FlyProvider::new(FlySpec {
             api_base: base.clone(),
             graphql_url: format!("{base}/"),
@@ -2478,7 +2548,8 @@ mod tests {
     async fn destroy_keeps_the_record_when_the_app_stays() {
         let _state = thegn_core::testenv::IsolatedState::new();
         let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let (base, _srv) = fake_fly_server_with_destroy_state(hits, None, true).await;
+        let (base, _srv) =
+            fake_fly_server_with_destroy_state(hits, None, true, FakeMachines::Owned).await;
         let provider = FlyProvider::new(FlySpec {
             api_base: base.clone(),
             graphql_url: format!("{base}/"),
@@ -3458,6 +3529,23 @@ mod tests {
         );
     }
 
+    /// What the fake app's `GET /machines` lists.
+    #[derive(Clone, Copy)]
+    enum FakeMachines {
+        /// `machine-1`, carrying this controller's metadata.
+        Owned,
+        /// Nothing: the machine POST was rejected.
+        Empty,
+        /// One live Machine that thegn does not manage.
+        Foreign,
+        /// An existing empty app that cannot prove controller ownership.
+        ExistingEmpty,
+        /// Machine inventory lookup failed.
+        FailedLookup,
+        /// A foreign Machine is in a deletion transition.
+        ForeignDestroying,
+    }
+
     // A minimal in-process Fly-shaped HTTP/1.1 server: it 200s the app create
     // + GraphQL IP allocation (so a billable app + dedicated IPv4 come into
     // existence) but 422s the machine-create POST — the exact billing-leak
@@ -3466,13 +3554,22 @@ mod tests {
     async fn fake_fly_server(
         hits: std::sync::Arc<Mutex<Vec<String>>>,
     ) -> (String, tokio::task::JoinHandle<()>) {
-        fake_fly_server_with_destroy_state(hits, Some(0), false).await
+        fake_fly_server_with_destroy_state(hits, Some(0), false, FakeMachines::Owned).await
+    }
+
+    /// Like `fake_fly_server`, but the app never gains a Machine: the machine
+    /// POST is rejected, so `GET /machines` is truthfully `[]`.
+    async fn fake_fly_server_without_machines(
+        hits: std::sync::Arc<Mutex<Vec<String>>>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        fake_fly_server_with_destroy_state(hits, Some(0), false, FakeMachines::Empty).await
     }
 
     async fn fake_fly_server_with_destroy_state(
         hits: std::sync::Arc<Mutex<Vec<String>>>,
         confirm_successes: Option<usize>,
         hold_after_delete: bool,
+        machines: FakeMachines,
     ) -> (String, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3516,7 +3613,7 @@ mod tests {
                         // + IP already exist and must be reaped.
                         (422, r#"{"error":"invalid region"}"#.into())
                     } else if method == "DELETE" {
-                        // The best-effort teardown lands: app + IP + machine gone.
+                        // The best-effort teardown lands: the app and all it holds are gone.
                         deleted.lock().unwrap().0 = true;
                         (200, "{}".into())
                     } else if method == "POST" && path == "/" {
@@ -3530,9 +3627,13 @@ mod tests {
                             )
                         }
                     } else if method == "GET" && path.contains("/machines") {
-                        (
-                            200,
-                            format!(
+                        let list = match machines {
+                            FakeMachines::Empty => "[]".to_string(),
+                            FakeMachines::ExistingEmpty => "[]".to_string(),
+                            FakeMachines::FailedLookup => String::new(),
+                            FakeMachines::Foreign => r#"[{"id":"machine-9","name":"other","state":"started","config":{"metadata":{"managed-by":"other"}}}]"#.to_string(),
+                            FakeMachines::ForeignDestroying => r#"[{"id":"machine-9","name":"other","state":"destroying","config":{"metadata":{"managed-by":"other"}}}]"#.to_string(),
+                            FakeMachines::Owned => format!(
                                 r#"[{{"id":"machine-1","name":"tg-app","state":"started","config":{{"metadata":{{"managed-by":"thegn","tg-host":"{}","{}":"{}","{}":"{}"}}}}}}]"#,
                                 host_label(),
                                 crate::vps::CONTROLLER_KEY,
@@ -3540,10 +3641,17 @@ mod tests {
                                 FLY_ACCOUNT_KEY,
                                 account
                             ),
-                        )
+                        };
+                        if matches!(machines, FakeMachines::FailedLookup) {
+                            (503, r#"{"error":"unavailable"}"#.into())
+                        } else {
+                            (200, list)
+                        }
                     } else if method == "GET" && path.contains("/apps/") {
                         let mut state = deleted.lock().unwrap();
-                        if !state.0 {
+                        if matches!(machines, FakeMachines::ExistingEmpty) {
+                            (200, r#"{"name":"tg-app","status":"deployed"}"#.into())
+                        } else if !state.0 {
                             // App does not exist yet ⇒ create is taken.
                             (404, r#"{"error":"not found"}"#.into())
                         } else if hold_after_delete {
@@ -4113,7 +4221,7 @@ mod tests {
     async fn create_4xx_after_app_exists_tears_down_not_orphans() {
         let _state = thegn_core::testenv::IsolatedState::new();
         let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let (base, _srv) = fake_fly_server(hits.clone()).await;
+        let (base, _srv) = fake_fly_server_without_machines(hits.clone()).await;
         let s = FlySpec {
             api_base: base.clone(),
             graphql_url: format!("{base}/"),
@@ -4132,6 +4240,12 @@ mod tests {
             seen.iter().any(|h| h.starts_with("DELETE")),
             "cleanup DELETE must fire to reap the leaked app/IP; saw {seen:?}"
         );
+        // The rejected POST left no Machine, so the proof saw an empty list.
+        assert!(
+            seen.iter()
+                .any(|h| h.starts_with("GET ") && h.contains("/machines")),
+            "teardown must check the app's Machine list; saw {seen:?}"
+        );
         // Teardown succeeded ⇒ the intent record is cleared (destroy removes it),
         // so nothing is left orphaned AND invisible to list().
         assert!(
@@ -4149,6 +4263,207 @@ mod tests {
         assert!(
             on_runtime.is_empty(),
             "rollback local I/O ran on runtime: {on_runtime:?}"
+        );
+    }
+
+    /// Seed a `state` row whose create never persisted a Machine id, plus its
+    /// SSH custody, against a fake app listing `machines`.
+    async fn pending_destroy_fixture(
+        name: &str,
+        state: &str,
+        machines: FakeMachines,
+    ) -> (
+        FlyProvider,
+        registry::ScopedRecord,
+        std::sync::Arc<Mutex<Vec<String>>>,
+    ) {
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _srv) =
+            fake_fly_server_with_destroy_state(hits.clone(), Some(0), false, machines).await;
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: name.into(),
+            ..spec()
+        });
+        let row = registry::ScopedRecord::new(
+            provider.scoped_key(name).await.unwrap(),
+            registry::VpsRecord {
+                name: name.to_owned(),
+                provider: LEDGER_PROVIDER.to_owned(),
+                state: state.to_owned(),
+                instance_id: String::new(),
+                ip: String::new(),
+                created_at: 1,
+                intent_id: Some("fly-app-created:test".into()),
+                owner: String::new(),
+                account: provider.account().unwrap(),
+                worktree: String::new(),
+            },
+        )
+        .unwrap();
+        registry::reserve_scoped_at(&registry::dir(), &row, 5).unwrap();
+        authorize_custody(&provider, name);
+        (provider, row, hits)
+    }
+
+    fn authorize_custody(provider: &FlyProvider, name: &str) {
+        thegn_core::managed_ssh::record_authorized(
+            "fly",
+            &thegn_core::managed_ssh::account_label(&provider.spec.key_path),
+            name,
+            &provider.spec.key_path,
+            TEST_PUBKEY,
+        )
+        .unwrap();
+    }
+
+    fn delete_fired(hits: &Mutex<Vec<String>>) -> bool {
+        hits.lock()
+            .unwrap()
+            .iter()
+            .any(|h| h.starts_with("DELETE "))
+    }
+
+    /// Regression (THE-4229): the app of a create that never gained a Machine
+    /// could not be destroyed, so it and its IPv4 kept billing.
+    #[tokio::test]
+    async fn destroy_of_pending_row_with_machineless_app_deletes_it() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-fly-pending";
+        let (provider, _, hits) =
+            pending_destroy_fixture(name, "creating", FakeMachines::Empty).await;
+        provider.destroy(name).await.unwrap();
+        assert!(delete_fired(&hits));
+        assert!(read_scoped_record(&provider, name).await.unwrap().is_none());
+    }
+
+    /// A first rollback whose DELETE failed leaves the row `destroying` with no
+    /// Machine id; the retry must still be able to delete the app.
+    #[tokio::test]
+    async fn destroy_of_pending_row_retries_from_destroying() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-fly-pending-retry";
+        let (provider, _, hits) =
+            pending_destroy_fixture(name, "destroying", FakeMachines::Empty).await;
+        provider.destroy_remote_scoped(name).await.unwrap();
+        assert!(delete_fired(&hits));
+    }
+
+    #[tokio::test]
+    async fn destroy_of_pending_row_refuses_a_foreign_machine() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-fly-pending-foreign";
+        let (provider, row, hits) =
+            pending_destroy_fixture(name, "creating", FakeMachines::Foreign).await;
+        let error = provider.destroy_remote_scoped(name).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("has no managed Machine proving controller ownership"),
+            "{error:#}"
+        );
+        assert!(!delete_fired(&hits));
+        assert_eq!(
+            registry::read_scoped_at(&registry::dir(), &row.key).unwrap(),
+            Some(row)
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_of_pending_row_refuses_a_foreign_destroying_machine() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-fly-pending-foreign-destroying";
+        let (provider, row, hits) =
+            pending_destroy_fixture(name, "creating", FakeMachines::ForeignDestroying).await;
+        let error = provider.destroy_remote_scoped(name).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("has no managed Machine proving controller ownership"),
+            "{error:#}"
+        );
+        assert!(!delete_fired(&hits));
+        assert_eq!(
+            registry::read_scoped_at(&registry::dir(), &row.key).unwrap(),
+            Some(row)
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_of_pending_row_refuses_failed_machine_inventory_lookup() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-fly-pending-inventory-failed";
+        let (provider, row, hits) =
+            pending_destroy_fixture(name, "creating", FakeMachines::FailedLookup).await;
+        let error = provider.destroy_remote_scoped(name).await.unwrap_err();
+        assert!(error.to_string().contains("503"), "{error:#}");
+        assert!(!delete_fired(&hits));
+        assert_eq!(
+            registry::read_scoped_at(&registry::dir(), &row.key).unwrap(),
+            Some(row)
+        );
+    }
+
+    #[tokio::test]
+    async fn create_rejects_existing_empty_app_and_destroy_refuses_it() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _srv) = fake_fly_server_with_destroy_state(
+            hits.clone(),
+            Some(0),
+            false,
+            FakeMachines::ExistingEmpty,
+        )
+        .await;
+        let name = "tg-fly-existing-empty";
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: name.into(),
+            ..spec()
+        });
+        let error = provider.create().await.unwrap_err();
+        assert!(error.to_string().contains("no managed Machine"), "{error:#}");
+        let destroy_error = provider.destroy_remote_scoped(name).await.unwrap_err();
+        assert!(
+            destroy_error.to_string().contains("no managed Machine"),
+            "{destroy_error:#}"
+        );
+        assert!(!delete_fired(&hits));
+        assert!(read_scoped_record(&provider, name).await.unwrap().is_some());
+        assert!(
+            registry::read_scoped_at(&registry::dir(), &provider.scoped_key(name).await.unwrap())
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// Only pending rows may skip the Machine proof: a `ready` row whose
+    /// Machine vanished is a different fault.
+    #[tokio::test]
+    async fn destroy_of_ready_row_still_requires_a_machine() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _srv) = fake_fly_server_without_machines(hits.clone()).await;
+        let name = "tg-fly-ready-machineless";
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: name.into(),
+            ..spec()
+        });
+        let row = install_scoped_ready(&provider, name).await;
+        authorize_custody(&provider, name);
+        let error = provider.destroy_remote_scoped(name).await.unwrap_err();
+        assert!(
+            error.to_string().contains("has no managed Machine"),
+            "{error:#}"
+        );
+        assert!(!delete_fired(&hits));
+        assert_eq!(
+            registry::read_scoped_at(&registry::dir(), &row.key).unwrap(),
+            Some(row)
         );
     }
 

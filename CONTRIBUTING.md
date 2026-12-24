@@ -73,7 +73,7 @@ Every `just` recipe, which ones are heavy, and `just update stable|dev` are cata
 
 ## Dev loop
 
-Develop thegn in the dev instance (`just live` for a release build, `just devel` for a debug build), not in the stable instance you use for other projects. It has its own config, state and `THEGN_DIR`; seeding `~/.config/thegn-dev` is automatic on the first launch. See `thegn help two-instances` (`docs/help/two-instances.md`).
+Develop thegn in the dev instance (`just live`, then `thegn-dev`), not in the stable instance you use for other projects. A debug build refuses both instances' state; run it with `thegn-debug` (throwaway state) or `just devel`. It has its own config, state and `THEGN_DIR`; seeding `~/.config/thegn-dev` is automatic on the first launch. See `thegn help two-instances` (`docs/help/two-instances.md`).
 
 **Enter the dev shell once, right after cloning** (`nix develop`, or `direnv
 allow` to auto-enter per-cd). The dev shell exposes the generated prek config
@@ -263,7 +263,7 @@ which also holds the hardware and accounts checklist. THE-791 (owner decision
   hm_module_drift disposition   (rendered or OMITTED)
   marked_definition_count_is_pinned  (each new config_enum!)
   capability::CATALOG row + required_scope + cli_control_caps()  (every control/daemon op)
-  real Surface values: Http | Grpc | Cli | Mcp | Plugin
+  real Surface values: Http | Cli | Mcp | Plugin
   help claim and prose in the same lane as a new ACTION_SPECS id
   ```
 
@@ -408,7 +408,7 @@ don't apply:
   kill-on-close Job Objects), the SIGUSR2 flamegraph profiler, and the
   merge-queue headless agent (POSIX quoting).
 - **CI:** `just check-cross` includes the Linux-side
-  `x86_64-pc-windows-gnu` workspace check. Pull requests run the lean CI set
+  `x86_64-pc-windows-gnu` workspace check. Pull requests and pushes to `main` run the lean CI set
   (fmt, clippy, nextest and smoke); heavy jobs run nightly or on dispatch. The
   full `windows-latest` MSVC job (check + IPC/Job-Object kernel tests, release
   build, and downloaded-artifact smoke) runs only when `ci.yml` is dispatched

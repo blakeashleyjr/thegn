@@ -219,6 +219,8 @@ the existing sprites, one mapped sprite at a time.
    ordinary reap entries: healthy recorded sprites below their lifetime limit
    do not appear there. The old controller's `env reap` omits explicitly
    disowned sprites while continuing to report unrelated unrecorded inventory.
+   A create whose outcome could not be attributed is kept as an `ambiguous`
+   record: `env reap` lists it and `thegn env adopt <name>` upgrades it.
 7. Revoke ws-3's Sprites token only after every mapped sprite passes those
    checks. Keep ws-3 lifecycle operations quiesced through revocation.
 

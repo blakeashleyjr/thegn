@@ -919,11 +919,70 @@ large worktree sets. `--missing`, `--contained`, `--wip`, and `--merged-into`
 SHALL use the selected repository's inventory rather than collecting status and
 ahead/behind facts for every known repository.
 
+Prune SHALL walk the target's history once per run and share the result between
+worktrees: the patch ids and changed paths of the target commits and of every
+candidate commit are read once, and the merged branches are listed once for both
+the merged check and `--contained`. The shared walk MAY settle that a branch is
+`unique` or `unknown`, and MAY rule out a containing ref that a branch's changes
+cannot be in, without asking Git about that branch; `patch-equivalent` SHALL be
+reported only after Git's own patch comparison of that branch. A proof from
+paths the target never touched SHALL NOT be used when `merge.directoryRenames`
+may move a path into a renamed directory, so the exact merge decides. A commit
+batch whose output cannot be split unambiguously (a path named like a commit id)
+SHALL be classified from exact Git reads. Worktrees SHALL be inspected
+concurrently by a bounded pool of at least two workers (one stalled worktree
+never holds up the others, whatever the CPU quota), and the decisions SHALL NOT
+depend on the order in which inspections finish.
+
 #### Scenario: Large merged inventory reports progress
 
 - **WHEN** prune inspects a repository with many managed worktrees
 - **THEN** it reports progress during inventory and uses one worktree listing
   and one merged-branch listing for the selected repository
+
+#### Scenario: Missing worktrees report progress
+
+- **WHEN** most of a repository's registered worktrees have no folder, or
+  `--missing` reads many database rows
+- **THEN** progress goes to stderr every 25 entries, not only after the
+  present worktrees are inspected
+
+#### Scenario: Many candidates edit paths the target edited
+
+- **WHEN** many unmerged branches edit files the target also edited after they
+  forked
+- **THEN** each is classified `unique`, and narrowed to the refs that can
+  contain it, from the one shared walk with no Git run per branch
+
+### Requirement: Worktree prune streams machine-readable results
+
+`thegn wt prune --json` SHALL write NDJSON: exactly one `"type": "worktree"`
+line per reported worktree, written once its outcome is final, then one
+`"type": "summary"` line with the totals. A dry run and every kept worktree
+SHALL be written as soon as that worktree is inspected; with `--apply`, a
+planned removal SHALL be written after its removal is settled. Lines MAY appear
+in any path order. Each line SHALL reach stdout in a single write with its
+newline. SIGINT or SIGTERM SHALL stop the run between lines: the line being
+written is finished, no later line and no summary is written, and the exit
+status is 130. Progress SHALL go to stderr only.
+
+#### Scenario: A run is terminated while stdout is full
+
+- **WHEN** SIGTERM arrives while the run is blocked writing a line to a full
+  pipe
+- **THEN** that line is completed once the reader drains it, and the run stops
+  before the next one without a summary
+
+#### Scenario: A run is terminated early
+
+- **WHEN** a `--json` run is killed before every worktree is inspected
+- **THEN** stdout holds one complete JSON line for each worktree inspected so
+  far and no summary line
+
+#### Scenario: One worktree is slow
+
+- **WHEN** Git stalls while inspecting one worktree
+- **THEN** the other worktrees' lines are still written without waiting for it
 
 ### Requirement: Worktree pruning recognizes contained trees and missing rows
 
@@ -977,11 +1036,13 @@ pending status with an error.
 
 ### Requirement: Doctor previews and removes stale worktree registry rows
 
-`thegn doctor` SHALL preview local worktree registry rows whose repository is
-not registered as a workspace in this instance and whose checkout is not under
-this instance's managed worktree directory, or whose checkout
-path is missing or is not a directory and whose repository's successful
-`git worktree list` omits it.
+`thegn doctor` SHALL preview local worktree registry rows only when the
+checkout path is missing or is not a directory and one of the following holds:
+the row has no recorded repository path; the repository's successful
+`git worktree list` omits it; or the repository is not registered as a
+workspace and its path is confirmed missing.
+Remote classification SHALL use the user's effective configuration, including
+the repository's ambient environment.
 `thegn doctor --fix` SHALL remove only the unchanged rows from that preview,
 under the shared database maintenance lock, and SHALL report the rows actually
 removed. Remote rows, unreadable paths, failed Git probes, and missing paths
@@ -991,8 +1052,8 @@ is confirmed missing.
 
 #### Scenario: Doctor previews stale rows without writing
 
-- **WHEN** `thegn doctor` finds a row whose owning repo is not a workspace in
-  this instance or whose local checkout is missing and no longer Git-listed
+- **WHEN** `thegn doctor` finds a row whose local checkout is missing and no
+  longer Git-listed
 - **THEN** the text and JSON reports identify it as a stale-row candidate
   without changing the registry
 
@@ -1041,6 +1102,8 @@ row. It SHALL ignore untracked `.thegn/` files only when
 `--ignore-thegn-metadata` is supplied; tracked metadata changes SHALL remain
 dirty. Before removing such metadata, apply mode SHALL verify its path remains
 inside the worktree and SHALL invoke Git worktree removal without force.
+It SHALL keep a worktree held by an active dispatch or agent session and report
+the reason as `in-flight`.
 `--merged-into A,B` SHALL compare exact candidate tips with the resolved base
 tips and treat a branch as merged when its tip is an ancestor of either selected
 base. Apply mode SHALL re-resolve selected bases and recheck checkout identity,

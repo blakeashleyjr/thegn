@@ -730,6 +730,21 @@ pub fn provider_table_warnings(cfg: &crate::config::Config) -> Vec<String> {
                 ));
             }
         }
+        if !matches!(
+            crate::config::EnvProviderKind::of(&provider),
+            crate::config::EnvProviderKind::Sprites | crate::config::EnvProviderKind::Vercel
+        ) {
+            for (key, value) in [
+                ("job_attempt_deadline_secs", p.job_attempt_deadline_secs),
+                ("job_transfer_budget_secs", p.job_transfer_budget_secs),
+            ] {
+                if value != 0 {
+                    warnings.push(format!(
+                        "env.{env_name}.provider.{key}: {key} applies only to provider = \"sprites\" or \"vercel\"; it is ignored here"
+                    ));
+                }
+            }
+        }
         if provider.is_empty() {
             continue;
         }

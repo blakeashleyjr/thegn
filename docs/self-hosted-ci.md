@@ -158,7 +158,8 @@ journalctl -u 'thegn-ci-runner@*.service' -f
 ```
 
 Pull requests run the lean CI jobs; heavy jobs also run nightly and by manual
-dispatch. CI does not run on push events. Start a manual run explicitly with
+dispatch. Pushes to `main` run the lean jobs (fmt, lint, test, smoke) on
+GitHub-hosted runners. Start a manual run explicitly with
 `gh workflow run ci.yml --ref <branch>`. The optional
 `e2e`, `release-smoke-linux`, `macos`, `windows`, and
 `windows-artifact-smoke` jobs require `-f extras=true`; they are disabled by default. The `perf-flood` input-latency

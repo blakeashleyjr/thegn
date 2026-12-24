@@ -211,6 +211,8 @@ stays `review`; inspect `thegn automations list` for the cap note.
   claim refuses a duplicate stage dispatch.
 - `lead.wake`: wake the Lead with a bounded, delimited block describing the
   event. The prompt template may not reference `{message}`.
+  With no Lead tab open it runs one headless turn; a wake that arrives while
+  another is running, in any thegn process, fails as already running.
 - `autopilot.run`: run `[autopilot]` for the matched issue (`issue_matched`
   only). Config rules only (a Lead-authored rule naming it is refused), capped
   at `review`. Enabling `[autopilot]` for a repo synthesizes an
@@ -333,9 +335,11 @@ every spawn it asks for while paused is refused.
 restarted. The Lead can pause, but it cannot halt sessions or resume: both
 are operator-only (admin scope, never over MCP).
 
-`thegn lead status [--json]` prints the flag, budget usage, pending approvals
-and live automation lanes. It reads the database directly, so it still answers
-with the daemon down (pending approvals then show as unavailable).
+`thegn lead status [--json]` prints Lead status, the flag, budget usage,
+pending approvals and live automation lanes. Lead status comes from the daemon
+view topic; unfinished headless turns are shown as working for the configured
+automation action timeout plus 60 seconds. The other automation sections
+continue to answer with the daemon down.
 The `thegn lead` operator commands are available on the dev channel; stable
 installs refuse them with guidance to use a dev build.
 
