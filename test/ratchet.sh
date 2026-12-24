@@ -141,11 +141,19 @@ if [[ $count_mode == 1 ]]; then
   mapfile -t counts < <(printf '%s\n' "${counts[@]}" | sort -u)
 
   declare -A pinned=()
+  dup=0
   if [[ -f $file ]]; then
     while read -r f c _; do
       [[ -z ${f:-} || $f == \#* ]] && continue
+      if [[ ${pinned[$f]+x} ]]; then
+        echo "ERROR: ratchet($name): duplicate entry $f in $file — keep one count" >&2
+        dup=1
+      fi
       pinned["$f"]="$c"
     done <"$file"
+  fi
+  if [[ $dup == 1 && ${RATCHET_UPDATE:-} != 1 ]]; then
+    exit 1
   fi
   reason="$(grep -m1 '^#' "$file" 2>/dev/null | sed 's/^#[[:space:]]*//' || true)"
 
@@ -208,6 +216,7 @@ mapfile -t hits < <(git grep --untracked -InE "$pat" -- "$@" |
   cut -d: -f1 | sort -u)
 
 if [[ ${RATCHET_UPDATE:-} == 1 ]]; then
+  # Update rewrites the sorted hit set, removing duplicate entries.
   header="$(header_of "$file")"
   {
     if [[ -n $header ]]; then
@@ -217,6 +226,17 @@ if [[ ${RATCHET_UPDATE:-} == 1 ]]; then
   } >"$file"
   echo "ratchet($name): rewrote $file (${#hits[@]} pinned)"
   exit 0
+fi
+
+mapfile -t duplicate_entries < <(
+  grep -vE '^[[:space:]]*(#|$)' "$file" 2>/dev/null |
+    sed 's/[[:space:]]*$//' | sort | uniq -d || true
+)
+if [[ ${#duplicate_entries[@]} -gt 0 ]]; then
+  for entry in "${duplicate_entries[@]}"; do
+    echo "ERROR: ratchet($name): duplicate entry $entry in $file — delete the repeat" >&2
+  done
+  exit 1
 fi
 
 mapfile -t allow < <(grep -vE '^[[:space:]]*(#|$)' "$file" 2>/dev/null | sed 's/[[:space:]]*$//' | sort -u || true)
