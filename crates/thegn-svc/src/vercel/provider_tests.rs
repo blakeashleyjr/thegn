@@ -28,12 +28,20 @@ pub(super) struct FakeApi {
     pub(super) snapshots_pause: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// `run` answers SessionStopped this many times before succeeding.
     pub(super) run_stopped: Mutex<u32>,
+    /// `set_network_policy` fails this many times before succeeding.
+    pub(super) policy_fails: Mutex<u32>,
+    /// Pause one policy request until released by a test.
+    pub(super) policy_pause: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// Signal that a paused policy request reached its gate.
+    pub(super) policy_waiting: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// `run_detached` answers SessionStopped this many times before succeeding.
     pub(super) detached_stopped: Mutex<u32>,
     /// `interactive` answers SessionStopped this many times before succeeding.
     pub(super) interactive_stopped: Mutex<u32>,
     /// File calls answer SessionStopped this many times before succeeding.
     pub(super) fs_stopped: Mutex<u32>,
+    /// Scripted file write failures: `missing` or `500`.
+    pub(super) fs_write_fail: Mutex<VecDeque<&'static str>>,
     /// Whether the snapshot listing reports itself complete (default false: set it).
     pub(super) snapshots_incomplete: bool,
     /// The resume (`get … resume=true`) answers SnapshotExpired.
@@ -42,6 +50,8 @@ pub(super) struct FakeApi {
     pub(super) bodies: Mutex<Vec<serde_json::Value>>,
     /// The last network policy body sent per sandbox name.
     pub(super) policies: Mutex<BTreeMap<String, serde_json::Value>>,
+    /// Explicit policy readback; outer `None` uses the last applied body.
+    pub(super) policy_readback: Mutex<Option<Option<api::ObservedPolicy>>>,
     /// Delay before a one-shot command answers.
     pub(super) run_delay: Mutex<Option<std::time::Duration>>,
     /// Fail keep-alive GETs after the initial session lookup.
@@ -232,6 +242,69 @@ impl Api for FakeApi {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.record(format!("policy {name}"));
+            let pause = self.policy_pause.lock().unwrap().take();
+            if let Some(pause) = pause {
+                if let Some(waiting) = self.policy_waiting.lock().unwrap().clone() {
+                    waiting.add_permits(1);
+                }
+                pause.notified().await;
+            }
+            {
+                let mut left = self.policy_fails.lock().unwrap();
+                if *left > 0 {
+                    *left -= 1;
+                    bail!("fake: policy PUT rate limited (429)");
+                }
+            }
+            self.policies
+                .lock()
+                .unwrap()
+                .insert(name.to_string(), body.clone());
+            Ok(())
+        })
+    }
+
+    fn network_policy<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<api::ObservedPolicy>>> {
+        Box::pin(async move {
+            self.record(format!("policy-get {name}"));
+            if let Some(readback) = self.policy_readback.lock().unwrap().clone() {
+                return Ok(readback);
+            }
+            self.policies
+                .lock()
+                .unwrap()
+                .get(name)
+                .map(api::parse_policy_value)
+                .transpose()
+                .map_err(|error| anyhow!("{error}"))
+        })
+    }
+
+    fn set_session_network_policy<'a>(
+        &'a self,
+        name: &'a str,
+        session: &'a str,
+        body: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.record(format!("policy {name} session {session}"));
+            let pause = self.policy_pause.lock().unwrap().take();
+            if let Some(pause) = pause {
+                if let Some(waiting) = self.policy_waiting.lock().unwrap().clone() {
+                    waiting.add_permits(1);
+                }
+                pause.notified().await;
+            }
+            {
+                let mut left = self.policy_fails.lock().unwrap();
+                if *left > 0 {
+                    *left -= 1;
+                    bail!("fake: policy PUT rate limited (429)");
+                }
+            }
             self.policies
                 .lock()
                 .unwrap()
@@ -376,6 +449,16 @@ impl Api for FakeApi {
                     status: 410,
                 }
                 .into());
+            }
+            if let Some(failure) = self.fs_write_fail.lock().unwrap().pop_front() {
+                return match failure {
+                    "missing" => Err(client::FsDirMissing {
+                        message: "vercel: write files returned HTTP 404".into(),
+                    }
+                    .into()),
+                    "500" => Err(anyhow!("vercel: write files returned HTTP 500")),
+                    _ => Err(anyhow!("unknown scripted fs/write failure")),
+                };
             }
             Ok(())
         })
@@ -714,6 +797,30 @@ async fn same_name_retry_preserves_an_unresolved_creating_intent() {
 }
 
 #[tokio::test]
+async fn ambiguous_create_keeps_the_intent_when_the_sandbox_is_not_visible_yet() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let controller = crate::vps::controller::controller_id().unwrap();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    {
+        let mut gets = fake.gets.lock().unwrap();
+        gets.push_back(None);
+        gets.push_back(Some(tagged(NAME, &controller)));
+    }
+    *fake.create.lock().unwrap() = Some(Err(
+        "vercel POST /v2/sandboxes failed (503 Service Unavailable)".into(),
+    ));
+
+    provider(&fake, ledger.path(), 2).create().await.unwrap_err();
+
+    assert_eq!(fake.count("delete"), 0, "{:?}", fake.calls());
+    let kept = registry::read_at(ledger.path(), NAME).expect("intent survives an unconfirmed 404");
+    assert_eq!(kept.state, "creating");
+    assert_eq!(kept.provider, "vercel");
+    assert!(fake.get(NAME, false).await.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn cleanup_never_deletes_an_untagged_sandbox() {
     let _state = thegn_core::testenv::IsolatedState::new();
     let ledger = tempfile::tempdir().unwrap();
@@ -746,6 +853,57 @@ async fn create_conflict_keeps_the_record() {
     // intent stays for reconciliation.
     assert_eq!(fake.count("delete"), 0, "{:?}", fake.calls());
     assert!(registry::read_at(ledger.path(), NAME).is_some());
+}
+
+#[tokio::test]
+async fn create_conflict_adopts_our_tagged_sandbox() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let controller = crate::vps::controller::controller_id().unwrap();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    fake.by_name
+        .lock()
+        .unwrap()
+        .insert(NAME.into(), tagged(NAME, &controller));
+    *fake.create.lock().unwrap() = Some(Err("vercel create failed (409 Conflict)".into()));
+    let handle = provider(&fake, ledger.path(), 2).create().await.unwrap();
+    assert_eq!(handle.id, NAME);
+    let ExecKind::Command(argv) = handle.exec else {
+        panic!("vercel rides the self-bridge");
+    };
+    assert_eq!(&argv[1..], ["vercel-exec", NAME, "--"]);
+    let record = registry::read_at(ledger.path(), NAME).expect("ready record");
+    assert_eq!(record.state, "ready");
+    assert_eq!(record.instance_id, NAME);
+    assert_eq!(fake.count("delete"), 0, "{:?}", fake.calls());
+    assert_eq!(fake.count("policy"), 1, "{:?}", fake.calls());
+    assert_eq!(
+        fake.policies.lock().unwrap().get(NAME),
+        Some(&thegn_core::vercel::api::network_policy_body(&[]))
+    );
+}
+
+#[tokio::test]
+async fn create_conflict_with_untagged_or_foreign_sandbox_is_refused() {
+    for foreign in [
+        view(NAME, SessionStatus::Running, Some("s")),
+        tagged(NAME, "other-controller"),
+    ] {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let ledger = tempfile::tempdir().unwrap();
+        let fake = Arc::new(FakeApi::default());
+        fake.by_name.lock().unwrap().insert(NAME.into(), foreign);
+        *fake.create.lock().unwrap() = Some(Err("vercel create failed (409 Conflict)".into()));
+        let error = provider(&fake, ledger.path(), 2)
+            .create()
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("already exists"), "{error:#}");
+        let record = registry::read_at(ledger.path(), NAME).expect("intent kept");
+        assert_eq!(record.state, "creating");
+        assert_eq!(fake.count("delete"), 0, "{:?}", fake.calls());
+        assert_eq!(fake.count("policy"), 0, "{:?}", fake.calls());
+    }
 }
 
 #[tokio::test]
@@ -1547,6 +1705,50 @@ async fn file_write_retries_a_stopped_upload_once() {
 }
 
 #[tokio::test]
+async fn file_write_mkdirs_and_retries_only_when_the_dir_is_missing() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi {
+        fs_write_fail: Mutex::new(VecDeque::from(["missing"])),
+        gets: Mutex::new(VecDeque::from([Some(view(
+            NAME,
+            SessionStatus::Running,
+            Some("sess_1"),
+        ))])),
+        ..FakeApi::default()
+    });
+    let p = provider(&fake, ledger.path(), 2);
+    ProviderFiles::write(&p, NAME, "/tmp/file", b"data")
+        .await
+        .unwrap();
+    assert_eq!(fake.count("fs_write"), 2, "{:?}", fake.calls());
+    assert_eq!(fake.count("run"), 1, "{:?}", fake.calls());
+}
+
+#[tokio::test]
+async fn file_write_does_not_retry_a_server_error() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi {
+        fs_write_fail: Mutex::new(VecDeque::from(["500"])),
+        gets: Mutex::new(VecDeque::from([Some(view(
+            NAME,
+            SessionStatus::Running,
+            Some("sess_1"),
+        ))])),
+        ..FakeApi::default()
+    });
+    let p = provider(&fake, ledger.path(), 2);
+    assert!(
+        ProviderFiles::write(&p, NAME, "/tmp/file", b"data")
+            .await
+            .is_err()
+    );
+    assert_eq!(fake.count("fs_write"), 1, "{:?}", fake.calls());
+    assert_eq!(fake.count("run"), 0, "{:?}", fake.calls());
+}
+
+#[tokio::test]
 async fn file_write_gives_up_after_the_second_stopped_upload() {
     let _state = thegn_core::testenv::IsolatedState::new();
     let ledger = tempfile::tempdir().unwrap();
@@ -1994,6 +2196,88 @@ async fn block_only_egress_is_refused_and_allow_lists_are_cached() {
     );
 }
 
+#[tokio::test]
+async fn vercel_readback_mismatch_uses_provider_view() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    let p = provider(&fake, ledger.path(), 2);
+    p.set_network_policy(NAME, &["github.com".into()], &[])
+        .await
+        .unwrap();
+    *fake.policy_readback.lock().unwrap() = Some(Some(api::ObservedPolicy::Custom {
+        allowed_domains: Some(vec!["evil.example".into()]),
+    }));
+
+    let readback = p.get_network_policy(NAME).await.unwrap();
+    assert!(readback.iter().any(|rule| rule.domain == "evil.example"));
+    assert!(!readback.iter().any(|rule| rule.domain == "github.com"));
+    assert_ne!(
+        readback,
+        crate::provider::rules_from(&["github.com".into()], &[]).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn vercel_readback_after_restart_uses_provider_view() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    *fake.policy_readback.lock().unwrap() = Some(Some(api::ObservedPolicy::Custom {
+        allowed_domains: Some(vec!["github.com".into()]),
+    }));
+    let p = provider(&fake, ledger.path(), 2);
+
+    assert_eq!(
+        p.get_network_policy(NAME).await.unwrap(),
+        crate::provider::rules_from(&["github.com".into()], &[]).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn vercel_mode_only_readback_is_applied_not_verified() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    let p = provider(&fake, ledger.path(), 2);
+    p.set_network_policy(NAME, &["github.com".into()], &[])
+        .await
+        .unwrap();
+    *fake.policy_readback.lock().unwrap() = Some(Some(api::ObservedPolicy::Custom {
+        allowed_domains: None,
+    }));
+    assert_eq!(
+        p.get_network_policy(NAME).await.unwrap(),
+        crate::provider::rules_from(&["github.com".into()], &[]).unwrap()
+    );
+
+    let fresh = provider(&fake, ledger.path(), 2);
+    let error = fresh.get_network_policy(NAME).await.unwrap_err();
+    assert!(error.to_string().contains("only the policy mode"));
+}
+
+#[tokio::test]
+async fn vercel_failed_policy_set_forgets_rules() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    let p = provider(&fake, ledger.path(), 2);
+    p.set_network_policy(NAME, &["github.com".into()], &[])
+        .await
+        .unwrap();
+    *fake.policy_fails.lock().unwrap() = 1;
+    assert!(
+        p.set_network_policy(NAME, &["other.example".into()], &[])
+            .await
+            .is_err()
+    );
+    *fake.policy_readback.lock().unwrap() = Some(Some(api::ObservedPolicy::Custom {
+        allowed_domains: None,
+    }));
+    let error = p.get_network_policy(NAME).await.unwrap_err();
+    assert!(error.to_string().contains("only the policy mode"));
+}
+
 #[test]
 fn create_rejection_classification() {
     let definite = |t: &str| definite_create_rejection(&anyhow!(t.to_string()));
@@ -2374,4 +2658,119 @@ async fn resume_reapplies_the_configured_egress_policy() {
         fake.policies.lock().unwrap().get(NAME),
         Some(&serde_json::json!({"mode": "deny-all"}))
     );
+}
+
+#[tokio::test]
+async fn failed_resume_policy_put_is_retried_by_the_next_session_for() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    fake.gets.lock().unwrap().extend([
+        Some(view(NAME, SessionStatus::Stopped, None)),
+        Some(view(NAME, SessionStatus::Running, Some("sess_2"))),
+    ]);
+    *fake.resume.lock().unwrap() = Some(view(NAME, SessionStatus::Running, Some("sess_2")));
+    *fake.policy_fails.lock().unwrap() = 1;
+    let p = provider(&fake, ledger.path(), 2);
+
+    let error = p.session_for(NAME, Wake::Allow).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("applying the egress policy on resume failed"),
+        "{error:#}"
+    );
+    assert!(fake.policies.lock().unwrap().get(NAME).is_none());
+
+    // The sandbox is already running, so this call resumes nothing itself.
+    assert_eq!(p.session_for(NAME, Wake::Never).await.unwrap(), "sess_2");
+    assert_eq!(fake.count("resume"), 1, "{:?}", fake.calls());
+    assert_eq!(fake.count("policy"), 2, "{:?}", fake.calls());
+    assert_eq!(
+        fake.policies.lock().unwrap().get(NAME),
+        Some(&serde_json::json!({"mode": "deny-all"}))
+    );
+
+    // Same session, debt paid: no further PUT.
+    assert_eq!(p.session_for(NAME, Wake::Allow).await.unwrap(), "sess_2");
+    assert_eq!(fake.count("policy"), 2, "{:?}", fake.calls());
+}
+
+#[tokio::test]
+async fn running_unknown_session_gets_policy_once_then_reuses_confirmation() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    fake.gets
+        .lock()
+        .unwrap()
+        .push_back(Some(view(NAME, SessionStatus::Running, Some("sess_1"))));
+    let p = provider(&fake, ledger.path(), 2);
+    for _ in 0..2 {
+        assert_eq!(p.session_for(NAME, Wake::Allow).await.unwrap(), "sess_1");
+    }
+    assert_eq!(fake.count("resume"), 0, "{:?}", fake.calls());
+    assert_eq!(fake.count("policy"), 1, "{:?}", fake.calls());
+}
+
+#[tokio::test]
+async fn changed_running_session_gets_a_new_policy_put() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    fake.gets.lock().unwrap().extend([
+        Some(view(NAME, SessionStatus::Running, Some("sess_1"))),
+        Some(view(NAME, SessionStatus::Running, Some("sess_2"))),
+    ]);
+    let p = provider(&fake, ledger.path(), 2);
+
+    assert_eq!(p.session_for(NAME, Wake::Allow).await.unwrap(), "sess_1");
+    assert_eq!(p.session_for(NAME, Wake::Allow).await.unwrap(), "sess_2");
+    assert_eq!(fake.count("policy"), 2, "{:?}", fake.calls());
+}
+
+#[tokio::test]
+async fn fresh_provider_reapplies_policy_to_an_existing_running_session() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    fake.gets
+        .lock()
+        .unwrap()
+        .push_back(Some(view(NAME, SessionStatus::Running, Some("sess_1"))));
+    *fake.policy_fails.lock().unwrap() = 1;
+    let first = provider(&fake, ledger.path(), 2);
+    assert!(first.session_for(NAME, Wake::Allow).await.is_err());
+
+    let retry = provider(&fake, ledger.path(), 2);
+    assert_eq!(retry.session_for(NAME, Wake::Allow).await.unwrap(), "sess_1");
+    assert_eq!(fake.count("policy"), 2, "{:?}", fake.calls());
+}
+
+#[tokio::test]
+async fn older_policy_success_does_not_confirm_a_replacement_session() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    fake.gets.lock().unwrap().extend([
+        Some(view(NAME, SessionStatus::Running, Some("sess_a"))),
+        Some(view(NAME, SessionStatus::Running, Some("sess_b"))),
+    ]);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let waiting = Arc::new(tokio::sync::Semaphore::new(0));
+    *fake.policy_pause.lock().unwrap() = Some(gate.clone());
+    *fake.policy_waiting.lock().unwrap() = Some(waiting.clone());
+    *fake.policy_fails.lock().unwrap() = 1;
+    let p = Arc::new(provider(&fake, ledger.path(), 2));
+
+    let first_provider = p.clone();
+    let first = tokio::spawn(async move {
+        first_provider.session_for(NAME, Wake::Allow).await
+    });
+    waiting.acquire().await.unwrap().forget();
+
+    assert!(p.session_for(NAME, Wake::Allow).await.is_err());
+    gate.notify_one();
+    assert_eq!(first.await.unwrap().unwrap(), "sess_a");
+
+    assert_eq!(p.session_for(NAME, Wake::Allow).await.unwrap(), "sess_b");
+    assert_eq!(fake.count("policy"), 3, "{:?}", fake.calls());
 }
