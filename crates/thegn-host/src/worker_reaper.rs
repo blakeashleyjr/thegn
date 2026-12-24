@@ -14,6 +14,11 @@
 //!   cannot be proven.
 //! - The pass runs on its own named thread and holds the process-shared
 //!   `workers` reaper lease, so a CLI `--apply` and the tick never race.
+//!
+//! It also owns the local ledger operations for sessions no provider adapter
+//! can follow (THE-4593): `cloud_sessions` (the `thegn agent list` section),
+//! `adopt` and `archive_local` (`thegn worker adopt|archive`). None of them
+//! calls a provider.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -22,9 +27,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
-use thegn_core::config::{Config, PlacementMode};
+use thegn_core::config::{Config, EnvProviderKind, PlacementMode};
+use thegn_core::db_workers::{AdoptCloudWorker, CloudWorkerRow};
 use thegn_core::outln;
 use thegn_core::store::WorkspaceStore as _;
+use thegn_core::worker::{BillingClass, WorkerCaps, WorkerState};
 use thegn_svc::worker::reap::{ReapDecision, ReapOutcome, ReapPlanRow};
 use thegn_svc::worker::{WorkerLedger, WorkerProvider, WorkerRuntime};
 
@@ -419,11 +426,290 @@ fn render(report: &Report) -> String {
     out.join("\n")
 }
 
+/// One recorded cloud session, as `thegn agent list` and `thegn worker
+/// adopt|archive` show it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct CloudSession {
+    pub id: String,
+    /// The provider's session id; `None` until its create call returned.
+    pub session: Option<String>,
+    /// Where a person opens (and can stop) the session, when known.
+    pub url: Option<String>,
+    pub env: String,
+    pub provider: String,
+    pub issue: Option<String>,
+    pub branch: Option<String>,
+    pub worktree: Option<String>,
+    pub state: &'static str,
+    /// `orphaned`, `stale` or `uncollected`; `None` when nothing is needed.
+    pub attention: Option<&'static str>,
+    pub archived: bool,
+    pub dispatched_ms: i64,
+}
+
+/// Whether a provider of this name reports worker state in this build.
+fn reads_state(provider: &str) -> bool {
+    crate::provider_factory::worker_provider_for(provider).is_some_and(|provider| {
+        let caps = provider.caps();
+        caps.contains(WorkerCaps::STATUS) || caps.contains(WorkerCaps::EVENTS)
+    })
+}
+
+/// Whether the daemon can follow `row` to a terminal state: its env is still
+/// configured with the same provider and account, and that provider reports
+/// state.
+fn followed(envs: &[WorkerEnv], row: &CloudWorkerRow, reads: &dyn Fn(&str) -> bool) -> bool {
+    envs.iter().any(|env| {
+        env.name == row.env && env.provider == row.provider && env.account == row.provider_account
+    }) && reads(&row.provider)
+}
+
+fn session_view(row: CloudWorkerRow, issue: String, followed: bool, now_ms: i64) -> CloudSession {
+    let some = |text: String| (!text.is_empty()).then_some(text);
+    CloudSession {
+        attention: row
+            .attention(followed, now_ms)
+            .map(|attention| attention.as_str()),
+        url: row
+            .provider_ref
+            .as_deref()
+            .filter(|_| EnvProviderKind::of(&row.provider) == EnvProviderKind::ClaudeCloud)
+            .map(|session| format!("{CLAUDE_SESSION_URL}{session}")),
+        id: row.id,
+        session: row.provider_ref,
+        env: row.env,
+        provider: row.provider,
+        issue: some(issue),
+        branch: row.branch,
+        worktree: some(row.worktree),
+        state: row.state.as_str(),
+        archived: row.archived,
+        dispatched_ms: row.created_ms,
+    }
+}
+
+/// Recorded sessions that still run or need a person, oldest first.
+pub(crate) fn cloud_sessions(cfg: &Config) -> Result<Vec<CloudSession>> {
+    let Some(db) = thegn_core::db::Db::open_read_only_current()? else {
+        return Ok(Vec::new());
+    };
+    let now = thegn_core::util::now_ms();
+    sessions_in(&db, &agent_only_envs(cfg), &reads_state, now)
+}
+
+fn sessions_in(
+    db: &thegn_core::db::Db,
+    envs: &[WorkerEnv],
+    reads: &dyn Fn(&str) -> bool,
+    now_ms: i64,
+) -> Result<Vec<CloudSession>> {
+    Ok(db
+        .cloud_workers_with_issue()?
+        .into_iter()
+        .filter_map(|(row, issue)| {
+            let live = row.is_live();
+            let followed = followed(envs, &row, reads);
+            let view = session_view(row, issue, followed, now_ms);
+            (live || view.attention.is_some()).then_some(view)
+        })
+        .collect())
+}
+
+/// One session as a line of text.
+pub(crate) fn session_line(session: &CloudSession, now_ms: i64) -> String {
+    let show = |text: Option<&String>| {
+        text.map_or_else(
+            || "-".to_string(),
+            |text| crate::merge_sweep::safe_display(text),
+        )
+    };
+    let state = match session.attention {
+        Some(attention) => format!("{} ({attention})", session.state),
+        None => session.state.to_string(),
+    };
+    format!(
+        "{}  {state}  {}  {}  {}  {}  dispatched {} ago",
+        crate::merge_sweep::safe_display(&session.id),
+        show(session.issue.as_ref()),
+        show(session.branch.as_ref()),
+        crate::merge_sweep::safe_display(&session.env),
+        show(session.url.as_ref().or(session.session.as_ref())),
+        thegn_core::usage::fmt_age_ago(session.dispatched_ms / 1000, now_ms / 1000),
+    )
+}
+
+const CLAUDE_SESSION_URL: &str = "https://claude.ai/code/";
+
+/// The provider's session id from what a person pasted: an id, or for Claude
+/// Cloud the session's `claude.ai/code/…` URL.
+fn session_id(provider: &str, raw: &str) -> Result<String> {
+    let mut id = raw.trim();
+    let claude = EnvProviderKind::of(provider) == EnvProviderKind::ClaudeCloud;
+    if claude && let Some(path) = id.strip_prefix(CLAUDE_SESSION_URL) {
+        id = path
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('/');
+    }
+    let plain = |text: &str| {
+        !text.is_empty()
+            && text.len() <= 256
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+    };
+    if !plain(id) {
+        bail!("--session must be the provider's session id (letters, digits, `_`, `-`, `.`, `:`)");
+    }
+    if claude
+        && !["session_", "cse_"]
+            .iter()
+            .any(|prefix| id.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty()))
+    {
+        bail!("a Claude Cloud session id starts with `session_` or `cse_` (or paste its URL)");
+    }
+    Ok(id.to_string())
+}
+
+/// What `thegn worker adopt` was given.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AdoptArgs {
+    pub env: String,
+    pub session: String,
+    pub issue: Option<String>,
+    pub branch: Option<String>,
+    /// Absolute path, when the session belongs to a local worktree.
+    pub worktree: Option<String>,
+    /// Unix seconds; now when omitted.
+    pub dispatched_at: Option<i64>,
+}
+
+/// Record a session that already runs at its provider. The boolean is false
+/// when the ledger already had it.
+pub(crate) fn adopt(cfg: &Config, args: &AdoptArgs) -> Result<(CloudSession, bool)> {
+    let envs = agent_only_envs(cfg);
+    let db = thegn_core::db::Db::open()?;
+    adopt_in(&db, &envs, args, &reads_state, thegn_core::util::now_ms())
+}
+
+fn adopt_in(
+    db: &thegn_core::db::Db,
+    envs: &[WorkerEnv],
+    args: &AdoptArgs,
+    reads: &dyn Fn(&str) -> bool,
+    now_ms: i64,
+) -> Result<(CloudSession, bool)> {
+    let name = args.env.trim();
+    let Some(env) = envs.iter().find(|env| env.name == name) else {
+        bail!("no [env.{name}] with placement = \"agent-only\" is configured");
+    };
+    let session = session_id(&env.provider, &args.session)?;
+    let issue = args
+        .issue
+        .as_deref()
+        .map(thegn_core::pipeline_identity::canonical_issue_id)
+        .transpose()
+        .context("--issue is not an issue id")?;
+    if let Some(branch) = &args.branch
+        && !thegn_core::project::is_valid_branch_name(branch)
+    {
+        bail!("--branch is not a valid Git branch name");
+    }
+    let dispatched_ms = match args.dispatched_at {
+        None => now_ms,
+        Some(secs) if secs > 0 && secs <= now_ms / 1000 => secs * 1000,
+        Some(_) => bail!("--dispatched-at must be Unix seconds, not in the future"),
+    };
+    let id = thegn_svc::worker::new_worker_id()?;
+    let (row, created) = db.cloud_worker_adopt(&AdoptCloudWorker {
+        id: &id,
+        env: &env.name,
+        provider: &env.provider,
+        provider_account: &env.account,
+        provider_ref: &session,
+        worktree: args.worktree.as_deref().unwrap_or_default(),
+        branch: args.branch.as_deref(),
+        issue_id: issue.as_deref(),
+        billing: EnvProviderKind::of(&env.provider)
+            .worker_billing()
+            .unwrap_or(BillingClass::Metered),
+        dispatched_ms,
+    })?;
+    let followed = followed(envs, &row, reads);
+    let issue = issue_of(db, &row, issue)?;
+    Ok((session_view(row, issue, followed, now_ms), created))
+}
+
+/// The row's roster issue; `given` when the listing no longer has the row.
+fn issue_of(
+    db: &thegn_core::db::Db,
+    row: &CloudWorkerRow,
+    given: Option<String>,
+) -> Result<String> {
+    Ok(db
+        .cloud_workers_with_issue()?
+        .into_iter()
+        .find_map(|(listed, issue)| (listed.id == row.id).then_some(issue))
+        .or(given)
+        .unwrap_or_default())
+}
+
+/// Close the ledger record of a session thegn cannot follow. Refuses a row the
+/// daemon follows: cancelling or reaping that one goes through its provider.
+pub(crate) fn archive_local(
+    cfg: &Config,
+    id: &str,
+    outcome: Option<WorkerState>,
+) -> Result<CloudSession> {
+    thegn_core::worker_api::validate_id(id).map_err(anyhow::Error::msg)?;
+    let envs = agent_only_envs(cfg);
+    let db = thegn_core::db::Db::open()?;
+    archive_in(
+        &db,
+        &envs,
+        id,
+        outcome,
+        &reads_state,
+        thegn_core::util::now_ms(),
+    )
+}
+
+fn archive_in(
+    db: &thegn_core::db::Db,
+    envs: &[WorkerEnv],
+    id: &str,
+    outcome: Option<WorkerState>,
+    reads: &dyn Fn(&str) -> bool,
+    now_ms: i64,
+) -> Result<CloudSession> {
+    let issue = db
+        .cloud_workers_with_issue()?
+        .into_iter()
+        .find_map(|(row, issue)| (row.id == id).then_some(issue))
+        .unwrap_or_default();
+    let row = db.cloud_worker_close_local(
+        id,
+        outcome,
+        "archived by hand; the provider was not asked",
+        |row| {
+            if followed(envs, row, reads) {
+                bail!(
+                    "thegn follows this worker through its provider; use `thegn worker cancel \
+                     {id}` to stop it, or `thegn env reap --workers --apply` once it is finished"
+                );
+            }
+            Ok(())
+        },
+    )?;
+    Ok(session_view(row, issue, false, now_ms))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use thegn_core::config::EnvConfig;
-    use thegn_core::worker::{BillingClass, WorkerSpec};
+    use thegn_core::worker::WorkerSpec;
     use thegn_svc::worker::fake::FAKE_PROVIDER;
 
     fn agent_env(provider: &str) -> EnvConfig {
@@ -475,6 +761,125 @@ mod tests {
                 },
             ]
         );
+    }
+
+    fn claude_env() -> WorkerEnv {
+        WorkerEnv {
+            name: "cloud".into(),
+            provider: "claude-cloud".into(),
+            account: "default".into(),
+        }
+    }
+
+    fn adopt_args(session: &str) -> AdoptArgs {
+        AdoptArgs {
+            env: "cloud".into(),
+            session: session.into(),
+            issue: Some("linear:THE-1".into()),
+            branch: Some("thegn/worker/one".into()),
+            worktree: None,
+            dispatched_at: Some(5),
+        }
+    }
+
+    #[test]
+    fn an_adopted_session_without_a_state_api_lists_as_orphaned_until_archived() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let envs = [claude_env()];
+        let blind = |_: &str| false;
+        let now = 3_600_000;
+        let (session, created) =
+            adopt_in(&db, &envs, &adopt_args("session_1"), &blind, now).unwrap();
+        assert!(created);
+        assert_eq!(session.dispatched_ms, 5_000);
+        assert_eq!(session.issue.as_deref(), Some("linear:THE-1"));
+
+        // The URL of the same session is the same record.
+        let by_url = adopt_args("https://claude.ai/code/session_1?from=cli");
+        let (again, created) = adopt_in(&db, &envs, &by_url, &blind, now).unwrap();
+        assert!(!created);
+        assert_eq!(again.id, session.id);
+
+        let listed = sessions_in(&db, &envs, &blind, now).unwrap();
+        assert_eq!(listed, [session.clone()]);
+        assert_eq!(listed[0].attention, Some("orphaned"));
+        let line = session_line(&listed[0], now);
+        for part in [
+            "running (orphaned)",
+            "linear:THE-1",
+            "thegn/worker/one",
+            "https://claude.ai/code/session_1",
+        ] {
+            assert!(line.contains(part), "{line}");
+        }
+
+        // A live record needs the outcome a person saw.
+        assert!(archive_in(&db, &envs, &session.id, None, &blind, now).is_err());
+        let done = Some(WorkerState::Completed);
+        let closed = archive_in(&db, &envs, &session.id, done, &blind, now).unwrap();
+        assert!(closed.archived);
+        assert_eq!(closed.state, "completed");
+        assert_eq!(closed.branch.as_deref(), Some("thegn/worker/one"));
+        assert!(sessions_in(&db, &envs, &blind, now).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_followed_session_is_not_orphaned_and_refuses_a_local_archive() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let envs = [claude_env()];
+        let sees = |_: &str| true;
+        let now = thegn_core::util::now_ms();
+        let (session, _) = adopt_in(&db, &envs, &adopt_args("cse_1"), &sees, now).unwrap();
+        assert_eq!(session.attention, None);
+        let failed = Some(WorkerState::Failed);
+        let error = archive_in(&db, &envs, &session.id, failed, &sees, now).unwrap_err();
+        assert!(error.to_string().contains("worker cancel"), "{error}");
+        // Its env was removed from the config: nothing follows it any more.
+        let listed = sessions_in(&db, &[], &sees, now).unwrap();
+        assert_eq!(listed[0].attention, Some("orphaned"));
+        assert!(archive_in(&db, &[], &session.id, failed, &sees, now).is_ok());
+    }
+
+    #[test]
+    fn adopt_refuses_unknown_envs_and_malformed_input() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let envs = [claude_env()];
+        let good = adopt_args("session_1");
+        for bad in [
+            AdoptArgs {
+                env: "other".into(),
+                ..good.clone()
+            },
+            AdoptArgs {
+                session: "wk-1".into(),
+                ..good.clone()
+            },
+            AdoptArgs {
+                session: "session_".into(),
+                ..good.clone()
+            },
+            AdoptArgs {
+                session: "session_1\u{1b}[2J".into(),
+                ..good.clone()
+            },
+            AdoptArgs {
+                issue: Some("two words".into()),
+                ..good.clone()
+            },
+            AdoptArgs {
+                branch: Some("bad..name".into()),
+                ..good.clone()
+            },
+            AdoptArgs {
+                dispatched_at: Some(i64::MAX),
+                ..good.clone()
+            },
+        ] {
+            let blind = |_: &str| false;
+            let result = adopt_in(&db, &envs, &bad, &blind, 3_600_000);
+            assert!(result.is_err(), "{bad:?}");
+        }
+        assert!(db.cloud_workers(None).unwrap().is_empty());
     }
 
     fn spec() -> WorkerSpec {

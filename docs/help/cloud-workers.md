@@ -81,6 +81,40 @@ The same lifecycle is available from the CLI with `thegn worker spawn`,
 `thegn worker status`, and `thegn worker collect`; `spawn --wait` waits for one
 worker. See [[cli]] for all worker verbs.
 
+## Find and settle orphaned sessions
+
+Every worker has a row in the local ledger with its session id, issue, dispatch
+time and, when known, branch. The row survives daemon restarts.
+`thegn agent list` shows the sessions that still run and marks those that need
+you:
+
+- `orphaned`: the record is live, but nothing can follow it. Its environment is
+  gone, or its provider does not report session state. Open the session to see
+  how it ended, then run `thegn worker archive <id> --outcome <outcome>`.
+- `stale`: the provider reports state, but the row was not updated for 15
+  minutes. The daemon is stopped, or its calls to the provider fail. Start or
+  restart the daemon.
+- `uncollected`: the worker completed and its result was never collected. Run
+  `thegn worker collect <id>`.
+
+To bring in a session that was started outside thegn, name it with its
+environment. Repeat the command to correct the issue or branch:
+
+```sh
+thegn worker adopt --env cloud --session https://claude.ai/code/session_abc \
+  --issue linear:ABC-12 --branch fix/abc-12
+```
+
+An adopted session counts against `[workers] max_active` until it is settled,
+because it really runs.
+
+Claude Code documents no way to read, list or stop a cloud session from another
+program. Thegn therefore cannot tell when such a session ends, and every live
+Claude Code cloud record is `orphaned` until you archive it. To stop the
+session itself, open the URL that `thegn agent list` prints. `worker archive`
+changes only the local record: it does not stop the session or delete its
+branch. It refuses a worker thegn can follow; use `thegn worker cancel` there.
+
 ## Routing and budgets
 
 The following are desired policies, pending implementation on this path:

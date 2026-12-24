@@ -463,6 +463,7 @@ fn row(id: &str, state: WorkerState) -> CloudWorkerRow {
         max_turns: None,
         timeout_ms: None,
         cost_reported_ms: None,
+        branch: None,
     }
 }
 

@@ -4261,6 +4261,24 @@ pub(crate) fn verify_v148_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v149: `cloud_workers.branch`, the branch a cloud session publishes its work
+/// on (THE-4593). Additive and idempotent: existing rows read NULL, which
+/// means "unknown".
+pub(crate) fn migrate_v149(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "cloud_workers", "branch") {
+        conn.execute("ALTER TABLE cloud_workers ADD COLUMN branch TEXT", [])?;
+    }
+    Ok(())
+}
+
+/// Verify the v149 column before the version stamp.
+pub(crate) fn verify_v149_schema(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "cloud_workers", "branch") {
+        bail!("schema v149 migration did not add cloud_workers.branch");
+    }
+    Ok(())
+}
+
 fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
     let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
     let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
@@ -10073,6 +10091,36 @@ mod tests {
         let row = upgraded.get_dispatch(row_id).unwrap().unwrap();
         assert_eq!(row.session_id.as_deref(), Some("s-legacy"));
         assert_eq!(row.exited_at_ms, None);
+    }
+
+    #[test]
+    fn open_at_upgrades_a_v148_worker_ledger_with_an_unknown_branch() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("thegn.db");
+        {
+            let db = Db::open_at(&path).unwrap();
+            db.conn()
+                .execute_batch(
+                    "INSERT INTO cloud_workers (id, env, provider, state, created_ms, updated_ms)
+                       VALUES ('legacy', 'cloud', 'fake-worker', 'running', 1, 1);
+                     ALTER TABLE cloud_workers DROP COLUMN branch;
+                     PRAGMA user_version=148;",
+                )
+                .unwrap();
+            assert!(super::verify_v149_schema(db.conn()).is_err());
+        }
+
+        let upgraded = Db::open_at(&path).unwrap();
+        let version: i64 = upgraded
+            .conn()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, crate::db::SCHEMA_VERSION);
+        super::migrate_v149(upgraded.conn()).unwrap();
+        super::verify_v149_schema(upgraded.conn()).unwrap();
+        let row = upgraded.cloud_worker("legacy").unwrap().unwrap();
+        assert_eq!(row.branch, None);
+        assert_eq!(row.state, crate::worker::WorkerState::Running);
     }
 
     #[test]

@@ -1259,6 +1259,16 @@ such an env start a worker instead of a local session. They refuse
 `--keep-running`, `--pull`, `--backend` and a harness choice other than
 `worker`, because the provider picks the harness.
 
+Two verbs edit only the local record, for a cloud session thegn did not start
+or cannot follow. They need no daemon and never call the provider:
+
+```sh
+thegn worker adopt --env <agent-only-env> --session <id-or-url> [--issue <id>] [--branch <name>] [--worktree <path>] [--dispatched-at <unix-secs>]
+thegn worker archive <id> [--outcome completed|failed|cancelled]
+```
+
+See [[cloud-workers]] for when to use them.
+
 ## Inspecting the setup
 
 `thegn agent list` is the one-screen answer to "what will actually run": one
@@ -1266,7 +1276,9 @@ line per `[[agents]]`/`[[tools]]` entry and per pipeline stage — harness,
 model, env keys (never values), permission count — resolved the way a launch
 resolves them. Entries with `[[agents.backends]]` also show the ordered
 backend names; `--json` includes each backend's harness, model and env key
-names, never environment values or account paths. `thegn dispatch list --active`
+names, never environment values or account paths. A `cloud sessions` section
+lists recorded cloud sessions that still run or need you (`cloud_sessions` in
+`--json`; `null` when the ledger cannot be read). `thegn dispatch list --active`
 is the roster reduced to active rows (including `waiting_human`/`pr_open` rows,
 which are protected from redispatch but no
 longer hold a stage slot). The `dispatch list --json` `liveness` field also

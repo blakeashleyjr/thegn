@@ -1306,6 +1306,34 @@ pub const CATALOG: &[Slot] = &[
         "id",
         SourceKind::Reserved(Reserved::WorkerRow),
     ),
+    slot("worker adopt", "env", SourceKind::Env),
+    slot(
+        "worker adopt",
+        "session",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "worker adopt",
+        "issue",
+        SourceKind::Reserved(Reserved::Issue),
+    ),
+    slot(
+        "worker adopt",
+        "branch",
+        SourceKind::Reserved(Reserved::Branch),
+    ),
+    slot("worker adopt", "worktree", SourceKind::Worktree),
+    slot(
+        "worker adopt",
+        "dispatched_at",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "worker archive",
+        "id",
+        SourceKind::Reserved(Reserved::WorkerRow),
+    ),
+    slot("worker archive", "outcome", SourceKind::Structural),
 ];
 
 /// The row for `(command_path, arg_id)`, if any.

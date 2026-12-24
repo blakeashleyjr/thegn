@@ -378,7 +378,8 @@ pub struct ReconcileReport {
     pub unrecorded: Vec<ProviderRef>,
 }
 
-fn new_worker_id() -> Result<String, WorkerOpError> {
+/// A fresh ledger worker id: `wk-` and 32 random hex digits.
+pub fn new_worker_id() -> Result<String, WorkerOpError> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|error| WorkerOpError::Ledger(anyhow::anyhow!(error)))?;
     let mut id = String::from("wk-");
