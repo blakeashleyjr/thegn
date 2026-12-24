@@ -3451,19 +3451,8 @@ fn sandbox_backend_forced_none() -> bool {
 
 #[test]
 fn integration_test_sandbox_net_and_file() {
-    if sandbox_backend_forced_none() {
-        return;
-    }
-    // Only run if podman is installed.
-    if !crate::util::have("podman") {
-        return;
-    }
-
-    // Always skip in CI to prevent flakiness unless explicitly forced.
-    if std::env::var("CI").is_ok()
-        || std::env::var("SKIP_PODMAN_E2E").is_ok()
-        || std::env::var("PODMAN_E2E_FORCE").is_err()
-    {
+    // Skips (printing UNSUPPORTED) unless PODMAN_E2E_FORCE is set; fails when forced but unrunnable.
+    if !crate::testenv::podman_e2e_enabled("sandbox_tests::integration_test_sandbox_net_and_file") {
         return;
     }
 
@@ -3523,20 +3512,8 @@ fn integration_test_sandbox_net_and_file() {
 
 #[test]
 fn integration_test_sandbox_lifecycle() {
-    if sandbox_backend_forced_none() {
-        return;
-    }
-    // Only run if podman is installed.
-    if !crate::util::have("podman") {
-        return;
-    }
-
-    // We skip this test in CI/automated environments to prevent rate limits
-    // from Docker Hub/ECR blocking test success. The logic is verified manually.
-    if std::env::var("CI").is_ok()
-        || std::env::var("SKIP_PODMAN_E2E").is_ok()
-        || std::env::var("PODMAN_E2E_FORCE").is_err()
-    {
+    // Skips (printing UNSUPPORTED) unless PODMAN_E2E_FORCE is set; fails when forced but unrunnable.
+    if !crate::testenv::podman_e2e_enabled("sandbox_tests::integration_test_sandbox_lifecycle") {
         return;
     }
 
