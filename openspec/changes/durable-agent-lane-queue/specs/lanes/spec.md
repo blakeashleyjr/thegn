@@ -123,11 +123,15 @@ Lane verifier admission SHALL send the exact-commit source bound to the claimed
 head SHA, the operator-configured command, the configured test scope (`none`,
 `affected`, or `all`), and the `lanes` execution slice through the remote
 builder contract. The command and scope SHALL come only from trusted verifier
-configuration. A completed builder result SHALL preserve its authoritative
-attempt id and exit code; a nonzero exit SHALL fail regardless of output text.
-An unreachable builder SHALL return a typed unreachable result. A runner that
-loses contact after launch SHALL remain indeterminate and SHALL NOT be reported
-as an unreachable admission failure.
+configuration. The configured wall-clock deadline and caller cancellation
+token SHALL be forwarded to the builder. Admission with a cancellation token
+that is already cancelled SHALL return refused without submitting a job. A
+completed builder result SHALL preserve its authoritative attempt id and exit
+code; a nonzero exit SHALL fail regardless of output text. A cancelled run
+whose attempt was submitted SHALL remain indeterminate and preserve its attempt
+id. An unreachable builder SHALL return a typed unreachable result. A runner
+that loses contact after launch SHALL remain indeterminate and SHALL NOT be
+reported as an unreachable admission failure.
 
 #### Scenario: Configured command and test scope reach the builder
 
@@ -135,6 +139,23 @@ as an unreachable admission failure.
   scope
 - **THEN** the builder receives the pinned source, configured command, scope,
   `lanes` slice, and claimed head SHA unchanged
+
+#### Scenario: Deadline and cancellation reach the builder
+
+- **WHEN** a claim is admitted with a configured deadline and caller
+  cancellation token
+- **THEN** the builder receives that deadline and a token sharing the caller's
+  cancellation state
+
+#### Scenario: Cancelled admission does not submit
+
+- **WHEN** the caller's cancellation token is already cancelled
+- **THEN** admission refuses before contacting the builder
+
+#### Scenario: Cancelled submitted attempt remains indeterminate
+
+- **WHEN** the builder reports that a submitted verifier attempt was cancelled
+- **THEN** the result is indeterminate and retains the attempt id
 
 #### Scenario: Nonzero exit is authoritative
 
