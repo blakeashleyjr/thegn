@@ -54,6 +54,9 @@ alias for a `host:port` origin). A malformed origin or a missing token stops
 thegn before the UI opens. A remote authentication or connection failure is
 shown in the status bar, and the UI does not start or attach to a local
 service as a fallback. Panes and the status bar both use the selected daemon.
+A blank `THEGN_CONNECT_TOKEN` is ignored, and an unreadable token file is reported with its path.
+Command-line verbs that talk to the running service (`thegn views tail`) honour the same `THEGN_CONNECT` and token variables.
+Pairing management (`thegn pair approve` and `revoke`) always acts on the local daemon.
 
 To connect to a direct Iroh peer saved with
 `thegn pair direct redeem NAME`, run `thegn --connect peer:NAME` (or set

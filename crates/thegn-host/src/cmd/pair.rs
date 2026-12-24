@@ -246,7 +246,9 @@ fn route_through_service(cfg: &Config, id: &str, approve: bool) -> Result<bool> 
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let Ok(handle) = crate::control_handle::open_for_cli(cfg).await else {
+        // Pairings live in this machine's daemon: stay local even when
+        // `THEGN_CONNECT` is exported.
+        let Ok(handle) = crate::control_handle::open_for_cli_local(cfg).await else {
             return Ok(false);
         };
         let done = if approve {
