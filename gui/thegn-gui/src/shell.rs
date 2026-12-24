@@ -1947,8 +1947,8 @@ impl Shell {
     }
 
     fn flush_key(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(k) = self.keys.flush() {
-            self.update(UiEvent::Key(k), event_loop);
+        if let Some(ev) = self.keys.flush_event() {
+            self.update(ev, event_loop);
         }
     }
 
@@ -2480,10 +2480,10 @@ impl ApplicationHandler<UserEvent> for Shell {
                 self.update(UiEvent::Focused(focused), event_loop);
             }
             WindowEvent::ModifiersChanged(m) => {
-                let ready = self.keys.on_modifiers(keys::mods(m.state()));
+                let ready = self.keys.modifiers_event(keys::mods(m.state()));
                 self.app.set_mods(self.keys.mods());
-                if let Some(k) = ready {
-                    self.update(UiEvent::Key(k), event_loop);
+                if let Some(ev) = ready {
+                    self.update(ev, event_loop);
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -2492,8 +2492,8 @@ impl ApplicationHandler<UserEvent> for Shell {
                     // program answering this key: drawn at once.
                     self.core.key_pressed(Instant::now());
                 }
-                if let Some(k) = keys::gate_key(&mut self.keys, &event) {
-                    self.update(UiEvent::Key(k), event_loop);
+                if let Some(ev) = keys::gate_key(&mut self.keys, &event) {
+                    self.update(ev, event_loop);
                 }
                 self.app.set_mods(self.keys.mods());
             }

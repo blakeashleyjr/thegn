@@ -4,7 +4,10 @@
 
 use super::*;
 use crate::demo;
+use crate::keys::{ChordGate, KeyParts, PlatformKey, gate_key};
 use thegn_ui_core::render_plan::{RenderPlan, plan};
+use winit::event::ElementState;
+use winit::keyboard::{Key as WinitKey, KeyCode, KeyLocation, NamedKey, PhysicalKey};
 
 const CELL: (f32, f32) = (10.0, 20.0);
 
@@ -91,6 +94,76 @@ fn inputs(fx: &[Effect]) -> usize {
     fx.iter()
         .filter(|e| matches!(e, Effect::Net(NetCmd::Input { .. })))
         .count()
+}
+
+/// A platform key press, as winit reports one.
+struct Platform {
+    logical: WinitKey,
+    text: Option<&'static str>,
+    physical: KeyCode,
+    repeat: bool,
+}
+
+impl PlatformKey for Platform {
+    fn parts(&self) -> KeyParts<'_> {
+        KeyParts {
+            logical: &self.logical,
+            location: KeyLocation::Standard,
+            text: self.text,
+            physical: PhysicalKey::Code(self.physical),
+            state: ElementState::Pressed,
+            repeat: self.repeat,
+        }
+    }
+}
+
+#[test]
+fn a_held_key_repeats_into_the_focused_pane() {
+    let (mut a, id) = shell();
+    for (logical, text, physical, bytes) in [
+        (
+            WinitKey::Named(NamedKey::Backspace),
+            None,
+            KeyCode::Backspace,
+            vec![0x7f],
+        ),
+        (
+            WinitKey::Character("j".into()),
+            Some("j"),
+            KeyCode::KeyJ,
+            b"j".to_vec(),
+        ),
+    ] {
+        let mut gate = ChordGate::default();
+        let event = |repeat| Platform {
+            logical: logical.clone(),
+            text,
+            physical,
+            repeat,
+        };
+        // The shell's three release paths: the next key, the modifier flags,
+        // and the end of the event batch.
+        assert!(gate_key(&mut gate, &event(false)).is_none());
+        let pressed = gate_key(&mut gate, &event(true)).expect("the press");
+        assert!(matches!(pressed, UiEvent::Key(_)), "{pressed:?}");
+        let first = gate.modifiers_event(Mods::NONE).expect("a repeat");
+        assert!(gate_key(&mut gate, &event(true)).is_none());
+        let second = gate.flush_event().expect("a repeat");
+        for repeated in [&first, &second] {
+            assert!(matches!(repeated, UiEvent::KeyRepeat(_)), "{repeated:?}");
+        }
+        for ev in [pressed, first, second] {
+            let sent: Vec<_> = a
+                .update(ev)
+                .into_iter()
+                .filter_map(|e| match e {
+                    Effect::Net(NetCmd::Input { pane, bytes }) => Some((pane, bytes)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(sent, [(id, bytes.clone())]);
+        }
+    }
 }
 
 fn wrote(fx: &[Effect]) -> Option<&str> {

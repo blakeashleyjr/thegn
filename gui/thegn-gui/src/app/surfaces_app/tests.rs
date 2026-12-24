@@ -42,6 +42,14 @@ fn key(a: &mut App, k: Key, mods: Mods) -> Vec<Effect> {
     }))
 }
 
+fn held(a: &mut App, k: Key) -> Vec<Effect> {
+    a.update(UiEvent::KeyRepeat(KeyInput {
+        key: Some(k),
+        text: None,
+        mods: Mods::NONE,
+    }))
+}
+
 fn nets(fx: &[Effect]) -> Vec<&NetCmd> {
     fx.iter()
         .filter_map(|e| match e {
@@ -112,6 +120,78 @@ fn connection_acts(fx: &[Effect]) -> Vec<crate::net::ConnectionActionReq> {
             _ => None,
         })
         .collect()
+}
+
+#[test]
+fn a_held_enter_does_not_confirm_an_access_control() {
+    let mut a = app();
+    let fx = act(&mut a, UiAction::SwitchAccount);
+    let (worktree, req) = nets(&fx)
+        .iter()
+        .find_map(|cmd| match cmd {
+            NetCmd::BindingsList { worktree, req } => Some((worktree.clone(), *req)),
+            _ => None,
+        })
+        .expect("opening Connections requests account bindings");
+    a.update(UiEvent::Net(NetEvent::BindingsList {
+        req,
+        result: Ok(demo::bindings::snapshot(worktree)),
+    }));
+    key(&mut a, Key::Tab, Mods::NONE);
+    let asking = |a: &App| matches!(a.overlay(), Some(Overlay::Bindings(s)) if s.confirm.is_some());
+
+    let fx = key(&mut a, Key::Enter, Mods::NONE);
+    assert!(connection_acts(&fx).is_empty(), "{fx:?}");
+    assert!(asking(&a));
+
+    // Still held: the question neither applies nor goes away.
+    for _ in 0..3 {
+        let fx = held(&mut a, Key::Enter);
+        assert!(connection_acts(&fx).is_empty(), "{fx:?}");
+        assert!(asking(&a));
+    }
+
+    // A held Escape does not withdraw it either; a fresh one does.
+    held(&mut a, Key::Escape);
+    assert!(asking(&a));
+    key(&mut a, Key::Escape, Mods::NONE);
+    assert!(matches!(a.overlay(), Some(Overlay::Bindings(_))));
+    assert!(!asking(&a));
+
+    // Asked again, then pressed again: applied once.
+    key(&mut a, Key::Enter, Mods::NONE);
+    let fx = key(&mut a, Key::Enter, Mods::NONE);
+    assert_eq!(connection_acts(&fx).len(), 1, "{fx:?}");
+}
+
+#[test]
+fn a_held_enter_does_not_press_a_dialog_button() {
+    let mut a = app();
+    act(&mut a, UiAction::GitPush);
+    key(&mut a, Key::Right, Mods::NONE);
+    let dialog = a.dialog.as_ref().expect("confirmation dialog");
+    assert_eq!(dialog.focus, super::super::dialog::Focus::Button(1));
+
+    let fx = held(&mut a, Key::Enter);
+    assert!(nets(&fx).is_empty(), "{fx:?}");
+    assert!(a.dialog.is_some(), "the question is still open");
+
+    let fx = key(&mut a, Key::Enter, Mods::NONE);
+    assert!(!nets(&fx).is_empty(), "a fresh press answers it");
+}
+
+#[test]
+fn a_held_escape_does_not_cancel_a_dialog() {
+    let mut a = app();
+    act(&mut a, UiAction::GitPush);
+    assert!(a.dialog.is_some());
+
+    held(&mut a, Key::Escape);
+    assert!(a.dialog.is_some(), "the question is still open");
+
+    let fx = key(&mut a, Key::Escape, Mods::NONE);
+    assert!(a.dialog.is_none(), "a fresh press cancels it");
+    assert!(nets(&fx).is_empty(), "{fx:?}");
 }
 
 #[test]

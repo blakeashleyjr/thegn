@@ -106,6 +106,9 @@ pub enum UiEvent {
     TouchDevice(bool),
     /// A key press.
     Key(KeyInput),
+    /// A held key's autorepeat. Handled as a press, except that it never
+    /// answers a question a single press is for.
+    KeyRepeat(KeyInput),
     /// Committed IME text.
     Ime(String),
     /// The IME's composition changed; empty `text` ends it. `cursor` is a
@@ -1638,7 +1641,8 @@ impl App {
                     self.damage.chrome = true;
                 }
             }
-            UiEvent::Key(k) => self.on_key(k, &mut fx),
+            UiEvent::Key(k) => self.on_key(k, false, &mut fx),
+            UiEvent::KeyRepeat(k) => self.on_key(k, true, &mut fx),
             UiEvent::Ime(text) => self.on_ime_commit(text, &mut fx),
             UiEvent::ImePreedit { text, cursor } => self.on_preedit(text, cursor),
             UiEvent::PointerMoved { x, y } => self.on_move(x, y, &mut fx),
