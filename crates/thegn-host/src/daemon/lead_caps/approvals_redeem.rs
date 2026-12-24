@@ -74,7 +74,7 @@ pub(crate) async fn redeem(svc: &DaemonService, req: serde_json::Value) -> JsonR
     );
     // The decision is recorded; its effect (arm, start, kick) runs off the
     // request path, exactly as `approvals.resolve`.
-    crate::daemon::approval_effects::spawn_on_resolved(resolve);
+    crate::daemon::approval_effects::spawn_on_resolved(resolve.clone());
     encode(&thegn_core::approval_request::ApprovalAnswerReply {
         resolved: true,
         issue_id: resolve.issue_id,

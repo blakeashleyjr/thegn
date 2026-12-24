@@ -122,9 +122,9 @@ mod tests {
                 .unwrap_or(at);
             let mut depth = 0i32;
             let mut end = open;
-            for line in open..lines.len() {
-                depth += lines[line].chars().filter(|ch| *ch == '{').count() as i32;
-                depth -= lines[line].chars().filter(|ch| *ch == '}').count() as i32;
+            for (line, text) in lines.iter().enumerate().skip(open) {
+                depth += text.chars().filter(|ch| *ch == '{').count() as i32;
+                depth -= text.chars().filter(|ch| *ch == '}').count() as i32;
                 if depth == 0 {
                     end = line + 1;
                     break;

@@ -535,10 +535,10 @@ mod tests {
 
     #[test]
     fn key_source_scheme_accepts_keychain_and_rejects_unknown_forms() {
-        assert!(configured_source("keychain:build-host-1").is_ok());
-        assert!(configured_source("env:THEGN_SEAL_KEY").is_ok());
+        assert!(parse_source("keychain:build-host-1").is_ok());
+        assert!(parse_source("env:THEGN_SEAL_KEY").is_ok());
         for invalid in ["keychain:", "keychain:  ", "vault:x", "nothing"] {
-            let error = configured_source(invalid).err().unwrap();
+            let error = parse_source(invalid).err().unwrap();
             assert!(error.contains("keychain:ACCOUNT"), "{invalid}: {error}");
         }
     }

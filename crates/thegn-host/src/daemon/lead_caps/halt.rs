@@ -200,12 +200,12 @@ mod tests {
 
     #[test]
     fn halt_reply_shape() {
-        let reply = encode(&HaltReply {
+        let reply = encode(&thegn_core::automation_control::HaltReply {
             paused: true,
             killed: vec!["a".into()],
             validations_cancelled: 2,
             kept_sessions: false,
-            headless_lead_turn: HEADLESS_NOTE,
+            headless_lead_turn: HEADLESS_NOTE.to_string(),
             lanes_unreadable: false,
         })
         .unwrap();
