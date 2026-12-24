@@ -1144,11 +1144,11 @@ mod tests {
         let km = Keymap::new();
         assert_eq!(
             hints(&km, &UiAction::OpenPalette, false, 2).as_deref(),
-            Some("Ctrl+Shift+P · Ctrl+K")
+            Some("Ctrl+Shift+P · Ctrl+Space")
         );
         assert_eq!(
             hints(&km, &UiAction::OpenPalette, true, 2).as_deref(),
-            Some("F1 · Alt+P")
+            Some("Alt+P · Ctrl+Shift+Space P")
         );
         assert_eq!(
             hints(&km, &UiAction::SplitRight, true, 1).as_deref(),

@@ -96,7 +96,7 @@ impl App {
         self.input.key_lock
     }
 
-    /// The keymap as help groups (the palette and F1 render this).
+    /// The keymap as help groups (the palette and help overlay render this).
     pub fn help(&self) -> Vec<HelpGroup> {
         help(&self.input.keymap)
     }

@@ -141,6 +141,8 @@ fn what_a_terminal_program_uses_goes_to_the_program() {
     for (key, mods) in [
         (Key::Char('b'), Mods::ALT),
         (Key::Char('w'), Mods::ALT),
+        (Key::Char('x'), Mods::ALT),
+        (Key::Char('t'), Mods::ALT),
         (Key::Char('1'), Mods::ALT),
         (Key::Char('9'), Mods::ALT),
         (Key::Char('\\'), Mods::ALT),
@@ -150,6 +152,7 @@ fn what_a_terminal_program_uses_goes_to_the_program() {
         (Key::F(1), Mods::NONE),
         (Key::F(2), Mods::NONE),
         (Key::Char('k'), Mods::CTRL),
+        (Key::Char(' '), Mods::CTRL),
         (Key::Char('-'), Mods::CTRL),
         (Key::Char('='), Mods::CTRL),
         (Key::Char('0'), Mods::CTRL),
@@ -171,11 +174,12 @@ fn the_same_keys_are_app_chords_wherever_no_program_is_typing() {
                 Mods::CTRL | Mods::ALT,
                 UiAction::OpenPipelineBoard,
             ),
-            (Key::Char('w'), Mods::ALT, UiAction::ClosePane),
-            (Key::Char('1'), Mods::ALT, UiAction::SwitchTab(0)),
-            (Key::Left, Mods::ALT, UiAction::FocusPane(Move::Left)),
-            (Key::F(1), Mods::NONE, UiAction::OpenPalette),
-            (Key::Char('k'), Mods::CTRL, UiAction::OpenPalette),
+            (Key::Char('w'), Mods::ALT, UiAction::NewWorktree),
+            (Key::Char('1'), Mods::ALT, UiAction::SummonWorktree(1)),
+            (Key::Left, Mods::ALT, UiAction::NavPane(Move::Left)),
+            (Key::F(1), Mods::NONE, UiAction::OpenHelp),
+            (Key::Char('k'), Mods::CTRL, UiAction::FocusPane(Move::Up)),
+            (Key::Char(' '), Mods::CTRL, UiAction::OpenPalette),
             (Key::Char('-'), Mods::CTRL, UiAction::ZoomOut),
         ] {
             assert_eq!(
@@ -337,11 +341,11 @@ fn app_first_lets_every_chord_win_in_an_interactive_pane() {
     );
     assert_eq!(
         km.feed(&mut st, Key::F(1), Mods::NONE, i, now),
-        act(UiAction::OpenPalette)
+        act(UiAction::OpenHelp)
     );
     assert_eq!(
         km.feed(&mut st, Key::Char('k'), Mods::CTRL, i, now),
-        act(UiAction::OpenPalette)
+        act(UiAction::FocusPane(Move::Up))
     );
     // Unbound keys still type.
     assert_eq!(
@@ -358,10 +362,10 @@ fn cmd_is_never_sent_to_a_program_and_reads_as_ctrl() {
         once(I, Key::Char('P'), Mods::SUPER | Mods::SHIFT),
         act(UiAction::OpenPalette)
     );
-    // Cmd+K folds to the yielding Ctrl+K, but Cmd never reaches a program, so it wins.
+    // Cmd+K folds to the yielding Ctrl+K focus chord, but Cmd never reaches a program.
     assert_eq!(
         once(I, Key::Char('k'), Mods::SUPER),
-        act(UiAction::OpenPalette)
+        act(UiAction::FocusPane(Move::Up))
     );
     // Cmd+V is its own literal binding (paste), not Ctrl+V.
     assert_eq!(once(I, Key::Char('v'), Mods::SUPER), act(UiAction::Paste));
@@ -532,7 +536,7 @@ fn an_override_replaces_the_default_triggers_of_that_action() {
     );
     // The old default chords are gone.
     assert_eq!(
-        once_with(&km, Ctx::PaneObserver, Key::F(1), Mods::NONE),
+        once_with(&km, Ctx::PaneObserver, Key::Char(' '), Mods::CTRL),
         Feed::Pass
     );
 }

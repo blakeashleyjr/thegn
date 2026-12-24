@@ -15,7 +15,7 @@
 //!   bindings (`yields == false`: the Ctrl+Shift family, the leader and its
 //!   sequences, Cmd chords, Ctrl+Tab / Ctrl+PageUp/Down, Shift+PageUp/Down,
 //!   Shift+Insert) reach the app. Everything a terminal program uses —
-//!   Alt+letter/digit/arrows, F-keys, Ctrl+K, Ctrl+-/=/0 — *yields* to it,
+//!   Alt+letter/digit/arrows, F-keys, Ctrl+Space/Ctrl+hjkl — *yields* to it,
 //!   unless the user turned on [`Keymap::app_first`]. Cmd (Super) is never
 //!   sent to a program, so it never yields.
 //! - **Chrome** (sidebar), **observer pane** (or an empty center), **palette**
@@ -472,7 +472,7 @@ pub fn defaults() -> Vec<Binding> {
         ('g', UiAction::TogglePanel),
         ('f', UiAction::FocusSidebar),
         ('i', UiAction::ToggleInteractive),
-        ('l', UiAction::CycleLatency),
+        ('l', UiAction::Redraw),
         ('r', UiAction::Refresh),
         ('q', UiAction::Quit),
         ('v', UiAction::Paste),
@@ -541,9 +541,9 @@ pub fn defaults() -> Vec<Binding> {
     add(one(ch(alt, 'y')), g, true, UiAction::OpenYazi);
 
     // ---- yielding: a terminal program may want these --------------------
-    add(one(ch(ctrl, 'k')), g, true, UiAction::OpenPalette);
-    add(one(named(none, Key::F(1))), g, true, UiAction::OpenPalette);
-    add(one(named(none, Key::F(2))), g, true, UiAction::CycleLatency);
+    add(one(ch(ctrl, 'k')), g, true, UiAction::FocusPane(Move::Up));
+    add(one(ch(ctrl, ' ')), g, true, UiAction::OpenPalette);
+    add(one(named(none, Key::F(1))), g, true, UiAction::OpenHelp);
     add(one(ch(alt, 'f')), g, true, UiAction::SwitchFont);
     for (key, m) in [
         (Key::Left, Move::Left),
@@ -551,7 +551,7 @@ pub fn defaults() -> Vec<Binding> {
         (Key::Up, Move::Up),
         (Key::Down, Move::Down),
     ] {
-        add(one(named(alt, key)), g, true, UiAction::FocusPane(m));
+        add(one(named(alt, key)), g, true, UiAction::NavPane(m));
     }
     add(one(ch(ctrl, '=')), g, true, UiAction::ZoomIn);
     add(one(ch(ctrl, '+')), g, true, UiAction::ZoomIn);
@@ -559,23 +559,104 @@ pub fn defaults() -> Vec<Binding> {
     add(one(ch(ctrl, '0')), g, true, UiAction::ZoomReset);
     for (key, action) in [
         ('p', UiAction::OpenPalette),
-        ('n', UiAction::NewSession),
         ('\\', UiAction::SplitRight),
         ('-', UiAction::SplitDown),
-        ('w', UiAction::ClosePane),
+        ('w', UiAction::NewWorktree),
         ('b', UiAction::ToggleSidebar),
         ('g', UiAction::TogglePanel),
-        ('i', UiAction::ToggleInteractive),
+        ('x', UiAction::ClosePane),
+        ('n', UiAction::SplitDown),
+        ('t', UiAction::NewSession),
+        ('o', UiAction::SwitchProject),
+        ('s', UiAction::FocusSidebar),
+        ('u', UiAction::OpenUsage),
+        ('a', UiAction::AttentionNext),
+        ('e', UiAction::OpenEditor),
+        ('/', UiAction::ShowDiff),
+        ('`', UiAction::ToggleRegion),
     ] {
         add(one(ch(alt, key)), g, true, action);
     }
-    for n in 0..9usize {
+    for (key, action) in [
+        ('w', UiAction::NewProject),
+        ('t', UiAction::NewTerminal),
+        ('n', UiAction::SplitRight),
+        ('h', UiAction::SwapPane(Move::Left)),
+        ('j', UiAction::SwapPane(Move::Down)),
+        ('k', UiAction::SwapPane(Move::Up)),
+        ('l', UiAction::SwapPane(Move::Right)),
+    ] {
+        add(one(ch(alt | shift, key)), g, true, action);
+    }
+    for n in 1..=9u8 {
         add(
-            one(ch(alt, char::from(b'1' + n as u8))),
+            one(ch(alt, char::from(b'0' + n))),
             g,
             true,
-            UiAction::SwitchTab(n),
+            UiAction::SummonWorktree(n),
         );
+        add(one(ch(ctrl, char::from(b'0' + n))), g, true, UiAction::SummonProject(n));
+        add(one(ch(ctrl | alt, char::from(b'0' + n))), g, false, UiAction::SummonPin(n));
+    }
+    for (key, m) in [
+        (Key::Left, Move::Left),
+        (Key::Right, Move::Right),
+        (Key::Up, Move::Up),
+        (Key::Down, Move::Down),
+    ] {
+        add(one(named(ctrl, key)), g, true, UiAction::FocusPane(m));
+        add(one(named(ctrl | shift, key)), g, false, UiAction::ResizePane(m));
+    }
+    for (key, action) in [
+        ('h', UiAction::FocusPane(Move::Left)),
+        ('j', UiAction::FocusPane(Move::Down)),
+        ('l', UiAction::FocusPane(Move::Right)),
+    ] {
+        add(one(ch(ctrl, key)), g, true, action);
+    }
+    add(one(ch(ctrl, 'q')), g, true, UiAction::Quit);
+    for (key, action) in [
+        ('z', UiAction::Zoom),
+        ('t', UiAction::CycleTheme),
+        ('s', UiAction::ToggleSidebar),
+        ('p', UiAction::TogglePanel),
+        (',', UiAction::SidebarNarrower),
+        ('.', UiAction::SidebarWider),
+        ('o', UiAction::ToggleCorner),
+        ('i', UiAction::OpenInbox),
+        ('m', UiAction::OpenMonitor),
+        (']', UiAction::GrowStrip),
+        ('[', UiAction::ShrinkStrip),
+        ('P', UiAction::PinFocused),
+        ('U', UiAction::Unpin),
+        ('b', UiAction::ToggleStrip),
+    ] {
+        let mods = if key.is_ascii_uppercase() {
+            ctrl | alt | shift
+        } else {
+            ctrl | alt
+        };
+        add(one(ch(mods, key)), g, false, action);
+    }
+    add(one(ch(ctrl | shift, 'h')), g, false, UiAction::SearchReplaceOpen);
+    for (seq, action) in [
+        (vec![ch(alt, 'm'), ch(none, 'n')], UiAction::MediaNext),
+        (vec![ch(alt, 'm'), ch(none, 'p')], UiAction::MediaPrevious),
+        (vec![ch(alt, 'm'), ch(none, 's')], UiAction::MediaShuffleToggle),
+        (vec![ch(alt, 'm'), ch(none, 'r')], UiAction::MediaLoopCycle),
+        (vec![ch(alt, 'm'), ch(none, 'k')], UiAction::MediaVolumeUp),
+        (vec![ch(alt, 'm'), ch(none, 'j')], UiAction::MediaVolumeDown),
+        (vec![ch(alt, 'm'), ch(none, '.')], UiAction::MediaSeekForward),
+        (vec![ch(alt, 'm'), ch(none, ',')], UiAction::MediaSeekBack),
+        (vec![ch(alt, 'm'), ch(none, ']')], UiAction::MediaChapterNext),
+        (vec![ch(alt, 'm'), ch(none, '[')], UiAction::MediaChapterPrev),
+        (vec![ch(alt, 'm'), ch(none, 'v')], UiAction::MediaFullscreen),
+        (vec![ch(alt, 'm'), ch(none, 'l')], UiAction::MediaSelectPlaylist),
+        (vec![ch(alt, 'm'), ch(none, 'o')], UiAction::MediaSelectPlayer),
+        (vec![ch(alt, 'm'), named(none, Key::Enter)], UiAction::MediaOpenPanel),
+        (vec![ch(alt, 'm'), ch(none, 'm')], UiAction::MediaPlayPause),
+    ] {
+        add(seq.into_iter().map(Step::Chord).collect(), g, true, action);
     }
 
     // ---- the leader: every action, from any pane, in any browser --------
@@ -714,10 +795,8 @@ pub fn defaults() -> Vec<Binding> {
     }
 
     // ---- chrome surfaces: help, settings, key bindings, notifications ----
-    // F1 stays the palette (the browser round's choice); help is Ctrl+Shift+H,
-    // `?` in the sidebar, and the leader's `?`. Ctrl+, is the settings chord of
+    // Help is F1, `?` in the sidebar, and the leader's `?`. Ctrl+, is the settings chord of
     // every editor (it yields to a program that wants it; Cmd+, never does).
-    add(one(ch(cs(), 'h')), g, false, UiAction::OpenHelp);
     add(lead(ch(shift, '?')), g, false, UiAction::OpenHelp);
     add(one(ch(shift, '?')), Ctxs::CHROME, false, UiAction::OpenHelp);
     add(one(ch(ctrl, ',')), g, true, UiAction::OpenSettings);
@@ -740,15 +819,6 @@ pub fn defaults() -> Vec<Binding> {
     add(lead(ch(shift, 'e')), g, false, UiAction::EnterReplay);
     add(lead(ch(shift, 'o')), g, false, UiAction::ToggleFilesDrawer);
     add(lead(ch(shift, 'y')), g, false, UiAction::OpenYazi);
-    // The TUI's Alt+B is the GUI's sidebar toggle (a browser-safe alternate), so
-    // the pipeline board takes Ctrl+Alt+B here.
-    add(
-        one(ch(ctrl | alt, 'b')),
-        g,
-        false,
-        UiAction::OpenPipelineBoard,
-    );
-
     // ---- no program typing: observer pane --------------------------------
     add(
         one(named(none, Key::Escape)),
@@ -894,12 +964,7 @@ pub fn defaults() -> Vec<Binding> {
         false,
         UiAction::ClosePalette,
     );
-    for c in [
-        ch(cs(), 'p'),
-        ch(ctrl, 'k'),
-        named(none, Key::F(1)),
-        ch(alt, 'p'),
-    ] {
+    for c in [ch(cs(), 'p'), ch(ctrl, ' '), ch(alt, 'p')] {
         add(one(c), pal, false, UiAction::ClosePalette);
     }
     for (c, k) in [
@@ -1398,3 +1463,5 @@ pub fn conflicts(bindings: &[Binding], leader: &Chord) -> Vec<Conflict> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod parity_tests;

@@ -2726,6 +2726,53 @@ mod tests {
         assert!(folder.keywords.contains(&"thegn wt folder"));
     }
 
+    fn render_tui_default_chords() -> String {
+        let mut rows: Vec<(String, String)> = ACTION_SPECS
+            .iter()
+            .flat_map(|spec| {
+                spec.default_chords
+                    .iter()
+                    .map(move |chord| ((*chord).to_owned(), spec.id.to_owned()))
+            })
+            .collect();
+        for n in 1..=9 {
+            rows.push((format!("{} {n}", crate::keymap::SUMMON_WORKTREE_MOD),
+                format!("summon-worktree-{n}")));
+            rows.push((format!("{} {n}", crate::keymap::SUMMON_WORKSPACE_MOD),
+                format!("summon-project-{n}")));
+            rows.push((format!("{} {n}", crate::keymap::SUMMON_PIN_MOD),
+                format!("summon-pin-{n}")));
+        }
+        rows.sort_unstable_by(|(a_chord, a_id), (b_chord, b_id)| {
+            a_id.cmp(b_id).then_with(|| a_chord.cmp(b_chord))
+        });
+        let mut rendered = String::from(
+            "# Generated from thegn-host ACTION_SPECS.default_chords + SUMMON_*_MOD (keymap_specs.rs tests).\n\
+             # Do not edit: run THEGN_BLESS=1 cargo nextest run -p thegn-host tui_default_chords_tsv\n\
+             # One row per (TUI default chord, action id): chord<TAB>id. Read by gui/thegn-gui keymap parity_tests.\n",
+        );
+        for (chord, id) in rows {
+            rendered.push_str(&format!("{chord}\t{id}\n"));
+        }
+        rendered
+    }
+
+    #[test]
+    fn tui_default_chords_tsv_matches_action_specs() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/tui-default-chords.tsv");
+        let expected = render_tui_default_chords();
+        if std::env::var("THEGN_BLESS").is_ok_and(|value| value == "1") {
+            std::fs::write(path, expected).expect("write TUI default chord table");
+        } else {
+            let actual = std::fs::read_to_string(path).expect("read TUI default chord table");
+            assert_eq!(
+                actual,
+                expected,
+                "test/tui-default-chords.tsv is stale against ACTION_SPECS; run THEGN_BLESS=1 cargo nextest run -p thegn-host tui_default_chords_tsv"
+            );
+        }
+    }
+
     /// `default_chords` must be what the keymap actually binds.
     ///
     /// It is a *display* field — `chord_hint_for` reads it for the status-bar
