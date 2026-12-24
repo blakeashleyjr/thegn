@@ -517,6 +517,7 @@ fn status(cfg: &Config, json: bool) -> Result<()> {
 }
 
 /// How often `log --follow` looks for new calls, and how many it reads at once.
+// mechanism: one small local read per tick; a second is live enough to watch
 const FOLLOW_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 const FOLLOW_BATCH: usize = 500;
 

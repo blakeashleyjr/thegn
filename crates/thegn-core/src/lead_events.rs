@@ -137,7 +137,7 @@ pub fn describe(cap: &str, resource: &str, outcome: &str) -> String {
         text.push_str(&short);
     }
     match outcome {
-        "ok" | "replayed" => text,
+        "ok" => text,
         "error" => format!("failed: {text}"),
         _ => format!("refused: {text}"),
     }
@@ -155,7 +155,7 @@ mod tests {
         );
         assert_eq!(describe("workers.spawn", "", "ok"), "opened worker");
         assert_eq!(
-            describe("sessions.open", "/w/x/", "replayed"),
+            describe("sessions.open", "/w/x/", "ok"),
             "opened agent in x"
         );
     }

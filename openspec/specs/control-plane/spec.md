@@ -1128,9 +1128,11 @@ refuses such a caller: the time, the pairing id and label, the capability id,
 the bounded resource, the final outcome, the refusal or failure text returned
 to the caller, and redacted arguments when the call arrived on the Lead's
 listener. A call admitted by the transport and then refused or failed by the
-daemon SHALL be stored once, with the later outcome. Successful reads SHALL NOT
-be stored. Storing MUST NOT block or fail the call. The table SHALL keep the
-newest 10,000 rows.
+daemon SHALL be stored once, with the later outcome. A keyed call refused before
+its handler runs SHALL be stored with an empty resource, never one derived from
+the request path. Successful reads and idempotent replays SHALL NOT be stored.
+Calls are stored only once the Lead's listener has started. Storing MUST NOT
+block or fail the call. The table SHALL keep the newest 10,000 rows.
 
 Stored arguments MUST NOT contain prompts, messages, comment bodies,
 environment values, terminal input or unrecognized strings; these become a
@@ -1149,6 +1151,13 @@ capability id, refusal text or arguments.
 - **WHEN** a Lead calls `sessions.open` with a raw `argv`
 - **THEN** one row is stored with outcome `lead_confined` and the
   `lead-confined:` text the Lead received
+
+#### Scenario: A keyed retry adds no row
+
+- **WHEN** a Lead sends the same `sessions.open` twice with one
+  `Idempotency-Key` and the second is answered from the stored reply
+- **THEN** only the first call has a row, and the footer's last action names
+  its worktree
 
 #### Scenario: Arguments are redacted
 

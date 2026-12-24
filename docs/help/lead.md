@@ -256,7 +256,11 @@ while the daemon is stopped.
 Every call that changes something is recorded once, with its final outcome,
 and so is every refused call, including refused reads. A refused or failed
 call also shows what the Lead was told, for example `lead-confined: ...`.
-Successful reads are not recorded.
+Successful reads are not recorded. A retry that is answered with the reply of
+an earlier call (same `Idempotency-Key`) did nothing new, so it adds no entry.
+
+The log starts with the Lead's own listener. If the daemon could not start
+that listener, nothing is recorded.
 
 Arguments are redacted before they are stored. Prompts, messages and comment
 bodies become a length and a digest, environments become a count, and other

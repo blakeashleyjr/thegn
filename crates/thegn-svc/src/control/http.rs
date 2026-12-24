@@ -1449,8 +1449,38 @@ pub(super) fn request_auth_from_parts(parts: &Parts) -> RequestAuth {
     }
 }
 
+/// Audit an idempotent replay. It stays out of the Lead call log: nothing ran,
+/// and the original call already has its row there.
 pub(super) fn audit_replayed(ctx: &AuthCtx, verb: Verb, target: &str) {
-    audit(ctx, verb, target, AuditOutcome::Replayed);
+    emit_audit(
+        &ctx.pairing_id,
+        &ctx.label,
+        verb,
+        target,
+        AuditOutcome::Replayed,
+    );
+}
+
+/// Audit a keyed call the idempotency layer refused before its handler ran.
+/// `target` may be only the request path, so the Lead call log gets the
+/// reply's text and no resource. Returns `response` intact.
+pub(super) async fn audit_keyed_refusal(
+    state: &ControlState,
+    ctx: &AuthCtx,
+    verb: Verb,
+    target: &str,
+    outcome: AuditOutcome,
+    body: &[u8],
+    response: Response,
+) -> Response {
+    emit_audit(&ctx.pairing_id, &ctx.label, verb, target, outcome);
+    if !ctx.lead_confined {
+        return response;
+    }
+    // As in the log's middleware, arguments are kept on the Lead listener only.
+    let body = state.lead_listener.then_some(body);
+    super::lead_audit::refused_early(&ctx.pairing_id, &ctx.label, verb, outcome, body, response)
+        .await
 }
 
 /// Emit an audit record for a rejected request with no resolvable caller (no

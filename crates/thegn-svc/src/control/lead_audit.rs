@@ -27,8 +27,10 @@ use thegn_core::store::NewLeadEvent;
 use super::{ControlErrorCode, http, http::ControlState};
 
 /// Largest request body kept for its (redacted) arguments.
+// mechanism: bounds the memory one logged call may buffer
 const MAX_ARGS_BODY: u64 = 256 * 1024;
 /// Largest error reply read back for its message.
+// mechanism: error replies are short JSON objects; anything larger is not one
 const MAX_ERROR_BODY: u64 = 64 * 1024;
 
 /// Where recorded calls go. Called on the request path: it must not block.
@@ -58,9 +60,7 @@ impl Drop for CallGuard {
             (call.event.take(), call.body.take())
         };
         if let Some(mut event) = event {
-            event.args = body
-                .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
-                .and_then(|args| lead_events::redact_args(&args));
+            event.args = body.as_deref().and_then(stored_args);
             submit(event);
         }
     }
@@ -74,6 +74,32 @@ fn lock(call: &Mutex<Call>) -> MutexGuard<'_, Call> {
     call.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The redacted arguments of a JSON request body.
+fn stored_args(body: &[u8]) -> Option<String> {
+    let args = serde_json::from_slice::<Value>(body).ok()?;
+    lead_events::redact_args(&args)
+}
+
+fn new_event(
+    pairing_id: &str,
+    label: &str,
+    verb: Verb,
+    target: &str,
+    outcome: AuditOutcome,
+) -> NewLeadEvent {
+    let record = AuditRecord::for_verb(pairing_id, label, verb, target, outcome);
+    NewLeadEvent {
+        at_ms: http::now_ms(),
+        pairing_id: pairing_id.to_string(),
+        label: label.to_string(),
+        capability: record.capability.to_string(),
+        resource: record.target.to_string(),
+        outcome: outcome.as_str().to_string(),
+        refusal: None,
+        args: None,
+    }
+}
+
 fn submit(event: NewLeadEvent) {
     #[cfg(test)]
     captured::push(&event);
@@ -83,8 +109,8 @@ fn submit(event: NewLeadEvent) {
 }
 
 /// Note one audit record of a Lead-confined caller. Within a request the last
-/// note wins; outside one (an idempotent replay, answered before the handler)
-/// it is submitted as is.
+/// note wins; outside one it is submitted as is. The idempotency layer answers
+/// before a request's scope exists and uses `refused_early` instead.
 pub(super) fn note(
     pairing_id: &str,
     label: &str,
@@ -92,23 +118,35 @@ pub(super) fn note(
     target: &str,
     outcome: AuditOutcome,
 ) {
-    let record = AuditRecord::for_verb(pairing_id, label, verb, target, outcome);
-    let mut event = Some(NewLeadEvent {
-        at_ms: http::now_ms(),
-        pairing_id: pairing_id.to_string(),
-        label: label.to_string(),
-        capability: record.capability.to_string(),
-        resource: record.target.to_string(),
-        outcome: outcome.as_str().to_string(),
-        refusal: None,
-        args: None,
-    });
+    let mut event = Some(new_event(pairing_id, label, verb, target, outcome));
     let scoped = CALL
         .try_with(|call| lock(call).event = event.take())
         .is_ok();
     if !scoped && let Some(event) = event {
         submit(event);
     }
+}
+
+/// Record a Lead call the idempotency layer refused before its handler ran,
+/// with the text of `response`, and hand the response back. That layer knows
+/// only the request path, not what the call names, so no resource is stored.
+/// `body` is the request body when its arguments may be kept.
+pub(super) async fn refused_early(
+    pairing_id: &str,
+    label: &str,
+    verb: Verb,
+    outcome: AuditOutcome,
+    body: Option<&[u8]>,
+    response: Response,
+) -> Response {
+    let (response, message) = error_message(response).await;
+    let mut event = new_event(pairing_id, label, verb, "", outcome);
+    event.refusal = message.as_deref().map(lead_events::clean_refusal);
+    event.args = body
+        .filter(|body| body.len() as u64 <= MAX_ARGS_BODY)
+        .and_then(stored_args);
+    submit(event);
+    response
 }
 
 /// Runs innermost, inside the idempotency layer, which moves the handler (and

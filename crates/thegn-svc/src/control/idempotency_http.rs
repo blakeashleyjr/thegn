@@ -187,28 +187,51 @@ pub(super) async fn middleware(
         }
         let Ok(action) = serde_json::from_slice::<super::ActionInvokeReq>(&body) else {
             if let Err(error) = ctx.require(required_scope(request_cap.verb)) {
-                http::audit(&ctx, request_cap.verb, &path, AuditOutcome::NoScope);
-                return error.into_response();
+                return http::audit_keyed_refusal(
+                    &state,
+                    &ctx,
+                    request_cap.verb,
+                    &path,
+                    AuditOutcome::NoScope,
+                    &body,
+                    error.into_response(),
+                )
+                .await;
             }
             let request = Request::from_parts(parts, Body::from(body));
             return next.run(request).await;
         };
-        if let Err(error) = super::action_authz::authorize_invoke(
+        let mut refused = None;
+        let authorized = super::action_authz::authorize_invoke(
             &ctx,
             &action,
             &mut |verb, target, outcome| {
                 // The handler audits success itself; this middleware only
                 // records a refusal it short-circuits before the handler runs.
                 if outcome != AuditOutcome::Ok {
-                    http::audit(&ctx, verb, target, outcome);
+                    refused = Some((verb, target.to_owned(), outcome));
                 }
             },
-        ) {
-            return error.into_response();
+        );
+        if let Err(error) = authorized {
+            let response = error.into_response();
+            let Some((verb, target, outcome)) = refused else {
+                return response;
+            };
+            return http::audit_keyed_refusal(&state, &ctx, verb, &target, outcome, &body, response)
+                .await;
         }
     } else if let Err(error) = ctx.require(required_scope(request_cap.verb)) {
-        http::audit(&ctx, request_cap.verb, &path, AuditOutcome::NoScope);
-        return error.into_response();
+        return http::audit_keyed_refusal(
+            &state,
+            &ctx,
+            request_cap.verb,
+            &path,
+            AuditOutcome::NoScope,
+            &body,
+            error.into_response(),
+        )
+        .await;
     }
     let identity = IdempotencyKey {
         principal: ctx.principal(),
