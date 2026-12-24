@@ -45,11 +45,15 @@ pub enum PairAction {
         #[arg(long)]
         port: Option<u16>,
     },
-    /// Mint a phone pairing scoped to selected worktrees.
+    /// Mint a phone pairing scoped to selected worktrees and workspaces.
     Phone {
         /// Worktree paths this phone may access (repeatable).
-        #[arg(long = "worktree", required = true)]
+        #[arg(long = "worktree", required_unless_present = "workspace")]
         worktree: Vec<String>,
+        /// Workspace (repo root) paths whose registered worktrees are visible
+        /// now and later (repeatable).
+        #[arg(long = "workspace")]
+        workspace: Vec<String>,
         /// Also allow listing and answering approvals in these worktrees.
         #[arg(long)]
         approvals: bool,
@@ -349,12 +353,20 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
         }
         PairAction::Phone {
             worktree,
+            workspace,
             approvals,
             label,
             ttl_mins,
             host,
             port,
         } => {
+            if worktree
+                .iter()
+                .chain(&workspace)
+                .any(|path| path.trim().is_empty())
+            {
+                anyhow::bail!("--worktree and --workspace values must not be empty");
+            }
             let mut effective_serve = cfg.serve.clone();
             if let Some(host) = host {
                 effective_serve.advertise_host = host;
@@ -382,7 +394,8 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
                 now,
             );
             minted.row.device_kind = Some("phone".into());
-            let policy = thegn_core::device_policy::DevicePolicy::phone_default(worktree);
+            let policy = thegn_core::device_policy::DevicePolicy::phone_default(worktree)
+                .with_workspaces(workspace);
             let policy = if approvals { policy.with_approvals() } else { policy };
             minted.row.device_policy = Some(policy.to_json()?);
             db.put_pairing(&minted.row)?;
@@ -395,6 +408,7 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             outln!("pairing id : {}", minted.row.pairing_id);
             outln!("scopes     : {}", minted.row.scope);
             outln!("worktrees  : {}", policy.worktrees.join(", "));
+            outln!("workspaces : {}", policy.workspaces.join(", "));
             outln!("approvals  : {}", approvals);
             outln!("expires    : in {} min", ttl_mins.max(1));
             print_pairing_link(&url);
@@ -1513,6 +1527,33 @@ mod direct_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser as _;
+
+    #[derive(clap::Parser)]
+    struct PairCli {
+        #[command(subcommand)]
+        action: PairAction,
+    }
+
+    #[test]
+    fn phone_workspace_flag_does_not_require_worktree() {
+        let parsed = PairCli::try_parse_from(["thegn", "phone", "--workspace", "/r"])
+            .unwrap();
+        match parsed.action {
+            PairAction::Phone {
+                workspace, worktree, ..
+            } => {
+                assert_eq!(workspace, vec!["/r".to_owned()]);
+                assert!(worktree.is_empty());
+            }
+            _ => panic!("expected phone action"),
+        }
+    }
+
+    #[test]
+    fn phone_requires_worktree_or_workspace() {
+        assert!(PairCli::try_parse_from(["thegn", "phone"]).is_err());
+    }
 
     #[test]
     fn phone_approvals_flag_adds_answer_caps() {

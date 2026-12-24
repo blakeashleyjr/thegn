@@ -223,6 +223,10 @@ pub struct DevicePolicy {
     pub capabilities: BTreeSet<String>,
     /// Registered worktree paths, stored as given.
     pub worktrees: Vec<String>,
+    /// Workspace (repo root) paths. Registered worktrees with these roots are
+    /// allowed too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspaces: Vec<String>,
     /// Maximum PTY input length in bytes.
     pub max_input_bytes: usize,
     /// Whether input is limited to agent panes.
@@ -242,6 +246,7 @@ impl DevicePolicy {
                 .map(|id| (*id).to_owned())
                 .collect(),
             worktrees: worktrees.into_iter().map(Into::into).collect(),
+            workspaces: Vec::new(),
             max_input_bytes: PHONE_MAX_INPUT_BYTES,
             input_agent_panes_only: true,
         }
@@ -257,6 +262,17 @@ impl DevicePolicy {
     pub fn with_approvals(mut self) -> Self {
         self.capabilities
             .extend(PHONE_APPROVAL_CAPABILITIES.iter().map(|id| (*id).to_owned()));
+        self
+    }
+
+    /// Add repository roots whose registered worktrees are also allowed.
+    #[must_use]
+    pub fn with_workspaces<I, S>(mut self, workspaces: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.workspaces = workspaces.into_iter().map(Into::into).collect();
         self
     }
 
@@ -460,8 +476,9 @@ pub fn check_worktree_fence(
     }
 }
 
-/// Return whether `path` exactly matches a registered worktree after removing
-/// trailing slashes. This does not canonicalize paths or match prefixes.
+/// Return whether `path` exactly matches an allowed worktree after removing
+/// trailing slashes. Workspace roots are resolved into `worktrees` at
+/// authentication. This does not canonicalize paths or match prefixes.
 pub fn allows_worktree(policy: &DevicePolicy, path: &str) -> bool {
     if path.trim().is_empty() {
         return false;
@@ -471,6 +488,32 @@ pub fn allows_worktree(policy: &DevicePolicy, path: &str) -> bool {
         .worktrees
         .iter()
         .any(|worktree| norm(worktree) == path)
+}
+
+/// Append registered worktrees whose repo root exactly matches a policy workspace.
+/// Trailing slashes are ignored; paths are not canonicalized or prefix matched.
+/// Empty worktrees and roots, and worktrees already allowed, are skipped.
+pub fn admit_workspace_worktrees<'a, I>(policy: &mut DevicePolicy, registry: I)
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    if policy.workspaces.is_empty() {
+        return;
+    }
+    for (worktree, root) in registry {
+        if worktree.trim().is_empty() || root.trim().is_empty() {
+            continue;
+        }
+        let root = norm(root);
+        if policy
+            .workspaces
+            .iter()
+            .any(|workspace| norm(workspace) == root)
+            && !allows_worktree(policy, worktree)
+        {
+            policy.worktrees.push(worktree.to_owned());
+        }
+    }
 }
 
 fn norm(path: &str) -> &str {
@@ -607,6 +650,41 @@ mod tests {
     }
 
     #[test]
+    fn workspace_admits_registered_worktree_not_in_list() {
+        let mut policy = DevicePolicy::phone_default(["/w/a"]).with_workspaces(["/r/app/"]);
+        admit_workspace_worktrees(&mut policy, [("/w/new", "/r/app"), ("/w/x", "/r/other")]);
+        assert!(allows_worktree(&policy, "/w/new"));
+        assert!(!allows_worktree(&policy, "/w/x"));
+        assert!(allows_worktree(&policy, "/w/a"));
+        assert_eq!(
+            check_target(&policy, &target(Verb::Snapshot, Some("/w/new"))),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn workspace_match_is_exact_never_prefix() {
+        let mut policy = DevicePolicy::phone_default(std::iter::empty::<&str>())
+            .with_workspaces(["/r/app"]);
+        admit_workspace_worktrees(
+            &mut policy,
+            [
+                ("/r/app2/wt", "/r/app2"),
+                ("/r/app/sub", "/r/app/sub"),
+                ("/r/app/wt", "/r/other"),
+            ],
+        );
+        assert!(policy.worktrees.is_empty());
+    }
+
+    #[test]
+    fn no_workspaces_ignores_registry() {
+        let mut policy = DevicePolicy::phone_default(["/w/a"]);
+        admit_workspace_worktrees(&mut policy, [("/w/new", "/r/app")]);
+        assert_eq!(policy.worktrees, ["/w/a"]);
+    }
+
+    #[test]
     fn session_without_worktree_uses_the_forbidden_target_refusal() {
         for worktree in [None, Some("  ")] {
             assert_eq!(
@@ -673,6 +751,22 @@ mod tests {
             r#"{"capabilities":[],"worktrees":[],"max_input_bytes":0,"input_agent_panes_only":false,"extra":true}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn policy_json_without_workspaces_parses() {
+        let legacy = r#"{"capabilities":[],"worktrees":["/w"],"max_input_bytes":0,"input_agent_panes_only":false}"#;
+        let parsed = DevicePolicy::from_json(legacy).unwrap();
+        assert_eq!(parsed.workspaces, Vec::<String>::new());
+        assert!(!DevicePolicy::phone_default(["/w"])
+            .to_json()
+            .unwrap()
+            .contains("workspaces"));
+        let policy = DevicePolicy::phone_default(["/w"]).with_workspaces(["/r"]);
+        assert_eq!(
+            DevicePolicy::from_json(&policy.to_json().unwrap()).unwrap(),
+            policy
+        );
     }
 
     #[test]

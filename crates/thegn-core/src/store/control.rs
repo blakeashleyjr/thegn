@@ -141,6 +141,12 @@ pub struct RouteCredentialRotation {
 /// pairing and deleted with it), so the one `Arc<Mutex<dyn ControlStore>>` the
 /// HTTP layer holds is all R1b needs.
 pub trait ControlStore: super::IdempotencyStore {
+    /// `(worktree, repo_root)` for registered worktrees with a non-empty root.
+    /// Device workspace fences resolve against this registry.
+    fn worktree_repo_roots(&self) -> Result<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
+
     // --- daemon registry ---
     /// Register (or replace, keyed by `daemon_id`) a running daemon.
     fn put_daemon(&self, row: &DaemonRow) -> Result<()>;

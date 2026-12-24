@@ -3207,6 +3207,76 @@ async fn device_snapshot_outside_allowlist_is_403() {
 }
 
 #[tokio::test]
+async fn device_snapshot_in_workspace_worktree_created_after_pairing_is_ok() {
+    use thegn_core::store::WorkspaceStore;
+
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/wt-a"])
+        .with_workspaces(["/repo"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    r.db.lock()
+        .unwrap()
+        .put_worktree("t", "/repo", "/repo/wt-new", "b", None, None)
+        .unwrap();
+    place(&r, "s1", Some("/repo/wt-new"), false);
+
+    assert_eq!(
+        device_call(&r, "GET", "/v1/sessions/s1/snapshot", Some(&token)).await,
+        StatusCode::OK
+    );
+    assert_eq!(r.api.calls(), ["session_facts:s1", "snapshot"]);
+}
+
+#[tokio::test]
+async fn device_snapshot_in_other_workspace_is_403() {
+    use thegn_core::store::WorkspaceStore;
+
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/wt-a"])
+        .with_workspaces(["/repo"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    r.db.lock()
+        .unwrap()
+        .put_worktree("t", "/other", "/other/wt", "b", None, None)
+        .unwrap();
+    place(&r, "s1", Some("/other/wt"), false);
+
+    let response =
+        device_call_response(&r, "GET", "/v1/sessions/s1/snapshot", Some(&token), None).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let error: super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+    assert!(error.error.starts_with("device-policy: "));
+}
+
+#[tokio::test]
+async fn device_sessions_list_includes_workspace_worktree() {
+    use thegn_core::store::WorkspaceStore;
+
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/wt-a"])
+        .with_workspaces(["/repo"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    r.db.lock()
+        .unwrap()
+        .put_worktree("t", "/repo", "/repo/wt-new", "b", None, None)
+        .unwrap();
+    *r.api.sessions.lock().unwrap() = vec![device_session("s1", Some("/repo/wt-new"))];
+
+    let (status, reply) = device_get_json(&r, "/v1/sessions", &token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["sessions"][0]["id"], "s1");
+}
+
+#[tokio::test]
 async fn device_unknown_session_and_forbidden_session_look_the_same() {
     let captured = audit_capture::Captured::default();
     let _guard = audit_capture::install(&captured);
@@ -5829,6 +5899,7 @@ async fn device_me_includes_policy_summary() {
             .into_iter()
             .collect(),
         worktrees: vec!["/w/a/".into(), "/w/b".into()],
+        workspaces: Vec::new(),
         max_input_bytes: 1_500,
         input_agent_panes_only: false,
     };
@@ -5851,6 +5922,7 @@ async fn device_me_includes_policy_summary() {
         body["device"]["worktrees"],
         serde_json::json!(["/w/a/", "/w/b"])
     );
+    assert_eq!(body["device"]["workspaces"], serde_json::json!([]));
     assert_eq!(body["device"]["max_input_bytes"], policy.max_input_bytes);
     assert_eq!(
         body["device"]["input_agent_panes_only"],
@@ -5871,6 +5943,7 @@ async fn device_me_includes_policy_summary() {
             "kind",
             "max_input_bytes",
             "worktrees",
+            "workspaces",
         ]
     );
     assert!(body.get("expires_at").is_some());

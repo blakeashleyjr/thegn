@@ -2882,6 +2882,13 @@
       "changes": [
         "add-gui-predictive-echo"
       ]
+    },
+    {
+      "issue": "THE-4214",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "device-policy-workspaces"
+      ]
     }
   ]
 }
