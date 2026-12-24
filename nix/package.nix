@@ -100,6 +100,7 @@ in
     inherit version;
 
     inherit src cargoArtifacts;
+    THEGN_RELEASE_BUILD = "1";
 
     # Build ONLY the user-facing binary, with the `dev` Cargo feature flipping
     # the compiled-in default channel. Without the scoping cargo builds every
@@ -130,6 +131,12 @@ in
 
       # The native host is the user-facing program, with a short alias.
       ln -s ${binName} $out/bin/${aliasName}
+
+      ${lib.optionalString (!isDev) ''
+        mv $out/bin/thegn $out/bin/thegn-real
+        substitute ${../scripts/stable-launch.sh} $out/bin/thegn --subst-var-by THEGN_REAL_BIN $out/bin/thegn-real
+        chmod 755 $out/bin/thegn
+      ''}
 
       install -Dm644 ${src}/LICENSE-MIT $out/share/licenses/${binName}/LICENSE-MIT
       install -Dm644 ${src}/LICENSE-APACHE $out/share/licenses/${binName}/LICENSE-APACHE

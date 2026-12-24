@@ -510,13 +510,17 @@ fn serve(
         allowed_state_caps(scope_set, allow_session_input),
         cfg.mcp.terminal_search,
     );
+    let gate = McpGate {
+        scopes: scope_set,
+        allowed: without_local_orchestration(allowed_caps.clone(), token_addressed),
+    };
     let worktree_scope = Some(worktree.to_string_lossy().into_owned());
     let fetch_worktree = worktree_scope.clone().unwrap_or_default();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let fetch = |cap: &str, args: &serde_json::Value| {
-        rt.block_on(fetch_state(cfg, cap, args, &fetch_worktree))
+        rt.block_on(fetch_state(cfg, cap, args, &fetch_worktree, &gate))
             .map_err(state_fetch_jsonrpc_error)
     };
 
@@ -702,14 +706,22 @@ fn with_terminal_search_opt_in(
 /// `agent.dispatch` and `agents.run` write their roster row from this MCP
 /// process, so they are neither listed nor runnable when the server reaches the
 /// daemon through a scoped control token (`THEGN_CONTROL_ADDR`, the Lead's path).
-fn state_router<'a>(
+fn without_local_orchestration(
     mut caps: Vec<&'static str>,
+    token_addressed: bool,
+) -> Vec<&'static str> {
+    if token_addressed {
+        caps.retain(|id| !matches!(*id, "agent.dispatch" | "agents.run"));
+    }
+    caps
+}
+
+fn state_router<'a>(
+    caps: Vec<&'static str>,
     token_addressed: bool,
     fetch: impl Fn(&str, &serde_json::Value) -> Result<serde_json::Value, (i32, String)> + 'a,
 ) -> thegn_core::mcp::state::StateRouter<'a> {
-    if token_addressed {
-        caps.retain(|id| *id != "agent.dispatch");
-    }
+    let caps = without_local_orchestration(caps, token_addressed);
     thegn_core::mcp::state::StateRouter::new_with_error_codes(caps, fetch)
         .with_lead_confinement(token_addressed)
 }
@@ -1057,6 +1069,7 @@ async fn fetch_state(
     cap: &str,
     args: &serde_json::Value,
     serving_worktree: &str,
+    gate: &McpGate,
 ) -> Result<serde_json::Value, String> {
     use serde_json::json;
     // Semantic read tools answer from the state DB + git listing directly — no
@@ -1654,6 +1667,44 @@ async fn fetch_state(
                 .await
                 .map_err(|e| e.to_string())
         }
+        // THE-3965: greeting, view snapshot and native action registry go
+        // through the shared capability → route spine; the daemon applies the
+        // same per-verb scope and topic checks as for any HTTP caller.
+        "hello" | "views.get" | "actions.list" | "actions.invoke" => {
+            // The daemon sees this process as local admin, so the grant, the
+            // topic and the action's mapped capability are enforced here, on
+            // the scopes this server was started with (`gate`).
+            let refusal = match cap {
+                "views.get" => {
+                    views_get_refusal(str_arg(args, "topic").unwrap_or(""), serving_worktree)
+                }
+                "actions.invoke" => mcp_action_refusal(str_arg(args, "id").unwrap_or(""), gate),
+                _ => None,
+            };
+            if let Some(why) = refusal {
+                return Err(why);
+            }
+            let params = args.as_object().cloned().unwrap_or_default();
+            let c = client.map_err(|_| format!("\0jsonrpc:-32003:{NO_DAEMON}"))?;
+            if cap == "actions.invoke" {
+                let sessions = c.sessions().await.map_err(state_control_error_message)?;
+                let in_worktree = sessions_for_worktree(sessions, serving_worktree);
+                if let Some(why) = action_target_refusal(args, serving_worktree, &in_worktree) {
+                    return Err(why);
+                }
+            }
+            let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)
+                .map_err(|why| format!("\0jsonrpc:-32602:{why}"))?;
+            let reply = c
+                .call_raw(method, &path, body)
+                .await
+                .map_err(state_control_error_message)?;
+            Ok(match cap {
+                "hello" => thegn_core::action_authz::clamp_hello_scopes(reply, gate.scopes),
+                "views.get" => retain_serving_sessions(reply, serving_worktree),
+                _ => reply,
+            })
+        }
         "automations.list" => {
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let rules = c.automations_list().await.map_err(|e| e.to_string())?;
@@ -1685,6 +1736,80 @@ async fn fetch_state(
         }
         other => Err(format!("unknown state capability `{other}`")),
     }
+}
+
+/// What this MCP server was started with: the effective scopes and the final
+/// allowed tool set (scope, `--allow-session-input`, terminal-search and
+/// orchestration interlocks already applied). Native actions are authorised
+/// against it, because the daemon only sees this process as local admin.
+struct McpGate {
+    scopes: thegn_core::control::ScopeSet,
+    allowed: Vec<&'static str>,
+}
+
+/// A refusal carrying the typed JSON-RPC code the router relays.
+fn mcp_refusal(code: i32, why: impl std::fmt::Display) -> String {
+    format!("\0jsonrpc:{code}:{why}")
+}
+
+/// Refuse a `views_get` topic that is user-level, unknown, or outside the
+/// serving worktree: sessions are filtered afterwards, a panel must be the
+/// serving worktree's own, and the topics that list other worktrees' state
+/// are not served over MCP.
+fn views_get_refusal(topic: &str, serving_worktree: &str) -> Option<String> {
+    use thegn_core::view::TopicId;
+    if let Some(why) = thegn_core::action_authz::agent_topic_refusal(topic) {
+        return Some(mcp_refusal(-32001, format!("view topic `{topic}`: {why}")));
+    }
+    let serving = TopicId::Panel(serving_worktree.to_owned()).canonical();
+    match TopicId::parse(topic) {
+        TopicId::Sessions | TopicId::Worktrees | TopicId::Status => None,
+        parsed @ TopicId::Panel(_) if parsed == serving => None,
+        _ => Some(mcp_refusal(
+            -32004,
+            format!("view topic `{topic}` is outside the serving worktree"),
+        )),
+    }
+}
+
+/// Keep only the serving worktree's rows in a `sessions` view reply.
+fn retain_serving_sessions(
+    mut reply: serde_json::Value,
+    serving_worktree: &str,
+) -> serde_json::Value {
+    if reply.get("topic").and_then(serde_json::Value::as_str) == Some("sessions")
+        && let Some(rows) = reply
+            .pointer_mut("/body/sessions")
+            .and_then(serde_json::Value::as_array_mut)
+    {
+        rows.retain(|row| row["worktree"].as_str() == Some(serving_worktree));
+    }
+    reply
+}
+
+/// Refuse `actions_invoke` when the mapped capability is not one this server
+/// exposes (scope, opt-in or no tool) or the caller lacks a scope it needs.
+fn mcp_action_refusal(id: &str, gate: &McpGate) -> Option<String> {
+    thegn_core::action_authz::agent_invoke_refusal(id, gate.scopes, |cap| {
+        (!gate.allowed.contains(&cap.id.as_str()))
+            .then(|| "no MCP tool exposes it under this server's scopes and opt-ins".to_owned())
+    })
+    .map(|why| mcp_refusal(-32001, why))
+}
+
+/// An action's explicit `worktree` / `session` target must be the serving
+/// worktree's own, as every other MCP tool requires.
+fn action_target_refusal(
+    args: &serde_json::Value,
+    serving_worktree: &str,
+    sessions_in_worktree: &[thegn_svc::control::SessionInfo],
+) -> Option<String> {
+    if str_arg(args, "worktree").is_some_and(|worktree| worktree != serving_worktree) {
+        return Some(mcp_refusal(-32004, "worktree is not the serving worktree"));
+    }
+    let session = str_arg(args, "session")?;
+    (!sessions_in_worktree.iter().any(|info| info.id == session))
+        .then(|| mcp_refusal(-32004, "session is not in the serving worktree"))
 }
 
 fn worker_view_matches_worktree(worker: &serde_json::Value, serving_worktree: &str) -> bool {
@@ -2236,6 +2361,7 @@ fn install(cfg: &Config, name: &str, unsafe_host_install: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::McpGate;
     use super::agents_run_worker_alias;
     use super::allowed_state_caps;
     use super::explain_key;
@@ -2249,12 +2375,15 @@ mod tests {
     use super::open_spec_from_args;
 
     use super::known_agent_worktrees_with;
+    use super::mcp_action_refusal;
     use super::notification_control_error_message;
     use super::redact_snapshot_credentials;
+    use super::retain_serving_sessions;
     use super::routed_params;
     use super::sessions_for_worktree;
     use super::state_error_message;
     use super::state_fetch_jsonrpc_error;
+    use super::views_get_refusal;
     use super::with_terminal_search_opt_in;
     use thegn_core::config::Config;
     use thegn_core::control::ScopeSet;
@@ -2402,6 +2531,10 @@ mod tests {
         "workers.list",
         "workers.status",
         "workers.transcript",
+        // THE-3965: greeting, view snapshot and native action registry.
+        "hello",
+        "views.get",
+        "actions.list",
     ];
 
     #[test]
@@ -2588,7 +2721,7 @@ mod tests {
             sorted(READ_CAPS.to_vec()),
             "--scopes read"
         );
-        assert_eq!(READ_CAPS.len(), 33);
+        assert_eq!(READ_CAPS.len(), 36);
     }
 
     #[test]
@@ -3569,6 +3702,114 @@ api_key = "mcp-token-sentinel-9e0"
         assert!(super::admit_create_branch("feature/topic").is_ok());
     }
 
+    fn no_gate() -> McpGate {
+        McpGate {
+            scopes: ScopeSet::parse("admin"),
+            allowed: Vec::new(),
+        }
+    }
+
+    fn gate_for(scopes: &str, allow_session_input: bool) -> McpGate {
+        let scopes = ScopeSet::parse(scopes);
+        McpGate {
+            scopes,
+            allowed: allowed_state_caps(scopes, allow_session_input),
+        }
+    }
+
+    #[test]
+    fn native_actions_are_authorised_against_the_servers_own_grant() {
+        let code = |refusal: Option<String>| {
+            let text = refusal.expect("refused");
+            assert!(text.starts_with("\0jsonrpc:"), "{text}");
+            text["\0jsonrpc:".len()..]
+                .split(':')
+                .next()
+                .expect("code")
+                .to_owned()
+        };
+        // Write alone cannot reach a Git-mapped or an Admin-mapped action.
+        let write = gate_for("write", false);
+        for id in ["git-fetch", "sandbox-profile"] {
+            assert_eq!(code(mcp_action_refusal(id, &write)), "-32001", "{id}");
+        }
+        // Even an admin-scoped server never exposes the sandbox profile writer.
+        let admin = gate_for("admin", true);
+        let refused = mcp_action_refusal("sandbox-profile", &admin);
+        assert_eq!(code(refused), "-32001");
+        // Terminal input through a mapped action keeps the input opt-in.
+        let refused = mcp_action_refusal("paste-register", &write);
+        assert_eq!(code(refused), "-32001");
+        let with_input = gate_for("write", true);
+        assert_eq!(mcp_action_refusal("paste-register", &with_input), None);
+        // A permitted mapped action and an unmapped local one still pass.
+        assert_eq!(mcp_action_refusal("fork-session", &write), None);
+        assert_eq!(mcp_action_refusal("help", &write), None);
+        // A read-only server cannot invoke anything.
+        assert_eq!(
+            code(mcp_action_refusal("fork-session", &gate_for("read", false))),
+            "-32001"
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_actions_and_topics_never_reach_the_daemon() {
+        let cfg = Config::default();
+        let write = gate_for("write", false);
+        let paste =
+            serde_json::json!({"id": "paste-register", "session": "s1", "args": {"text": "x"}});
+        let error = fetch_state(&cfg, "actions.invoke", &paste, "/repo/current", &write)
+            .await
+            .expect_err("terminal input is opt-in");
+        assert!(error.starts_with("\0jsonrpc:-32001:"), "{error}");
+        let shares = serde_json::json!({"topic": "shares"});
+        let error = fetch_state(&cfg, "views.get", &shares, "/repo/current", &write)
+            .await
+            .expect_err("user-level topic");
+        assert!(error.starts_with("\0jsonrpc:-32001:"), "{error}");
+    }
+
+    #[test]
+    fn view_topics_are_confined_to_the_serving_worktree() {
+        let serving = "/repo/current";
+        for ok in [
+            "sessions",
+            "worktrees",
+            "status",
+            "panel:%2Frepo%2Fcurrent",
+            "panel:/repo/current",
+        ] {
+            assert_eq!(views_get_refusal(ok, serving), None, "{ok}");
+        }
+        for other in [
+            "panel:%2Frepo%2Fother",
+            "sidebar",
+            "pipeline",
+            "panel:/repo/current/../other",
+        ] {
+            let why = views_get_refusal(other, serving).expect("outside the worktree");
+            assert!(why.starts_with("\0jsonrpc:-3200"), "{other}: {why}");
+        }
+        let reply = serde_json::json!({
+            "topic": "sessions",
+            "body": { "sessions": [
+                { "id": "mine", "worktree": "/repo/current" },
+                { "id": "theirs", "worktree": "/repo/other" },
+                { "id": "loose", "worktree": null },
+            ] },
+        });
+        let kept = retain_serving_sessions(reply, serving);
+        let ids: Vec<_> = kept["body"]["sessions"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|row| row["id"].as_str().expect("id"))
+            .collect();
+        assert_eq!(ids, ["mine"]);
+        let worktrees = serde_json::json!({"topic": "worktrees", "body": {"worktrees": [1, 2]}});
+        assert_eq!(retain_serving_sessions(worktrees.clone(), serving), worktrees);
+    }
+
     #[tokio::test]
     async fn mcp_entry_routes_refuse_names_before_connecting_or_forwarding() {
         let cfg = Config::default();
@@ -3594,7 +3835,7 @@ api_key = "mcp-token-sentinel-9e0"
                 "agent name",
             ),
         ] {
-            let error = fetch_state(&cfg, cap, &args, "/repo/current")
+            let error = fetch_state(&cfg, cap, &args, "/repo/current", &no_gate())
                 .await
                 .expect_err("unsafe name should be rejected before the daemon call");
             assert!(error.contains(expected), "{cap}: {error}");
