@@ -1099,7 +1099,7 @@
         {
           name = "thegn-mobile";
           packages =
-            [mobileRustToolchain pkgs.cargo-ndk pkgs.jdk21_headless pkgs.just]
+            [mobileRustToolchain pkgs.cargo-ndk pkgs.jdk21_headless pkgs.just pkgs.gradle_8]
             ++ pkgs.lib.optionals androidSupported [androidSdk];
         }
         // pkgs.lib.optionalAttrs androidSupported {

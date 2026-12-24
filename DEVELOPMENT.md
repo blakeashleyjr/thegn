@@ -198,10 +198,14 @@ run a step in `nix develop .#mobile` (for example,
 `just mobile-remote host=example-host step=doctor`). Set `THEGN_MOBILE_HOST` to
 provide the host by default, and `THEGN_MOBILE_FETCH` to copy a named remote
 file back into `target/mobile/`. The fetch path is relative to the remote
-runner's work directory (for example, `target/mobile/app.apk`); the step itself
-runs from `src/`. Available steps are `doctor`, `rust-check <manifest>`
-(an `arm64-v8a` check) and `rust-test <manifest>` (host-target unit tests). Coding agents never run this command; it is the Mac
-build and verify step for issues marked `needs_mac_build`.
+runner's work directory (for example,
+`src/gui/platform/android/app/build/outputs/apk/debug/app-debug.apk`); the step
+itself runs from `src/`. Available steps are `doctor`, `rust-check <manifest>`
+(an `arm64-v8a` check), `rust-test <manifest>` (host-target unit tests), and
+`apk-debug` (build a debug APK). Set
+`THEGN_MOBILE_FETCH=src/gui/platform/android/app/build/outputs/apk/debug/app-debug.apk`
+to fetch the APK. Coding agents never run this command; it is the Mac build and
+verify step for issues marked `needs_mac_build`.
 
 There used to be a devenv shell,
 and it cost:
