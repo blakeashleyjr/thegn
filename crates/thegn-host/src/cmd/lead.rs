@@ -1,10 +1,14 @@
 //! `thegn lead pause|resume|status|log|login` (b155 6f): the Lead kill switch.
 //!
-//! `pause` posts `automations.halt` (Admin), which sets the pause flag and,
-//! unless `--keep-sessions`, kills every automation-started and Lead-opened
-//! session, cancels executor validations, and reports what stopped. `resume`
-//! posts `automations.resume` (Admin; the Lead cannot); killed sessions are
-//! not restarted. `status` prints the flag, budget usage vs limits, pending
+//! `pause`/`resume` are aliases of `thegn automations pause
+//! --kill-sessions`/`resume`: both verbs share the functions here, the one
+//! automations kill switch. `pause` posts `automations.halt` (Admin), which
+//! sets the pause flag and, unless sessions are kept, kills every
+//! automation-started and Lead-opened session, cancels executor validations,
+//! and reports what stopped. It exits 0 when the daemon confirmed, 2 when the
+//! flag is set but the halt is incomplete or unknown, and 1 when the flag is
+//! not set. `resume` posts `automations.resume` (Admin; the Lead cannot);
+//! killed sessions are not restarted. `status` prints the flag, budget usage vs limits, pending
 //! approvals and live automation lanes.
 //!
 //! Both mutating verbs talk to the daemon the way `thegn automations` does
@@ -21,13 +25,18 @@ use thegn_core::store::{LeadEventRow, LeadEventStore};
 
 #[derive(Debug, Clone, clap::Subcommand)]
 pub enum Action {
-    /// Pause every automation rule and kill automation-started sessions.
+    /// Turn on the automations kill switch and kill automation-started
+    /// sessions (same switch as `thegn automations pause --kill-sessions`).
     Pause {
         /// Pause only; leave running automation and Lead-opened sessions alone.
         #[arg(long)]
         keep_sessions: bool,
+        /// Print JSON `{halted, flag_set, killed, failure?, error?}`.
+        #[arg(long)]
+        json: bool,
     },
-    /// Resume paused automations (operator only).
+    /// Turn off the automations kill switch (operator only; same as
+    /// `thegn automations resume`).
     Resume,
     /// Show the pause flag, budget usage, pending approvals and live lanes.
     Status {
@@ -56,9 +65,26 @@ pub enum Action {
     },
 }
 
+/// The kill-switch request a `lead` verb stands for (`None` for other verbs).
+pub(crate) fn pause_args(a: &Action) -> Option<PauseArgs> {
+    match *a {
+        Action::Pause {
+            keep_sessions,
+            json,
+        } => Some(PauseArgs {
+            kill_sessions: !keep_sessions,
+            json,
+        }),
+        _ => None,
+    }
+}
+
 pub fn run(cfg: &Config, a: Action) -> Result<()> {
+    if let Some(args) = pause_args(&a) {
+        return pause(args);
+    }
     match a {
-        Action::Pause { keep_sessions } => pause(keep_sessions),
+        Action::Pause { .. } => unreachable!("handled by pause_args"),
         Action::Resume => resume(),
         Action::Status { json } => status(cfg, json),
         Action::Log {
@@ -94,6 +120,17 @@ enum HaltFailureKind {
     ConnectionFailed,
     DaemonResponse,
     OutcomeUnknown,
+}
+
+impl HaltFailureKind {
+    /// The `failure` value `pause --json` prints.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ConnectionFailed => "connection_failed",
+            Self::DaemonResponse => "daemon_response",
+            Self::OutcomeUnknown => "outcome_unknown",
+        }
+    }
 }
 
 /// Classify the request result without treating client construction as proof
@@ -158,17 +195,127 @@ fn halt_fallback_message(kind: HaltFailureKind, error: &anyhow::Error) -> String
     }
 }
 
-fn pause(keep_sessions: bool) -> Result<()> {
-    let outcome = call_daemon_split(
+/// What one kill-switch invocation asked for (both `lead pause` and
+/// `automations pause` build this; see `pause`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PauseArgs {
+    pub kill_sessions: bool,
+    pub json: bool,
+}
+
+/// The truthful result of `pause`; `--json` prints it as is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct PauseOutcome {
+    /// Everything requested took effect: the daemon set the flag and, when
+    /// sessions were to be killed, it could read the roster.
+    halted: bool,
+    /// The pause flag is set (by the daemon or by the local fallback).
+    flag_set: bool,
+    /// Session ids the daemon reports killed.
+    killed: Vec<String>,
+    /// `connection_failed`, `daemon_response`, `outcome_unknown`,
+    /// `roster_unreadable` or `flag_write_failed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// Outcome of a successful `automations.halt` reply.
+fn outcome_from_reply(reply: &serde_json::Value, kill_sessions: bool) -> PauseOutcome {
+    let incomplete = kill_sessions
+        && reply
+            .get("lanes_unreadable")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+    let killed = reply
+        .get("killed")
+        .and_then(serde_json::Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    PauseOutcome {
+        halted: !incomplete,
+        flag_set: true,
+        killed,
+        failure: incomplete.then_some("roster_unreadable"),
+        error: incomplete.then(|| {
+            "dispatch roster unreadable; other automation sessions may still be running".to_string()
+        }),
+    }
+}
+
+/// Outcome after a failed halt; `flag_write` is the local fallback's result.
+fn outcome_from_failure(
+    kind: HaltFailureKind,
+    error: &anyhow::Error,
+    flag_write: &Result<()>,
+) -> PauseOutcome {
+    let (failure, error) = match flag_write {
+        Ok(()) => (kind.as_str(), format!("{error:#}")),
+        Err(write) => (
+            "flag_write_failed",
+            format!("{error:#}; setting the flag failed: {write:#}"),
+        ),
+    };
+    PauseOutcome {
+        halted: false,
+        flag_set: flag_write.is_ok(),
+        killed: Vec::new(),
+        failure: Some(failure),
+        error: Some(error),
+    }
+}
+
+/// The process exit code an outcome stands for.
+fn pause_exit_code(outcome: &PauseOutcome) -> i32 {
+    if outcome.halted {
+        super::EXIT_OK
+    } else if outcome.flag_set {
+        super::EXIT_RETRYABLE
+    } else {
+        super::EXIT_ERROR
+    }
+}
+
+/// Print the `--json` document and turn the outcome into the exit status.
+fn finish_pause(outcome: &PauseOutcome, json: bool) -> Result<()> {
+    if json {
+        super::emit_json(outcome)?;
+    }
+    match pause_exit_code(outcome) {
+        super::EXIT_OK => Ok(()),
+        super::EXIT_RETRYABLE => Err(super::Retryable(anyhow::anyhow!(
+            "automations kill switch incomplete: {}",
+            outcome.failure.unwrap_or("unknown")
+        ))
+        .into()),
+        _ => Err(anyhow::anyhow!(
+            "automations kill switch not set: {}",
+            single_line_field(outcome.error.as_deref().unwrap_or("unknown"))
+        )),
+    }
+}
+
+/// The automations kill switch, behind both `lead pause` and
+/// `automations pause`.
+pub(crate) fn pause(args: PauseArgs) -> Result<()> {
+    let reply = call_daemon_split(
         "/v1/automations/halt",
-        serde_json::json!({ "keep_sessions": keep_sessions }),
+        serde_json::json!({ "keep_sessions": !args.kill_sessions }),
     );
-    let (kind, error) = match outcome {
+    let (kind, error) = match reply {
         Ok(Ok(reply)) => {
-            for line in format_halt(&reply) {
-                thegn_core::outln!("{line}");
+            if !args.json {
+                for line in format_halt(&reply) {
+                    thegn_core::outln!("{line}");
+                }
             }
-            return Ok(());
+            return finish_pause(&outcome_from_reply(&reply, args.kill_sessions), args.json);
         }
         Ok(Err(error)) => (classify_halt_failure(&error, false), error),
         Err(error) => (classify_halt_failure(&error, true), error),
@@ -181,9 +328,12 @@ fn pause(keep_sessions: bool) -> Result<()> {
         failure = ?kind,
         "automations.halt did not succeed; setting the pause flag directly"
     );
-    thegn_core::automation_control::set_paused(&thegn_core::db::Db::open()?, true)?;
-    thegn_core::outln!("{}", halt_fallback_message(kind, &error));
-    Ok(())
+    let flag_write = thegn_core::db::Db::open()
+        .and_then(|db| thegn_core::automation_control::set_paused(&db, true));
+    if flag_write.is_ok() && !args.json {
+        thegn_core::outln!("{}", halt_fallback_message(kind, &error));
+    }
+    finish_pause(&outcome_from_failure(kind, &error, &flag_write), args.json)
 }
 
 /// Remove terminal controls and Unicode format characters from one display
@@ -254,14 +404,17 @@ fn format_halt(reply: &serde_json::Value) -> Vec<String> {
     {
         out.push(format!("note: {}", plain_field(note)));
     }
-    out.push("resume with `thegn lead resume` (the Lead cannot resume)".into());
+    out.push(
+        "resume with `thegn automations resume` (or `thegn lead resume`; the Lead cannot resume)"
+            .into(),
+    );
     out
 }
 
-fn resume() -> Result<()> {
+pub(crate) fn resume() -> Result<()> {
     call_daemon("/v1/automations/resume", serde_json::json!({})).context("automations.resume")?;
     thegn_core::outln!("automations resumed");
-    thegn_core::outln!("sessions killed by `thegn lead pause` are not restarted");
+    thegn_core::outln!("sessions the kill switch stopped are not restarted");
     Ok(())
 }
 
@@ -606,13 +759,15 @@ mod tests {
         assert!(matches!(
             parse(&["pause"]).unwrap(),
             Action::Pause {
-                keep_sessions: false
+                keep_sessions: false,
+                json: false
             }
         ));
         assert!(matches!(
             parse(&["pause", "--keep-sessions"]).unwrap(),
             Action::Pause {
-                keep_sessions: true
+                keep_sessions: true,
+                json: false
             }
         ));
         assert!(matches!(parse(&["resume"]).unwrap(), Action::Resume));
@@ -651,8 +806,101 @@ mod tests {
         assert!(parse(&["login", "--mcp"]).is_err());
         assert!(parse(&["login", "--json"]).is_err());
         assert!(parse(&["resume", "--keep-sessions"]).is_err());
-        assert!(parse(&["pause", "--json"]).is_err());
+        assert!(matches!(
+            parse(&["pause", "--json"]).unwrap(),
+            Action::Pause {
+                keep_sessions: false,
+                json: true
+            }
+        ));
+        assert!(parse(&["pause", "--kill-sessions"]).is_err());
         assert!(parse(&[]).is_err());
+    }
+
+    #[test]
+    fn every_halt_failure_kind_maps_to_its_exit_code() {
+        for (kind, name) in [
+            (HaltFailureKind::ConnectionFailed, "connection_failed"),
+            (HaltFailureKind::DaemonResponse, "daemon_response"),
+            (HaltFailureKind::OutcomeUnknown, "outcome_unknown"),
+        ] {
+            let error = anyhow::anyhow!("halt failed");
+            let flagged = outcome_from_failure(kind, &error, &Ok(()));
+            assert!(!flagged.halted && flagged.flag_set, "{name}");
+            assert_eq!(flagged.failure, Some(name));
+            assert_eq!(pause_exit_code(&flagged), super::super::EXIT_RETRYABLE);
+
+            let write = Err(anyhow::anyhow!("read-only database"));
+            let unset = outcome_from_failure(kind, &error, &write);
+            assert!(!unset.halted && !unset.flag_set, "{name}");
+            assert_eq!(unset.failure, Some("flag_write_failed"));
+            assert!(
+                unset
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("halt failed") && e.contains("read-only database"))
+            );
+            assert_eq!(pause_exit_code(&unset), super::super::EXIT_ERROR);
+        }
+    }
+
+    #[test]
+    fn halt_reply_maps_to_exit_code() {
+        let done = outcome_from_reply(&serde_json::json!({ "killed": ["a"] }), true);
+        assert!(done.halted && done.flag_set);
+        assert_eq!(done.killed, ["a"]);
+        assert_eq!(pause_exit_code(&done), super::super::EXIT_OK);
+
+        let reply = serde_json::json!({ "killed": [], "lanes_unreadable": true });
+        let partial = outcome_from_reply(&reply, true);
+        assert_eq!(partial.failure, Some("roster_unreadable"));
+        assert_eq!(pause_exit_code(&partial), super::super::EXIT_RETRYABLE);
+        // Nothing was to be killed, so an unreadable roster costs nothing.
+        let kept = outcome_from_reply(&reply, false);
+        assert_eq!(pause_exit_code(&kept), super::super::EXIT_OK);
+    }
+
+    #[test]
+    fn pause_json_schema() {
+        let ok = serde_json::to_value(outcome_from_reply(
+            &serde_json::json!({ "killed": ["a"] }),
+            true,
+        ))
+        .unwrap();
+        assert_eq!(
+            ok,
+            serde_json::json!({ "halted": true, "flag_set": true, "killed": ["a"] })
+        );
+        let failed = serde_json::to_value(outcome_from_failure(
+            HaltFailureKind::OutcomeUnknown,
+            &anyhow::anyhow!("timed out"),
+            &Ok(()),
+        ))
+        .unwrap();
+        assert_eq!(
+            failed,
+            serde_json::json!({
+                "halted": false,
+                "flag_set": true,
+                "killed": [],
+                "failure": "outcome_unknown",
+                "error": "timed out",
+            })
+        );
+    }
+
+    #[test]
+    fn pause_and_resume_help_name_the_automations_verbs() {
+        let cmd = <Cli as clap::CommandFactory>::command();
+        let about = |name: &str| {
+            cmd.find_subcommand(name)
+                .unwrap()
+                .get_about()
+                .unwrap()
+                .to_string()
+        };
+        assert!(about("pause").contains("thegn automations pause"));
+        assert!(about("resume").contains("thegn automations resume"));
     }
 
     #[test]

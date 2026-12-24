@@ -4872,6 +4872,18 @@
       "summary": "Delivered slice: legacy undo marks keyed by host-side worktree cache identity, exact full-OID matching, and fail-closed mark reads. Canonical authority generations, exact reflog-event behavior, recoverable mutation provenance, typed migration recovery, and expiry reconciliation remain outstanding."
     },
     {
+      "change": "unify-automations-kill-switch",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4050",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "One automations kill switch behind lead pause and automations pause, with exit codes 0/2/1 and --json; central verification open."
+    },
+    {
       "change": "update-available-notice",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
