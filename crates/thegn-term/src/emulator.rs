@@ -354,13 +354,18 @@ pub trait PaneEmulator: Send {
         include_screen: bool,
         max_bytes: usize,
     ) -> Option<Result<Vec<String>, usize>> {
-        self.scrollback_text(max_lines, include_screen).map(|lines| {
-            let bytes = lines
-                .iter()
-                .fold(0usize, |total, line| total.saturating_add(line.len()))
-                .saturating_add(lines.len().saturating_sub(1));
-            if bytes > max_bytes { Err(bytes) } else { Ok(lines) }
-        })
+        self.scrollback_text(max_lines, include_screen)
+            .map(|lines| {
+                let bytes = lines
+                    .iter()
+                    .fold(0usize, |total, line| total.saturating_add(line.len()))
+                    .saturating_add(lines.len().saturating_sub(1));
+                if bytes > max_bytes {
+                    Err(bytes)
+                } else {
+                    Ok(lines)
+                }
+            })
     }
     /// Logical primary-screen lines for search. Includes soft-wrapped rows even
     /// when the grid has no scrollback; other history consumers retain the
@@ -889,8 +894,62 @@ fn collect_logical_grid_lines(
     last: i32,
     max_lines: usize,
 ) -> Vec<String> {
-    collect_logical_grid_lines_bounded(grid, first, last, max_lines, usize::MAX)
-        .unwrap_or_default()
+    collect_logical_grid_lines_bounded(grid, first, last, max_lines, usize::MAX).unwrap_or_default()
+}
+
+/// The rows of one logical line, newest first, without its trailing spaces.
+#[derive(Default)]
+struct LogicalLine {
+    rows: Vec<String>,
+    bytes: usize,
+}
+
+impl LogicalLine {
+    fn prepend(&mut self, mut row: String) {
+        if self.bytes == 0 {
+            // Only blanks below: this row now ends the line, so the padding
+            // after its text is dropped and never counts against a limit.
+            self.rows.clear();
+            row.truncate(row.trim_end_matches(' ').len());
+        }
+        self.bytes = self.bytes.saturating_add(row.len());
+        self.rows.push(row);
+    }
+}
+
+/// Logical lines collected newest first, bounded by their joined size.
+struct NewestLines {
+    lines: Vec<String>,
+    /// Bytes of `lines` joined with newlines.
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl NewestLines {
+    /// Refuse once `extra` more bytes, plus a separator, cannot fit.
+    fn check(&self, extra: usize) -> Result<usize, usize> {
+        let separator = usize::from(!self.lines.is_empty());
+        let total = self.bytes.saturating_add(separator).saturating_add(extra);
+        // Blank lines below the newest text are dropped, not counted.
+        if extra > 0 && total > self.max_bytes {
+            return Err(self.max_bytes.saturating_add(1));
+        }
+        Ok(total)
+    }
+
+    fn push(&mut self, line: LogicalLine) -> Result<(), usize> {
+        let text: String = line.rows.iter().rev().map(String::as_str).collect();
+        if self.lines.is_empty() && text.trim().is_empty() {
+            return Ok(());
+        }
+        let total = self.check(text.len())?;
+        if total > self.max_bytes {
+            return Err(self.max_bytes.saturating_add(1));
+        }
+        self.bytes = total;
+        self.lines.push(text);
+        Ok(())
+    }
 }
 
 fn collect_logical_grid_lines_bounded(
@@ -907,14 +966,16 @@ fn collect_logical_grid_lines_bounded(
         return Ok(Vec::new());
     }
     let cols = grid.columns();
-    let mut newest = Vec::new();
-    // Keep wrapped rows as fragments until their logical line is complete.
-    // Prepending each older row into one growing String was quadratic for a
-    // long continuously wrapped line.
-    let mut current = Vec::new();
-    let mut current_bytes = 0usize;
-    let mut total_bytes = 0usize;
-    let mut skipping_trailing_blanks = true;
+    let mut lines = NewestLines {
+        lines: Vec::new(),
+        bytes: 0,
+        max_bytes,
+    };
+    // Rows are read bottom to top. A row with WRAPLINE continues into the row
+    // below it, so the logical line being collected is complete only once the
+    // row above is known not to wrap. Its rows stay fragments until then:
+    // prepending each older row to one String was quadratic for a long line.
+    let mut current: Option<LogicalLine> = None;
 
     for line_no in (first..last).rev() {
         let line = Line(line_no);
@@ -929,57 +990,23 @@ fn collect_logical_grid_lines_bounded(
             }
         }
         let wraps = grid[line][Column(cols - 1)].flags.contains(Flags::WRAPLINE);
-        current_bytes = current_bytes.saturating_add(segment.len());
-        current.push(segment);
-        if current_bytes
-            .saturating_add(total_bytes)
-            .saturating_add(if newest.is_empty() { 0 } else { 1 })
-            > max_bytes
-        {
-            return Err(max_bytes.saturating_add(1));
-        }
-        if wraps {
-            continue;
-        }
-        let mut logical = String::with_capacity(current_bytes);
-        for part in current.drain(..).rev() {
-            logical.push_str(&part);
-        }
-        current_bytes = 0;
-        let logical = logical.trim_end_matches(' ').to_owned();
-        if !(skipping_trailing_blanks && logical.trim().is_empty()) {
-            skipping_trailing_blanks = false;
-            total_bytes = total_bytes.saturating_add(logical.len());
-            if !newest.is_empty() {
-                total_bytes = total_bytes.saturating_add(1);
-            }
-            if total_bytes > max_bytes {
-                return Err(max_bytes.saturating_add(1));
-            }
-            newest.push(logical);
-            if newest.len() >= max_lines {
+        if !wraps && let Some(complete) = current.take() {
+            lines.push(complete)?;
+            if lines.lines.len() >= max_lines {
                 break;
             }
         }
+        let collecting = current.get_or_insert_default();
+        collecting.prepend(segment);
+        lines.check(collecting.bytes)?;
     }
 
-    if newest.len() < max_lines && !current.is_empty() {
-        let mut logical = String::with_capacity(current_bytes);
-        for part in current.drain(..).rev() {
-            logical.push_str(&part);
-        }
-        let logical = logical.trim_end_matches(' ').to_owned();
-        if !(skipping_trailing_blanks && logical.trim().is_empty()) {
-            total_bytes = total_bytes.saturating_add(logical.len());
-            if !newest.is_empty() {
-                total_bytes = total_bytes.saturating_add(1);
-            }
-            if total_bytes > max_bytes {
-                return Err(max_bytes.saturating_add(1));
-            }
-            newest.push(logical);
-        }
+    if lines.lines.len() < max_lines
+        && let Some(complete) = current
+    {
+        lines.push(complete)?;
     }
+    let mut newest = lines.lines;
     newest.reverse();
     Ok(newest)
 }
@@ -2109,7 +2136,10 @@ mod tests {
         let mut e = AlacrittyEmulator::new(2, 80, 1_000);
         e.advance("x".repeat(80 * 40).as_bytes());
 
-        assert_eq!(e.scrollback_text_bounded(usize::MAX, true, 128), Some(Err(129)));
+        assert_eq!(
+            e.scrollback_text_bounded(usize::MAX, true, 128),
+            Some(Err(129))
+        );
     }
 
     #[test]
@@ -2247,6 +2277,31 @@ mod tests {
                 .row_text(row)
                 .is_some_and(|line| line.trim_end().contains("line 10"))),
             "line 10 should be visible after the exact jump"
+        );
+    }
+
+    /// Rows are scanned bottom to top, so a wrapped row belongs to the row below
+    /// it: joining it to the one above split every wrapped line and glued its
+    /// tail to the previous line. Padding must not count against the limit.
+    #[test]
+    fn scrollback_text_joins_wrapped_rows_and_bounds_only_the_text() {
+        let mut e = AlacrittyEmulator::new(3, 10, 100);
+        let expected = ["before", "0123456789abcdefghijXYZ", "", "after"];
+        e.advance(expected.join("\r\n").as_bytes());
+
+        let text = e.scrollback_text(usize::MAX, true).expect("history");
+        assert_eq!(text, expected);
+        assert_eq!(e.search_text(usize::MAX).as_ref(), Some(&text));
+        assert_eq!(e.scrollback_text(2, true).unwrap(), expected[2..]);
+
+        let size = expected.join("\n").len();
+        assert_eq!(
+            e.scrollback_text_bounded(usize::MAX, true, size),
+            Some(Ok(text))
+        );
+        assert_eq!(
+            e.scrollback_text_bounded(usize::MAX, true, size - 1),
+            Some(Err(size))
         );
     }
 
