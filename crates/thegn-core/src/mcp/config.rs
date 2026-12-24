@@ -55,7 +55,7 @@ impl McpProxyExposure {
     }
 }
 
-/// `[mcp_proxy]` — the aggregation hub itself (health/breaker tuning).
+/// `[mcp_proxy]` — the aggregation hub itself (breaker tuning).
 /// Additive: the proxy does nothing until at least one `[mcp_servers.<name>]`
 /// opts in via its `proxy.tools` list, so this table is inert by default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -64,11 +64,6 @@ pub struct McpProxyConfig {
     /// Master switch for the hub. On by default, but default-deny filtering
     /// means it still exposes nothing until a server declares `proxy.tools`.
     pub enabled: bool,
-    /// Seconds between upstream health checks (the daemon's reconcile/health
-    /// tick cadence). `0` disables active health-checking (breakers still trip
-    /// on real call failures).
-    #[schemars(range(max = "crate::time_policy::MAX_CADENCE_SECS"))]
-    pub health_interval_secs: u64,
     /// Consecutive failures/timeouts before an upstream's breaker opens.
     pub failure_threshold: u32,
     /// Seconds an open breaker waits before a half-open probe.
@@ -88,7 +83,6 @@ impl Default for McpProxyConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            health_interval_secs: 30,
             failure_threshold: 3,
             cooldown_secs: 30,
             request_timeout_secs: 30,

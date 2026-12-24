@@ -246,12 +246,12 @@ pub fn crash_retention() -> usize {
 /// process (same location and payload, any thread) skips all of that: it is
 /// counted in the existing report, whose path is returned. Never panics; returns
 /// the report path or `None`.
-pub fn report_panic(panic_line: &str) -> Option<PathBuf> {
+pub fn report_panic(panic_line: &str, contained: bool) -> Option<PathBuf> {
     if !crash_enabled() {
         return None;
     }
     let dedup = PANIC_DEDUP.get_or_init(Default::default);
-    report_panic_in(&crash_dir(), panic_line, crash_retention(), dedup)
+    report_panic_in_with_contained(&crash_dir(), panic_line, crash_retention(), dedup, contained)
 }
 
 /// Dedup key for a `thread '<name>' panicked at <loc>:\n<payload>` line:
@@ -275,11 +275,22 @@ fn panic_dedup_key_owned(panic_line: &str) -> String {
 }
 
 /// Dir- and state-explicit core of [`report_panic`].
+#[cfg(test)]
 fn report_panic_in(
     dir: &Path,
     panic_line: &str,
     retain: usize,
     dedup: &Mutex<PanicDedup>,
+) -> Option<PathBuf> {
+    report_panic_in_with_contained(dir, panic_line, retain, dedup, false)
+}
+
+fn report_panic_in_with_contained(
+    dir: &Path,
+    panic_line: &str,
+    retain: usize,
+    dedup: &Mutex<PanicDedup>,
+    contained: bool,
 ) -> Option<PathBuf> {
     // Held for the whole call so concurrent identical panics cannot both write.
     let mut dedup = dedup
@@ -313,6 +324,7 @@ fn report_panic_in(
         panic_line: panic_line.to_string(),
         backtrace: std::backtrace::Backtrace::force_capture().to_string(),
         ring_tail: ring_snapshot(),
+        contained,
     };
     let path = write_crash_report_at(
         dir,
@@ -352,6 +364,8 @@ pub struct CrashReport {
     pub panic_line: String,
     pub backtrace: String,
     pub ring_tail: Vec<String>,
+    /// The panic was caught by `log_trace::contain_panic` and the process carried on.
+    pub contained: bool,
 }
 
 impl CrashReport {
@@ -375,6 +389,9 @@ impl CrashReport {
         writeln!(s, "run:       {}", self.run_id).expect("writing to String cannot fail");
         let thread = crate::log_redact::redact_text_line(&self.thread);
         writeln!(s, "thread:    {thread}").expect("writing to String cannot fail");
+        if self.contained {
+            s.push_str("contained: true\n");
+        }
         s.push('\n');
         let panic_line = crate::log_redact::redact_text(&self.panic_line);
         s.push_str(&panic_line);
@@ -728,7 +745,16 @@ mod tests {
                 "2026-01-01T00:00:00  WARN  thegn::x  something odd".into(),
                 "2026-01-01T00:00:01  ERROR thegn::y  it broke".into(),
             ],
+            contained: false,
         }
+    }
+
+    #[test]
+    fn render_tags_contained_reports() {
+        let mut r = sample_report();
+        assert!(!r.render().contains("contained: true"));
+        r.contained = true;
+        assert!(r.render().contains("contained: true\n"));
     }
 
     #[test]

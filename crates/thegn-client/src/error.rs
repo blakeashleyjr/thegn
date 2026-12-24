@@ -42,6 +42,12 @@ pub enum ClientError {
     InvalidResponse(String),
     /// A caller supplied an invalid per-request option.
     InvalidRequestOption(&'static str),
+    /// A request the routing rules refuse (an unknown filter, an unsafe path
+    /// parameter). Nothing was sent.
+    InvalidRequest(String),
+    /// The daemon did not acknowledge a security field of a session open; the
+    /// session it opened was killed.
+    DaemonSkew(thegn_proto::open_fields::DaemonSkew),
     /// This operation is not available on this platform or stream.
     Unsupported(&'static str),
     /// The stream already ended.
@@ -139,6 +145,8 @@ impl std::fmt::Display for ClientError {
             },
             Self::InvalidResponse(m) => write!(f, "invalid control API response: {m}"),
             Self::InvalidRequestOption(why) => write!(f, "invalid request option: {why}"),
+            Self::InvalidRequest(why) => write!(f, "invalid request: {why}"),
+            Self::DaemonSkew(skew) => write!(f, "{skew}"),
             Self::Unsupported(what) => write!(f, "not supported: {what}"),
             Self::Closed => write!(f, "the control stream has ended"),
             Self::InvalidCredential(why) => write!(f, "refusing to send the credential: {why}"),

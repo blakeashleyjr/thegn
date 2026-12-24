@@ -58,7 +58,8 @@ sections below may be incomplete when the database cannot be read.
 The worktree registry section previews stale rows without changing state. Run
 `thegn doctor --fix` to remove those rows after review; it waits for the shared
 database maintenance lock and reports which unchanged rows it removed. Remote
-rows and rows whose Git check fails are kept.
+rows and rows whose Git check fails are kept. A row is never removed while its
+checkout directory exists.
 
 Doctor output is designed to be pasted into an issue: the
 `host_discovery`/`tailnet` probe prints `***redacted***` where your tailnet
@@ -104,6 +105,7 @@ and the array is empty when the database cannot be read. See
 
 `doctor --json` also carries a `stage_worker` object with the same readiness the
 text report's worker line prints: `state`, `ready`, `proven`, `backend`,
+`reason` (null, or the refusal message when `state` is `sandbox-refused`),
 `provider_home` (null, or `{stage, path}`) and `unsafe_full_access` (an array of
 `{stage, agent}`). `ready` is true only for a ready worker, and `proven` is
 false when containment could not be judged at all (no stages, no worktree, an
@@ -197,7 +199,11 @@ THEGN_LOG=thegn::frame=debug,thegn::hydrate=debug thegn
 For the compositor and pane daemon, requesting tracing logs enables their
 rotating file sink under the state log directory (`thegn.log` and
 `thegn-daemon.log`). A CLI command can also show its filtered tracing output
-on stderr. This tracing stream is separate from raw file-descriptor-2
+on stderr. `thegn serve` also writes its filtered tracing output to stderr
+when stderr is not a terminal, for example under a container log collector such
+as `fly logs`, at WARN unless `[log] level`, `THEGN_LOG_LEVEL` or `THEGN_LOG`
+sets a level; `[log] format = "json"` makes those lines JSON. This tracing
+stream is separate from raw file-descriptor-2
 capture: while the compositor owns the alternate screen, stray writes to
 stderr are redirected to `thegn-stderr.log`, with the configured size cap.
 The bundle treats those as separate log sinks.

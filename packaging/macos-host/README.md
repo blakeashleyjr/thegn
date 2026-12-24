@@ -1,0 +1,136 @@
+# Mac host recipe (launchd)
+
+Run `thegn serve` on a Mac as a per-user launchd agent. The recipe sits on top of the host-neutral
+server: it adds nothing to the serve contract and passes the same options the server image does
+(`serve --no-pair-url --bind HOST:PORT`).
+
+| File                     | What it is                                                                 |
+| ------------------------ | -------------------------------------------------------------------------- |
+| `thegn-serve.plist.tmpl` | LaunchAgent template: `RunAtLoad`, `KeepAlive`, state dir, log paths       |
+| `render.py`              | Renders the plist and a starter `config.toml`, and refuses off-tailnet binds |
+| `install.sh`             | Install, upgrade and uninstall                                             |
+| `smoke.sh`               | Checks the running agent on the Mac                                        |
+
+## What it sets up
+
+- **Agent:** `~/Library/LaunchAgents/com.github.blakeashleyjr.thegn-serve.plist`, loaded into the
+  user's `gui/<uid>` domain. `RunAtLoad` starts it at login. `KeepAlive` restarts it after any exit,
+  with `ThrottleInterval` (10 s) between restarts. `Umask` 077 keeps new files owner-only.
+- **Instance paths:** `~/.thegn-serve/state` (`XDG_STATE_HOME`), `~/.thegn-serve/config`
+  (`THEGN_CONFIG_DIR`), `~/.thegn-serve/home` (`THEGN_DIR`) and `~/.thegn-serve/runtime`
+  (`XDG_RUNTIME_DIR`), all mode 0700. These are kept apart from an interactive thegn on the same
+  account. The short paths also keep Unix socket paths under the macOS length limit. Pairing
+  commands use these same environment values.
+- **Logs:** `~/Library/Logs/thegn-serve/serve.out.log` and `serve.err.log`.
+- **Health bind:** `127.0.0.1:5380` by default. `render.py` accepts only loopback, or a tailnet
+  address (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) when `--allow-tailnet-plaintext` is given. LAN
+  and wildcard binds are refused.
+- **Seal key:** a random 256-bit key in the **login Keychain**, with service `thegn-seal` and the
+  account set to your user name. The starter config selects it with
+  `[secrets].key_source = "keychain:<account>"`.
+
+### Why a LaunchAgent and not a LaunchDaemon
+
+The login Keychain is unlocked only inside the user's login session. A system LaunchDaemon starts
+before anyone logs in, so it cannot read the seal key. The agent therefore runs in `gui/<uid>`.
+
+To come back after a reboot without anyone at the keyboard, the Mac must log that user in on its
+own:
+
+- Turn on **System Settings > Users & Groups > Automatically log in as** for the serving user.
+  macOS disables automatic login while FileVault is on. With FileVault, someone has to unlock the
+  disk at boot, and the agent starts after that login.
+- Optionally run `sudo pmset -a autorestart 1` so the Mac powers back on after a power failure.
+
+### Why the key is read through `/usr/bin/security`
+
+The `keychain:` key source runs `/usr/bin/security find-generic-password -s thegn-seal -a <account>
+-w ~/Library/Keychains/login.keychain-db` once at startup, with a 10 s limit. `install.sh` creates
+the item with `-T /usr/bin/security`, so the item trusts the Apple-signed tool and not a particular
+`thegn` binary. An upgrade that moves the binary (a new Homebrew or Nix store path) still reads the
+key headlessly, without a Keychain prompt. The key reaches `security` on stdin (`security -i`) and
+never appears on a command line.
+
+If the key cannot be read, the store reports the key source as unavailable. The message says
+whether the item is missing or the Keychain is locked or refused access. A key that differs from the
+one the store was sealed with reports denied when a sealed entry is opened.
+
+## Install
+
+```sh
+brew install thegn            # or any thegn on PATH; pass --binary to pick one
+bash packaging/macos-host/install.sh
+bash packaging/macos-host/smoke.sh
+```
+
+`install.sh` creates the directories, stores a new seal key if the login Keychain has none, writes
+`~/.thegn-serve/config/config.toml` if it does not exist, renders and lints the plist, then
+bootstraps, enables and starts the agent. Options:
+
+- `--binary PATH`: the thegn to run. The default is `command -v thegn`. Prefer a stable path such
+  as `/opt/homebrew/bin/thegn` over a versioned Cellar or Nix store path.
+- `--bind HOST:PORT`: a loopback address, or a tailnet address with `--allow-tailnet-plaintext`.
+- `--keychain-account NAME`: the Keychain account. The default is `$USER`.
+
+Pair a client from the Mac with `thegn pair new`, using the same `THEGN_CONFIG_DIR`,
+`XDG_STATE_HOME` and `THEGN_DIR` as the agent.
+
+### Reaching it from the tailnet
+
+The preferred setup keeps the backend on loopback and lets Tailscale terminate TLS:
+`tailscale serve --bg --https=443 http://127.0.0.1:5380`. Then set `[serve] topology = "tunnel"`
+and `advertise_host = "<mac>.<tailnet>.ts.net"` in the agent's config. The alternative binds the
+verified local Tailscale address directly (`--bind 100.x.y.z:5380 --allow-tailnet-plaintext`). The
+renderer checks `ifconfig` for local interface membership. That relies on the
+tailnet's WireGuard encryption, and the recipe passes `--unsafe-allow-plaintext-non-loopback` to
+`thegn serve` for it.
+
+## Upgrade
+
+```sh
+brew upgrade thegn
+bash packaging/macos-host/install.sh --upgrade      # add --binary PATH if it moved
+bash packaging/macos-host/smoke.sh
+```
+
+`--upgrade` keeps the Keychain item, the config and the current bind. It re-renders the plist and
+re-bootstraps the agent: `launchctl bootout` sends SIGTERM and waits up to `ExitTimeOut` (30 s), then
+the new binary starts. If only the binary behind a stable path changed,
+`launchctl kickstart -k gui/$(id -u)/com.github.blakeashleyjr.thegn-serve` restarts it in place.
+When changing the bind, pass `--allow-tailnet-plaintext` again to retain direct tailnet mode.
+Until RT-48 is complete, schedule upgrades and the restart check only when no thegn agents are
+running. The restart check terminates the launchd server briefly.
+
+## Verify
+
+`smoke.sh` checks that:
+
+1. the plist lints and has `RunAtLoad` and `KeepAlive`;
+2. the agent is loaded and not disabled in `gui/<uid>`;
+3. the readiness probe on the bind answers 200;
+4. every TCP listener of the server is on loopback or the tailnet;
+5. `thegn secret seal`, run with the agent's environment, unlocks the sealed store with the key from
+   the login Keychain.
+
+`smoke.sh --restart-check` also sends SIGTERM to the server and waits for launchd to restart it and
+for it to be ready again. Run `smoke.sh` again after a reboot and automatic login to confirm the
+agent came back on its own.
+
+The probe path defaults to `/ready`, which the host-neutral server core serves. Against a thegn
+without it the smoke fails with a hint. `THEGN_SMOKE_READY_PATH=/health` checks liveness only.
+
+## Uninstall
+
+```sh
+bash packaging/macos-host/install.sh --uninstall
+```
+
+This boots out the agent and removes the plist. State, logs and the Keychain item stay, and the
+script prints the `security delete-generic-password` command that removes the key. Deleting the key
+makes any sealed entries unreadable.
+
+## Moving an existing store to the Keychain key
+
+The Keychain key is new, so entries sealed under an `env:` or `file:` key do not open with it. Start
+with an unsealed store: remove the old key source, re-store the secrets with `thegn secret set`, then
+switch to `keychain:` and run `thegn secret seal`.

@@ -40,7 +40,14 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 fn try_build(pc: &EnvProviderConfig, rt: &tokio::runtime::Runtime) -> Result<Runner, RunnerError> {
-    build_from("ci", pc, "demo", Path::new("."), rt.handle().clone())
+    build_from(
+        "ci",
+        pc,
+        &JobsConfig::default(),
+        "demo",
+        Path::new("."),
+        rt.handle().clone(),
+    )
 }
 
 #[test]
@@ -193,6 +200,43 @@ fn a_bound_vercel_env_builds_a_runner_with_the_project_alias() {
 }
 
 #[test]
+fn a_built_runner_carries_the_configured_attempt_budgets() {
+    let _state = crate::testenv::IsolatedState::with_env(&[(TOKEN_VAR, "org/123/tid/value")]);
+    let rt = runtime();
+    let mut cfg = Config::default();
+    cfg.jobs.attempt_deadline_secs = 1200;
+    cfg.jobs.transfer_budget_secs = 300;
+    for (name, mut provider) in [
+        ("sp", sprites("ci-sprite", TOKEN_VAR)),
+        ("vx", vercel("team_abc", "prj_abc", TOKEN_VAR)),
+    ] {
+        for (own, want) in [(0, 1200), (600, 600)] {
+            provider.job_attempt_deadline_secs = own;
+            cfg.env.insert(
+                name.into(),
+                EnvConfig {
+                    provider: provider.clone(),
+                    ..Default::default()
+                },
+            );
+            let runner = build(&cfg, name, "demo", Path::new("."), rt.handle().clone())
+                .ok()
+                .unwrap();
+            let budgets = match &runner {
+                Runner::Sprites(r) => (r.options().deadline, r.options().transfer_budget),
+                Runner::Vercel(r) => (r.options().deadline, r.options().transfer_budget),
+                Runner::Ssh(_) => panic!("{name} is a provider env"),
+            };
+            assert_eq!(
+                budgets,
+                (Duration::from_secs(want), Duration::from_secs(300)),
+                "{name} with override {own}"
+            );
+        }
+    }
+}
+
+#[test]
 fn an_ssh_placement_is_selected_by_the_factory_and_needs_no_provider_token() {
     let rt = runtime();
     let mut cfg = Config::default();
@@ -328,7 +372,7 @@ fn an_unresolvable_env_is_skipped_without_failing_the_pass() {
         ("broken".to_owned(), sprites("", MISSING_VAR)),
         ("gone".to_owned(), vercel("", "", MISSING_VAR)),
     ];
-    reconcile_all(&targets, rt.handle());
+    reconcile_all(&targets, &JobsConfig::default(), rt.handle());
 }
 
 #[test]
