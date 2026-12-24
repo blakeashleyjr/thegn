@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use thegn_core::automation_schedule::{Schedule, next_due, schedule_event};
@@ -35,11 +35,42 @@ static REARM_HANDOFF: Mutex<()> = Mutex::new(());
 /// no scheduled rule the task exits after one rule load.
 pub(crate) fn spawn(cfg: &Config) {
     *CONFIG.lock().expect("schedule config lock") = Some(Arc::new(cfg.clone()));
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        HANDLE.get_or_init(|| handle);
+    }
     start();
 }
 
+/// The runtime `spawn` ran on. The config reload hook runs on a plain std
+/// thread where `Handle::try_current()` fails (THE-4109).
+static HANDLE: OnceLock<tokio::runtime::Handle> = OnceLock::new();
+
+fn runtime_handle() -> Option<tokio::runtime::Handle> {
+    tokio::runtime::Handle::try_current()
+        .ok()
+        .or_else(|| HANDLE.get().cloned())
+}
+
+/// Point the producer at a reloaded configuration and re-read its rules
+/// (THE-4109). A no-op when `spawn` was never called (not the daemon).
+pub(crate) fn reconfigure(cfg: Arc<Config>) {
+    if replace_config(&CONFIG, cfg) {
+        rearm();
+    }
+}
+
+/// Replace `slot`'s value only when one is set; `true` when replaced.
+fn replace_config(slot: &Mutex<Option<Arc<Config>>>, cfg: Arc<Config>) -> bool {
+    let mut guard = slot.lock().expect("schedule config lock");
+    if guard.is_none() {
+        return false;
+    }
+    *guard = Some(cfg);
+    true
+}
+
 fn start() {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+    let Some(handle) = runtime_handle() else {
         return;
     };
     let _handoff = REARM_HANDOFF.lock().expect("schedule handoff lock");
@@ -62,7 +93,7 @@ pub(crate) fn rearm() {
     if RUNNING.load(Ordering::SeqCst) {
         REARM.notify_one();
     } else if CONFIG.lock().expect("schedule config lock").is_some() {
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let Some(handle) = runtime_handle() else {
             return;
         };
         start_locked(&handle);
@@ -108,7 +139,13 @@ fn load_rules(cfg: &Config) -> Vec<(String, Schedule)> {
 }
 
 async fn reload() -> Vec<(String, Schedule)> {
-    let Some(cfg) = CONFIG.lock().expect("schedule config lock").clone() else {
+    reload_from(&CONFIG).await
+}
+
+/// `reload` over an explicit config slot, so a test drives the same read the
+/// running task does without touching the global `CONFIG`.
+async fn reload_from(slot: &Mutex<Option<Arc<Config>>>) -> Vec<(String, Schedule)> {
+    let Some(cfg) = slot.lock().expect("schedule config lock").clone() else {
         return Vec::new();
     };
     tokio::task::spawn_blocking(move || load_rules(&cfg))
@@ -346,6 +383,50 @@ mod tests {
         assert!(!exit_or_resume(&running, &armed, &Notify::new()).await);
         assert!(!running.load(Ordering::SeqCst));
         assert!(!armed.load(Ordering::SeqCst));
+    }
+
+    /// THE-4109: a reload only swaps a producer that was spawned.
+    #[test]
+    fn replace_config_only_replaces_a_set_slot() {
+        let slot = Mutex::new(None);
+        let a = Arc::new(Config::default());
+        assert!(!replace_config(&slot, a.clone()));
+        assert!(slot.lock().unwrap().is_none());
+        *slot.lock().unwrap() = Some(a);
+        let mut changed = Config::default();
+        changed.automations.enabled = true;
+        let b = Arc::new(changed);
+        assert!(replace_config(&slot, b.clone()));
+        assert!(Arc::ptr_eq(slot.lock().unwrap().as_ref().unwrap(), &b));
+    }
+
+    /// THE-4109: a `schedule_due` rule added by a reload gets a due time.
+    /// Fails without the fix: the slot would keep the rule-less boot config.
+    #[tokio::test]
+    async fn a_reloaded_schedule_rule_gets_a_due_time() {
+        use thegn_core::config_automations::{AutomationActionConfig, AutomationRuleConfig};
+        let _state = crate::testenv::IsolatedState::new();
+        let slot = Mutex::new(Some(Arc::new(Config::default())));
+        assert!(reload_from(&slot).await.is_empty());
+        let mut cfg = Config::default();
+        cfg.automations.enabled = true;
+        cfg.automations.rules.push(AutomationRuleConfig {
+            name: "tick".into(),
+            when: "schedule_due".into(),
+            every: Some("60s".into()),
+            then: AutomationActionConfig {
+                cap: "notify.push".into(),
+                body: Some("tick".into()),
+                ..AutomationActionConfig::default()
+            },
+            ..AutomationRuleConfig::default()
+        });
+        assert!(replace_config(&slot, Arc::new(cfg)));
+        let rules = reload_from(&slot).await;
+        assert_eq!(rules.len(), 1);
+        let now = 1_700_000_000_i64;
+        let next = compute_next(&rules, now, now);
+        assert_eq!(next.get(&rules[0].0), Some(&(now + 60)));
     }
 
     #[test]

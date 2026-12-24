@@ -211,6 +211,8 @@ stays `review`; inspect `thegn automations list` for the cap note.
   claim refuses a duplicate stage dispatch.
 - `lead.wake`: wake the Lead with a bounded, delimited block describing the
   event. The prompt template may not reference `{message}`.
+  With no Lead tab open it runs one headless turn; a wake that arrives while
+  another is running, in any thegn process, fails as already running.
 - `autopilot.run`: run `[autopilot]` for the matched issue (`issue_matched`
   only). Config rules only (a Lead-authored rule naming it is refused), capped
   at `review`. Enabling `[autopilot]` for a repo synthesizes an
@@ -279,12 +281,22 @@ max_spawns_per_day = 12   # automation spawns in a rolling 24 h window
 ```
 
 - An active lane is a tracker issue with a dispatch row that an automation
-  rule started and that is either active or still has a running session (a
-  row marked done while its worker runs still holds its slot), plus each
+  rule started, whose status is queued, spawning or running and whose worker
+  has not recorded an exit (parked `waiting_human` and `pr_open` rows and
+  finished rows never hold a slot), plus each
   `pipeline.start` or `autopilot.run` run still in flight (a run left
   unfinished by a crash stops holding its lane after six hours, though it
   still counts as a spawn for the 24 h window). Manual dispatches never
-  count; autopilot runs and the Lead's manual spawns do.
+  count; autopilot runs and the Lead's manual spawns do. The shared occupancy
+  rule counts queued, spawning or running dispatches whose worker has neither
+  an exit code nor an exit timestamp. `thegn lead status` (`all lanes`) and the
+  Lead footer (`all N` after the meter, where it fits) show each occupied
+  dispatch row with a nonempty session ID from every launcher, including
+  multiple sessions on one issue. Rows without a session are omitted. In-flight
+  reservations and nonterminal autopilot runs affect the budget meter before
+  they have an occupied dispatch, so the exact all-launcher count can be lower
+  than the meter and is not derived from it. The Lead status roster uses the
+  same occupancy rule and omits parked or exited rows.
 - A spawn is a `pipeline.start`, `sessions.open`, `lead.wake` or `autopilot.run` run that
   succeeded, failed, timed out or is still in flight (a failed or timed-out
   run may still have started something; a `pipeline.start` at `propose` is
@@ -333,9 +345,11 @@ every spawn it asks for while paused is refused.
 restarted. The Lead can pause, but it cannot halt sessions or resume: both
 are operator-only (admin scope, never over MCP).
 
-`thegn lead status [--json]` prints the flag, budget usage, pending approvals
-and live automation lanes. It reads the database directly, so it still answers
-with the daemon down (pending approvals then show as unavailable).
+`thegn lead status [--json]` prints Lead status, the flag, budget usage,
+pending approvals and live automation lanes. Lead status comes from the daemon
+view topic; unfinished headless turns are shown as working for the configured
+automation action timeout plus 60 seconds. The other automation sections
+continue to answer with the daemon down.
 The `thegn lead` operator commands are available on the dev channel; stable
 installs refuse them with guidance to use a dev build.
 

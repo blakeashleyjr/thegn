@@ -132,6 +132,11 @@ pub struct PipelineStage {
     /// trigger list, including explicit opt-in to `timeout`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failover_triggers: Option<Vec<crate::config::AgentFailoverTrigger>>,
+    /// Marks this stage as an entry point: work may start here without any
+    /// `next` edge reaching it (for example a chain the supervisor advances by
+    /// routing). The first named stage is always an entry; `entry = true` adds
+    /// more, so the unreachable-stage warning stays quiet for them.
+    pub entry: bool,
 }
 
 /// A precondition a stage transition must satisfy before the supervisor may
@@ -243,6 +248,7 @@ impl Default for PipelineStage {
             validate: Vec::new(),
             requires: Vec::new(),
             failover_triggers: None,
+            entry: false,
         }
     }
 }
@@ -325,7 +331,8 @@ pub struct Pipeline {
     /// stage worker that died of a transport failure (THE-86). Structure, not
     /// judgment like the rest of the section: the daemon writes only
     /// `waiting_human` + a `note` (it can park a row, never finish one), and
-    /// the retry budget/backoff/lists are data an operator tunes.
+    /// the retry budget/backoff/lists are data an operator tunes. Inert until
+    /// LD-38 (typed exit categories) lands: nothing relaunches today.
     pub transport_retry: TransportRetry,
     /// `[pipeline.supervisor]` — the mechanical half of the chart, run
     /// durably. Off by default; see [`Supervisor`].
@@ -464,14 +471,18 @@ impl Supervisor {
 /// and never writes `done`/`failed`; a usage **limit** parks immediately at
 /// any attempt — spending money is never the daemon's call.
 ///
+/// Inert until LD-38 (typed exit categories) lands: nothing relaunches today.
+///
 /// Nested table ⇒ depth 2 ⇒ deliberately out of env-overlay scope, and the
 /// hm module does not render `[pipeline]`, so there is no nix mirror to keep
 /// in step.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct TransportRetry {
-    /// Master switch. `false` restores today's behavior: a dead headless
-    /// worker stays whatever the supervisor wrote, and nothing auto-relaunches.
+    /// Master switch, default `false`. Inert even when `true`: no trusted
+    /// typed exit category exists yet (LD-38), so every nonzero exit is parked
+    /// for a human and nothing auto-relaunches. See
+    /// `transport_retry_inert_warning`.
     pub enabled: bool,
     /// Bounded relaunches per roster row. A transport failure beyond this
     /// parks the row with an `exhausted` note instead of retrying again.
@@ -492,7 +503,7 @@ pub struct TransportRetry {
 impl Default for TransportRetry {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             max_attempts: 3,
             backoff_ms: 2_000,
             transport_signatures: crate::pipeline_exit::DEFAULT_TRANSPORT_SIGNATURES
@@ -529,22 +540,6 @@ impl PipelineStage {
             .or(pipeline.exec_env.as_deref())
             .map(|name| name.to_string())
     }
-}
-
-/// Resolve the stage's launch values with the same precedence and diagnostics
-/// used by legacy pipeline launches.
-pub(crate) fn effective_stage_launch(
-    config: &Config,
-    stage: &PipelineStage,
-) -> Result<crate::agent_task::EffectiveAgent, String> {
-    let effective = crate::agent_task::effective_agent_with(
-        config,
-        &stage.agent,
-        stage.stage_name(),
-        &[],
-        false,
-    )?;
-    effective.permission_args().map(|_| effective)
 }
 
 impl Pipeline {
@@ -970,6 +965,20 @@ pub fn validate_stage_contracts(_cfg: &Config) -> Vec<String> {
     Vec::new()
 }
 
+/// Why an enabled `[pipeline.transport_retry]` does nothing today. The daemon
+/// has no trusted typed exit category (LD-38), so it parks every nonzero exit
+/// as an unknown worker exit instead of relaunching.
+const TRANSPORT_RETRY_INERT: &str = "pipeline.transport_retry.enabled = true has no effect: \
+     transport retry is inert until typed worker exit categories land (LD-38), so every \
+     nonzero worker exit is parked for a human and never relaunched";
+
+/// The warning for an enabled-but-inert `[pipeline.transport_retry]`; `None`
+/// when it is disabled (the default). Shared by `config validate` and
+/// `doctor lead`.
+pub fn transport_retry_inert_warning(t: &TransportRetry) -> Option<String> {
+    t.enabled.then(|| TRANSPORT_RETRY_INERT.to_string())
+}
+
 /// `[pipeline.transport_retry]` validation: a signature must name something
 /// (it is matched against the worker's final screen — an empty one would match
 /// every dead worker, including clean-looking crashes the supervisor should
@@ -1036,8 +1045,9 @@ fn cycle_errors(stages: &[PipelineStage]) -> Vec<String> {
     out
 }
 
-/// Soft, best-effort warnings surfaced at config load (never block anything): a
-/// stage no `next` edge reaches and which is not the entry stage. It is
+/// Soft, best-effort warnings surfaced by `config validate` (never block
+/// anything): a stage no `next` edge reaches and which is not an entry stage
+/// (the first stage, or one marked `entry = true`). It is
 /// reachable only if the Lead dispatches it by hand — usually a renamed `next`
 /// that was not updated.
 pub fn pipeline_warnings(cfg: &Config) -> Vec<String> {
@@ -1046,7 +1056,7 @@ pub fn pipeline_warnings(cfg: &Config) -> Vec<String> {
     let mut out = Vec::new();
     for (i, s) in stages.iter().enumerate() {
         let Some(n) = s.stage_name() else { continue };
-        if Some(i) == entry {
+        if Some(i) == entry || s.entry {
             continue;
         }
         let reached = stages
@@ -1056,7 +1066,8 @@ pub fn pipeline_warnings(cfg: &Config) -> Vec<String> {
         if !reached {
             out.push(format!(
                 "pipeline stage {n:?} is not the first stage and no stage's `next` reaches it \
-                 — it will only run if the supervisor dispatches it explicitly"
+                 — it will only run if the supervisor dispatches it explicitly \
+                 (set `entry = true` on it if that is intended)"
             ));
         }
     }
@@ -1306,9 +1317,9 @@ exec_env = "vercel"
     // --- [pipeline.transport_retry] (THE-86) ----------------------------------
 
     #[test]
-    fn transport_retry_defaults_are_enabled_bounded_and_load_the_core_signature_lists() {
+    fn transport_retry_defaults_are_disabled_bounded_and_load_the_core_signature_lists() {
         let t = TransportRetry::default();
-        assert!(t.enabled);
+        assert!(!t.enabled, "retry is inert until LD-38, so it defaults off");
         assert_eq!(t.max_attempts, 3);
         assert_eq!(t.backoff_ms, 2_000);
         assert_eq!(
@@ -1329,6 +1340,15 @@ exec_env = "vercel"
         let cfg: Config = toml::from_str("[pipeline]\n").unwrap();
         assert_eq!(cfg.pipeline.transport_retry, TransportRetry::default());
         assert!(validate_pipeline(&cfg).is_empty());
+    }
+
+    #[test]
+    fn enabled_transport_retry_reports_the_inert_warning() {
+        let mut t = TransportRetry::default();
+        assert_eq!(transport_retry_inert_warning(&t), None);
+        t.enabled = true;
+        let w = transport_retry_inert_warning(&t).expect("enabled retry is inert");
+        assert!(w.contains("inert") && w.contains("LD-38"), "{w}");
     }
 
     #[test]
@@ -1676,6 +1696,16 @@ permissions = ["Read", "Edit", "Bash(git:*)"]
         // (already a hard error) must not also mint an unreachable warning.
         let cfg = cfg_with(vec![stage("", None), stage("only", None)]);
         assert!(pipeline_warnings(&cfg).is_empty());
+    }
+
+    #[test]
+    fn an_entry_stage_is_a_root_and_does_not_warn() {
+        let mut maint = stage("maintenance-run", None);
+        maint.entry = true;
+        let cfg = cfg_with(vec![stage("first", None), maint, stage("orphan", None)]);
+        let warns = pipeline_warnings(&cfg);
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert!(warns[0].contains("orphan"), "{warns:?}");
     }
 
     #[test]

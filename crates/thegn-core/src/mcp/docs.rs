@@ -7,11 +7,13 @@
 //! speaks the JSON-RPC envelope in [`super::protocol`], and the host drives it
 //! over stdio (`thegn mcp serve`).
 //!
-//! Purity: everything the router needs is injected by the host — the built
-//! [`HelpRegistry`], the already-serialized-and-redacted config `Value`, the
-//! config JSON schema, extra long-form docs, a fuzzy `ranker`, and an `explain`
+//! Purity: the router does no I/O. The host injects the built
+//! [`HelpRegistry`], the serialized config `Value` (masked here, on
+//! construction), extra long-form docs, a fuzzy `ranker`, and an `explain`
 //! closure (so config-file I/O stays in the host, not core). That keeps the
-//! router unit-testable against fixtures.
+//! router unit-testable against fixtures. The config JSON schema is not
+//! injected: it is [`crate::config_schema::published`], the document
+//! `thegn config schema` prints.
 
 use crate::help::registry::HelpRegistry;
 use crate::help::search::{self, Ranker};
@@ -36,13 +38,11 @@ pub struct DocResource {
 pub type ExplainFn<'a> = dyn Fn(&str) -> String + 'a;
 
 /// Read-only docs/help/config MCP router. Borrows the registry + ranker for the
-/// life of one `thegn mcp serve` process; owns the config/schema/doc payloads.
+/// life of one `thegn mcp serve` process; owns the config/doc payloads.
 pub struct DocsRouter<'a> {
     reg: &'a HelpRegistry,
-    /// Resolved config as JSON, **already redacted** by the host.
+    /// Resolved config as JSON, redacted by [`DocsRouter::new`].
     config: Value,
-    /// The config's JSON schema (schemars) — valid keys, defaults, enums.
-    schema: Value,
     /// Extra long-form docs exposed as `thegn://doc/<id>` resources.
     docs: Vec<DocResource>,
     ranker: &'a Ranker,
@@ -55,18 +55,19 @@ pub struct DocsRouter<'a> {
 }
 
 impl<'a> DocsRouter<'a> {
+    /// `config` may carry secrets: it is masked before the router stores it.
+    /// `explain` must return text that is already masked.
     pub fn new(
         reg: &'a HelpRegistry,
-        config: Value,
-        schema: Value,
+        mut config: Value,
         docs: Vec<DocResource>,
         ranker: &'a Ranker,
         explain: impl Fn(&str) -> String + 'a,
     ) -> Self {
+        redact(&mut config);
         Self {
             reg,
             config,
-            schema,
             docs,
             ranker,
             explain: Box::new(explain),
@@ -324,7 +325,10 @@ impl<'a> DocsRouter<'a> {
         } else if uri == "thegn://config/current" {
             content("application/json", pretty(&self.config))
         } else if uri == "thegn://config/schema" {
-            content("application/json", pretty(&self.schema))
+            content(
+                "application/json",
+                pretty(&crate::config_schema::published()),
+            )
         } else if let Some(id) = uri.strip_prefix("thegn://doc/") {
             match self.docs.iter().find(|d| d.id == id) {
                 Some(d) => content("text/markdown", d.body.clone()),
@@ -363,8 +367,8 @@ fn dotted_get<'v>(root: &'v Value, key: &str) -> Option<&'v Value> {
 ///
 /// This is a thin re-export of the canonical [`crate::redact::redact_json`]
 /// seam — the sensitive-key list and predicate live there so every leak
-/// surface (docs, crash reporter, doctor) shares one answer. Kept here as
-/// `docs::redact` for the host callers that already name it.
+/// surface (docs, crash reporter, doctor) shares one answer.
+/// [`DocsRouter::new`] applies it to every config it is given.
 pub fn redact(v: &mut Value) {
     crate::redact::redact_json(v)
 }
@@ -398,7 +402,6 @@ mod tests {
         DocsRouter::new(
             reg,
             config,
-            json!({ "title": "Config" }),
             vec![DocResource {
                 id: "cli".to_string(),
                 title: "CLI".to_string(),
@@ -516,6 +519,52 @@ mod tests {
         assert_eq!(one.trim(), "\"podman\"");
         let miss = call(&r, "get_config", json!({ "key": "sandbox.nope" }));
         assert_eq!(miss["error"]["code"], -32602);
+    }
+
+    /// The router masks the config it is given: no read path can answer with a
+    /// value the caller forgot to redact.
+    #[test]
+    fn config_read_paths_never_serve_a_secret() {
+        const SENTINEL: &str = "mcp-secret-sentinel-4f2";
+        let reg = registry();
+        let r = router(
+            &reg,
+            json!({ "issues": { "linear": { "api_key": SENTINEL, "team": "ENG" } } }),
+        );
+        let whole = call(&r, "get_config", json!({}));
+        let table = call(&r, "get_config", json!({ "key": "issues.linear" }));
+        let leaf = call(&r, "get_config", json!({ "key": "issues.linear.api_key" }));
+        let miss = call(&r, "get_config", json!({ "key": "issues.linear.api_key.x" }));
+        let resource = r.handle(
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "resources/read",
+            "params": { "uri": "thegn://config/current" } }),
+        );
+        for response in [&whole, &table, &leaf, &miss, &resource] {
+            assert!(!response.to_string().contains(SENTINEL), "{response}");
+        }
+        assert!(table.to_string().contains("ENG"), "{table}");
+        assert!(
+            leaf.to_string().contains(crate::redact::PLACEHOLDER),
+            "{leaf}"
+        );
+        assert_eq!(miss["error"]["code"], -32602, "{miss}");
+    }
+
+    #[test]
+    fn schema_resource_is_the_published_schema() {
+        let reg = registry();
+        let r = router(&reg, json!({}));
+        let response = r.handle(
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "resources/read",
+            "params": { "uri": "thegn://config/schema" } }),
+        );
+        let text = response["result"]["contents"][0]["text"].as_str().unwrap();
+        let served: Value = serde_json::from_str(text).unwrap();
+        // Not `assert_eq!`: a failure would print both half-megabyte documents.
+        assert!(
+            served == crate::config_schema::published(),
+            "thegn://config/schema differs from `thegn config schema`"
+        );
     }
 
     #[test]

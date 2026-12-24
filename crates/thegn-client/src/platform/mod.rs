@@ -31,14 +31,15 @@ pub use crate::backoff::{AttemptCounter, HEALTHY_AFTER};
 #[cfg(unix)]
 mod unix_peer;
 
-/// A manual clock for this crate's own unit tests. [`monotonic_ms`] reads the
-/// wall clock at millisecond granularity, so a test that scripts the transport's
-/// `sleep` races the real clock: if a millisecond boundary passes between a
+/// A manual clock for this crate's own unit tests. `monotonic_ms` reads the
+/// real clock at millisecond granularity, so a test that scripts the transport's
+/// `sleep` races it: if a millisecond boundary passes between a
 /// failure and the next poll, the reconnect delay has "already elapsed" and the
-/// scripted sleep is never taken. A test that needs exactness calls [`freeze`]:
+/// scripted sleep is never taken. A test that needs exactness calls `freeze`:
 /// on that thread time then stands still until the scripted `sleep` calls
-/// [`advance`]. Without a freeze nothing changes, and none of this exists in a
-/// non-test build, so the production clock is untouched.
+/// `advance`. `suspend` models a lid close: [`input_clock_ms`] jumps while
+/// `monotonic_ms` does not. Without a freeze nothing changes, and none of this
+/// exists in a non-test build, so the production clock is untouched.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod test_clock {
     use std::cell::Cell;
@@ -46,6 +47,7 @@ pub(crate) mod test_clock {
 
     thread_local! {
         static MANUAL: Cell<Option<u64>> = const { Cell::new(None) };
+        static SUSPENDED: Cell<u64> = const { Cell::new(0) };
     }
 
     /// Restores the real clock for this thread when dropped.
@@ -54,12 +56,14 @@ pub(crate) mod test_clock {
     impl Drop for Frozen {
         fn drop(&mut self) {
             MANUAL.with(|c| c.set(None));
+            SUSPENDED.with(|c| c.set(0));
         }
     }
 
-    /// Stop this thread's [`monotonic_ms`](super::monotonic_ms) at zero.
+    /// Stop this thread's `monotonic_ms` at zero.
     pub(crate) fn freeze() -> Frozen {
         MANUAL.with(|c| c.set(Some(0)));
+        SUSPENDED.with(|c| c.set(0));
         Frozen(())
     }
 
@@ -73,6 +77,21 @@ pub(crate) mod test_clock {
         });
     }
 
+    /// Move only the suspend-inclusive clock; a no-op on the real one.
+    pub(crate) fn suspend(by: Duration) {
+        MANUAL.with(|manual| {
+            if manual.get().is_some() {
+                let ms = u64::try_from(by.as_millis()).unwrap_or(u64::MAX);
+                SUSPENDED.with(|c| c.set(c.get().saturating_add(ms)));
+            }
+        });
+    }
+
+    /// Milliseconds of simulated suspended time.
+    pub(super) fn suspended() -> u64 {
+        SUSPENDED.with(Cell::get)
+    }
+
     /// The frozen time, when this thread froze it.
     pub(super) fn now() -> Option<u64> {
         MANUAL.with(Cell::get)
@@ -84,7 +103,7 @@ mod native;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
     NativeTransport, PLAINTEXT_REFUSED, client_id_prefix, default_transport,
-    default_transport_with, jitter_unit, monotonic_ms,
+    default_transport_with, input_clock_ms, jitter_unit, monotonic_ms,
 };
 
 // The control API over a persistent Iroh connection (`--features iroh`).
@@ -98,5 +117,5 @@ mod web;
 #[cfg(target_arch = "wasm32")]
 pub use web::{
     WebTransport, client_id_prefix, default_transport, default_transport_with, jitter_unit,
-    monotonic_ms, pair,
+    input_clock_ms, monotonic_ms, pair,
 };

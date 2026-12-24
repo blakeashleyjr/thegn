@@ -80,7 +80,7 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
                 );
                 let surfaces: Vec<_> = Surface::ALL
                     .iter()
-                    .filter(|s| cap.surfaces.contains(**s))
+                    .filter(|s| cap.surfaces().contains(**s))
                     .map(|s| s.as_str())
                     .collect();
                 assert_eq!(
@@ -122,18 +122,17 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
                 "API coverage JSON must include a non-empty revision"
             );
             assert!(
-                value["schema_version"].is_number(),
-                "API coverage JSON schema_version must be numeric"
+                value["schema_version"].as_u64() == Some(2),
+                "API coverage JSON schema_version must be 2 once the gRPC row is retired"
             );
             let rows = value["surfaces"].as_array().unwrap();
             assert_eq!(
                 rows.len(),
-                5,
-                "API coverage JSON must report all five surfaces"
+                4,
+                "API coverage JSON must report all four surfaces"
             );
             for (row, surface) in rows.iter().zip([
                 Surface::Http,
-                Surface::Grpc,
                 Surface::Cli,
                 Surface::Mcp,
                 Surface::Plugin,
@@ -147,7 +146,7 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
                     row["declared"].as_u64().unwrap(),
                     CATALOG
                         .iter()
-                        .filter(|c| c.surfaces.contains(surface))
+                        .filter(|c| c.surfaces().contains(surface))
                         .count() as u64,
                     "API coverage declared count must match the catalog for its surface"
                 );
@@ -177,7 +176,7 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
                 text.lines().any(|line| line.contains("implemented")),
                 "API coverage text must include implemented counts"
             );
-            for name in ["http", "grpc", "cli", "mcp", "plugin"] {
+            for name in ["http", "cli", "mcp", "plugin"] {
                 assert!(
                     text.lines()
                         .any(|line| line.split_whitespace().next() == Some(name)),
@@ -390,6 +389,111 @@ fn issue_handoff_readonly_mount_and_storage_failure_keep_distinct_diagnostics() 
         "startup warning exposed private storage details: {}",
         storage.stderr
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wt_rm_without_tty_or_yes_names_the_yes_flag() {
+    let mut fixture = Fixture::new();
+    let repo = fixture.path("cwd");
+    let mut command = thegn_core::util::git_cmd(&repo);
+    command.args([
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "init",
+        "-q",
+    ]);
+    let init = fixture.run_command(command).status;
+    assert!(init.success(), "git init failed: {init}");
+    let mut command = thegn_core::util::git_cmd(&repo);
+    command.args([
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "init",
+    ]);
+    let commit = fixture.run_command(command).status;
+    assert!(commit.success(), "git commit failed: {commit}");
+
+    let feat_path = fixture.path("feat");
+    let feat_path_str = feat_path.to_string_lossy();
+    let mut command = thegn_core::util::git_cmd(&repo);
+    command.args([
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "feat",
+        feat_path_str.as_ref(),
+    ]);
+    let add = fixture.run_command(command).status;
+    assert!(add.success(), "git worktree add failed: {add}");
+
+    let mut command = fixture.command(
+        &fixture.binary(),
+        &["wt", "rm", feat_path_str.as_ref()],
+        None,
+        false,
+    );
+    command.env("PATH", std::env::var_os("PATH").expect("test PATH is set"));
+    let output = fixture.run_command(command);
+    assert!(!output.status.success(), "wt rm unexpectedly succeeded");
+    assert!(
+        output.stderr.contains("pass --yes to confirm"),
+        "expected confirmation refusal: {}",
+        output.stderr
+    );
+    assert!(
+        !output.stderr.contains("could not complete"),
+        "public refusal was hidden: {}",
+        output.stderr
+    );
+    assert!(feat_path.is_dir(), "refused worktree was removed");
+    fixture.close();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wt_new_in_empty_repo_reports_no_commits() {
+    let mut fixture = Fixture::new();
+    let repo = fixture.path("cwd");
+    let mut command = thegn_core::util::git_cmd(&repo);
+    command.args(["init", "-q"]);
+    let init = fixture.run_command(command).status;
+    assert!(init.success(), "git init failed: {init}");
+
+    let mut command = fixture.command(&fixture.binary(), &["wt", "new", "feat"], None, false);
+    command.env("PATH", std::env::var_os("PATH").expect("test PATH is set"));
+    let output = fixture.run_command(command);
+    assert!(!output.status.success(), "wt new unexpectedly succeeded");
+    assert!(
+        output.stderr.contains("has no commits yet"),
+        "expected unborn repository refusal: {}",
+        output.stderr
+    );
+    assert!(
+        !output.stderr.contains("could not complete"),
+        "public refusal was hidden: {}",
+        output.stderr
+    );
+    fixture.close();
 }
 
 #[test]
@@ -903,6 +1007,7 @@ fn doctor_json_schema() {
             "core_deps",
             "detected",
             "devcontainer",
+            "dumbpipe",
             "env",
             "execution_placement",
             "harnesses",
@@ -1041,6 +1146,7 @@ fn doctor_json_schema() {
         "ssh_persistence must be an array"
     );
     assert!(report["update"].is_null() || report["update"].is_object());
+    assert!(report["dumbpipe"].is_null() || report["dumbpipe"].is_string());
     assert!(report["codex_cloud_exec"]["supported"].is_boolean());
     assert!(
         report["codex_cloud_exec"]["reason"].is_null()
@@ -1223,6 +1329,39 @@ fn theme_set_writes_the_selected_config_file() {
         default_config.display()
     );
     fixture.close();
+}
+
+#[test]
+fn json_verb_stderr_is_empty_for_a_config_with_soft_warnings() {
+    let mut fixture = Fixture::new();
+    let config = fixture.path("soft-warnings.toml");
+    // An orphaned second stage is a soft warning (THE-4045).
+    fs::write(
+        &config,
+        r#"
+[[agents]]
+name = "worker"
+command = "worker --run"
+
+[[pipeline.stages]]
+name = "first"
+agent = "worker"
+prompt = "do {stage}"
+
+[[pipeline.stages]]
+name = "orphan"
+agent = "worker"
+prompt = "do {stage}"
+"#,
+    )
+    .unwrap();
+    let output = fixture.run(&["api", "list", "--json"], Some(&config), false);
+    success(&output);
+    assert!(
+        output.stderr.is_empty(),
+        "soft config warnings must not reach stderr: {}",
+        output.stderr
+    );
 }
 
 #[cfg(unix)]

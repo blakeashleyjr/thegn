@@ -9,6 +9,20 @@ tab switch within the single session, never a session teleport.
 
 ## Requirements
 
+### Requirement: Cold sidebar Git glyphs fill in after the first frame
+
+The sidebar body SHALL publish immediately with cached Git glyph facts. A row
+whose dirty/ahead/behind facts have not been read SHALL set `git_pending` and
+use zero counts as unknown; the daemon SHALL fill in those facts in bounded
+parallel background reads and clear `git_pending` in a later frame.
+
+#### Scenario: Cold Git facts do not delay the first sidebar frame
+
+- **WHEN** the daemon builds the sidebar while some worktree Git facts are
+  uncached
+- **THEN** the first body arrives with `git_pending` set on those rows before
+  their Git reads finish, and later bodies clear it as facts are cached
+
 ### Requirement: Worktree name emphasis explains unread agent state
 
 Worktree-name bolding SHALL default to unread agent turns that have finished

@@ -259,8 +259,8 @@ commits or synced files from a provider sandbox fails, or it has uncommitted
 changes, the command keeps both the sandbox and its worktree row. Add
 `--discard-sandbox` to allow that loss;
 without `--yes`, the confirmation names the sandbox and the work that may be
-lost. Deprecated `--force` acts as `--yes --discard-sandbox` and prints a
-warning. The combined flags retain the legacy hook-veto override and offline
+lost. Deprecated `--force` acts as `--yes --discard-sandbox --discard-changes`
+and prints a warning. The combined flags retain the legacy hook-veto override and offline
 remote branch resolution. If the provider confirms that the sandbox is already
 gone, `--yes` can remove the row and reports that there was nothing to lose.
 
@@ -269,6 +269,10 @@ later hydration does not immediately rediscover it. Use `thegn wt reopen
 <path>` to clear that record and re-register the worktree; reopening does not
 start a pane. If close bookkeeping fails, the worktree remains registered and
 the status line reports the number of failures and the first reason.
+
+A worktree that another thegn instance on this machine created is never removed
+or rediscovered here; `thegn wt claim <path>` takes it over. See
+[[two-instances]].
 
 From the sidebar delete menu, the worktree row and its pipeline rows disappear
 at once, and focus moves on. If removal fails, the row returns in place and
@@ -315,9 +319,10 @@ for every knob.
 `thegn wt prune --merged` inventories lane worktrees against the target and
 classifies each branch as `ancestor`, `patch-equivalent`, `empty`, `unique`, or
 `unknown`. It removes ancestor worktrees by default and leaves their branches.
-Prune reads the selected repository's worktree and merged-branch inventories
-once, reports progress while it inspects and applies a large plan, and keeps
-per-worktree safety checks immediately before removal.
+Prune reads the selected repository's worktrees, merged branches and target
+history once, inspects worktrees in parallel, reports progress while it inspects
+and applies a large plan, and keeps per-worktree safety checks immediately
+before removal.
 Add `--cherry` to also allow
 patch-equivalent branches (all branch-only commits have equivalent patches in
 the target) and empty branches (the branch tip equals the target). Cherry
@@ -331,11 +336,18 @@ files beneath its root `.thegn/` directory. Tracked changes remain dirty. Prune 
 checkout identity, dirt, holds, locks and base tips under teardown admission,
 then asks Git to remove the worktree without force. `--apply` performs removals; without it
 the command is a dry run. `--target <branch>` overrides the target (default:
-the repo's merge target). `--json` emits one JSON object with each worktree's
-class. A bare `wt prune` is refused.
+the repo's merge target). `--json` writes one JSON line per worktree, with its
+class, as soon as that worktree is decided, in no particular order. A summary
+line comes last. If the run is interrupted, the lines already written are still
+usable and the summary is missing. A bare `wt prune` is refused.
+
+A worktree owned by another thegn instance is skipped and reported as
+`owned by <instance>`, and its branch is kept (see [[two-instances]]).
 
 A worktree is kept when it is the primary checkout, holds the target branch,
 is bound to a provider sandbox, is locked in Git, or has a detached HEAD.
+Worktrees held by an agent session or active dispatch are reported as
+`in-flight` and are not removed.
 Merge eligibility depends on the selected pruning mode: default mode accepts
 branches whose tips are ancestors of the target; `--cherry` also accepts
 patch-equivalent and empty branches; `--contained` also accepts branches whose

@@ -290,7 +290,10 @@ pub enum Action {
     Rollback,
     ScrollUp,
     ScrollDown,
+    /// Copy the whole pane, using the configured screen or scrollback scope.
     CopyPane,
+    /// Copy the saved or live selection from the focused pane.
+    CopySelection,
     /// Open an incremental fuzzy-search overlay over the focused pane's history.
     SearchPane,
     /// Open the search overlay scoped to the active worktree (Tab → cycle wider).
@@ -801,6 +804,7 @@ impl Action {
             Action::ScrollUp => "scroll-up",
             Action::ScrollDown => "scroll-down",
             Action::CopyPane => "copy-pane",
+            Action::CopySelection => "copy-selection",
             Action::SearchPane => "search-pane",
             Action::SearchGlobal => "search-global",
             Action::SearchReplace => "search-replace-open",
@@ -980,6 +984,7 @@ impl Action {
             "scroll-up" => Action::ScrollUp,
             "scroll-down" => Action::ScrollDown,
             "copy-pane" => Action::CopyPane,
+            "copy-selection" => Action::CopySelection,
             "search-pane" | "search" => Action::SearchPane,
             "search-global" => Action::SearchGlobal,
             "search-replace-open" | "search-replace" | "replace" => Action::SearchReplace,
@@ -1694,7 +1699,8 @@ pub fn default_keymap() -> KeyMap {
     map.insert_all("Alt Shift S", Action::ShareWorktreePort)
         .unwrap();
     map.insert_all("Ctrl Alt c", Action::CopyPane).unwrap();
-    map.insert_all("Ctrl Shift c", Action::CopyPane).unwrap();
+    map.insert_all("Ctrl Shift c", Action::CopySelection).unwrap();
+    map.insert_all("Ctrl Alt Shift c", Action::CopySelection).unwrap();
     map.insert_all("Ctrl Alt n", Action::SwitchMode(Mode::Normal))
         .unwrap();
     map.insert_all("Ctrl Alt v", Action::SwitchMode(Mode::VimNormal))
