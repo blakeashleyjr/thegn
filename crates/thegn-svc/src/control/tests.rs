@@ -1634,6 +1634,36 @@ pub(super) fn rig(local_admin: bool) -> Rig {
     rig_with(FakeApi::default(), local_admin)
 }
 
+#[tokio::test]
+async fn malformed_body_is_rejected_after_auth() {
+    let r = rig(false);
+    let unauthenticated = Request::builder()
+        .method("POST")
+        .uri("/v1/automations/runs")
+        .header("content-type", "application/json")
+        .body(Body::from("[]"))
+        .unwrap();
+    let response = router(r.state.clone())
+        .oneshot(unauthenticated)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let read = token(&r, "read");
+    let malformed = Request::builder()
+        .method("POST")
+        .uri("/v1/automations/runs")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {read}"))
+        .body(Body::from(r#"{"limit":"x"}"#))
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(malformed).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["code"], "bad_request");
+}
+
 fn state_with(
     api: Arc<FakeApi>,
     store: Arc<Mutex<dyn thegn_core::store::ControlStore + Send>>,
@@ -6959,6 +6989,104 @@ async fn relayed_peer_identity_is_the_client_endpoint_id() {
 
 #[cfg(feature = "iroh")]
 #[tokio::test]
+async fn direct_peer_relay_only_invitation_redeems_and_me_uses_saved_policy() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        use super::client::ControlPath;
+        use super::direct_peer::{ProfileRelay, me, redeem};
+        use super::iroh::{RelayPolicy, control_address, relay_mode, relay_tls, serve};
+        use iroh::endpoint::presets::Minimal;
+        use thegn_core::control_invite::Invitation;
+        use thegn_core::store::ControlStore;
+
+        let (_map, relay_url, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
+        let policy = RelayPolicy::Custom(vec![relay_url.clone()]);
+        let r = rig(true);
+        let code = auth::mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            None,
+            1_000,
+        );
+        r.db.lock().unwrap().put_pairing(&code.row).unwrap();
+        // No IP transports: the relay is the only route, so the reported path
+        // is deterministic.
+        let endpoint = relay_tls(
+            iroh::Endpoint::builder(Minimal)
+                .alpns(vec![super::iroh::CONTROL_ALPN.to_vec()])
+                .secret_key(iroh::SecretKey::from_bytes(&[6; 32]))
+                .relay_mode(relay_mode(&policy).unwrap())
+                .clear_ip_transports(),
+            &policy,
+        )
+        .clear_address_lookup()
+        .bind()
+        .await
+        .unwrap();
+        let address = control_address(&endpoint, &policy).await.unwrap();
+        let server = tokio::spawn(serve(endpoint, r.state));
+
+        // A relay-only invitation: no direct address, as `pair direct new
+        // --relay-url` writes it, then parsed as `redeem` reads it.
+        let invite = Invitation::new(
+            address.id.to_string(),
+            Vec::new(),
+            vec![relay_url.to_string()],
+            code.token.clone(),
+            "relay peer".into(),
+        )
+        .unwrap();
+        let invite = Invitation::parse(invite.encode().unwrap().as_bytes()).unwrap();
+        let redeemed = redeem(&invite).await.unwrap();
+        assert_eq!(redeemed.scopes, "read");
+        assert_eq!(redeemed.endpoint.ip_addrs().count(), 0);
+        assert_eq!(
+            redeemed.relay,
+            ProfileRelay::Custom {
+                urls: vec![relay_url.to_string()]
+            }
+        );
+
+        // `me` reloads the saved policy from its serialized form.
+        let saved: ProfileRelay =
+            serde_json::from_slice(&serde_json::to_vec(&redeemed.relay).unwrap()).unwrap();
+        let reply = me(&redeemed.endpoint, &saved, redeemed.token.clone())
+            .await
+            .unwrap();
+        assert_eq!(reply.me["scopes"].as_str(), Some("read"));
+        assert!(matches!(
+            &reply.path,
+            Some(ControlPath::Relay(url)) if url == &relay_url.to_string()
+        ));
+
+        // A saved profile that drops its relay policy cannot dial the relay.
+        let error = me(&redeemed.endpoint, &ProfileRelay::Disabled, redeemed.token)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("refuses relay addresses"));
+
+        // Credentialed relay URLs are refused before anything is dialled.
+        let credentialed = ProfileRelay::Custom {
+            urls: vec![format!(
+                "https://user:secret@{}/",
+                relay_url.host_str().unwrap()
+            )],
+        };
+        let error = me(&redeemed.endpoint, &credentialed, String::new())
+            .await
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("index 0"), "{message}");
+        assert!(!message.contains("secret"), "{message}");
+        server.abort();
+    })
+    .await
+    .expect("relay-only redeem and me should complete within 30 seconds");
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
 async fn relay_policy_disabled_matches_bind_direct() {
     use super::iroh::{RelayPolicy, bind_control, bind_direct, control_address, direct_address};
 
@@ -10323,7 +10451,7 @@ async fn b155_spine_verbs_scope_and_lead_rows() {
         assert_eq!(required_scope(entry.verb), scope, "{capability}");
         assert!(
             !entry
-                .surfaces
+                .surfaces()
                 .contains(thegn_core::capability::Surface::Mcp),
             "{capability} must never be an MCP tool"
         );
@@ -13798,6 +13926,16 @@ async fn hello_is_the_stream_greeting_as_one_unary_call() {
             .any(|feature| feature == "idempotency.v1")
     );
     assert_eq!(unary.scopes, [thegn_core::control::Scope::Read]);
+    // The caps are advertised on the wire, and are the ones enforced.
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["limits"]["paste_bytes"], super::MAX_PASTE_BYTES);
+    assert_eq!(json["limits"]["feed_streams_per_pairing"], 4);
+    assert_eq!(json["limits"]["attach_streams_per_pairing"], 16);
+    assert_eq!(json["limits"]["request_body_bytes"], 2 * 1024 * 1024);
+    assert_eq!(json["limits"]["ws_tickets_per_pairing"], 16);
+    assert_eq!(json["limits"]["idempotency_ttl_secs"], 24 * 60 * 60);
+    assert_eq!(json["limits"]["input_idempotency_ttl_secs"], 600);
+    assert_eq!(*unary.limits, super::http::shipped_limits());
 
     // Identical to what the event stream greets with.
     let (base, server) = base_server(&r).await;
