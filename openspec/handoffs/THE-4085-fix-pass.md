@@ -23,6 +23,6 @@
 ## Source and remaining bookkeeping
 
 - Changed sources: `crates/thegn-svc/src/vercel/mod.rs`, `crates/thegn-svc/src/vercel/provider_tests.rs`, and `openspec/changes/vercel-egress-deny-default/specs/sandbox/spec.md`.
-- `python3 scripts/delivery_state.py context THE-4085` identified `/home/blake/.local/state/thegn/worktrees/54a0b116084d3c4a4d58cae1c6fe8c2b23663a7e510f81c4c24134474872d026/pipeline/THE-4085/`; creating it failed because `/home/blake/.local/state/thegn/worktrees` is read-only. This checked-in file is the writable fallback.
+- `python3 scripts/delivery_state.py context THE-4085` identified `~/.local/state/thegn/worktrees/54a0b116084d3c4a4d58cae1c6fe8c2b23663a7e510f81c4c24134474872d026/pipeline/THE-4085/`; creating it failed because `~/.local/state/thegn/worktrees` is read-only. This checked-in file is the writable fallback.
 - The AgentMemory citation is outstanding because no AgentMemory writer is available in this session. Add the citation for the final commit and source paths when that service is reachable.
 - Final fix-up commit is pending the primary; this lane must not commit.

@@ -6,4 +6,4 @@ The lane base already contains source commit `65846f8461` (`crates/thegn-proc/sr
 
 The requested hash-verified native B192 checkout-hook fixture result remains pending. The native checks listed in `openspec/changes/fix-macos-process-group-drain/tasks.md` remain unchecked. Static ratchets passed in this lane; no build or test commands were run.
 
-The prescribed per-worktree state handoff directory was `/home/blake/.local/state/thegn/worktrees/5872439f07ecba67310d9c702cabcce5e64becfc74b281576c075f822a330ceb/pipeline/THE-2490/`. Creating it failed because the state filesystem is read-only; this checked-in handoff is the fallback.
+The prescribed per-worktree state handoff directory was `~/.local/state/thegn/worktrees/5872439f07ecba67310d9c702cabcce5e64becfc74b281576c075f822a330ceb/pipeline/THE-2490/`. Creating it failed because the state filesystem is read-only; this checked-in handoff is the fallback.

@@ -19,5 +19,5 @@
 
 - Base commit: `87994c0a62` (`chore: THE-3859 lane`), which contains the unrelated managed skill changes identified by review.
 - Changed sources: `crates/thegn-proc/src/lib.rs`, `crates/thegn-proc/src/unix.rs`, `crates/thegn-svc/src/host/mod.rs`, and `openspec/specs/process-supervision/spec.md`.
-- The canonical handoff location printed by `python3 scripts/delivery_state.py context THE-3859` is `/home/blake/.local/state/thegn/worktrees/97eb7111b2b81b698f912e743263c452e50cec7e03236d12902d1724e175d083/pipeline/THE-3859/`, but its parent is read-only. This checked-in handoff is the writable fallback.
+- The canonical handoff location printed by `python3 scripts/delivery_state.py context THE-3859` is `~/.local/state/thegn/worktrees/97eb7111b2b81b698f912e743263c452e50cec7e03236d12902d1724e175d083/pipeline/THE-3859/`, but its parent is read-only. This checked-in handoff is the writable fallback.
 - Final fix-pass commit is pending the primary; add its hash and AgentMemory citation after commit. No AgentMemory writer is available in this session.

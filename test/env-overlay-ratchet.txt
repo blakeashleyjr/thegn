@@ -191,7 +191,6 @@ clipboard.keep_hours
 clipboard.max_image_bytes
 clipboard.persist_registers
 clipboard.remote_dir
-clipboard.word_separators
 confirm_delete
 daemon.enabled
 daemon.headless_producers

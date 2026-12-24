@@ -44,3 +44,8 @@
 db_task.rs
 frame_writer.rs
 loading/ticker.rs
+
+# TEST-ONLY threads: env_status isolates a thread-local git counter, logs needs a
+# larger stack. Neither outlives its test; production spawns none here.
+cmd/env_status.rs
+cmd/logs.rs

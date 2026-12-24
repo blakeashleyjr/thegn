@@ -4,85 +4,34 @@
 # The pipeline and shares topics are event-driven (no timer): their daemon-side writers poke them,
 # and every file below that writes the same rows from another process is picked up by `view_db_watch`
 # (a settled state-directory event + a moved `PRAGMA data_version`).
-src/agent_run.rs|tracked direct DB writer
-src/attention_status.rs|tracked direct DB writer
-src/automation_pipeline.rs|tracked direct DB writer in this file's own #[cfg(test)] fixtures only (the scan does not separate inline tests; no production write)
-src/automation_runtime.rs|tracked direct DB writer
 src/autopilot_driver.rs|tracked direct DB writer
-src/bridge_sup.rs|tracked direct DB writer
 src/ci_refresh.rs|tracked direct DB writer
-src/close_teardown.rs|tracked direct DB writer in this file's own #[cfg(test)] fixtures only (the scan does not separate inline tests; no production write)
 src/cmd/agent_spawn.rs|tracked direct DB writer
 src/cmd/dispatch.rs|tracked direct DB writer (pipeline/shares topics: seen via view_db_watch)
-src/cmd/dispatch_gate.rs|tracked direct DB writer (pipeline/shares topics: seen via view_db_watch)
-src/cmd/doctor.rs|tracked direct DB writer (main code present at the rebase onto alpha.180)
-src/cmd/doctor_lead.rs|tracked direct DB writer (main code present at the rebase onto alpha.180)
-src/cmd/env.rs|tracked direct DB writer
-src/cmd/env_pool.rs|tracked direct DB writer in this file's own #[cfg(test)] fixtures only (the scan does not separate inline tests; no production write)
 src/cmd/env_reap.rs|tracked direct DB writer in this file's own #[cfg(test)] fixtures only (the scan does not separate inline tests; no production write)
 src/cmd/forward.rs|tracked direct DB writer (pipeline/shares topics: seen via view_db_watch)
 src/cmd/info.rs|tracked direct DB writer in this file's own #[cfg(test)] fixtures only (the scan does not separate inline tests; no production write)
-src/cmd/issue.rs|tracked direct DB writer
-src/cmd/land.rs|tracked direct DB writer
-src/cmd/lead.rs|tracked direct DB writer in this file's own #[cfg(test)] fixtures only (the scan does not separate inline tests; no production write)
-src/cmd/list.rs|tracked direct DB writer (main code present at the rebase onto alpha.180)
-src/cmd/mcp.rs|tracked direct DB writer (main code present at the rebase onto alpha.180)
-src/cmd/merge.rs|tracked direct DB writer
-src/cmd/pr.rs|tracked direct DB writer
 src/cmd/project.rs|tracked direct DB writer
-src/cmd/repos.rs|tracked direct DB writer
-src/cmd/sandbox_profile.rs|tracked direct DB writer
 src/cmd/session.rs|tracked direct DB writer (pipeline/shares topics: seen via view_db_watch)
 src/cmd/session_track.rs|tracked direct DB writer (pipeline/shares topics: seen via view_db_watch)
 src/cmd/share.rs|tracked direct DB writer (pipeline/shares topics: seen via view_db_watch)
-src/cmd/supervise.rs|tracked direct DB writer (pipeline/shares topics: seen via view_db_watch)
 src/cmd/wt.rs|tracked direct DB writer
-src/cmd/wt_prune.rs|tracked direct DB writer (main code present at the rebase onto alpha.180)
-src/cmd/zone.rs|tracked direct DB writer
-src/drawer_state.rs|tracked direct DB writer (main code present at the rebase onto alpha.180)
-src/gitmut.rs|tracked direct DB writer
-src/handlers/attention.rs|tracked direct DB writer (main code present at the rebase onto alpha.180)
 src/handlers/host.rs|tracked direct DB writer (pipeline/shares topics: seen via view_db_watch)
-src/handlers/materialize.rs|tracked direct DB writer (main code present at the rebase onto alpha.180)
-src/handlers/merge_queue.rs|tracked direct DB writer
-src/handlers/provision.rs|tracked direct DB writer
-src/handlers/repo_trust.rs|tracked direct DB writer (main code present at the rebase onto alpha.180)
 src/handlers/sidebar_folder.rs|tracked direct DB writer
 src/handlers/sidebar_reorder.rs|tracked direct DB writer
 src/handlers/tracker.rs|tracked direct DB writer
 src/handlers/workspace_remove.rs|tracked direct DB writer
-src/handlers/worktree_delete.rs|tracked direct DB writer
-src/handlers/worktree_launch.rs|tracked direct DB writer
 src/handlers/worktree_rename.rs|tracked direct DB writer
-src/host_flow.rs|tracked direct DB writer
 src/hydrate.rs|tracked direct DB writer
-src/hydrate_terminal.rs|tracked direct DB writer (main code present at the rebase onto alpha.180)
-src/integrate.rs|tracked direct DB writer (main code present at the rebase onto alpha.180)
-src/integrate_persistence.rs|tracked direct DB writer
 src/lifecycle.rs|tracked direct DB writer
-src/measure/disk.rs|tracked direct DB writer (main code present at the rebase onto alpha.180)
-src/measure/loc.rs|tracked direct DB writer (main code present at the rebase onto alpha.180)
-src/measure/mod.rs|tracked direct DB writer
-src/merge_driver.rs|tracked direct DB writer
 src/merge_lifecycle.rs|tracked direct DB writer
-src/merge_ops.rs|tracked direct DB writer
-src/merge_sweep.rs|tracked direct DB writer
-src/palette.rs|tracked direct DB writer
 src/perf_workloads_pty.rs|tracked direct DB writer (main code present at the rebase onto alpha.180)
-src/pipeline_board/action.rs|tracked direct DB writer (pipeline/shares topics: seen via view_db_watch)
-src/placement_flow.rs|tracked direct DB writer
 src/platform/perf_workloads_hydration.rs|tracked direct DB writer
-src/provider_git.rs|tracked direct DB writer in this file's own #[cfg(test)] fixtures only (the scan does not separate inline tests; no production write)
-src/provision_gate.rs|tracked direct DB writer
 src/pty_drain.rs|tracked direct DB writer (pipeline/shares topics: seen via view_db_watch)
-src/review_task_handoff.rs|tracked direct DB writer
 src/run.rs|tracked direct DB writer
-src/run_pending_db.rs|tracked direct DB writer
 src/session.rs|tracked direct DB writer
 src/share.rs|tracked direct DB writer (pipeline/shares topics: seen via view_db_watch)
 src/wizard.rs|tracked direct DB writer
 src/workspace_create.rs|tracked direct DB writer
-src/workspace_picker.rs|tracked direct DB writer
 src/worktree_discovery.rs|tracked direct DB writer
-src/worktree_lifecycle.rs|tracked direct DB writer
 src/zone_ui.rs|tracked direct DB writer

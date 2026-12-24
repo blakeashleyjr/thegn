@@ -2,7 +2,7 @@
 
 Status: **partial; portable V8 path unsupported in this worktree**
 
-Issue: [THE-2334](https://linear.app/blakeashley/issue/THE-2334)
+Issue: THE-2334
 
 Evidence date: 2026-12-12
 

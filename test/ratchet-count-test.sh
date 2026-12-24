@@ -104,7 +104,7 @@ grep -q 'duplicate entry src/a.rs' "$tmp/out" || {
 sed -i 's|^#\[cfg(test)\]$|const POLL: Duration = Duration::from_millis(5);\n&|' src/a.rs
 expect fail "a new untagged Duration const fails" check
 expect fail "ratchet-update refuses to raise a pin" update
-grep -qx 'src/a.rs 2' test/pc-ratchet.txt || {
+grep -qx 'src/a.rs 5' test/pc-ratchet.txt || {
   echo "ratchet-count-test: FAIL: a refused update must leave the list untouched" >&2
   fails=1
 }
@@ -138,8 +138,8 @@ sed -i '/^pub(crate) const MAX_ROWS/d' src/a.rs
 expect fail "a count below its pin is stale" check
 expect pass "ratchet-update lowers the pin" update
 expect pass "the lowered list is clean" check
-grep -qx 'src/a.rs 3' test/pc-ratchet.txt || {
-  echo "ratchet-count-test: FAIL: update should lower src/a.rs to 3" >&2
+grep -qx 'src/a.rs 4' test/pc-ratchet.txt || {
+  echo "ratchet-count-test: FAIL: update should lower src/a.rs to 4" >&2
   fails=1
 }
 

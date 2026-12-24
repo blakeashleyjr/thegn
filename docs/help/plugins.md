@@ -188,8 +188,8 @@ dropped.
 It requires `surface:rowfield`; its `caps.field` name uses
 `[a-z0-9_-]{1,32}`, and each `update` replaces the field's row values.
 
-The generated [plugin support and disposition matrix](../extending/plugin.md#current-host-support-api-06)
-lists the support state for every extension point and host verb. `DataSource`
+The generated plugin support and disposition matrix
+(`docs/extending/plugin.md`, "Current host support", in the repo) lists the support state for every extension point and host verb. `DataSource`
 has a separate, calendar-account-specific command adapter; it is not a general
 UI contribution. Native theme files and configured drawer tools are not runtime
 plugin surfaces.

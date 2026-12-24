@@ -241,7 +241,7 @@ thegn-host cmd::pair::tests::pair_list_device_cell_dashes_when_absent -->
 A revoked token is refused with 401 on its next call. Revoking closes ordinary
 established event and attach streams with a policy close frame within five
 seconds and rejects attach input as soon as revocation is observed; see
-[THE-3124](https://linear.app/blakeashley/issue/THE-3124/revoking-a-pairing-does-not-close-its-live-event-or-attach-streams).
+THE-3124.
 Under the default phone policy a device token cannot open those streams today,
 so the closure behavior is tested with an ordinary token.
 

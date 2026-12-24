@@ -244,7 +244,7 @@ workspace = true` is already enforced for every member; hook landed in A1 with
       contract aligned with the Nix package assertion, and keep the documented
       macOS staging command executable. Add packaging regression checks for
       both contracts.
-- [ ] 2.15 Qualify packaged desktop launch on `ws-mac-1` and its Linux guest
+- [ ] 2.15 Qualify packaged desktop launch on `build-host-1` and its Linux guest
       from an unrelated working directory, checking bundled fonts/resources
       and connection to the matching daemon. Check Windows artifacts built
       from real target executables and record native launch/named-pipe fixture
@@ -461,7 +461,7 @@ workspace = true` is already enforced for every member; hook landed in A1 with
       every action id has a route or a ratchet line. M5 and M6 —
       the smoke tests in 7.3 and 8.4.
 - [ ] 9.3 THE-2496 native GUI qualification — the native-host operator builds
-      and launches the GUI on Apple silicon at `ws-mac-1` against an isolated
+      and launches the GUI on Apple silicon at `build-host-1` against an isolated
       native daemon. In the issue handoff, record the exact build revision,
       host and isolated-daemon setup, screenshots, and individual pass/fail
       results for pane opening, focus, keyboard and paste, resize, split

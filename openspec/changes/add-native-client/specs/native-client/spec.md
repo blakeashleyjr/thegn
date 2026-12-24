@@ -422,7 +422,7 @@ lines as text.
 
 ### Qualification status: THE-2496
 
-The native GUI's Apple-silicon qualification on `ws-mac-1` is unverified. The
+The native GUI's Apple-silicon qualification on `build-host-1` is unverified. The
 native-host operator must complete task 9.3 in `tasks.md` and record the build
 revision, isolated-daemon setup, screenshots, individual results, failures and
 unresolved cases in the issue handoff before this qualification is considered

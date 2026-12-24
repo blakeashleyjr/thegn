@@ -66,7 +66,6 @@ crates/thegn-host/src/hydrate_refresh_ticker.rs
 crates/thegn-host/src/lead/launch.rs
 crates/thegn-host/src/lead/mcp.rs
 crates/thegn-host/src/lead/setup.rs
-crates/thegn-host/src/lead/status.rs
 crates/thegn-host/src/main.rs
 crates/thegn-host/src/panes.rs
 crates/thegn-host/src/plugin_stats.rs

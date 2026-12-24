@@ -2,7 +2,7 @@
 
 Prior lane commit: `7c1af14a7e` (`chore(control): lane report for the persistent Iroh session`). This fix pass remains uncommitted by lane instruction.
 
-The requested per-worktree state path `/home/blake/.local/state/thegn/worktrees/8c88596338b4b466e86c29ab4a585f7f57cee63528248ec22443f967a8f6f6fb/pipeline/THE-3720/` could not be created because `/home/blake/.local/state/thegn/worktrees` is read-only. This checked-in handoff is the fallback.
+The requested per-worktree state path `~/.local/state/thegn/worktrees/8c88596338b4b466e86c29ab4a585f7f57cee63528248ec22443f967a8f6f6fb/pipeline/THE-3720/` could not be created because `~/.local/state/thegn/worktrees` is read-only. This checked-in handoff is the fallback.
 
 ## Decisions and changes
 

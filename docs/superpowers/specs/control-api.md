@@ -687,8 +687,7 @@ section assumes a browser or a GUI. Capability `views.subscribe` (WS
 
 The server's first frame is `Hello`; its `features` list contains `views.v1`,
 `sidebar.v1`, `review.v1`, `notifications.v1`, `calendar.v1`, `pipeline.v1`,
-`shares.v1`, `containers.v1` and `observer-readonly` (the same strings are advertised on the attach and event
-`shares.v1`, `plugins.v1` and `observer-readonly` (the same strings are advertised on the attach and event
+`shares.v1`, `containers.v1`, `plugins.v1` and `observer-readonly` (the same strings are advertised on the attach and event
 streams, so a client can check before opening `/v1/views`; attach-only
 `input-ack.v1` is negotiated separately through `caps`; `observer-readonly`
 means an observer attach's input and resizes are refused with a JSON text frame
@@ -699,7 +698,11 @@ only when the client included that name in its `caps` query parameter.
 the blob the client reviewed and preserves staged content),
 `ci-control.v1` gates CI rerun/cancel controls, `search.v1` gates workspace
 search and guarded replacement, and `launch.v1` gates the configured launch
-catalog and launch-open routes. The client then sends JSON **text** messages
+catalog and launch-open routes. `session-program-tui` means a session can be
+opened with `program = "tui"`, `session-parent` means session records carry
+their `parent_session`, and `error-pending-approval` means a token still
+awaiting operator approval gets the typed `pending_approval` error code. The
+client then sends JSON **text** messages
 and receives one binary `EventFrame` per message:
 
 ```json

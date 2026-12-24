@@ -354,6 +354,7 @@ stays on the HTTP API and `thegn api call`.
 | `pr_status`                 | read  | Cached PR status for a worktree                                                                                 |
 | `leases_list`               | read  | Relay lease state per session                                                                                   |
 | `me`                        | read  | The caller's pairing id, label and scopes                                                                       |
+| `hello`                     | read  | The service's greeting as one call: server label, protocol version, features and the caller's scopes            |
 | `ci_runs`                   | read  | Cached CI run and job metadata for a worktree                                                                   |
 | `ci_logs`                   | read  | Bounded, redacted cached CI job logs                                                                            |
 | `calendar_events`           | read  | Merged calendar events over a date window                                                                       |

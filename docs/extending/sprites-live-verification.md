@@ -7,7 +7,7 @@ use a personal or production account by accident.
 
 ## Check existing evidence first
 
-Before starting a paid run, search `docs/audits/provider-live-*` and the issue
+Before starting a paid run, search the private audit records and the issue
 handoff for receipts covering the exact commit and cases. A receipt should name
 the account alias, date, tested commit, environment alias, case IDs, observed
 result, and teardown result. It must not contain tokens, credential references,
