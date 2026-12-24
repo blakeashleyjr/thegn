@@ -3288,8 +3288,8 @@ async fn send_origin_request(
 /// Who one raw request is addressed to: the `Host` it names and the bearer
 /// token it carries.
 pub(super) struct RequestPeer<'a> {
-    host: &'a str,
-    token: Option<&'a str>,
+    pub(super) host: &'a str,
+    pub(super) token: Option<&'a str>,
 }
 
 /// Open one stream on the client's shared Iroh connection and bridge it to
@@ -3307,15 +3307,18 @@ async fn iroh_control_stream(
     let (client_io, bridge_io) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
         let (mut client_read, mut client_write) = tokio::io::split(bridge_io);
-        let upstream = tokio::io::copy(&mut client_read, &mut send);
-        let downstream = tokio::io::copy(&mut recv, &mut client_write);
-        tokio::pin!(upstream, downstream);
-        let mut wake_check = tokio::time::interval(std::time::Duration::from_secs(1));
-        loop {
-            tokio::select! {
-                _ = wake_check.tick() => session.check_wake().await,
-                _ = &mut upstream => break,
-                _ = &mut downstream => break,
+        // Scoped so the copies release their borrow of `send` before `finish`.
+        {
+            let upstream = tokio::io::copy(&mut client_read, &mut send);
+            let downstream = tokio::io::copy(&mut recv, &mut client_write);
+            tokio::pin!(upstream, downstream);
+            let mut wake_check = tokio::time::interval(std::time::Duration::from_secs(1));
+            loop {
+                tokio::select! {
+                    _ = wake_check.tick() => session.check_wake().await,
+                    _ = &mut upstream => break,
+                    _ = &mut downstream => break,
+                }
             }
         }
         // End only this stream: the connection stays open for the next one.

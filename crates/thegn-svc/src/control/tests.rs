@@ -7057,7 +7057,10 @@ async fn relayed_peer_identity_is_the_client_endpoint_id() {
                     tokio::io::join(recv, send),
                     "POST",
                     "/v1/pair",
-                    None,
+                    super::client::RequestPeer {
+                        host: "thegn-iroh",
+                        token: None,
+                    },
                     Some(serde_json::json!({ "code": code, "label": "phone" })),
                     std::time::Duration::from_secs(5),
                     64 * 1024,
