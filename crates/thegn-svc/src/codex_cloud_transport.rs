@@ -226,14 +226,14 @@ impl JsonlSink {
         }
     }
     fn feed(&mut self, bytes: &[u8]) {
-        if self.state.write_error.is_none() {
-            if let Err(error) = self.destination.write_all(bytes) {
-                tracing::warn!(
-                    %error,
-                    "Codex Cloud output write failed; draining remaining stdout"
-                );
-                self.state.write_error = Some(error);
-            }
+        if self.state.write_error.is_none()
+            && let Err(error) = self.destination.write_all(bytes)
+        {
+            tracing::warn!(
+                %error,
+                "Codex Cloud output write failed; draining remaining stdout"
+            );
+            self.state.write_error = Some(error);
         }
         for byte in bytes {
             if *byte == b'\n' {
@@ -258,10 +258,10 @@ impl JsonlSink {
             parse_record(&self.record, &mut self.state);
         }
         for result in [self.destination.flush(), self.destination.sync_all()] {
-            if let Err(error) = result {
-                if self.state.write_error.is_none() {
-                    self.state.write_error = Some(error);
-                }
+            if let Err(error) = result
+                && self.state.write_error.is_none()
+            {
+                self.state.write_error = Some(error);
             }
         }
         self.state

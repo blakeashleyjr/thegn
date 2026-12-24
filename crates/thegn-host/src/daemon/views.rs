@@ -2395,7 +2395,10 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
         let _reader = tokio::spawn(read_glyphs_in_background(
             svc.views.clone(),
             crate::git_handle::get(),
-            claimed,
+            claimed.into_iter().map(|row| {
+                let generation = svc.views.glyph_generation(&row.worktree);
+                (row, generation)
+            }).collect(),
             GLYPH_READ_WORKERS,
         ));
     }
@@ -2631,17 +2634,12 @@ pub(crate) async fn read_glyphs_in_background(
         let git = git.clone();
         handles.push(tokio::task::spawn_blocking(move || loop {
             let next = queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
-            let Some(row) = next else { break };
-            let generation = hub.glyph_generation(&row.worktree);
+            let Some((row, generation)) = next else { break };
             let mut guard = GlyphReadGuard::new(hub.clone(), row.worktree.clone(), generation);
             let facts = read_one_glyph(&*git, &row);
-            let accepted = hub.finish_glyph_read(&row.worktree, generation, Some(facts));
+            hub.finish_glyph_read(&row.worktree, generation, Some(facts));
             guard.disarm();
-            if accepted {
-                hub.poke(&TopicId::Sidebar);
-            } else {
-                hub.poke(&TopicId::Sidebar);
-            }
+            hub.poke(&TopicId::Sidebar);
         }));
     }
     for handle in handles {

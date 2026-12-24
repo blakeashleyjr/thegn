@@ -7821,6 +7821,7 @@ name = "thegn-jobs"
 version = "0.1.0-alpha.183"
 dependencies = [
  "rusqlite",
+ "serde_json",
  "tempfile",
  "thegn-lease",
 ]

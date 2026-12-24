@@ -3757,7 +3757,7 @@ mod stable_refusal_tests {
     fn stable_preview_lead_login_pane_is_not_refused() {
         use thegn_core::channel::{Channel, lead_enabled};
 
-        let argv = crate::lead::setup::pane_argv_for("/bin/thegn", false, &["lead", "login"]);
+        let argv = crate::lead::setup::pane_argv_for("/bin/thegn", false, &Default::default(), &["lead", "login"]);
         let cli = parse(&argv);
         let command = cli.command.as_ref().expect("lead command");
         assert!(command_channel_refusal(command, Channel::Stable).is_none());

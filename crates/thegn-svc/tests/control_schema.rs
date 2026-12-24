@@ -15,10 +15,6 @@ use thegn_core::control_wire::{
     ApplyLayoutRequest, FeedFilter, FocusChanged, LayoutApplyReply, LayoutDelta, ProfileEnvRequest,
     SessionModel,
 };
-use thegn_core::view::{
-    ContainerViewItem, ContainersView, PanelView, PipelineRowView, PipelineView, SessionsView,
-    ShareViewItem, SharesView, StatusView, ViewCommand, ViewReply, WorktreesView,
-};
 use thegn_core::approval_request::{
     ApprovalAnswer, ApprovalAnswerReply, ApprovalRedeem, ApprovalRequest, ApprovalResolve,
     ApprovalResolvedReply, ApprovalView, ApprovalsListReply, ApprovalsListRequest,

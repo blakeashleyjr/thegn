@@ -352,10 +352,10 @@ fn open_unix_walk_final_linux(
         libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         0,
     )?;
-    if let Some(dev) = root_dev {
-        if path_handle.metadata()?.dev() != dev {
-            return Err(io::Error::from_raw_os_error(libc::EXDEV));
-        }
+    if let Some(dev) = root_dev
+        && path_handle.metadata()?.dev() != dev
+    {
+        return Err(io::Error::from_raw_os_error(libc::EXDEV));
     }
     if !path_handle.metadata()?.is_file() {
         return Err(io::Error::new(
@@ -365,10 +365,10 @@ fn open_unix_walk_final_linux(
     }
     match reopen_through_proc(&path_handle) {
         Ok(file) => {
-            if let Some(dev) = root_dev {
-                if file.metadata()?.dev() != dev {
-                    return Err(io::Error::from_raw_os_error(libc::EXDEV));
-                }
+            if let Some(dev) = root_dev
+                && file.metadata()?.dev() != dev
+            {
+                return Err(io::Error::from_raw_os_error(libc::EXDEV));
             }
             Ok(file)
         }
@@ -1305,7 +1305,7 @@ mod tests {
     #[test]
     fn proc_reopen_enoent_fails_closed_and_reaches_fallback() {
         if !Path::new("/proc/self/fd").is_dir() {
-            eprintln!("skipping: /proc/self/fd prerequisite unavailable");
+            tracing::warn!("skipping: /proc/self/fd prerequisite unavailable");
             return;
         }
         let root = nested_file_root();

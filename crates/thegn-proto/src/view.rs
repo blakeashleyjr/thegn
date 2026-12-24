@@ -1403,6 +1403,9 @@ pub struct ContainerViewItem {
 #[serde(default)]
 pub struct ContainersView {
     pub items: Vec<ContainerViewItem>,
+    pub truncated: bool,
+}
+
 /// Longest status-bar segment text the `plugins` topic carries, in bytes.
 pub const MAX_PLUGIN_SEGMENT_BYTES: usize = 160;
 /// Most status-bar segments the `plugins` topic carries.
@@ -1671,6 +1674,12 @@ impl ViewBody for SharesView {
 impl ViewBody for ContainersView {
     fn shrink(&mut self) -> bool {
         halve(&mut self.items)
+    }
+    fn mark_truncated(&mut self) {
+        self.truncated = true;
+    }
+}
+
 impl ViewBody for PluginsView {
     fn shrink(&mut self) -> bool {
         // Segments are what a client draws; give up counters first.

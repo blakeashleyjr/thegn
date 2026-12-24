@@ -80,7 +80,6 @@ pub fn dispatch(
     cfg: &Config,
     session: &mut Session,
     panes: &mut Panes,
-    focused: u32,
     center: Rect,
     waker: &TerminalWaker,
 ) -> Dispatched {
@@ -117,6 +116,7 @@ pub fn dispatch(
             notice(format!("{label}…"))
         }
         ContainerReqKind::Logs | ContainerReqKind::Shell => {
+            let focused = session.active_tab().map(|tab| tab.focused_pane).unwrap_or(0);
             let (verb, argv) = pane_argv(req.kind, prefix, &owned);
             let label = format!("{verb}: {}", owned.name());
             // Structured argv straight to the PTY as defense in depth. The
@@ -355,7 +355,6 @@ mod tests {
                 &Config::default(),
                 &mut session,
                 &mut panes,
-                0,
                 Rect::full(80, 24),
                 &waker,
             );
@@ -442,7 +441,6 @@ mod tests {
                 &Config::default(),
                 &mut session,
                 &mut panes,
-                0,
                 Rect::full(80, 24),
                 &waker,
             );

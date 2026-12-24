@@ -313,8 +313,8 @@ fn plan_chunks<'a>(files: &[(&'a str, &'a [u8], u32)], cap: usize) -> Vec<Vec<Ta
         }
         if let Some(chunk) = chunks.last_mut() {
             chunk.push(TarEntry {
-                path: *path,
-                data: *data,
+                path,
+                data,
                 mode: *mode,
             });
         }

@@ -396,57 +396,54 @@ fn issue_handoff_readonly_mount_and_storage_failure_keep_distinct_diagnostics() 
 fn wt_rm_without_tty_or_yes_names_the_yes_flag() {
     let mut fixture = Fixture::new();
     let repo = fixture.path("cwd");
-    let init = thegn_core::util::git_cmd(&repo)
-        .args([
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@example.invalid",
-            "init",
-            "-q",
-        ])
-        .status()
-        .expect("initialize worktree removal fixture");
+    let mut command = thegn_core::util::git_cmd(&repo);
+    command.args([
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "init",
+        "-q",
+    ]);
+    let init = fixture.run_command(command).status;
     assert!(init.success(), "git init failed: {init}");
-    let commit = thegn_core::util::git_cmd(&repo)
-        .args([
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@example.invalid",
-            "commit",
-            "-q",
-            "--allow-empty",
-            "-m",
-            "init",
-        ])
-        .status()
-        .expect("create initial worktree removal commit");
+    let mut command = thegn_core::util::git_cmd(&repo);
+    command.args([
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "init",
+    ]);
+    let commit = fixture.run_command(command).status;
     assert!(commit.success(), "git commit failed: {commit}");
 
     let feat_path = fixture.path("feat");
     let feat_path_str = feat_path.to_string_lossy();
-    let add = thegn_core::util::git_cmd(&repo)
-        .args([
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@example.invalid",
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "feat",
-            feat_path_str.as_ref(),
-        ])
-        .status()
-        .expect("create feature worktree fixture");
+    let mut command = thegn_core::util::git_cmd(&repo);
+    command.args([
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "feat",
+        feat_path_str.as_ref(),
+    ]);
+    let add = fixture.run_command(command).status;
     assert!(add.success(), "git worktree add failed: {add}");
 
     let mut command = fixture.command(
@@ -477,10 +474,9 @@ fn wt_rm_without_tty_or_yes_names_the_yes_flag() {
 fn wt_new_in_empty_repo_reports_no_commits() {
     let mut fixture = Fixture::new();
     let repo = fixture.path("cwd");
-    let init = thegn_core::util::git_cmd(&repo)
-        .args(["init", "-q"])
-        .status()
-        .expect("initialize empty worktree fixture");
+    let mut command = thegn_core::util::git_cmd(&repo);
+    command.args(["init", "-q"]);
+    let init = fixture.run_command(command).status;
     assert!(init.success(), "git init failed: {init}");
 
     let mut command = fixture.command(&fixture.binary(), &["wt", "new", "feat"], None, false);

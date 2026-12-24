@@ -1210,7 +1210,6 @@ mod tests {
 
     #[test]
     fn budget_usage_keeps_manual_sessions_visible_beside_reservations() {
-        use crate::store::NotificationStore;
         let db = Db::open_memory().unwrap();
         let now_ms: i64 = 10 * 86_400_000;
         let now = now_ms / 1000;
@@ -1266,7 +1265,6 @@ mod tests {
 
     #[test]
     fn budget_usage_counts_each_occupied_session_and_ignores_missing_ids() {
-        use crate::store::NotificationStore;
         let db = Db::open_memory().unwrap();
         for (rule, session) in [
             (Some("r"), Some("session-a")),

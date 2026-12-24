@@ -269,7 +269,6 @@ pub(crate) async fn open_for_cli_with(
         daemon_enabled: cfg.daemon.enabled,
         live_service: live.as_ref().map(|client| client.addr().clone()),
         remote,
-        ..SelectInputs::default()
     };
     match select_transport(&inputs).map_err(|error| HandleError::Transport(error.into()))? {
         TransportChoice::Existing(_) => {

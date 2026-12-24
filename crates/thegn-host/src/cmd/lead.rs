@@ -1024,7 +1024,7 @@ mod tests {
         let exited = put("linear:THE-5", Some("session-exited"));
         db.set_dispatch_automation(exited, "review", "nightly")
             .unwrap();
-        db.conn()
+        db.conn_for_test()
             .execute(
                 "UPDATE agent_dispatches SET exit_code=0 WHERE id=?1",
                 rusqlite::params![exited],

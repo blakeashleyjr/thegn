@@ -673,7 +673,7 @@ mod tests {
         let db = db_for(&state, &root);
         let mut cache = HashMap::new();
         let mut failures = HashMap::new();
-        let discover = || {
+        let mut discover = || {
             discover_with(&db, &mut cache, &mut failures, |_| {
                 Some(vec![entry(&worktree, Some("feature"))])
             })

@@ -108,9 +108,8 @@ pub use thegn_core::control_dto::{
 /// DTOs so HTTP, CLI and thin clients share one published schema.
 pub use thegn_core::view::{
     CalendarClockZone, CalendarDayView, CalendarEventWhen, CalendarView, ContainerViewItem,
-    ContainersView, PipelineRowView, PipelineView, ShareViewItem, SharesView,
-    CalendarClockZone, CalendarDayView, CalendarEventWhen, CalendarView, PipelineRowView,
-    PipelineView, PluginCountersView, PluginSegmentView, PluginsView, ShareViewItem, SharesView,
+    ContainersView, PipelineRowView, PipelineView, PluginCountersView, PluginSegmentView,
+    PluginsView, ShareViewItem, SharesView,
 };
 
 /// Metadata-only description of one embedded or configured skill. The control

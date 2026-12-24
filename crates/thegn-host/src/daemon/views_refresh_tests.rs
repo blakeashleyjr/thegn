@@ -673,7 +673,7 @@ async fn cold_glyph_reads_run_bounded_parallel() {
     let sleepy = Arc::new(SleepyGit::new());
     let queue = (0..200)
         .map(|n| {
-            glyph_row(format!("/example/worktree-{n}"), "/example/repo".into(), n)
+            (glyph_row(format!("/example/worktree-{n}"), "/example/repo".into(), n), 0)
         })
         .collect();
     let started = std::time::Instant::now();
@@ -697,7 +697,7 @@ fn glyph_read_order_prioritizes_focused_workspace_then_sessions() {
     let focused = ["/example/focused".to_string()].into_iter().collect();
     let sessions = (4..8).map(|n| format!("/example/worktree-{n}")).collect();
     let ordered = super::glyph_read_order(rows, &focused, &sessions);
-    let paths = ordered.iter().map(|(row, _)| row.worktree.as_str()).collect::<Vec<_>>();
+    let paths = ordered.iter().map(|row| row.worktree.as_str()).collect::<Vec<_>>();
     assert_eq!(
         &paths[..4],
         [
@@ -731,7 +731,7 @@ async fn invalidated_claim_reads_with_the_current_generation_when_dequeued() {
     hub.poke(&TopicId::Panel(row.worktree.clone()));
     let sleepy = Arc::new(SleepyGit::new());
 
-    super::read_glyphs_in_background(hub.clone(), sleepy, vec![row.clone()], 1).await;
+    super::read_glyphs_in_background(hub.clone(), sleepy, vec![(row.clone(), hub.glyph_generation(&row.worktree))], 1).await;
 
     assert!(hub.glyph_facts(&row.worktree).is_some());
 }

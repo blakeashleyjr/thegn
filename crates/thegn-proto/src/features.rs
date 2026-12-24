@@ -19,6 +19,8 @@ pub const FEATURE_CALENDAR_V1: &str = "calendar.v1";
 pub const FEATURE_PIPELINE_V1: &str = "pipeline.v1";
 /// `Hello.features` entry advertising the open share/forward view.
 pub const FEATURE_SHARES_V1: &str = "shares.v1";
+/// `Hello.features` entry advertising the containers view.
+pub const FEATURE_CONTAINERS_V1: &str = "containers.v1";
 /// `Hello.features` entry advertising the plugin counters and status-bar
 /// segments view.
 pub const FEATURE_PLUGINS_V1: &str = "plugins.v1";
@@ -63,6 +65,7 @@ pub const ALL: &[&str] = &[
     FEATURE_CALENDAR_V1,
     FEATURE_PIPELINE_V1,
     FEATURE_SHARES_V1,
+    FEATURE_CONTAINERS_V1,
     FEATURE_PLUGINS_V1,
     FEATURE_INPUT_ACK_V1,
     FEATURE_OBSERVER_READONLY,

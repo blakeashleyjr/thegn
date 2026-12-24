@@ -924,7 +924,7 @@ pub(crate) fn uses_git_full(ui: &PanelUi) -> bool {
 /// `cols`, the open section accented. Returns the rows plus the rail-relative
 /// hit spans (`build_full` absolutizes the row indices).
 /// Only sections belonging to the active tab are shown.
-fn rail_rows_and_spans(ui: &PanelUi, cols: usize) -> (Vec<PanelRow>, Vec<RailSpan>) {
+fn rail_rows_and_spans(view_remote: bool, ui: &PanelUi, cols: usize) -> (Vec<PanelRow>, Vec<RailSpan>) {
     let mut rows: Vec<PanelRow> = Vec::new();
     let mut spans: Vec<RailSpan> = Vec::new();
     let mut cur: Vec<Seg> = vec![sp(1)];
@@ -938,7 +938,7 @@ fn rail_rows_and_spans(ui: &PanelUi, cols: usize) -> (Vec<PanelRow>, Vec<RailSpa
     for (i, section) in visible.iter().copied().enumerate() {
         let on = section == ui.open;
         let num = crate::panel::section_digit(i).map(|digit| digit.to_string());
-        let label = if section.seat_labelled(model.view_remote) {
+        let label = if section.seat_labelled(view_remote) {
             format!("{} seat", section.label())
         } else {
             section.label().to_owned()
@@ -1016,7 +1016,7 @@ fn build_full(
     let rows_for_body = rows.saturating_sub(1);
 
     let header = header_with_flow_chips(model, ui, focused, cols);
-    let (rail, mut spans) = rail_rows_and_spans(ui, cols);
+    let (rail, mut spans) = rail_rows_and_spans(model.view_remote, ui, cols);
     let plan = budget::allocate_full(rows_for_body, header.len(), rail.len());
 
     let mut out: Vec<PanelRow> = Vec::new();

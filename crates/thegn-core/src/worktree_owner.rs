@@ -18,7 +18,7 @@
 //! registry. A worktree with no marker (made by Git or by an older thegn) is
 //! unowned and behaves as before; `thegn wt claim` stamps those.
 
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -149,8 +149,7 @@ pub fn refusal(root: &Path, path: &Path) -> Option<String> {
 /// Record `owner` in a worktree's Git admin directory.
 pub fn stamp_admin_dir(admin: &Path, owner: &InstanceOwner) -> std::io::Result<()> {
     let bytes = serde_json::to_vec(owner).map_err(std::io::Error::other)?;
-    fsperm::open_rooted_dir(admin)?.write_owner_only_atomic(MARKER, &bytes)?;
-    Ok(())
+    fsperm::open_rooted_dir(admin)?.publish_owner_only_file(MARKER.as_ref(), &bytes)
 }
 
 /// Make `owner` the owner of the linked worktree at `path`. A worktree that
@@ -313,7 +312,6 @@ impl ForeignRegistrations {
                 .open(&lock)
             {
                 Ok(mut file) => {
-                    use std::io::Write as _;
                     writeln!(file, "thegn prune protection: {owner}").map_err(|error| {
                         if let Err(cleanup) = std::fs::remove_file(&lock) {
                             tracing::debug!(%cleanup, lock = %lock.display(), "failed to clean incomplete prune protection lock");

@@ -23338,15 +23338,12 @@ async fn event_loop<T: Terminal>(
                         // The overlay can't reach the session/panes itself, so it
                         // hands us the request here.
                         Some(crate::monitor::MonitorAction::Container(req)) => {
-                            let focused_pane =
-                                session.active_tab().map(|t| t.focused_pane).unwrap_or(0);
                             let d = crate::monitor_action::dispatch(
                                 req,
                                 model.view_remote,
                                 &current_config,
                                 &mut session,
                                 &mut panes,
-                                focused_pane,
                                 chrome.center,
                                 &waker,
                             );

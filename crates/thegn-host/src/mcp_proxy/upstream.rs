@@ -163,24 +163,26 @@ impl Upstream {
         matches!(self.child.try_wait(), Ok(Some(_)))
     }
 
+    fn kill_and_reap(&mut self) {
+        Self::reap_child(&mut self.child, &self.name);
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "reap an exited/failed upstream in the synchronous shim before respawn"
     )]
-    fn kill_and_reap(&mut self) {
-        if let Err(error) = self.child.kill() {
-            tracing::debug!(target: "thegn::mcp_proxy", upstream = %self.name, %error, "could not kill upstream");
+    fn reap_child(child: &mut Child, name: &str) {
+        if let Err(error) = child.kill() {
+            tracing::debug!(target: "thegn::mcp_proxy", upstream = %name, %error, "could not kill upstream");
         }
-        if let Err(error) = self.child.wait() {
-            tracing::debug!(target: "thegn::mcp_proxy", upstream = %self.name, %error, "could not reap upstream");
+        if let Err(error) = child.wait() {
+            tracing::debug!(target: "thegn::mcp_proxy", upstream = %name, %error, "could not reap upstream");
         }
     }
 
     fn respawn(&mut self) -> Result<(), String> {
-        let Some(spec) = self.launch.as_ref() else {
-            return Err("no launch recipe".into());
-        };
-        self.kill_and_reap();
+        let spec = self.launch.as_ref().ok_or("no launch recipe")?;
+        Self::reap_child(&mut self.child, &self.name);
         let (child, stdin, rx) = launch(&self.name, spec)?;
         self.child = child;
         self.stdin = stdin;

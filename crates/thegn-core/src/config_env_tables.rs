@@ -1595,12 +1595,16 @@ mod tests {
 
     #[test]
     fn fly_fields_participate_in_is_default() {
-        let mut e = EnvProviderConfig::default();
-        e.org = "acme".into();
+        let e = EnvProviderConfig {
+            org: "acme".into(),
+            ..Default::default()
+        };
         assert!(!e.is_default(), "org must not be default");
 
-        let mut e = EnvProviderConfig::default();
-        e.graphql_url = "https://gql.example.test/graphql".into();
+        let e = EnvProviderConfig {
+            graphql_url: "https://gql.example.test/graphql".into(),
+            ..Default::default()
+        };
         assert!(!e.is_default(), "graphql_url must not be default");
     }
 
