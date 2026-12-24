@@ -324,7 +324,8 @@ Create a Linear tracker issue with `thegn issue tracker create --title TITLE
 --body-file PATH [--account NAME] [--parent linear:KEY] [--label NAME ...]
 [--priority PRIORITY] [--project ID]`. `--children-file PATH` accepts a JSON
 array of issue drafts and can be paired with `--parent linear:KEY`, or with
-`--title` to create a parent first. `--body-file` is the body of the `--title`
+`--title` to create a parent first. A child that names no priority takes
+`--priority`. `--body-file` is the body of the `--title`
 issue and is refused without it. Batches are limited to 50 children. A dry
 run prints the selected account and prepared payloads without writing; `--json`
 emits machine-readable output. `thegn issue tracker close linear:KEY

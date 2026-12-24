@@ -37,3 +37,5 @@ gui	calendar.v1
 gui	plugins.v1
 gui	launch.v1
 gui	idempotency.v1
+gui	observer-readonly
+gui	session-program-tui
