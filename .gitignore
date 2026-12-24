@@ -101,3 +101,8 @@ node_modules/
 
 # Lane scratch (briefs, reports, reviews) written by agent lanes; never committed.
 /.lane/
+
+# Harness skill copies seeded by thegn (skill_seed.rs) on create/startup; canonical
+# sources live in extensions/skills/. Never commit the seeded copies.
+/.agents/skills/
+/.pi/skills/
