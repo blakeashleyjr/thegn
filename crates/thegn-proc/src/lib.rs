@@ -420,6 +420,10 @@ fn streaming_cleanup_kill_settle(remaining: Duration) -> Duration {
     remaining / (2 * TREE_STOP_KILL_SETTLE_PHASES)
 }
 
+/// How long a reader whose body has returned may take to be joined, even past
+/// the caller's deadline.
+const FINISHED_READER_GRACE: Duration = Duration::from_millis(250);
+
 fn join_reader_until(reader: Option<JoinHandle<()>>, deadline: Instant) -> bool {
     join_reader_until_with(reader, deadline, || {})
 }
@@ -435,12 +439,11 @@ where
     let Some(reader) = reader else {
         return true;
     };
-    // Preserve the completed-reader fast path from the integration branch. An
-    // unfinished reader is handed to a reaper so join (including TLS teardown)
-    // cannot block this caller past its deadline.
-    if reader.is_finished() {
-        return reader.join().is_ok();
-    }
+    // `is_finished` turns true before the thread's TLS destructors run, so even
+    // a finished reader is joined by the reaper: a destructor that blocks must
+    // not hold this caller. It gets a short grace, because a reader that is
+    // done counts as joined although the deadline has passed.
+    let finished = reader.is_finished();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     if std::thread::Builder::new()
         .name("thegn-reader-reaper".to_owned())
@@ -453,7 +456,10 @@ where
         return false;
     }
     before_receive();
-    let remaining = deadline.saturating_duration_since(Instant::now());
+    let mut remaining = deadline.saturating_duration_since(Instant::now());
+    if finished {
+        remaining = remaining.max(FINISHED_READER_GRACE);
+    }
     done_rx.recv_timeout(remaining).unwrap_or(false)
 }
 
