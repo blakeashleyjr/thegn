@@ -2581,11 +2581,13 @@ mod tests {
         };
         let base = BudgetUsage {
             active_lanes: 0,
+            all_lanes: 0,
             spawns_24h: 10,
         };
         let admit = |kind: SpawnKind, pending: &BudgetUsage| {
             let usage = BudgetUsage {
                 active_lanes: base.active_lanes.saturating_add(pending.active_lanes),
+                all_lanes: base.all_lanes,
                 spawns_24h: base.spawns_24h.saturating_add(pending.spawns_24h),
             };
             check(&budgets, &usage, kind)

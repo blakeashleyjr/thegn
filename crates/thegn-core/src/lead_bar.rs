@@ -89,6 +89,9 @@ pub struct LeadBar {
     /// `<issue> <stage>` of the newest pending request.
     pub first_request: Option<String>,
     pub lanes: Option<Meter>,
+    /// Occupied dispatch rows with nonempty session IDs from any launcher;
+    /// None when usage is unreadable.
+    pub all_lanes: Option<u32>,
     pub spawns: Option<Meter>,
     pub last: Option<String>,
     pub last_age: Option<String>,
@@ -177,6 +180,7 @@ pub fn status_view(facts: LeadFacts) -> crate::view::LeadStatusView {
         crate::info_model::clean(&format!("{} {}", r.issue_id, r.stage), REQUEST_MAX_CHARS));
     let usage = result_value(&facts.usage);
     let lanes = usage.map(|u| LeadMeterView { used: u.active_lanes, limit: facts.limits.max_concurrent_lanes });
+    let all_lanes = usage.map(|u| u.all_lanes);
     let spawns = usage.map(|u| LeadMeterView { used: u.spawns_24h, limit: facts.limits.max_spawns_per_day });
     let (last, last_at) = match (facts.runs.as_ref(), facts.pending.as_ref()) {
         (Ok(runs), Ok(pending)) => last_action(runs, pending).map_or((None, None), |(s, at)| (Some(s), Some(at))),
@@ -189,7 +193,7 @@ pub fn status_view(facts: LeadFacts) -> crate::view::LeadStatusView {
     let state = if approvals.is_some_and(|n| n > 0) { LeadState::WaitingOnYou }
         else { match &facts.paused { Ok(true) => LeadState::Paused, Ok(false) if facts.headless_running || in_flight_until.is_some_and(|until| until > facts.now_secs) => LeadState::Working, Ok(false) => LeadState::NotStarted, Err(_) => LeadState::Unknown } };
     LeadStatusView { configured: facts.configured, login: facts.login, listener: facts.listener, state: state.token().into(), paused: result_value(&facts.paused).copied(), tab_sessions: facts.tab_sessions,
-        headless_running: facts.headless_running, in_flight_until, approvals, first_request, lanes,
+        headless_running: facts.headless_running, in_flight_until, approvals, first_request, lanes, all_lanes,
         automation_lanes: result_value(&facts.automation_lanes).copied(), spawns, last, last_at,
         error: (!error.is_empty()).then(|| crate::info_model::clean(&error.join("; "), ERROR_MAX_CHARS)),
         token_ttl_secs: facts.token_ttl_secs, truncated: false }
@@ -216,7 +220,7 @@ pub fn bar_from_view(view: Option<&crate::view::LeadStatusView>, local: &LeadLoc
     let meter = |v: Option<crate::view::LeadMeterView>| v.map(|m| Meter { used: m.used, limit: m.limit });
     let last_age = view.and_then(|v| v.last_at).map(|at| crate::info_model::age(now_secs, at));
     LeadBar { state, tabs, approvals: view.and_then(|v| v.approvals), first_request: view.and_then(|v| v.first_request.clone()),
-        lanes: view.and_then(|v| meter(v.lanes)), spawns: view.and_then(|v| meter(v.spawns)),
+        lanes: view.and_then(|v| meter(v.lanes)), all_lanes: view.and_then(|v| v.all_lanes), spawns: view.and_then(|v| meter(v.spawns)),
         last: view.and_then(|v| v.last.clone()), last_age, error }
 }
 
@@ -240,6 +244,7 @@ pub fn summarize(inputs: LeadInputs) -> LeadBar {
         used: usage.spawns_24h,
         limit: inputs.limits.max_spawns_per_day,
     });
+    let all_lanes = usage.map(|usage| usage.all_lanes);
     let error = inputs
         .launch_error
         .map(|error| crate::info_model::clean(&error, ERROR_MAX_CHARS));
@@ -288,6 +293,7 @@ pub fn summarize(inputs: LeadInputs) -> LeadBar {
         approvals,
         first_request,
         lanes,
+        all_lanes,
         spawns,
         last,
         last_age,
@@ -431,6 +437,7 @@ mod tests {
             },
             usage: Ok(BudgetUsage {
                 active_lanes: 2,
+                all_lanes: 5,
                 spawns_24h: 3,
             }),
             pending: Ok(Vec::new()),
@@ -456,6 +463,17 @@ mod tests {
         for (state, word) in words {
             assert_eq!(state.word(), word);
         }
+    }
+
+    #[test]
+    fn summarize_shows_lanes_from_every_launcher() {
+        let bar = summarize(inputs());
+        assert_eq!(bar.all_lanes, Some(5));
+
+        let mut input = inputs();
+        input.usage = Err("unreadable".to_string());
+        let bar = summarize(input);
+        assert_eq!(bar.all_lanes, None);
     }
 
     #[test]

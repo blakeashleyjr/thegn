@@ -301,6 +301,7 @@ fn status_json(v: &StatusView) -> serde_json::Value {
             "usage": match &v.usage {
                 Ok(u) => serde_json::json!({
                     "active_lanes": u.active_lanes,
+                    "all_lanes": u.all_lanes,
                     "spawns_24h": u.spawns_24h,
                 }),
                 Err(e) => serde_json::json!({ "error": e }),
@@ -334,6 +335,10 @@ fn format_status(v: &StatusView) -> Vec<String> {
             out.push(format!(
                 "lanes:  {} of {} active ([automations] max_concurrent_lanes)",
                 u.active_lanes, v.limits.max_concurrent_lanes
+            ));
+            out.push(format!(
+                "all lanes: {} occupied (every launcher; not budgeted)",
+                u.all_lanes
             ));
             out.push(format!(
                 "spawns: {} of {} in the last 24 h ([automations] max_spawns_per_day)",
@@ -426,6 +431,9 @@ fn live_lanes(db: &thegn_core::db::Db) -> Result<Vec<LaneView>> {
     }
     let mut out = Vec::new();
     for row in rows {
+        if !row.occupies_lane() {
+            continue;
+        }
         let (autonomy, rule) = db.dispatch_automation(row.id)?;
         if let Some(rule) = rule {
             out.push(LaneView {
@@ -669,6 +677,7 @@ mod tests {
             },
             usage: Ok(BudgetUsage {
                 active_lanes: 1,
+                all_lanes: 10,
                 spawns_24h: 5,
             }),
             pending_approvals: Ok(vec![PendingView {
@@ -767,6 +776,7 @@ mod tests {
         assert_eq!(lines[0], "lead: unavailable (daemon not running)");
         assert!(lines[1].contains("PAUSED"), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("1 of 2 active")));
+        assert!(lines.iter().any(|l| l.contains("all lanes: 10 occupied")));
         assert!(lines.iter().any(|l| l.contains("5 of 12 in the last 24 h")));
         assert!(lines.iter().any(|l| l == "pending approvals: 1"));
         assert!(
@@ -812,6 +822,8 @@ mod tests {
         assert_eq!(j["paused"], true);
         assert_eq!(j["lead"]["error"], "daemon not running");
         assert_eq!(j["budget"]["max_concurrent_lanes"], 2);
+        assert_eq!(j["budget"]["usage"]["active_lanes"], 1);
+        assert_eq!(j["budget"]["usage"]["all_lanes"], 10);
         assert_eq!(j["budget"]["usage"]["spawns_24h"], 5);
         assert_eq!(j["pending_approvals"]["error"], "down");
         assert_eq!(j["lanes"][0]["rule"], "nightly");
@@ -863,32 +875,51 @@ mod tests {
     }
 
     #[test]
-    fn lanes_list_only_active_rows_with_a_rule() {
+    fn lanes_list_only_occupied_rows_with_a_rule() {
         use thegn_core::issue::{AgentDispatchStatus, NewDispatch};
         use thegn_core::store::NotificationStore;
         let db = thegn_core::db::Db::open_memory().unwrap();
         assert!(live_lanes(&db).unwrap().is_empty());
-        let put = |issue: &str| {
+        let put = |issue: &str, session: Option<&str>| {
             db.put_agent_dispatch(NewDispatch {
                 issue_id: issue,
                 worktree_path: "/wt",
                 agent_name: "codex",
                 stage: None,
                 parent_id: None,
-                session_id: None,
+                session_id: session,
                 artifact_path: None,
                 chunk_path: None,
             })
             .unwrap()
         };
-        let auto = put("linear:THE-1");
+        let auto = put("linear:THE-1", Some("session-auto"));
         db.set_dispatch_automation(auto, "review", "nightly")
             .unwrap();
-        let _manual = put("linear:THE-2");
-        let finished = put("linear:THE-3");
+        let _manual = put("linear:THE-2", Some("session-manual"));
+        let finished = put("linear:THE-3", None);
         db.set_dispatch_automation(finished, "merge", "nightly")
             .unwrap();
         db.update_dispatch_status(finished, AgentDispatchStatus::Done)
+            .unwrap();
+        let parked = put("linear:THE-4", Some("session-parked"));
+        db.set_dispatch_automation(parked, "review", "nightly")
+            .unwrap();
+        db.update_dispatch_status(parked, AgentDispatchStatus::WaitingHuman)
+            .unwrap();
+        let pr_open = put("linear:THE-6", Some("session-pr-open"));
+        db.set_dispatch_automation(pr_open, "review", "nightly")
+            .unwrap();
+        db.update_dispatch_status(pr_open, AgentDispatchStatus::PrOpen)
+            .unwrap();
+        let exited = put("linear:THE-5", Some("session-exited"));
+        db.set_dispatch_automation(exited, "review", "nightly")
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET exit_code=0 WHERE id=?1",
+                rusqlite::params![exited],
+            )
             .unwrap();
         let lanes = live_lanes(&db).unwrap();
         assert_eq!(lanes.len(), 1, "{lanes:?}");
