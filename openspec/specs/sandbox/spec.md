@@ -2532,6 +2532,12 @@ of the same name.
 - **THEN** the reported error preserves dumbpipe's stderr explanation, omits
   the resolved ticket, and contains no terminal control characters
 
+#### Scenario: Missing dumbpipe explains how to install it
+
+- **WHEN** the `dumbpipe` binary is not on PATH
+- **THEN** the provisioning error and `thegn doctor` row name `dumbpipe` and
+  include an install hint
+
 ### Requirement: Repo toolchains materialize automatically on hosts
 
 thegn SHALL detect a repo's stack (nix flake/devenv/shell.nix, tool-version

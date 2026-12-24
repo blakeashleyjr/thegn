@@ -922,7 +922,7 @@ def validate_release_texts(
 
 def validate_release_package(release: str, package: str) -> list[str]:
     problems: list[str] = []
-    runtime_deps = "runtimeDeps = [git fzf gum lazygit yazi delta gh gdu coreutils] ++ yaziDeps;"
+    runtime_deps = "runtimeDeps = [git fzf gum lazygit yazi delta gh gdu coreutils dumbpipe] ++ yaziDeps;"
     if runtime_deps not in release:
         problems.append("nix/release-package.nix runtimeDeps drifted from nix/package.nix")
     if runtime_deps not in package:

@@ -36,6 +36,8 @@
   gh,
   gdu,
   coreutils,
+  # iroh host reach (`dumbpipe:<ticket>` hosts) and iroh peer share spawn it.
+  dumbpipe,
   # Sandbox helper (Linux only): `bwrap` for sandboxed panes and the Lead. Appended to PATH
   # as a FALLBACK (`--suffix`), so a system `bwrap` (which may be a setuid
   # wrapper on hosts without unprivileged user namespaces) still wins.
@@ -62,7 +64,7 @@
   # every native, dependency-only, and cross derivation.
   version ? (builtins.fromTOML (builtins.readFile ../Cargo.toml)).workspace.package.version,
 }: let
-  runtimeDeps = [git fzf gum lazygit yazi delta gh gdu coreutils] ++ yaziDeps;
+  runtimeDeps = [git fzf gum lazygit yazi delta gh gdu coreutils dumbpipe] ++ yaziDeps;
   sandboxDeps = lib.optionals stdenv.hostPlatform.isLinux [bubblewrap];
   sandboxArgs =
     lib.optionalString (sandboxDeps != [])

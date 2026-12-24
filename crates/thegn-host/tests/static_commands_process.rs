@@ -1011,6 +1011,7 @@ fn doctor_json_schema() {
             "core_deps",
             "detected",
             "devcontainer",
+            "dumbpipe",
             "env",
             "execution_placement",
             "harnesses",
@@ -1149,6 +1150,7 @@ fn doctor_json_schema() {
         "ssh_persistence must be an array"
     );
     assert!(report["update"].is_null() || report["update"].is_object());
+    assert!(report["dumbpipe"].is_null() || report["dumbpipe"].is_string());
     assert!(report["codex_cloud_exec"]["supported"].is_boolean());
     assert!(
         report["codex_cloud_exec"]["reason"].is_null()
