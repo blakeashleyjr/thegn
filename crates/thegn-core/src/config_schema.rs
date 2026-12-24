@@ -6,9 +6,13 @@
 //!
 //! - path defaults are spelled with `~`, because the generated ones embed the
 //!   generating user's home directory;
-//! - each `config_enum!` node lists its aliases in `enum`, because a generic
-//!   validator does not read the `x-thegn-enum` marker and would reject a
-//!   spelling the loader accepts.
+//! - each `config_enum!` node lists in `enum` the spellings strict validation
+//!   accepts: aliases are added and reserved kinds removed, because a generic
+//!   validator does not read the `x-thegn-enum` marker.
+//!
+//! One difference remains: thegn trims and lowercases an enum string before
+//! comparing it, and JSON Schema `enum` compares literally. `" OFF "` is valid
+//! to thegn and an error in an editor.
 
 use serde_json::Value;
 
@@ -41,29 +45,35 @@ pub fn published() -> Value {
             *slot = Value::from(*default);
         }
     }
-    accept_enum_aliases(&mut schema);
+    list_valid_enum_spellings(&mut schema);
     schema
 }
 
-fn accept_enum_aliases(node: &mut Value) {
+/// The spellings listed under `field` of a node's enum marker.
+fn marker_spellings(map: &serde_json::Map<String, Value>, field: &str) -> Vec<Value> {
+    map.get(ENUM_MARKER)
+        .and_then(|marker| marker.get(field))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn list_valid_enum_spellings(node: &mut Value) {
     match node {
         Value::Object(map) => {
-            let aliases = map
-                .get(ENUM_MARKER)
-                .and_then(|marker| marker.get("aliases"))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+            let aliases = marker_spellings(map, "aliases");
+            let reserved = marker_spellings(map, "reserved");
             if let Some(accepted) = map.get_mut("enum").and_then(Value::as_array_mut) {
                 for alias in aliases {
                     if !accepted.contains(&alias) {
                         accepted.push(alias);
                     }
                 }
+                accepted.retain(|spelling| !reserved.contains(spelling));
             }
-            map.values_mut().for_each(accept_enum_aliases);
+            map.values_mut().for_each(list_valid_enum_spellings);
         }
-        Value::Array(items) => items.iter_mut().for_each(accept_enum_aliases),
+        Value::Array(items) => items.iter_mut().for_each(list_valid_enum_spellings),
         _ => {}
     }
 }
@@ -86,6 +96,24 @@ mod tests {
                 ""
             ])
         );
+    }
+
+    /// Strict validation rejects a reserved kind under every spelling, so the
+    /// editor schema must not offer one (`filter_front` is a reserved alias).
+    #[test]
+    fn enum_nodes_omit_reserved_spellings() {
+        let schema = published();
+        assert_eq!(
+            schema["definitions"]["VpnDnsMode"]["enum"],
+            serde_json::json!(["tunnel", "filter-only", "filter_only"])
+        );
+        for spelling in ["filter-front", "filter_front"] {
+            let body = format!("[sandbox.vpn]\ndns = \"{spelling}\"\n");
+            assert!(
+                !crate::config_validate::validate_str(&body).is_empty(),
+                "{spelling} is no longer rejected; the schema should list it"
+            );
+        }
     }
 
     #[test]

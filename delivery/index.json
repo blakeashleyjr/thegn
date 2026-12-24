@@ -3390,7 +3390,7 @@
           "project": "Client API & Remote Access"
         }
       ],
-      "summary": "Commit the config schema for editors, with a snapshot test and an offline taplo check of the shipped configs. Serving it from the MCP resource remains open."
+      "summary": "Commit the config schema for editors, with a snapshot test and an offline taplo check of the shipped configs, and serve it over MCP. The config, theme and keymap capabilities remain open: their ids need an owner decision."
     },
     {
       "change": "qualify-analytics-jsonl",

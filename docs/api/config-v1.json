@@ -3456,8 +3456,6 @@
       "enum": [
         "github",
         "ghe",
-        "forgejo",
-        "gitea",
         "github-enterprise"
       ],
       "x-thegn-enum": {
@@ -5579,10 +5577,7 @@
       "enum": [
         "none",
         "wttr_in",
-        "open_meteo",
-        "openweathermap",
-        "wttr",
-        "owm"
+        "wttr"
       ],
       "x-thegn-enum": {
         "kind": "weather provider",
@@ -5782,10 +5777,6 @@
         "command",
         "todoist",
         "imap",
-        "gmail",
-        "jmap",
-        "outlook",
-        "slack",
         "exec"
       ],
       "x-thegn-enum": {
@@ -6292,11 +6283,7 @@
         "auto",
         "none",
         "github",
-        "gitlab",
-        "drone",
-        "woodpecker",
-        "jenkins",
-        "argo"
+        "gitlab"
       ],
       "x-thegn-enum": {
         "kind": "ci provider",
@@ -7187,22 +7174,17 @@
         "podman",
         "podman-rootful",
         "docker",
-        "smol",
         "bwrap",
         "systemd",
         "apple",
-        "wsl",
-        "winappcontainer",
         "winjobobject",
         "none",
         "podman-rootless",
         "rootless-podman",
         "rootful-podman",
-        "smolmachines",
         "bubblewrap",
         "systemd-run",
         "container",
-        "appcontainer",
         "jobobject",
         "host"
       ],
@@ -7789,9 +7771,7 @@
       "type": "string",
       "enum": [
         "tunnel",
-        "filter-front",
         "filter-only",
-        "filter_front",
         "filter_only"
       ],
       "x-thegn-enum": {
@@ -8885,9 +8865,7 @@
       "type": "string",
       "enum": [
         "yazi",
-        "custom",
-        "lf",
-        "broot"
+        "custom"
       ],
       "x-thegn-enum": {
         "kind": "drawer kind",
@@ -9300,9 +9278,6 @@
       "type": "string",
       "enum": [
         "ntfy",
-        "telegram",
-        "gotify",
-        "pushover",
         "webhook",
         "discord",
         "slack"
@@ -9929,11 +9904,8 @@
       "enum": [
         "ast-grep",
         "none",
-        "comby",
-        "gritql",
         "ast_grep",
-        "sg",
-        "grit"
+        "sg"
       ],
       "x-thegn-enum": {
         "kind": "search structural",
@@ -11718,8 +11690,6 @@
         "mpd",
         "smtc",
         "applescript",
-        "spotify",
-        "jellyfin",
         "off",
         "dbus",
         "playerctl",
@@ -12379,13 +12349,9 @@
         "anthropic",
         "openai",
         "azure-openai",
-        "gemini",
-        "bedrock",
-        "vertex",
         "openai-compat",
         "oai",
-        "azure_openai",
-        "google"
+        "azure_openai"
       ],
       "x-thegn-enum": {
         "kind": "model provider",
@@ -12697,12 +12663,8 @@
       "type": "string",
       "enum": [
         "tailnet",
-        "mdns",
-        "consul",
         "tailscale",
-        "headscale",
-        "zeroconf",
-        "bonjour"
+        "headscale"
       ],
       "x-thegn-enum": {
         "kind": "host_discovery kind",

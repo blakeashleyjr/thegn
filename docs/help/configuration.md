@@ -29,6 +29,9 @@ example files already have it:
 
 It describes the current development version. For the schema of the build you
 run, save `thegn config schema` to a file and name that file's path instead.
+The editor compares choice values exactly, so write them as listed: thegn also
+accepts other letter case and surrounding spaces (`" OFF "`), which the editor
+marks as an error. `thegn config validate` has the final say.
 
 Stable includes placement, SSH/mosh remote worktrees, Sprites, Vercel Sandbox,
 plugin app tabs, issue trackers, and opt-in voice. Admission preserves
