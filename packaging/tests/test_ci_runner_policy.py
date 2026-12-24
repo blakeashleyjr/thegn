@@ -236,6 +236,55 @@ class CiRunnerPolicyTests(unittest.TestCase):
             with self.subTest(job=name):
                 self.assertIn("github.event_name != 'pull_request'", jobs[name]["if"])
 
+    def test_push_trigger_is_main_only(self) -> None:
+        triggers = read_workflow().get("on", read_workflow().get(True, {}))
+        self.assertIn("push", triggers)
+        self.assertEqual({"branches": ["main"]}, triggers["push"])
+
+    def test_push_runs_exactly_the_lean_jobs(self) -> None:
+        jobs = read_workflow()["jobs"]
+        ran = {
+            name
+            for name, job in jobs.items()
+            if not any(
+                marker in str(job.get("if", ""))
+                for marker in (
+                    "github.event_name != 'push'",
+                    "inputs.extras",
+                    "github.event_name == ",
+                )
+            )
+        }
+        self.assertEqual({"fmt", "lint", "test", "smoke"}, ran)
+
+    def test_heavy_jobs_never_run_on_push(self) -> None:
+        jobs = read_workflow()["jobs"]
+        heavy_jobs = {
+            "deps-audit",
+            "doc",
+            "check-features",
+            "check-msrv",
+            "term-check",
+            "check-cross",
+            "openspec",
+            "coverage",
+            "sandbox-e2e",
+            "security-e2e",
+            "nix-build",
+            "web-client-smoke",
+        }
+        for name in heavy_jobs:
+            with self.subTest(job=name):
+                self.assertIn("github.event_name != 'push'", jobs[name]["if"])
+
+    def test_push_runs_never_cancel_scheduled_or_dispatched_runs(self) -> None:
+        concurrency = read_workflow()["concurrency"]
+        self.assertIn("github.event_name", concurrency["group"])
+        self.assertEqual(
+            "${{ github.event_name == 'pull_request' }}",
+            concurrency["cancel-in-progress"],
+        )
+
     def test_extras_jobs_stay_opt_in(self) -> None:
         jobs = read_workflow()["jobs"]
         for name in ("e2e", "macos", "windows", "windows-artifact-smoke"):

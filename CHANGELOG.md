@@ -11,6 +11,18 @@ All notable changes to **thegn** are documented here. The format follows
 
 - The model proxy refuses a non-loopback `listen` unless `[model_proxy] allow_non_loopback = true`. Its `/metrics`, `/resolved` and `/stats` endpoints now require the host usage-push token, so an external Prometheus scrape of `/metrics` must send it as a bearer token. `thegn` no longer reuses an older `tgproxy`: upgrade both together, then run `thegn proxy stop` so the old daemon is replaced.
 
+### Changed
+
+- GUI: control requests are built from typed `thegn-client` routes.
+
+- `thegn serve` now writes warnings and errors to stderr when stderr is not a terminal, so container logs such as `fly logs` show them. Plain `thegn daemon` is unchanged.
+
+### Fixed
+
+- `model_credentials = "none"` set explicitly on a Fly, VPS, machine0, Daytona or custom provider env now withholds host model API keys and agent logins. Before, it was ignored. Envs that leave the key unset are unchanged.
+- A slow cloud worker provider no longer stops the daemon from starting. Until its workers are recovered, commands that act on them ask you to retry.
+- The server image now takes ownership of a fresh, root-owned `/data` volume before it drops to uid 1000, so a first `fly deploy` onto a new volume can write its state.
+
 ## [0.1.0-alpha.183] — 2026-12-19
 
 ### Fixed

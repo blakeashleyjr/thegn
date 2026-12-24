@@ -61,7 +61,8 @@ accounts are left in place; an env defined only by a profile overlay has no
 global table, so removal fails and preserves its credential. If the keyring or
 secrets file refuses or times out, a toast says the token may remain and shows
 a quoted retry command such as `thegn secret rm -- 'team dev'`; backend
-details are in System ▸ Logs. The
+details are in System ▸ Logs. `thegn env rm <name>` follows the same rules and
+exits non-zero with that retry command when the token may remain. The
 selected env expands into labelled rows: placement and provider, health and
 last check, what it is used for (this worktree and its jobs), target, data
 mode, sandbox overlay, failover, and the token state in words (`present` or
@@ -890,6 +891,13 @@ ready. Coding-agent install, agent logins, shell history and the snapshot finish
 in the background, with progress on the status line (`background setup: <step>…`).
 On Vercel the agent install and snapshot also run after the prompt now.
 
+- The snapshot is taken after the agent install and user-listed
+  `[sandbox.home] dotfiles`, and before agent logins, integrations and
+  shell-history sync. A base checkpoint, machine0 image or warm-pool spare
+  therefore excludes agent login files and atuin credentials, but includes
+  configured dotfiles. A fresh create copies logins after the snapshot. After
+  `thegn env restore` or warm-spare recycling, bring-up only re-syncs
+  auth-critical files; agent settings, integrations and atuin are not re-applied.
 - An agent launched meanwhile waits for its CLI and login before it starts.
 - `thegn env up` in a terminal returns as soon as a shell can open and finishes
   the background steps in a detached `thegn env up --wait` (log:

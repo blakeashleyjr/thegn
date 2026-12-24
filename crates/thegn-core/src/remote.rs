@@ -418,6 +418,14 @@ pub fn ssh_remote_command(script: &str) -> String {
     format!("/bin/sh -c '{body}'")
 }
 
+/// Directories prepended to PATH for remote commands that need common package
+/// manager and user-installed binaries.
+pub const REMOTE_PATH_DIRS: &str = "$HOME/.cargo/bin:$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.nix-profile/bin:/run/current-system/sw/bin";
+
+/// POSIX shell statements that prepend the usual rustup, Homebrew and Nix
+/// directories to PATH for remote scripts.
+pub const REMOTE_PATH_PRELUDE: &str = "PATH=\"$HOME/.cargo/bin:$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.nix-profile/bin:/run/current-system/sw/bin\"; export PATH; ";
+
 /// The POSIX shell body used by the SSH wrapper. Kept separate so mosh can
 /// pass `/bin/sh`, `-c`, and the body as distinct server arguments.
 pub(crate) fn ssh_remote_command_body(script: &str) -> String {
@@ -2030,6 +2038,20 @@ fn tagged_git_path_read_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_path_prelude_is_one_line_with_homebrew_and_nix() {
+        assert!(!REMOTE_PATH_PRELUDE.contains('\n'));
+        assert!(REMOTE_PATH_PRELUDE.ends_with("; "));
+        assert!(REMOTE_PATH_PRELUDE.contains("/opt/homebrew/bin"));
+        assert!(REMOTE_PATH_PRELUDE.contains("/usr/local/bin"));
+        assert!(REMOTE_PATH_PRELUDE.contains("$HOME/.nix-profile/bin"));
+        assert!(REMOTE_PATH_PRELUDE.contains("$HOME/.cargo/bin"));
+        assert_eq!(
+            REMOTE_PATH_PRELUDE,
+            format!("PATH=\"{REMOTE_PATH_DIRS}\"; export PATH; ")
+        );
+    }
 
     fn decode_ssh_wrapper(command: &str) -> String {
         use base64::Engine as _;

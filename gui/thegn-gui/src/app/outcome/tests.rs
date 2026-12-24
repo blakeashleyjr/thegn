@@ -116,7 +116,7 @@ mod app_side {
 
     fn lost() -> MutationError {
         MutationError::from_client(&thegn_client::ClientError::OutcomeUnknown {
-            capability: crate::net::routes::GIT_SYNC.into(),
+            capability: thegn_client::api::route_path("git.sync").unwrap().into(),
         })
     }
 

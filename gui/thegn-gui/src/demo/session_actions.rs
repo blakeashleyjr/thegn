@@ -34,7 +34,7 @@ mod tests {
             id: "warm-pool-increment".into(),
             session: None,
             worktree: Some("/demo/repo".into()),
-            args: serde_json::json!({"delta": 1}),
+            args: crate::net::session_actions::ActionArgs::WarmPool { delta: 1 },
             req: 4,
         });
         assert!(matches!(

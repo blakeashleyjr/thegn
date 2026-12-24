@@ -59,8 +59,6 @@ pub struct IrohTransport {
     secret_key: iroh::SecretKey,
     token: String,
     relay: IrohRelay,
-    #[cfg(feature = "iroh-test-relay")]
-    trust_test_relay: bool,
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
     pub max_response: usize,
@@ -107,21 +105,11 @@ impl IrohTransport {
             secret_key,
             token,
             relay,
-            #[cfg(feature = "iroh-test-relay")]
-            trust_test_relay: false,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_response: DEFAULT_MAX_RESPONSE,
             session: tokio::sync::Mutex::new(Session::default()),
         })
-    }
-
-    /// Test only: accept the self-signed certificate of an in-process relay.
-    #[cfg(feature = "iroh-test-relay")]
-    #[must_use]
-    pub fn trust_test_relay(mut self) -> Self {
-        self.trust_test_relay = true;
-        self
     }
 
     /// The host's endpoint id.
@@ -145,17 +133,10 @@ impl IrohTransport {
         use iroh::endpoint::presets::Minimal;
 
         // `Minimal`, not the n0 preset: that would turn on n0 DNS lookup.
-        let builder = iroh::Endpoint::builder(Minimal)
+        iroh::Endpoint::builder(Minimal)
             .secret_key(self.secret_key.clone())
             .alpns(vec![IROH_CONTROL_ALPN.to_vec()])
-            .relay_mode(self.relay_mode());
-        #[cfg(feature = "iroh-test-relay")]
-        let builder = if self.trust_test_relay {
-            builder.ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
-        } else {
-            builder
-        };
-        builder
+            .relay_mode(self.relay_mode())
             .clear_address_lookup()
             .bind()
             .await
@@ -643,7 +624,7 @@ mod tests {
 
     #[tokio::test]
     async fn timed_out_websocket_upgrade_redials_before_the_next_upgrade() {
-        use tokio::io::AsyncWriteExt as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let mut secret = [0u8; 32];
         getrandom::fill(&mut secret).unwrap();

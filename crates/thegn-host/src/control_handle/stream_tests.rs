@@ -24,6 +24,7 @@ fn hello() -> EventFrame {
         server: "test".into(),
         scopes: Vec::new(),
         features: Vec::new(),
+        limits: Box::default(),
     })
 }
 

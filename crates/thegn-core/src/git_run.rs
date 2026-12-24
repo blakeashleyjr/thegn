@@ -128,6 +128,18 @@ pub fn run_command(cmd: &mut Command, policy: &GitPolicy, cancel: &AtomicBool) -
     run_command_with_cleanup_requirement(cmd, policy, cancel, false)
 }
 
+/// [`run_command`] with `input` fed to the command's stdin, for Git's batch
+/// (`--stdin`) modes. Blocking, with the same bounded capture.
+pub fn run_command_with_input(
+    cmd: &mut Command,
+    policy: &GitPolicy,
+    input: &[u8],
+    cancel: &AtomicBool,
+) -> GitOutcome {
+    let (run, _feed) = thegn_proc::run_with_input(cmd, &limits_for(policy), input, cancel);
+    outcome_from_run(run, policy)
+}
+
 /// Execute with the same bounds as [`run_command`], but report ordinary
 /// outcomes only when the process container is drained and the leader reaped.
 pub fn run_command_confirmed(
@@ -138,13 +150,8 @@ pub fn run_command_confirmed(
     run_command_with_cleanup_requirement(cmd, policy, cancel, true)
 }
 
-fn run_command_with_cleanup_requirement(
-    cmd: &mut Command,
-    policy: &GitPolicy,
-    cancel: &AtomicBool,
-    require_cleanup: bool,
-) -> GitOutcome {
-    let limits = Limits {
+fn limits_for(policy: &GitPolicy) -> Limits {
+    Limits {
         quiesce_after_leader: Some(Duration::ZERO),
         term_grace: Duration::from_millis(200),
         reader_grace: Duration::from_millis(100),
@@ -155,7 +162,16 @@ fn run_command_with_cleanup_requirement(
             cap: policy.stderr_tail,
         },
         ..Limits::silent(policy.deadline)
-    };
+    }
+}
+
+fn run_command_with_cleanup_requirement(
+    cmd: &mut Command,
+    policy: &GitPolicy,
+    cancel: &AtomicBool,
+    require_cleanup: bool,
+) -> GitOutcome {
+    let limits = limits_for(policy);
     let run = thegn_proc::run(cmd, &limits, cancel);
     let run = match &run.end {
         End::Spawn(error)

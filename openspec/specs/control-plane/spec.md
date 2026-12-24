@@ -429,6 +429,13 @@ and unavailable pairing data SHALL remain unknown and make the overall posture
 incomplete unless a known finding already determines the result. An absent
 state database SHALL report an empty pairing set.
 
+#### Scenario: Pairing redeem flood is admission-limited
+
+- **WHEN** unauthenticated `POST /v1/pair` requests exceed 10 per second
+  (burst 20) or 2 concurrent redeems on one listener state
+- **THEN** the excess requests get `429 rate_limited` with `Retry-After` and
+  do not read the control store
+
 #### Scenario: Headless Sprites credentials are implicit
 
 - **WHEN** doctor inspects a Sprites provider env whose `model_credentials` was
@@ -812,6 +819,33 @@ query fields with JSON `null` SHALL be omitted where the route treats them as
 absent; unsupported fields on strict query routes SHALL be retained for handler
 validation, including when their value is null. Other `POST` parameters SHALL
 remain in the JSON body.
+Query parameter names SHALL be percent-encoded as values are.
+An empty, `.` or `..` path value SHALL be rejected.
+The daemon's clients SHALL share one implementation of these rules.
+
+### Requirement: The client library covers every routed capability
+
+One route table SHALL list each routed capability with its method, path, path
+parameters, request type and reply type.
+`API_CALLS`, `ROUTE_TYPES` and the typed `thegn-client` builders SHALL be
+generated from that table.
+The client library SHALL offer a typed builder for every routed row, including a
+typed stream entry point for each streaming route, and a generic call by
+capability id that follows the routing rules above.
+A generic call to a streaming route SHALL be refused.
+A builder whose request and reply DTOs are in the shared wire-type crate SHALL
+name them in its signature.
+The rows that are still untyped SHALL be pinned and may only shrink.
+
+#### Scenario: A routed row without a typed builder fails
+
+- **WHEN** the set of typed builders differs from the set of routed capabilities
+- **THEN** a test fails naming the difference
+
+#### Scenario: A builder's types differ from the route table
+
+- **WHEN** a row names a wire type and its builder does not use it
+- **THEN** a test fails unless the row is in the pinned untyped list
 
 ### Requirement: Security-relevant OpenSpec fields need a daemon honoured echo
 
@@ -830,6 +864,12 @@ established.
 - **THEN** the client kills the new session and returns `daemon-skew` naming
   `secret_env_file_path`
 
+#### Scenario: A client library open against an older daemon
+
+- **WHEN** a typed or generic `thegn-client` `sessions.open` sends a
+  security-relevant field and the reply does not list it in `honoured`
+- **THEN** the client kills the new session and returns its daemon-skew error
+
 ### Requirement: The control wire schema is pinned
 
 The control API's wire types SHALL derive a JSON schema emitted to `docs/api/control-v1.json`, and a snapshot test SHALL fail on any wire change that does not regenerate the file (`THEGN_UPDATE_SNAPSHOTS=1`).
@@ -841,6 +881,22 @@ The number of inline shapes in `ROUTE_TYPES` SHALL be pinned and may only shrink
 
 - **WHEN** a control wire type changes shape without the snapshot being regenerated
 - **THEN** the snapshot test fails naming the drift
+
+#### Scenario: Lead and worker capabilities publish typed schemas
+
+- **WHEN** an orchestrator reads the control schema for Lead, approval,
+  automation or worker capabilities
+- **THEN** each request and reply refers to a registered wire DTO, and each
+  request accepted by the Lead skill can be constructed from that schema
+
+#### Scenario: Empty control requests reject undeclared fields
+
+- **WHEN** a client calls `producers.status`, `automations.pause` or
+  `automations.resume`
+- **THEN** the request body is the published empty request DTO and unknown
+  fields are rejected
+- **AND** malformed Lead request bodies are authorized before the HTTP adapter
+  returns its body error
 
 ### Requirement: The gRPC transport is retired
 
@@ -2139,6 +2195,32 @@ echoed in peer metadata on both human and JSON paths.
 - **WHEN** the invited peer cannot reach an explicit IP socket address
 - **THEN** connection fails with a direct-connect error; the client does not
   query an address lookup service or fall back to a relay
+
+### Requirement: Direct Iroh control listener bounds unauthenticated connections
+
+The direct Iroh control listener SHALL admit at most 8 concurrent connections
+that have not yet passed credential authentication (a bearer token or
+WebSocket ticket) in addition to its per-endpoint and per-peer limits. A
+connection SHALL leave that pre-auth pool once one of its requests passes
+credential authentication, and SHALL be closed if none does within 5 seconds of
+admission. A connection whose endpoint id equals the `bound_peer` of a live
+(approved, unrevoked, unexpired) token SHALL bypass the pre-auth pool and its
+deadline. Unauthenticated `/health` requests and requests awaiting pairing
+approval SHALL NOT promote a connection, so such clients are dropped after 5
+seconds and re-dial.
+
+#### Scenario: Free endpoint ids cannot lock out a bound client
+
+- **WHEN** an attacker holds the 8 pre-auth slots with idle connections from
+  freshly generated endpoint ids and dials further connections
+- **THEN** the further unbound connections are closed with
+  `too many unauthenticated connections`, and a client whose endpoint id is the
+  `bound_peer` of a live token still connects and is served
+
+#### Scenario: Silent connection hits the pre-auth deadline
+
+- **WHEN** a connection sends no credential-authenticated request for 5 seconds
+- **THEN** the listener closes it and frees its pre-auth slot
 
 ### Requirement: Direct Iroh control connections multiplex bounded streams
 
