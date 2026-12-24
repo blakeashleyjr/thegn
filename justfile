@@ -1407,10 +1407,13 @@ mobile-remote host="" step="" *args:
     scripts/mobile-remote.sh "$@"
 
 # Static guard for the androidenv mobile shell (THE-3128): NDK r28+, scoped
-# licence/unfree, README versions match flake.nix. No nix, no network.
+# licence/unfree, README versions match flake.nix. Also checks that the mobile
+# spike lockfile matches the root Cargo.lock (THE-4399). No nix, no network.
 test-mobile-tools:
     python3 -B test/mobile/androidenv_shell_test.py
     python3 -B test/mobile/androidenv_shell_test.py --selftest
+    python3 -B test/mobile/spike_lock_parity_test.py
+    python3 -B test/mobile/spike_lock_parity_test.py --selftest
     bash test/mobile/step-selftest.sh
 
 # Hermetic evidence-runner checks and the opt-in macOS OCI runtime capture.

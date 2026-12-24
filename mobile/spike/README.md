@@ -14,10 +14,14 @@ untyped JSON, direct or through a relay. M-SHIP-6 deletes this directory.
 
 Because the lockfile is separate, the repo's `cargo deny` and
 third-party-notices checks do not see this package's dependencies. That is
-accepted for a throwaway spike. The lockfile was pruned from the root
-`Cargo.lock`, so every version in it (iroh 1.6.0 included) matches the root.
-iroh's default features use the `ring` crypto backend, so the Android build
-needs no cmake.
+accepted for a throwaway spike. The lockfile is the root `Cargo.lock` pruned by
+cargo, so every version in it (iroh 1.6.0 included) matches the root;
+`just test-mobile-tools` checks that. To regenerate it, copy the root
+`Cargo.lock` to `mobile/spike/core/` and run
+`cargo metadata --manifest-path mobile/spike/core/Cargo.toml` (never
+`cargo update`). A workspace version bump needs the same regeneration, because
+`release prepare` updates only the root lock. iroh's default features use the
+`ring` crypto backend, so the Android build needs no cmake.
 
 ## API
 
@@ -108,6 +112,6 @@ transports from the client endpoint; a relay-only invite by itself can still
 upgrade to a direct path when IP transports are available. Keep the reported
 path as the observed result.
 
-The standalone package has 727 dependencies in its lockfile. Repository
+The standalone package lists 391 packages in its lockfile. Repository
 `cargo deny` and third-party-notices checks do not inspect this lockfile; that
 is accepted for this throwaway spike and M-SHIP-6 deletes the package.
