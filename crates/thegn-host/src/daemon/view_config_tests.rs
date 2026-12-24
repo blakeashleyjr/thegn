@@ -222,6 +222,192 @@ fn worktree_projection_includes_workspace_and_repository_layers_in_order() {
     );
 }
 
+// --- the theme and ui sections ------------------------------------------------------
+
+/// Every scalar key a client follows: its table, a non-default assignment, and
+/// where the projection carries it. The color keys have their own test.
+const CLIENT_KEYS: &[[&str; 3]] = &[
+    ["theme", "preset = 'nord'", "/theme/preset"],
+    ["theme", "accent = '#010203'", "/theme/tokens/accent"],
+    ["theme", "focus_border = '#010203'", "/theme/tokens/focus"],
+    ["theme", "pane_padding = 2", "/ui/density/pane_padding"],
+    ["theme", "mascot_motion = 'still'", "/ui/motion/mascot"],
+    [
+        "clipboard",
+        "copy_on_select = false",
+        "/ui/input/copy_on_select",
+    ],
+    [
+        "clipboard",
+        "allow_pane_writes = true",
+        "/ui/input/allow_pane_writes",
+    ],
+    [
+        "clipboard",
+        "word_separators = ' /'",
+        "/ui/input/word_separators",
+    ],
+    ["stats.alerts", "toast = true", "/ui/toast/stats_alerts"],
+    [
+        "palette",
+        "content_max_results = 7",
+        "/ui/palette/content_max_results",
+    ],
+    [
+        "palette",
+        "file_max_results = 7",
+        "/ui/palette/file_max_results",
+    ],
+    [
+        "palette",
+        "symbol_max_results = 7",
+        "/ui/palette/symbol_max_results",
+    ],
+    [
+        "palette",
+        "content_search_hidden = true",
+        "/ui/palette/content_search_hidden",
+    ],
+    [
+        "palette",
+        "atuin_history = true",
+        "/ui/palette/atuin_history",
+    ],
+];
+
+fn projection_json(config: &Config) -> serde_json::Value {
+    serde_json::to_value(config_projection(config, &[], &[], 1)).unwrap()
+}
+
+#[test]
+fn every_client_relevant_key_appears_in_the_projection() {
+    let base = Config::default();
+    let before = projection_json(&base);
+    for [table, assignment, pointer] in CLIENT_KEYS {
+        let edited = toml::from_str::<Config>(&format!("[{table}]\n{assignment}\n")).unwrap();
+        let old = before.pointer(pointer);
+        assert!(old.is_some(), "{pointer} is not projected");
+        assert_ne!(
+            old,
+            projection_json(&edited).pointer(pointer),
+            "[{table}] {assignment}"
+        );
+        assert_eq!(
+            changed_topics(&base, &edited),
+            [TopicId::Config],
+            "[{table}] {assignment}"
+        );
+    }
+}
+
+#[test]
+fn every_theme_color_and_hue_key_appears_as_a_token() {
+    use thegn_core::config::{ThemeColors, ThemeHues};
+    let set = || Some("#010203".to_owned());
+    // Spelled out, so a new key does not compile until it is listed.
+    let colors = ThemeColors {
+        bg0: set(),
+        bg1: set(),
+        panel: set(),
+        panel_alt: set(),
+        panel2: set(),
+        raise: set(),
+        border: set(),
+        text: set(),
+        dim: set(),
+        faint: set(),
+        ghost: set(),
+        ghost2: set(),
+        ghost3: set(),
+        shadow_bg: set(),
+        shadow_fg: set(),
+        chip_fg: set(),
+        activity_active: set(),
+        activity_waiting: set(),
+        activity_done: set(),
+    };
+    let hues = ThemeHues {
+        teal: set(),
+        magenta: set(),
+        purple: set(),
+        green: set(),
+        amber: set(),
+        red: set(),
+        blue: set(),
+        orange: set(),
+    };
+    for (table, keys) in [
+        ("colors", serde_json::to_value(&colors).unwrap()),
+        ("hues", serde_json::to_value(&hues).unwrap()),
+    ] {
+        for key in keys.as_object().unwrap().keys() {
+            let text = format!("[theme.{table}]\n{key} = '#010203'\n");
+            let edited = toml::from_str::<Config>(&text).unwrap();
+            let theme = config_projection(&edited, &[], &[], 1).theme;
+            assert_eq!(
+                theme.tokens.get(key).map(String::as_str),
+                Some("1;2;3"),
+                "{text}"
+            );
+            assert_eq!(
+                changed_topics(&Config::default(), &edited),
+                [TopicId::Config],
+                "{text}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_theme_edit_reaches_a_config_subscriber_with_a_new_generation() {
+    let state = IsolatedState::new();
+    let svc = service(&state, Config::default());
+    let mut sub = svc.views.connect();
+    sub.control.subscribe(&[TopicId::Config]);
+    let first = next_config(&mut sub).await;
+    assert_eq!(first.generation, 1);
+    assert_eq!(first.theme.preset, "prism");
+
+    // A reload that changes nothing here keeps the generation.
+    apply(&svc, Arc::new(with_weather("Oslo")));
+    let mut themed = with_weather("Oslo");
+    themed.theme.preset = "nord".into();
+    themed.theme.colors.bg0 = Some("#010203".into());
+    let palette = themed.palette();
+    assert_eq!(apply(&svc, Arc::new(themed)), [TopicId::Config]);
+    let second = next_config(&mut sub).await;
+    assert_eq!(second.generation, 2);
+    assert_eq!(second.theme.preset, "nord");
+    assert_eq!(second.theme.tokens["bg0"], "1;2;3");
+    assert_eq!(second.theme.palette(), Some(palette));
+}
+
+#[tokio::test]
+async fn a_selected_user_theme_is_resolved_from_its_file() {
+    let _state = IsolatedState::new();
+    let palette = thegn_core::theme::Palette {
+        bg0: "1;2;3".into(),
+        ..Default::default()
+    };
+    let user = UserTheme::from_palette("paperback", &palette);
+    let dir = thegn_core::util::thegn_config_dir().join("themes");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("paperback.toml"), user.to_toml().unwrap()).unwrap();
+    let mut config = Config::default();
+    assert!(
+        user_themes(&config).await.is_empty(),
+        "a built-in preset reads no file"
+    );
+    // The config stores a user theme's ID; its name selects it too.
+    for selection in [user.id().to_string(), "paperback".to_owned()] {
+        config.theme.preset = selection;
+        let users = user_themes(&config).await;
+        let theme = config_projection(&config, &[], &users, 1).theme;
+        assert_eq!(theme.preset, "paperback");
+        assert_eq!(theme.tokens["bg0"], "1;2;3");
+    }
+}
+
 // --- the current-configuration cell -------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -710,6 +710,7 @@ impl Shell {
             .as_deref()
             .and_then(|name| Theme::resolve(name, &opts.config.themes))
         {
+            app.theme_pinned = true;
             app.theme = if opts.config.high_contrast {
                 t.high_contrast()
             } else {

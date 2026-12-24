@@ -3334,6 +3334,18 @@
       "archive_path": "openspec/changes/archive/2026-09-30-preserve-winning-host-environment/"
     },
     {
+      "change": "project-client-config",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3998",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Widen the config topic into a versioned client projection: the resolved theme, the presentation settings and a generation. The graphical client follows the daemon's theme live. Following the presentation settings remains open."
+    },
+    {
       "change": "prove-bwrap-userns",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

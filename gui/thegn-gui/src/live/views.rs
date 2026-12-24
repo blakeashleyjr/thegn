@@ -334,6 +334,10 @@ pub(super) fn body_from_wire(d: &ViewData) -> ViewBody {
             keybinds: v.keybinds.clone(),
             keybind_layers: v.keybind_layers.clone(),
             worktree_keybind_layers: v.worktree_keybind_layers.clone(),
+            theme: v.theme.palette().map(|palette| crate::net::DaemonTheme {
+                name: v.theme.preset.clone(),
+                palette,
+            }),
         }),
         // A body of a topic this build knows that it could not decode.
         ViewData::Malformed => ViewBody::Malformed,

@@ -253,6 +253,11 @@ impl ViewStore {
         }
     }
 
+    /// The daemon's resolved theme, once received.
+    pub fn config_theme(&self) -> Option<&crate::net::DaemonTheme> {
+        self.config_keybinds()?.theme.as_ref()
+    }
+
     /// The daemon's full normal keybinding projection, once received.
     pub fn config_keybinds(&self) -> Option<&crate::net::ConfigData> {
         match &self.entries.get(&Topic::Config)?.body {

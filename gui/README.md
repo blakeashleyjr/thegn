@@ -449,7 +449,8 @@ decisions; painting is `view/surface.rs` and `view/toasts.rs`).
   Esc puts the old theme back), font size, frame latency, reduced motion, high
   contrast,
   blinking cursor, copy on select, OSC 52 writes, **app keys first** and
-  Option-as-Meta. Each change is applied at once and saved: `gui.toml` is edited
+  Option-as-Meta. Until a theme is chosen here or with `--theme`, the client
+  follows the daemon's `[theme]` live. Each change is applied at once and saved: `gui.toml` is edited
   in place (comments and `[keybinds]` survive), `localStorage["thegn.config"]` in
   the browser. "App keys first" makes F1 and the other chords the app shares with
   terminal programs win over the program; the masthead shows an `APP KEYS` chip

@@ -2088,7 +2088,8 @@ impl TopicBuilder for ServiceBuilder {
                 }
                 TopicId::Config => {
                     super::view_config::ensure_watching(&svc);
-                    let config = super::view_config::current(&svc);
+                    let (config, generation) = super::view_config::current_with_generation(&svc);
+                    let user_themes = super::view_config::user_themes(&config).await;
                     let worktrees = svc
                         .with_db(thegn_core::store::WorkspaceStore::worktrees)
                         .await
@@ -2105,7 +2106,12 @@ impl TopicBuilder for ServiceBuilder {
                             )
                         })
                         .collect();
-                    fitted(super::view_config::keybind_projection(&config, &contexts))
+                    fitted(super::view_config::config_projection(
+                        &config,
+                        &contexts,
+                        &user_themes,
+                        generation,
+                    ))
                 }
                 TopicId::Weather => {
                     super::view_config::ensure_watching(&svc);
