@@ -1439,6 +1439,14 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     } else {
         None
     };
+    // A timed-out run leaves the session (and its machine) running: record a
+    // durable stop for when that session exits (THE-4128). Never changes the
+    // agent's exit code.
+    let stop_after_exit = if matches!(status, WaitStatus::Timeout) && !keep_running {
+        record_stop_after_exit(cfg, &client, &wt, &info.id).await
+    } else {
+        None
+    };
     let mut obj = serde_json::json!({
         "session": info.id,
         "row": row,
@@ -1471,6 +1479,16 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     if let (Some(c), Some(map)) = (&row_close, obj.as_object_mut()) {
         map.insert("row_close".to_string(), c.json());
     }
+    if let (Some(s), Some(map)) = (&stop_after_exit, obj.as_object_mut()) {
+        let v = match s {
+            StopAfterExit::Recorded => serde_json::json!({ "recorded": true }),
+            StopAfterExit::Stopped(o) => {
+                serde_json::json!({ "recorded": true, "stopped": o.json() })
+            }
+            StopAfterExit::Failed(e) => serde_json::json!({ "recorded": false, "error": e }),
+        };
+        map.insert("stop_after_exit".to_string(), v);
+    }
     let (human_warning, process_code) =
         project_wait_result_warning(status, &harness, &raw, &mut obj);
     if json {
@@ -1489,6 +1507,17 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                 "[agent run: timed out after {timeout_secs}s; session {id} is still running — \
                  `thegn session wait {id}` or `thegn session close {id}`]"
             ),
+        }
+        match &stop_after_exit {
+            Some(StopAfterExit::Recorded) => outln!(
+                "[agent run: the machine is stopped once session {id} exits (it bills while started)]"
+            ),
+            Some(StopAfterExit::Stopped(o)) => outln!("{}", o.line()),
+            Some(StopAfterExit::Failed(e)) => outln!(
+                "[agent run: could not record the stop for session {id}: {e}; stop it with \
+                 `thegn env down --stop --worktree {wt}`]"
+            ),
+            None => {}
         }
         if let Some(hint) = hint {
             outln!("[agent run: hint: {hint}]");
@@ -1787,8 +1816,8 @@ pub(crate) fn close_result(res: Result<TrackedClose>) -> RowCloseOutcome {
 }
 
 /// The sandbox a post-run stop would park.
-struct StopTarget {
-    kind: EnvProviderKind,
+pub(crate) struct StopTarget {
+    pub(crate) kind: EnvProviderKind,
     provider: thegn_core::config::EnvProviderConfig,
     name: String,
 }
@@ -1797,7 +1826,7 @@ struct StopTarget {
 /// the explicit park does. `None` when the worktree is not remote, the env is
 /// not a provider env, or the binding is unreadable. Blocking (DB reads): call
 /// it from `spawn_blocking`; the `Db` handle never crosses an await.
-fn stop_target_blocking(cfg: &Config, wt: &str) -> Option<StopTarget> {
+pub(crate) fn stop_target_blocking(cfg: &Config, wt: &str) -> Option<StopTarget> {
     use std::path::Path;
     let loc = thegn_core::remote::GitLoc::for_worktree(Path::new(wt));
     if !loc.is_remote() {
@@ -1850,6 +1879,131 @@ fn stop_target_blocking(cfg: &Config, wt: &str) -> Option<StopTarget> {
     })
 }
 
+/// Pull back (unless `pulled`), then park the target sandbox and drop its
+/// machine0 bridge. Blocking: provider calls run on their own runtime thread,
+/// so call it from `spawn_blocking`, never on the async loop.
+pub(crate) fn park_target_blocking(
+    cfg: &Config,
+    wt: &str,
+    target: StopTarget,
+    pulled: bool,
+) -> Result<()> {
+    let StopTarget { provider, name, .. } = target;
+    if !pulled {
+        crate::provider_git::pull_back_if_provider(cfg, wt).map_err(|e| {
+            anyhow::anyhow!("left running: the pull before the stop failed: {e:#}")
+        })?;
+    }
+    let Some(api) = crate::provider_factory::provider_for_named(&provider, &name) else {
+        anyhow::bail!(
+            "provider {} is not configured (token unset?)",
+            provider.provider
+        );
+    };
+    crate::agent::block_on_provider(|| async { api.suspend(&name).await })?;
+    crate::machine0_bridge::clear(&name);
+    Ok(())
+}
+
+/// What a timed-out run did about the stop.
+enum StopAfterExit {
+    /// The intent is recorded; the daemon's session-exit hook stops the machine.
+    Recorded,
+    /// The session had already exited by the time the intent was written.
+    Stopped(StopOutcome),
+    /// The intent could not be recorded.
+    Failed(String),
+}
+
+/// `ui_state` scope holding the durable "stop once this session exits" intent
+/// (THE-4128): key = normalized worktree, value = the timed-out session id.
+/// An intent whose session exits while another session is still live is left
+/// unclaimed until the next timeout overwrites it; that is expected.
+pub(crate) const STOP_AFTER_EXIT_SCOPE: &str = "agent_run_stop_after_exit";
+
+/// The intent key for a worktree (same normalization as `other_live_sessions`).
+pub(crate) fn stop_intent_key(wt: &str) -> String {
+    wt.trim_end_matches('/').to_string()
+}
+
+/// Pure: whether a timed-out `agent run --wait` records a stop for when its
+/// session exits, i.e. exactly when `should_stop_after_run` would hold had it
+/// exited. Other live sessions are judged at exit time, not here.
+pub(crate) fn should_record_stop_after_exit(
+    kind: EnvProviderKind,
+    keep_running: bool,
+    status: WaitStatus,
+) -> bool {
+    matches!(status, WaitStatus::Timeout) && should_stop_after_run(kind, keep_running, 0, true)
+}
+
+/// Claim the recorded intent for `session` by compare-and-delete: true exactly
+/// once, and only when the intent was recorded for that same session.
+pub(crate) fn claim_stop_after_exit(db: &Db, worktree: &str, session: &str) -> Result<bool> {
+    db.del_ui_state_if(STOP_AFTER_EXIT_SCOPE, &stop_intent_key(worktree), session)
+}
+
+/// After a timeout: record the stop intent for the still-running session. If
+/// the session exited before the write landed (the exit hook already ran),
+/// claim it back and stop now. `None` when no stop applies.
+async fn record_stop_after_exit(
+    cfg: &Config,
+    client: &ControlClient,
+    wt: &str,
+    own: &str,
+) -> Option<StopAfterExit> {
+    let recorded = {
+        let cfg = cfg.clone();
+        let wt = wt.to_string();
+        let own = own.to_string();
+        tokio::task::spawn_blocking(move || -> Result<bool> {
+            let Some(target) = stop_target_blocking(&cfg, &wt) else {
+                return Ok(false);
+            };
+            if !should_record_stop_after_exit(target.kind, false, WaitStatus::Timeout) {
+                return Ok(false);
+            }
+            Db::open()?.set_ui_state(STOP_AFTER_EXIT_SCOPE, &stop_intent_key(&wt), &own)?;
+            Ok(true)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("agent run stop-intent task failed: {e}"))
+        .and_then(|r| r)
+    };
+    match recorded {
+        Ok(false) => return None,
+        Ok(true) => {}
+        Err(e) => return Some(StopAfterExit::Failed(format!("{e:#}"))),
+    }
+    // The session may have exited between the timeout and the write.
+    let gone = match client.sessions().await {
+        Ok(sessions) => sessions
+            .iter()
+            .find(|s| s.id == own)
+            .is_none_or(|s| s.exited_at_ms.is_some()),
+        Err(_) => false,
+    };
+    if !gone {
+        return Some(StopAfterExit::Recorded);
+    }
+    let claimed = {
+        let wt = wt.to_string();
+        let own = own.to_string();
+        tokio::task::spawn_blocking(move || claim_stop_after_exit(&Db::open()?, &wt, &own))
+            .await
+            .map_err(|e| anyhow::anyhow!("agent run stop-intent task failed: {e}"))
+            .and_then(|r| r)
+    };
+    match claimed {
+        Ok(true) => stop_after_run(cfg, client, wt, own, false)
+            .await
+            .map(StopAfterExit::Stopped),
+        // Another consumer (the exit hook) already took it.
+        Ok(false) => Some(StopAfterExit::Recorded),
+        Err(e) => Some(StopAfterExit::Failed(format!("{e:#}"))),
+    }
+}
+
 /// After an observed exit: park a Fly / machine0 sandbox that no other live
 /// session uses. `None` when no stop applies. Provider calls run in
 /// `spawn_blocking`, never on the async loop.
@@ -1888,21 +2042,7 @@ async fn stop_after_run(
     let cfg_owned = cfg.clone();
     let wt_owned = wt.to_string();
     let res = tokio::task::spawn_blocking(move || {
-        let StopTarget { provider, name, .. } = target;
-        if !pulled {
-            crate::provider_git::pull_back_if_provider(&cfg_owned, &wt_owned).map_err(|e| {
-                anyhow::anyhow!("left running: the pull before the stop failed: {e:#}")
-            })?;
-        }
-        let Some(api) = crate::provider_factory::provider_for_named(&provider, &name) else {
-            anyhow::bail!(
-                "provider {} is not configured (token unset?)",
-                provider.provider
-            );
-        };
-        crate::agent::block_on_provider(|| async { api.suspend(&name).await })?;
-        crate::machine0_bridge::clear(&name);
-        Ok(())
+        park_target_blocking(&cfg_owned, &wt_owned, target, pulled)
     })
     .await
     .map_err(|e| anyhow::anyhow!("agent run stop task failed: {e}"))
@@ -3937,6 +4077,56 @@ mod tests {
         assert!(pull_completed_for_stop(Some(&nothing)));
         let ok = pull_result(Ok(Some("up to date".into())));
         assert!(pull_completed_for_stop(Some(&ok)));
+    }
+
+    /// THE-4128: which kinds record a stop-after-exit intent on timeout.
+    #[test]
+    fn should_record_stop_after_exit_table() {
+        for kind in [EnvProviderKind::Fly, EnvProviderKind::Machine0] {
+            assert!(should_record_stop_after_exit(
+                kind,
+                false,
+                WaitStatus::Timeout
+            ));
+            assert!(!should_record_stop_after_exit(
+                kind,
+                true,
+                WaitStatus::Timeout
+            ));
+            assert!(!should_record_stop_after_exit(
+                kind,
+                false,
+                WaitStatus::Exited(Some(0))
+            ));
+        }
+        for kind in [EnvProviderKind::Sprites, EnvProviderKind::Vercel] {
+            assert!(!should_record_stop_after_exit(
+                kind,
+                false,
+                WaitStatus::Timeout
+            ));
+        }
+    }
+
+    #[test]
+    fn stop_intent_claim_is_once_and_session_scoped() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open().expect("open db");
+        db.set_ui_state(STOP_AFTER_EXIT_SCOPE, "/wt/a", "s1")
+            .expect("record");
+        assert!(!claim_stop_after_exit(&db, "/wt/a/", "s2").expect("other session"));
+        assert!(
+            db.get_ui_state(STOP_AFTER_EXIT_SCOPE, "/wt/a")
+                .expect("get")
+                .is_some()
+        );
+        assert!(claim_stop_after_exit(&db, "/wt/a", "s1").expect("claim"));
+        assert!(
+            db.get_ui_state(STOP_AFTER_EXIT_SCOPE, "/wt/a")
+                .expect("get")
+                .is_none()
+        );
+        assert!(!claim_stop_after_exit(&db, "/wt/a", "s1").expect("second claim"));
     }
 
     /// b162 D5: which kinds `agent run --wait` stops after the exit.
