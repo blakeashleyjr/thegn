@@ -89,6 +89,11 @@ pub use thegn_core::control_dto::{
     WorktreeInfo, WorktreeRemoveReply, WorktreeRemoveReq, WorktreeRenameReq,
 };
 pub use thegn_core::control_dto::{
+    CiRunsQuery, CiRunsReply, EmptyRequest, GitFileStatus, GitStatusReply, PrStatusReply,
+    PrStatusRow,
+    ProfileEnvReply, ProfileServerEnv,
+};
+pub use thegn_core::control_dto::{
     ForwardAddReply, ForwardAddReq, ForwardRemoveReply, ForwardRemoveReq, ShareStartReply,
     ShareStartReq, ShareStopReply, ShareStopReq,
 };
@@ -402,61 +407,6 @@ pub struct IssueListing {
     /// True only when every configured account answered completely.
     pub complete: bool,
     pub incomplete: Vec<IssueListGap>,
-}
-
-/// One changed file in a worktree (the mobile stage/commit contract).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct GitFileStatus {
-    pub path: String,
-    /// Porcelain-style two-letter code (`"M "`, `" M"`, `"??"`, …).
-    pub code: String,
-    /// The file's worktree blob id (`git hash-object`): the `expected_blob` a
-    /// `git.discard` of this row must echo. Empty when the file has none.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub blob: String,
-}
-
-/// One worktree's cached PR facts (the `pr.status` verb). Projected from the
-/// daemon's `pr_cache` table — a TTL'd read-through cache of the forge's
-/// answer, so `fetched_at` tells the client how stale the row is (the forge
-/// itself stays the source of truth).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct PrStatusRow {
-    /// Absolute worktree path the PR is cached for.
-    pub worktree: String,
-    /// The PR's head branch.
-    pub branch: String,
-    pub number: u64,
-    pub title: String,
-    /// Forge state word: `OPEN` | `CLOSED` | `MERGED`.
-    pub state: String,
-    pub url: String,
-    #[serde(default)]
-    pub is_draft: bool,
-    /// Unix seconds the cache row was fetched at.
-    pub fetched_at: i64,
-}
-
-/// Cached CI run history projected through the control plane. `runs` is kept
-/// as JSON because the provider-neutral CI model intentionally belongs to
-/// `thegn-core` without a control-wire schema dependency; the response still
-/// carries its source (`cache`, `provider`, or `stale-cache`) and timestamp
-/// explicitly.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct CiRunsReply {
-    pub worktree: String,
-    pub runs: serde_json::Value,
-    /// Malformed rows discarded from provider output or cached values.
-    #[serde(default)]
-    pub discarded_rows: usize,
-    pub source: String,
-    pub fetched_at: i64,
-    /// Provider operations available for runs and jobs in this response.
-    #[serde(default)]
-    pub caps: CiControlCaps,
-    /// Why a cached list was served after a failed or incomplete provider read (`source == "stale-cache"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stale_reason: Option<String>,
 }
 
 /// One cache-first CI log projection. Entries contain only the bounded,

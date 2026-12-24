@@ -842,6 +842,22 @@ The number of inline shapes in `ROUTE_TYPES` SHALL be pinned and may only shrink
 - **WHEN** a control wire type changes shape without the snapshot being regenerated
 - **THEN** the snapshot test fails naming the drift
 
+#### Scenario: Lead and worker capabilities publish typed schemas
+
+- **WHEN** an orchestrator reads the control schema for Lead, approval,
+  automation or worker capabilities
+- **THEN** each request and reply refers to a registered wire DTO, and each
+  request accepted by the Lead skill can be constructed from that schema
+
+#### Scenario: Empty control requests reject undeclared fields
+
+- **WHEN** a client calls `producers.status`, `automations.pause` or
+  `automations.resume`
+- **THEN** the request body is the published empty request DTO and unknown
+  fields are rejected
+- **AND** malformed Lead request bodies are authorized before the HTTP adapter
+  returns its body error
+
 ### Requirement: The gRPC transport is retired
 
 The daemon SHALL NOT serve a gRPC transport. The catalog SHALL have no gRPC

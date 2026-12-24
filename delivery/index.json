@@ -18,7 +18,7 @@
     "Sandbox & Remote 05: macOS",
     "Sandbox & Remote 06: Windows",
     "Host Lifecycle & Reliability",
-    "Thegn hosted execution \u2014 pools and recovery"
+    "Thegn hosted execution — pools and recovery"
   ],
   "entries": [
     {
@@ -198,7 +198,7 @@
       "owners": [
         {
           "issue": "THE-2854",
-          "project": "Thegn hosted execution \u2014 pools and recovery"
+          "project": "Thegn hosted execution — pools and recovery"
         }
       ],
       "summary": "Claude Cloud task dispatch, follow-ups, routine triggers, and safe provider diagnostics."
@@ -214,39 +214,39 @@
         },
         {
           "issue": "THE-2874",
-          "project": "Thegn hosted execution \u2014 pools and recovery"
+          "project": "Thegn hosted execution — pools and recovery"
         },
         {
           "issue": "THE-2876",
-          "project": "Thegn hosted execution \u2014 pools and recovery"
+          "project": "Thegn hosted execution — pools and recovery"
         },
         {
           "issue": "THE-2877",
-          "project": "Thegn hosted execution \u2014 pools and recovery"
+          "project": "Thegn hosted execution — pools and recovery"
         },
         {
           "issue": "THE-2880",
-          "project": "Thegn hosted execution \u2014 pools and recovery"
+          "project": "Thegn hosted execution — pools and recovery"
         },
         {
           "issue": "THE-2881",
-          "project": "Thegn hosted execution \u2014 pools and recovery"
+          "project": "Thegn hosted execution — pools and recovery"
         },
         {
           "issue": "THE-2882",
-          "project": "Thegn hosted execution \u2014 pools and recovery"
+          "project": "Thegn hosted execution — pools and recovery"
         },
         {
           "issue": "THE-2868",
-          "project": "Thegn hosted execution \u2014 pools and recovery"
+          "project": "Thegn hosted execution — pools and recovery"
         },
         {
           "issue": "THE-2875",
-          "project": "Thegn hosted execution \u2014 pools and recovery"
+          "project": "Thegn hosted execution — pools and recovery"
         },
         {
           "issue": "THE-2887",
-          "project": "Thegn hosted execution \u2014 pools and recovery"
+          "project": "Thegn hosted execution — pools and recovery"
         }
       ],
       "summary": "Substrate-free worker contract and routing policy, with Codex Cloud and OpenAI Agents kind registration, config, admission, and channel gating; provider adapters and transport verification remain open."
@@ -349,6 +349,18 @@
       "summary": "Host substrate exists; readiness UI, warm volumes, and cloud lowering remain."
     },
     {
+      "change": "add-instance-config-overlay",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4037",
+          "project": "Alpha Reliability & State Compatibility"
+        }
+      ],
+      "summary": "Second instance reads the shared workspace config with a per-instance overlay; keyring service follows the instance."
+    },
+    {
       "change": "add-issue-autopilot",
       "lifecycle": "proposed",
       "disposition": "strategic-unstarted",
@@ -383,7 +395,7 @@
         },
         {
           "issue": "THE-2575",
-          "project": "Thegn hosted execution \u2014 pools and recovery"
+          "project": "Thegn hosted execution — pools and recovery"
         }
       ],
       "summary": "Shared job contracts and durable, verified CAS pins are specified; durable queue and executor conformance remain open."
@@ -1154,7 +1166,7 @@
       "owners": [
         {
           "issue": "THE-2332",
-          "project": "Thegn hosted execution \u2014 pools and recovery"
+          "project": "Thegn hosted execution — pools and recovery"
         }
       ],
       "summary": "SQLite persists attempt history and acknowledged artifact references; managed pool failover and independent data recovery remain open."
@@ -1254,7 +1266,7 @@
           "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "First-party worker dictation adds embedded Whisper, rolling previews, pinned models and HTTP. THE-1510 parents THE-1511\u2013THE-1515; THE-148 owns reconciliation. Locked Linux native build, HTTP and synthetic worker evidence is in docs/voice-verification.md; real-platform latency, routing, permissions and release gates remain open."
+      "summary": "First-party worker dictation adds embedded Whisper, rolling previews, pinned models and HTTP. THE-1510 parents THE-1511–THE-1515; THE-148 owns reconciliation. Locked Linux native build, HTTP and synthetic worker evidence is in docs/voice-verification.md; real-platform latency, routing, permissions and release gates remain open."
     },
     {
       "change": "add-vps-providers",
@@ -4670,13 +4682,25 @@
       "summary": "Run thegn serve on a Mac as a kept-alive launchd agent with a loopback or tailnet health bind and a login-Keychain seal key source."
     },
     {
+      "change": "the-3731-aws-host-recipe",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3731",
+          "project": "Distribution & Release Readiness"
+        }
+      ],
+      "summary": "Harden the AWS EC2 host recipe; private readiness qualification and live AWS deployment remain open."
+    },
+    {
       "change": "the-527-s1-s1-version-warm-spares",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
       "owners": [
         {
           "issue": "THE-527",
-          "project": "Thegn hosted execution \u2014 pools and recovery"
+          "project": "Thegn hosted execution — pools and recovery"
         }
       ],
       "summary": "Durable warm-spare ownership uses canonical scope and attempt identity with versioned mutations."

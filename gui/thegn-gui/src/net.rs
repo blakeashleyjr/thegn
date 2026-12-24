@@ -405,21 +405,21 @@ pub struct DaemonFeatures {
 
 impl DaemonFeatures {
     /// The feature name of [`Self::sidebar_v1`].
-    pub const SIDEBAR_V1: &'static str = "sidebar.v1";
+    pub const SIDEBAR_V1: &'static str = thegn_proto::features::FEATURE_SIDEBAR_V1;
     /// The feature name of [`Self::views_v1`].
-    pub const VIEWS_V1: &'static str = "views.v1";
+    pub const VIEWS_V1: &'static str = thegn_proto::features::FEATURE_VIEWS_V1;
     /// The feature name of [`Self::observer_readonly`].
-    pub const OBSERVER_READONLY: &'static str = "observer-readonly";
-    pub const CI_CONTROL_V1: &'static str = "ci-control.v1";
-    pub const REVIEW_V1: &'static str = "review.v1";
-    pub const GIT_INDEX_V1: &'static str = "git-index.v1";
-    pub const GIT_DISCARD_V1: &'static str = "git-discard.v1";
-    pub const NOTIFICATIONS_V1: &'static str = "notifications.v1";
-    pub const SEARCH_V1: &'static str = "search.v1";
-    pub const PIPELINE_V1: &'static str = "pipeline.v1";
-    pub const SHARES_V1: &'static str = "shares.v1";
-    pub const CALENDAR_V1: &'static str = "calendar.v1";
-    pub const PLUGINS_V1: &'static str = "plugins.v1";
+    pub const OBSERVER_READONLY: &'static str = thegn_proto::features::FEATURE_OBSERVER_READONLY;
+    pub const CI_CONTROL_V1: &'static str = thegn_proto::features::FEATURE_CI_CONTROL_V1;
+    pub const REVIEW_V1: &'static str = thegn_proto::features::FEATURE_REVIEW_V1;
+    pub const GIT_INDEX_V1: &'static str = thegn_proto::features::FEATURE_GIT_INDEX_V1;
+    pub const GIT_DISCARD_V1: &'static str = thegn_proto::features::FEATURE_GIT_DISCARD_V1;
+    pub const NOTIFICATIONS_V1: &'static str = thegn_proto::features::FEATURE_NOTIFICATIONS_V1;
+    pub const SEARCH_V1: &'static str = thegn_proto::features::FEATURE_SEARCH_V1;
+    pub const PIPELINE_V1: &'static str = thegn_proto::features::FEATURE_PIPELINE_V1;
+    pub const SHARES_V1: &'static str = thegn_proto::features::FEATURE_SHARES_V1;
+    pub const CALENDAR_V1: &'static str = thegn_proto::features::FEATURE_CALENDAR_V1;
+    pub const PLUGINS_V1: &'static str = thegn_proto::features::FEATURE_PLUGINS_V1;
 
     /// Read a greeting's feature list.
     pub fn from_hello(features: &[String]) -> Self {

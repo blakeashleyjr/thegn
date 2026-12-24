@@ -929,10 +929,13 @@ impl WorkerRuntime {
                 .await
             {
                 Ok(()) | Err(ProviderError::NotFound) => {
-                    self.ledger.set_cancel_pending(&row.id, false).await?;
+                    // Terminal state first: a deadline that drops this future
+                    // between the writes leaves the intent set, which the
+                    // driver retries, never a live row without it.
                     self.ledger
                         .apply_state(&row.id, WorkerState::Cancelled, false, None, None)
                         .await?;
+                    self.ledger.set_cancel_pending(&row.id, false).await?;
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -975,10 +978,10 @@ impl WorkerRuntime {
                             Ok(()) | Err(ProviderError::NotFound) => {}
                             Err(error) => return Err(error.into()),
                         }
-                        self.ledger.set_cancel_pending(&row.id, false).await?;
                         self.ledger
                             .apply_state(&row.id, WorkerState::Cancelled, false, None, None)
                             .await?;
+                        self.ledger.set_cancel_pending(&row.id, false).await?;
                     } else {
                         self.ledger
                             .apply_state_walk(&row.id, entry.state, false, None, None)
