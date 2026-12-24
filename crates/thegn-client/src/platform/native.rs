@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{SinkExt as _, StreamExt as _};
+use thegn_proto::client_timeouts;
 use thegn_proto::control_wire::MAX_WIRE_FRAME;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::time::Instant;
@@ -29,15 +30,15 @@ use crate::transport::{
 };
 
 /// Default connect (and handshake) bound.
-pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = client_timeouts::CONNECT;
 /// Default bound on one whole HTTP exchange.
-pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = client_timeouts::REQUEST;
 /// Default cap on one HTTP response.
 pub const DEFAULT_MAX_RESPONSE: usize = 8 * 1024 * 1024;
 /// Remote liveness: ping this often…
-const PING_EVERY: Duration = Duration::from_secs(15);
+const PING_EVERY: Duration = client_timeouts::PING_EVERY;
 /// …and give up when nothing arrives for this long.
-const READ_IDLE: Duration = Duration::from_secs(45);
+const READ_IDLE: Duration = client_timeouts::READ_IDLE;
 
 pub(super) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
@@ -48,10 +49,24 @@ pub(super) type BoxIo = Box<dyn Io>;
 /// whole M13 regression: the owner could not tell that a switch existed.
 pub const PLAINTEXT_REFUSED: &str = "plaintext http:// to a non-loopback daemon is refused by default (the token and every keystroke would cross the network unencrypted); use an SSH forward or a unix socket, or on a trusted private network (tailnet, WireGuard) opt in with TransportOptions::allow_plaintext_remote, the GUI's --allow-plaintext-remote, or THEGN_ALLOW_PLAINTEXT_REMOTE=1";
 
+/// Opens the byte stream a request or WebSocket rides on, in place of dialling
+/// the endpoint (see [`NativeTransport::with_in_process_dialer`]).
+#[derive(Clone)]
+struct Dialer(
+    Arc<dyn Fn() -> BoxFuture<'static, Result<tokio::io::DuplexStream, ClientError>> + Send + Sync>,
+);
+
+impl std::fmt::Debug for Dialer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Dialer")
+    }
+}
+
 /// The native [`Transport`].
 #[derive(Debug, Clone)]
 pub struct NativeTransport {
     endpoint: Endpoint,
+    dialer: Option<Dialer>,
     allow_plaintext_non_loopback: bool,
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
@@ -62,11 +77,30 @@ impl NativeTransport {
     pub fn new(endpoint: Endpoint) -> Self {
         Self {
             endpoint,
+            dialer: None,
             allow_plaintext_non_loopback: false,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_response: DEFAULT_MAX_RESPONSE,
         }
+    }
+
+    /// Reach a daemon in the same process: every connection (HTTP or
+    /// WebSocket) takes its byte stream from `dial` instead of dialling the
+    /// endpoint, which then only supplies the `Host` header and the bearer
+    /// token. Used by the conformance suite for its in-process transport.
+    /// Not part of the supported embedding API.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_in_process_dialer<F>(mut self, dial: F) -> Self
+    where
+        F: Fn() -> BoxFuture<'static, Result<tokio::io::DuplexStream, ClientError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.dialer = Some(Dialer(Arc::new(dial)));
+        self
     }
 
     /// Opt in to sending the bearer token over plaintext to a trusted private
@@ -136,6 +170,9 @@ impl NativeTransport {
 
     async fn dial(&self) -> Result<BoxIo, ClientError> {
         let dial = async {
+            if let Some(dialer) = &self.dialer {
+                return Ok(Box::new((dialer.0)().await?) as BoxIo);
+            }
             match &self.endpoint {
                 Endpoint::Unix(path) => dial_unix(path).await,
                 Endpoint::Pipe(name) => dial_pipe(name).await,
@@ -544,6 +581,38 @@ pub fn monotonic_ms() -> u64 {
     .unwrap_or(u64::MAX)
 }
 
+/// Milliseconds on a clock that keeps counting while the machine is suspended,
+/// for input freshness. Never compare it with [`monotonic_ms`].
+pub fn input_clock_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(frozen) = super::test_clock::now() {
+        return frozen.saturating_add(super::test_clock::suspended());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
+        // SAFETY: `clock_gettime` only writes the timespec we own; a bad clock id
+        // returns -1, which we handle.
+        let result = unsafe {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let clock = libc::CLOCK_BOOTTIME;
+            #[cfg(target_vendor = "apple")]
+            // Darwin CLOCK_MONOTONIC counts suspend time; CLOCK_UPTIME_RAW (used by Instant) does not.
+            let clock = libc::CLOCK_MONOTONIC;
+            libc::clock_gettime(clock, ts.as_mut_ptr())
+        };
+        if result == 0 {
+            // SAFETY: successful `clock_gettime` initialized `ts`.
+            let ts = unsafe { ts.assume_init() };
+            let seconds = u64::try_from(ts.tv_sec).unwrap_or(0);
+            let millis = u64::try_from(ts.tv_nsec / 1_000_000).unwrap_or(0);
+            return seconds.saturating_mul(1_000).saturating_add(millis);
+        }
+    }
+    monotonic_ms()
+}
+
 /// Attach client ids are `thegn-gui-<pid>-<nanos>-<n>`: unique per process
 /// and distinct across restarts, so a reattach after a crash never collides
 /// with a stale subscription.
@@ -716,6 +785,15 @@ mod tests {
         let a = monotonic_ms();
         let b = monotonic_ms();
         assert!(b >= a);
+    }
+
+    #[test]
+    fn input_clock_never_runs_backwards_and_is_at_least_monotonic() {
+        let m = monotonic_ms();
+        let a = input_clock_ms();
+        let b = input_clock_ms();
+        assert!(b >= a);
+        assert!(a >= m);
     }
 
     #[cfg(unix)]

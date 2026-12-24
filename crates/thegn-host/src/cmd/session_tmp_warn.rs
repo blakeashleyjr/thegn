@@ -74,7 +74,9 @@ fn resolve_spec(
     }
     let env_name = environment.name.clone();
     let name = thegn_core::sandbox::container_name_for_config_profile(worktree, &cfg.profile);
-    let spec = thegn_core::sandbox::resolve(&environment.sandbox, &loc, &name)?;
+    let spec = thegn_core::sandbox::resolve(&environment.sandbox, &loc, &name)
+        .ok()
+        .flatten()?;
     Some((env_name, spec))
 }
 

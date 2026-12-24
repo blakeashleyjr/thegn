@@ -4239,6 +4239,28 @@ pub(crate) fn verify_v147_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v148: `agent_dispatches.daemon_epoch`, the boot epoch of the daemon that
+/// hosts the row's current run. A later daemon stamps the exit of a run whose
+/// epoch is not running any more (THE-4042). Additive and idempotent: existing
+/// rows read NULL, which means "host unknown" and is never treated as gone.
+pub(crate) fn migrate_v148(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "agent_dispatches", "daemon_epoch") {
+        conn.execute(
+            "ALTER TABLE agent_dispatches ADD COLUMN daemon_epoch TEXT",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+/// Verify the v148 column before the version stamp.
+pub(crate) fn verify_v148_schema(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "agent_dispatches", "daemon_epoch") {
+        bail!("schema v148 migration did not add agent_dispatches.daemon_epoch");
+    }
+    Ok(())
+}
+
 fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
     let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
     let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
@@ -10005,6 +10027,52 @@ mod tests {
         super::migrate_v147(&conn).unwrap();
         super::migrate_v147(&conn).unwrap();
         super::verify_v147_schema(&conn).unwrap();
+    }
+
+    #[test]
+    fn open_at_upgrades_a_v147_roster_with_an_unknown_daemon_epoch() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("thegn.db");
+        let row_id = {
+            let db = Db::open_at(&path).unwrap();
+            let row_id = db
+                .put_agent_dispatch(crate::issue::NewDispatch::new(
+                    "linear:THE-4042",
+                    "/wt/legacy",
+                    "claude",
+                ))
+                .unwrap();
+            assert!(db.bind_dispatch_session(row_id, "s-legacy").unwrap());
+            db.conn()
+                .execute_batch(
+                    "ALTER TABLE agent_dispatches DROP COLUMN daemon_epoch;
+                     PRAGMA user_version=147;",
+                )
+                .unwrap();
+            assert!(super::verify_v148_schema(db.conn()).is_err());
+            row_id
+        };
+
+        let upgraded = Db::open_at(&path).unwrap();
+        let version: i64 = upgraded
+            .conn()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, crate::db::SCHEMA_VERSION);
+        super::verify_v148_schema(upgraded.conn()).unwrap();
+        super::migrate_v148(upgraded.conn()).unwrap();
+        assert_eq!(upgraded.dispatch_daemon_epoch(row_id).unwrap(), None);
+        // No recorded host is not evidence that the worker is gone.
+        let none = std::collections::HashSet::new();
+        assert_eq!(
+            upgraded
+                .reconcile_dispatch_epochs("new", &none, &none)
+                .unwrap(),
+            Default::default()
+        );
+        let row = upgraded.get_dispatch(row_id).unwrap().unwrap();
+        assert_eq!(row.session_id.as_deref(), Some("s-legacy"));
+        assert_eq!(row.exited_at_ms, None);
     }
 
     #[test]

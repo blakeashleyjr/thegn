@@ -209,6 +209,29 @@ pub(crate) async fn daemon_channel(client: &ControlClient) -> Option<String> {
     channel_from_scope_reply(&reply)
 }
 
+/// The Lead listener address from a `/daemon/scope` reply; `None` when the
+/// daemon serves none (or is an older daemon that does not say).
+fn lead_listener_from_scope_reply(value: &Value) -> Option<std::net::SocketAddr> {
+    value
+        .get("lead_listener")
+        .and_then(Value::as_str)
+        .and_then(|addr| addr.parse().ok())
+}
+
+/// Ask a verified running daemon where its Lead listener is bound. This is the
+/// daemon's own answer, not the address file (which a dead daemon leaves
+/// behind and another service may since have taken over).
+pub(crate) async fn daemon_lead_listener(client: &ControlClient) -> Option<std::net::SocketAddr> {
+    let reply = tokio::time::timeout(
+        SCOPE_PROBE_TIMEOUT,
+        client.call_raw("GET", super::SCOPE_PATH, None),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    lead_listener_from_scope_reply(&reply)
+}
+
 fn client_socket_label(client: &ControlClient) -> String {
     addr_label(client.addr())
 }
@@ -1423,10 +1446,21 @@ async fn forward_frame_while_servicing_control(
     }
 }
 
+/// Marker for failures while ensuring the local pane daemon is available.
+#[derive(Debug)]
+pub(crate) struct DaemonUnreachable;
+
+impl std::fmt::Display for DaemonUnreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("pane daemon unreachable")
+    }
+}
+
 /// A lazily-connecting daemon source: `ensure_daemon` runs inside `open`/
 /// `attach` on the relay task, so pane spawn never blocks the event loop on
-/// daemon startup (a connect/spawn failure surfaces asynchronously as the
-/// pane's error husk, exactly like a provider exec failure).
+/// daemon startup. A local ensure failure on a fresh open is reported as
+/// `PaneEvent::DaemonOpenFailed` so the loop can respawn it in-process; other
+/// failures surface as the pane's error husk.
 pub(crate) struct LazyDaemonSource {
     pub cfg: DaemonConfig,
     /// Selected scoped peer; when present, bypass local discovery and startup.
@@ -1472,7 +1506,9 @@ impl LazyDaemonSource {
                     .context("selected control peer is unreachable")?;
                 client
             }
-            None => ensure_daemon(&self.cfg).await?,
+            None => ensure_daemon(&self.cfg)
+                .await
+                .map_err(|error| error.context(DaemonUnreachable))?,
         };
         *self
             .last_client
@@ -1534,7 +1570,8 @@ impl ExecSource for LazyDaemonSource {
                     )
                 },
             );
-            let result = self.source().await?.open_and_attach(spec).await;
+            let source = self.source().await?;
+            let result = source.open_and_attach(spec).await;
             phase.finish();
             result
         })
@@ -2081,6 +2118,26 @@ mod tests {
         );
         assert_eq!(
             channel_from_scope_reply(&serde_json::json!({ "scope": "v1-a", "channel": 7 })),
+            None
+        );
+    }
+
+    #[test]
+    fn lead_listener_from_scope_reply_reads_only_a_socket_address() {
+        let reply = |value: serde_json::Value| {
+            lead_listener_from_scope_reply(
+                &serde_json::json!({ "scope": "v1-a", "lead_listener": value }),
+            )
+        };
+        assert_eq!(
+            reply(serde_json::json!("127.0.0.1:4242")),
+            Some("127.0.0.1:4242".parse().unwrap())
+        );
+        assert_eq!(reply(serde_json::Value::Null), None);
+        assert_eq!(reply(serde_json::json!("not an address")), None);
+        // An older daemon says nothing: no listener to vouch for.
+        assert_eq!(
+            lead_listener_from_scope_reply(&serde_json::json!({ "scope": "v1-a" })),
             None
         );
     }

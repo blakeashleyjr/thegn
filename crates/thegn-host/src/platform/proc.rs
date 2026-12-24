@@ -559,7 +559,8 @@ pub(crate) fn descendants_under(_pid: u32) -> Option<Vec<ProcSample>> {
     None
 }
 
-/// Pids whose current directory is `root` or inside it.
+/// One reading of every process's current directory, so a scan over many
+/// directories enumerates the process table once.
 ///
 /// Enumerates `/proc` on Linux and `proc_listallpids` on macOS, filtering each
 /// through `cwd_of`. Other platforms return an empty list, so `thegn wt prune`
@@ -567,14 +568,32 @@ pub(crate) fn descendants_under(_pid: u32) -> Option<Vec<ProcSample>> {
 /// users' processes, pids that exited mid-scan) are skipped. On macOS that
 /// includes every other user's process: the kernel only reveals the cwd of
 /// same-user processes.
+pub(crate) struct CwdSnapshot(Vec<(u32, PathBuf)>);
+
+impl CwdSnapshot {
+    pub(crate) fn capture() -> Self {
+        let mut cwds: Vec<(u32, PathBuf)> = all_pids()
+            .into_iter()
+            .filter_map(|pid| Some((pid, cwd_of(pid)?)))
+            .collect();
+        cwds.sort_unstable();
+        Self(cwds)
+    }
+
+    /// Pids whose current directory is `root` or inside it, ascending.
+    pub(crate) fn pids_under(&self, root: &std::path::Path) -> Vec<u32> {
+        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        self.0
+            .iter()
+            .filter(|(_, cwd)| cwd.starts_with(&root))
+            .map(|(pid, _)| *pid)
+            .collect()
+    }
+}
+
+/// Pids whose current directory is `root` or inside it, read now.
 pub(crate) fn pids_with_cwd_under(root: &std::path::Path) -> Vec<u32> {
-    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let mut pids: Vec<u32> = all_pids()
-        .into_iter()
-        .filter(|&pid| cwd_of(pid).is_some_and(|cwd| cwd.starts_with(&root)))
-        .collect();
-    pids.sort_unstable();
-    pids
+    CwdSnapshot::capture().pids_under(root)
 }
 
 #[cfg(target_os = "linux")]

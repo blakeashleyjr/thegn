@@ -24,6 +24,7 @@ use thegn_term::input::{Key, Mods};
 use super::KeyInput;
 use super::search::{KeyEdit, edit_for_key};
 use crate::net::RenameTarget;
+use crate::net::session_actions::ActionArgs;
 use crate::sidebar_state::matches_filter;
 use crate::ui::text_input::{Edit, TextInput};
 
@@ -357,7 +358,7 @@ pub enum Purpose {
         /// The worktree's path.
         worktree: String,
         /// The catalog action's arguments.
-        args: serde_json::Value,
+        args: ActionArgs,
     },
 }
 
@@ -911,7 +912,7 @@ impl Dialog {
     pub fn sandbox_confirm(
         worktree: &str,
         branch: &str,
-        args: serde_json::Value,
+        args: ActionArgs,
         current: &SandboxCurrent,
         to: &str,
     ) -> Self {
@@ -1275,6 +1276,26 @@ impl Dialog {
                 Step::Changed
             }
             Focus::Field(_) | Focus::List => self.primary().map_or(Step::Idle, Step::Press),
+        }
+    }
+
+    /// Whether `k` presses a button or flips a field: Enter anywhere, a plain
+    /// Space on a button, toggle or choice. An autorepeat of it is ignored.
+    pub fn activated_by(&self, k: &KeyInput) -> bool {
+        let plain = !k.mods.contains(Mods::CTRL)
+            && !k.mods.contains(Mods::ALT)
+            && !k.mods.contains(Mods::SUPER);
+        match k.key {
+            Some(Key::Enter) => true,
+            Some(Key::Char(' ')) if plain => match self.focus {
+                Focus::Button(_) => true,
+                Focus::Field(i) => matches!(
+                    self.fields.get(i),
+                    Some(Field::Choice { .. } | Field::Toggle { .. })
+                ),
+                Focus::List => false,
+            },
+            _ => false,
         }
     }
 
@@ -1808,6 +1829,26 @@ mod tests {
 
     fn projects() -> Vec<(String, String)> {
         vec![("/r/a".into(), "a".into()), ("/r/b".into(), "b".into())]
+    }
+
+    #[test]
+    fn activated_by_is_enter_anywhere_and_space_off_text_fields() {
+        let mut d = Dialog::new_worktree(&projects(), 1, None, true, None);
+        assert_eq!(d.focus, Focus::Field(0));
+        assert!(d.activated_by(&key(Key::Enter)));
+        assert!(!d.activated_by(&typed(' ')), "a space typed into a field");
+        assert!(!d.activated_by(&key(Key::Backspace)));
+        let choice = d
+            .fields
+            .iter()
+            .position(|f| matches!(f, Field::Choice { .. }))
+            .expect("the project is a choice");
+        for focus in [Focus::Field(choice), Focus::Button(0)] {
+            d.focus = focus;
+            assert!(d.activated_by(&typed(' ')));
+            assert!(d.activated_by(&key(Key::Enter)));
+            assert!(!d.activated_by(&key(Key::Right)), "arrows keep repeating");
+        }
     }
 
     #[test]
