@@ -2793,6 +2793,13 @@
       ]
     },
     {
+      "issue": "THE-3989",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "publish-config-schema"
+      ]
+    },
+    {
       "issue": "THE-4033",
       "project": "Agent & Workflow Platform",
       "changes": [

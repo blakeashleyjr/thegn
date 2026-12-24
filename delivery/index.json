@@ -3381,6 +3381,18 @@
       "summary": "Provider provisioning runs the repository seed and the Nix and direnv installs at the same time."
     },
     {
+      "change": "publish-config-schema",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3989",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Commit the config schema for editors, with a snapshot test and an offline taplo check of the shipped configs. Serving it from the MCP resource remains open."
+    },
+    {
       "change": "qualify-analytics-jsonl",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
