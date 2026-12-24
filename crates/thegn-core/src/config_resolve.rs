@@ -1406,7 +1406,7 @@ impl Config {
                 Feature::Lead => {
                     // The in-app setup flow writes `[lead] preview = true`: an
                     // explicit opt-in that keeps the Lead on stable (preview).
-                    if self.lead.as_ref().is_some_and(|l| l.preview) {
+                    if crate::channel::lead_enabled(self, channel) {
                         false
                     } else {
                         let was = self.lead.is_some();

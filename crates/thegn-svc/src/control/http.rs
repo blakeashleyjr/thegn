@@ -328,6 +328,10 @@ pub fn router(state: ControlState) -> Router {
         axum::routing::delete(revoke_pairing_local),
     );
     let router = router.layer(axum::middleware::from_fn(normalize_http_rejection));
+    let router = router.layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        super::lead_audit::middleware,
+    ));
     let router = match cors {
         Some(layer) => router.layer(layer),
         None => router,
@@ -1142,7 +1146,7 @@ pub(super) async fn authenticate(
                 Ok(
                     auth::verify_detailed_with_lifetime(&*store, &token, now).and_then(
                         |(ctx, lifetime)| {
-                            let ctx = ctx.on_listener(lead_listener);
+                            let mut ctx = ctx.on_listener(lead_listener);
                             if ctx.lead_confined && lead_token_ttl_secs > 0 {
                                 auth::slide_lead_expiry_from(
                                     &*store,
@@ -1176,6 +1180,23 @@ pub(super) async fn authenticate(
                                     device_token_idle_secs,
                                     device_token_max_secs,
                                 );
+                            }
+                            if let Some(device) = &mut ctx.device
+                                && !device.policy.workspaces.is_empty()
+                            {
+                                match store.worktree_repo_roots() {
+                                    Ok(rows) => {
+                                        thegn_core::device_policy::admit_workspace_worktrees(
+                                            &mut device.policy,
+                                            rows.iter().map(|(worktree, root)| {
+                                                (worktree.as_str(), root.as_str())
+                                            }),
+                                        );
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(%error, "device workspace registry lookup failed");
+                                    }
+                                }
                             }
                             Ok(ctx)
                         },
@@ -1461,9 +1482,13 @@ pub(super) fn bad_request(message: &str) -> Response {
     )
 }
 
-/// Emit one audit record for an authenticated caller.
+/// Emit one audit record for an authenticated caller. A Lead-confined caller's
+/// record also feeds the Lead call log ([`super::lead_audit`]).
 pub(super) fn audit(ctx: &AuthCtx, verb: Verb, target: &str, outcome: AuditOutcome) {
     emit_audit(&ctx.pairing_id, &ctx.label, verb, target, outcome);
+    if ctx.lead_confined {
+        super::lead_audit::note(&ctx.pairing_id, &ctx.label, verb, target, outcome);
+    }
 }
 
 /// Audit a Lead-confinement refusal decided after authentication (the
@@ -1472,6 +1497,7 @@ pub(super) fn audit(ctx: &AuthCtx, verb: Verb, target: &str, outcome: AuditOutco
 /// the transports use.
 pub fn audit_lead_refusal(pairing_id: &str, label: &str, verb: Verb, target: &str) {
     emit_audit(pairing_id, label, verb, target, AuditOutcome::LeadConfined);
+    super::lead_audit::note(pairing_id, label, verb, target, AuditOutcome::LeadConfined);
 }
 
 /// Audit a device-policy refusal decided by a handler after authentication.
@@ -1483,6 +1509,7 @@ pub fn audit_device_refusal(pairing_id: &str, label: &str, verb: Verb, target: &
 /// `sessions.input` into a worker the Lead opened), on the same path.
 pub fn audit_lead_allowed(pairing_id: &str, label: &str, verb: Verb, target: &str) {
     emit_audit(pairing_id, label, verb, target, AuditOutcome::Ok);
+    super::lead_audit::note(pairing_id, label, verb, target, AuditOutcome::Ok);
 }
 
 pub(super) fn request_auth_from_parts(parts: &Parts) -> RequestAuth {
@@ -1507,8 +1534,38 @@ pub(super) fn request_auth_from_parts(parts: &Parts) -> RequestAuth {
     }
 }
 
+/// Audit an idempotent replay. It stays out of the Lead call log: nothing ran,
+/// and the original call already has its row there.
 pub(super) fn audit_replayed(ctx: &AuthCtx, verb: Verb, target: &str) {
-    audit(ctx, verb, target, AuditOutcome::Replayed);
+    emit_audit(
+        &ctx.pairing_id,
+        &ctx.label,
+        verb,
+        target,
+        AuditOutcome::Replayed,
+    );
+}
+
+/// Audit a keyed call the idempotency layer refused before its handler ran.
+/// `target` may be only the request path, so the Lead call log gets the
+/// reply's text and no resource. Returns `response` intact.
+pub(super) async fn audit_keyed_refusal(
+    state: &ControlState,
+    ctx: &AuthCtx,
+    verb: Verb,
+    target: &str,
+    outcome: AuditOutcome,
+    body: &[u8],
+    response: Response,
+) -> Response {
+    emit_audit(&ctx.pairing_id, &ctx.label, verb, target, outcome);
+    if !ctx.lead_confined {
+        return response;
+    }
+    // As in the log's middleware, arguments are kept on the Lead listener only.
+    let body = state.lead_listener.then_some(body);
+    super::lead_audit::refused_early(&ctx.pairing_id, &ctx.label, verb, outcome, body, response)
+        .await
 }
 
 /// Emit an audit record for a rejected request with no resolvable caller (no
@@ -2244,6 +2301,7 @@ pub(super) async fn me(State(state): State<ControlState>, headers: HeaderMap) ->
                         "kind": row.device_kind,
                         "capabilities": &device.policy.capabilities,
                         "worktrees": &device.policy.worktrees,
+                        "workspaces": &device.policy.workspaces,
                         "max_input_bytes": device.policy.max_input_bytes,
                         "input_agent_panes_only": device.policy.input_agent_panes_only,
                     },
@@ -4953,12 +5011,24 @@ pub(super) fn forbidden_topic_response(topic: &str) -> Response {
 /// waits on `/v1/events` makes no other call, so without this the stream's own
 /// re-check would close it at the TTL ("credential revoked") and the
 /// reconnect would fail on the expired token. Call after the credential is
-/// confirmed live; a no-op for anyone but a confined caller with a TTL.
-fn slide_lead_on_recheck(store: &Mutex<dyn ControlStore + Send>, ctx: &AuthCtx, ttl_secs: u64) {
-    if ctx.lead_confined && ttl_secs > 0 {
-        let store = store.lock().unwrap_or_else(|p| p.into_inner());
-        auth::slide_lead_expiry(&*store, ctx, now_ms(), ttl_secs);
+/// confirmed live; a no-op for anyone but a confined caller with a TTL. The
+/// store lock and SQLite write run on the blocking pool.
+pub(super) async fn slide_lead_on_recheck(
+    store: &Arc<Mutex<dyn ControlStore + Send>>,
+    ctx: &AuthCtx,
+    ttl_secs: u64,
+) {
+    if !ctx.lead_confined || ttl_secs == 0 {
+        return;
     }
+    let store = Arc::clone(store);
+    let ctx = ctx.clone();
+    // best-effort: a failed slide only shortens the token; the next tick retries.
+    let _ = tokio::task::spawn_blocking(move || {
+        let store = store.lock().unwrap_or_else(|p| p.into_inner());
+        auth::slide_lead_expiry(&*store, &ctx, now_ms(), ttl_secs);
+    })
+    .await;
 }
 
 /// `GET /v1/views/{topic}` — one topic's current body as JSON. Read scope.
@@ -5114,7 +5184,7 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
                 if alive != Some(true) {
                     continue;
                 }
-                slide_lead_on_recheck(&state.store, &ctx, state.lead_token_ttl_secs);
+                slide_lead_on_recheck(&state.store, &ctx, state.lead_token_ttl_secs).await;
                 if !send_stream_frame(&mut socket, Message::Ping(Default::default())).await {
                     return;
                 }

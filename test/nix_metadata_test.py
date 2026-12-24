@@ -626,6 +626,36 @@ def validate_run_entrypoint(flake: str, package: str, docs: str) -> list[str]:
     return problems
 
 
+LINT_CLIPPY = "cargo clippy --workspace --all-targets -- -D warnings"
+
+
+def validate_clippy_hook(flake: str, justfile: str) -> list[str]:
+    """The pre-push clippy hook must run the same pass as `just lint` (THE-4345)."""
+    problems: list[str] = []
+    # A whole recipe line, so a comment quoting the command does not satisfy it.
+    recipe_line = rf"^[ \t]+{re.escape(LINT_CLIPPY)}[ \t]*$"
+    if not re.search(recipe_line, justfile, re.MULTILINE):
+        problems.append(
+            f"justfile lint no longer runs `{LINT_CLIPPY}`; update the clippy hook to match"
+        )
+    # Scoped to `hooks` first: `tools` also binds a `clippy =`.
+    hooks = block_after(flake, "hooks =")
+    clippy = block_after(hooks, "clippy =") if hooks else None
+    if clippy is None:
+        return problems + ["flake.nix git-hooks clippy hook block is missing"]
+    clippy = "\n".join(line.split("#", 1)[0] for line in clippy.splitlines())
+    args = re.search(r'settings\.extraArgs\s*=\s*"([^"]*)"', clippy)
+    tokens = args.group(1).split() if args else []
+    for flag in ("--workspace", "--all-targets"):
+        if flag not in tokens:
+            problems.append(f"flake.nix clippy hook settings.extraArgs must include {flag}")
+    if not re.search(r"settings\.denyWarnings\s*=\s*true\s*;", clippy):
+        problems.append("flake.nix clippy hook must set settings.denyWarnings = true")
+    if re.search(r"settings\.allFeatures\s*=\s*true", clippy):
+        problems.append("flake.nix clippy hook must not set allFeatures; `just lint` does not")
+    return problems
+
+
 def expected_nix_licenses(spdx: str) -> list[str] | None:
     try:
         return [SPDX_TO_NIX[item.strip()] for item in spdx.split(" OR ")]
@@ -685,7 +715,7 @@ def validate_texts(
     expected_bindings = {"cargoCommonArgs", "thegn", "thegnDev", "thegnMusl"}
     derivation_bindings = re.findall(
         r"^\s*(cargoCommonArgs|thegn\w*)\s*=\s*"
-        r"(?=(?:\{|pkgs\.callPackage|muslRustPlatform\.buildRustPackage))",
+        r"(?=(?:\{|pkgs\.callPackage|muslCraneLib\.buildPackage))",
         flake,
         re.MULTILINE,
     )
@@ -704,6 +734,19 @@ def validate_texts(
 
     if not re.search(r"cargoArtifacts\s*=\s*craneLib\.buildDepsOnly\s+cargoCommonArgs\s*;", flake):
         problems.append("cargoArtifacts no longer derives from cargoCommonArgs")
+    if not re.search(
+        r"muslCargoArtifacts\s*=\s*muslCraneLib\.buildDepsOnly\s+muslCommonArgs\s*;", flake
+    ):
+        problems.append("muslCargoArtifacts no longer derives from muslCommonArgs")
+    if not re.search(r"rustMusl\s*=\s*pkgs\.rust-bin\.stable\.latest\.minimal\.override", flake):
+        problems.append("rustMusl is not the minimal profile")
+    if not re.search(
+        r"thegnMusl\s*=\s*muslCraneLib\.buildPackage\s*\(muslCommonArgs\s*//\s*\{"
+        r"(?:(?!\}\);).)*cargoArtifacts\s*=\s*muslCargoArtifacts\s*;",
+        flake,
+        re.DOTALL,
+    ):
+        problems.append("thegnMusl does not reuse muslCargoArtifacts")
     for version in ("9.9.9", "9.9.9-rc.1"):
         if not re.search(
             rf'assert\s+\(pkgs\.callPackage\s+\./nix/package\.nix\s*\{{'
@@ -746,15 +789,14 @@ def validate_texts(
         if not re.search(rf"install\s+-Dm644\s+[^\n]*{name}[^\n]*", package):
             problems.append(f"nix/package.nix does not install {name}")
 
-    musl = block_after(flake, "thegnMusl = muslRustPlatform.buildRustPackage")
-    # The musl installPhase is a quoted shell string after the derivation attrs.
+    musl_start = flake.find("thegnMusl = muslCraneLib.buildPackage")
+    musl_end = flake.find("});", musl_start)
+    musl = flake[musl_start:musl_end] if musl_start >= 0 and musl_end >= 0 else None
     if musl is None:
         problems.append("missing thegnMusl derivation")
     else:
-        musl_phase = flake[flake.find("thegnMusl = muslRustPlatform.buildRustPackage") :]
-        musl_phase = musl_phase[: musl_phase.find("\n      };\n")]
         for name in LICENSE_FILES:
-            if not re.search(rf"install\s+-Dm644\s+[^\n]*{name}[^\n]*", musl_phase):
+            if not re.search(rf"install\s+-Dm644\s+[^\n]*{name}[^\n]*", musl):
                 problems.append(f"thegnMusl installPhase does not install {name}")
 
     check_start = flake.find("version-metadata =")
@@ -773,6 +815,8 @@ def validate_texts(
                 problems.append(f"{command} lacks an exact binary-version assertion")
         if "grep -F" in check:
             problems.append("version-metadata uses substring grep -F instead of exact equality")
+        if "file -b ${thegnMusl}/bin/thegn | grep -q 'static'" not in check:
+            problems.append("version-metadata does not verify that the musl binary is static")
 
     if not re.search(r"bridge\s*\?\s*null\s*,", package) or (
         '" --set-default THEGN_BRIDGE_BINARY ${bridge}/bin/thegn"' not in package
@@ -878,7 +922,7 @@ def validate_release_texts(
 
 def validate_release_package(release: str, package: str) -> list[str]:
     problems: list[str] = []
-    runtime_deps = "runtimeDeps = [git fzf gum lazygit yazi delta gh gdu coreutils] ++ yaziDeps;"
+    runtime_deps = "runtimeDeps = [git fzf gum lazygit yazi delta gh gdu coreutils dumbpipe] ++ yaziDeps;"
     if runtime_deps not in release:
         problems.append("nix/release-package.nix runtimeDeps drifted from nix/package.nix")
     if runtime_deps not in package:
@@ -952,6 +996,7 @@ def validate(root: Path = ROOT) -> list[str]:
     }
     docs_path = root / "docs/nix-packages.md"
     docs = docs_path.read_text() if docs_path.is_file() else ""
+    nix_problems += validate_clippy_hook(flake, (root / "justfile").read_text())
     return nix_problems + validate_include_source_roots(root) + validate_release_texts(
         cargo_text,
         (root / ".github/workflows/release.yml").read_text(),
@@ -1147,7 +1192,8 @@ def main(root: Path = ROOT) -> int:
         return 1
     print(
         "OK: Nix package metadata, release templates, upload matrix, archive files, "
-        "and the bare-run app entrypoint follow Cargo and packaging metadata"
+        "and the bare-run app entrypoint follow Cargo and packaging metadata; "
+        "the pre-push clippy hook matches `just lint`"
     )
     return 0
 
@@ -1168,13 +1214,17 @@ def fixture(version: str) -> tuple[str, str, str, str, set[str]]:
         version = cargoVersion; channel = "dev";
         bridge = if system == "x86_64-linux" then thegnMusl else null;
       };
-      thegnMusl = muslRustPlatform.buildRustPackage {
-        pname = "thegn-musl"; version = cargoVersion;
-        installPhase = ''
+      rustMusl = pkgs.rust-bin.stable.latest.minimal.override { targets = [muslTarget]; };
+      muslCommonArgs = { pname = "thegn-musl"; version = cargoVersion; };
+      muslCargoArtifacts = muslCraneLib.buildDepsOnly muslCommonArgs;
+      thegnMusl = muslCraneLib.buildPackage (muslCommonArgs // {
+        version = cargoVersion;
+        cargoArtifacts = muslCargoArtifacts;
+        installPhaseCommand = ''
           install -Dm644 ${src}/LICENSE-MIT $out/share/licenses/thegn-musl/LICENSE-MIT
           install -Dm644 ${src}/LICENSE-APACHE $out/share/licenses/thegn-musl/LICENSE-APACHE
         '';
-      };
+      });
       checks = {
         version-metadata = assert cargoLicense == "MIT OR Apache-2.0";
         assert thegn.meta.license == (with pkgs.lib.licenses; [mit asl20]);
@@ -1212,6 +1262,7 @@ def fixture(version: str) -> tuple[str, str, str, str, set[str]]:
           test "$(${thegnMusl}/bin/thegn --version)" = "thegn ${cargoVersion}"
           grep -q 'THEGN_BRIDGE_BINARY' ${thegnDev}/bin/thegn-dev
           grep -q '${thegnMusl}/bin/thegn' ${thegnDev}/bin/thegn-dev
+          ${pkgs.file}/bin/file -b ${thegnMusl}/bin/thegn | grep -q 'static'
         '';
       };
       dev-docker-shim = null;
@@ -1316,6 +1367,25 @@ def toolchain_fixture() -> tuple[str, str, str]:
     step = "Install the pinned Rust toolchain (rust-toolchain.toml)"
     release_yml = "\n".join(f"      - name: {step}" for _ in range(3))
     return toolchain_toml, flake, release_yml
+
+
+def clippy_hook_fixture() -> tuple[str, str]:
+    """A minimal flake/justfile pair whose clippy hook matches lint."""
+    flake = '''
+      tools = {
+        clippy = rustToolchain;
+      };
+      hooks = {
+        clippy = {
+          enable = true;
+          settings.offline = false;
+          settings.extraArgs = "--workspace --all-targets";
+          settings.denyWarnings = true;
+        };
+      };
+    '''
+    justfile = f"lint:\n    {LINT_CLIPPY}\n"
+    return flake, justfile
 
 
 def self_test() -> int:
@@ -1462,6 +1532,55 @@ def self_test() -> int:
             return 1
         print(f"SELF-TEST OK: rejected {label}")
 
+    hook_flake, hook_justfile = clippy_hook_fixture()
+    hook_problems = validate_clippy_hook(hook_flake, hook_justfile)
+    if hook_problems:
+        print(f"SELF-TEST FAIL: good clippy hook fixture rejected: {hook_problems}")
+        return 1
+    print("SELF-TEST OK: accepted the clippy hook fixture")
+    deny = "settings.denyWarnings = true;"
+    hook_cases = (
+        (
+            hook_flake.replace(" --all-targets", "", 1),
+            hook_justfile,
+            "must include --all-targets",
+            "clippy hook without --all-targets",
+        ),
+        (
+            hook_flake.replace(deny, "settings.denyWarnings = false;", 1),
+            hook_justfile,
+            "denyWarnings = true",
+            "clippy hook allowing warnings",
+        ),
+        (
+            hook_flake.replace(deny, f"# {deny}", 1),
+            hook_justfile,
+            "denyWarnings = true",
+            "commented-out denyWarnings",
+        ),
+        (
+            hook_flake.replace(deny, f"{deny}\n          settings.allFeatures = true;", 1),
+            hook_justfile,
+            "must not set allFeatures",
+            "clippy hook with allFeatures",
+        ),
+        (
+            hook_flake,
+            f"# {LINT_CLIPPY}\n",
+            "justfile lint no longer runs",
+            "lint recipe drift",
+        ),
+    )
+    for flake, justfile, expected_problem, label in hook_cases:
+        problems = validate_clippy_hook(flake, justfile)
+        if expected_problem not in "\n".join(problems):
+            print(
+                f"SELF-TEST FAIL: {label} did not produce the expected problem: "
+                f"{expected_problem!r}; got {problems!r}"
+            )
+            return 1
+        print(f"SELF-TEST OK: rejected {label}")
+
     run_good = run_fixture()
     run_problems = validate_run_entrypoint(*run_good)
     if run_problems:
@@ -1564,6 +1683,42 @@ def self_test() -> int:
             good[2],
             "stable package with bridge reference",
             "stable package (thegn) must not carry a bridge reference",
+        ),
+        (
+            good[1].replace(
+                "muslCargoArtifacts = muslCraneLib.buildDepsOnly muslCommonArgs;",
+                "muslCargoArtifacts = null;",
+                1,
+            ),
+            good[2],
+            "musl dependencies not cached separately",
+            "muslCargoArtifacts no longer derives from muslCommonArgs",
+        ),
+        (
+            good[1].replace(
+                "cargoArtifacts = muslCargoArtifacts;",
+                "cargoArtifacts = null;",
+                1,
+            ),
+            good[2],
+            "musl package not reusing dependencies",
+            "thegnMusl does not reuse muslCargoArtifacts",
+        ),
+        (
+            good[1].replace("latest.minimal.override", "latest.default.override", 1),
+            good[2],
+            "musl toolchain profile drift",
+            "rustMusl is not the minimal profile",
+        ),
+        (
+            good[1].replace(
+                "${pkgs.file}/bin/file -b ${thegnMusl}/bin/thegn | grep -q 'static'\n",
+                "",
+                1,
+            ),
+            good[2],
+            "missing static musl assertion",
+            "version-metadata does not verify that the musl binary is static",
         ),
     )
     for flake, package, label, expected_problem in bad_fixtures:

@@ -36,27 +36,45 @@ pub enum Fallthrough {
     Exact,
 }
 
-/// Resolve the backend for `placement` from the config/chain. `Some(b)` is a
-/// decision (including `Some(Backend::None)` = run a bare/host shell); `None`
+/// `[sandbox] on_missing = "fail"` refused a host-shell fallback after the whole
+/// backend chain was tried. Carries the user-facing message; the caller refuses
+/// its own pane or command with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxMissing(pub String);
+
+impl std::fmt::Display for SandboxMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SandboxMissing {}
+
+/// Resolve the backend for `placement` from the config/chain. `Ok(Some(b))` is a
+/// decision (including `Ok(Some(Backend::None))` = run a bare/host shell); `Ok(None)`
 /// means **undecidable because a remote host was unreachable** — the caller must
 /// halt with an "unreachable" message rather than degrade to a host shell (which,
 /// for a remote placement, would ship a `cd <local-path>` to the wrong machine).
 ///
-/// Under [`Fallthrough::Exact`], `None` additionally means "the requested
+/// `Err` means the whole chain was tried, nothing is usable, and
+/// `on_missing = "fail"` refuses the host shell.
+///
+/// Under [`Fallthrough::Exact`], `Ok(None)` additionally means "the requested
 /// backend isn't usable" — the caller owns the chain, so it owns the fallback
 /// message too.
 ///
 /// The progress stream always closes this resolve: selected backends and
 /// reachable host-shell fallbacks emit `PhaseDone`, including an `Exact`-mode
-/// `None`; an undecidable remote emits `PhaseFailed`. In the latter case a
+/// `Ok(None)`; an `on_missing = "fail"` refusal and an undecidable remote emit
+/// `PhaseFailed`. In the last case a
 /// preceding `Connect` phase has usually already closed Resolve in the observer,
 /// so the terminal event is typically a no-op there.
 pub(crate) fn pick_backend_with(
     cfg: &SandboxConfig,
     placement: &Placement,
     mode: Fallthrough,
-) -> Option<Backend> {
-    pick_backend_with_notice(cfg, placement, mode, on_missing)
+) -> Result<Option<Backend>, SandboxMissing> {
+    pick_backend_with_notice(cfg, placement, mode, warn_missing)
 }
 
 fn pick_backend_with_notice(
@@ -64,7 +82,7 @@ fn pick_backend_with_notice(
     placement: &Placement,
     mode: Fallthrough,
     missing: impl FnMut(&SandboxConfig, &str),
-) -> Option<Backend> {
+) -> Result<Option<Backend>, SandboxMissing> {
     pick_backend_with_notice_on(cfg, placement, mode, missing, host_os(), available)
 }
 
@@ -76,8 +94,8 @@ pub fn pick_backend_with_probe(
     placement: &Placement,
     mode: Fallthrough,
     probe: impl FnMut(&Placement, Backend) -> RuntimeProbe,
-) -> Option<Backend> {
-    pick_backend_with_notice_on(cfg, placement, mode, on_missing, host_os(), probe)
+) -> Result<Option<Backend>, SandboxMissing> {
+    pick_backend_with_notice_on(cfg, placement, mode, warn_missing, host_os(), probe)
 }
 
 /// [`pick_backend_with_notice`] with the host OS and the runtime probe injected,
@@ -89,7 +107,7 @@ fn pick_backend_with_notice_on(
     mut missing: impl FnMut(&SandboxConfig, &str),
     os: HostOs,
     mut probe: impl FnMut(&Placement, Backend) -> RuntimeProbe,
-) -> Option<Backend> {
+) -> Result<Option<Backend>, SandboxMissing> {
     let suitable = |b: Backend| backend_suitable_on(b, placement, os);
     let unsuitable_reason = |b: Backend| unsuitable_reason_on(b, placement, os);
 
@@ -106,18 +124,20 @@ fn pick_backend_with_notice_on(
     let mut saw_unreachable = false;
 
     // Explicit backend: use it if suitable+present; otherwise warn and fall
-    // through to the chain. `Auto` falls straight through to the chain.
-    let result = (|| {
+    // through to the chain. `Auto` falls straight through to the chain. The miss
+    // is only ever a warning: `on_missing = "fail"` applies once the whole chain
+    // is spent (see `host_fallback`), never before a later entry was tried.
+    let result: Result<Option<Backend>, SandboxMissing> = (|| {
         if let Some(explicit) = Backend::from_config(cfg.backend) {
             match explicit {
-                Backend::None => return Some(Backend::None),
+                Backend::None => return Ok(Some(Backend::None)),
                 b => {
                     if suitable(b) {
                         crate::progress::emit(crate::progress::SandboxPhase::ResolveProbe {
                             backend: b.label().to_string(),
                         });
                         match probe(placement, b) {
-                            RuntimeProbe::Present => return Some(b),
+                            RuntimeProbe::Present => return Ok(Some(b)),
                             RuntimeProbe::Unreachable => saw_unreachable = true,
                             RuntimeProbe::Absent => {}
                         }
@@ -126,7 +146,7 @@ fn pick_backend_with_notice_on(
                     // this backend only is the whole point, so don't walk and don't
                     // announce a fallback the caller may not even take.
                     if mode == Fallthrough::Exact {
-                        return None;
+                        return Ok(None);
                     }
                     missing(
                         cfg,
@@ -155,26 +175,22 @@ fn pick_backend_with_notice_on(
                 // Don't quietly pick the host-shell terminal for a remote we couldn't
                 // reach — surface the unreachable host so the caller halts.
                 if !placement.is_local() && saw_unreachable {
-                    return None;
+                    return Ok(None);
                 }
-                if !is_win_native {
-                    missing(
-                        cfg,
-                        &host_fallback_msg(
-                            cfg,
-                            placement,
-                            "sandbox: no container backend available",
-                        ),
-                    );
-                }
-                return Some(Backend::None);
+                return host_fallback(
+                    cfg,
+                    placement,
+                    "sandbox: no container backend available",
+                    &mut missing,
+                    is_win_native,
+                );
             }
             if suitable(b) {
                 crate::progress::emit(crate::progress::SandboxPhase::ResolveProbe {
                     backend: b.label().to_string(),
                 });
                 match probe(placement, b) {
-                    RuntimeProbe::Present => return Some(b),
+                    RuntimeProbe::Present => return Ok(Some(b)),
                     RuntimeProbe::Unreachable => saw_unreachable = true,
                     RuntimeProbe::Absent => {}
                 }
@@ -183,24 +199,49 @@ fn pick_backend_with_notice_on(
         // Chain didn't include "none". A reachable host with no runtime still falls
         // back to the host shell; an unreachable remote stays undecidable.
         if !placement.is_local() && saw_unreachable {
-            return None;
+            return Ok(None);
         }
-        missing(
+        host_fallback(
             cfg,
-            &host_fallback_msg(cfg, placement, "sandbox: no usable backend in chain"),
-        );
-        Some(Backend::None)
+            placement,
+            "sandbox: no usable backend in chain",
+            &mut missing,
+            false,
+        )
     })();
-    match result {
-        Some(_) => crate::progress::emit(crate::progress::SandboxPhase::PhaseDone),
-        None if !placement.is_local() && saw_unreachable => {
+    match &result {
+        Ok(Some(_)) => crate::progress::emit(crate::progress::SandboxPhase::PhaseDone),
+        Ok(None) if !placement.is_local() && saw_unreachable => {
             crate::progress::emit(crate::progress::SandboxPhase::PhaseFailed {
                 err: format!("{} unreachable", placement.label()),
             });
         }
-        None => crate::progress::emit(crate::progress::SandboxPhase::PhaseDone),
+        Ok(None) => crate::progress::emit(crate::progress::SandboxPhase::PhaseDone),
+        Err(e) => {
+            crate::progress::emit(crate::progress::SandboxPhase::PhaseFailed { err: e.0.clone() })
+        }
     }
     result
+}
+
+/// The chain is spent and only a bare host shell is left: refuse it under
+/// `on_missing = "fail"`, otherwise announce it (unless `quiet`) and take it.
+fn host_fallback(
+    cfg: &SandboxConfig,
+    placement: &Placement,
+    lead: &str,
+    missing: &mut impl FnMut(&SandboxConfig, &str),
+    quiet: bool,
+) -> Result<Option<Backend>, SandboxMissing> {
+    if cfg.on_missing == OnMissing::Fail {
+        return Err(SandboxMissing(format!(
+            "{lead} and [sandbox] on_missing = \"fail\"; refusing to run on the host"
+        )));
+    }
+    if !quiet {
+        missing(cfg, &host_fallback_msg(cfg, placement, lead));
+    }
+    Ok(Some(Backend::None))
 }
 
 /// Whether `backend` can even be *considered* for `placement`, before probing
@@ -384,22 +425,21 @@ fn host_fallback_msg(cfg: &SandboxConfig, placement: &Placement, lead: &str) -> 
 /// [`Fallthrough::Exact`] and therefore has to say it at the right moment
 /// (after the last candidate, not once per candidate).
 ///
-/// Honours `[sandbox] on_missing`, including `fail`, exactly as the in-chain
-/// path does, and names any installed-but-stopped runtime so the reader isn't
-/// sent off to install software they already have.
+/// Only warns. The caller must apply `[sandbox] on_missing = "fail"` (refuse its
+/// own pane or command) *before* calling this. Names any installed-but-stopped
+/// runtime so the reader isn't sent off to install software they already have.
 pub fn host_fallback_notice(cfg: &SandboxConfig, placement: &Placement) {
-    on_missing(
+    warn_missing(
         cfg,
         &host_fallback_msg(cfg, placement, "sandbox: no container backend available"),
     );
 }
 
-fn on_missing(cfg: &SandboxConfig, what: &str) {
-    match cfg.on_missing {
-        OnMissing::Fail => crate::msg::die(what),
-        // "prompt" is treated as "warn" here; the picker layer can offer choices.
-        _ => crate::msg::warn(what),
-    }
+/// The default notice sink. Never exits: `fail` is an [`SandboxMissing`] error
+/// from the picker, and "prompt" is treated as "warn" (the picker layer can
+/// offer choices).
+fn warn_missing(_cfg: &SandboxConfig, what: &str) {
+    crate::msg::warn(what);
 }
 
 /// Did `placement`'s control transport reach the host while probing the
@@ -1437,7 +1477,7 @@ mod tests {
             enabled: true,
             backend_chain: chain,
             // The chain walk degrading to the host is the `warn` policy; `fail`
-            // would halt the process instead.
+            // would return `Err` instead.
             on_missing: crate::config::OnMissing::Warn,
             ..SandboxConfig::default()
         };
@@ -1452,12 +1492,12 @@ mod tests {
         // `Backend::None` and no message.
         assert_eq!(
             pick_backend_with(&cfg, &Placement::Local, Fallthrough::Exact),
-            None
+            Ok(None)
         );
         // Chain (the standalone default): degrades all the way to the host.
         assert_eq!(
             pick_backend_with(&cfg, &Placement::Local, Fallthrough::Chain),
-            Some(Backend::None)
+            Ok(Some(Backend::None))
         );
 
         // An explicit `none` is a decision, not a miss — identical in both modes.
@@ -1465,7 +1505,7 @@ mod tests {
         for mode in [Fallthrough::Exact, Fallthrough::Chain] {
             assert_eq!(
                 pick_backend_with(&cfg, &Placement::Local, mode),
-                Some(Backend::None),
+                Ok(Some(Backend::None)),
                 "{mode:?}"
             );
         }
@@ -1552,7 +1592,7 @@ mod tests {
                 notices.push(message.to_string())
             });
 
-        assert_eq!(selected, Some(Backend::None));
+        assert_eq!(selected, Ok(Some(Backend::None)));
         assert!(
             notices
                 .iter()
@@ -1639,7 +1679,7 @@ mod tests {
                 RuntimeProbe::Absent
             },
         );
-        assert_eq!(picked, Some(Backend::None));
+        assert_eq!(picked, Ok(Some(Backend::None)));
         assert!(
             !probed.contains(&Backend::PodmanRootful),
             "podman-rootful must not be probed on macOS: {probed:?}"
@@ -1647,7 +1687,7 @@ mod tests {
         assert!(probed.contains(&Backend::Podman), "{probed:?}");
         // Linux still probes it.
         let mut probed = Vec::new();
-        pick_backend_with_notice_on(
+        let picked = pick_backend_with_notice_on(
             &cfg,
             &Placement::Local,
             Fallthrough::Chain,
@@ -1658,6 +1698,7 @@ mod tests {
                 RuntimeProbe::Absent
             },
         );
+        assert_eq!(picked, Ok(Some(Backend::None)));
         assert!(probed.contains(&Backend::PodmanRootful), "{probed:?}");
     }
 
@@ -1785,7 +1826,7 @@ mod tests {
             |_: &SandboxConfig, _: &str| {},
         );
 
-        assert_eq!(resolved, Some(backend));
+        assert_eq!(resolved, Ok(Some(backend)));
         assert_eq!(
             *seen.lock().unwrap(),
             vec![
@@ -1797,5 +1838,116 @@ mod tests {
             ],
             "a selected backend closes the resolve phase it opened"
         );
+    }
+
+    /// Podman explicitly requested, Linux host, `present` the only usable backend.
+    fn pick_with_policy(
+        on_missing: OnMissing,
+        chain: &[&str],
+        present: Option<Backend>,
+    ) -> (Result<Option<Backend>, SandboxMissing>, Vec<String>) {
+        let cfg = SandboxConfig {
+            enabled: true,
+            backend: crate::config::SandboxBackend::Podman,
+            backend_chain: chain.iter().map(|s| (*s).to_string()).collect(),
+            on_missing,
+            ..SandboxConfig::default()
+        };
+        let mut notices = Vec::new();
+        let picked = pick_backend_with_notice_on(
+            &cfg,
+            &Placement::Local,
+            Fallthrough::Chain,
+            |_, message| notices.push(message.to_string()),
+            HostOs::Linux,
+            |_, b| {
+                if Some(b) == present {
+                    RuntimeProbe::Present
+                } else {
+                    RuntimeProbe::Absent
+                }
+            },
+        );
+        (picked, notices)
+    }
+
+    #[test]
+    fn fail_policy_tries_whole_chain_before_refusing() {
+        let (picked, notices) = pick_with_policy(OnMissing::Fail, &["bwrap"], Some(Backend::Bwrap));
+        assert_eq!(picked, Ok(Some(Backend::Bwrap)));
+        assert!(
+            notices.iter().any(|m| m.contains("trying the chain")),
+            "the explicit miss is announced as a warning: {notices:?}"
+        );
+    }
+
+    /// The same case through the production notice sink, which is what used to
+    /// exit on the explicit miss before `bwrap` was ever probed.
+    #[test]
+    fn fail_policy_reaches_later_backend_with_production_sink() {
+        let cfg = SandboxConfig {
+            enabled: true,
+            backend: crate::config::SandboxBackend::Podman,
+            backend_chain: vec!["bwrap".to_string()],
+            on_missing: OnMissing::Fail,
+            ..SandboxConfig::default()
+        };
+        let picked = pick_backend_with_notice_on(
+            &cfg,
+            &Placement::Local,
+            Fallthrough::Chain,
+            warn_missing,
+            HostOs::Linux,
+            |_, b| {
+                if b == Backend::Bwrap {
+                    RuntimeProbe::Present
+                } else {
+                    RuntimeProbe::Absent
+                }
+            },
+        );
+        assert_eq!(picked, Ok(Some(Backend::Bwrap)));
+    }
+
+    #[test]
+    fn fail_policy_refuses_host_fallback_with_error() {
+        use crate::progress::{SandboxPhase, scoped};
+        use std::sync::{Arc, Mutex};
+
+        // An explicit `host` entry and running off the end of the chain are the
+        // two distinct host-fallback points.
+        for chain in [&["podman", "host"][..], &["podman"][..]] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let sink_seen = seen.clone();
+            let _guard = scoped(Box::new(move |event| {
+                sink_seen.lock().unwrap().push(event);
+            }));
+            let (picked, notices) = pick_with_policy(OnMissing::Fail, chain, None);
+            let Err(SandboxMissing(message)) = picked else {
+                panic!("{chain:?} must be refused, got {picked:?}");
+            };
+            assert!(message.contains("on_missing = \"fail\""), "{message}");
+            assert!(
+                !notices.iter().any(|m| m.contains("running on the host")),
+                "a refusal must not claim a host launch: {notices:?}"
+            );
+            assert_eq!(
+                seen.lock().unwrap().last(),
+                Some(&SandboxPhase::PhaseFailed { err: message }),
+                "a refusal closes the resolve phase as failed"
+            );
+        }
+    }
+
+    #[test]
+    fn warn_policy_still_falls_back_to_host() {
+        for chain in [&["podman", "host"][..], &["podman"][..]] {
+            let (picked, notices) = pick_with_policy(OnMissing::Warn, chain, None);
+            assert_eq!(picked, Ok(Some(Backend::None)));
+            assert!(
+                notices.iter().any(|m| m.contains("running on the host")),
+                "{notices:?}"
+            );
+        }
     }
 }

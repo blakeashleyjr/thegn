@@ -12,8 +12,10 @@ use serde::{Deserialize, Serialize};
 /// Token prefix for the proxy's virtual attribution keys.
 pub const KEY_PREFIX: &str = "mpk_";
 const SIGNED_PREFIX: &str = "mpk2_";
-/// Protocol version expected by the host identity probe.
-pub const IDENTITY_PROTOCOL_VERSION: u32 = 1;
+/// Protocol version expected by the host identity probe. Version 2 is the
+/// first daemon that enforces the listen policy and host-token read routes, so
+/// the host must not reuse a version 1 daemon.
+pub const IDENTITY_PROTOCOL_VERSION: u32 = 2;
 const ATTR_DOMAIN: &[u8] = b"thegn-attribution-v2:";
 const IDENTITY_DOMAIN: &[u8] = b"tgproxy-identity-v1:";
 const USAGE_PUSH_PREFIX: &str = "mpu1_";

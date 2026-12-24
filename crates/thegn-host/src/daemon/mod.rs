@@ -54,6 +54,7 @@ pub(crate) mod workers;
 pub(crate) mod tui_seed;
 pub(crate) mod view_calendar;
 pub(crate) mod view_config;
+pub(crate) mod view_containers;
 pub(crate) mod view_db_watch;
 pub(crate) mod view_metrics;
 pub(crate) mod view_notifications;
@@ -1577,6 +1578,21 @@ fn registry_control_origin(
     transport.advertised_origin(actual_bind_port)
 }
 
+/// Invitation options printed with the server image's admin wrapper: enough to
+/// drive the server from a desktop client, never `admin`.
+#[cfg(feature = "iroh")]
+const ADMIN_WRAPPER_INVITE_SUFFIX: &str =
+    " --scope read,write,git,exec --label desktop --ttl-mins 10 --out /data/tmp/desktop.invite";
+
+/// `THEGN_ADMIN_WRAPPER`: the server image's admin entrypoint, one command name
+/// or path. Unset or blank means there is no wrapper.
+#[cfg(feature = "iroh")]
+fn admin_wrapper_from_env() -> Option<String> {
+    std::env::var("THEGN_ADMIN_WRAPPER")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
 #[cfg(feature = "iroh")]
 fn direct_invitation_command(
     executable: &std::path::Path,
@@ -1584,10 +1600,20 @@ fn direct_invitation_command(
     peer_id: &str,
     addresses: &[String],
     relay_urls: &[String],
+    admin_wrapper: Option<&str>,
 ) -> String {
+    let (program, suffix) = match admin_wrapper {
+        Some(wrapper) => (shell_quote_arg(wrapper), ADMIN_WRAPPER_INVITE_SUFFIX),
+        None => (
+            format!(
+                "THEGN_CHANNEL=dev {}",
+                shell_quote_arg(&executable.display().to_string())
+            ),
+            " --scope read --out invite.json",
+        ),
+    };
     let mut command = format!(
-        "THEGN_CHANNEL=dev {} --profile {} pair direct new --endpoint-id {}",
-        shell_quote_arg(&executable.display().to_string()),
+        "{program} --profile {} pair direct new --endpoint-id {}",
         shell_quote_arg(profile),
         shell_quote_arg(peer_id)
     );
@@ -1599,7 +1625,7 @@ fn direct_invitation_command(
         command.push_str(" --relay-url ");
         command.push_str(&shell_quote_arg(relay_url));
     }
-    command.push_str(" --scope read --out invite.json");
+    command.push_str(suffix);
     command
 }
 
@@ -2377,6 +2403,7 @@ async fn run(
                             &address.id.to_string(),
                             &addresses,
                             &relay_urls,
+                            admin_wrapper_from_env().as_deref(),
                         )
                     );
                 }
@@ -2393,23 +2420,7 @@ async fn run(
                 });
             }
             if let Some(health_bind) = health_bind {
-                let db_probe = {
-                    let db = db.clone();
-                    health::probe(move || {
-                        let db = match db.lock() {
-                            Ok(db) => db,
-                            Err(_) => {
-                                return health::Check::failed("state database lock is poisoned");
-                            }
-                        };
-                        match db.data_version() {
-                            Ok(_) => health::Check::ready(),
-                            Err(error) => health::Check::failed(format!(
-                                "state database query failed: {error}"
-                            )),
-                        }
-                    })
-                };
+                let db_probe = health::db_probe(db.clone());
                 let daemon_probe = {
                     let svc = svc.clone();
                     let shutdown = shutdown.clone();
@@ -2530,7 +2541,7 @@ async fn run(
             device_token_idle_secs: device_token_secs(cfg).0,
             device_token_max_secs: device_token_secs(cfg).1,
         };
-        lead_caps::listener::spawn(cfg, lead_state);
+        lead_caps::listener::spawn(cfg, lead_state, db.clone());
 
         tracing::info!(target: "thegn::daemon", %daemon_id, "pane daemon serving on {}", ep.display());
         let serve = axum::serve(
@@ -2836,7 +2847,7 @@ async fn server_maintenance(
     shutdown: tokio_util::sync::CancellationToken,
 ) {
     let cfg = view_config::current(&svc);
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
+    let mut tick = tokio::time::interval(cfg.lifecycle.reaper_interval());
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut startup_tick = true;
     let mut disk_tick = tokio::time::interval(std::time::Duration::from_secs(
@@ -2867,6 +2878,7 @@ async fn server_maintenance(
                 if let Err(error) = pass {
                     tracing::warn!(target: "thegn::daemon", %error, "provider maintenance worker failed");
                 }
+                svc.views.poke(&thegn_core::view::TopicId::Status);
             }
             _ = disk_tick.tick() => {
                 let cfg = view_config::current(&svc);
@@ -2881,6 +2893,7 @@ async fn server_maintenance(
                     None,
                     None,
                 );
+                svc.views.poke(&thegn_core::view::TopicId::Status);
             }
             _ = loc_tick.tick() => {
                 let cfg = view_config::current(&svc);
@@ -3799,6 +3812,7 @@ mod tests {
             "peer-id",
             &["192.0.2.7:4567".into(), "[fd00::1]:4568".into()],
             &[],
+            None,
         );
         assert_eq!(
             command,
@@ -3816,6 +3830,7 @@ mod tests {
             "peer-id",
             &[],
             &relay_urls,
+            None,
         );
         assert!(relay_only.contains("--relay-url 'https://relay.example.com/'"));
         let mixed = direct_invitation_command(
@@ -3824,9 +3839,28 @@ mod tests {
             "peer-id",
             &["192.0.2.7:4567".into()],
             &relay_urls,
+            None,
         );
         assert!(mixed.contains("--address '192.0.2.7:4567'"));
         assert!(mixed.contains("--relay-url 'https://relay.example.com/'"));
+    }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn direct_pair_startup_hint_uses_admin_wrapper_with_desktop_scopes() {
+        let command = direct_invitation_command(
+            std::path::Path::new("/nix/store/thegn/bin/thegn"),
+            "default",
+            "peer-id",
+            &["192.0.2.7:4567".into()],
+            &["https://relay.example.com/".into()],
+            Some("/bin/thegn-admin"),
+        );
+        // The exact text also proves there is no store path and no `admin` scope.
+        assert_eq!(
+            command,
+            "'/bin/thegn-admin' --profile 'default' pair direct new --endpoint-id 'peer-id' --address '192.0.2.7:4567' --relay-url 'https://relay.example.com/' --scope read,write,git,exec --label desktop --ttl-mins 10 --out /data/tmp/desktop.invite"
+        );
     }
 
     #[cfg(unix)]

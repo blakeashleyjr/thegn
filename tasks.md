@@ -636,7 +636,7 @@ into work/personal (see AM. 479–480, 536–539 below).
 - [x] 114. Per-session snapshots _(`session.rs` `persist()` → v6 `tab_groups`/`session_state`)_
 - [ ] 115. Named saved sessions _(per-repo `session_name` exists, but no user-named save/load)_
 - [x] 116. Auto-save state _(debounced persist in run.rs on meaningful change)_
-- [ ] 117. Restore agent state where possible
+- [x] 117. Restore agent state where possible _(resurrection resumes the newest harness session: `resume_command_override` in crates/thegn-host/src/handlers/worktree_launch.rs; on by default for the built-in claude entry, THE-4141)_
 - [x] 118. Session list/switcher _(palette + sidebar over persisted worktrees/tabs)_
 - [ ] 119. Export/import session config
 - [x] 120. Background keep-alive _(never-reap relay leases by default — `lease_grace_secs = 0`; detached sessions live until killed)_
@@ -782,7 +782,7 @@ _Terminal degradation (`terminal-compat`) is CI-gated: `just term-check` runs in
 - [ ] 226. Scheduled/cron tasks — presets (hourly/daily/weekdays/weekly) + cron + RRULE + IANA timezone; target a repo or an existing worktree; `--reuse-session` to continue in the same live terminal; create-disabled → test-trigger → enable (Orca automations) _(deferred)_
 - [ ] 227. Task dependencies (run-after) _(deferred)_
 - [ ] 228. Task priority _(deferred)_
-- [~] 658. Agent session history + hibernation — list/resume past agent sessions per worktree; hibernate idle sessions to reclaim resources and rehydrate on demand (feeds resource-aware cap 214; history complements S 255/257 + I 117) (Orca) _(list/resume half landed via THE-31 `add-agent-harness-seam`: `agent.sessions` cap + `thegn agent sessions --json` + MCP `agent_sessions`; `AgentLaunch.resume` + per-`[[agents]]` `resume` key + `agent_task::auto_resume_id` decision. Compositor-side auto-resume-on-resurrection hook + hibernation still open.)_
+- [~] 658. Agent session history + hibernation — list/resume past agent sessions per worktree; hibernate idle sessions to reclaim resources and rehydrate on demand (feeds resource-aware cap 214; history complements S 255/257 + I 117) (Orca) _(list/resume half landed via THE-31 `add-agent-harness-seam`: `agent.sessions` cap + `thegn agent sessions --json` + MCP `agent_sessions`; `AgentLaunch.resume` + per-`[[agents]]` `resume` key + `agent_task::auto_resume_id` decision. The auto-resume-on-resurrection hook landed (THE-4141); hibernation is still open.)_
 
 ### R. Agent integration protocols (ACP — the upper control plane)
 

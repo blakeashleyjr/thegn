@@ -10,6 +10,24 @@ use thegn_core::secretref::SecretRef;
 pub const BETA_HEADER: &str = "experimental-cc-routine-2026-04-01";
 const API_VERSION: &str = "2023-06-01";
 const WINDOW: Duration = Duration::from_secs(60 * 60);
+/// Upper bound on any routine fire response body (success or error envelope).
+const RESPONSE_BODY_LIMIT: usize = 1024 * 1024;
+
+/// Network bounds for one routine fire. Tests shrink these; production uses `DEFAULT`.
+#[derive(Debug, Clone, Copy)]
+struct FireLimits {
+    connect_timeout: Duration,
+    timeout: Duration,
+    body_limit: usize,
+}
+
+impl FireLimits {
+    const DEFAULT: Self = Self {
+        connect_timeout: Duration::from_secs(10),
+        timeout: Duration::from_secs(60),
+        body_limit: RESPONSE_BODY_LIMIT,
+    };
+}
 
 static REQUESTS: LazyLock<Mutex<RateState>> = LazyLock::new(|| Mutex::new(RateState::default()));
 
@@ -71,13 +89,14 @@ struct ProviderError {
 /// Fire one routine task. The credential is resolved per call and never included in errors.
 pub async fn fire(task: &str, opts: &RoutineOpts<'_>) -> Result<RoutineOutcome, String> {
     let endpoint = validate_trigger_url(opts.trigger_url, false)?;
-    fire_at(task, opts, endpoint).await
+    fire_at(task, opts, endpoint, FireLimits::DEFAULT).await
 }
 
 async fn fire_at(
     task: &str,
     opts: &RoutineOpts<'_>,
     endpoint: reqwest::Url,
+    limits: FireLimits,
 ) -> Result<RoutineOutcome, String> {
     let reference = opts.token_ref.clone();
     let token = tokio::task::spawn_blocking(move || {
@@ -96,6 +115,8 @@ async fn fire_at(
     reserve_rate_slot(opts.account, routine_id)?;
     let client = crate::reqwest_client_builder()
         .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(limits.connect_timeout)
+        .timeout(limits.timeout)
         .build()
         .map_err(|_| "routine_unavailable: could not create the routine client".to_string())?;
     let response = client
@@ -126,12 +147,17 @@ async fn fire_at(
         });
     }
     if !status.is_success() {
-        let message = response
-            .json::<ErrorEnvelope>()
-            .await
-            .ok()
-            .and_then(|envelope| envelope.error.map(|error| error.message))
-            .unwrap_or_default();
+        let message = crate::provider::response_bytes(
+            response,
+            "routine",
+            "fire",
+            limits.body_limit,
+        )
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<ErrorEnvelope>(&bytes).ok())
+        .and_then(|envelope| envelope.error.map(|error| error.message))
+        .unwrap_or_default();
         let mapped = super::errors::map_error(&message);
         return Err(format!(
             "routine_http_error: HTTP {}: {}",
@@ -139,9 +165,13 @@ async fn fire_at(
             mapped.fix
         ));
     }
-    let payload: FireResponse = response
-        .json()
+    let bytes = crate::provider::response_bytes(response, "routine", "fire", limits.body_limit)
         .await
+        .map_err(|_| {
+            "routine_response_invalid: endpoint response was too large or could not be read"
+                .to_string()
+        })?;
+    let payload: FireResponse = serde_json::from_slice(&bytes)
         .map_err(|_| "routine_response_invalid: endpoint returned invalid JSON".to_string())?;
     if payload.claude_code_session_id.trim().is_empty()
         || payload.claude_code_session_url.trim().is_empty()
@@ -236,7 +266,9 @@ fn prune<K: std::hash::Hash + Eq>(entries: &mut HashMap<K, VecDeque<Instant>>, n
 
 #[cfg(test)]
 mod tests {
-    use super::{RateState, RoutineOpts, admit_rate_slot, fire_at, prune, validate_trigger_url};
+    use super::{
+        FireLimits, RateState, RoutineOpts, admit_rate_slot, fire_at, prune, validate_trigger_url,
+    };
     use std::collections::{HashMap, VecDeque};
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -304,6 +336,7 @@ mod tests {
                 "rendered task",
                 &opts,
                 reqwest::Url::parse(&endpoint).unwrap(),
+                FireLimits::DEFAULT,
             )
             .await
             .unwrap();
@@ -338,22 +371,133 @@ mod tests {
             ..opts.clone()
         };
         assert!(
-            fire_at("task", &auth_opts, reqwest::Url::parse(&endpoint).unwrap())
-                .await
-                .unwrap_err()
-                .starts_with("routine_not_authorized:")
+            fire_at(
+                "task",
+                &auth_opts,
+                reqwest::Url::parse(&endpoint).unwrap(),
+                FireLimits::DEFAULT,
+            )
+            .await
+            .unwrap_err()
+            .starts_with("routine_not_authorized:")
         );
         assert!(server.join().unwrap().starts_with("POST "));
 
         let (endpoint, server) = serve_once("429 Too Many Requests", "{}", Some("42"));
         let rate_opts = RoutineOpts { ..opts };
         assert!(
-            fire_at("task", &rate_opts, reqwest::Url::parse(&endpoint).unwrap())
-                .await
-                .unwrap_err()
-                .contains("retry after 42")
+            fire_at(
+                "task",
+                &rate_opts,
+                reqwest::Url::parse(&endpoint).unwrap(),
+                FireLimits::DEFAULT,
+            )
+            .await
+            .unwrap_err()
+            .contains("retry after 42")
         );
         assert!(server.join().unwrap().starts_with("POST "));
+    }
+
+    #[tokio::test]
+    async fn fire_times_out_against_a_listener_that_never_responds() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/claude_code/routines/trig_timeout/fire",
+            listener.local_addr().unwrap()
+        );
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream);
+            std::thread::sleep(Duration::from_secs(3));
+        });
+        let opts = RoutineOpts {
+            trigger_url: "https://api.anthropic.com/v1/claude_code/routines/trig_timeout/fire",
+            token_ref: SecretRef::parse("timeout-token", BareAs::Literal),
+            account: "routine-timeout-test",
+        };
+        let limits = FireLimits {
+            connect_timeout: Duration::from_millis(500),
+            timeout: Duration::from_millis(300),
+            body_limit: 1024,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            fire_at("task", &opts, reqwest::Url::parse(&endpoint).unwrap(), limits),
+        )
+        .await
+        .expect("fire_at must honour its own timeout");
+        assert!(result.unwrap_err().starts_with("routine_unavailable:"));
+    }
+
+    #[tokio::test]
+    async fn fire_refuses_a_streamed_body_over_the_cap() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/claude_code/routines/trig_streamed/fire",
+            listener.local_addr().unwrap()
+        );
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream);
+            let header = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+            stream.write_all(header).unwrap_or(());
+            stream.write_all(&[b'a'; 4096]).unwrap_or(());
+        });
+        let opts = RoutineOpts {
+            trigger_url: "https://api.anthropic.com/v1/claude_code/routines/trig_streamed/fire",
+            token_ref: SecretRef::parse("streamed-token", BareAs::Literal),
+            account: "routine-streamed-test",
+        };
+        let limits = FireLimits {
+            connect_timeout: Duration::from_millis(500),
+            timeout: Duration::from_secs(2),
+            body_limit: 1024,
+        };
+        let result = fire_at("task", &opts, reqwest::Url::parse(&endpoint).unwrap(), limits).await;
+        assert!(result.unwrap_err().starts_with("routine_response_invalid:"));
+    }
+
+    #[tokio::test]
+    async fn fire_refuses_a_declared_content_length_over_the_cap() {
+        let body = Box::leak("x".repeat(2048).into_boxed_str());
+        let (endpoint, _server) = serve_once("200 OK", body, None);
+        let opts = RoutineOpts {
+            trigger_url: "https://api.anthropic.com/v1/claude_code/routines/trig_declared/fire",
+            token_ref: SecretRef::parse("declared-token", BareAs::Literal),
+            account: "routine-declared-test",
+        };
+        let limits = FireLimits {
+            connect_timeout: Duration::from_millis(500),
+            timeout: Duration::from_secs(2),
+            body_limit: 1024,
+        };
+        let result = fire_at("task", &opts, reqwest::Url::parse(&endpoint).unwrap(), limits).await;
+        assert!(result.unwrap_err().starts_with("routine_response_invalid:"));
+    }
+
+    fn read_request(stream: &mut std::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut buffer = [0; 4096];
+        loop {
+            let count = stream.read(&mut buffer).unwrap();
+            request.extend_from_slice(&buffer[..count]);
+            let text = String::from_utf8_lossy(&request);
+            if let Some((headers, body_part)) = text.split_once("\r\n\r\n") {
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length: ")
+                            .and_then(|value| value.parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if body_part.len() >= length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8(request).unwrap()
     }
 
     fn serve_once(
@@ -368,27 +512,7 @@ mod tests {
         );
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut buffer = [0; 4096];
-            loop {
-                let count = stream.read(&mut buffer).unwrap();
-                request.extend_from_slice(&buffer[..count]);
-                let text = String::from_utf8_lossy(&request);
-                if let Some((headers, body_part)) = text.split_once("\r\n\r\n") {
-                    let length = headers
-                        .lines()
-                        .find_map(|line| {
-                            line.to_ascii_lowercase()
-                                .strip_prefix("content-length: ")
-                                .and_then(|value| value.parse::<usize>().ok())
-                        })
-                        .unwrap_or(0);
-                    if body_part.len() >= length {
-                        break;
-                    }
-                }
-            }
-            let request = String::from_utf8(request).unwrap();
+            let request = read_request(&mut stream);
             let retry =
                 retry_after.map_or(String::new(), |value| format!("Retry-After: {value}\r\n"));
             write!(

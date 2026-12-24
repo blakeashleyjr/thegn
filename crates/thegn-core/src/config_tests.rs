@@ -4137,6 +4137,27 @@ fn validate_str_catches_wholesale_type_error() {
 }
 
 #[test]
+fn clamp_agrees_with_lead_enabled() {
+    use crate::channel::{Channel, lead_enabled};
+
+    let with = |preview: bool| Config {
+        lead: Some(crate::config_lead::LeadConfig {
+            preview,
+            ..Default::default()
+        }),
+        ..Config::default()
+    };
+    for original in [Config::default(), with(false), with(true)] {
+        let mut clamped = original.clone();
+        let _dropped = clamped.clamp_to_channel(Channel::Stable);
+        assert_eq!(
+            clamped.lead.is_some(),
+            lead_enabled(&original, Channel::Stable) && original.lead.is_some()
+        );
+    }
+}
+
+#[test]
 fn clamp_to_channel_keeps_lead_set_up_in_app_as_preview() {
     use crate::channel::{Channel, Feature};
 

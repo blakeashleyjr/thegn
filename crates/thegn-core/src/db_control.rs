@@ -335,6 +335,15 @@ const ROUTE_CREDENTIAL_ROTATION_COLS: &str = "operation_id, owner, worktree, gen
     predecessor_pairing_id, successor_pairing_id, state, updated_at";
 
 impl ControlStore for Db {
+    fn worktree_repo_roots(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT worktree, repo_path FROM worktrees \
+             WHERE repo_path IS NOT NULL AND repo_path != ''",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     fn put_daemon(&self, row: &DaemonRow) -> Result<()> {
         self.conn().execute(
             "INSERT OR REPLACE INTO daemons \
@@ -1001,6 +1010,24 @@ impl IdempotencyStore for Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::WorkspaceStore;
+
+    #[test]
+    fn worktree_repo_roots_lists_registered_roots() {
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("tab", "/r", "/r/wt", "main", None, None)
+            .unwrap();
+        db.conn()
+            .execute("UPDATE worktrees SET repo_path = NULL WHERE worktree = '/r/wt'", [])
+            .unwrap();
+        db.put_worktree("tab", "/r", "/r/wt-2", "main", None, None)
+            .unwrap();
+
+        assert_eq!(
+            db.worktree_repo_roots().unwrap(),
+            [("/r/wt-2".into(), "/r".into())]
+        );
+    }
 
     fn idem_record(key: &str, state: IdempotencyState) -> IdempotencyRecord {
         IdempotencyRecord {

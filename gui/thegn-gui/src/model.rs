@@ -208,6 +208,8 @@ pub struct SidebarOpts<'a> {
     pub detail: Option<&'a SidebarDetail>,
     /// The filter-as-you-type text; empty shows everything.
     pub filter: &'a str,
+    /// Worktree paths this seat pinned (its client settings).
+    pub pins: &'a [String],
 }
 
 /// [`build_sidebar_with`] without detail or filter.
@@ -225,6 +227,7 @@ pub fn build_sidebar(
             collapsed,
             detail: None,
             filter: "",
+            pins: &[],
         },
     )
 }
@@ -308,7 +311,7 @@ pub fn build_sidebar_with(
                 Item {
                     w,
                     order: d.map_or(usize::MAX, |(i, _)| *i),
-                    pinned: d.is_some_and(|(_, d)| d.pinned),
+                    pinned: d.is_some_and(|(_, d)| d.pinned) || opts.pins.contains(&w.path),
                     // The anchored worktree is never filed.
                     folder: d
                         .and_then(|(_, d)| d.folder.clone())
@@ -396,6 +399,8 @@ pub fn build_sidebar_with(
                     pinned: d.pinned,
                 })
                 .unwrap_or_default();
+            // A seat pin shows even for a worktree the daemon has no detail on.
+            badges.pinned = it.pinned;
             for s in list.iter().filter(|s| s.exited_at_ms.is_none()) {
                 if let Some(word) = activity.get(&s.id) {
                     badges.tier = badges.tier.or_more_urgent(Tier::from_activity(word));
@@ -619,6 +624,7 @@ mod tests {
             collapsed,
             detail,
             filter,
+            pins: &[],
         }
     }
 
@@ -651,6 +657,29 @@ mod tests {
             .unwrap();
         assert!(matches!(
             &y.kind,
+            RowKind::Worktree {
+                badges: Badges { pinned: true, .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_seat_pin_sorts_like_a_detail_pin() {
+        let none = HashSet::new();
+        let pins = ["/r/a/z".to_string()];
+        let rows = build_sidebar_with(
+            &project(),
+            &[],
+            &HashMap::new(),
+            SidebarOpts {
+                pins: &pins,
+                ..opts(&none, None, "")
+            },
+        );
+        assert_eq!(keys(&rows), ["R /r/a", "W home", "W z", "W x", "W y"]);
+        assert!(matches!(
+            &rows[2].kind,
             RowKind::Worktree {
                 badges: Badges { pinned: true, .. },
                 ..
