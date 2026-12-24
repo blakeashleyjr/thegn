@@ -26,7 +26,7 @@ use thegn_core::vercel::api::Scope;
 use thegn_job_spec::{Recipe, RunnerRefusal, SelectedCompletion};
 use thegn_svc::vercel::job::{
     AttemptOptions, AttemptReceipt, AttemptRecord, AttemptState, AttemptStore, CancelToken,
-    Cleanup, DEFAULT_CHECKOUT_ROOT, JobBinding, OwnerLease, ReconcileOutcome, Reconciled,
+    Cleanup, DEFAULT_CHECKOUT_ROOT, DEFAULT_TRANSFER_BUDGET, JobBinding, OwnerLease, ReconcileOutcome, Reconciled,
     ReserveRefusal, ReserveRequest, SnapshotContent, SnapshotSource, VercelSelectedRunner,
 };
 use thegn_svc::vercel::{VercelProvider, VercelSpec, VercelToken};
@@ -1203,6 +1203,7 @@ async fn recovery_checks_the_recorded_team_before_touching_anything() {
                 source: &source,
                 checkout_root: DEFAULT_CHECKOUT_ROOT,
                 deadline_ms: 0,
+                transfer_budget_secs: DEFAULT_TRANSFER_BUDGET.as_secs(),
                 spend_cap_micros: 0,
                 spend_envelope_micros: 0,
             },
@@ -1238,6 +1239,7 @@ fn the_ledger_is_pinned_to_the_first_team_and_project_it_served() {
         source: &source,
         checkout_root: DEFAULT_CHECKOUT_ROOT,
         deadline_ms: 0,
+        transfer_budget_secs: DEFAULT_TRANSFER_BUDGET.as_secs(),
         spend_cap_micros: 600,
         spend_envelope_micros: 1_000,
     };
@@ -1382,6 +1384,7 @@ fn a_ledger_write_is_refused_when_the_row_changed_since_it_was_read() {
                 source: &source,
                 checkout_root: DEFAULT_CHECKOUT_ROOT,
                 deadline_ms: 0,
+                transfer_budget_secs: DEFAULT_TRANSFER_BUDGET.as_secs(),
                 spend_cap_micros: 0,
                 spend_envelope_micros: 0,
             },
@@ -1811,6 +1814,7 @@ async fn reconcile_pending_cleans_a_stale_reserved_row_that_named_a_sandbox() {
                 source: &source,
                 checkout_root: DEFAULT_CHECKOUT_ROOT,
                 deadline_ms: 0,
+                transfer_budget_secs: DEFAULT_TRANSFER_BUDGET.as_secs(),
                 spend_cap_micros: next_cap,
                 spend_envelope_micros: spent.saturating_add(next_cap),
             },
@@ -1919,6 +1923,7 @@ fn a_lease_heartbeat_loses_to_a_concurrent_recovery_write_and_the_owner_fences()
                 source: &source,
                 checkout_root: DEFAULT_CHECKOUT_ROOT,
                 deadline_ms: 0,
+                transfer_budget_secs: DEFAULT_TRANSFER_BUDGET.as_secs(),
                 spend_cap_micros: 0,
                 spend_envelope_micros: 0,
             },

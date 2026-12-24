@@ -3257,6 +3257,13 @@ pub struct SecretsConfig {
     /// scheme → command template (`pass = "pass show {ref}"`).
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub resolvers: std::collections::BTreeMap<String, String>,
+    /// Optional managed-store key source: `env:NAME`, `file:PATH`,
+    /// `systemd-creds:NAME`, `aws-secretsmanager:SECRET_ID` or `aws-kms:PATH`.
+    /// Environment sources are removed from the host process after startup
+    /// reads them; file and systemd credential sources must be owner-only.
+    /// Optional managed-store key source (`env:NAME` or `file:PATH`).
+    /// Environment sources are removed from the host process after startup
+    /// reads them; file sources must be owner-only.
     /// Optional managed-store key source (`env:NAME`, `file:PATH` or
     /// `keychain:ACCOUNT`). Environment sources are removed from the host
     /// process after startup reads them; file sources must be owner-only;
@@ -4210,6 +4217,29 @@ impl Default for LogConfig {
 }
 
 impl LogConfig {
+    /// Whether `[log] level` is set by a source other than the built-in default:
+    /// the config file (`path`, else the default location), the active profile
+    /// overlay, or a `--set` override. The loaded `level` alone cannot say,
+    /// because an explicit `info` equals the default. Environment variables are
+    /// not consulted here. A source that cannot be read counts as not set.
+    pub fn level_configured(path: Option<PathBuf>, overrides: &[String]) -> bool {
+        if overrides.iter().any(|ov| {
+            ov.split_once('=')
+                .is_some_and(|(key, _)| crate::config_compat::canonical_key(key) == "log.level")
+        }) {
+            return true;
+        }
+        let sets_level = |file: &Path| {
+            matches!(read_tolerant_config_source(file), Ok(Some(body))
+                if toml::from_str::<toml::Value>(&body)
+                    .ok()
+                    .and_then(|raw| raw.get("log")?.get("level").cloned())
+                    .is_some())
+        };
+        sets_level(&path.unwrap_or_else(Config::path))
+            || Config::profile_overlay_path(&ProcessEnv).is_some_and(|file| sets_level(&file))
+    }
+
     /// The resolved log directory (default under `$XDG_STATE_HOME/thegn`).
     /// A nonblank `dir` is used literally, trailing whitespace included, so an
     /// existing destination keeps naming the same directory.
@@ -7144,9 +7174,90 @@ fn apply_env_duration_checked(cfg: &mut Config, env: &dyn EnvSource) -> Option<b
 }
 
 impl Config {
-    /// The default config path (overridable with `--config`).
+    /// The default config path (overridable with `--config`): the file that
+    /// `config set`, the env wizard and onboarding edit. A second instance (dev)
+    /// that has an `overlay.toml` gets that overlay here, so its writes land in
+    /// its own instance keys and never in the shared workspace config; loaders
+    /// read [`Config::base_source_path`] plus the overlay instead.
     pub fn path() -> PathBuf {
+        match Self::instance_overlay_path() {
+            Some(overlay) if overlay.is_file() => overlay,
+            _ => Self::instance_config_path(),
+        }
+    }
+
+    /// `<instance config dir>/config.toml`, ignoring any overlay.
+    fn instance_config_path() -> PathBuf {
         util::thegn_config_dir().join("config.toml")
+    }
+
+    /// The shared workspace config (`<config home>/thegn/config.toml`), read by
+    /// every instance regardless of `THEGN_CONFIG_DIR`.
+    pub fn shared_path() -> PathBuf {
+        util::xdg_config_home().join("thegn").join("config.toml")
+    }
+
+    /// `<instance config dir>/overlay.toml`: the instance-only keys of a second
+    /// instance. `None` when this instance's config dir is the shared one (the
+    /// stable instance never layers an overlay).
+    ///
+    /// Paths are compared as written, not canonicalised: a `THEGN_CONFIG_DIR`
+    /// that is a symlink to, or a trailing-slash spelling of, the shared dir
+    /// counts as a second instance. That only matters if it also holds an
+    /// `overlay.toml`, which the launcher writes only for the dev dir.
+    pub fn instance_overlay_path() -> Option<PathBuf> {
+        let dir = util::thegn_config_dir();
+        (dir != util::xdg_config_home().join("thegn")).then(|| dir.join("overlay.toml"))
+    }
+
+    /// The file every reader should treat as the base config: the shared config
+    /// when this instance has an `overlay.toml`, else the instance's own
+    /// `config.toml`.
+    pub fn base_source_path() -> PathBuf {
+        if Self::instance_overlay_path().is_some_and(|p| p.is_file()) {
+            Self::shared_path()
+        } else {
+            Self::instance_config_path()
+        }
+    }
+
+    /// Deep-merge `overlay` over `shared` (overlay keys win; tables merge key
+    /// by key) and return the merged TOML. An absent shared file merges over an
+    /// empty table. Used by the admission capture, which needs one byte source.
+    pub fn merge_instance_overlay(
+        shared: Option<&[u8]>,
+        overlay: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        fn table(bytes: &[u8]) -> Result<toml::Table, String> {
+            let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+            toml::from_str::<toml::Table>(text).map_err(|e| e.to_string())
+        }
+        fn merge(base: &mut toml::Table, over: toml::Table) {
+            for (key, value) in over {
+                match value {
+                    toml::Value::Table(over_table) => {
+                        if matches!(base.get(&key), Some(toml::Value::Table(_))) {
+                            if let Some(toml::Value::Table(base_table)) = base.get_mut(&key) {
+                                merge(base_table, over_table);
+                            }
+                        } else {
+                            base.insert(key, toml::Value::Table(over_table));
+                        }
+                    }
+                    other => {
+                        base.insert(key, other);
+                    }
+                }
+            }
+        }
+        let mut merged = match shared {
+            Some(bytes) => table(bytes)?,
+            None => toml::Table::new(),
+        };
+        merge(&mut merged, table(overlay)?);
+        toml::to_string(&merged)
+            .map(String::into_bytes)
+            .map_err(|e| e.to_string())
     }
 
     fn known_cli_override_key(key: &str) -> Option<String> {
@@ -7167,8 +7278,12 @@ impl Config {
         env: &dyn EnvSource,
         path: Option<PathBuf>,
     ) -> Result<(), String> {
-        let file = path.unwrap_or_else(Self::path);
+        let explicit = path.is_some();
+        let file = path.unwrap_or_else(Self::base_source_path);
         let _ = read_tolerant_config_source(&file)?;
+        if !explicit && let Some(overlay) = Self::instance_overlay_path().filter(|p| p.is_file()) {
+            let _ = read_tolerant_config_source(&overlay)?;
+        }
         if let Some(profile) = Self::profile_overlay_path(env) {
             let _ = read_tolerant_config_source(&profile)?;
         }
@@ -7184,7 +7299,18 @@ impl Config {
         path: Option<PathBuf>,
     ) -> Result<Self, String> {
         let _span = tracing::info_span!("config_load_layered").entered();
-        let file = path.unwrap_or_else(Self::path);
+        // A second instance (dev) that has an `overlay.toml` in its config dir
+        // reads the shared workspace config as its base and layers only its
+        // instance keys over it, so a key added to the shared file reaches it.
+        let instance_overlay = if path.is_none() {
+            Self::instance_overlay_path().filter(|p| p.is_file())
+        } else {
+            None
+        };
+        let file = match (&instance_overlay, path) {
+            (Some(_), _) => Self::shared_path(),
+            (None, path) => path.unwrap_or_else(Self::instance_config_path),
+        };
         // Only a *missing* file falls back to empty. An existing but unreadable
         // file (EACCES/EIO/invalid-UTF-8) must NOT masquerade as absent — return
         // Err so load_layered's warn-and-default path fires instead of silently
@@ -7246,6 +7372,23 @@ impl Config {
                 }
             }
         });
+
+        // Instance overlay: the instance keys (ports, worktrees_dir, ...) win
+        // over the shared base. An unreadable overlay warns and is skipped.
+        if let Some(ofile) = &instance_overlay {
+            match read_tolerant_config_source(ofile) {
+                Ok(Some(os)) => {
+                    // Scopes diagnostics to the overlay while it applies; keep
+                    // the guard alive to the end of this arm.
+                    let _overlay_source = crate::config_diagnostics::source(ofile, &os);
+                    if let Err(e) = Self::apply_toml_overlay(&mut cfg, &os) {
+                        config_warn(&format!("instance overlay {}: {e}", ofile.display()));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => config_warn(&format!("instance overlay {}: {e}", ofile.display())),
+            }
+        }
 
         // Profile overlay (H): a named profile's own `config.toml` (a full
         // Config-shaped overlay) merges over the shared base, from the REAL

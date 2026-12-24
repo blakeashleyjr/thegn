@@ -1246,7 +1246,7 @@ fmt-check:
 # `cargo test`. This recipe is the single source of truth shared by the CI
 # `test` job and the pre-push hook. Doctests are `test-doc` (CI-only) — see
 # the note there.
-_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub test-gate-timings
+_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub test-devshell-env test-gate-timings
     @echo "test shell checks passed"
 
 test: _test-shell
@@ -1622,8 +1622,7 @@ start-dev name="dev": build
       "THEGN_NO_MIGRATE=1" \
       "THEGN_CHANNEL=dev" \
       "{{bin}}"
-
-# Start the DEV instance with the DEBUG build and its own state (~/.thegn-devel-debug): a debug build refuses the dev instance's root, which `just live` runs. The first launch seeds ~/.config/thegn-dev from the stable config (ports shifted, secrets not copied). See `thegn help two-instances`.
+# Start the DEV instance with the DEBUG build and its own state (~/.thegn-devel-debug): a debug build refuses the dev instance's root, which `just live` runs. The first launch writes ~/.config/thegn-dev/overlay.toml with instance keys (dev ports shifted, secrets not copied) over the shared stable config. See `thegn help two-instances`.
 devel: build
     exec env THEGN_DEVEL_BIN="{{bin}}" "$PWD/scripts/devel-launch.sh" --debug
 
@@ -1914,6 +1913,11 @@ test-env-scrub:
 # Nix package identity and license metadata drift regression; pure Python.
 test-nix-metadata:
     python3 -B test/nix_metadata_test.py
+
+# Dev-shell compile-cache env: sccache stays wired, CARGO_INCREMENTAL is not
+# forced off (THE-4233). Static read of flake.nix; pure Python.
+test-devshell-env:
+    python3 -B test/devshell_env_test.py
 
 # The remote-parity TUI probe drives a real pty; every child gets a throwaway
 # HOME, config and state so the owner's thegn is never written. Pure Python.

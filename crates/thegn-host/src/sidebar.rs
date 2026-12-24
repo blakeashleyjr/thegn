@@ -525,6 +525,7 @@ pub struct SidebarStatus {
     pub zones_unpoliced: std::collections::BTreeSet<String>,
     /// The Lead indicator's facts (batch 180), gathered off-loop by `lead::status::gather`. None without `[lead]`, on stable, or under the e2e freeze. In `PartialEq`, so a change repaints (model_eq.rs:123).
     pub lead: Option<thegn_core::lead_bar::LeadBar>,
+    pub lead_local: Option<thegn_core::lead_bar::LeadLocal>,
     pub git: std::collections::BTreeMap<String, GitGlyphs>,
     /// Remote placement details used by the worktree delete confirmation.
     /// Hydrated off-loop alongside the worktree registry.

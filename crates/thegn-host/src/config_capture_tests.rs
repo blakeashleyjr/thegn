@@ -63,6 +63,53 @@ fn load_empty(
     seed.load_with(sources, || Ok(StateHostCapture::Absent))
 }
 
+#[test]
+fn second_instance_merges_overlay_over_shared_config() {
+    let dev = std::env::temp_dir()
+        .join("thegn-capture-test-cwd")
+        .join("config")
+        .join("thegn-dev");
+    let seed = seed(&[("THEGN_CONFIG_DIR", dev.to_str().unwrap())], &[]);
+    let (shared, overlay) = seed.instance_overlay.clone().expect("second instance");
+    let mut sources = Sources::empty();
+    // The dev instance's own full config is ignored once an overlay exists.
+    sources.bodies.insert(
+        seed.base.path.clone(),
+        Ok(Some(b"branch_prefix = 'stale/'\n".to_vec())),
+    );
+    sources.bodies.insert(
+        shared,
+        Ok(Some(
+            b"branch_prefix = 'shared/'\n[serve]\nbind = \"127.0.0.1:5380\"\n".to_vec(),
+        )),
+    );
+    sources.bodies.insert(
+        overlay,
+        Ok(Some(b"[serve]\nbind = \"127.0.0.1:5381\"\n".to_vec())),
+    );
+    let admitted = load_empty(&seed, &sources).unwrap();
+    // A shared key reaches the instance; the overlay key wins.
+    assert_eq!(admitted.config().branch_prefix, "shared/");
+    assert_eq!(admitted.config().serve.bind, "127.0.0.1:5381");
+}
+
+#[test]
+fn second_instance_without_overlay_reads_its_own_config_and_stable_has_none() {
+    assert!(seed(&[], &[]).instance_overlay.is_none());
+    let dev = std::env::temp_dir()
+        .join("thegn-capture-test-cwd")
+        .join("config")
+        .join("thegn-dev");
+    let seed = seed(&[("THEGN_CONFIG_DIR", dev.to_str().unwrap())], &[]);
+    let mut sources = Sources::empty();
+    sources.bodies.insert(
+        seed.base.path.clone(),
+        Ok(Some(b"branch_prefix = 'own/'\n".to_vec())),
+    );
+    let admitted = load_empty(&seed, &sources).unwrap();
+    assert_eq!(admitted.config().branch_prefix, "own/");
+}
+
 #[cfg(unix)]
 #[test]
 fn host_capture_resolves_captured_home_binding_before_overlay_lookup() {

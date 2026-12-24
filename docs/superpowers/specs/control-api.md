@@ -469,7 +469,7 @@ and Surfaces are also test-checked against the capability catalog.
 | `GET /v1/zones` | `zones.list` | `read` | `stable` | `http cli plugin` | `ZoneListReq` | `ZoneListReply` | List configured workspace zones and an optional repository's current assignment |
 | `POST /v1/zones/assign` | `zones.assign` | `git` | `stable` | `http cli plugin` | `ZoneAssignReq` | `ZoneAssignReply` | Assign or clear a repository's workspace zone; widening policy requires confirmation |
 | `POST /v1/push/register` | `—` | `—` | `—` | — | — | — | **reserved** for push notifications; absent in v1 |
-| `POST /v1/approvals/answer`              | `approvals.answer`              | `write`     | `stable`  | `http cli`                 | `{notification_id, decision}`                                           | `{resolved, issue_id, stage}`                                                | Answer a pending approval from a paired device (device only; never MCP or plugin)                                                                  |
+| `POST /v1/approvals/answer` | `approvals.answer` | `write` | `stable` | `http cli` | `ApprovalAnswer` | `ApprovalAnswerReply` | Answer a pending approval from a paired device (device only; never MCP or plugin) |
 <!-- END GENERATED ROUTES -->
 
 ### Retrying sessions.input safely
@@ -536,6 +536,18 @@ your scopes), `PaneSnapshot` (ANSI repaint at `seq`), `PaneDelta` (raw PTY
 bytes, `seq`), `Activity` (JSON), `Lease` (opened/refreshed/released/reaped),
 `Pairing` (requested/approved/revoked), `Sessions` (re-list), `SessionExit`,
 and opt-in `Lagged { missed }`.
+
+`Hello.limits` advertises the caps this daemon enforces, so a client can respect
+them instead of being refused: `attach_streams_per_pairing`,
+`attach_streams_total`, `feed_streams_per_pairing`, `feed_streams_total`,
+`event_stream_connections`, `request_body_bytes`, `attach_input_bytes`,
+`paste_bytes`, `ws_tickets_per_pairing`, `ws_tickets_total`,
+`ws_ticket_ttl_secs`, `idempotency_ttl_secs`, `idempotency_keys` (per
+principal), `idempotency_key_min_bytes`, `idempotency_key_max_bytes`,
+`idempotency_replay_body_bytes`, `input_idempotency_ttl_secs` and
+`input_idempotency_keys` (the separate session input store). A missing field, or
+a missing `limits`, means the daemon did not advertise that cap, never that it is
+unlimited. gRPC does not carry `limits`.
 
 The generic event subscription parser accepts only the bounded `kinds`
 vocabulary (`activity`, `lease`, `pairing`, `sessions`, `exit`) and an optional
@@ -726,6 +738,7 @@ same per-listener stream cap as the event feed.
 | `calendar:<yyyy-mm>` | `CalendarView`           | month grid settings, expanded events and their reminder offsets for visible grid dates, plus configured clock zones; user-level data                                                                                                                                                                 |
 | `pipeline`           | `PipelineView`           | bounded dispatch roster folded in the TUI pipeline board's configured stage order, with status, issue, worktree, agent and elapsed timing                                                                                                                                                            |
 | `shares`             | `SharesView`             | ingress shares and port forwards (stored rows plus what the service supervises), including their URLs, state and owning worktree; user-level data                                                                                                                                                    |
+| `lead`               | `LeadStatusView`         | Lead state, configuration/login/listener flags, approvals, budget lanes and spawns, live automation lanes, last action and kill switch; unfinished headless turns expire at the configured automation action timeout plus 60 seconds; user-level data |
 | `plugins`            | `PluginsView`            | the plugin runtime's published per-plugin counters and status-bar segments, read from the snapshot a running terminal UI publishes; user-level data                                                                                                                                                  |
 
 `notifications.items` are ordered newest first and each item carries
