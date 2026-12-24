@@ -6016,11 +6016,9 @@ async fn stream_liveness_checks_hold_legacy_devices_to_the_hard_cap() {
     let capped = mint_at(now - 90_000);
 
     assert!(super::http::pairing_is_live(&r.state, &fresh).await);
-    assert!(super::http::pairing_is_live_after_lag(&r.state, &fresh).await);
-    assert!(!super::http::pairing_is_live(&r.state, &capped).await);
     assert!(
-        !super::http::pairing_is_live_after_lag(&r.state, &capped).await,
-        "the lagged re-check must apply the hard cap too"
+        !super::http::pairing_is_live(&r.state, &capped).await,
+        "the one-shot re-check must apply the hard cap"
     );
     assert!(super::stream_guard::still_authorised(
         &r.state.store,
@@ -13284,6 +13282,35 @@ async fn revoking_a_token_closes_its_event_stream() {
         ),
         "an unrelated revocation must not close this stream"
     );
+    revoke_through_the_route(&r, &admin, &pairing_id_of(&read)).await;
+    expect_closed(&mut ws).await;
+    server.abort();
+}
+
+/// THE-4409: a busy control store is contention, not revocation. The store
+/// is held from about 850 ms to 1150 ms, across the old 1 s liveness tick and
+/// two periodic re-checks (`REAUTH_PERIOD` is 150 ms under test). The stream
+/// survives; revocation still closes it afterwards.
+#[tokio::test]
+async fn a_busy_store_does_not_close_a_healthy_event_stream() {
+    use futures_util::StreamExt as _;
+    let r = rig(false);
+    let (base, server) = base_server(&r).await;
+    let read = token(&r, "read");
+    let admin = token(&r, "admin");
+    let mut ws = ws_with_headers(&format!("{base}/v1/events"), &[bearer_header(&read)])
+        .await
+        .unwrap();
+    hello_scopes(&mut ws).await;
+    let db = r.db.clone();
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(850));
+        let _guard = db.lock().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    });
+    let quiet = tokio::time::timeout(std::time::Duration::from_millis(1300), ws.next()).await;
+    assert!(quiet.is_err(), "a busy store must not close the stream");
+    holder.join().unwrap();
     revoke_through_the_route(&r, &admin, &pairing_id_of(&read)).await;
     expect_closed(&mut ws).await;
     server.abort();
