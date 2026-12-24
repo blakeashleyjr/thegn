@@ -304,6 +304,17 @@ The SSH runner uses the builder's shared queue with `max_heavy = 1`.
 routed job waits for an unavailable runner to admit it; after that it fails
 closed and names `THEGN_JOB_LOCAL=1` as the explicit local escape.
 
+`[jobs] attempt_deadline_secs` (default 1800, floor 60) is the longest one
+Sprites or Vercel job attempt may run, and `[jobs] transfer_budget_secs`
+(default 900, floor 30) is the separate time allowed to upload its snapshot.
+`job_attempt_deadline_secs` and `job_transfer_budget_secs` in
+`[env.<name>.provider]` override them for one env (`0` inherits). The deadline
+is a ceiling on `thegn job run --deadline`, whose own default stays 1800
+seconds, so a longer job needs both. On Vercel the deadline, the transfer budget
+and 300 seconds of teardown must fit the 5-hour session limit and the env's
+`max_lifetime_secs`; `thegn config validate` refuses a job runner env where they
+do not.
+
 A project can bind its own runner in your own config:
 `[project.<slug>.jobs] runner = "<env name>"` (the legacy `[workspace.<slug>.jobs]`
 spelling works too). It wins over `[jobs] runner` for that project only, so two
@@ -727,6 +738,7 @@ thegn config show        # the effective merged config
 thegn config get ui.language          # any dotted key; --json for real types
 thegn config set merge_queue.regenerate_paths '["**/Cargo.lock", "pnpm-lock.yaml"]'
                           # **/<name>: that file in any directory; a bare name: the repo root only
+thegn config set merge_queue.strip_paths '[".lane/**"]' # removed from folded trees; [] disables it
 thegn config explain merge_queue.gate_command   # value + which layer set it
 thegn config validate    # strict validation; reserved provider kinds are
                           # reported by name, malformed repo-overlay sandbox
@@ -956,8 +968,9 @@ exposes `confirmDelete` and the scalar theme options
 It also exposes `sessionScrollbackLines`, `sessionRestoreGraceSecs`,
 `sessionFocusOnCreate` and `sessionResidentPoolLimit` for `[session]`, and
 `clipboardImagePaste`, `clipboardMaxImageBytes`, `clipboardRemoteDir` and
-`clipboardKeepHours`, `clipboardPersistRegisters` and
-`clipboardAllowPaneWrites` for `[clipboard]`.
+`clipboardKeepHours`, `clipboardPersistRegisters`,
+`clipboardAllowPaneWrites`, `clipboardCopyOnSelect` and
+`clipboardWordSeparators` for `[clipboard]`.
 It also exposes `locEnabled`, `locScanIntervalSecs`, `locMaxScanPerRound` and
 `locWatchInvalidateSecs` for `[loc]`, and `replayEnabled`,
 `replayMaxBytesPerPane`, `replayMaxDurationSecs`, `replayKeyframeIntervalMs`,

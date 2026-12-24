@@ -321,6 +321,7 @@ mod tests {
             server: "daemon".into(),
             features: Vec::new(),
             scopes: vec![Scope::Read],
+            limits: Box::default(),
         });
         assert_eq!(
             format_frame(&hello, false).unwrap(),
@@ -425,6 +426,7 @@ mod tests {
                 server: "daemon".into(),
                 features: Vec::new(),
                 scopes: vec![Scope::Read],
+                limits: Box::default(),
             }),
             EventFrame::PaneSnapshot {
                 session: "s".into(),

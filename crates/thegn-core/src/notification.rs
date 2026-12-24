@@ -6,9 +6,10 @@
 //! a pre-formatted message string.
 
 use serde::{Deserialize, Serialize};
+use schemars::JsonSchema;
 
 /// A single notification entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Notification {
     /// DB row id (0 for unsaved).
     pub id: i64,
@@ -90,7 +91,7 @@ impl Notification {
 }
 
 /// What triggered the notification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationKind {
     // --- issue-tracker kinds ---

@@ -56,12 +56,84 @@ pub fn paused_fail_closed(store: &dyn WorkspaceStore) -> bool {
 
 /// `automations.halt` (Admin; HTTP + CLI; b155 6f): kill every live
 /// automation-started or Lead-opened session unless `keep_sessions`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct HaltRequest {
     #[serde(default)]
     pub keep_sessions: bool,
 }
+
+/// Reply from `automations.pause` and `automations.resume`.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+pub struct AutomationsPauseReply {
+    pub paused: bool,
+}
+
+/// Reply from `automations.halt`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct HaltReply {
+    pub paused: bool,
+    /// Session ids killed, sorted.
+    pub killed: Vec<String>,
+    /// In-flight executor validations cancelled.
+    pub validations_cancelled: usize,
+    /// Sessions skipped because of `keep_sessions`.
+    pub kept_sessions: bool,
+    pub headless_lead_turn: String,
+    /// Omitted when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lanes_unreadable: bool,
+}
+
+/// Request to start a merge queue drain for a worktree.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MergeDrainRequest {
+    pub worktree: String,
+}
+
+/// Result of starting a merge queue drain.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct MergeDrainReply {
+    pub started: bool,
+    pub repo: String,
+    pub pid: u32,
+}
+
+/// Empty request body for the automation pause verbs.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct AutomationsPauseRequest {}
+
 
 /// Set or clear the pause flag.
 pub fn set_paused(store: &dyn WorkspaceStore, paused: bool) -> Result<()> {
