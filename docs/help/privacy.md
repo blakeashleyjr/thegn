@@ -127,7 +127,10 @@ persist_registers = true` opts in to keeping it across restarts; turning it
 - **Secrets:** `thegn config show` masks secret-named values. `thegn secret set`
   stores tokens in the operating system keyring; config can also refer to
   secrets through `keyring:`, `env:` and `file:` references. See
-  [[configuration]].
+  [[configuration]]. With `[secrets] key_source = "aws-kms:..."` or
+  `"aws-secretsmanager:..."`, thegn calls AWS KMS or Secrets Manager (and the
+  AWS credential metadata endpoints) once at startup to read the seal key;
+  nothing is sent to AWS unless you set one of those.
 - **Sandboxed panes:** The default profile is `standard`: sandboxed panes have a
   read-only root and `$HOME`, can read credentials there, and have network
   access. `sealed` is opt-in through `profile = "sealed"` in user config or an

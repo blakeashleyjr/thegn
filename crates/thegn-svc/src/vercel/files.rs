@@ -1,5 +1,5 @@
-//! The Vercel file API: `fs/write` takes a gzipped ustar (built by
-//! `thegn_core::vercel::ustar`), `fs/read` returns one file.
+//! The Vercel file API: `fs/write` takes gzipped ustar archives (built by
+//! `thegn_core::vercel::ustar`) with one or more files, `fs/read` returns one file.
 //!
 //! Every call here resolves the session with [`Wake::Allow`]: file transfer is
 //! reached only from explicit open/provision/pull paths (the generic
@@ -195,25 +195,32 @@ fn decode_hex(hex: &str) -> Result<Vec<u8>> {
 }
 
 impl VercelProvider {
-    /// Upload one file with `mode`. Creates the parent dir and retries once if
-    /// the first extract fails (a tar extract needs its cwd to exist).
+    /// Upload one file with `mode`, creating its parent only after a typed
+    /// missing-directory response.
     async fn write_mode(&self, id: &str, path: &str, data: &[u8], mode: u32) -> Result<()> {
         let (parent, base) = split_parent(path)?;
         let targz = single_file_targz(&base, data, mode)?;
+        self.upload_targz(id, &parent, targz).await
+    }
+
+    async fn upload_targz(&self, id: &str, parent: &str, targz: Vec<u8>) -> Result<()> {
         let session = self.session_for(id, Wake::Allow).await?;
         match self
             .api()
-            .fs_write_targz(&session, &parent, targz.clone())
+            .fs_write_targz(&session, parent, targz.clone())
             .await
         {
             Ok(()) => Ok(()),
             Err(error) if Self::is_session_stopped(&error) => {
                 self.forget_session(id);
                 let session = self.session_for(id, Wake::Allow).await?;
-                self.api().fs_write_targz(&session, &parent, targz).await
+                self.api().fs_write_targz(&session, parent, targz).await
+            }
+            Err(first) if first.downcast_ref::<super::client::FsDirMissing>().is_none() => {
+                Err(first)
             }
             Err(first) => {
-                let argv = ["mkdir", "-p", "--", parent.as_str()].map(String::from);
+                let argv = ["mkdir", "-p", "--", parent].map(String::from);
                 let (code, _) = self
                     .run_exec(id, &argv, None, &[], Wake::Allow)
                     .await
@@ -224,20 +231,47 @@ impl VercelProvider {
                 let session = self.session_for(id, Wake::Allow).await?;
                 match self
                     .api()
-                    .fs_write_targz(&session, &parent, targz.clone())
+                    .fs_write_targz(&session, parent, targz.clone())
                     .await
                 {
                     Ok(()) => Ok(()),
                     Err(error) if Self::is_session_stopped(&error) => {
                         self.forget_session(id);
                         let session = self.session_for(id, Wake::Allow).await?;
-                        self.api().fs_write_targz(&session, &parent, targz).await
+                        self.api().fs_write_targz(&session, parent, targz).await
                     }
                     Err(error) => Err(error),
                 }
             }
         }
     }
+
+    /// Upload a multi-file tree archive into an absolute sandbox directory.
+    pub(crate) async fn write_tree(
+        &self,
+        id: &str,
+        dir: &str,
+        entries: &[TarEntry<'_>],
+    ) -> Result<()> {
+        check_abs_path(dir)?;
+        let tar = ustar(entries).map_err(|e| anyhow!("vercel: build upload archive: {e}"))?;
+        let targz = gzip(&tar)?;
+        ensure!(
+            targz.len() <= FILE_TRANSFER_BODY_LIMIT,
+            "vercel file write exceeded the {FILE_TRANSFER_BODY_LIMIT}-byte limit"
+        );
+        self.upload_targz(id, dir, targz).await
+    }
+}
+
+/// Whether `path` fits in a ustar archive entry.
+pub(crate) fn fits_tar(path: &str) -> bool {
+    ustar(&[TarEntry {
+        path,
+        data: b"",
+        mode: 0,
+    }])
+    .is_ok()
 }
 
 impl VercelProvider {

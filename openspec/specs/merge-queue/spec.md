@@ -227,6 +227,13 @@ clobbering uncommitted work.
 - **THEN** it records no expected OID and does not warn that the OID is
   unreadable, even if the checkout contains a file whose path matches the ref
 
+#### Scenario: An unresolvable default branch refuses instead of writing HEAD
+
+- **WHEN** the default-branch probe fails during `merge drain` or any enqueue
+  (`merge add`, lead enqueue, remote enqueue, or the panel add)
+- **THEN** the command refuses with `merge target unavailable` and no queue
+  row's `target_branch` is written
+
 ### Requirement: Queue views prioritize actionable rows
 
 Thegn SHALL order merge-queue view rows by status priority, then by enqueue
@@ -400,6 +407,42 @@ quarantined while ownership is unresolved.
 
 - **WHEN** a queued branch's tip is already an ancestor of the target
 - **THEN** the driver records it as landed without creating a redundant merge
+
+### Requirement: Lane scratch paths are stripped from folded trees
+
+The merge queue SHALL remove every path matched by `[merge_queue] strip_paths`
+from each resulting fold tree, whether the merge was initially clean or was
+resolved. The default SHALL remove paths under `.lane/`. A conflict whose
+non-empty path list is entirely matched by `strip_paths` SHALL fold clean;
+conflicts that also include a non-matching path SHALL remain conflicts. An
+empty `strip_paths` list SHALL disable stripping and preserve the prior conflict
+behavior. Matching SHALL support exact paths, `**/<path>` at the root or under
+any directory, and `<dir>/**` for paths strictly under that directory.
+
+#### Scenario: Incoming lane scratch is removed from a clean fold
+
+- **WHEN** an incoming branch adds `.lane/report.md` and a normal source file
+- **THEN** the branch lands and the resulting tree contains the source file but
+  no `.lane/` entries
+
+#### Scenario: A modify/delete conflict confined to lane scratch folds clean
+
+- **WHEN** the target deletes `.lane/report.md` while the incoming branch
+  modifies it
+- **THEN** the fold lands cleanly and the resulting tree contains no `.lane/`
+  entries
+
+#### Scenario: A mixed conflict remains deferred
+
+- **WHEN** the incoming branch changes lane scratch and also conflicts on a
+  non-strip path
+- **THEN** the branch remains deferred with the non-strip conflict reported
+
+#### Scenario: Empty strip paths restore previous behavior
+
+- **WHEN** `strip_paths` is empty
+- **THEN** a clean incoming `.lane/` addition is retained, and a
+  `.lane/` modify/delete conflict remains deferred
 
 ### Requirement: Conflicts and gate failures are handed to a headless agent
 

@@ -306,6 +306,7 @@ class StableTests(Base):
         ctx = self.ctx(release_dir=release)
 
         self.assertEqual(upd.cmd_stable(ctx, "latest", False, False, True, False), 0)
+        self.assertEqual((ctx.stable_state / "thegn.instance").read_text(), "stable\n")
         self.assertEqual(upd.cmd_dev(ctx, ["release", "--no-attest"]), 0)
 
         downloads = [call for call in ctx.calls if call[0] == "download"]
@@ -573,6 +574,8 @@ class DevTests(Base):
         ctx = self.ctx(tags=("v0.1.0-alpha.138",), release_dir=release)
         self.assertEqual(upd.cmd_dev(ctx, ["release"]), 0)
         self.assertIn("dev is already at 0.1.0-alpha.138", ctx.out.getvalue())
+        self.assertTrue((self.home / ".thegn-devel/state/thegn.instance").is_file())
+        self.assertTrue((self.home / ".local/bin/thegn-dev").is_file())
         self.assertFalse([c for c in ctx.calls if c[0] == "download"])
         self.assertEqual(upd.cmd_dev(ctx, ["release", "--force"]), 0)
         self.assertTrue([c for c in ctx.calls if c[0] == "download"])
