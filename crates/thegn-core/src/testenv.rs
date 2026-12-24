@@ -368,6 +368,20 @@ pub fn set_executable(path: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// A path whose native bytes are not UTF-8, where such paths can exist.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn path_from_bytes(bytes: &[u8]) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes).ok().map(PathBuf::from)
+    }
+}
+
 /// Environment pairs that the given OS's home/config/state resolvers read.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn state_env_for(os: HostOs, root: &Path) -> Vec<(&'static str, PathBuf)> {
@@ -596,17 +610,15 @@ pub fn podman_e2e_enabled(test: &str) -> bool {
     let forced = std::env::var_os(PODMAN_E2E_FORCE_ENV).is_some();
     let backend_none = std::env::var("THEGN_SANDBOX_BACKEND")
         .is_ok_and(|backend| matches!(backend.trim(), "none" | "host"));
-    let have_podman = forced && crate::util::have("podman");
+    let have_podman = forced && crate::util::have(crate::sandbox::Backend::Podman.binary());
     match podman_e2e_verdict(forced, backend_none, have_podman) {
         PodmanE2eVerdict::Run => true,
-        PodmanE2eVerdict::Skip(reason) => {
-            require_or_skip_in(
-                false,
-                &format!("{test}: {reason}"),
-                false,
-                &mut std::io::stderr().lock(),
-            )
-        }
+        PodmanE2eVerdict::Skip(reason) => require_or_skip_in(
+            false,
+            &format!("{test}: {reason}"),
+            false,
+            &mut std::io::stderr().lock(),
+        ),
         PodmanE2eVerdict::Fail(message) => panic!("{test}: {message}"),
     }
 }

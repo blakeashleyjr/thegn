@@ -70,6 +70,10 @@ pub struct Required {
     pub sections: BTreeSet<String>,
     /// (section pattern, key name).
     pub keys: BTreeSet<(String, String)>,
+    /// Tables whose entries are `name = <scalar>` under dynamic names (a
+    /// keybind layer, an env map). They own no fixed key, but a user can still
+    /// write in them.
+    pub scalar_maps: BTreeSet<String>,
 }
 
 pub fn walk(
@@ -129,6 +133,8 @@ fn walk_inner(
             let mut sub = path.to_vec();
             sub.push("*".into());
             walk_inner(defs, r, &sub, out, active);
+        } else if !path.is_empty() {
+            out.scalar_maps.insert(path.join("."));
         }
     }
     // Arrays of tables (`Vec<T>` where T is a struct): `[[path]]` keeps the
