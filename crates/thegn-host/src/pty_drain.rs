@@ -349,7 +349,7 @@ impl PtyBacklog {
     /// Admit an exit only while its pane is live, or while an earlier exit is
     /// still draining. Once retirement removes both states, a late duplicate
     /// cannot re-enter the lifecycle without a lifetime tombstone set.
-    fn queue_exit_if_live(&mut self, id: u32, code: Option<i32>, pane_live: bool) {
+    pub(crate) fn queue_exit_if_live(&mut self, id: u32, code: Option<i32>, pane_live: bool) {
         if pane_live || self.pending_exits.contains_key(&id) {
             self.pending_exit(id, code);
         }
@@ -710,6 +710,7 @@ pub(crate) fn drain<T: Terminal>(
     // bounded channel backpressures the reader threads (and the child).
     let mut fallbacks: Vec<(u32, bool)> = Vec::new();
     let mut reattached: Vec<u32> = Vec::new();
+    let mut daemon_failed: Vec<(u32, String)> = Vec::new();
     while backlog.total < crate::loop_policy::BACKLOG_HIGH_WATER {
         match rx.try_recv() {
             Ok(PaneEvent::Output(id, chunk)) => {
@@ -773,6 +774,14 @@ pub(crate) fn drain<T: Terminal>(
                 note_discarded_clipboard(&mut *ctx.model, &mut *ctx.dirty, discarded, false);
                 reattached.push(id);
             }
+            Ok(PaneEvent::DaemonOpenFailed(id, reason)) => {
+                if !ctx.panes.table.contains_key(&id) {
+                    backlog.retire(id);
+                    continue;
+                }
+                backlog.barrier(id);
+                daemon_failed.push((id, reason));
+            }
             Err(tokio_mpsc::error::TryRecvError::Empty) => break,
             Err(tokio_mpsc::error::TryRecvError::Disconnected) => {
                 summary.disconnected = true;
@@ -790,6 +799,10 @@ pub(crate) fn drain<T: Terminal>(
         if let Some(p) = ctx.panes.table.get_mut(&id) {
             p.mark_output_solicited();
         }
+    }
+
+    for (id, reason) in daemon_failed {
+        crate::handlers::daemon_lifecycle::handle_daemon_open_failed(ctx, backlog, id, &reason);
     }
 
     // A warm reattach degraded to a fresh session: repaint the persisted
