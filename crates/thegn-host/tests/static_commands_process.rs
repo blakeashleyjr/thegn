@@ -391,6 +391,115 @@ fn issue_handoff_readonly_mount_and_storage_failure_keep_distinct_diagnostics() 
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn wt_rm_without_tty_or_yes_names_the_yes_flag() {
+    let mut fixture = Fixture::new();
+    let repo = fixture.path("cwd");
+    let init = thegn_core::util::git_cmd(&repo)
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "init",
+            "-q",
+        ])
+        .status()
+        .expect("initialize worktree removal fixture");
+    assert!(init.success(), "git init failed: {init}");
+    let commit = thegn_core::util::git_cmd(&repo)
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ])
+        .status()
+        .expect("create initial worktree removal commit");
+    assert!(commit.success(), "git commit failed: {commit}");
+
+    let feat_path = fixture.path("feat");
+    let feat_path_str = feat_path.to_string_lossy();
+    let add = thegn_core::util::git_cmd(&repo)
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat",
+            feat_path_str.as_ref(),
+        ])
+        .status()
+        .expect("create feature worktree fixture");
+    assert!(add.success(), "git worktree add failed: {add}");
+
+    let mut command = fixture.command(
+        &fixture.binary(),
+        &["wt", "rm", feat_path_str.as_ref()],
+        None,
+        false,
+    );
+    command.env("PATH", std::env::var_os("PATH").expect("test PATH is set"));
+    let output = fixture.run_command(command);
+    assert!(!output.status.success(), "wt rm unexpectedly succeeded");
+    assert!(
+        output.stderr.contains("pass --yes to confirm"),
+        "expected confirmation refusal: {}",
+        output.stderr
+    );
+    assert!(
+        !output.stderr.contains("could not complete"),
+        "public refusal was hidden: {}",
+        output.stderr
+    );
+    assert!(feat_path.is_dir(), "refused worktree was removed");
+    fixture.close();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wt_new_in_empty_repo_reports_no_commits() {
+    let mut fixture = Fixture::new();
+    let repo = fixture.path("cwd");
+    let init = thegn_core::util::git_cmd(&repo)
+        .args(["init", "-q"])
+        .status()
+        .expect("initialize empty worktree fixture");
+    assert!(init.success(), "git init failed: {init}");
+
+    let mut command = fixture.command(&fixture.binary(), &["wt", "new", "feat"], None, false);
+    command.env("PATH", std::env::var_os("PATH").expect("test PATH is set"));
+    let output = fixture.run_command(command);
+    assert!(!output.status.success(), "wt new unexpectedly succeeded");
+    assert!(
+        output.stderr.contains("has no commits yet"),
+        "expected unborn repository refusal: {}",
+        output.stderr
+    );
+    assert!(
+        !output.stderr.contains("could not complete"),
+        "public refusal was hidden: {}",
+        output.stderr
+    );
+    fixture.close();
+}
+
 #[test]
 fn mcp_notify_push_reports_an_unreachable_daemon_as_jsonrpc_unavailable() {
     let mut fixture = Fixture::new();
