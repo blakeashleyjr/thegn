@@ -315,15 +315,24 @@ impl SshPlacement {
         self.host.clone()
     }
 
+    /// The connection-sharing key: every field that decides which ssh master
+    /// this placement may use.
+    pub fn mux_key(&self) -> crate::remote::MuxKey<'_> {
+        crate::remote::MuxKey {
+            host: &self.host,
+            port: self.port,
+            ssh_config: self.ssh_config.as_deref(),
+            identity: self.identity.as_deref(),
+            jump_host: self.jump_host.as_deref(),
+            extra_args: &self.extra_args,
+        }
+    }
+
     /// The multiplexed ssh argv prefix (without host). `batch` selects the
     /// control plane (BatchMode) vs the interactive pane — see [`ssh_base_with`].
-    /// Extra knobs are appended only when set, so a plain target is unchanged.
+    /// Extra knobs are appended only when set.
     pub fn ssh_base(&self, batch: bool) -> Vec<String> {
-        let mux = if self.jump_host.is_some() {
-            crate::remote::ControlMux::Off(crate::remote::MuxOffReason::JumpHost)
-        } else {
-            control_mux(&self.host, self.port)
-        };
+        let mux = control_mux(&self.mux_key());
         self.ssh_base_mux(batch, self.forward_agent, &mux)
     }
 
@@ -2212,12 +2221,59 @@ mod tests {
     }
 
     #[test]
+    fn placement_and_target_share_a_mux_key() {
+        let mut s = SshPlacement::plain("u@h".into(), 2222, false, TransportKind::Ssh);
+        s.ssh_config = Some("/cfg".into());
+        s.jump_host = Some("bastion".into());
+        s.identity = Some("/id".into());
+        s.extra_args = vec!["-o".into(), "User=x".into()];
+        let target = crate::remote::SshTarget {
+            host: s.host.clone(),
+            port: s.port,
+            forward_agent: true,
+            ssh_config: s.ssh_config.clone(),
+            jump_host: s.jump_host.clone(),
+            identity: s.identity.clone(),
+            extra_args: s.extra_args.clone(),
+        };
+        assert_eq!(s.mux_key(), target.mux_key());
+    }
+
+    #[test]
+    fn a_user_control_socket_is_left_to_the_user() {
+        use crate::remote::{SshTarget, control_path};
+        for words in [&["-S", "/me/sock"][..], &["-qS/me/sock"]] {
+            let extra: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+            let mut placement = SshPlacement::plain("u@h".into(), 22, false, TransportKind::Ssh);
+            placement.extra_args = extra.clone();
+            let target = SshTarget {
+                extra_args: extra,
+                ..SshTarget::plain("u@h".into(), 22, false)
+            };
+            assert_eq!(control_path(&placement.mux_key()), None);
+            assert_eq!(control_path(&target.mux_key()), None);
+            // Win32-OpenSSH has no sharing to manage either way.
+            if crate::sandbox_backend::host_os() == crate::sandbox_backend::HostOs::Windows {
+                continue;
+            }
+            for argv in [placement.ssh_base(true), target.ssh_base(true)] {
+                assert!(
+                    !argv
+                        .iter()
+                        .any(|a| a.starts_with("ControlMaster=") || a.starts_with("ControlPath=")),
+                    "{argv:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn ssh_placement_base_uses_host_mux() {
         use crate::remote::{ControlMux, MuxOffReason, mux_args};
         let s = SshPlacement::plain("u@h".into(), 22, false, TransportKind::Ssh);
         let joined = s.ssh_base(true).join(" ");
         // The placement goes through the host-aware decision, never `NoHost`.
-        let expected = control_mux("u@h", 22);
+        let expected = control_mux(&s.mux_key());
         assert_ne!(expected, ControlMux::Off(MuxOffReason::NoHost));
         for arg in mux_args(&expected, 0)
             .iter()
