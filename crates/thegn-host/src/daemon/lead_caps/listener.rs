@@ -31,6 +31,7 @@ fn should_spawn(cfg: &thegn_core::config::Config) -> bool {
 pub(crate) fn spawn(
     cfg: &thegn_core::config::Config,
     state: thegn_svc::control::http::ControlState,
+    db: std::sync::Arc<std::sync::Mutex<thegn_core::db::Db>>,
 ) {
     if !should_spawn(cfg) {
         return;
@@ -84,6 +85,7 @@ pub(crate) fn spawn(
         return;
     }
     *BOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(addr);
+    super::log::start(db);
     let app = thegn_svc::control::http::router(state);
     tokio::spawn(async move {
         if let Err(error) = axum::serve(listener, app).await {

@@ -58,7 +58,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::future::BoxFuture;
 use thegn_core::control_wire::EventFrame;
-use thegn_core::store::AutomationStore;
+use thegn_core::store::{AutomationStore, LeadEventStore};
 use thegn_core::view::{
     CiRunView, CiView, FEATURE_CALENDAR_V1, FEATURE_VIEWS_V1, GitFileView, GitStatusView,
     MAX_TOPICS_PER_CONNECTION, PanelSection, PrView, Section, SessionsView, SidebarFolderView,
@@ -2175,14 +2175,18 @@ impl TopicBuilder for ServiceBuilder {
                             let runs = db
                                 .lead_automation_runs(20, now_secs)
                                 .map_err(|error| format!("{error:#}"));
-                            Ok((paused, usage, pending, runs))
+                            let events = db
+                                .lead_events(0, 1)
+                                .map_err(|error| format!("{error:#}"));
+                            Ok((paused, usage, pending, runs, events))
                         })
                         .await;
-                    let (paused, usage, pending, runs) = match fetched {
+                    let (paused, usage, pending, runs, events) = match fetched {
                         Ok(facts) => facts,
                         Err(error) => {
                             let error = format!("{error}");
                             (
+                                Err(error.clone()),
                                 Err(error.clone()),
                                 Err(error.clone()),
                                 Err(error.clone()),
@@ -2220,6 +2224,7 @@ impl TopicBuilder for ServiceBuilder {
                         usage,
                         pending,
                         runs,
+                        events,
                         tab_sessions,
                         headless_running,
                         run_bound_secs,

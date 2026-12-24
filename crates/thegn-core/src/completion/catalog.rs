@@ -1045,6 +1045,7 @@ pub const CATALOG: &[Slot] = &[
     slot("mcp install", "name", SourceKind::McpServer),
     // `thegn lead login --mcp <server>`: a `[mcp_servers.<name>]` entry.
     slot("lead login", "mcp", SourceKind::McpServer),
+    slot("lead log", "limit", SourceKind::Structural),
     // --- inbox (`[[inbox.accounts]] name`, b163) ----------------------------
     slot("inbox list", "account", SourceKind::InboxAccount),
     slot("inbox test", "account", SourceKind::InboxAccount),

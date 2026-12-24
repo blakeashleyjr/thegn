@@ -306,7 +306,13 @@ pub(super) async fn approvals_answer(
             &refusal.to_string(),
         );
     }
-    super::http::audit_lead_allowed(&ctx.pairing_id, &ctx.label, Verb::ApprovalsAnswer, &target);
+    // A paired device, not the Lead: `audit` keeps it out of the Lead call log.
+    super::http::audit(
+        &ctx,
+        Verb::ApprovalsAnswer,
+        &target,
+        thegn_core::control_audit::AuditOutcome::Ok,
+    );
     match state
         .api
         .approvals_answer(

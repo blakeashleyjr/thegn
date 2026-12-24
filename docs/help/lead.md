@@ -238,17 +238,45 @@ on, so `y` and `n` work at once. If that row is not an approval, the request
 is in another repo: the status line says so and names `g` to widen the scope.
 Clicking anywhere else on the footer jumps to the Lead, exactly like `Alt i`.
 
-The last-action line shows the newest Lead rule or `lead.wake` run (skipped
-and dropped runs are ignored), or the newest pending request ("asked
-<issue> <stage>") if that is newer. The right side shows `y/n` while you are
+The last-action line shows the newest of three things, in plain words: a
+control call the Lead made ("opened worker x", or "refused: opened worker x"),
+a Lead rule or `lead.wake` run (skipped and dropped runs are ignored), or a
+pending request ("asked <issue> <stage>"). It never shows refusal text or
+arguments; see "Log" for those. The right side shows `y/n` while you are
 needed, `thegn lead resume` when paused or `thegn lead pause` otherwise (wide
 footers only), and the live chord for **Jump to the Lead**.
 
-Limits: the footer sees automation rule runs and approval requests only.
-Interactive tool calls you make in a Lead tab are not recorded, so they never
-appear. The working mark is a static dot, with no spinner. The sidebar `LEAD`
-row also gains a suffix for working, needs you, paused, unknown and error
-("Lead (1 tab) · working"); it stays "Lead — Enter to start" until first use.
+Limits: calls that only read are not recorded, so they never appear, and the
+line can lag a call by up to 15 seconds. The working mark is a static dot,
+with no spinner. The sidebar `LEAD` row also gains a suffix for working, needs
+you, paused, unknown and error ("Lead (1 tab) · working"); it stays "Lead —
+Enter to start" until first use.
+
+## Log
+
+`thegn lead log` prints what the Lead asked the daemon to do, oldest first,
+with the time and the Lead tab. It reads the local database, so it also works
+while the daemon is stopped.
+
+- `--limit N` shows the newest N calls (default 50).
+- `--follow` keeps printing new calls until you press `Ctrl-C`.
+- `--json` prints one object per line, with the capability id, the resource,
+  the outcome, the refusal text and the redacted arguments.
+
+Every call that changes something is recorded once, with its final outcome,
+and so is every refused call, including refused reads. A refused or failed
+call also shows what the Lead was told, for example `lead-confined: ...`.
+Successful reads are not recorded. A retry that is answered with the reply of
+an earlier call (same `Idempotency-Key`) did nothing new, so it adds no entry.
+
+The log starts with the Lead's own listener. If the daemon could not start
+that listener, nothing is recorded.
+
+Arguments are redacted before they are stored. Prompts, messages and comment
+bodies become a length and a digest, environments become a count, and other
+free text (terminal input included) becomes its size. Calls whose redacted
+arguments are over 2 KiB are stored without them. The newest 10,000 calls are
+kept.
 
 ## What it can reach
 

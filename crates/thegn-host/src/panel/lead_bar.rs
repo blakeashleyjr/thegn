@@ -225,7 +225,7 @@ fn last_segs(bar: &LeadBar, g: &thegn_core::termcaps::GlyphSet) -> Vec<Seg> {
             seg(Tok::Slot(S::Ghost3), format!(" {} ", g.middot)),
             seg(Tok::Slot(S::Ghost2), age),
         ],
-        _ => vec![seg(Tok::Slot(S::Ghost2), "no Lead runs yet")],
+        _ => vec![seg(Tok::Slot(S::Ghost2), "no Lead activity yet")],
     }
 }
 

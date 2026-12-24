@@ -328,6 +328,10 @@ pub fn router(state: ControlState) -> Router {
         axum::routing::delete(revoke_pairing_local),
     );
     let router = router.layer(axum::middleware::from_fn(normalize_http_rejection));
+    let router = router.layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        super::lead_audit::middleware,
+    ));
     let router = match cors {
         Some(layer) => router.layer(layer),
         None => router,
@@ -1461,9 +1465,13 @@ pub(super) fn bad_request(message: &str) -> Response {
     )
 }
 
-/// Emit one audit record for an authenticated caller.
+/// Emit one audit record for an authenticated caller. A Lead-confined caller's
+/// record also feeds the Lead call log ([`super::lead_audit`]).
 pub(super) fn audit(ctx: &AuthCtx, verb: Verb, target: &str, outcome: AuditOutcome) {
     emit_audit(&ctx.pairing_id, &ctx.label, verb, target, outcome);
+    if ctx.lead_confined {
+        super::lead_audit::note(&ctx.pairing_id, &ctx.label, verb, target, outcome);
+    }
 }
 
 /// Audit a Lead-confinement refusal decided after authentication (the
@@ -1472,6 +1480,7 @@ pub(super) fn audit(ctx: &AuthCtx, verb: Verb, target: &str, outcome: AuditOutco
 /// the transports use.
 pub fn audit_lead_refusal(pairing_id: &str, label: &str, verb: Verb, target: &str) {
     emit_audit(pairing_id, label, verb, target, AuditOutcome::LeadConfined);
+    super::lead_audit::note(pairing_id, label, verb, target, AuditOutcome::LeadConfined);
 }
 
 /// Audit a device-policy refusal decided by a handler after authentication.
@@ -1483,6 +1492,7 @@ pub fn audit_device_refusal(pairing_id: &str, label: &str, verb: Verb, target: &
 /// `sessions.input` into a worker the Lead opened), on the same path.
 pub fn audit_lead_allowed(pairing_id: &str, label: &str, verb: Verb, target: &str) {
     emit_audit(pairing_id, label, verb, target, AuditOutcome::Ok);
+    super::lead_audit::note(pairing_id, label, verb, target, AuditOutcome::Ok);
 }
 
 pub(super) fn request_auth_from_parts(parts: &Parts) -> RequestAuth {
@@ -1507,8 +1517,38 @@ pub(super) fn request_auth_from_parts(parts: &Parts) -> RequestAuth {
     }
 }
 
+/// Audit an idempotent replay. It stays out of the Lead call log: nothing ran,
+/// and the original call already has its row there.
 pub(super) fn audit_replayed(ctx: &AuthCtx, verb: Verb, target: &str) {
-    audit(ctx, verb, target, AuditOutcome::Replayed);
+    emit_audit(
+        &ctx.pairing_id,
+        &ctx.label,
+        verb,
+        target,
+        AuditOutcome::Replayed,
+    );
+}
+
+/// Audit a keyed call the idempotency layer refused before its handler ran.
+/// `target` may be only the request path, so the Lead call log gets the
+/// reply's text and no resource. Returns `response` intact.
+pub(super) async fn audit_keyed_refusal(
+    state: &ControlState,
+    ctx: &AuthCtx,
+    verb: Verb,
+    target: &str,
+    outcome: AuditOutcome,
+    body: &[u8],
+    response: Response,
+) -> Response {
+    emit_audit(&ctx.pairing_id, &ctx.label, verb, target, outcome);
+    if !ctx.lead_confined {
+        return response;
+    }
+    // As in the log's middleware, arguments are kept on the Lead listener only.
+    let body = state.lead_listener.then_some(body);
+    super::lead_audit::refused_early(&ctx.pairing_id, &ctx.label, verb, outcome, body, response)
+        .await
 }
 
 /// Emit an audit record for a rejected request with no resolvable caller (no
