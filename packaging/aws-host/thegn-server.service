@@ -1,0 +1,35 @@
+[Unit]
+Description=thegn server (host-neutral image on AWS EC2)
+# See packaging/aws-host/README.md in the thegn repository.
+After=network-online.target data.mount
+Wants=network-online.target
+Requires=data.mount
+ConditionFileNotEmpty=/etc/thegn/server.env
+
+[Service]
+Type=simple
+# THEGN_IMAGE (registry reference with the release tag). Root-owned, mode 0600.
+# No secrets: the seal key comes from
+# KMS or Secrets Manager through the instance role.
+EnvironmentFile=/etc/thegn/server.env
+ExecStartPre=-/usr/bin/podman rm -f --ignore thegn-server
+# ECR login with the instance role (a no-op for other registries).
+ExecStartPre=/usr/local/libexec/thegn-registry-login
+ExecStartPre=/usr/bin/podman pull ${THEGN_IMAGE}
+# Host networking keeps the plaintext control backend on the instance's own
+# loopback (reached through SSM port forwarding) and lets the container reach
+# instance metadata with the default IMDSv2 hop limit of 1.
+ExecStart=/usr/bin/podman run --rm --name thegn-server \
+    --network host \
+    --mount type=bind,src=/data,dst=/data \
+    --env AWS_REGION \
+    ${THEGN_IMAGE} --bind 127.0.0.1:5380
+ExecStop=/usr/bin/podman stop --time 30 thegn-server
+# The image entrypoint exits 0 after a graceful SIGTERM and non-zero when
+# `thegn serve` fails, so on-failure restarts only real failures.
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target

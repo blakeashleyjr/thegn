@@ -49,13 +49,135 @@ pub(crate) struct FileSealKeySource(pub(crate) std::path::PathBuf);
 
 impl SealKeySource for FileSealKeySource {
     fn read_key(&self) -> Result<Vec<u8>> {
-        let key = thegn_core::fsperm::read_worker_secret_file(&self.0, 64 * 1024)
-            .map_err(|error| anyhow::anyhow!("seal key file is unavailable or denied: {error:?}"))?;
+        let key =
+            thegn_core::fsperm::read_worker_secret_file(&self.0, 64 * 1024).map_err(|error| {
+                anyhow::anyhow!("seal key file is unavailable or denied: {error:?}")
+            })?;
         if key.trim().is_empty() {
             bail!("seal key file contains no key material");
         }
         Ok(key.into_bytes())
     }
+}
+
+/// Read seal key material from a systemd service credential
+/// (`LoadCredential=` or `LoadCredentialEncrypted=`, typically sealed with
+/// `systemd-creds encrypt`), found under `$CREDENTIALS_DIRECTORY`.
+pub(crate) struct SystemdCredsSealKeySource(pub(crate) String);
+
+impl SystemdCredsSealKeySource {
+    fn read_from(&self, directory: Option<std::ffi::OsString>) -> Result<Vec<u8>> {
+        let name = self.0.as_str();
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+            bail!("systemd credential name {name:?} is not a plain file name");
+        }
+        let directory = directory
+            .map(std::path::PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .context(
+                "CREDENTIALS_DIRECTORY is unset; run thegn under a systemd unit with LoadCredentialEncrypted=",
+            )?;
+        let key = thegn_core::fsperm::read_private_secret_file(&directory.join(name), 64 * 1024)
+            .map_err(|error| {
+                anyhow::anyhow!("systemd credential {name} is unavailable or denied: {error:?}")
+            })?;
+        if key.is_empty() {
+            bail!("systemd credential {name} contains no key material");
+        }
+        Ok(key.into_bytes())
+    }
+}
+
+impl SealKeySource for SystemdCredsSealKeySource {
+    fn read_key(&self) -> Result<Vec<u8>> {
+        self.read_from(std::env::var_os("CREDENTIALS_DIRECTORY"))
+    }
+}
+
+/// Read seal key material from an AWS Secrets Manager secret (name or ARN),
+/// using the instance, task or environment AWS credentials.
+pub(crate) struct AwsSecretsManagerSealKeySource(pub(crate) String);
+
+impl SealKeySource for AwsSecretsManagerSealKeySource {
+    fn read_key(&self) -> Result<Vec<u8>> {
+        thegn_svc::aws_key::fetch_key(&thegn_svc::aws_key::AwsKeyRequest::SecretsManager(
+            self.0.clone(),
+        ))
+        .context("AWS Secrets Manager seal key is unavailable")
+    }
+}
+
+/// Read seal key material by decrypting a KMS ciphertext file with
+/// `kms:Decrypt`. The file holds the `CiphertextBlob` from `aws kms encrypt`,
+/// either raw or as the base64 text `--output text` prints.
+pub(crate) struct AwsKmsSealKeySource(pub(crate) std::path::PathBuf);
+
+const MAX_KMS_CIPHERTEXT_BYTES: u64 = 64 * 1024;
+
+impl AwsKmsSealKeySource {
+    fn ciphertext(&self) -> Result<Vec<u8>> {
+        use std::io::Read as _;
+        let file = thegn_core::fsperm::open_regular_file_nofollow(&self.0)
+            .with_context(|| format!("KMS ciphertext file {} is unreadable", self.0.display()))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_KMS_CIPHERTEXT_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("KMS ciphertext file {} is unreadable", self.0.display()))?;
+        if bytes.len() as u64 > MAX_KMS_CIPHERTEXT_BYTES {
+            bail!(
+                "KMS ciphertext file {} exceeds {MAX_KMS_CIPHERTEXT_BYTES} bytes",
+                self.0.display()
+            );
+        }
+        Ok(decode_kms_ciphertext(bytes))
+    }
+}
+
+/// Base64 text (from `--output text`) decodes to the blob; anything else is
+/// taken as the raw blob (from `fileb://` round trips).
+fn decode_kms_ciphertext(bytes: Vec<u8>) -> Vec<u8> {
+    use base64::Engine as _;
+    let decoded = std::str::from_utf8(&bytes)
+        .ok()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .and_then(|text| base64::engine::general_purpose::STANDARD.decode(text).ok());
+    decoded.unwrap_or(bytes)
+}
+
+impl SealKeySource for AwsKmsSealKeySource {
+    fn read_key(&self) -> Result<Vec<u8>> {
+        let ciphertext = self.ciphertext()?;
+        if ciphertext.is_empty() {
+            bail!("KMS ciphertext file {} is empty", self.0.display());
+        }
+        thegn_svc::aws_key::fetch_key(&thegn_svc::aws_key::AwsKeyRequest::KmsDecrypt(ciphertext))
+            .context("AWS KMS seal key is unavailable")
+    }
+}
+
+const KEY_SOURCE_FORMS: &str = "key_source must be env:NAME, file:PATH, systemd-creds:NAME, aws-secretsmanager:SECRET_ID, aws-kms:PATH or keychain:ACCOUNT";
+
+/// Parse a `[secrets].key_source` value into its source without reading it.
+fn parse_source(value: &str) -> std::result::Result<Box<dyn SealKeySource>, String> {
+    let (scheme, operand) = value.split_once(':').unwrap_or(("", ""));
+    let operand = operand.trim();
+    if operand.is_empty() {
+        return Err(KEY_SOURCE_FORMS.to_string());
+    }
+    Ok(match scheme {
+        "env" => Box::new(EnvSealKeySource(operand.to_string())),
+        "file" => Box::new(FileSealKeySource(
+            thegn_core::util::expand_tilde(operand).into(),
+        )),
+        "systemd-creds" => Box::new(SystemdCredsSealKeySource(operand.to_string())),
+        "aws-secretsmanager" => Box::new(AwsSecretsManagerSealKeySource(operand.to_string())),
+        "aws-kms" => Box::new(AwsKmsSealKeySource(
+            thegn_core::util::expand_tilde(operand).into(),
+        )),
+        "keychain" => Box::new(KeychainSealKeySource::login(operand)),
+        _ => return Err(KEY_SOURCE_FORMS.to_string()),
+    })
 }
 
 /// The Keychain service every `keychain:ACCOUNT` seal key lives under.
@@ -183,26 +305,16 @@ impl SealKeySource for KeychainSealKeySource {
     }
 }
 
-/// Build the configured source, or explain the accepted forms.
-fn configured_source(value: &str) -> std::result::Result<Box<dyn SealKeySource>, String> {
-    let (scheme, operand) = value.split_once(':').unwrap_or(("", ""));
-    let operand = operand.trim();
-    match scheme {
-        "env" if !operand.is_empty() => Ok(Box::new(EnvSealKeySource(operand.to_string()))),
-        "file" if !operand.is_empty() => {
-            let path = thegn_core::util::expand_tilde(operand);
-            Ok(Box::new(FileSealKeySource(path.into())))
-        }
-        "keychain" if !operand.is_empty() => Ok(Box::new(KeychainSealKeySource::login(operand))),
-        _ => Err("key_source must be env:NAME, file:PATH or keychain:ACCOUNT".to_string()),
-    }
-}
-
 /// Install the configured source once, before host threads can start.
+///
+/// The AWS sources make blocking network calls here, during startup and before
+/// the async runtime exists; a failure leaves sealing unavailable with the
+/// reason, exactly like an unreadable file source.
 pub(crate) fn install(configured: Option<&str>) {
     let material = configured.map(|value| {
-        let source = configured_source(value)?;
-        source.read_key().map_err(|error| error.to_string())
+        parse_source(value)?
+            .read_key()
+            .map_err(|error| format!("{error:#}"))
     });
     match SEAL_KEY.set(material) {
         Ok(()) | Err(_) => {}
@@ -477,6 +589,66 @@ mod tests {
 
         let source: &dyn SealKeySource = &TestSource;
         assert_eq!(source.read_key().unwrap(), b"fixture-key");
+    }
+
+    #[test]
+    fn key_source_forms_parse_and_unknown_schemes_are_refused() {
+        for value in [
+            "env:THEGN_SEAL_KEY",
+            "file:/run/thegn/seal.key",
+            "systemd-creds:thegn-seal",
+            "aws-secretsmanager:thegn/seal",
+            "aws-secretsmanager:arn:aws:secretsmanager:us-east-1:000000000000:secret:seal",
+            "aws-kms:/data/seal.key.kms",
+        ] {
+            assert!(parse_source(value).is_ok(), "{value}");
+        }
+        for value in ["", "env:", "aws-kms: ", "vault:seal", "plain"] {
+            let error = parse_source(value).err().expect(value);
+            assert!(error.contains("aws-secretsmanager:SECRET_ID"), "{error}");
+        }
+    }
+
+    #[test]
+    fn systemd_credential_is_read_from_the_credentials_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn-seal");
+        std::fs::write(&path, "systemd-fixture-key\n").unwrap();
+        // systemd hands services their credentials read-only to the owner.
+        if thegn_core::fsperm::set_mode_for_test(&path, 0o400).is_err() {
+            return;
+        }
+        let source = SystemdCredsSealKeySource("thegn-seal".to_string());
+        assert_eq!(
+            source.read_from(Some(dir.path().into())).unwrap(),
+            b"systemd-fixture-key"
+        );
+
+        thegn_core::fsperm::set_mode_for_test(&path, 0o644).unwrap();
+        assert!(source.read_from(Some(dir.path().into())).is_err());
+
+        let unset = source.read_from(None).unwrap_err().to_string();
+        assert!(unset.contains("CREDENTIALS_DIRECTORY"), "{unset}");
+        let relative = source.read_from(Some("relative/dir".into())).unwrap_err();
+        assert!(relative.to_string().contains("CREDENTIALS_DIRECTORY"));
+
+        let escape = SystemdCredsSealKeySource("../thegn-seal".to_string());
+        assert!(escape.read_from(Some(dir.path().into())).is_err());
+    }
+
+    #[test]
+    fn kms_ciphertext_file_accepts_base64_text_or_raw_blob() {
+        use base64::Engine as _;
+        let raw = vec![0x01, 0x02, 0xff, 0x00, 0x80];
+        let text = base64::engine::general_purpose::STANDARD.encode(&raw);
+        assert_eq!(decode_kms_ciphertext(format!("{text}\n").into_bytes()), raw);
+        assert_eq!(decode_kms_ciphertext(raw.clone()), raw);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seal.key.kms");
+        std::fs::write(&path, vec![b'A'; MAX_KMS_CIPHERTEXT_BYTES as usize + 4]).unwrap();
+        let error = AwsKmsSealKeySource(path).ciphertext().unwrap_err();
+        assert!(error.to_string().contains("exceeds"), "{error}");
     }
 
     #[test]

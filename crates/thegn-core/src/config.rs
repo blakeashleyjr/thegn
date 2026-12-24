@@ -3257,6 +3257,13 @@ pub struct SecretsConfig {
     /// scheme → command template (`pass = "pass show {ref}"`).
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub resolvers: std::collections::BTreeMap<String, String>,
+    /// Optional managed-store key source: `env:NAME`, `file:PATH`,
+    /// `systemd-creds:NAME`, `aws-secretsmanager:SECRET_ID` or `aws-kms:PATH`.
+    /// Environment sources are removed from the host process after startup
+    /// reads them; file and systemd credential sources must be owner-only.
+    /// Optional managed-store key source (`env:NAME` or `file:PATH`).
+    /// Environment sources are removed from the host process after startup
+    /// reads them; file sources must be owner-only.
     /// Optional managed-store key source (`env:NAME`, `file:PATH` or
     /// `keychain:ACCOUNT`). Environment sources are removed from the host
     /// process after startup reads them; file sources must be owner-only;
