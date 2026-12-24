@@ -1,7 +1,9 @@
 //! mpv backend over its JSON IPC socket (`--input-ipc-server=<path>`). The one
 //! non-MPRIS backend in v1. Newline-delimited JSON: each request carries a
 //! `request_id`; the reply with the matching id carries `data` + `error`.
-//! Interleaved event lines (no `request_id`) are skipped.
+//! Interleaved event lines (no `request_id`) are skipped. A snapshot reads all
+//! its properties in one batch on one connection; the push watcher holds its
+//! own connection (`mpv_watch`).
 //!
 //! The socket path is a Unix domain socket; on non-Unix targets the backend
 //! compiles but is inert (mpv on Windows uses a named pipe — not wired yet).
@@ -16,7 +18,7 @@ use crate::model::{
     LoopMode, MAX_FIELD_BYTES, MAX_QUEUE_ITEMS, MediaKind, MediaState, PlaybackState, Playlist,
     QueueItem, QueuePage,
 };
-use crate::{MediaBackend, MediaCaps, MediaError};
+use crate::{MediaBackend, MediaCaps, MediaError, MediaWatch};
 
 pub struct MpvIpc {
     // Read only by the `#[cfg(unix)]` IPC path; inert (and unread) elsewhere.
@@ -63,6 +65,24 @@ pub(crate) fn dispatch_mutation<T>(dispatch: impl FnOnce() -> T) -> Result<T, Me
         Err(MediaError::Stale("media mutation generation".into()))
     }
 }
+
+/// Every property one snapshot needs, requested together so the values describe
+/// (as nearly as mpv's IPC allows) the same moment.
+const SNAPSHOT_PROPS: &[&str] = &[
+    "pause",
+    "idle-active",
+    "metadata",
+    "media-title",
+    "duration",
+    "time-pos",
+    "volume",
+    "loop-file",
+    "loop-playlist",
+    "video-format",
+    "seekable",
+    "playlist-pos",
+    "playlist-count",
+];
 
 /// Longest player-supplied reason kept in an error message.
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -254,29 +274,12 @@ impl MpvIpc {
         Ok(list)
     }
 
-    /// Send one `{"command": ..., "request_id": 1}` and decode its reply.
-    /// Opens a fresh connection per call — mpv's IPC is stateless and
-    /// connections are cheap. Transport, EOF, timeout, and malformed-reply
-    /// failures are `Err`; a player rejection is `Ok(Reply::Rejected)`.
+    /// Open an authenticated connection to mpv's socket.
     #[cfg(unix)]
-    async fn exchange(&self, command: Value, mutation: bool) -> Result<Reply, MediaError> {
-        match tokio::time::timeout(REQUEST_TIMEOUT, self.exchange_inner(command, mutation)).await {
-            Ok(r) => r,
-            Err(_) => Err(MediaError::Backend("mpv request timed out".into())),
-        }
-    }
-
-    #[cfg(unix)]
-    async fn exchange_inner(&self, command: Value, mutation: bool) -> Result<Reply, MediaError> {
-        use crate::mpd::read_bounded_line;
-        use std::future::{Future, poll_fn};
-        use std::task::Poll;
-        use tokio::io::{AsyncWriteExt, BufReader};
-        use tokio::net::UnixStream;
-
+    async fn connect(&self) -> Result<tokio::net::UnixStream, MediaError> {
         let socket_path = std::path::Path::new(&self.socket);
         verify_socket_path(socket_path)?;
-        let stream = UnixStream::connect(socket_path)
+        let stream = tokio::net::UnixStream::connect(socket_path)
             .await
             .map_err(|e| MediaError::Unavailable(format!("mpv socket: {e}")))?;
         let peer_uid = stream
@@ -289,13 +292,46 @@ impl MpvIpc {
                 "mpv socket peer uid {peer_uid} does not match current uid {expected_uid}"
             )));
         }
-        let (rd, mut wr) = stream.into_split();
-        let req = json!({ "command": command, "request_id": 1 });
-        let mut line =
-            serde_json::to_string(&req).map_err(|e| MediaError::Backend(e.to_string()))?;
-        line.push('\n');
+        Ok(stream)
+    }
+
+    /// Send `commands` together on one fresh connection and decode their
+    /// replies in request order. Transport, EOF, timeout, and malformed-reply
+    /// failures are `Err`; a player rejection is `Ok(Reply::Rejected)`.
+    #[cfg(unix)]
+    async fn exchange(
+        &self,
+        commands: Vec<Value>,
+        mutation: bool,
+    ) -> Result<Vec<Reply>, MediaError> {
+        match tokio::time::timeout(REQUEST_TIMEOUT, self.exchange_inner(commands, mutation)).await {
+            Ok(r) => r,
+            Err(_) => Err(MediaError::Backend("mpv request timed out".into())),
+        }
+    }
+
+    #[cfg(unix)]
+    async fn exchange_inner(
+        &self,
+        commands: Vec<Value>,
+        mutation: bool,
+    ) -> Result<Vec<Reply>, MediaError> {
+        use crate::mpd::read_bounded_line;
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+        use tokio::io::{AsyncWriteExt, BufReader};
+
+        let (rd, mut wr) = self.connect().await?.into_split();
+        let mut replies: Vec<Option<Reply>> = commands.iter().map(|_| None).collect();
+        let mut request = String::new();
+        // Request ids are the 1-based position in the batch.
+        for (index, command) in commands.into_iter().enumerate() {
+            let line = json!({ "command": command, "request_id": index + 1 });
+            request.push_str(&line.to_string());
+            request.push('\n');
+        }
         {
-            let mut write = std::pin::pin!(wr.write_all(line.as_bytes()));
+            let mut write = std::pin::pin!(wr.write_all(request.as_bytes()));
             poll_fn(|cx| {
                 let poll = if mutation {
                     match dispatch_mutation(|| write.as_mut().poll(cx)) {
@@ -312,7 +348,8 @@ impl MpvIpc {
 
         let mut reader = BufReader::new(rd);
         let mut total_bytes = 0usize;
-        loop {
+        let mut missing = replies.len();
+        while missing > 0 {
             let line = read_bounded_line(&mut reader, MAX_REPLY_LINE_BYTES)
                 .await
                 .map_err(|message| MediaError::Backend(format!("mpv reply {message}")))?
@@ -332,108 +369,158 @@ impl MpvIpc {
                 }
                 Err(_) => continue,
             };
-            // Skip async event lines; wait for our reply.
-            if msg.get("request_id") == Some(&json!(1)) {
-                return decode_reply(&msg);
+            // Skip async event lines and ids we did not send.
+            let slot = msg
+                .get("request_id")
+                .and_then(Value::as_u64)
+                .and_then(|id| usize::try_from(id).ok()?.checked_sub(1))
+                .and_then(|index| replies.get_mut(index));
+            if let Some(slot @ None) = slot {
+                *slot = Some(decode_reply(&msg)?);
+                missing -= 1;
             }
         }
+        Ok(replies.into_iter().flatten().collect())
     }
 
     #[cfg(not(unix))]
-    async fn exchange(&self, _command: Value, _mutation: bool) -> Result<Reply, MediaError> {
+    async fn exchange(
+        &self,
+        _commands: Vec<Value>,
+        _mutation: bool,
+    ) -> Result<Vec<Reply>, MediaError> {
         Err(MediaError::Unavailable(
             "mpv IPC requires a Unix socket".into(),
         ))
     }
 
-    /// Run a mutation: success (with or without data) is `Ok`, a rejection is
-    /// a typed `Err` carrying mpv's reason.
-    async fn command(&self, command: Value) -> Result<(), MediaError> {
-        match self.exchange(command, true).await? {
-            Reply::Data(_) | Reply::NoData => Ok(()),
-            Reply::Rejected(reason) => Err(MediaError::Backend(format!("mpv rejected: {reason}"))),
+    /// Open the push watcher on its own connection. `None` while no mpv is
+    /// listening: the host then polls, which also notices mpv starting.
+    #[cfg(unix)]
+    async fn open_watch(&self) -> Result<Option<Box<dyn MediaWatch + Send>>, MediaError> {
+        let register = async {
+            let (rd, wr) = self.connect().await?.into_split();
+            crate::mpv_watch::MpvWatch::register(rd, wr).await
+        };
+        match tokio::time::timeout(REQUEST_TIMEOUT, register).await {
+            Ok(Ok(watch)) => Ok(Some(Box::new(watch))),
+            Ok(Err(MediaError::Unavailable(reason))) => {
+                tracing::debug!(target: "thegn::media", %reason, "mpv not reachable; polling");
+                Ok(None)
+            }
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(MediaError::Backend("mpv observe timed out".into())),
         }
     }
 
-    /// Read an optional property. Only mpv's documented "no value" errors and
-    /// an empty success become `Ok(None)`; transport, EOF, and every other
-    /// rejection are `Err`.
-    async fn get(&self, prop: &str) -> Result<Option<Value>, MediaError> {
-        match self.exchange(json!(["get_property", prop]), false).await? {
-            Reply::Data(v) => Ok(Some(v)),
-            Reply::NoData => Ok(None),
-            Reply::Rejected(r) if is_absent_error(&r) => Ok(None),
-            Reply::Rejected(r) => Err(MediaError::Backend(format!(
-                "mpv rejected get_property {prop}: {r}"
-            ))),
+    #[cfg(not(unix))]
+    async fn open_watch(&self) -> Result<Option<Box<dyn MediaWatch + Send>>, MediaError> {
+        Ok(None)
+    }
+
+    /// Run a mutation: success (with or without data) is `Ok`, a rejection is
+    /// a typed `Err` carrying mpv's reason.
+    async fn command(&self, command: Value) -> Result<(), MediaError> {
+        for reply in self.exchange(vec![command], true).await? {
+            if let Reply::Rejected(reason) = reply {
+                return Err(MediaError::Backend(format!("mpv rejected: {reason}")));
+            }
         }
+        Ok(())
+    }
+
+    /// Read an optional property.
+    async fn get(&self, prop: &'static str) -> Result<Option<Value>, MediaError> {
+        Ok(self.get_all(&[prop]).await?.take(prop))
+    }
+
+    /// Read optional properties in one exchange. Only mpv's documented "no
+    /// value" errors and an empty success become absent; transport, EOF, and
+    /// every other rejection are `Err`.
+    async fn get_all(&self, props: &[&'static str]) -> Result<Props, MediaError> {
+        let commands = props.iter().map(|p| json!(["get_property", p])).collect();
+        let replies = self.exchange(commands, false).await?;
+        let mut values = Vec::with_capacity(props.len());
+        for (prop, reply) in props.iter().zip(replies) {
+            match reply {
+                Reply::Data(value) => values.push((*prop, value)),
+                Reply::NoData => {}
+                Reply::Rejected(r) if is_absent_error(&r) => {}
+                Reply::Rejected(r) => {
+                    return Err(MediaError::Backend(format!(
+                        "mpv rejected get_property {prop}: {r}"
+                    )));
+                }
+            }
+        }
+        Ok(Props(values))
+    }
+}
+
+/// The present values of one property batch, by name.
+struct Props(Vec<(&'static str, Value)>);
+
+impl Props {
+    fn take(&mut self, name: &str) -> Option<Value> {
+        let at = self.0.iter().position(|(prop, _)| *prop == name)?;
+        Some(self.0.swap_remove(at).1)
+    }
+
+    fn flag(&mut self, name: &str) -> Option<bool> {
+        self.take(name)?.as_bool()
     }
 }
 
 impl MediaBackend for MpvIpc {
     fn snapshot(&self) -> BoxFuture<'_, Result<Option<MediaState>, MediaError>> {
         Box::pin(async move {
-            // Probe one property to confirm mpv is reachable; absence ⇒ no player.
-            let paused = match self.get("pause").await {
-                Ok(v) => v.and_then(|v| v.as_bool()).unwrap_or(false),
-                Err(MediaError::Unavailable(_)) => return Ok(None), // socket not there
+            let mut props = match self.get_all(SNAPSHOT_PROPS).await {
+                Ok(props) => props,
+                Err(MediaError::Unavailable(_)) => return Ok(None), // no mpv there
                 Err(e) => return Err(e),
             };
-            let idle = self
-                .get("idle-active")
-                .await?
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let state = if idle {
+            let state = if props.flag("idle-active") == Some(true) {
                 PlaybackState::Stopped
-            } else if paused {
+            } else if props.flag("pause") == Some(true) {
                 PlaybackState::Paused
             } else {
                 PlaybackState::Playing
             };
 
-            let meta = self.get("metadata").await?;
-            let title = self
-                .get("media-title")
-                .await?
+            let meta = props.take("metadata");
+            let title = props
+                .take("media-title")
                 .and_then(|v| v.as_str().map(str::to_string))
                 .or_else(|| meta_field(meta.as_ref(), &["title", "TITLE"]))
                 .unwrap_or_default();
             let artist = meta_field(meta.as_ref(), &["artist", "ARTIST"]).unwrap_or_default();
             let album = meta_field(meta.as_ref(), &["album", "ALBUM"]).unwrap_or_default();
 
-            let length = self.get("duration").await?.and_then(secs);
-            let position = self.get("time-pos").await?.and_then(secs);
-            let volume = self
-                .get("volume")
-                .await?
+            let length = props.take("duration").and_then(secs);
+            let position = props.take("time-pos").and_then(secs);
+            let volume = props
+                .take("volume")
                 .and_then(|v| v.as_f64())
                 .map(|v| v.round().clamp(0.0, 100.0) as u8);
-            let loop_file = self.get("loop-file").await?;
-            let loop_playlist = self.get("loop-playlist").await?;
+            let loop_file = props.take("loop-file");
+            let loop_playlist = props.take("loop-playlist");
             let loop_mode = decode_loop(loop_file.as_ref(), loop_playlist.as_ref());
             // A present, non-empty `video-format` means an actual video track is
             // decoding (mpv playing music has none) — the reliable audio/video split.
-            let kind = if self
-                .get("video-format")
-                .await?
-                .and_then(|v| v.as_str().map(|s| !s.is_empty()))
-                .unwrap_or(false)
-            {
+            let has_video = props
+                .take("video-format")
+                .is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()));
+            let kind = if has_video {
                 MediaKind::Video
             } else {
                 MediaKind::Audio
             };
             // Conservative: an unreadable `seekable` is not seekable.
-            let can_seek = self
-                .get("seekable")
-                .await?
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let can_seek = props.flag("seekable").unwrap_or(false);
             // Next/previous are offered only when the playlist position says
             // there is somewhere to go (or playlist repeat wraps around).
-            let pos = self.get("playlist-pos").await?.and_then(|v| v.as_i64());
-            let count = self.get("playlist-count").await?.and_then(|v| v.as_i64());
+            let pos = props.take("playlist-pos").and_then(|v| v.as_i64());
+            let count = props.take("playlist-count").and_then(|v| v.as_i64());
             let wraps = loop_playlist.as_ref().and_then(loop_on) == Some(true);
             let (can_go_next, can_go_previous) = match (pos, count) {
                 (Some(p), Some(c)) if p >= 0 && c > 0 && p < c => {
@@ -624,7 +711,12 @@ impl MediaBackend for MpvIpc {
         Box::pin(async move { self.command(json!(["cycle", "fullscreen"])).await })
     }
 
-    /// One mpv instance per socket; no push watcher (the host polls).
+    /// The `observe_property` push watcher.
+    fn watch(&self) -> BoxFuture<'_, Result<Option<Box<dyn MediaWatch + Send>>, MediaError>> {
+        Box::pin(self.open_watch())
+    }
+
+    /// One mpv instance per socket.
     fn players(&self) -> BoxFuture<'_, Result<Vec<String>, MediaError>> {
         Box::pin(async { Ok(vec!["mpv".to_string()]) })
     }
@@ -636,7 +728,7 @@ impl MediaBackend for MpvIpc {
             loop_mode: true,
             volume: true,
             playlists: false,
-            signals: false, // host polls on [media] poll_interval_secs
+            signals: cfg!(unix), // push via `observe_property`
             seek: true,
             art: false,
             queue: true,
@@ -793,15 +885,26 @@ mod tests {
 #[cfg(all(test, unix))]
 pub(super) mod socket_tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
 
     pub(super) type Seen = Arc<Mutex<Vec<Value>>>;
 
-    /// Fake mpv: one request per connection. `handler` maps the command array
-    /// to the raw lines to send back, or `None` to drop the connection.
+    /// Fake mpv. `handler` maps each command array to the raw lines to send
+    /// back, or `None` to drop the connection. Replies are written for request
+    /// id 1 and re-addressed to the id the client actually sent.
     pub(super) fn serve<F>(handler: F) -> (tempfile::TempDir, MpvIpc, Seen)
+    where
+        F: Fn(&Value) -> Option<Vec<String>> + Send + Sync + 'static,
+    {
+        let (dir, mpv, seen, _connections) = serve_counting(handler);
+        (dir, mpv, seen)
+    }
+
+    /// [`serve`], also counting the accepted connections.
+    fn serve_counting<F>(handler: F) -> (tempfile::TempDir, MpvIpc, Seen, Arc<AtomicUsize>)
     where
         F: Fn(&Value) -> Option<Vec<String>> + Send + Sync + 'static,
     {
@@ -810,32 +913,44 @@ pub(super) mod socket_tests {
         let listener = UnixListener::bind(&path).unwrap();
         let seen: Seen = Arc::default();
         let seen2 = seen.clone();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = connections.clone();
         tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    return;
-                };
+            while let Ok((stream, _)) = listener.accept().await {
+                accepted.fetch_add(1, Ordering::SeqCst);
                 let (rd, mut wr) = stream.into_split();
-                let mut line = String::new();
-                if BufReader::new(rd).read_line(&mut line).await.unwrap_or(0) == 0 {
-                    continue;
-                }
-                let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
-                    continue;
-                };
-                let cmd = req["command"].clone();
-                seen2.lock().unwrap().push(cmd.clone());
-                if let Some(lines) = handler(&cmd) {
-                    for l in lines {
-                        if wr.write_all(format!("{l}\n").as_bytes()).await.is_err() {
-                            break;
-                        }
+                let mut requests = BufReader::new(rd).lines();
+                while let Ok(Some(line)) = requests.next_line().await {
+                    let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                        break;
+                    };
+                    let cmd = req["command"].clone();
+                    seen2.lock().unwrap().push(cmd.clone());
+                    let Some(lines) = handler(&cmd) else {
+                        break;
+                    };
+                    let reply = lines
+                        .iter()
+                        .map(|l| readdress(l, &req["request_id"]) + "\n")
+                        .collect::<String>();
+                    if wr.write_all(reply.as_bytes()).await.is_err() {
+                        break;
                     }
                 }
             }
         });
         let mpv = MpvIpc::new(path.to_string_lossy().into_owned());
-        (dir, mpv, seen)
+        (dir, mpv, seen, connections)
+    }
+
+    fn readdress(line: &str, id: &Value) -> String {
+        match serde_json::from_str::<Value>(line) {
+            Ok(mut reply) if reply["request_id"] == 1 => {
+                reply["request_id"] = id.clone();
+                reply.to_string()
+            }
+            _ => line.to_string(),
+        }
     }
 
     pub(super) fn serve_delayed<F>(handler: F) -> (tempfile::TempDir, MpvIpc, Seen)
@@ -922,7 +1037,7 @@ pub(super) mod socket_tests {
 
     #[tokio::test]
     async fn stale_generation_suppresses_queue_write_after_provider_preflight() {
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::atomic::AtomicU64;
 
         let generation = Arc::new(AtomicU64::new(0));
         let provider_generation = generation.clone();
@@ -1090,6 +1205,45 @@ pub(super) mod socket_tests {
                 _ => err("property unavailable"),
             }])
         }
+    }
+
+    #[tokio::test]
+    async fn snapshot_reads_every_property_on_one_connection() {
+        let (_d, mpv, seen, connections) = serve_counting(snapshot_handler("no", "no"));
+        for snapshots in 1..=2 {
+            assert_eq!(mpv.snapshot().await.unwrap().unwrap().title, "Song");
+            assert_eq!(connections.load(Ordering::SeqCst), snapshots);
+            assert_eq!(seen.lock().unwrap().len(), snapshots * SNAPSHOT_PROPS.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn batched_replies_are_matched_by_request_id_not_arrival_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mpv.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (rd, mut wr) = stream.into_split();
+            let mut requests = BufReader::new(rd).lines();
+            let mut replies = Vec::new();
+            while replies.len() < 2 {
+                let line = requests.next_line().await.unwrap().unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                replies.push(json!({
+                    "request_id": req["request_id"],
+                    "error": "success",
+                    "data": req["command"][1],
+                }));
+            }
+            for reply in replies.iter().rev() {
+                wr.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            }
+        });
+        let mpv = MpvIpc::new(path.to_string_lossy().into_owned());
+        let mut props = mpv.get_all(&["pause", "volume"]).await.unwrap();
+        assert_eq!(props.take("pause"), Some(json!("pause")));
+        assert_eq!(props.take("volume"), Some(json!("volume")));
     }
 
     #[tokio::test]

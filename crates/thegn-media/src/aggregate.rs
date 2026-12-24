@@ -107,10 +107,10 @@ impl MediaBackend for Aggregate {
         Box::pin(async move { self.active_child()?.set_volume(level).await })
     }
     fn queue(&self) -> BoxFuture<'_, Result<Vec<crate::model::QueueItem>, MediaError>> {
-        Box::pin(async move { self.active_child()?.queue().await })
+        Box::pin(async move { self.queue_child().await?.queue().await })
     }
     fn queue_page(&self) -> BoxFuture<'_, Result<crate::model::QueuePage, MediaError>> {
-        Box::pin(async move { self.active_child()?.queue_page().await })
+        Box::pin(async move { self.queue_child().await?.queue_page().await })
     }
     fn playlist_page(&self) -> BoxFuture<'_, Result<crate::model::PlaylistPage, MediaError>> {
         Box::pin(async move { self.active_child()?.playlist_page().await })
@@ -295,6 +295,17 @@ impl Aggregate {
         }
         let idx = self.active.lock().unwrap().unwrap_or(0);
         self.children.get(idx).ok_or(MediaError::NoPlayer)
+    }
+
+    /// The child whose queue is shown. The host reads a queue on a fresh client,
+    /// so select the player first: the first-child fallback would read MPRIS's
+    /// queue while MPD or mpv is the one playing.
+    async fn queue_child(&self) -> Result<&MediaClient, MediaError> {
+        let unselected = self.active.lock().unwrap().is_none();
+        if unselected {
+            self.snapshot_with_caps_inner().await?;
+        }
+        self.active_child()
     }
 }
 
@@ -887,6 +898,28 @@ mod tests {
         aggregate.snapshot().await.unwrap();
         assert_eq!(aggregate.queue_page().await.unwrap().total, 900);
         assert_eq!(aggregate.queue_page().await.unwrap().items, page.items);
+    }
+
+    /// The host opens a fresh client per queue read, with no snapshot before it.
+    #[tokio::test]
+    async fn queue_on_a_fresh_aggregate_comes_from_the_playing_child() {
+        let child = |player: &str, state, total| {
+            let page = crate::model::QueuePage {
+                items: Vec::new(),
+                total,
+            };
+            let state = MediaState {
+                player: player.into(),
+                state,
+                ..Default::default()
+            };
+            snapshot_backend_with_queue_page(Ok(Some(state)), NO_CAPS, page)
+        };
+        let aggregate = Aggregate::new(
+            vec![child("spotify", PAUSED, 1), child("mpd", PLAYING, 2)],
+            Vec::new(),
+        );
+        assert_eq!(aggregate.queue_page().await.unwrap().total, 2);
     }
 
     #[tokio::test]

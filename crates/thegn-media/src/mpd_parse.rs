@@ -5,7 +5,9 @@
 
 use std::time::Duration;
 
-use crate::model::{LoopMode, MAX_FIELD_BYTES, MediaKind, MediaState, PlaybackState};
+use crate::model::{
+    LoopMode, MAX_FIELD_BYTES, MediaKind, MediaState, PlaybackState, Playlist, QueueItem,
+};
 
 /// The `key: value` rows of one MPD response, stored in a single text buffer
 /// with one offset record per row, so collecting a reply costs no per-row
@@ -226,6 +228,87 @@ pub fn to_state(status: &Pairs, song: &Pairs) -> MediaState {
     }
 }
 
+/// The tags of one queued song that a queue row shows.
+#[derive(Default)]
+struct Song<'a> {
+    file: &'a str,
+    id: Option<&'a str>,
+    title: Option<&'a str>,
+    name: Option<&'a str>,
+    artist: Option<&'a str>,
+    album_artist: Option<&'a str>,
+    duration: Option<Duration>,
+}
+
+impl Song<'_> {
+    /// A row needs a numeric song id to be playable; without one it is dropped.
+    fn into_row(self, current: Option<&str>) -> Option<QueueItem> {
+        let id = self.id?;
+        id.parse::<u32>().ok()?;
+        let title = self
+            .title
+            .or(self.name)
+            .unwrap_or_else(|| self.file.rsplit('/').next().unwrap_or(self.file));
+        Some(QueueItem {
+            id: id.to_string(),
+            title: bounded_field(title),
+            artist: bounded_field(self.artist.or(self.album_artist).unwrap_or_default()),
+            duration: self.duration,
+            is_current: current == Some(id),
+        })
+    }
+}
+
+/// Decode a `playlistinfo` reply. Each song starts at its `file` row; repeated
+/// tags keep the first value. `current` is the playing song's id.
+pub fn queue_rows(pairs: &Pairs, current: Option<&str>) -> Vec<QueueItem> {
+    let mut rows = Vec::new();
+    let mut song: Option<Song<'_>> = None;
+    for (key, value) in pairs.iter() {
+        if key == "file" {
+            rows.extend(song.take().and_then(|song| song.into_row(current)));
+            song = Some(Song {
+                file: value,
+                ..Song::default()
+            });
+            continue;
+        }
+        let Some(song) = song.as_mut() else { continue };
+        let slot = match key {
+            "Id" => &mut song.id,
+            "Title" => &mut song.title,
+            "Name" => &mut song.name,
+            "Artist" => &mut song.artist,
+            "AlbumArtist" => &mut song.album_artist,
+            // `duration` is the precise form of the integer `Time`.
+            "duration" => {
+                song.duration = parse_secs(value).or(song.duration);
+                continue;
+            }
+            "Time" => {
+                song.duration = song.duration.or_else(|| parse_secs(value));
+                continue;
+            }
+            _ => continue,
+        };
+        slot.get_or_insert(value);
+    }
+    rows.extend(song.and_then(|song| song.into_row(current)));
+    rows
+}
+
+/// Decode a `listplaylists` reply; a stored playlist's name is also its id.
+pub fn playlist_rows(pairs: &Pairs) -> Vec<Playlist> {
+    pairs
+        .iter()
+        .filter(|(key, _)| *key == "playlist")
+        .map(|(_, name)| Playlist {
+            id: name.to_string(),
+            name: bounded_field(name),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +319,51 @@ mod tests {
             out.push(key, value);
         }
         out
+    }
+
+    #[test]
+    fn queue_rows_split_songs_and_fall_back_for_missing_tags() {
+        let rows = queue_rows(
+            &pairs(&[
+                "file: a/one.flac",
+                "Artist: First",
+                "Artist: Second",
+                "Title: One",
+                "Time: 61",
+                "duration: 60.5",
+                "Id: 7",
+                "file: b/two.mp3",
+                "AlbumArtist: Band",
+                "Time: 30",
+                "Id: 8",
+                "file: http://radio.example/live",
+                "Name: Radio",
+                "Id: 9",
+                "file: no-id.mp3",
+                "file: bad-id.mp3",
+                "Id: 1 2",
+            ]),
+            Some("8"),
+        );
+        let view: Vec<_> = rows
+            .iter()
+            .map(|r| (&*r.id, &*r.title, &*r.artist, r.duration, r.is_current))
+            .collect();
+        assert_eq!(
+            view,
+            [
+                (
+                    "7",
+                    "One",
+                    "First",
+                    Some(Duration::from_millis(60_500)),
+                    false
+                ),
+                ("8", "two.mp3", "Band", Some(Duration::from_secs(30)), true),
+                ("9", "Radio", "", None, false),
+            ]
+        );
+        assert!(queue_rows(&Pairs::default(), None).is_empty());
     }
 
     #[test]

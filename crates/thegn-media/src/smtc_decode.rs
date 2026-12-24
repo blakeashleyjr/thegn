@@ -170,6 +170,64 @@ pub(crate) fn base_caps() -> MediaCaps {
     }
 }
 
+/// WinRT ticks between its epoch (1601-01-01) and the Unix epoch.
+const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+
+/// A wall-clock time as WinRT `DateTime` ticks.
+pub(crate) fn universal_ticks(now: std::time::SystemTime) -> Option<i64> {
+    let since_unix = now.duration_since(std::time::UNIX_EPOCH).ok()?;
+    ticks_from_duration(since_unix)?.checked_add(UNIX_EPOCH_TICKS)
+}
+
+/// Raw timeline reads of one session. `None` means the read failed.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct TimelineReads {
+    pub(crate) position: Option<i64>,
+    pub(crate) end: Option<i64>,
+    /// When the app last reported `position` (`LastUpdatedTime`).
+    pub(crate) last_updated: Option<i64>,
+    pub(crate) playing: bool,
+    /// Playback speed; apps that do not report one play at 1x.
+    pub(crate) rate: Option<f64>,
+}
+
+/// The position now, in ticks. An app reports its position only now and then,
+/// so while it plays the position has moved on since `last_updated`. The
+/// reported value is returned unchanged when paused, when the timestamp is
+/// unset or in the future, or without a valid end to stop at.
+pub(crate) fn current_position(reads: TimelineReads, now: Option<i64>) -> Option<i64> {
+    let position = reads.position?;
+    let advanced = || {
+        let end = reads.end.filter(|end| *end > 0 && position <= *end)?;
+        let updated = reads.last_updated.filter(|ticks| *ticks > 0)?;
+        let elapsed = now?.checked_sub(updated).filter(|ticks| *ticks > 0)?;
+        let rate = reads.rate.filter(|rate| rate.is_finite()).unwrap_or(1.0);
+        // A float-to-int cast saturates, so no rate can overflow.
+        let moved = (elapsed as f64 * rate) as i64;
+        Some(position.saturating_add(moved).clamp(0, end))
+    };
+    if reads.playing && position >= 0 {
+        advanced().or(Some(position))
+    } else {
+        Some(position)
+    }
+}
+
+/// The session a `players_priority` entry pins, if any. Entries are tried in
+/// order; for each, an exact app id beats one that merely contains the entry.
+/// App ids are matched without ASCII case (`Spotify.exe`, `spotify`).
+pub(crate) fn priority_session(ids: &[String], priority: &[String]) -> Option<usize> {
+    priority.iter().filter(|p| !p.is_empty()).find_map(|entry| {
+        let entry = entry.to_ascii_lowercase();
+        ids.iter()
+            .position(|id| id.eq_ignore_ascii_case(&entry))
+            .or_else(|| {
+                ids.iter()
+                    .position(|id| id.to_ascii_lowercase().contains(&entry))
+            })
+    })
+}
+
 /// Decode timeline ticks, preserving zero position and dropping a corrupt
 /// position beyond a known end.
 pub(crate) fn timeline(
@@ -835,6 +893,96 @@ mod tests {
             (None, Some(Duration::from_nanos(1_000)))
         );
         assert_eq!(timeline(None, None), (None, None));
+    }
+
+    /// 10 s in at 1 000 s on the clock, of a 60 s track.
+    const READS: TimelineReads = TimelineReads {
+        position: Some(100_000_000),
+        end: Some(600_000_000),
+        last_updated: Some(10_000_000_000),
+        playing: true,
+        rate: None,
+    };
+
+    #[test]
+    fn stale_last_updated_time_advances_a_playing_position() {
+        let after = |secs: i64| Some(10_000_000_000 + secs * 10_000_000);
+        let now = current_position(READS, after(5));
+        assert_eq!(
+            timeline(now, READS.end),
+            (Some(Duration::from_secs(15)), Some(Duration::from_secs(60)))
+        );
+        let at_rate = |rate| {
+            let rate = Some(rate);
+            current_position(TimelineReads { rate, ..READS }, after(5))
+        };
+        assert_eq!(at_rate(2.0), Some(200_000_000));
+        assert_eq!(at_rate(0.0), READS.position);
+        assert_eq!(at_rate(f64::NAN), Some(150_000_000));
+        // Clamped to the track in both directions.
+        assert_eq!(current_position(READS, after(3_600)), READS.end);
+        assert_eq!(at_rate(f64::MAX), READS.end);
+        assert_eq!(at_rate(-100.0), Some(0));
+    }
+
+    #[test]
+    fn position_is_not_advanced_without_a_reason_to() {
+        let now = Some(10_050_000_000);
+        for reads in [
+            TimelineReads {
+                playing: false,
+                ..READS
+            },
+            TimelineReads {
+                last_updated: Some(0),
+                ..READS
+            },
+            TimelineReads {
+                last_updated: None,
+                ..READS
+            },
+            // The clock was set back: "updated" in the future.
+            TimelineReads {
+                last_updated: Some(i64::MAX),
+                ..READS
+            },
+            TimelineReads { end: None, ..READS },
+            TimelineReads {
+                end: Some(0),
+                ..READS
+            },
+        ] {
+            assert_eq!(current_position(reads, now), READS.position, "{reads:?}");
+        }
+        assert_eq!(current_position(READS, None), READS.position);
+        // Malformed positions still reach `timeline`, which rejects them.
+        for position in [None, Some(-1), Some(700_000_000)] {
+            let reads = TimelineReads { position, ..READS };
+            assert_eq!(current_position(reads, now), position);
+        }
+    }
+
+    #[test]
+    fn universal_ticks_use_the_winrt_epoch() {
+        let at = |secs| std::time::UNIX_EPOCH + Duration::from_secs(secs);
+        assert_eq!(universal_ticks(at(0)), Some(116_444_736_000_000_000));
+        assert_eq!(universal_ticks(at(1)), Some(116_444_736_010_000_000));
+        let before = std::time::UNIX_EPOCH - Duration::from_secs(1);
+        assert_eq!(universal_ticks(before), None);
+    }
+
+    #[test]
+    fn priority_session_follows_entry_order_and_prefers_exact_ids() {
+        let strings = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let ids = strings(&["chrome.exe", "SpotifyAB.Music!Spotify", "Spotify"]);
+        let pick = |priority: &[&str]| priority_session(&ids, &strings(priority));
+        assert_eq!(pick(&["spotify"]), Some(2));
+        assert_eq!(pick(&["spotifyab"]), Some(1));
+        assert_eq!(pick(&["vlc", "chrome"]), Some(0));
+        assert_eq!(pick(&["spotify", "chrome"]), Some(2));
+        assert_eq!(pick(&[]), None);
+        assert_eq!(pick(&["", "vlc"]), None);
+        assert_eq!(priority_session(&[], &strings(&["spotify"])), None);
     }
 
     #[test]

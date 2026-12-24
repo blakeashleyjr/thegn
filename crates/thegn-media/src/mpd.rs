@@ -15,7 +15,7 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-use crate::model::{LoopMode, MediaState};
+use crate::model::{LoopMode, MAX_QUEUE_ITEMS, MediaState, Playlist, QueueItem, QueuePage};
 use crate::mpd_parse::{self, Pairs};
 use crate::{MediaBackend, MediaCaps, MediaError, MediaWatch};
 
@@ -27,6 +27,9 @@ const MAX_LINE_BYTES: usize = 16 * 1024;
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 /// Maximum `key: value` rows accepted for one command's reply.
 const MAX_RESPONSE_PAIRS: usize = 4096;
+/// Songs requested per `playlistinfo` window. A tagged song is 10 to 50 rows, so
+/// a whole [`MAX_QUEUE_ITEMS`] queue would not fit [`MAX_RESPONSE_PAIRS`].
+const QUEUE_WINDOW: usize = 50;
 /// Deadline for the greeting after the transport connects.
 const GREETING_TIMEOUT: Duration = Duration::from_secs(5);
 /// Deadline for writing one command frame.
@@ -552,10 +555,11 @@ fn quote_into(out: &mut String, s: &str) -> Result<(), MediaError> {
             "mpd argument contains a forbidden control character".into(),
         ));
     }
-    // An empty argument must still be present on the wire, as `""`.
+    // An empty argument must still be present on the wire, as `""`. MPD refuses
+    // an apostrophe in an unquoted argument.
     if s.is_empty()
         || s.bytes()
-            .any(|b| b.is_ascii_whitespace() || b == b'"' || b == b'\\')
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'\\'))
     {
         out.push('"');
         for ch in s.chars() {
@@ -760,6 +764,18 @@ fn parse_loop_status(status: &Pairs) -> Result<(u8, String), MediaError> {
     Ok((repeat, single.to_string()))
 }
 
+/// Everything reading and playing the queue needs.
+const QUEUE_COMMANDS: &[&str] = &["status", "playlistinfo", "playid"];
+/// Everything listing and starting a stored playlist needs.
+const PLAYLIST_COMMANDS: &[&str] = &["listplaylists", "status", "load", "play"];
+
+/// The queue length from a `status` reply.
+fn parse_queue_length(status: &Pairs) -> Result<usize, MediaError> {
+    mpd_parse::field(status, "playlistlength")
+        .and_then(|length| length.trim().parse().ok())
+        .ok_or_else(|| MediaError::Backend("mpd status has no readable queue length".into()))
+}
+
 fn caps_from_commands(commands: &Pairs) -> MediaCaps {
     let has = |name: &str| {
         commands
@@ -771,11 +787,13 @@ fn caps_from_commands(commands: &Pairs) -> MediaCaps {
         shuffle: has("random"),
         loop_mode: repeat_single,
         volume: has("status") && has("setvol"),
-        playlists: false,
+        playlists: PLAYLIST_COMMANDS.iter().all(|name| has(name)),
         signals: has("idle"),
         seek: has("seekcur"),
+        // MPD serves covers only as binary data over this protocol, never as a
+        // URL `MediaState::art_url` could carry.
         art: false,
-        queue: false,
+        queue: QUEUE_COMMANDS.iter().all(|name| has(name)),
         abs_volume: has("setvol"),
         chapters: false,
         fullscreen: false,
@@ -835,13 +853,15 @@ impl MediaBackend for Mpd {
     fn play_pause(&self) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
             self.require_commands(&["status", "play", "pause"])?;
-            // `pause` with no argument toggles pause; from stopped, `play` starts.
+            // From stopped, `play` starts. The target is always explicit: a bare
+            // `pause` toggle is deprecated, and would undo another client's change.
             let mut c = self.conn().await?;
             let status = c.command("status").await?;
             // A missing or unknown state must not select an arbitrary mutation.
             match mpd_parse::field(&status, "state") {
                 Some("stop") => c.command("play").await.map(|_| ()),
-                Some("play" | "pause") => c.command("pause").await.map(|_| ()),
+                Some("play") => c.command("pause 1").await.map(|_| ()),
+                Some("pause") => c.command("pause 0").await.map(|_| ()),
                 other => Err(MediaError::Backend(format!(
                     "mpd status has an unknown state {:?}",
                     other.map(sanitize_diag)
@@ -929,18 +949,64 @@ impl MediaBackend for Mpd {
         })
     }
 
-    fn playlists(&self) -> BoxFuture<'_, Result<Vec<crate::model::Playlist>, MediaError>> {
-        Box::pin(async {
-            Err(MediaError::Unsupported(
-                "mpd playlists are not implemented".into(),
-            ))
+    fn playlists(&self) -> BoxFuture<'_, Result<Vec<Playlist>, MediaError>> {
+        Box::pin(async move {
+            self.require_commands(&["listplaylists"])?;
+            let rows = self.conn().await?.command("listplaylists").await?;
+            Ok(mpd_parse::playlist_rows(&rows))
         })
     }
-    fn activate_playlist<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<(), MediaError>> {
+    /// Append the stored playlist to the queue and play its first song. The
+    /// existing queue is kept: replacing it could not be undone.
+    fn activate_playlist<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), MediaError>> {
         Box::pin(async move {
-            Err(MediaError::Unsupported(
-                "mpd playlist activation is not implemented".into(),
-            ))
+            self.require_commands(PLAYLIST_COMMANDS)?;
+            let mut load = String::from("load ");
+            quote_into(&mut load, id)?;
+            let mut c = self.conn().await?;
+            let first = parse_queue_length(&c.command("status").await?)?;
+            c.command(&load).await?;
+            if parse_queue_length(&c.command("status").await?)? <= first {
+                return Err(MediaError::Backend("mpd playlist is empty".into()));
+            }
+            c.command(&format!("play {first}")).await.map(|_| ())
+        })
+    }
+
+    fn queue(&self) -> BoxFuture<'_, Result<Vec<QueueItem>, MediaError>> {
+        Box::pin(async move { self.queue_page().await.map(|page| page.items) })
+    }
+    fn queue_page(&self) -> BoxFuture<'_, Result<QueuePage, MediaError>> {
+        Box::pin(async move {
+            self.require_commands(QUEUE_COMMANDS)?;
+            let mut c = self.conn().await?;
+            let status = c.command("status").await?;
+            let total = parse_queue_length(&status)?;
+            let current = mpd_parse::field(&status, "songid");
+            let shown = total.min(MAX_QUEUE_ITEMS);
+            let mut items = Vec::with_capacity(shown);
+            for start in (0..shown).step_by(QUEUE_WINDOW) {
+                let end = (start + QUEUE_WINDOW).min(shown);
+                let songs = c.command(&format!("playlistinfo {start}:{end}")).await?;
+                items.extend(mpd_parse::queue_rows(&songs, current));
+            }
+            items.truncate(MAX_QUEUE_ITEMS);
+            Ok(QueuePage { items, total })
+        })
+    }
+    /// Play by MPD's stable song id, so a reordered queue cannot redirect the
+    /// pick; a removed song is refused by the server.
+    fn play_queue_item<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), MediaError>> {
+        Box::pin(async move {
+            self.require_commands(&["playid"])?;
+            let id: u32 = id
+                .parse()
+                .map_err(|_| MediaError::Backend(format!("bad mpd song id {id:?}")))?;
+            self.conn()
+                .await?
+                .command(&format!("playid {id}"))
+                .await
+                .map(|_| ())
         })
     }
 
@@ -1150,6 +1216,14 @@ mod tests {
         let mut out = String::new();
         quote_into(&mut out, "two words").unwrap();
         assert_eq!(out, "\"two words\"");
+    }
+
+    /// MPD answers an unquoted apostrophe with "Invalid unquoted character".
+    #[test]
+    fn quote_into_quotes_an_apostrophe() {
+        let mut out = String::new();
+        quote_into(&mut out, "Bob's").unwrap();
+        assert_eq!(out, "\"Bob's\"");
     }
 
     #[test]
@@ -1558,6 +1632,20 @@ mod tests {
         assert!(caps.seek);
         let caps = caps_from_commands(&pairs(&["repeat", "single"]));
         assert!(!caps.loop_mode);
+        let queue = ["status", "playlistinfo", "playid"];
+        let playlists = ["listplaylists", "status", "load", "play"];
+        assert!(caps_from_commands(&pairs(&queue)).queue);
+        assert!(caps_from_commands(&pairs(&playlists)).playlists);
+        for missing in 0..queue.len() {
+            let mut names = queue.to_vec();
+            names.remove(missing);
+            assert!(!caps_from_commands(&pairs(&names)).queue, "{names:?}");
+        }
+        for missing in 0..playlists.len() {
+            let mut names = playlists.to_vec();
+            names.remove(missing);
+            assert!(!caps_from_commands(&pairs(&names)).playlists, "{names:?}");
+        }
     }
 
     /// Fake server that answers every command with `reply` and records them.
@@ -1657,6 +1745,10 @@ mod tests {
             "seekcur",
             "currentsong",
             "idle",
+            "playlistinfo",
+            "playid",
+            "listplaylists",
+            "load",
         ]
         .into_iter()
         .map(str::to_string)
@@ -1705,7 +1797,7 @@ mod tests {
             ControlCase {
                 name: "play_pause",
                 control: TestControl::PlayPause,
-                expected: &["status", "pause"],
+                expected: &["status", "pause 1"],
                 first_mutation: "pause",
                 status_reply: Some("state: play\nOK\n"),
                 ack_reply: "ACK [4@0] {pause} you don't have permission for \"cmd\"\n",
@@ -2063,21 +2155,163 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn activate_playlist_is_unsupported() {
-        let (ep, _seen) = recording_server("OK\n").await;
+    async fn queue_and_playlists_need_advertised_commands_and_send_nothing() {
+        let (ep, seen) = recording_server("OK\n").await;
         let m = Mpd {
             ep,
             caps: MediaCaps::default(),
-            commands: vec![],
+            commands: vec!["status".into(), "play".into()],
         };
+        let refused = |result: Result<(), MediaError>| {
+            assert!(matches!(result, Err(MediaError::Unsupported(_))));
+        };
+        refused(m.playlists().await.map(|_| ()));
+        refused(m.activate_playlist("x").await);
+        refused(m.queue_page().await.map(|_| ()));
+        refused(m.play_queue_item("1").await);
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// An [`Mpd`] allowed every command, against a scripted server.
+    async fn scripted_mpd(
+        replies: Vec<&'static str>,
+    ) -> (Mpd, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let (ep, seen) = scripted_server(replies).await;
+        let mpd = Mpd {
+            ep,
+            caps: MediaCaps::default(),
+            commands: all_commands(),
+        };
+        (mpd, seen)
+    }
+
+    fn leak(reply: String) -> &'static str {
+        Box::leak(reply.into_boxed_str())
+    }
+
+    #[tokio::test]
+    async fn play_pause_sends_an_explicit_target() {
+        for (state, expected) in [
+            ("state: play\nOK\n", "pause 1"),
+            ("state: pause\nOK\n", "pause 0"),
+            ("state: stop\nOK\n", "play"),
+        ] {
+            let (m, seen) = scripted_mpd(vec![state, "OK\n"]).await;
+            m.play_pause().await.unwrap();
+            assert_eq!(*seen.lock().unwrap(), ["status", expected]);
+        }
+    }
+
+    /// 510 songs of 20 rows are over twice [`MAX_RESPONSE_PAIRS`] in one reply.
+    #[tokio::test]
+    async fn long_tagged_queue_is_read_in_windows_and_capped() {
+        let mut replies = vec!["state: play\nplaylistlength: 510\nsongid: 1001\nOK\n"];
+        let mut expected = vec!["status".to_string()];
+        for start in (0..MAX_QUEUE_ITEMS).step_by(QUEUE_WINDOW) {
+            let end = start + QUEUE_WINDOW;
+            expected.push(format!("playlistinfo {start}:{end}"));
+            let songs = (start..end)
+                .map(|n| {
+                    let tags = "Performer: someone\n".repeat(17);
+                    format!("file: {n}.flac\nTitle: Song {n}\n{tags}Id: {}\n", 1000 + n)
+                })
+                .collect::<String>();
+            replies.push(leak(songs + "OK\n"));
+        }
+        let (m, seen) = scripted_mpd(replies).await;
+        let page = m.queue_page().await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), expected);
+        assert_eq!((page.items.len(), page.total), (MAX_QUEUE_ITEMS, 510));
+        assert_eq!(page.items[499].title, "Song 499");
+        let current: Vec<_> = page.items.iter().filter(|row| row.is_current).collect();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].id, "1001");
+    }
+
+    #[tokio::test]
+    async fn empty_queue_needs_no_listing_and_an_unreadable_length_is_an_error() {
+        let (m, seen) = scripted_mpd(vec!["state: stop\nplaylistlength: 0\nOK\n"]).await;
+        assert_eq!(m.queue_page().await.unwrap(), QueuePage::default());
+        assert_eq!(*seen.lock().unwrap(), ["status"]);
+        let (m, _) = scripted_mpd(vec!["state: stop\nOK\n"]).await;
+        assert!(matches!(m.queue().await, Err(MediaError::Backend(_))));
+    }
+
+    #[tokio::test]
+    async fn queue_and_playlist_replies_stay_inside_the_row_cap() {
+        let flood = leak("file: x\n".repeat(MAX_RESPONSE_PAIRS + 1) + "OK\n");
+        let (m, _) = scripted_mpd(vec!["playlistlength: 1\nOK\n", flood]).await;
+        let error = m.queue_page().await.unwrap_err().to_string();
+        assert!(error.contains("rows"), "{error}");
+
+        let flood = leak("playlist: x\n".repeat(MAX_RESPONSE_PAIRS + 1) + "OK\n");
+        let (m, _) = scripted_mpd(vec![flood]).await;
+        let error = m.playlists().await.unwrap_err().to_string();
+        assert!(error.contains("rows"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn queue_item_plays_by_song_id_and_rejects_anything_else() {
+        let (m, seen) = scripted_mpd(vec!["OK\n", "ACK [50@0] {playid} No such song\n"]).await;
+        m.play_queue_item("1001").await.unwrap();
         assert!(matches!(
-            m.playlists().await,
-            Err(MediaError::Unsupported(_))
+            m.play_queue_item("1002").await,
+            Err(MediaError::Backend(message)) if message.contains("No such song")
         ));
-        assert!(matches!(
-            m.activate_playlist("x").await,
-            Err(MediaError::Unsupported(_))
-        ));
+        for bad in ["", "-1", "1 2", "1:4", "song"] {
+            assert!(m.play_queue_item(bad).await.is_err(), "{bad:?}");
+        }
+        assert_eq!(*seen.lock().unwrap(), ["playid 1001", "playid 1002"]);
+    }
+
+    #[tokio::test]
+    async fn playlists_are_listed_and_activation_plays_the_appended_songs() {
+        let (m, seen) = scripted_mpd(vec![
+            "playlist: Bob's mix\nLast-Modified: 2026-01-01T00:00:00Z\nplaylist: jazz\nOK\n",
+            "playlistlength: 4\nOK\n",
+            "OK\n",
+            "playlistlength: 9\nOK\n",
+            "OK\n",
+        ])
+        .await;
+        let lists = m.playlists().await.unwrap();
+        let names: Vec<_> = lists.iter().map(|list| list.name.as_str()).collect();
+        assert_eq!(names, ["Bob's mix", "jazz"]);
+        m.activate_playlist(&lists[0].id).await.unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "listplaylists",
+                "status",
+                "load \"Bob's mix\"",
+                "status",
+                "play 4",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_or_empty_playlist_load_never_plays() {
+        let (m, seen) = scripted_mpd(vec![
+            "playlistlength: 4\nOK\n",
+            "ACK [50@0] {load} No such playlist\n",
+        ])
+        .await;
+        assert!(m.activate_playlist("gone").await.is_err());
+        assert_eq!(*seen.lock().unwrap(), ["status", "load gone"]);
+
+        let (m, seen) = scripted_mpd(vec![
+            "playlistlength: 4\nOK\n",
+            "OK\n",
+            "playlistlength: 4\nOK\n",
+        ])
+        .await;
+        assert!(m.activate_playlist("empty").await.is_err());
+        assert_eq!(*seen.lock().unwrap(), ["status", "load empty", "status"]);
+
+        let (m, seen) = scripted_mpd(Vec::new()).await;
+        assert!(m.activate_playlist("a\nclear").await.is_err());
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -15,12 +15,22 @@
 //!   via `zbus`, with a push **signal watcher** (the ~0%-idle contract).
 //! - `platform::linux::mpris_cli` (Linux) — the `playerctl` CLI fallback when the session bus
 //!   can't be opened.
-//! - [`mpv`] (Unix) — a single mpv instance over its JSON IPC socket.
+//! - [`mpd`] (every OS; unix-socket endpoints on Unix) — the MPD line protocol,
+//!   with a push watcher on `idle`.
+//! - [`mpv`] (Unix) — a single mpv instance over its JSON IPC socket, with a push
+//!   watcher on `observe_property`.
 //! - `smtc` (Windows) — the System Media Transport Controls session manager,
 //!   with a push event watcher.
+//! - `mediaremote` (macOS) — system-wide now-playing through the external
+//!   `mediaremote-adapter` helper (Apple gates direct MediaRemote reads on
+//!   15.4+), with a push watcher on its `stream`.
 //! - `applescript` (macOS) — `osascript` driving Music.app + Spotify (no
-//!   entitlement, every macOS version; Apple gates system-wide MediaRemote read
-//!   on 15.4+).
+//!   entitlement, every macOS version), when the adapter is not installed.
+//!
+//! `auto` composes, on Linux, MPRIS (or `playerctl`) with MPD when an endpoint
+//! was configured and answers, and with mpv when its socket exists at resolve
+//! time ([`aggregate`]). Windows gets SMTC; macOS gets MediaRemote, else
+//! AppleScript. `docs/help/media.md` has the user-facing table.
 //!
 //! [`MediaBackend`] is **object-safe** — its methods return [`BoxFuture`]s
 //! (the `ControlApi` house pattern), so the resolved backend is simply a
@@ -42,6 +52,8 @@ pub mod mediaremote;
 pub mod mpd;
 mod mpd_parse;
 pub mod mpv;
+#[cfg(unix)]
+mod mpv_watch;
 pub mod platform;
 #[cfg(windows)]
 pub mod smtc;
@@ -68,6 +80,8 @@ use futures::future::BoxFuture;
 use model::{LoopMode, MediaState, Playlist, PlaylistPage, QueueItem, QueuePage};
 
 pub use mpv::MpvIpc;
+#[cfg(unix)]
+pub use mpv_watch::MpvWatch;
 #[cfg(target_os = "linux")]
 pub use platform::linux::mpris::{MprisWatch, MprisZbus};
 #[cfg(target_os = "linux")]
@@ -208,10 +222,10 @@ pub trait MediaBackend: Send + Sync {
     /// Nudge volume by `delta` (e.g. +0.05), clamped to `0.0..=1.0`.
     fn volume_step(&self, delta: f64) -> BoxFuture<'_, Result<(), MediaError>>;
 
-    /// Playlists exposed via the MPRIS `Playlists` interface (empty when the
-    /// backend doesn't support it — gate on [`MediaCaps::playlists`]).
+    /// Playlists exposed via the MPRIS `Playlists` interface or stored in MPD
+    /// (gate on [`MediaCaps::playlists`]).
     fn playlists(&self) -> BoxFuture<'_, Result<Vec<Playlist>, MediaError>>;
-    /// Activate a playlist by its opaque id (an MPRIS object path).
+    /// Activate a playlist by its opaque id (an MPRIS object path, an MPD name).
     fn activate_playlist<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), MediaError>>;
 
     /// A bounded playlist page; backends that know the full count override it. Gate on [`MediaCaps::playlists`].
@@ -242,7 +256,7 @@ pub trait MediaBackend: Send + Sync {
     }
 
     /// The play queue / up-next list, where the backend exposes one (MPRIS
-    /// `TrackList`, mpv `playlist`). Empty by default — gate on
+    /// `TrackList`, mpv `playlist`, MPD `playlistinfo`). Empty by default — gate on
     /// [`MediaCaps::queue`].
     fn queue(&self) -> BoxFuture<'_, Result<Vec<QueueItem>, MediaError>> {
         Box::pin(async { Ok(Vec::new()) })
@@ -277,9 +291,10 @@ pub trait MediaBackend: Send + Sync {
     fn caps(&self) -> MediaCaps;
 
     /// A push-signal watcher when the backend supports one (native MPRIS, MPD
-    /// `idle`, SMTC, the MediaRemote adapter). `Ok(None)` means the host falls
-    /// back to the `[media] poll_interval_secs` ticker; `Err` means push setup
-    /// failed. The mpv / playerctl / AppleScript backends poll for now.
+    /// `idle`, mpv `observe_property`, SMTC, the MediaRemote adapter). `Ok(None)`
+    /// means the host falls back to the `[media] poll_interval_secs` ticker (the
+    /// playerctl / AppleScript backends, and mpv while it is not running); `Err`
+    /// means push setup failed.
     fn watch(&self) -> BoxFuture<'_, Result<Option<Box<dyn MediaWatch + Send>>, MediaError>> {
         Box::pin(async { Ok(None) })
     }
@@ -291,7 +306,7 @@ pub trait MediaBackend: Send + Sync {
 }
 
 /// A push-change stream for backends that have one (native MPRIS D-Bus signals,
-/// MPD `idle`, the Windows SMTC session events). Like [`MediaBackend`], a boxed
+/// MPD `idle`, mpv property events, the Windows SMTC session events). Like [`MediaBackend`], a boxed
 /// trait object — a single-method poll loop, uniform across platforms (the
 /// per-signal `Box` alloc is irrelevant next to a D-Bus/IPC round-trip).
 pub trait MediaWatch: Send {
@@ -650,8 +665,8 @@ async fn mpd_client(socket: &str, password: Option<MpdPassword>) -> Option<Media
 }
 
 #[cfg(windows)]
-async fn smtc_client(_opts: &ResolveOpts) -> Option<MediaClient> {
-    smtc::Smtc::connect()
+async fn smtc_client(opts: &ResolveOpts) -> Option<MediaClient> {
+    smtc::Smtc::connect(opts.players_priority.clone())
         .await
         .map(|s| Box::new(s) as MediaClient)
 }

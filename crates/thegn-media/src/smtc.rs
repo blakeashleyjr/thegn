@@ -1,15 +1,15 @@
 //! Windows backend over the System Media Transport Controls (SMTC) session
-//! manager (`windows::Media::Control`). Implements [`MediaBackend`] against
-//! whatever app currently owns the system media session (Spotify, browsers,
-//! Groove, …).
+//! manager (`windows::Media::Control`). Implements [`MediaBackend`] against the
+//! session a `players_priority` entry pins, else whatever app currently owns the
+//! system media session (Spotify, browsers, Groove, …).
 //! A null current session is a healthy empty result; any other lookup failure
 //! is a typed backend error.
 //!
 //! Push mode: a [`SmtcWatch`] subscribes to the session
-//! manager's `CurrentSessionChanged` and the current session's
-//! `PlaybackInfoChanged`/`MediaPropertiesChanged`, and rebinds to the new session
-//! whenever the active app changes — so the badge updates event-driven (the
-//! ~0%-idle contract) instead of polling.
+//! manager's `CurrentSessionChanged` and `SessionsChanged` and the selected
+//! session's `PlaybackInfoChanged`/`MediaPropertiesChanged`, and rebinds to the
+//! new session whenever the active app changes or a pinned one comes or goes —
+//! so the badge updates event-driven (the ~0%-idle contract) instead of polling.
 //! Rebinds are generation-fenced outside the bind lock and run on the owned
 //! worker after a callback posts a coalesced wakeup.
 //!
@@ -22,6 +22,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use futures::future::BoxFuture;
 use windows::Foundation::TypedEventHandler;
@@ -29,18 +30,19 @@ use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager,
+    GlobalSystemMediaTransportControlsSessionPlaybackInfo as PlaybackInfo,
 };
 use windows::Media::MediaPlaybackAutoRepeatMode;
 
 use crate::MediaWatch;
 
-use crate::model::{LoopMode, MediaState};
+use crate::model::{LoopMode, MediaState, PlaybackState};
 use crate::smtc_decode::{
-    BindState, ControlFlags, SessionAction, accepted, base_caps, decode_metadata, lock_unpoisoned,
-    loop_from_repeat, loop_to_repeat, manager_unavailable, notify_session_change, notify_wake,
-    pending_generation, playback_state_from_status, register_pair, relative_seek_target,
-    require_action, session_caps, session_lookup_error, snapshot_caps, ticks_from_duration,
-    timeline,
+    BindState, ControlFlags, SessionAction, TimelineReads, accepted, base_caps, current_position,
+    decode_metadata, lock_unpoisoned, loop_from_repeat, loop_to_repeat, manager_unavailable,
+    notify_session_change, notify_wake, pending_generation, playback_state_from_status,
+    priority_session, register_pair, relative_seek_target, require_action, session_caps,
+    session_lookup_error, snapshot_caps, ticks_from_duration, timeline, universal_ticks,
 };
 use crate::{MediaBackend, MediaCaps, MediaError, MediaSnapshot};
 
@@ -79,24 +81,46 @@ fn worker() -> Result<&'static crate::smtc_worker::OpWorker, MediaError> {
     }
 }
 
-/// Stateless SMTC controller — the session manager is opened fresh per call
-/// (cheap, and avoids holding a COM object across `.await`).
-pub struct Smtc;
+/// SMTC controller. The session manager is opened fresh per call (cheap, and
+/// avoids holding a COM object across `.await`).
+pub struct Smtc {
+    /// `players_priority`: the first entry matching an open session pins it.
+    priority: Priority,
+}
+
+/// Shared with the watcher and with each operation's worker closure.
+type Priority = Arc<[String]>;
 
 impl Smtc {
     /// Create the backend without probing the manager. Manager failures must be
     /// returned by snapshot/control operations instead of being collapsed into
     /// an absent backend during resolution.
-    pub async fn connect() -> Option<Self> {
-        Some(Smtc)
+    pub async fn connect(players_priority: Vec<String>) -> Option<Self> {
+        Some(Smtc {
+            priority: players_priority.into(),
+        })
+    }
+
+    /// Run `op` on the SMTC worker against the selected session.
+    async fn with_session(
+        &self,
+        op: impl FnOnce(&Session) -> Result<(), MediaError> + Send + 'static,
+    ) -> Result<(), MediaError> {
+        let priority = Arc::clone(&self.priority);
+        run_blocking(move || {
+            let mgr = manager().map_err(|error| manager_unavailable(&error.to_string()))?;
+            op(&selected_session(&mgr, &priority)?.ok_or(MediaError::NoPlayer)?)
+        })
+        .await
     }
 
     /// Subscribe to SMTC session/playback events for push updates. Rebinds to the
-    /// new current session on `CurrentSessionChanged`, so it never freezes when
-    /// the active app changes.
+    /// newly selected session on `CurrentSessionChanged`/`SessionsChanged`, so it
+    /// never freezes when the active app changes.
     pub async fn watch(&self) -> Result<SmtcWatch, MediaError> {
         let (tx, rx) = tokio::sync::mpsc::channel::<()>(1);
-        let sub = run_blocking(move || subscribe(tx)).await?;
+        let priority = Arc::clone(&self.priority);
+        let sub = run_blocking(move || subscribe(tx, priority)).await?;
         let failed = sub.failed.clone();
         Ok(SmtcWatch {
             _sub: sub,
@@ -106,15 +130,17 @@ impl Smtc {
         })
     }
 
-    /// The current session's source app id (SMTC's notion of "player").
+    /// The source app id (SMTC's notion of "player") of every open session.
     pub async fn list_players(&self) -> Result<Vec<String>, MediaError> {
         run_blocking(|| {
             let mgr = manager().map_err(|error| manager_unavailable(&error.to_string()))?;
-            let Some(session) = current_session_opt(&mgr)? else {
-                return Ok(Vec::new());
-            };
-            let id = session.SourceAppUserModelId().map_err(win_err)?.to_string();
-            Ok(if id.is_empty() { Vec::new() } else { vec![id] })
+            let (_, mut ids) = open_sessions(&mgr)?
+                .into_iter()
+                .unzip::<_, _, Vec<_>, Vec<_>>();
+            // One app can own several sessions.
+            let mut seen = std::collections::HashSet::new();
+            ids.retain(|id| seen.insert(id.clone()));
+            Ok(ids)
         })
         .await
     }
@@ -130,14 +156,16 @@ impl MediaBackend for Smtc {
     }
 
     fn snapshot_with_caps(&self) -> BoxFuture<'_, Result<Option<MediaSnapshot>, MediaError>> {
-        Box::pin(async move { run_blocking(snapshot_with_caps_blocking).await })
+        Box::pin(async move {
+            let priority = Arc::clone(&self.priority);
+            run_blocking(move || snapshot_with_caps_blocking(&priority)).await
+        })
     }
 
     fn play_pause(&self) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
-            run_blocking(|| {
-                let session = current_session()?;
-                require_session_action(&session, SessionAction::PlayPause)?;
+            self.with_session(move |session| {
+                require_session_action(session, SessionAction::PlayPause)?;
                 let was_accepted = session
                     .TryTogglePlayPauseAsync()
                     .and_then(|op| op.join())
@@ -150,9 +178,8 @@ impl MediaBackend for Smtc {
     }
     fn next(&self) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
-            run_blocking(|| {
-                let session = current_session()?;
-                require_session_action(&session, SessionAction::Next)?;
+            self.with_session(move |session| {
+                require_session_action(session, SessionAction::Next)?;
                 let was_accepted = session
                     .TrySkipNextAsync()
                     .and_then(|op| op.join())
@@ -165,9 +192,8 @@ impl MediaBackend for Smtc {
     }
     fn previous(&self) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
-            run_blocking(|| {
-                let session = current_session()?;
-                require_session_action(&session, SessionAction::Previous)?;
+            self.with_session(move |session| {
+                require_session_action(session, SessionAction::Previous)?;
                 let was_accepted = session
                     .TrySkipPreviousAsync()
                     .and_then(|op| op.join())
@@ -180,9 +206,8 @@ impl MediaBackend for Smtc {
     }
     fn set_shuffle(&self, on: bool) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
-            run_blocking(move || {
-                let session = current_session()?;
-                require_session_action(&session, SessionAction::Shuffle)?;
+            self.with_session(move |session| {
+                require_session_action(session, SessionAction::Shuffle)?;
                 let was_accepted = session
                     .TryChangeShuffleActiveAsync(on)
                     .and_then(|op| op.join())
@@ -195,9 +220,8 @@ impl MediaBackend for Smtc {
     }
     fn set_loop(&self, mode: LoopMode) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
-            run_blocking(move || {
-                let session = current_session()?;
-                require_session_action(&session, SessionAction::Repeat)?;
+            self.with_session(move |session| {
+                require_session_action(session, SessionAction::Repeat)?;
                 let was_accepted = session
                     .TryChangeAutoRepeatModeAsync(MediaPlaybackAutoRepeatMode(loop_to_repeat(mode)))
                     .and_then(|op| op.join())
@@ -237,17 +261,17 @@ impl MediaBackend for Smtc {
         forward: bool,
     ) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
-            run_blocking(move || {
-                let session = current_session()?;
-                require_session_action(&session, SessionAction::Seek)?;
-                let timeline = session.GetTimelineProperties().map_err(win_err)?;
-                let cur = timeline.Position().map_err(win_err)?.Duration;
-                let end = timeline.EndTime().ok().map(|ts| ts.Duration);
+            self.with_session(move |session| {
+                require_session_action(session, SessionAction::Seek)?;
+                // Seek from where playback is now, not from the app's last report.
+                let info = session.GetPlaybackInfo().map_err(win_err)?;
+                let reads = timeline_reads(session, &info)?;
+                let cur = current_position(reads, universal_ticks(SystemTime::now()));
                 let delta = ticks_from_duration(offset).ok_or_else(|| {
                     MediaError::Backend("relative seek delta exceeds the WinRT tick range".into())
                 })?;
                 let target =
-                    relative_seek_target(Some(cur), end, delta, forward).ok_or_else(|| {
+                    relative_seek_target(cur, reads.end, delta, forward).ok_or_else(|| {
                         MediaError::Backend("relative seek timeline is invalid or overflows".into())
                     })?;
                 let was_accepted = session
@@ -266,12 +290,11 @@ impl MediaBackend for Smtc {
         _track_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), MediaError>> {
         Box::pin(async move {
-            run_blocking(move || {
+            self.with_session(move |session| {
                 let pos = ticks_from_duration(pos).ok_or_else(|| {
                     MediaError::Backend("seek position exceeds the WinRT tick range".into())
                 })?;
-                let session = current_session()?;
-                require_session_action(&session, SessionAction::Seek)?;
+                require_session_action(session, SessionAction::Seek)?;
                 let was_accepted = session
                     .TryChangePlaybackPositionAsync(pos)
                     .and_then(|op| op.join())
@@ -339,7 +362,9 @@ fn detach(binding: SessionBind) -> Result<(), String> {
 /// Live SMTC subscription — kept alive by [`SmtcWatch`]; drop detaches handlers.
 struct Subscription {
     manager: Arc<Manager>,
-    session_changed_token: Option<i64>,
+    /// `CurrentSessionChanged` and `SessionsChanged` handler tokens.
+    manager_tokens: Option<(i64, i64)>,
+    priority: Priority,
     bind: Arc<Mutex<BindState<SessionBind>>>,
     failed: Arc<AtomicBool>,
     tx: tokio::sync::mpsc::Sender<()>,
@@ -348,10 +373,10 @@ struct Subscription {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        if let Some(t) = self.session_changed_token.take() {
-            if let Err(error) = self.manager.RemoveCurrentSessionChanged(t) {
-                tracing::warn!(target: "thegn::media", %error, "smtc manager handler removal failed");
-            }
+        if let Some(tokens) = self.manager_tokens.take()
+            && let Err(error) = detach_manager(&self.manager, tokens)
+        {
+            tracing::warn!(target: "thegn::media", %error, "smtc manager handler removal failed");
         }
         let old = lock_unpoisoned(&self.bind).close();
         if let Some(old) = old
@@ -362,12 +387,20 @@ impl Drop for Subscription {
     }
 }
 
-/// (Re)bind `PlaybackInfoChanged` + `MediaPropertiesChanged` on the manager's
-/// current session, replacing any prior bindings. Each fires `tx`.
+/// Remove both manager handlers. Attempt both removals even if the first fails.
+fn detach_manager(manager: &Manager, (current, sessions): (i64, i64)) -> Result<(), MediaError> {
+    let current = manager.RemoveCurrentSessionChanged(current);
+    let sessions = manager.RemoveSessionsChanged(sessions);
+    current.and(sessions).map_err(win_err)
+}
+
+/// (Re)bind `PlaybackInfoChanged` + `MediaPropertiesChanged` on the selected
+/// session, replacing any prior bindings. Each fires `tx`.
 fn rebind(
     manager: &Manager,
     bind: &Arc<Mutex<BindState<SessionBind>>>,
     tx: &tokio::sync::mpsc::Sender<()>,
+    priority: &[String],
     notified_generation: u64,
 ) -> Result<(), MediaError> {
     let Some(old) = lock_unpoisoned(bind).begin(notified_generation) else {
@@ -378,7 +411,7 @@ fn rebind(
     {
         tracing::warn!(target: "thegn::media", error = %error, "smtc handler removal failed");
     }
-    let Some(session) = current_session_opt(manager)? else {
+    let Some(session) = selected_session(manager, priority)? else {
         return Ok(());
     };
     let tx_info = tx.clone();
@@ -420,32 +453,51 @@ fn rebind(
     Ok(())
 }
 
-/// Register the manager callback before reading the current session, closing
+/// Register the manager callbacks before reading the current session, closing
 /// the lookup/subscription race. `changed()` reconciles the generation after
 /// setup, including notifications delivered while this function was running.
-fn subscribe(tx: tokio::sync::mpsc::Sender<()>) -> Result<Subscription, MediaError> {
+fn subscribe(
+    tx: tokio::sync::mpsc::Sender<()>,
+    priority: Priority,
+) -> Result<Subscription, MediaError> {
     let manager = manager().map_err(|error| manager_unavailable(&error.to_string()))?;
     let bind = Arc::new(Mutex::new(BindState::<SessionBind>::default()));
     let failed = Arc::new(AtomicBool::new(false));
     let session_generation = Arc::new(AtomicU64::new(0));
 
-    let generation_for_handler = Arc::clone(&session_generation);
-    let tx_for_handler = tx.clone();
-    let handler = TypedEventHandler::new(move |_, _| {
-        notify_session_change(&generation_for_handler, &tx_for_handler);
-        Ok(())
-    });
-    let session_changed_token = crate::smtc_decode::register_before_initialize(
-        || manager.CurrentSessionChanged(&handler),
+    let current_changed = {
+        let (generation, tx) = (Arc::clone(&session_generation), tx.clone());
+        TypedEventHandler::new(move |_, _| {
+            notify_session_change(&generation, &tx);
+            Ok(())
+        })
+    };
+    // A pinned player may come or go without the current session changing.
+    let sessions_changed = {
+        let (generation, tx) = (Arc::clone(&session_generation), tx.clone());
+        TypedEventHandler::new(move |_, _| {
+            notify_session_change(&generation, &tx);
+            Ok(())
+        })
+    };
+    let manager_tokens = crate::smtc_decode::register_before_initialize(
+        || {
+            register_pair(
+                || manager.CurrentSessionChanged(&current_changed),
+                || manager.SessionsChanged(&sessions_changed),
+                |token| manager.RemoveCurrentSessionChanged(token),
+            )
+        },
         || {
             rebind(
                 &manager,
                 &bind,
                 &tx,
+                &priority,
                 session_generation.load(Ordering::Acquire),
             )
         },
-        |token| manager.RemoveCurrentSessionChanged(token),
+        |tokens| detach_manager(&manager, tokens),
         || {
             let old = lock_unpoisoned(&bind).close();
             if let Some(old) = old
@@ -461,8 +513,8 @@ fn subscribe(tx: tokio::sync::mpsc::Sender<()>) -> Result<Subscription, MediaErr
     )?;
 
     let generation = session_generation.load(Ordering::Acquire);
-    if let Err(error) = rebind(&manager, &bind, &tx, generation) {
-        if let Err(removal_error) = manager.RemoveCurrentSessionChanged(session_changed_token) {
+    if let Err(error) = rebind(&manager, &bind, &tx, &priority, generation) {
+        if let Err(removal_error) = detach_manager(&manager, manager_tokens) {
             tracing::warn!(target: "thegn::media", error = %removal_error, "smtc manager handler rollback failed");
         }
         return Err(error);
@@ -474,7 +526,8 @@ fn subscribe(tx: tokio::sync::mpsc::Sender<()>) -> Result<Subscription, MediaErr
 
     Ok(Subscription {
         manager: Arc::new(manager),
-        session_changed_token: Some(session_changed_token),
+        manager_tokens: Some(manager_tokens),
+        priority,
         bind,
         failed,
         tx,
@@ -507,8 +560,10 @@ impl MediaWatch for SmtcWatch {
                     let manager = Arc::clone(&self._sub.manager);
                     let bind = Arc::clone(&self._sub.bind);
                     let tx = self._sub.tx.clone();
+                    let priority = Arc::clone(&self._sub.priority);
                     if let Err(error) =
-                        run_blocking(move || rebind(&manager, &bind, &tx, generation)).await
+                        run_blocking(move || rebind(&manager, &bind, &tx, &priority, generation))
+                            .await
                     {
                         tracing::warn!(target: "thegn::media", %error, "smtc session rebind failed; ending watcher");
                         self.failed.store(true, Ordering::Release);
@@ -537,9 +592,59 @@ fn manager() -> windows::core::Result<GlobalSystemMediaTransportControlsSessionM
     Manager::RequestAsync()?.join()
 }
 
-fn current_session() -> Result<Session, MediaError> {
-    let mgr = manager().map_err(|error| manager_unavailable(&error.to_string()))?;
-    current_session_opt(&mgr)?.ok_or(MediaError::NoPlayer)
+/// Every open session with a readable app id, bounded to the names a player
+/// list keeps. Fails only when none of the sessions present could be read.
+fn open_sessions(mgr: &Manager) -> Result<Vec<(Session, String)>, MediaError> {
+    let sessions = mgr.GetSessions().map_err(win_err)?;
+    let count = sessions.Size().map_err(win_err)?;
+    let limit = u32::try_from(crate::model::PLAYER_LIST_LIMIT).unwrap_or(u32::MAX);
+    let mut open = Vec::new();
+    let mut failure = None;
+    for index in 0..count.min(limit) {
+        let read = sessions
+            .GetAt(index)
+            .and_then(|session| Ok((session.SourceAppUserModelId()?.to_string(), session)));
+        match read {
+            Ok((id, _)) if id.is_empty() => {}
+            Ok((id, session)) => open.push((session, id)),
+            Err(error) => {
+                tracing::debug!(target: "thegn::media", %error, "smtc session unreadable; skipped");
+                failure = Some(error);
+            }
+        }
+    }
+    match failure {
+        Some(error) if open.is_empty() => Err(win_err(error)),
+        _ => Ok(open),
+    }
+}
+
+/// The session to read and control: the first one `players_priority` pins, else
+/// the system's current session. `None` when no app owns one.
+fn selected_session(mgr: &Manager, priority: &[String]) -> Result<Option<Session>, MediaError> {
+    if priority.iter().any(|entry| !entry.is_empty()) {
+        let (mut sessions, ids) = open_sessions(mgr)?
+            .into_iter()
+            .unzip::<_, _, Vec<_>, Vec<_>>();
+        if let Some(index) = priority_session(&ids, priority) {
+            return Ok(Some(sessions.swap_remove(index)));
+        }
+    }
+    current_session_opt(mgr)
+}
+
+/// Read a session's timeline for [`current_position`]. Each property is
+/// optional: a missing one degrades to "not advanced" or unknown.
+fn timeline_reads(session: &Session, info: &PlaybackInfo) -> Result<TimelineReads, MediaError> {
+    let timeline = session.GetTimelineProperties().map_err(win_err)?;
+    let status = info.PlaybackStatus().map(|status| status.0);
+    Ok(TimelineReads {
+        position: timeline.Position().map(|at| at.Duration).ok(),
+        end: timeline.EndTime().map(|end| end.Duration).ok(),
+        last_updated: timeline.LastUpdatedTime().map(|at| at.UniversalTime).ok(),
+        playing: status.is_ok_and(|raw| playback_state_from_status(raw) == PlaybackState::Playing),
+        rate: info.PlaybackRate().and_then(|rate| rate.Value()).ok(),
+    })
 }
 
 fn current_session_opt(mgr: &Manager) -> Result<Option<Session>, MediaError> {
@@ -556,11 +661,11 @@ fn win_err(e: windows::core::Error) -> MediaError {
     MediaError::Backend(e.to_string())
 }
 
-/// Fold the current SMTC session and its live capabilities into a snapshot.
+/// Fold the selected SMTC session and its live capabilities into a snapshot.
 /// `Ok(None)` when no app owns the media session.
-fn snapshot_with_caps_blocking() -> Result<Option<MediaSnapshot>, MediaError> {
+fn snapshot_with_caps_blocking(priority: &[String]) -> Result<Option<MediaSnapshot>, MediaError> {
     let mgr = manager().map_err(|error| manager_unavailable(&error.to_string()))?;
-    let Some(session) = current_session_opt(&mgr)? else {
+    let Some(session) = selected_session(&mgr, priority)? else {
         return Ok(None);
     };
 
@@ -594,16 +699,16 @@ fn snapshot_with_caps_blocking() -> Result<Option<MediaSnapshot>, MediaError> {
         .map(|h| h.to_string())
         .unwrap_or_default();
 
-    let (position, length) = session
-        .GetTimelineProperties()
-        .ok() // best-effort: optional read; absence is a normal condition
-        .map(|t| {
-            timeline(
-                t.Position().ok().map(|ts| ts.Duration),
-                t.EndTime().ok().map(|ts| ts.Duration),
-            )
-        })
-        .unwrap_or((None, None));
+    let (position, length) = match timeline_reads(&session, &info) {
+        Ok(reads) => timeline(
+            current_position(reads, universal_ticks(SystemTime::now())),
+            reads.end,
+        ),
+        Err(error) => {
+            tracing::debug!(target: "thegn::media", %error, "smtc timeline unreadable");
+            (None, None)
+        }
+    };
 
     let player = session
         .SourceAppUserModelId()
@@ -634,7 +739,7 @@ fn snapshot_with_caps_blocking() -> Result<Option<MediaSnapshot>, MediaError> {
 
     Ok(Some(MediaSnapshot {
         state,
-        caps: snapshot_caps(MediaBackend::caps(&Smtc), caps),
+        caps: snapshot_caps(base_caps(), caps),
     }))
 }
 
